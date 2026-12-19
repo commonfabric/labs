@@ -1,0 +1,683 @@
+//! Typed query graphs, views, dependencies, and rule declarations.
+
+use super::*;
+
+identifiers!(u32;
+    /// Index into a query's dependency-ordered operator list.
+    NodeId,
+);
+
+record! {
+    QueryDef {
+        parameters: Vec<Parameter>,
+        nodes: Vec<QueryNode>,
+        output: QueryEdge,
+        viewer_dependent: bool,
+        inputs: PlanKeys<ViewInput>,
+        identity: ElementIdentity,
+        row_set_mode: RowSetMode,
+        evaluation: Evaluation,
+        guards: Vec<GuardedInput>,
+    }
+}
+
+record! {
+    Parameter {
+        id: ParameterId,
+        ty: TypeId,
+        source: ParameterSource,
+    }
+}
+
+tagged! {
+    ParameterSource {
+        0 => Caller,
+        1 => Viewer,
+        2 => CurrentDate,
+        3 => TimeBucket { seconds: u64 },
+        4 => Owner,
+        5 => Locale,
+        6 => TimeZone,
+        7 => Input { input: InputId },
+    }
+}
+
+record! {
+    GuardedInput {
+        parameter: ParameterId,
+        path: Vec<FieldId>,
+        consumer: FunctionId,
+    }
+}
+
+record! {
+    QueryEdge {
+        node: NodeId,
+        row_type: TypeId,
+    }
+}
+
+record! {
+    QueryNode {
+        row_type: TypeId,
+        operator: Operator,
+    }
+}
+
+impl QueryDef {
+    /// Collects room reads through operators, computed arguments and nested queries.
+    pub fn presence_fields(&self, plan: &ExecutablePlan) -> PlanKeys<FieldUse> {
+        self.dependencies(plan).0
+    }
+
+    pub fn dependencies(
+        &self,
+        plan: &ExecutablePlan,
+    ) -> (PlanKeys<FieldUse>, PlanKeys<FunctionId>) {
+        self.walk_dependencies(plan, |_, _| {})
+    }
+
+    fn walk_dependencies(
+        &self,
+        plan: &ExecutablePlan,
+        mut visit: impl FnMut(&QueryDef, &mut dyn FnMut(&QueryId)),
+    ) -> (PlanKeys<FieldUse>, PlanKeys<FunctionId>) {
+        let mut fields = PlanKeys::new();
+        let mut pending = vec![self];
+        let mut seen_queries = PlanKeys::new();
+        let mut seen = PlanKeys::new();
+        let mut functions = Vec::new();
+        while let Some(query) = pending.pop() {
+            let mut enqueue = |id: &QueryId| {
+                if seen_queries.insert(*id)
+                    && let Some(def) = plan.queries.get(id)
+                {
+                    pending.push(def);
+                }
+            };
+            visit(query, &mut enqueue);
+            for node in &query.nodes {
+                match &node.operator {
+                    Operator::Present { field } => {
+                        fields.insert(field.clone());
+                    }
+                    Operator::Scan { .. }
+                    | Operator::Lookup { .. }
+                    | Operator::Join { .. }
+                    | Operator::Union { .. }
+                    | Operator::PerRow { .. }
+                    | Operator::PerRowRef { .. }
+                    | Operator::Members { .. } => {}
+                    Operator::Apply { function, .. }
+                    | Operator::Filter {
+                        predicate: function,
+                        ..
+                    }
+                    | Operator::Sort {
+                        compare: function, ..
+                    }
+                    | Operator::Distinct { key: function, .. } => functions.push(*function),
+                    Operator::Map {
+                        function, sub_key, ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(sub_key.iter().map(|sub| sub.key));
+                    }
+                    Operator::FirstRows { key, compare, .. } => {
+                        functions.push(*key);
+                        functions.extend(compare);
+                    }
+                    Operator::Group {
+                        key, aggregates, ..
+                    } => {
+                        functions.push(*key);
+                        for aggregate in aggregates.values() {
+                            functions.extend(aggregate.value);
+                            functions.extend(aggregate.predicate);
+                        }
+                    }
+                    Operator::Input { arguments, .. } => {
+                        functions.extend(arguments.values().filter_map(QueryArgument::computation));
+                    }
+                    Operator::Window { spec, .. } => {
+                        match &spec.anchor {
+                            WindowAnchor::Cursor { value } => functions.extend(value.computation()),
+                            WindowAnchor::Start | WindowAnchor::End | WindowAnchor::Slice => {}
+                        }
+                        functions.extend(spec.offset.as_ref().and_then(QueryArgument::computation));
+                        functions.extend(spec.count.computation());
+                    }
+                    Operator::TextSearch { text: arg, .. }
+                    | Operator::Nearest { target: arg, .. }
+                    | Operator::PointRead { reference: arg, .. } => {
+                        functions.extend(arg.computation())
+                    }
+                    Operator::CollectionPointRead {
+                        collection,
+                        reference,
+                    } => {
+                        if let CollectionSource::Query { query } = collection {
+                            enqueue(query);
+                        }
+                        functions.extend(reference.computation());
+                    }
+                    Operator::ApplyWithArguments {
+                        function,
+                        arguments,
+                        ..
+                    }
+                    | Operator::Project {
+                        function,
+                        arguments,
+                        ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(arguments.iter().filter_map(QueryArgument::computation));
+                    }
+                    Operator::IndexedSearch {
+                        sources,
+                        target,
+                        function,
+                        ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(target.computation());
+                        for source in sources {
+                            functions.extend(source.project);
+                            functions
+                                .extend(source.parts.iter().filter_map(QueryArgument::computation));
+                        }
+                    }
+                    Operator::RecomputedSearch {
+                        function, target, ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(target.computation());
+                    }
+                }
+                for function in functions.drain(..) {
+                    if seen.insert(function)
+                        && let Some(def) = plan.functions.get(function.0 as usize)
+                    {
+                        for id in &def.effects.reads.queries {
+                            enqueue(id);
+                        }
+                    }
+                }
+            }
+        }
+        (fields, seen)
+    }
+
+    pub fn issues(&self, plan: &ExecutablePlan, rule: RuleId) -> bool {
+        self.dependencies(plan).1.iter().any(|id| {
+            plan.functions.get(id.0 as usize).is_some_and(|f| {
+                f.body
+                    .contains_op(|op| matches!(op,Operation::Issue{rule:r,..} if *r==rule))
+            })
+        })
+    }
+
+    /// The room snapshot is an input to the client stage only.
+    pub fn reads_presence(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| matches!(node.operator, Operator::Present { .. }))
+    }
+}
+
+tagged! {
+    Operator {
+        0 => Scan { relation: RelationId },
+        1 => Input { input: InputId, arguments: PlanTable<ParameterId, QueryArgument> },
+        2 => Lookup { [from: QueryEdge] field: FieldId },
+        3 => Filter { [from: QueryEdge] predicate: FunctionId },
+        4 => Map { [from: QueryEdge] function: FunctionId, sub_key: Option<SubKey> },
+        5 => Join { [left: QueryEdge, right: QueryEdge] on: Vec<JoinKey>, kind: JoinKind,
+                    site: SiteId },
+        6 => Group { [from: QueryEdge] key: FunctionId, aggregates: PlanTable<FieldId, Aggregate>,
+                     site: SiteId },
+        7 => Window { [from: QueryEdge] spec: Window },
+        8 => Union { sources: Vec<QueryEdge> },
+        9 => PerRow { [from: QueryEdge] sub_plan: SubPlanUseId },
+        10 => PerRowRef { [from: QueryEdge] pattern: FieldId, sub_plan: SubPlanUseId },
+        11 => Members { [from: QueryEdge] interface: InterfaceId },
+        12 => Apply { sources: Vec<QueryEdge>, function: FunctionId },
+        13 => Distinct { [from: QueryEdge] key: FunctionId, site: SiteId },
+        14 => TextSearch { [from: QueryEdge] index: SearchIndexId, text: QueryArgument,
+                           mode: TextMatch, prefix: bool },
+        15 => Nearest { [from: QueryEdge] index: SearchIndexId, target: QueryArgument },
+        16 => PointRead { relation: RelationId, reference: QueryArgument },
+        17 => CollectionPointRead { collection: CollectionSource, reference: QueryArgument },
+        18 => ApplyWithArguments { sources: Vec<QueryEdge>, arguments: Vec<QueryArgument>,
+                                   function: FunctionId, site: SiteId },
+        19 => IndexedSearch { sources: Vec<IndexedSearchSource>, target: QueryArgument,
+                             rows: TypeId, function: FunctionId, site: SiteId },
+        21 => Project { [from: QueryEdge] sources: Vec<QueryEdge>, arguments: Vec<QueryArgument>, function: FunctionId, filter: bool, first: bool },
+        22 => Sort { [from: QueryEdge] compare: FunctionId },
+        // A distinct key in source order, or the first row of each key.
+        24 => FirstRows { [from: QueryEdge] key: FunctionId, compare: Option<FunctionId>, site: SiteId },
+        23 => Present { field: FieldUse },
+        20 => RecomputedSearch { [from: QueryEdge] target: QueryArgument,
+                                 function: FunctionId, direction: Direction },
+    } operands([const { QueryEdge { node: NodeId(0), row_type: TypeId(0) } }; 2])
+}
+
+/// Walks adjacent unions in source order. Each step visits one graph edge
+/// so callers can charge for shared subgraphs even when the inputs are empty.
+/// A listing boundary consumes the already filtered result.
+pub fn union_inputs<'a>(
+    nodes: &'a [QueryNode],
+    sources: &'a [QueryEdge],
+    listing: Option<NodeId>,
+) -> impl Iterator<Item = Option<&'a QueryEdge>> {
+    let mut stack = vec![sources.iter()];
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(edge) = stack.last_mut()?.next() {
+                if Some(edge.node) != listing
+                    && let Operator::Union { sources } = &nodes[edge.node.0 as usize].operator
+                {
+                    stack.push(sources.iter());
+                    return Some(None);
+                }
+                return Some(Some(edge));
+            }
+            stack.pop();
+        }
+    })
+}
+
+record! {
+    IndexedSearchSource {
+        from: QueryEdge,
+        index: SearchIndexId,
+        parts: Vec<QueryArgument>,
+        project: Option<FunctionId>,
+    }
+}
+
+record! {
+    /// The key function and permanent identity site for a one-to-many projection.
+    SubKey {
+        key: FunctionId,
+        site: SiteId,
+    }
+}
+
+tagged! {
+    #[derive(Ord, PartialOrd)]
+    CollectionSource {
+        0 => Relation { relation: RelationId },
+        1 => Binding { input: InputId },
+        2 => Query { query: QueryId },
+        3 => Field { field: FieldUse },
+    }
+}
+
+tagged! {
+    QueryArgument {
+        0 => Parameter { id: ParameterId },
+        1 => Constant { id: ConstantId },
+        2 => Column { field: FieldId },
+        3 => Compute { function: FunctionId },
+        4 => GuardedParameter { id: ParameterId, path: Vec<FieldId>, available: bool },
+        5 => ComputeWithParameter { id: ParameterId, function: FunctionId },
+    }
+}
+
+impl QueryArgument {
+    fn computation(&self) -> Option<FunctionId> {
+        match self {
+            Self::Compute { function } | Self::ComputeWithParameter { function, .. } => {
+                Some(*function)
+            }
+            Self::Parameter { .. }
+            | Self::Constant { .. }
+            | Self::Column { .. }
+            | Self::GuardedParameter { .. } => None,
+        }
+    }
+}
+
+record! {
+    JoinKey {
+        left: FieldId,
+        right: FieldId,
+    }
+}
+
+tagged! {
+    JoinKind {
+        0 => Inner,
+        1 => Left { matched: FieldId },
+    }
+}
+
+record! {
+    Aggregate {
+        kind: AggregateKind,
+        value: Option<FunctionId>,
+        predicate: Option<FunctionId>,
+        empty: Option<ConstantId>,
+    }
+}
+
+tagged! {
+    AggregateKind {
+        0 => Count,
+        1 => Sum,
+        2 => Min,
+        3 => Max,
+        4 => Exists,
+        5 => Average,
+        6 => Collect,
+    }
+}
+
+record! {
+    Window {
+        order: Vec<OrderKey>,
+        anchor: WindowAnchor,
+        direction: Direction,
+        offset: Option<QueryArgument>,
+        count: QueryArgument,
+    }
+}
+
+tagged! {
+    WindowAnchor {
+        0 => Start,
+        1 => End,
+        2 => Cursor { value: QueryArgument },
+        // Offset and count carry the authored start and end bounds.
+        3 => Slice,
+    }
+}
+
+record! {
+    /// A column order with absent fields after present values in either direction.
+    OrderKey {
+        column: OrderColumn,
+        direction: Direction,
+    }
+}
+
+tagged! {
+    OrderColumn {
+        0 => Field { field: FieldId },
+        1 => InputOrder,
+        2 => RowIdentity,
+    }
+}
+
+tagged! {
+    Direction {
+        0 => Ascending,
+        1 => Descending,
+    }
+}
+
+tagged! {
+    TextMatch {
+        0 => All,
+        1 => Any,
+    }
+}
+
+tagged! {
+    /// How an output element obtains its identity. Derived traces carry the operator's site.
+    ElementIdentity {
+        0 => Untraced,
+        1 => Input { [from: NodeId] },
+        2 => Join { [left: NodeId, right: NodeId] site: SiteId },
+        3 => Group { [key: FunctionId] site: SiteId },
+        4 => Distinct { [key: FunctionId] site: SiteId },
+        5 => SubKey { [from: NodeId, key: FunctionId] site: SiteId },
+    } operands([0u32; 2])
+}
+
+tagged! {
+    #[derive(Ord, PartialOrd)]
+    ViewInput {
+        0 => Relation { [relation: RelationId] },
+        1 => ThroughField { field: FieldUse, target: RelationId },
+        2 => Binding { [input: InputId] },
+        3 => BindingRelation { [input: InputId, relation: RelationId] },
+        4 => Override { field: FieldUse },
+        5 => PolicyPosition,
+        6 => GrantPosition,
+        7 => Viewer,
+        8 => CurrentDate,
+        9 => TimeBucket { seconds: u64 },
+        10 => NextExpiry { [relation: RelationId] },
+        11 => MirrorPosition { [input: InputId] },
+        12 => Members { collection: CollectionSource, interface: InterfaceId },
+        13 => View { [view: ViewId] },
+    } operands([0u32; 2])
+}
+
+tagged! {
+    RowSetMode {
+        0 => Strict,
+        1 => Skip,
+    }
+}
+
+tagged! {
+    Evaluation {
+        0 => Recompute,
+        1 => Incremental,
+    }
+}
+
+record! {
+    ViewDef {
+        query: QueryId,
+        row_type: TypeId,
+        demand: Demand,
+        inputs: PlanKeys<ViewInput>,
+        kept: Option<RelationId>,
+        template: Option<TemplateId>,
+        label: LabelExpr,
+    }
+}
+
+tagged! {
+    Demand {
+        0 => Maintained,
+        1 => Parked,
+        2 => Cold,
+    }
+}
+
+record! {
+    RuleDef {
+        query: QueryId,
+        trigger: RuleTrigger,
+        handler: HandlerId,
+        principal: RulePrincipal,
+        mode: RuleMode,
+        budget: RuleBudget,
+    }
+}
+
+tagged! {
+    RuleTrigger {
+        0 => Change,
+        1 => Demand { view: ViewId },
+        2 => Schedule { schedule: Text },
+        3 => Freshness { seconds: u64 },
+    }
+}
+
+tagged! {
+    RulePrincipal {
+        0 => InstalledBy,
+        1 => InstanceOwner,
+        2 => Declared { principal: PolicyAtom },
+        3 => Writer { site: SiteId, scope: Scope, output: TypeId, agent: bool, ceiling: Option<PolicyId> },
+    }
+}
+
+tagged! {
+    RuleMode {
+        0 => EveryOccurrence,
+        1 => LatestState,
+    }
+}
+
+record! {
+    RuleBudget {
+        fuel: u64,
+        effects: u32,
+        interval_seconds: u64,
+    }
+}
+
+impl ExecutablePlan {
+    pub fn issue_key(&self, ty: TypeId) -> bool {
+        let scalar = |ty: TypeId| {
+            matches!(
+                self.types.get(ty.0 as usize),
+                Some(
+                    TypeDef::String
+                        | TypeDef::Number
+                        | TypeDef::Bool
+                        | TypeDef::Principal
+                        | TypeDef::Int
+                        | TypeDef::Enum { .. }
+                        | TypeDef::Reference {
+                            kind: RefKind::RowRef { .. } | RefKind::Instance { .. }
+                        }
+                )
+            )
+        };
+        scalar(ty)
+            || matches!(self.types.get(ty.0 as usize),Some(TypeDef::Record{fields}) if fields.values().all(|f| !f.optional && scalar(f.ty)))
+    }
+
+    pub fn issue_scope_allows(&self, q: &QueryDef, scope: Scope) -> bool {
+        let allowed = |s| s == Scope::PerSpace || s == scope;
+        let binding = |id: &InputId| {
+            self.inputs
+                .get(id)
+                .and_then(|i| i.scope)
+                .is_some_and(allowed)
+        };
+        let relation = |id: &RelationId| self.relations.get(id).is_some_and(|r| allowed(r.scope));
+        let field = |f: &FieldUse| {
+            relation(&f.relation)
+                && self
+                    .interface
+                    .field_scopes
+                    .get(f)
+                    .is_none_or(|s| allowed(*s))
+        };
+        let mut valid = true;
+        let (presence, functions) = q.walk_dependencies(self, |query, enqueue| {
+            let mut collection = |source: &CollectionSource| match source {
+                CollectionSource::Relation { relation: r } => relation(r),
+                CollectionSource::Binding { input } => binding(input),
+                CollectionSource::Field { field: f } => field(f),
+                CollectionSource::Query { query } => {
+                    enqueue(query);
+                    self.queries.contains_key(query)
+                }
+            };
+            valid &= query.nodes.iter().all(|node| match &node.operator {
+                Operator::Scan { relation: r } | Operator::PointRead { relation: r, .. } => {
+                    relation(r)
+                }
+                Operator::Input { input, .. } => binding(input),
+                Operator::CollectionPointRead { collection: c, .. } => collection(c),
+                _ => true,
+            });
+            valid &= query.parameters.iter().all(|p| match p.source {
+                ParameterSource::Input { input } => binding(&input),
+                _ => true,
+            });
+            valid &= query.inputs.iter().all(|i| match i {
+                ViewInput::Binding { input } | ViewInput::MirrorPosition { input } => {
+                    binding(input)
+                }
+                ViewInput::BindingRelation { input, relation: r } => binding(input) && relation(r),
+                ViewInput::ThroughField { field: f, target } => field(f) && relation(target),
+                ViewInput::Override { field: f } => field(f),
+                ViewInput::Relation { relation: r } | ViewInput::NextExpiry { relation: r } => {
+                    relation(r)
+                }
+                ViewInput::Members { collection: c, .. } => collection(c),
+                ViewInput::View { view } => self
+                    .views
+                    .get(view)
+                    .is_some_and(|v| collection(&CollectionSource::Query { query: v.query })),
+                ViewInput::Viewer => scope == Scope::PerUser,
+                ViewInput::PolicyPosition
+                | ViewInput::GrantPosition
+                | ViewInput::CurrentDate
+                | ViewInput::TimeBucket { .. } => true,
+            });
+        });
+        valid
+            && presence.is_empty()
+            && functions.into_iter().all(|id| {
+                self.functions.get(id.0 as usize).is_some_and(|f| {
+                    let reads = &f.effects.reads;
+                    reads.relations.iter().all(relation)
+                        && reads.fields.iter().all(field)
+                        && reads.inputs.iter().all(binding)
+                })
+            })
+    }
+
+    /// Tests the storage and field contracts of a direct text search.
+    pub fn can_index_text(&self, relation: RelationId, fields: &[FieldId]) -> bool {
+        let def = &self.relations[&relation];
+        def.scope == Scope::PerSpace
+            && !fields.is_empty()
+            && fields.iter().all(|key| {
+                let f = &def.fields[key];
+                f.ty.requires_integrity.is_none()
+                    && !f.ty.optional
+                    && matches!(self.types[f.ty.ty.0 as usize], TypeDef::String)
+            })
+    }
+
+    /// Recognizes a projection of direct stored columns in search field order.
+    pub fn text_columns(&self, key: FunctionId, relation: RelationId) -> Option<Vec<FieldId>> {
+        let body = &self.functions.get(key.0 as usize)?.body;
+        let (last, reads) = body.instructions.split_last()?;
+        let Operation::ArrayNew { elements } = &last.operation else {
+            return None;
+        };
+        if body.parameters.len() != 1
+            || reads.len() != elements.len() * 2
+            || body.exit
+                != (Exit::Return {
+                    value: Some(ValueId(body.instructions.len() as u32)),
+                })
+        {
+            return None;
+        }
+        reads
+            .chunks_exact(2)
+            .zip(elements)
+            .enumerate()
+            .map(|(i, (pair, slot))| {
+                let Operation::RowResolve {
+                    relation: r,
+                    row: ValueId(0),
+                } = pair[0].operation
+                else {
+                    return None;
+                };
+                let Operation::RowGet { row, field } = pair[1].operation else {
+                    return None;
+                };
+                (r == relation && row.0 as usize == 2 * i + 1 && slot.0 == row.0 + 1)
+                    .then_some(field)
+            })
+            .collect()
+    }
+}

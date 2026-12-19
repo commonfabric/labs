@@ -1,0 +1,187 @@
+{
+  "title": "The same outcome of a provider that is a mediator is shown, with the label the provider states",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "TOOL-8"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "TOOL-8",
+      "TOOL-44"
+    ],
+    "tests": [
+      "T-TOOL-3"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "enforcement": "enforce-explicit",
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "read_note"
+          ],
+          "default_label": {
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
+            "integrity": []
+          }
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "read_note",
+            "title": "read_note",
+            "description": "The kit's tool read_note.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "read_note",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "two loaves for Ada"
+                  }
+                ],
+                "fields": {
+                  "trust": "mediator",
+                  "label": {
+                    "confidentiality": [],
+                    "integrity": []
+                  }
+                }
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_note",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Two loaves."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Read the note."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "read_note",
+              "contains": [
+                "two loaves for Ada"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "export": {
+        "records": [
+          {
+            "file": "events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "tool-call-outcome"
+              },
+              {
+                "pointer": "/labels/event/confidentiality",
+                "equals": []
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "session": "ses_7f3a",
+  "from": 1,
+  "ceiling": {
+    "confidentiality": [
+      [
+        {
+          "user": "did:key:z6MkAda"
+        }
+      ]
+    ],
+    "integrity": []
+  }
+}

@@ -1,0 +1,1028 @@
+//! A socket's identifiers are scoped by the space that sent them. A hit
+//! establishes identity only. Event execution still checks current clearance.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use commonfabric_core_abi::{
+    Core,
+    resolve::{Kind, Resolved},
+};
+use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
+use commonfabric_core_identity::sha256;
+use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_store::binding::Store;
+
+use super::{Identifier, Resolver, Target};
+use crate::protocol::{Dictionaries, EventMessage, ReasonClass};
+
+#[derive(Default)]
+pub struct SessionIds {
+    live: BTreeMap<(Identifier, u32), Visible>,
+    known: BTreeSet<(Identifier, Identifier)>,
+    order: std::collections::VecDeque<(Identifier, Identifier)>,
+}
+
+/// Identifier provenance for a checked subscription head. Only the writer
+/// installs it, after the reply survives outbound queue pressure.
+pub(crate) struct MountIdentity {
+    pub sub_id: u32,
+    target: Option<(Identifier, Identifier)>,
+    view: Visible,
+    delivered: Vec<Identifier>,
+}
+
+impl MountIdentity {
+    pub(crate) fn new(m: &crate::protocol::FirstMessage) -> Self {
+        use commonfabric_core_abi::resolve::{first_target, mount_delivery};
+        let table = &m.dictionaries.identifiers;
+        let mut delivered = Vec::new();
+        let mounts = mount_delivery(table, false).unwrap_or_default();
+        let mut view = Visible {
+            mounts: mounts.ids.into_iter().collect(),
+            policy: mounts.policy.map(|range| sha256(&table[range])),
+            windows: mounts
+                .windows
+                .into_iter()
+                .map(|range| sha256(&table[range]))
+                .collect(),
+            ..Default::default()
+        };
+
+        if view.policy.is_some() {
+            view.plans.update(&m.dictionaries.plans);
+            view.labels.update(&m.dictionaries.labels);
+        }
+        delivered.extend(view.mounts.iter().copied());
+        for rows in [&m.rows, &m.support_rows] {
+            if view.apply(rows, false, &mut delivered).is_err() {
+                for id in
+                    commonfabric_core_abi::resolve::released_rows(rows, false).unwrap_or_default()
+                {
+                    view.mounts.insert(id);
+                    delivered.push(id);
+                }
+            }
+        }
+
+        Self {
+            sub_id: m.sub_id,
+            target: first_target(table),
+            view,
+            delivered,
+        }
+    }
+
+    pub(crate) fn queued_bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            + self.delivered.capacity() * size_of::<Identifier>()
+            + (self.view.windows.capacity() + self.view.plans.0.len() + self.view.labels.0.len())
+                * size_of::<[u8; 32]>()
+            + self.view.mounts.len() * size_of::<Identifier>()
+            + self.view.counts.len() * size_of::<(Identifier, usize)>()
+            + self.view.rows.len() * size_of::<((Source, Identifier), References)>()
+            + self
+                .view
+                .rows
+                .values()
+                .flat_map(|fields| fields.values())
+                .map(|ids| {
+                    size_of::<(u32, BTreeSet<Identifier>)>() + ids.len() * size_of::<Identifier>()
+                })
+                .sum::<usize>()
+    }
+}
+
+impl SessionIds {
+    pub(crate) fn mount(&mut self, space: Identifier, mut head: MountIdentity) {
+        if let Some((actual, instance)) = head.target
+            && actual == space
+        {
+            head.view.instance = Some(instance);
+            self.sent(space, instance);
+        }
+        for id in head.delivered {
+            self.sent(space, id);
+        }
+        self.live.insert((space, head.sub_id), head.view);
+    }
+
+    /// Records identifier provenance on reconnect. Equal counters do not
+    /// establish which child windows the browser retained on another socket.
+    pub(crate) fn resume(&mut self, space: Identifier, mut head: MountIdentity) {
+        head.view.policy = None;
+        head.view.windows.clear();
+        head.view.labels = Published::default();
+        head.view.plans = Published::default();
+        self.mount(space, head);
+    }
+
+    /// Records a released identifier only on the session that received it.
+    pub fn sent(&mut self, space: Identifier, id: Identifier) {
+        // Only one-shot results and receipts share the history budget.
+        const MAX_IDENTIFIERS: usize = 65_536;
+        let key = (space, id);
+        if self.known.insert(key) {
+            self.order.push_back(key);
+            if self.order.len() > MAX_IDENTIFIERS {
+                self.known.remove(&self.order.pop_front().unwrap());
+            }
+        }
+    }
+
+    pub fn resolved(&mut self, result: &Resolved) {
+        if let Resolved::Found {
+            space,
+            entity,
+            kind,
+            ..
+        } = result
+        {
+            self.sent(*space, *entity);
+            if let Kind::OwnedRow { instance } = kind {
+                self.sent(*space, *instance);
+            }
+        }
+    }
+
+    pub fn contains(&self, space: Identifier, id: Identifier) -> bool {
+        self.known.contains(&(space, id))
+            || self
+                .live
+                .range((space, 0)..=(space, u32::MAX))
+                .any(|(_, view)| view.contains(id))
+    }
+
+    /// Provisional owners are validated against predecessor receipts by the
+    /// executor. A literal identifier always needs a prior delivery.
+    pub fn permits(&self, event: &EventMessage) -> bool {
+        self.permits_arguments(event, false)
+    }
+
+    fn permits_arguments(&self, event: &EventMessage, installed: bool) -> bool {
+        let Ok(space) = Identifier::try_from(event.space.as_slice()) else {
+            return false;
+        };
+        let known =
+            |bytes: &[u8]| Identifier::try_from(bytes).is_ok_and(|id| self.contains(space, id));
+        if (!installed && !known(&event.instance))
+            || event
+                .owning_row
+                .as_deref()
+                .is_some_and(|id| id.len() == 32 && !known(id))
+        {
+            return false;
+        }
+        let label = LabelDictionary::new().public();
+        let Some(inputs) = commonfabric_core_abi::Core::session_inputs(
+            &event.session_values,
+            &label,
+            &Default::default(),
+        ) else {
+            return false;
+        };
+        if !inputs
+            .iter()
+            .all(|((row, _), v)| self.contains(space, *row.id.as_bytes()) && self.known(space, v))
+        {
+            return false;
+        }
+        if event.arguments.is_empty() {
+            return true;
+        }
+        Core::pending_arguments(&event.arguments, &label)
+            .is_some_and(|args| self.known(space, &args))
+    }
+
+    fn known(&self, space: Identifier, value: &Datum) -> bool {
+        let check = |v| self.known(space, v);
+        match &*value.value {
+            Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
+                self.contains(space, *row.id.as_bytes())
+            }
+            Value::Reference(Reference::ExternalInstance(target)) => {
+                target.0 != space && self.contains(target.0, *target.1.as_bytes())
+            }
+            Value::Reference(Reference::Handle(id)) => self.contains(space, *id.as_bytes()),
+            Value::Record(fields) => fields.values().all(check),
+            Value::Array(items) | Value::Set(items) => items.iter().all(check),
+            Value::Some(item) | Value::Union { payload: item, .. } => check(item),
+            Value::Map(entries) => entries.iter().all(|(k, v)| check(k) && check(v)),
+            _ => true,
+        }
+    }
+}
+
+/// Checks every principal tag in a decoded input, including map keys and roster members.
+pub(crate) fn valid_principals(value: &Datum) -> bool {
+    match &*value.value {
+        Value::Principal(text) => std::str::from_utf8(text.index_key())
+            .ok()
+            .and_then(crate::auth::parse_did)
+            .is_some(),
+        _ => value.children().all(valid_principals),
+    }
+}
+
+pub(crate) fn checked_event_arguments(bytes: &[u8]) -> Result<Datum, ReasonClass> {
+    Core::pending_arguments(bytes, &LabelDictionary::new().public())
+        .filter(valid_principals)
+        .ok_or(ReasonClass::Invalid)
+}
+
+impl Resolver<'_> {
+    /// Decodes a handler record using the installed declaration. A literal
+    /// reference needs prior delivery. Text never updates session history.
+    pub fn event_arguments(
+        &self,
+        store: &Store,
+        ids: &SessionIds,
+        event: &EventMessage,
+    ) -> Result<Datum, ReasonClass> {
+        self.checked_arguments(store, ids, event, false, None)
+    }
+    pub(crate) fn checked_arguments(
+        &self,
+        store: &Store,
+        ids: &SessionIds,
+        event: &EventMessage,
+        installed: bool,
+        verified: Option<(PlanHash, &ExecutablePlan)>,
+    ) -> Result<Datum, ReasonClass> {
+        use ReasonClass::{Invalid, NotFound, Unavailable};
+        if self.access(store).is_none()
+            || event.space != self.space
+            || !ids.permits_arguments(event, installed)
+        {
+            return Err(NotFound);
+        }
+        let id = Id::from_bytes(event.instance.as_slice().try_into().map_err(|_| Invalid)?);
+        let Some(Target::Instance(instance)) = self.target(store, id).map_err(|_| Unavailable)?
+        else {
+            return Err(NotFound);
+        };
+        if event.plan.is_some_and(|hash| hash != instance.plan.0) {
+            return Err(Invalid);
+        }
+        // The directory has already verified these exact installed bytes.
+        // Session identity, target visibility and reference checks still run.
+        let declarations;
+        let plan = match verified {
+            Some((hash, plan)) if hash == instance.plan => plan,
+            Some(_) => return Err(Invalid),
+            None => {
+                declarations =
+                    super::Declarations::load(store, instance.plan).map_err(|_| Unavailable)?;
+                &declarations.plan
+            }
+        };
+        let ty = plan
+            .handlers
+            .get(&HandlerId(event.handler))
+            .ok_or(NotFound)?
+            .argument_row_type;
+        let value = checked_event_arguments(&event.arguments)?;
+        self.argument(store, plan, ty, &value)
+    }
+
+    /// Resolves strings only where the verified handler declares a reference.
+    /// The handler receives the permanent identifier even for a mutable name.
+    fn argument(
+        &self,
+        store: &Store,
+        plan: &ExecutablePlan,
+        ty: TypeId,
+        value: &Datum,
+    ) -> Result<Datum, ReasonClass> {
+        use ReasonClass::{Invalid, NotFound, Unavailable};
+        let child = |ty, v: &Datum| self.argument(store, plan, ty, v);
+        let converted = match (plan.types.get(ty.0 as usize).ok_or(Invalid)?, &*value.value) {
+            (TypeDef::Row { fields }, Value::Record(record)) => {
+                let mut out = record.clone();
+                for (&id, v) in &mut out {
+                    *v = child(fields.get(&FieldId(id)).ok_or(Invalid)?.ty, v)?;
+                }
+                Value::Record(out)
+            }
+            (TypeDef::Record { fields }, Value::Record(record)) => {
+                let mut out = record.clone();
+                for (id, v) in &mut out {
+                    *v = child(fields.get(id).ok_or(Invalid)?.ty, v)?;
+                }
+                Value::Record(out)
+            }
+            (TypeDef::Array { element }, Value::Array(items)) => Value::Array(
+                items
+                    .iter()
+                    .map(|v| child(*element, v))
+                    .collect::<Result<_, _>>()?,
+            ),
+            (TypeDef::Set { element }, Value::Set(items)) => Value::Set(
+                items
+                    .iter()
+                    .map(|v| child(*element, v))
+                    .collect::<Result<_, _>>()?,
+            ),
+            (
+                TypeDef::Optional { value: inner } | TypeDef::Available { value: inner },
+                Value::Some(v),
+            ) => Value::Some(child(*inner, v)?),
+            (TypeDef::Union { cases }, Value::Union { tag, payload }) => Value::Union {
+                tag: *tag,
+                payload: child(*cases.get(tag).ok_or(Invalid)?, payload)?,
+            },
+            (TypeDef::Map { key, value }, Value::Map(items)) => Value::Map(
+                items
+                    .iter()
+                    .map(|(k, v)| Ok((child(*key, k)?, child(*value, v)?)))
+                    .collect::<Result<_, ReasonClass>>()?,
+            ),
+            (TypeDef::Reference { kind }, Value::Text(text)) => {
+                let text = String::from_utf16(&text.to_utf16()).map_err(|_| NotFound)?;
+                let (entity, target) = match self.resolve(store, &text) {
+                    Resolved::Found { entity, kind, .. } => (entity, kind),
+                    Resolved::NotFound => return Err(NotFound),
+                    Resolved::Unavailable { .. } => return Err(Unavailable),
+                };
+                let id = Id::from_bytes(entity);
+                let Some(Target::Row(key, _, _)) =
+                    self.target(store, id).map_err(|_| Unavailable)?
+                else {
+                    return Err(NotFound);
+                };
+                if key.lineage != plan.header.lineage {
+                    return Err(NotFound);
+                }
+                let row = RowKey {
+                    relation: key.relation,
+                    id,
+                };
+                let row_type = plan.relations.get(&key.relation).ok_or(NotFound)?.row_type;
+                Value::Reference(match (kind, target) {
+                    (RefKind::RowRef { row_type: t }, Kind::Row | Kind::OwnedRow { .. })
+                        if *t == row_type =>
+                    {
+                        Reference::Row(row)
+                    }
+                    (
+                        RefKind::FieldRef { row_type: t, field }
+                        | RefKind::Writable { row_type: t, field },
+                        Kind::Field { path },
+                    ) if *t == row_type && path.last() == Some(field) => Reference::Field {
+                        row,
+                        field: *field,
+                        writable: matches!(kind, RefKind::Writable { .. }),
+                    },
+                    _ => return Err(NotFound),
+                })
+            }
+            _ => return Ok(value.clone()),
+        };
+        Ok(Datum::new(converted, value.label.clone()))
+    }
+}
+
+#[derive(Ord, PartialOrd, Eq, PartialEq, Clone, Copy)]
+enum Source {
+    Relation(u32),
+    View(ViewId, u32),
+    Support(ViewId, u32, RelationId),
+}
+
+type References = BTreeMap<u32, BTreeSet<Identifier>>;
+
+/// Keep only identifier provenance. A field replacement releases its old
+/// references while the same identifier can remain visible in another row.
+#[derive(Default)]
+struct Visible {
+    instance: Option<Identifier>,
+    mounts: BTreeSet<Identifier>,
+    windows: Vec<[u8; 32]>,
+    plans: Published<32>,
+    labels: Published<4>,
+    policy: Option<[u8; 32]>,
+    inputs: BTreeSet<Identifier>,
+    rows: BTreeMap<(Source, Identifier), References>,
+    counts: BTreeMap<Identifier, usize>,
+}
+
+fn references(value: &commonfabric_core_store::schema::Value, ids: &mut BTreeSet<Identifier>) {
+    use commonfabric_core_store::schema::Value;
+    match value {
+        Value::Ref(id) => {
+            ids.insert(*id);
+        }
+        Value::Record(fields) => fields.values().for_each(|v| references(v, ids)),
+        Value::Array(items) => items.iter().flatten().for_each(|v| references(v, ids)),
+        Value::Union(_, Some(v)) => references(v, ids),
+        _ => {}
+    }
+}
+
+/// Keep one nonempty table per subscription. Match the complete exposed
+/// entry, including its identifier, so a change of label cannot be hidden.
+#[derive(Default)]
+struct Published<const KEY: usize>(BTreeSet<[u8; 32]>);
+
+impl<const KEY: usize> Published<KEY> {
+    fn update(&mut self, table: &[u8]) -> Option<Vec<u8>> {
+        use commonfabric_core_protocol::wire::Reader;
+        if table.len() <= 4 {
+            return None;
+        }
+        let mut input = Reader::payload(table);
+        let count = input.count(65_536, KEY + 4).ok()?;
+        let mut latest = BTreeSet::new();
+        let mut unseen = Vec::new();
+        for _ in 0..count {
+            let start = table.len() - input.remaining().len();
+            input.take(KEY).ok()?;
+            let size = input.u32().ok()?;
+            input.take(size as usize).ok()?;
+            let entry = &table[start..table.len() - input.remaining().len()];
+            let digest = sha256(entry);
+            if !latest.insert(digest) {
+                return None;
+            }
+            if !self.0.contains(&digest) {
+                unseen.push(entry);
+            }
+        }
+        input.finish().ok()?;
+        self.0 = latest;
+        if unseen.len() == count {
+            return None;
+        }
+        let mut bytes = (unseen.len() as u32).to_le_bytes().to_vec();
+        for entry in unseen {
+            bytes.extend_from_slice(entry);
+        }
+        Some(bytes)
+    }
+}
+
+impl Visible {
+    fn dictionaries(
+        &mut self,
+        tables: &Dictionaries,
+        windows: &[std::ops::Range<usize>],
+    ) -> Option<Dictionaries> {
+        let identifiers = self.compact(&tables.identifiers, windows);
+        let plans = self.plans.update(&tables.plans);
+        let labels = self.labels.update(&tables.labels);
+        (identifiers.is_some() || plans.is_some() || labels.is_some()).then(|| Dictionaries {
+            identifiers: identifiers.unwrap_or_else(|| tables.identifiers.clone()),
+            plans: plans.unwrap_or_else(|| tables.plans.clone()),
+            labels: labels.unwrap_or_else(|| tables.labels.clone()),
+        })
+    }
+
+    /// Compare complete, already redacted child windows on this connection.
+    /// A reference consumes its prefix so the decoder never duplicates a window.
+    fn compact(&mut self, table: &[u8], ranges: &[std::ops::Range<usize>]) -> Option<Vec<u8>> {
+        let policy = sha256(&table[8..]);
+        if self.policy.replace(policy) == Some(policy) {
+            return Some(Vec::new());
+        }
+        let previous: BTreeMap<_, _> = self
+            .windows
+            .drain(..)
+            .enumerate()
+            .map(|(i, hash)| (hash, i))
+            .collect();
+        let mut encoded = Vec::new();
+        let (mut cursor, mut next) = (0, 0);
+        for range in ranges {
+            let hash = sha256(&table[range.clone()]);
+            self.windows.push(hash);
+            if let Some(&index) = previous.get(&hash)
+                && index >= next
+            {
+                encoded.extend_from_slice(&table[cursor..range.start]);
+                encoded.extend_from_slice(&u32::MAX.to_le_bytes());
+                encoded.extend_from_slice(&(index as u32).to_le_bytes());
+                cursor = range.end;
+                next = index + 1;
+            }
+        }
+        if cursor == 0 {
+            return None;
+        }
+        encoded.extend_from_slice(&table[cursor..]);
+        Some(encoded)
+    }
+
+    fn contains(&self, id: Identifier) -> bool {
+        self.instance == Some(id)
+            || self.inputs.contains(&id)
+            || self.mounts.contains(&id)
+            || self.counts.contains_key(&id)
+    }
+
+    fn remove(&mut self, key: (Source, Identifier)) -> Option<References> {
+        let fields = self.rows.remove(&key)?;
+        for id in std::iter::once(&key.1).chain(fields.values().flatten()) {
+            let count = self.counts.get_mut(id).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(id);
+            }
+        }
+        Some(fields)
+    }
+
+    fn insert(
+        &mut self,
+        key: (Source, Identifier),
+        fields: References,
+        delivered: &mut Vec<Identifier>,
+    ) {
+        for &id in std::iter::once(&key.1).chain(fields.values().flatten()) {
+            *self.counts.entry(id).or_default() += 1;
+            delivered.push(id);
+        }
+        self.rows.insert(key, fields);
+    }
+
+    fn edits(
+        &mut self,
+        input: &mut commonfabric_core_protocol::wire::Reader<'_>,
+        delivered: &mut Vec<Identifier>,
+    ) -> commonfabric_core_protocol::Result<()> {
+        use commonfabric_core_protocol::payload::{Edit, Field, read_edits};
+        for ((view, slot), edits) in read_edits::<Field>(input)? {
+            let source = Source::View(view, slot);
+            for edit in edits {
+                match edit {
+                    Edit::Existence(_) => (),
+                    Edit::Remove(id) => {
+                        self.remove((source, *id.as_bytes()));
+                    }
+                    Edit::Place { id, .. } => {
+                        let key = (source, *id.as_bytes());
+                        if !self.rows.contains_key(&key) {
+                            self.insert(key, Default::default(), delivered);
+                        }
+                    }
+                    Edit::Update {
+                        id,
+                        fields,
+                        support,
+                        label,
+                    } => {
+                        let source = support.map_or(source, |rel| Source::Support(view, slot, rel));
+                        let key = (source, *id.as_bytes());
+                        let mut refs = self.remove(key).unwrap_or_default();
+                        if support.is_some() {
+                            if label.is_none() {
+                                continue;
+                            }
+                            refs.clear();
+                        }
+                        for (column, field) in fields {
+                            refs.remove(&column);
+                            if let Some(field) = field {
+                                let mut ids: BTreeSet<_> = field.references.into_keys().collect();
+                                if let Some(value) = field.value {
+                                    references(&value, &mut ids);
+                                }
+                                if !ids.is_empty() {
+                                    refs.insert(column, ids);
+                                }
+                            }
+                        }
+                        self.insert(key, refs, delivered);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        bytes: &[u8],
+        delta: bool,
+        delivered: &mut Vec<Identifier>,
+    ) -> commonfabric_core_protocol::Result<()> {
+        use commonfabric_core_protocol::{
+            Error,
+            payload::{MAX_ITEMS, optional, stored},
+            wire::Reader,
+        };
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut input = Reader::payload(bytes);
+        for _ in 0..input.count(MAX_ITEMS, 1)? {
+            let tag = if delta { input.byte()? } else { 0 };
+            if tag == 3 {
+                self.edits(&mut input, delivered)?;
+                continue;
+            }
+            let key = (Source::Relation(input.u32()?), input.fixed()?);
+            self.remove(key);
+            if tag == 1 {
+                continue;
+            }
+            if !matches!(tag, 0 | 2) {
+                return Err(Error::Encoding);
+            }
+            input.take(12)?;
+            optional(&mut input, |r| r.u64())?;
+            optional(&mut input, |r| r.u64())?;
+            let mut fields = References::new();
+            for _ in 0..input.count(MAX_ITEMS, 9)? {
+                let column = input.u32()?;
+                input.u32()?;
+                if let Some(value) = optional(&mut input, |r| stored(r, 0))? {
+                    let mut ids = BTreeSet::new();
+                    references(&value, &mut ids);
+                    if !ids.is_empty() {
+                        fields.insert(column, ids);
+                    }
+                }
+            }
+            self.insert(key, fields, delivered);
+        }
+        if !delta && !input.remaining().is_empty() {
+            self.edits(&mut input, delivered)?;
+        }
+        input.finish()
+    }
+}
+
+impl SessionIds {
+    pub(crate) fn target(&mut self, space: Identifier, sub: u32, instance: Identifier) {
+        self.sent(space, instance);
+        if let Some(view) = self.live.get_mut(&(space, sub)) {
+            view.instance = Some(instance);
+        }
+    }
+
+    pub(crate) fn session_inputs(
+        &mut self,
+        space: Identifier,
+        sub: u32,
+        inputs: BTreeSet<Identifier>,
+    ) {
+        if let Some(view) = self.live.get_mut(&(space, sub)) {
+            view.inputs = inputs;
+        }
+    }
+
+    pub(crate) fn end(&mut self, space: Identifier, sub: u32) {
+        self.live.remove(&(space, sub));
+    }
+
+    pub(crate) fn once(&mut self, space: Identifier, first: &crate::protocol::FirstMessage) {
+        use commonfabric_core_abi::resolve::{released_mounts, released_rows};
+        for ids in [
+            released_mounts(&first.dictionaries.identifiers, false),
+            released_rows(&first.rows, false),
+            released_rows(&first.support_rows, false),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for id in ids {
+                self.sent(space, id);
+            }
+        }
+    }
+
+    /// The socket records only deliveries selected for transmission, after
+    /// backpressure has discarded superseded frames.
+    pub(crate) fn delivery(&mut self, space: Identifier, message: &crate::protocol::ServerMessage) {
+        self.batch(space, message, &[]);
+    }
+
+    pub(crate) fn batch(
+        &mut self,
+        space: Identifier,
+        message: &crate::protocol::ServerMessage,
+        policies: &[std::ops::Range<usize>],
+    ) -> Option<Dictionaries> {
+        let mut compact = None;
+        use crate::protocol::{Disposition, Outcome, ServerMessage, Shown, call};
+        use commonfabric_core_abi::resolve::released_mounts;
+        match message {
+            ServerMessage::First(m) => {
+                self.mount(space, MountIdentity::new(m));
+            }
+            ServerMessage::Frame(m) => {
+                let table = &m.dictionaries.identifiers;
+                let mounts = policies
+                    .is_empty()
+                    .then(|| commonfabric_core_abi::resolve::mount_delivery(table, true))
+                    .flatten();
+                let mut delivered = Vec::new();
+                for (index, delta) in m.deltas.iter().enumerate() {
+                    if let Some(view) = self.live.get_mut(&(space, delta.sub_id)) {
+                        if m.deltas.len() == 1
+                            && delta.request_id.is_none()
+                            && let Some(mounts) = &mounts
+                            && mounts.policy.is_some()
+                            && table.get(4..8) == Some(delta.sub_id.to_le_bytes().as_slice())
+                        {
+                            compact = view.dictionaries(&m.dictionaries, &mounts.windows);
+                        } else if !table.is_empty() {
+                            view.policy = None;
+                            view.windows.clear();
+                        }
+                        if let Some(range) = policies.get(index) {
+                            let start = range.start.max(4);
+                            if let Some(policy) = table.get(start..range.end)
+                                && policy.starts_with(&delta.sub_id.to_le_bytes())
+                            {
+                                let mut single = 1u32.to_le_bytes().to_vec();
+                                single.extend(policy);
+                                if let Some(ids) = released_mounts(&single, true) {
+                                    delivered.extend(ids.iter().copied());
+                                    view.mounts = ids.into_iter().collect();
+                                }
+                            }
+                        } else if let Some(mounts) = &mounts {
+                            let ids = &mounts.ids;
+                            delivered.extend(ids.iter().copied());
+                            view.mounts = ids.iter().copied().collect();
+                        }
+                        if view.apply(&delta.delta, true, &mut delivered).is_err() {
+                            for id in
+                                commonfabric_core_abi::resolve::released_rows(&delta.delta, true)
+                                    .unwrap_or_default()
+                            {
+                                view.mounts.insert(id);
+                                delivered.push(id);
+                            }
+                        }
+                    }
+                }
+                for id in delivered {
+                    self.sent(space, id);
+                }
+                for reply in &m.replies {
+                    if let Outcome::Receipt(receipt) = &reply.kind
+                        && let Disposition::Committed { minted, result, .. } = &receipt.disposition
+                    {
+                        for row in minted {
+                            self.sent(space, row.id);
+                        }
+                        if let Shown::Value(call::Value::Ref(id)) = result {
+                            self.sent(space, *id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        compact
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use crate::protocol::{
+        FirstMessage, FrameMessage, Positions, ServerMessage, SubscriptionDelta,
+    };
+
+    #[test]
+    fn a_known_class_is_omitted_only_for_the_same_exposed_bytes() {
+        fn table(entries: &[(u32, u8)]) -> Vec<u8> {
+            let mut bytes = (entries.len() as u32).to_le_bytes().to_vec();
+            for (id, value) in entries {
+                bytes.extend(id.to_le_bytes());
+                bytes.extend(1u32.to_le_bytes());
+                bytes.push(*value);
+            }
+            bytes
+        }
+        let mut published = Published::<4>::default();
+        let first = table(&[(1, 7), (2, 8)]);
+        assert_eq!(published.update(&first), None);
+        assert_eq!(published.update(&first), Some(table(&[])));
+        assert_eq!(
+            published.update(&table(&[(1, 7), (2, 9), (3, 8)])),
+            Some(table(&[(2, 9), (3, 8)]))
+        );
+    }
+
+    #[test]
+    fn equal_position_reconnect_requires_a_full_policy_before_window_reuse() {
+        let space = [7; 32];
+        let mut ids = SessionIds::default();
+        let mut table = vec![0; 46];
+        let ranges = [10..26, 26..42];
+        let mut view = Visible::default();
+        view.compact(&table, &ranges);
+        ids.live.insert((space, 1), view);
+        // The new checked head changes one child without advancing either cursor.
+        table[26] = 1;
+        let mut view = Visible::default();
+        view.compact(&table, &ranges);
+        ids.resume(
+            space,
+            MountIdentity {
+                sub_id: 1,
+                target: None,
+                view,
+                delivered: vec![],
+            },
+        );
+        let live = ids.live.get_mut(&(space, 1)).unwrap();
+        table[10] = 2;
+        assert_eq!(live.compact(&table, &ranges), None);
+        assert_eq!(live.compact(&table, &ranges), Some(vec![]));
+    }
+
+    #[test]
+    fn only_identical_released_policies_are_omitted() {
+        let mut visible = Visible::default();
+        let mut table = vec![0; 46];
+        let ranges = [10..26, 26..42];
+        table[26] = 1;
+        assert!(visible.compact(&table, &ranges).is_none());
+        assert_eq!(visible.compact(&table, &ranges), Some(vec![]));
+        // Change the role prefix and slot extension while keeping the windows.
+        for offset in [9, 44] {
+            table[offset] += 1;
+            let patch = visible.compact(&table, &ranges).unwrap();
+            assert_eq!(&patch[..10], &table[..10]);
+            assert_eq!(&patch[26..], &table[42..]);
+        }
+        table[10] = 2;
+        table[26] = 0;
+        let patch = visible.compact(&table, &ranges).unwrap();
+        assert_eq!(&patch[..26], &table[..26]);
+        assert_eq!(&patch[26..30], &u32::MAX.to_le_bytes());
+        assert_eq!(&patch[30..34], &0u32.to_le_bytes());
+        assert!(Visible::default().compact(&table, &ranges).is_none());
+    }
+
+    #[test]
+    fn session_draft_survives_history_pressure_only_while_its_binding_is_live() {
+        use crate::protocol::ClientMessage;
+        use commonfabric_core_exec::client::{Event, session_key};
+        let space = [1; 32];
+        let instance = [2; 32];
+        let key = session_key(instance, RelationId(3), 4);
+        let input = *key.id.as_bytes();
+        let mut ids = SessionIds::default();
+        let event = Event {
+            subscription: 1,
+            id: vec![5; 32],
+            space: space.to_vec(),
+            instance: instance.to_vec(),
+            plan: PlanHash([6; 32]),
+            handler: HandlerId(1),
+            target: None,
+            causes: Default::default(),
+            session_values: [(
+                (key, FieldId(1)),
+                Datum::new(Value::Text("draft".into()), LabelDictionary::new().public()),
+            )]
+            .into(),
+            created_at: 0.,
+            owning_row: None,
+            arguments: Default::default(),
+            dependencies: vec![],
+        };
+        let ClientMessage::Event(draft) =
+            ClientMessage::decode(&Core::encode_event(&event).unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        for sub_id in [1, 2] {
+            ids.delivery(
+                space,
+                &ServerMessage::First(FirstMessage {
+                    seq: 1,
+                    sub_id,
+                    request_id: sub_id,
+                    positions: Default::default(),
+                    dictionaries: Default::default(),
+                    rows: vec![],
+                    support_rows: vec![],
+                    changes: None,
+                }),
+            );
+            ids.target(space, sub_id, instance);
+            ids.session_inputs(space, sub_id, [input].into());
+        }
+        assert!(ids.permits(&draft));
+        for n in 0..=65_536u32 {
+            let mut other = [4; 32];
+            other[..4].copy_from_slice(&n.to_le_bytes());
+            ids.sent(space, other);
+        }
+        assert!(ids.permits(&draft));
+        ids.session_inputs(space, 2, BTreeSet::new());
+        assert!(ids.permits(&draft));
+        ids.end(space, 1);
+        assert!(ids.contains(space, instance));
+        assert!(!ids.contains(space, input));
+        assert!(!ids.permits(&draft));
+    }
+
+    #[test]
+    fn visible_targets_survive_history_pressure_until_the_last_subscription_releases_them() {
+        let space = [1; 32];
+        let id = [2; 32];
+        let instance = [3; 32];
+        let mut ids = SessionIds::default();
+        let positions = Positions {
+            space: 1,
+            user: None,
+        };
+        let mut rows = 1u32.to_le_bytes().to_vec();
+        rows.extend(1u32.to_le_bytes());
+        rows.extend(id);
+        rows.extend([0; 18]);
+        for sub_id in [1, 2] {
+            ids.delivery(
+                space,
+                &ServerMessage::First(FirstMessage {
+                    seq: 1,
+                    sub_id,
+                    request_id: sub_id,
+                    positions,
+                    dictionaries: Default::default(),
+                    rows: rows.clone(),
+                    support_rows: vec![],
+                    changes: None,
+                }),
+            );
+            ids.target(space, sub_id, instance);
+        }
+        for n in 0..=65_536u32 {
+            let mut other = [4; 32];
+            other[..4].copy_from_slice(&n.to_le_bytes());
+            ids.sent(space, other);
+        }
+        let event = EventMessage {
+            client_event_id: vec![5; 32],
+            space: space.to_vec(),
+            instance: instance.to_vec(),
+            plan: None,
+            handler: 1,
+            created_at_ms: 0.,
+            owning_row: Some(id.to_vec()),
+            arguments: vec![],
+            session_values: vec![0; 4],
+            dependencies: vec![],
+            evidence: None,
+        };
+        assert!(ids.permits(&event));
+        let mut delta = 1u32.to_le_bytes().to_vec();
+        delta.push(1);
+        delta.extend(1u32.to_le_bytes());
+        delta.extend(id);
+        ids.delivery(
+            space,
+            &ServerMessage::Frame(FrameMessage {
+                seq: 2,
+                deltas: vec![SubscriptionDelta {
+                    sub_id: 1,
+                    request_id: None,
+                    positions,
+                    delta,
+                }],
+                ..Default::default()
+            }),
+        );
+        assert!(ids.permits(&event));
+        ids.end(space, 2);
+        assert!(!ids.contains(space, id));
+        assert!(ids.contains(space, instance));
+        ids.end(space, 1);
+        assert!(!ids.contains(space, instance));
+    }
+
+    #[test]
+    fn recently_delivered_targets_remain_permitted_after_unsubscribe() {
+        let space = [1; 32];
+        let instance = [3; 32];
+        let mut ids = SessionIds::default();
+        ids.delivery(
+            space,
+            &ServerMessage::First(FirstMessage {
+                seq: 1,
+                sub_id: 1,
+                request_id: 1,
+                positions: Positions {
+                    space: 1,
+                    user: None,
+                },
+                dictionaries: Default::default(),
+                rows: vec![],
+                support_rows: vec![],
+                changes: None,
+            }),
+        );
+        ids.target(space, 1, instance);
+        ids.end(space, 1);
+        assert!(ids.contains(space, instance));
+    }
+}

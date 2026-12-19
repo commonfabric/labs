@@ -1,0 +1,1148 @@
+//! Conditions under which a request cannot omit stored rows.
+
+use super::*;
+use crate::exec_core::{empty, fixture::*};
+use commonfabric_core_kernel::{Atom, make_principal};
+use commonfabric_core_store::{
+    binding::{Reader, Store},
+    schema::Index,
+};
+
+fn lock() -> String {
+    PlanLock::new("01".repeat(32)).unwrap().to_json().unwrap()
+}
+
+fn verb(plan: &ExecutablePlan) -> Option<Named> {
+    handler(plan, HANDLER, Default::default())
+}
+
+#[test]
+fn a_local_template_has_a_bounded_read_set() {
+    let mut plan = fixture();
+    assert!(view(&plan, VIEW, &[], None, &Default::default()).is_some());
+    plan.views.get_mut(&VIEW).unwrap().template = None;
+    assert!(view(&plan, VIEW, &[], None, &Default::default()).is_some());
+}
+
+#[test]
+fn a_dynamic_member_cannot_supply_a_static_read_set() {
+    let mut plan = fixture();
+    plan.templates.get_mut(&TemplateId(0)).unwrap().root = TemplateNode::MemberView {
+        member: HoleId(0),
+        interface: InterfaceId(0),
+        view: VIEW,
+    };
+    assert!(view(&plan, VIEW, &[], None, &Default::default()).is_none());
+    plan.interface.reviewed_writers.insert(HANDLER);
+    assert!(verb(&plan).is_none());
+}
+
+#[test]
+fn a_session_field_needs_a_join_before_windowing() {
+    let mut plan = fixture();
+    assert!(local_fields(&plan, REL));
+    assert!(session_independent(&plan));
+    plan.interface.field_scopes.insert(
+        FieldUse {
+            relation: REL,
+            field: KEY,
+        },
+        Scope::PerSession,
+    );
+    assert!(!local_fields(&plan, REL));
+    assert!(!session_independent(&plan));
+}
+
+fn importing_plan() -> ExecutablePlan {
+    let mut plan = fixture();
+    plan.interface.requires.insert(
+        InterfaceId(0),
+        MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        },
+    );
+    plan
+}
+
+#[test]
+fn an_import_preserves_the_consumers_declared_read_set() {
+    assert_eq!(
+        verb(&importing_plan()).unwrap().relations,
+        verb(&fixture()).unwrap().relations
+    );
+}
+
+#[test]
+fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
+    let mut plan = importing_plan();
+    let read = |plan: &ExecutablePlan, configured| {
+        scanned(
+            plan,
+            Some(lock().as_bytes()),
+            Default::default(),
+            configured,
+        )
+        .unwrap()
+    };
+    assert!(!read(&plan, false).contains(&REL));
+    let value = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::Instance {
+            interface: InterfaceId(0),
+        },
+    });
+    let optional = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value });
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .ty
+        .ty = optional;
+    assert!(read(&plan, false).contains(&REL));
+    assert!(!read(&plan, true).contains(&REL));
+}
+
+#[test]
+fn a_sent_event_can_read_other_relations() {
+    let mut plan = fixture();
+    plan.handlers
+        .get_mut(&HANDLER)
+        .unwrap()
+        .effects
+        .sends
+        .insert(EventTarget::Handler { handler: HANDLER });
+    assert!(verb(&plan).is_none());
+}
+
+#[test]
+fn creating_an_instance_can_read_other_relations() {
+    let mut plan = fixture();
+    plan.handlers
+        .get_mut(&HANDLER)
+        .unwrap()
+        .effects
+        .creates_instances
+        .insert(SubPlanUseId(0));
+    assert!(verb(&plan).is_none());
+}
+
+#[test]
+fn a_reviewed_writer_needs_the_mounted_template() {
+    let mut plan = fixture();
+    plan.interface.reviewed_writers.insert(HANDLER);
+    let named = verb(&plan).unwrap();
+    assert!(named.relations.contains(&REL));
+    assert!(!named.appends.contains(&REL));
+    plan.views.get_mut(&VIEW).unwrap().template = None;
+    assert!(verb(&plan).is_none());
+}
+
+#[test]
+fn a_missing_effect_query_prevents_a_selective_load() {
+    let mut plan = fixture();
+    plan.handlers
+        .get_mut(&HANDLER)
+        .unwrap()
+        .effects
+        .reads
+        .queries
+        .insert(QueryId(1));
+    assert!(verb(&plan).is_none());
+}
+
+#[test]
+fn an_unresolved_row_reference_prevents_a_selective_load() {
+    let mut plan = fixture();
+    plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = REF;
+    assert!(verb(&plan).unwrap().relations.contains(&REL));
+    plan.relations.clear();
+    assert!(verb(&plan).is_none());
+}
+
+#[test]
+fn a_missing_lock_cannot_identify_the_singletons() {
+    assert!(scanned(&fixture(), None, Default::default(), false).is_none());
+}
+
+#[test]
+fn an_invalid_lock_cannot_identify_the_singletons() {
+    for bad in [&b"{}"[..], &[255]] {
+        assert!(scanned(&fixture(), Some(bad), Default::default(), false).is_none());
+    }
+}
+
+fn members(source: CollectionSource) {
+    let mut plan = fixture();
+    plan.views
+        .get_mut(&VIEW)
+        .unwrap()
+        .inputs
+        .insert(ViewInput::Members {
+            collection: source,
+            interface: InterfaceId(0),
+        });
+    assert!(view(&plan, VIEW, &[], None, &Default::default()).is_none());
+    // An unrelated direct append can still use the occurrence index.
+    assert!(loaded(&plan, Some(lock().as_bytes()), verb(&plan).unwrap(), None).is_some());
+}
+
+#[test]
+fn bound_members_can_reach_unlisted_rows() {
+    members(CollectionSource::Binding { input: InputId(0) });
+}
+
+#[test]
+fn members_in_a_field_can_reach_unlisted_rows() {
+    members(CollectionSource::Field {
+        field: FieldUse {
+            relation: REL,
+            field: KEY,
+        },
+    });
+}
+
+fn interface(source: CollectionSource) {
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().source = RelationSource::Interface {
+        collection: source,
+        interface: InterfaceId(0),
+        fields: Default::default(),
+    };
+    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false).is_none());
+}
+
+#[test]
+fn a_bound_interface_has_no_local_source() {
+    interface(CollectionSource::Binding { input: InputId(0) });
+}
+
+#[test]
+fn an_interface_in_a_field_has_no_local_source() {
+    interface(CollectionSource::Field {
+        field: FieldUse {
+            relation: REL,
+            field: KEY,
+        },
+    });
+}
+
+#[test]
+fn a_missing_interface_query_has_no_source_summary() {
+    interface(CollectionSource::Query { query: QueryId(42) });
+}
+
+#[test]
+fn a_borrowed_collection_always_loads_its_rows() {
+    let plan = fixture();
+    let load = loaded(&plan, Some(lock().as_bytes()), verb(&plan).unwrap(), None).unwrap();
+    assert!(load.appends.contains(&REL));
+    assert!(!load.scan(REL, false));
+    assert!(load.scan(REL, true));
+}
+
+#[test]
+fn an_argument_target_overrides_an_append() {
+    let plan = fixture();
+    let names = handler(&plan, HANDLER, [REL].into()).unwrap();
+    let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
+    assert!(load.scan(REL, false));
+    assert!(load.appends.is_empty());
+}
+
+fn window() -> SortedWindow {
+    SortedWindow {
+        first: None,
+        relation: REL,
+        index: Index::Declared(1),
+        rows: Some(1),
+        equality: None,
+        sorted: true,
+    }
+}
+
+#[test]
+fn a_second_use_of_a_window_relation_requires_all_rows() {
+    let plan = fixture();
+    let names = Named {
+        posting_query: None,
+        seeks: Default::default(),
+        relations: [REL].into(),
+        windows: [(REL, window())].into(),
+        search: None,
+        appends: Default::default(),
+    };
+    let mut lock = PlanLock::new("01".repeat(32)).unwrap();
+    lock.relations.active.insert("root/PerSpace".into(), REL.0);
+    lock.fields.entry(REL.0).or_default();
+    let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), names, None).unwrap();
+    assert!(load.windows.is_empty());
+    assert!(load.scanned.contains(&REL));
+}
+
+fn seek(number: f64, private: bool, skipped: u8) -> Option<Vec<Row>> {
+    let mut plan = fixture();
+    plan.types[INT.0 as usize] = TypeDef::Number;
+    plan.relations.get_mut(&REL).unwrap().indexes.insert(
+        SearchIndexId(1),
+        IndexDef::Ordered {
+            keys: vec![OrderKey {
+                column: OrderColumn::Field { field: KEY },
+                direction: Direction::Ascending,
+            }],
+        },
+    );
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: REL,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let class = labels
+        .write(&mut store, |tx| {
+            let public = tx.intern_class(Label::default())?;
+            if private {
+                tx.intern_class(Label {
+                    confidentiality: vec![vec![Atom::User("other".into())]],
+                    ..Default::default()
+                })
+            } else {
+                Ok(public)
+            }
+        })
+        .unwrap();
+    let indexes = store.indexes(key).unwrap();
+    store
+        .write(|write| {
+            for i in 0..=skipped {
+                let mut row = empty([i + 1; 32], [u8::from(i == skipped); 32], 0, &indexes);
+                row.fields
+                    .insert(KEY.0, Value::Number(Number::new(number).bits()));
+                row.visibility.insert(window().index, class);
+                write.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    store
+        .read(|s| {
+            let viewer = Viewer {
+                store: &labels,
+                clearance: &clearance,
+                has_read_grant: false,
+                grant: None,
+                admits: &|_| true,
+                delegated: &|_| false,
+            };
+            window_rows(s, &viewer, key, &window(), 42, &[1; 32], &[])
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_readable_window_skips_a_few_foreign_rows() {
+    assert_eq!(seek(1.0, false, 2).unwrap()[0].id, [3; 32]);
+}
+#[test]
+fn a_withheld_index_class_requires_a_scan() {
+    assert!(seek(1.0, true, 0).is_none());
+}
+#[test]
+fn a_nan_sort_key_requires_a_scan() {
+    assert!(seek(f64::NAN, false, 0).is_none());
+}
+#[test]
+fn foreign_rows_do_not_exhaust_the_window() {
+    assert_eq!(seek(1.0, false, 70).unwrap()[0].id, [71; 32]);
+}
+
+#[test]
+fn an_offline_execution_loads_the_complete_projection() {
+    assert!(direct(None::<()>, Some(()), false, false).is_none());
+}
+
+#[test]
+fn an_internal_event_has_no_peer_summary() {
+    assert!(direct(Some(()), None::<()>, false, false).is_none());
+}
+
+#[test]
+fn a_branch_needs_the_branch_projection() {
+    assert!(direct(Some(()), Some(()), true, false).is_none());
+}
+
+#[test]
+fn a_queue_request_reads_the_selected_request_row() {
+    assert!(direct(Some(()), Some(()), false, true).is_none());
+}
+
+#[test]
+fn configured_bindings_override_an_indexed_read() {
+    let plan = fixture();
+    let mut names = verb(&plan).unwrap();
+    names.windows.insert(REL, window());
+    let load = loaded(&plan, None, names, Some(&[[0, REL.0, KEY.0]])).unwrap();
+    assert!(load.windows.is_empty());
+    assert!(load.scanned.contains(&REL));
+}
+
+#[test]
+fn a_grant_needs_the_second_row_check() {
+    assert!(!bounded(true, || true));
+}
+
+#[test]
+fn one_inadmissible_class_requires_all_rows() {
+    assert!(!bounded(false, || false));
+}
+
+#[test]
+fn a_direct_local_verb_is_bounded() {
+    assert!(direct(Some(()), Some(()), false, false).is_some() && bounded(false, || true));
+}
+
+#[test]
+fn an_unresolved_class_requires_all_rows() {
+    assert!(!admits_class(1, None, |_| true));
+}
+
+#[test]
+fn an_exchange_needs_the_per_row_check() {
+    use commonfabric_core_kernel::{ExchangeUnit, FactoredLabel};
+    let unit = ExchangeUnit::new(vec![vec![Atom::User("reader".into())]], vec![], vec![]).unwrap();
+    let label = FactoredLabel::new(Label::default(), vec![unit]).unwrap();
+    assert!(!admits_class(1, Some(&label), |_| true));
+}
+
+#[test]
+fn a_nonpublic_class_zero_requires_all_rows() {
+    use commonfabric_core_kernel::FactoredLabel;
+    let label = FactoredLabel::new(
+        Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        },
+        vec![],
+    )
+    .unwrap();
+    assert!(admits_class(1, Some(&label), |_| true));
+    assert!(!admits_class(0, Some(&label), |_| true));
+}
+
+#[test]
+fn a_peer_who_cannot_admit_a_label_needs_the_complete_load() {
+    assert!(!admits_class(1, Some(&Default::default()), |_| false));
+}
+
+#[test]
+fn a_missing_view_has_no_relation_summary() {
+    assert!(view(&fixture(), ViewId(42), &[], None, &Default::default()).is_none());
+}
+
+#[test]
+fn a_missing_handler_has_no_effect_summary() {
+    assert!(handler(&fixture(), HandlerId(42), Default::default()).is_none());
+}
+
+#[test]
+fn a_missing_relation_has_no_source_summary() {
+    assert!(
+        scanned(
+            &fixture(),
+            Some(lock().as_bytes()),
+            [RelationId(42)].into(),
+            false
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn a_missing_argument_type_has_no_known_reference_targets() {
+    let mut plan = fixture();
+    plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = TypeId(1000);
+    assert!(verb(&plan).is_none());
+}
+
+fn ordered_fixture() -> (Store, RelationKey, LabelStore) {
+    install_ordered(Store::open_in_memory().unwrap())
+}
+
+fn install_ordered(mut store: Store) -> (Store, RelationKey, LabelStore) {
+    let mut plan = fixture();
+    plan.types[INT.0 as usize] = TypeDef::Number;
+    plan.types[ROW.0 as usize] = plan.types[GROUP.0 as usize].clone();
+    let def = plan.relations.get_mut(&REL).unwrap();
+    def.fields.insert(COUNT, def.fields[&KEY].clone());
+    let mut keys = commonfabric_core_verify::sorted_window_key(COUNT, Direction::Descending);
+    def.indexes
+        .insert(SearchIndexId(2), IndexDef::Ordered { keys: keys.clone() });
+    keys.insert(
+        0,
+        OrderKey {
+            column: OrderColumn::Field { field: KEY },
+            direction: Direction::Ascending,
+        },
+    );
+    def.indexes
+        .insert(SearchIndexId(1), IndexDef::Ordered { keys });
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: REL,
+    };
+    store.install_plan(&plan).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    labels
+        .write(&mut store, |tx| {
+            tx.intern_class(Label::default())?;
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    (store, key, labels)
+}
+
+fn ordered_row(indexes: &[Index], n: u64, rank: f64) -> Row {
+    let mut id = [0; 32];
+    id[..8].copy_from_slice(&n.to_be_bytes());
+    let mut row = empty(id, [1; 32], 0, indexes);
+    row.occurrence = Some(n.to_be_bytes().to_vec());
+    row.fields.insert(KEY.0, Value::number(1.));
+    row.fields.insert(COUNT.0, Value::number(rank));
+    row
+}
+
+fn page(store: &Store, key: RelationKey, viewer: &Viewer<'_>, count: u32) -> Option<Vec<Row>> {
+    reader_page(&mut store.reader().unwrap(), key, viewer, count)
+}
+
+fn reader_page(
+    reader: &mut Reader,
+    key: RelationKey,
+    viewer: &Viewer<'_>,
+    count: u32,
+) -> Option<Vec<Row>> {
+    let window = SortedWindow {
+        rows: Some(count),
+        equality: Some((KEY, Bound::Value(Value::number(1.)))),
+        ..window()
+    };
+    reader
+        .read(|s| {
+            window_rows(
+                s,
+                viewer,
+                key,
+                &window,
+                42,
+                &[1; 32],
+                &[Some(Value::number(1.))],
+            )
+        })
+        .unwrap()
+}
+
+#[test]
+fn t_view_26_expiry_in_the_current_second_and_ties_in_input_order() {
+    let (mut store, key, labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    store
+        .write(|w| {
+            for (id, expiry) in [(1, 41), (2, 42), (3, 43), (4, 44)] {
+                let mut row = ordered_row(&indexes, id, 8.);
+                row.expiry = Some(commonfabric_core_store::TimestampSecs(expiry));
+                row.occurrence = Some((5 - id).to_be_bytes().to_vec());
+                w.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let viewer = Viewer {
+        store: &labels,
+        clearance: &clearance,
+        has_read_grant: false,
+        grant: None,
+        admits: &|_| true,
+        delegated: &|_| false,
+    };
+    let found = page(&store, key, &viewer, 3).unwrap();
+    assert_eq!(found.iter().map(|r| r.id[7]).collect::<Vec<_>>(), [4, 3, 2]);
+    store
+        .write(|w| w.upsert(key, &ordered_row(&indexes, 5, f64::NAN)))
+        .unwrap();
+    // A NaN requires the comparator over the complete equal range.
+    assert_eq!(page(&store, key, &viewer, 2).unwrap().len(), 4);
+}
+
+#[test]
+fn t_view_26_clearance_and_read_bound_both_apply_to_each_index_class() {
+    let (mut store, key, labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    store
+        .write(|w| {
+            w.upsert(key, &ordered_row(&indexes, 1, 1.))?;
+            let mut secret = ordered_row(&indexes, 2, 2.);
+            secret.field_labels.insert(COUNT.0, 1);
+            secret.visibility.insert(window().index, 1);
+            w.upsert(key, &secret)
+        })
+        .unwrap();
+    let public = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let reader = Clearance::new(
+        &make_principal(42, &[Atom::User("reader".into())]),
+        &[],
+        labels.position(),
+    );
+    let mut viewer = Viewer {
+        store: &labels,
+        clearance: &public,
+        has_read_grant: false,
+        grant: None,
+        admits: &|_| true,
+        delegated: &|_| false,
+    };
+    let mut connection = store.reader().unwrap();
+    connection.take_work();
+    assert!(reader_page(&mut connection, key, &viewer, 2).is_none());
+    assert_eq!(connection.take_work().rows_decoded, 0);
+    viewer.has_read_grant = true;
+    viewer.grant = Some(reader.clone());
+    assert!(viewer.admits_projection_class(0));
+    assert!(!viewer.admits_projection_class(1));
+    assert!(page(&store, key, &viewer, 2).is_none());
+    viewer.delegated = &|_| true;
+    assert!(viewer.admits_projection_class(1));
+    assert_eq!(page(&store, key, &viewer, 2).unwrap().len(), 2);
+    viewer.clearance = &reader;
+    viewer.admits = &|label| label.confidentiality.is_empty();
+    assert!(!viewer.admits_projection_class(1));
+    assert!(page(&store, key, &viewer, 2).is_none());
+    viewer.admits = &|_| true;
+    assert_eq!(page(&store, key, &viewer, 2).unwrap().len(), 2);
+}
+
+// T-STORE-9 and T-VIEW-5 use the binding's independent SQLite counters.
+#[test]
+fn t_view_5_first_repeated_after_write_and_new_viewer_read_only_the_window() {
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path().join("windows.sqlite")).unwrap();
+    check_work(store, &[100, 1_000, 10_000]);
+}
+
+#[test]
+#[ignore = "large-store scale run"]
+fn t_store_9_million_row_window() {
+    check_work(
+        Store::open_in_memory().unwrap(),
+        &[100, 1_000, 10_000, 100_000, 215_000, 1_000_000],
+    );
+}
+
+fn check_work(store: Store, sizes: &[u64]) {
+    let (mut store, key, labels) = install_ordered(store);
+    let indexes = store.indexes(key).unwrap();
+    let mut start = 0;
+    for &size in sizes {
+        if size == 1_000 {
+            // The small window uses all 100 rows. From 1,000 on exactly
+            // one row in ten holds the requested key (T-VIEW-26).
+            start = 0;
+        }
+        for first in (start..size).step_by(256) {
+            store
+                .write(|w| {
+                    for n in first..size.min(first + 256) {
+                        let mut row = ordered_row(&indexes, n, n as f64);
+                        if size > 100 && n % 10 != 0 {
+                            row.fields.insert(KEY.0, Value::number(2.));
+                        }
+                        w.upsert(key, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        start = size;
+        let check = |reader: &mut Reader, actor: &str, rank: f64, phase: &str| {
+            let clearance = Clearance::new(
+                &make_principal(42, &[Atom::User(actor.into())]),
+                &[],
+                labels.position(),
+            );
+            let viewer = Viewer {
+                store: &labels,
+                clearance: &clearance,
+                has_read_grant: false,
+                grant: None,
+                admits: &|_| true,
+                delegated: &|_| false,
+            };
+            reader.take_work();
+            let found = reader_page(reader, key, &viewer, 50).unwrap();
+            let work = reader.take_work();
+            eprintln!("{size} {phase} {work:?}");
+            assert_eq!(found.len(), 50);
+            assert_eq!(found[0].fields[&COUNT.0], Value::number(rank));
+            assert_eq!(work.rows_decoded, 50, "{size} {work:?}");
+            assert!(
+                work.rows_read <= 54 && work.pages_read <= 110 && work.read_steps < 6000,
+                "{size} {work:?}"
+            );
+            assert_eq!(work.read_sorts, 0);
+        };
+        let mut reader = store.reader().unwrap();
+        reader.read(|_| Ok(())).unwrap();
+        let top = if size == 100 { 99 } else { size - 10 };
+        check(&mut reader, "reader", top as f64, "first");
+        check(&mut reader, "reader", top as f64, "repeat");
+        store
+            .write(|w| w.upsert(key, &ordered_row(&indexes, 0, size as f64)))
+            .unwrap();
+        check(&mut reader, "reader", size as f64, "after_write");
+        let mut fresh = store.reader().unwrap();
+        fresh.read(|_| Ok(())).unwrap();
+        check(&mut fresh, "other", size as f64, "new_viewer");
+    }
+}
+
+#[test]
+fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
+    let (mut store, key, labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    store
+        .write(|w| {
+            for n in 1..=200 {
+                let mut row = ordered_row(&indexes, n, n as f64);
+                if n % 2 == 0 {
+                    row.labels.existence = 1;
+                    for class in row.visibility.values_mut() {
+                        *class = 1;
+                    }
+                }
+                if n == 198 || n == 197 {
+                    row.owner = [2; 32];
+                }
+                if n == 196 {
+                    row.expiry = Some(commonfabric_core_store::TimestampSecs(41));
+                }
+                w.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let reader = Clearance::new(
+        &make_principal(42, &[Atom::User("reader".into())]),
+        &[],
+        labels.position(),
+    );
+    let viewer = Viewer {
+        store: &labels,
+        clearance: &reader,
+        has_read_grant: false,
+        grant: None,
+        admits: &|_| true,
+        delegated: &|_| false,
+    };
+    let mut connection = store.reader().unwrap();
+    connection.take_work();
+    let mut candidates = reader_page(&mut connection, key, &viewer, 50).unwrap();
+    assert_eq!(connection.take_work().rows_decoded, 51);
+    candidates.sort_by_key(|r| std::cmp::Reverse(r.id));
+    let expected = (148..=200)
+        .rev()
+        .filter(|n| ![196, 197, 198].contains(n))
+        .collect::<Vec<u8>>();
+    assert_eq!(
+        candidates
+            .iter()
+            .take(50)
+            .map(|r| r.id[7])
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+/// The lock names a presence relation by its storage, and not by the scope
+/// it shares with session fields (LANG-28).
+#[test]
+fn t_lang_28_a_presence_field_is_bound_to_its_input() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+
+    let source = r#"
+        import {handler,pattern,present,type Presence,type PatternState,UI} from "@commonfabric/pattern-language";
+        interface State { pointer:Presence<number> }
+        const move=handler<void,State>((_,s)=>{s.pointer=3;});
+        export const Board=pattern((s:PatternState<State>)=>({
+            [UI]:<div><button onClick={move(s)}>move</button>{present(s.pointer).map(e=><span>{e.value}</span>)}</div>
+        }));
+    "#;
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let (plan, _) =
+        commonfabric_core_ir::plan::decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let mut policy = commonfabric_core_exec::client::BrowserPolicy::default();
+    crate::directory::application::bind_locked_inputs(
+        &plan,
+        &compiled.updated_lock,
+        &mut policy,
+        &Default::default(),
+        &mut vec![],
+        &commonfabric_core_kernel::LabelDictionary::new().public(),
+    )
+    .unwrap();
+    assert!(!plan.inputs.is_empty());
+    let unbound = plan
+        .inputs
+        .keys()
+        .filter(|input| !policy.inputs.contains_key(input))
+        .collect::<Vec<_>>();
+    assert!(unbound.is_empty(), "inputs with no field: {unbound:?}");
+}
+
+#[test]
+fn t_view_26_first_rows_complete_ties_and_replace_winners() {
+    let (mut store, key, _labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    let query = SortedWindow {
+        index: Index::Declared(2),
+        first: Some(commonfabric_core_exec::eval::indexed::groups::FirstRows {
+            grouped: Index::Declared(1),
+            demand: Default::default(),
+        }),
+        ..window()
+    };
+    let read = |store: &Store| {
+        store
+            .reader()
+            .unwrap()
+            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id[7])
+            .collect::<Vec<_>>()
+    };
+    assert!(read(&store).is_empty());
+    let put = |store: &mut Store, id, group, rank, class| {
+        let mut row = ordered_row(&indexes, id, rank);
+        row.fields.insert(KEY.0, Value::number(group));
+        for c in row.visibility.values_mut() {
+            *c = class;
+        }
+        row.labels.existence = class;
+        store.write(|w| w.upsert(key, &row)).unwrap();
+    };
+    put(&mut store, 1, 1., 1., 0);
+    put(&mut store, 2, 2., 5., 1);
+    put(&mut store, 3, 1., 5., 0);
+    assert_eq!(read(&store), [3]);
+    put(&mut store, 4, 2., 8., 0);
+    assert_eq!(read(&store), [4]);
+}
+
+#[test]
+fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
+    let (mut store, key, _labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    store
+        .write(|w| {
+            for n in 1..=10_050 {
+                let mut row = ordered_row(&indexes, n, n as f64);
+                row.fields.insert(KEY.0, Value::number(n.min(51) as f64));
+                w.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let query = SortedWindow {
+        rows: Some(50),
+        index: Index::Declared(2),
+        first: Some(commonfabric_core_exec::eval::indexed::groups::FirstRows {
+            grouped: Index::Declared(1),
+            demand: Default::default(),
+        }),
+        ..window()
+    };
+    let mut connection = store.reader().unwrap();
+    connection.take_work();
+    for turn in 0..2 {
+        let rows = connection
+            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 50);
+        assert_eq!(&rows[0].id[..8], &10050u64.to_be_bytes());
+        assert_eq!(rows[1].id[7], 50);
+        assert_eq!(rows[49].id[7], 2);
+        let work = connection.take_work();
+        assert_eq!(work.rows_decoded, 50);
+        assert_eq!(work.combined_builds, u64::from(turn == 0));
+        if turn == 1 {
+            assert!(work.rows_read < 100, "{work:?}");
+        }
+    }
+    let mut replacement = ordered_row(&indexes, 1, 20_000.);
+    replacement.fields.insert(KEY.0, Value::number(1.));
+    store.write(|w| w.upsert(key, &replacement)).unwrap();
+    let rows = connection
+        .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows[0].id, replacement.id);
+    assert_eq!(&rows[1].id[..8], &10050u64.to_be_bytes());
+}
+
+#[test]
+fn an_oversized_group_fallback_is_discarded_after_serving_the_page() {
+    let (mut store, key, _labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    store
+        .write(|w| {
+            for n in 1..=1024 {
+                let mut row = ordered_row(&indexes, n, n as f64);
+                // The highest ranks share one group and exhaust the bounded walk.
+                row.fields.insert(KEY.0, Value::number(n.min(512) as f64));
+                w.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let query = SortedWindow {
+        rows: Some(2),
+        index: Index::Declared(2),
+        first: Some(commonfabric_core_exec::eval::indexed::groups::FirstRows {
+            grouped: Index::Declared(1),
+            demand: Default::default(),
+        }),
+        ..window()
+    };
+    let mut connection = store.reader().unwrap();
+    connection.take_work();
+    for _ in 0..2 {
+        let rows = connection
+            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(&rows[0].id[..8], &1024u64.to_be_bytes());
+        assert_eq!(&rows[1].id[..8], &511u64.to_be_bytes());
+        assert_eq!(connection.take_work().combined_builds, 1);
+    }
+}
+
+#[test]
+fn t_view_26_first_rows_of_two_readable_classes_out_of_three() {
+    use commonfabric_core_store::binding::groups::Groups;
+    let (mut store, key, _labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    let grouped = Index::Declared(1);
+    let ordered = Index::Declared(2);
+    store
+        .write(|w| {
+            for (id, g, class) in [(1, 1., 0), (2, 1., 1), (3, 2., 0), (4, 1., 2), (5, 3., 2)] {
+                let mut row = ordered_row(&indexes, id, id as f64);
+                row.fields.insert(KEY.0, Value::number(g));
+                row.visibility.insert(grouped, class);
+                row.field_labels.insert(KEY.0, class);
+                w.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let first = commonfabric_core_exec::eval::indexed::groups::FirstRows {
+        grouped,
+        demand: Default::default(),
+    };
+    let rows = store
+        .read(|s| {
+            first.readable(
+                s,
+                Groups {
+                    relation: key,
+                    owner: &[1; 32],
+                    time: 42,
+                    ordered,
+                    grouped,
+                },
+                &[0],
+                &[0, 1],
+                50,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.iter().map(|r| r.id[7]).collect::<Vec<_>>(), [3, 2]);
+    let strict = SortedWindow {
+        index: ordered,
+        first: Some(first),
+        rows: Some(50),
+        ..window()
+    };
+    assert!(
+        store
+            .read(|s| strict.seek(s, key, &[1; 32], 42, &[], |class| class != 2))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn t_view_26_withheld_groups_spend_the_order_walk_budget() {
+    use commonfabric_core_store::binding::groups::Groups;
+    let (mut store, key, _) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    let grouped = Index::Declared(1);
+    store
+        .write(|writer| {
+            for id in 1..=2000 {
+                let mut row = ordered_row(&indexes, id, id as f64);
+                row.fields.insert(KEY.0, Value::number(id as f64));
+                if id > 2 {
+                    row.visibility.insert(grouped, 1);
+                    row.field_labels.insert(KEY.0, 1);
+                }
+                writer.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let first = commonfabric_core_exec::eval::indexed::groups::FirstRows {
+        grouped,
+        demand: Default::default(),
+    };
+    let mut reader = store.reader().unwrap();
+    reader.take_work();
+    let rows = reader
+        .read(|s| {
+            first.readable(
+                s,
+                Groups {
+                    relation: key,
+                    owner: &[1; 32],
+                    time: 42,
+                    ordered: Index::Declared(2),
+                    grouped,
+                },
+                &[0],
+                &[0],
+                2,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.iter().map(|r| r.id[7]).collect::<Vec<_>>(), [2, 1]);
+    let work = reader.take_work();
+    assert_eq!(work.combined_builds, 1);
+    assert_eq!(work.rows_decoded, 2);
+    assert!(work.rows_read < 100 && work.read_steps < 5000, "{work:?}");
+}
+
+#[test]
+fn windows_and_projection_admission_are_bounded_by_the_request() {
+    let data = tempfile::tempdir().unwrap();
+    let (mut store, key, labels) =
+        install_ordered(Store::open(data.path().join("siblings.sqlite")).unwrap());
+    let indexes = store.indexes(key).unwrap();
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let viewer = Viewer {
+        store: &labels,
+        clearance: &clearance,
+        has_read_grant: false,
+        grant: None,
+        admits: &|label| label.confidentiality.is_empty(),
+        delegated: &|_| false,
+    };
+    assert!(!viewer.admits_projection_class(1));
+    let cold = |store: &Store| {
+        let mut reader = store.reader().unwrap();
+        reader.read(|_| Ok(())).unwrap();
+        reader.take_work();
+        reader
+    };
+    let mut start = 0;
+    for size in [1_000, 10_000, 100_000] {
+        // Every sibling row has the requested key and sorts ahead of this page.
+        for first in (start..size).step_by(512) {
+            store
+                .write(|w| {
+                    for n in first..size.min(first + 512) {
+                        let mut row = ordered_row(&indexes, n, 1e9 + n as f64);
+                        row.owner = [2; 32];
+                        w.upsert(key, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        start = size;
+        let mut reader = cold(&store);
+        assert!(
+            reader
+                .read(|s| viewer.projection_admitted(s, key, &[2; 32]))
+                .unwrap()
+        );
+        let work = reader.take_work();
+        eprintln!("{size} admission {work:?}");
+        assert!(
+            work.rows_read <= 4 && work.pages_read <= 16 && work.read_steps < 500,
+            "{work:?}"
+        );
+        for own in [0, 60] {
+            store
+                .write(|w| {
+                    for n in 0..own {
+                        w.upsert(key, &ordered_row(&indexes, 100_000 + n, n as f64))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let mut reader = cold(&store);
+            let found = reader_page(&mut reader, key, &viewer, 50).unwrap();
+            let work = reader.take_work();
+            eprintln!("{size} own {own} {work:?}");
+            assert_eq!(found.len(), own.min(50) as usize);
+            assert!(found.iter().all(|r| r.owner == [1; 32]));
+            assert!(
+                work.rows_read <= own.min(50) + 4
+                    && work.pages_read <= 110
+                    && work.read_steps < 6000,
+                "{work:?}"
+            );
+            assert_eq!(work.read_sorts, 0);
+            store
+                .write(|w| {
+                    for n in 0..own {
+                        w.delete(key, &ordered_row(&indexes, 100_000 + n, n as f64).id)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+}

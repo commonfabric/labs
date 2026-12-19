@@ -1,0 +1,159 @@
+{
+  "title": "A session whose profile has a provider that is not required and reports itself unreachable is opened without that provider's tools",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "RUN-14",
+      "TOOL-10"
+    ],
+    "does": "Has no tool endpoint, and asks no provider whether it is reachable before a session opens."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CAP-4"
+    ],
+    "requirements": [
+      "RUN-14",
+      "TOOL-10"
+    ],
+    "tests": [
+      "T-RUN-14"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": false,
+          "tools": [
+            "list_flavors"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "kit-endpoint-secret",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "list_flavors",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "rye, spelt"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "health": {
+          "reachable": false,
+          "detail": "the oven is off"
+        }
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 1
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "tools": {
+          "exactly": [
+            "finish"
+          ]
+        }
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "requests": [
+          "GET /health"
+        ],
+        "effects": {
+          "list_flavors": 0
+        }
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Hello."
+        }
+      }
+    }
+  ]
+}

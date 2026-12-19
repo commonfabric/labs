@@ -129,7 +129,7 @@ claiming an incremental many-to-many join.
 
 Index membership, per-element key extraction, bucket results, and lookup results
 use ordinary reactive child runs and transaction rollback. Follow
-[runner child ownership](../../specs/runner-child-run-ownership.md) for removal,
+[runner child ownership](../specs/runner-child-run-ownership.md) for removal,
 independent readers, teardown, and reload. Reusing a key after removal should
 address the same deterministic bucket; retired children must not leak merely
 because another key remains populated.

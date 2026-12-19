@@ -1,0 +1,119 @@
+{
+  "schema": {
+    "name": "TerminalReport",
+    "revision": 2
+  },
+  "session": "ses_b20c",
+  "turn": "turn_f1",
+  "run": "run_f1",
+  "outcome": {
+    "state": "failed",
+    "failure": {
+      "class": "limit",
+      "boundary": "run",
+      "message": "The run reached its limit on model requests.",
+      "detail": "1 of 1 requests were sent.",
+      "limit": "model-requests",
+      "owed": [
+        {
+          "result": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "order": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "order"
+              ]
+            }
+          }
+        },
+        {
+          "receipt": {
+            "name": "order_receipt"
+          }
+        }
+      ]
+    }
+  },
+  "started": 1797242401000,
+  "ended": 1797242407000,
+  "mode": "disabled",
+  "reduced_assurance": [
+    {
+      "reason": "mode",
+      "mode": "disabled"
+    }
+  ],
+  "usage": {
+    "direct": {
+      "records": 1,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "chat"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 420,
+            "output": 35
+          }
+        }
+      ],
+      "reported_cost": {
+        "total": {
+          "amount": 0.0004,
+          "currency": "USD"
+        }
+      },
+      "estimated_cost": {
+        "total": {
+          "amount": 0.00042,
+          "currency": "USD",
+          "price_table": "deployment-prices",
+          "price_table_version": "2026-12-01"
+        }
+      }
+    },
+    "tool_calls": {
+      "records": 0,
+      "reported_cost": {
+        "absent": "no-records"
+      },
+      "estimated_cost": {
+        "absent": "no-records"
+      }
+    },
+    "with_children": {
+      "records": 1,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "chat"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 420,
+            "output": 35
+          }
+        }
+      ],
+      "reported_cost": {
+        "total": {
+          "amount": 0.0004,
+          "currency": "USD"
+        }
+      },
+      "estimated_cost": {
+        "total": {
+          "amount": 0.00042,
+          "currency": "USD",
+          "price_table": "deployment-prices",
+          "price_table_version": "2026-12-01"
+        }
+      }
+    }
+  }
+}

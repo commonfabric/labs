@@ -33,6 +33,13 @@ patterns/system/notes/note-test-fixtures.tsx test
 # Tile views the dashboard tests lay out, beside the source they exercise.
 dashboard/tile-layout-fixtures.ts test
 
+# Compiled-row test data and native parity harnesses.
+*.fixture.ts test
+fleet-fixture.ts test
+runtime/state-inspector/row/*fixture.rs test
+base/pattern-language/parity/** test
+runtime/client/conformance/** test
+
 # Fixtures the test-selection tooling's own tests are written against.
 base/ci/src/test-selection/testing.ts test
 

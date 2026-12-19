@@ -1,0 +1,76 @@
+{
+  "about": "A response whose only content is a refusal, which is the response's text.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-codex-responses.test.ts, \"Codex Responses client surfaces refusal-only output\"",
+  "format": "codex-responses",
+  "request": {
+    "session": "run-refusal",
+    "model": {
+      "gateway": "main",
+      "model": "gpt-5.4"
+    },
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "hi"
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/backend-api/codex/responses",
+  "sent": {
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "input": [
+      {
+        "content": [
+          {
+            "text": "hi",
+            "type": "input_text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "instructions": "You are a helpful assistant.",
+    "model": "gpt-5.4",
+    "parallel_tool_calls": true,
+    "prompt_cache_key": "run-refusal",
+    "reasoning": {
+      "summary": "auto"
+    },
+    "store": false,
+    "stream": true,
+    "tool_choice": "auto"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "response": {
+          "output": [
+            {
+              "content": [
+                {
+                  "refusal": "I cannot help with that request.",
+                  "type": "refusal"
+                }
+              ],
+              "type": "message"
+            }
+          ],
+          "status": "completed"
+        },
+        "type": "response.completed"
+      }
+    ]
+  },
+  "expect": {
+    "text": "I cannot help with that request."
+  }
+}

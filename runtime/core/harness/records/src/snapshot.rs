@@ -1,0 +1,290 @@
+//! The snapshot of a session's configuration (AGENT-7, AH-INV-2).
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::{
+    ids::{
+        AttributionValue, CallId, IdempotencyKey, ProfileName, ProviderName, RunId, SessionId,
+        Timestamp, ToolName,
+    },
+    profile::{EnforcementMode, SnapshotProfile},
+    raw::CallerRecord,
+    schema::Stamp,
+    tool::ToolDescriptor,
+};
+
+/// The wire format a gateway adapter speaks to its gateway (AGENT-21). A
+/// session's configuration states it, and it is never inferred from a
+/// model's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireFormat {
+    /// The OpenAI Responses format.
+    Responses,
+    /// The OpenAI chat completions format.
+    ChatCompletions,
+    /// The Codex Responses stream.
+    CodexResponses,
+}
+
+/// The model a session uses, with what the adapter reports of it (AGENT-20,
+/// AGENT-21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelSnapshot {
+    /// The gateway entry.
+    pub gateway: String,
+    /// The gateway adapter.
+    pub adapter: String,
+    /// The wire format the adapter speaks to the gateway.
+    pub format: WireFormat,
+    /// The model's name.
+    pub model: String,
+    /// The model's context size in tokens, where the adapter reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// The model service's own tools the session uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_tools: Vec<String>,
+    /// The controls passed to the model service.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub controls: Map<String, Value>,
+    /// Whether the model service compacts a context itself.
+    pub compacts: bool,
+}
+
+/// The credential a session uses for its model service (AGENT-22). The
+/// credential itself never appears in a record (RUN-21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CredentialBinding {
+    /// The credential's owner.
+    pub owner: String,
+    /// Where the credential came from.
+    pub source: String,
+    /// A mark the gateway adapter derives from the account the credential
+    /// belongs to or, for a stored key, makes for its owner. The mark tells
+    /// two apart, so a snapshot changed to name another owner is refused a
+    /// restore (RUN-5). It is never the account's identifier itself
+    /// (RUN-21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
+/// What became of a provider when the session was accepted (RUN-14).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum ProviderState {
+    /// The provider opened.
+    Opened,
+    /// The session does not require the provider, it did not open, and its
+    /// tools are left out.
+    LeftOut {
+        /// Why it did not open, for an operator.
+        reason: String,
+    },
+}
+
+/// A provider as the session was accepted with it (AGENT-7). Its entry, with
+/// its trust kind, is in the snapshot's profile under the same name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderSnapshot {
+    /// Host commitments fixed at opening, never part of a model description.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sinks: BTreeMap<String, crate::Sink>,
+    /// The provider's name in the profile.
+    pub name: ProviderName,
+    /// Whether it opened.
+    pub state: ProviderState,
+    /// The tools it described.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolDescriptor>,
+    /// The authority its tools that run outside the sandbox use (TOOL-11,
+    /// AH-TOOL-7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
+}
+
+/// Who supplied a field of the attribution (AGENT-24, AH-DIAG-4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AttributionSource {
+    /// The caller supplied it.
+    Caller,
+    /// The harness inferred it.
+    Harness,
+}
+
+/// One field of the attribution, with who supplied it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttributionField {
+    /// The value.
+    pub value: AttributionValue,
+    /// Who supplied it.
+    pub source: AttributionSource,
+}
+
+/// Declares the attribution's fields once, for the record a session keeps
+/// and for what a caller supplies.
+macro_rules! attribution {
+    ($($(#[$doc:meta])* $field:ident),* $(,)?) => {
+        /// The attribution a session's model requests carry to a gateway
+        /// (AGENT-24). These are all of its fields. None holds prompt text,
+        /// tool content, an identifier of a person, or a secret.
+        #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        pub struct Attribution {
+            $(
+                $(#[$doc])*
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                pub $field: Option<AttributionField>,
+            )*
+        }
+
+        /// The attribution a caller supplies when it opens a session. A
+        /// value over its bound refuses the session.
+        #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        pub struct SuppliedAttribution {
+            $(
+                $(#[$doc])*
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                pub $field: Option<AttributionValue>,
+            )*
+        }
+
+        /// The names of the attribution's fields.
+        pub const ATTRIBUTION_FIELDS: &[&str] = &[$(stringify!($field)),*];
+    };
+}
+
+attribution!(
+    /// The kind of program that started the session.
+    invoker,
+    /// A name for the session's requests as a group.
+    session,
+    /// A name for the machine, the same from one session to the next.
+    principal,
+    /// The command of the binary that started the session.
+    command,
+    /// The run of a continuous-integration system.
+    ci,
+    /// The class of work the caller asked for.
+    dispatch,
+    /// The coding agent whose session started the harness.
+    agent,
+    /// The service that started the harness.
+    service,
+);
+
+/// A way in which a session runs with reduced assurance (RUN-24,
+/// AH-DIAG-2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "reason", rename_all = "kebab-case")]
+pub enum ReducedAssurance {
+    /// The enforcement mode is weaker than enforcing.
+    Mode {
+        /// The mode.
+        mode: EnforcementMode,
+    },
+    /// A provider is unvouched.
+    UnvouchedProvider {
+        /// The provider.
+        provider: ProviderName,
+    },
+    /// The sandbox has general network access.
+    GeneralNetwork,
+}
+
+/// The run that started a child session (AGENT-39).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ParentRef {
+    /// The parent's session.
+    pub session: SessionId,
+    /// The parent's run.
+    pub run: RunId,
+    /// The `delegate` call that started the child.
+    pub call: CallId,
+}
+
+/// The snapshot of a session's configuration, durable before the first model
+/// request (AGENT-7, AH-INV-1, AH-INV-2). A session is restored only when
+/// the configuration that bears authority still agrees with it (RUN-5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Snapshot {
+    /// The caller supplied the profile's prompt label at session open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_from_request: bool,
+    /// The record's schema.
+    pub schema: Stamp<Snapshot>,
+    /// The session.
+    pub session: SessionId,
+    /// When the session was opened.
+    pub opened: Timestamp,
+    /// The idempotency key the session was opened with (RUN-4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<IdempotencyKey>,
+    /// The name of the profile, where the session was opened from a named
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<ProfileName>,
+    /// The profile as the session was accepted with it, with the digest of
+    /// each secret in place of the secret. It holds the limits, the ceiling, the
+    /// enforcement mode, the mounts, the working directory, and each
+    /// provider's entry.
+    pub profile: SnapshotProfile,
+    /// The model.
+    pub model: ModelSnapshot,
+    /// The credential's owner and where the credential came from.
+    pub credential: CredentialBinding,
+    /// The directory on the host that the working directory resolves to.
+    pub workspace: String,
+    /// The providers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ProviderSnapshot>,
+    /// The session's tools: those the profile allows among those its
+    /// providers described, and the loop's tools it is offered. The list is
+    /// fixed when the session is accepted (TOOL-4).
+    pub tools: Vec<ToolName>,
+    /// Each way in which the session runs with reduced assurance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reduced_assurance: Vec<ReducedAssurance>,
+    /// The attribution of the session's model requests.
+    pub attribution: Attribution,
+    /// The run that started the session, for a child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ParentRef>,
+    /// The caller's record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerRecord>,
+    /// The child profiles the session was opened with beside its profile,
+    /// each with the digest of each secret in the secret's place. A child
+    /// started after a resume uses the profile the session was opened with
+    /// (RUN-13).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_profiles: BTreeMap<ProfileName, SnapshotProfile>,
+}
+
+impl Snapshot {
+    /// Configured local reads do not contribute a writing sink.
+    pub fn loop_read(&self, name: &str) -> bool {
+        self.profile
+            .loop_tools
+            .iter()
+            .any(|tool| tool.name() == name && tool.descriptor().effect == crate::ToolEffect::Read)
+    }
+
+    /// The catalog row from the provider whose entry lists this name.
+    pub fn command(&self, name: &str) -> Option<(&ToolDescriptor, Option<&crate::Sink>)> {
+        self.providers
+            .iter()
+            .zip(&self.profile.providers)
+            .find_map(|(provider, entry)| {
+                if entry.name != provider.name || !entry.tools.iter().any(|t| t.as_str() == name) {
+                    return None;
+                }
+                let tool = provider.tools.iter().find(|t| t.name.as_str() == name)?;
+                Some((tool, provider.sinks.get(tool.name.as_str())))
+            })
+    }
+}

@@ -536,11 +536,11 @@ test("testPackage reports a failure when the package directory cannot be spawned
   }
 });
 
-test("initializeDb runs the initialize-db task in the given directory", async () => {
+test("initializeDb runs the check-sqlite task in the given directory", async () => {
   const dir = await Deno.makeTempDir({ prefix: "ws-initdb-" });
   try {
     await makeWorkspace(dir, [], {
-      "initialize-db": "echo ok > initialized.txt",
+      "check-sqlite": "echo ok > initialized.txt",
     });
     assertEquals(await initializeDb(dir), true);
     await Deno.stat(`${dir}/initialized.txt`);
@@ -553,7 +553,7 @@ test("initializeDb returns false when the task fails", async () => {
   const dir = await Deno.makeTempDir({ prefix: "ws-initdb-fail-" });
   try {
     await makeWorkspace(dir, [], {
-      "initialize-db": "exit 3",
+      "check-sqlite": "exit 3",
     });
     assertEquals(await initializeDb(dir), false);
   } finally {
@@ -699,13 +699,11 @@ test("the workspace's capable members are read from their manifests", async () =
     const member of [
       "./runtime/navigation",
       "./tasks",
-      "./runtime/cli",
-      "./runtime/runner",
+      "./runtime/client",
       "./base/api",
       "./base/identity",
-      "./runtime/memory",
       "./dashboard",
-      "./patterns",
+      "./base/pattern-compiler",
     ]
   ) {
     assertEquals(capable.has(member), true, `${member} should take flags`);
@@ -842,16 +840,15 @@ test("a recording leaf is given the permissions it needs", async () => {
   // write at all, are each granted the spool on top of what they have, so
   // that their tests have somewhere to write their results. A member that
   // reads nothing of its own needs no read to do it.
-  for (const member of ["./runtime/runner", "./runtime/html", "./base/text"]) {
+  for (
+    const member of ["./runtime/client", "./runtime/navigation", "./base/text"]
+  ) {
     assertEquals(await granted(member), ["--allow-write=/spool"]);
   }
   // A member already permitted to write anywhere is granted nothing.
   // This one runs under `-A`, which Deno refuses to take beside an
   // `--allow-write` path list at all, ending the run before it starts.
-  assertEquals(await granted("./runtime/toolshed"), []);
-  // A member behind the batch runner is read by the flags its leaf takes,
-  // which here grant a write anywhere.
-  assertEquals(await granted("./runtime/cli"), []);
+  assertEquals(await granted("./runtime/integration"), []);
   assertEquals(await granted("./dashboard"), []);
 });
 
@@ -865,7 +862,7 @@ test("a leaf that cannot read is granted the skip list the run names", async () 
     "--allow-read=/lists/skip.json",
     "--allow-write=/spool",
   ]);
-  assertEquals(await granted("./runtime/runner"), ["--allow-write=/spool"]);
+  assertEquals(await granted("./runtime/client"), ["--allow-write=/spool"]);
 });
 
 test("a leaf that cannot take appended flags is granted nothing", async () => {
@@ -1376,14 +1373,14 @@ test("testPackage appends the recording arguments to the member's task", async (
 
 describe("unitRerun()", () => {
   it("filters on the outermost describe of a nested test", () => {
-    expect(unitRerun("runtime/runner", "Cell writes > keeps order")).toBe(
-      "cd runtime/runner && deno task test --filter 'Cell writes'",
+    expect(unitRerun("runtime/client", "Cell writes > keeps order")).toBe(
+      "cd runtime/client && deno task test --filter 'Cell writes'",
     );
   });
 
   it("takes a member path as the workspace lists it", () => {
-    expect(unitRerun("./runtime/runner", "a"))
-      .toBe("cd runtime/runner && deno task test --filter a");
+    expect(unitRerun("./runtime/client", "a"))
+      .toBe("cd runtime/client && deno task test --filter a");
   });
 
   it("filters on the whole name of a top-level test", () => {

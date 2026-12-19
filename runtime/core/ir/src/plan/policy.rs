@@ -1,0 +1,248 @@
+//! Policy declarations and label derivations supplied to the core.
+
+use super::*;
+
+/// Portable IDs for declared policy atoms.
+pub mod atom_kind {
+    pub const USER: u32 = 0;
+    pub const SERVICE: u32 = 1;
+    pub const DISPLAYABLE_TO_USER: u32 = 2;
+    pub const EXPIRES: u32 = 3;
+    pub const TTL: u32 = 4;
+
+    /// An authorized writer whose `Int` parameter is the locked `HandlerId`.
+    pub const HANDLER: u32 = 5;
+    pub const AUTHORED_BY: u32 = 6;
+    pub const REPRESENTS_PRINCIPAL: u32 = 7;
+
+    // Each write condition occupies its own mandatory clause. Only handler
+    // clauses admit alternatives.
+    pub const OWNER_PRINCIPAL: u32 = 8;
+    pub const UI_ACTION: u32 = 9;
+    pub const ADD_INTEGRITY: u32 = 10;
+    pub const MODULE_POLICY: u32 = 11;
+    // RULING-PENDING(LANG-121) A reviewed writer names only its handler.
+    pub const REVIEWED_HANDLER: u32 = 12;
+    pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
+}
+
+record! {
+    PolicyDef {
+        confidentiality: Confidentiality,
+        integrity: IntegrityExpr,
+        authorship: Option<PolicyAtom>,
+        represented_principal: Option<PolicyAtom>,
+        authorized_writers: Option<Confidentiality>,
+    }
+}
+
+/// A reviewed action names the shell surface and its ordered attestations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiContract {
+    pub action: String,
+    pub trusted_pattern: String,
+    pub required_event_integrity: Vec<String>,
+}
+
+impl PolicyDef {
+    pub fn has_write_conditions(&self) -> bool {
+        [
+            atom_kind::OWNER_PRINCIPAL,
+            atom_kind::UI_ACTION,
+            atom_kind::ADD_INTEGRITY,
+        ]
+        .into_iter()
+        .any(|kind| self.condition(kind).is_some())
+    }
+
+    /// Returns a mandatory write condition independently of handler alternatives.
+    pub fn condition(&self, kind: u32) -> Option<&PolicyAtom> {
+        self.authorized_writers
+            .as_ref()?
+            .clauses
+            .iter()
+            .flat_map(|clause| &clause.alternatives)
+            .find(|atom| atom.kind == kind)
+    }
+}
+
+impl PolicyAtom {
+    /// Decodes the exact UiAction parameter schema, including tuple order.
+    pub fn ui_contract(&self) -> Option<UiContract> {
+        if self.kind != atom_kind::UI_ACTION || !self.guards.is_empty() || !self.evidence.is_empty()
+        {
+            return None;
+        }
+        let [action, pattern, integrity] = self.parameters.as_slice() else {
+            return None;
+        };
+        Some(UiContract {
+            action: action.nonempty_text()?,
+            trusted_pattern: pattern.nonempty_text()?,
+            required_event_integrity: integrity.certifications()?,
+        })
+    }
+}
+
+impl AtomParameter {
+    pub fn nonempty_text(&self) -> Option<String> {
+        let Self::Text { value } = self else {
+            return None;
+        };
+        let s = String::from_utf16(&value.to_utf16()).ok()?;
+        (!s.trim().is_empty()).then_some(s)
+    }
+
+    /// Encodes a parameterized atom inside an ordered evidence tuple.
+    pub fn certified(policy: Self) -> Self {
+        Self::Tuple {
+            values: vec![
+                Self::Int {
+                    value: i64::from(atom_kind::POLICY_CERTIFIED),
+                },
+                policy,
+            ],
+        }
+    }
+
+    /// Each element denotes a PolicyCertified witness with a literal policy ID.
+    pub fn certifications(&self) -> Option<Vec<String>> {
+        let Self::Tuple { values } = self else {
+            return None;
+        };
+        if values.is_empty() {
+            return None;
+        }
+        values
+            .iter()
+            .map(|entry| {
+                let Self::Tuple { values } = entry else {
+                    return None;
+                };
+                match values.as_slice() {
+                    [Self::Int { value }, policy]
+                        if *value == i64::from(atom_kind::POLICY_CERTIFIED) =>
+                    {
+                        policy.nonempty_text()
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+}
+
+record! {
+    /// A conjunction of clauses, each containing alternative atoms.
+    Confidentiality {
+        clauses: PlanKeys<PolicyClause>,
+    }
+}
+
+record! {
+    #[derive(Ord, PartialOrd)]
+    PolicyClause {
+        alternatives: PlanKeys<PolicyAtom>,
+    }
+}
+
+record! {
+    /// A registry atom and its typed, positional parameters.
+    #[derive(Ord, PartialOrd)]
+    PolicyAtom {
+        kind: u32,
+        parameters: Vec<AtomParameter>,
+        guards: PlanTable<u32, AtomParameter>,
+        evidence: PlanTable<u32, EvidenceBinding>,
+    }
+}
+
+tagged! {
+    #[derive(Ord, PartialOrd)]
+    AtomParameter {
+        0 => Bool { value: bool },
+        1 => Int { value: i64 },
+        2 => Text { value: Text },
+        3 => Principal { value: Text },
+        4 => Time { ticks: i64 },
+        5 => Digest { bytes: [u8; 32] },
+        6 => Field { field: FieldUse },
+        7 => Input { input: InputId },
+        8 => Parameter { parameter: ParameterId },
+        9 => Context { value: ContextValue },
+        10 => Tuple { values: Vec<AtomParameter> },
+        11 => Policy { policy: PolicyId },
+        12 => Bytes { bytes: Bytes },
+    }
+}
+
+record! {
+    #[derive(Ord, PartialOrd)]
+    EvidenceBinding {
+        evidence_kind: u32,
+        bindings: PlanTable<u32, AtomParameter>,
+    }
+}
+
+tagged! {
+    IntegrityExpr {
+        0 => None,
+        1 => Atom { atom: PolicyAtom },
+        2 => All { terms: Vec<IntegrityExpr> },
+        3 => Any { terms: Vec<IntegrityExpr> },
+    }
+}
+
+record! {
+    #[derive(Default)]
+    RelationPolicies {
+        existence: Option<PolicyId>,
+        declared_floor: Option<PolicyId>,
+        write_ceiling: Option<PolicyId>,
+        authorship: Option<PolicyId>,
+        represented_principal: Option<PolicyId>,
+        authorized_writers: Option<PolicyId>,
+    }
+}
+
+tagged! {
+    LabelExpr {
+        0 => Declared { policy: PolicyId },
+        1 => Param { parameter: ParameterId },
+        2 => Field { field: FieldUse },
+        3 => Existence { relation: RelationId },
+        4 => Context { value: ContextValue },
+        5 => Join { terms: Vec<LabelExpr> => label_terms },
+        6 => Dynamic,
+    }
+}
+
+record! {
+    /// The canonical policies section followed by the pairs to check under CORE-99.
+    FlowCheck {
+        policies: std::collections::BTreeMap<PolicyId, PolicyDef> => flow_policies,
+        pairs: Vec<FlowPair> => flow_pairs,
+    }
+}
+
+record! {
+    FlowPair {
+        source: LabelExpr => flow_expression,
+        destination: LabelExpr => flow_expression,
+    }
+}
+
+tagged! {
+    #[derive(Ord, PartialOrd)]
+    LabelTarget {
+        0 => OperatorColumn { [query: QueryId, node: NodeId, field: FieldId] },
+        1 => ElementExistence { [query: QueryId, node: NodeId] },
+        2 => ElementOrder { [query: QueryId, node: NodeId] },
+        3 => TemplateExistence { [template: TemplateId, node: u32] },
+        4 => FunctionResult { [function: FunctionId] },
+        5 => EffectRequest { [effect: EffectId] },
+        6 => SinkValue { site: InstructionSite },
+        7 => SinkDestination { site: InstructionSite },
+        8 => SinkBranch { site: InstructionSite },
+    } operands([0u32; 3])
+}

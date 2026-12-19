@@ -6,7 +6,7 @@ A policy that releases a decision because its own code computed it guards the
 release on that code's `TransformedBy`. A guard on the code's identity alone
 admits whatever the code was fed: other code derives a stand-in from a secret,
 feeds it to the endorsed code, and learns a bit of the secret per release
-([input witnesses](../specs/cfc-transformed-by-input-witnesses.md)). The
+([input witnesses](../history/specs/cfc-transformed-by-input-witnesses.md)). The
 summary-form witness closes that when the endorsed code's confidential inputs
 share one provenance. It cannot help a computation that reads two confidential
 inputs of different provenance, because the meet of two writers' stamps is
@@ -230,7 +230,7 @@ keeps a fixed threshold:
 - **Binding the two inputs to one item.** Instance-bound integrity
   (`scope.valueRef`, §4.5.1, §8.10.4) is the specification's tool for this.
 - **An unchanged output** keeps an earlier run's stamp
-  ([input witnesses](../specs/cfc-transformed-by-input-witnesses.md)).
+  ([input witnesses](../history/specs/cfc-transformed-by-input-witnesses.md)).
 
 ## Plan
 
@@ -268,10 +268,10 @@ keeps a fixed threshold:
   - Move to `enforce` and remove the marker.
   - Note in the kernel manifest that `verifyInputRequirements` also walks
     argument schemas.
-  - Update the [conformance statement](../specs/cfc-conformance-statement.md).
+  - Update the [conformance statement](../specs/compiled-row-runtime/conformance-statement.md).
 - [ ] **Builtin input requirements** for `policySecretHash`, with labs#8557.
 - [ ] **Documents.**
-  - Update [input witnesses](../specs/cfc-transformed-by-input-witnesses.md)
-    and, once labs#8557 lands, the policy-secret design ("A second
+  - Document input witnesses in the [conformance statement](../specs/compiled-row-runtime/conformance-statement.md).
+    Once labs#8557 lands, update the policy-secret design ("A second
     confidential input").
   - Archive this plan.

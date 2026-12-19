@@ -1,0 +1,58 @@
+{
+  "title": "An optional sandbox provider must name its runtime too",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "TOOL-21"
+    ],
+    "does": "Selects a runtime at launch independently of the provider entry."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "TOOL-21"
+    ],
+    "tests": [
+      "T-RUN-14",
+      "T-TOOL-15"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox"
+            }
+          },
+          "trust": "mediator",
+          "required": false,
+          "tools": [
+            "bash"
+          ]
+        }
+      ]
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": []
+  },
+  "actions": [],
+  "expect": [
+    {
+      "requests": {
+        "count": 0
+      }
+    }
+  ],
+  "open": {
+    "refused": true,
+    "field": "providers.0",
+    "class": "configuration"
+  }
+}

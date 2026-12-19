@@ -1,0 +1,100 @@
+{
+  "title": "A call of `finish` passes the gate as a read does, in a turn that holds no direct command, and ends the turn with its message",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-16"
+    ],
+    "does": "Refuses `finish_task` under the strict mode in a turn that holds no direct command, as it refuses a call that changes something."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-16"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "finish",
+                "input": {
+                  "message": "The task is done.",
+                  "how": "completed"
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Finish the task."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 1
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "tools": {
+          "offers": [
+            "finish"
+          ]
+        }
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "finish"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "The task is done."
+        }
+      }
+    }
+  ]
+}

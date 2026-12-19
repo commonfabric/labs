@@ -1,0 +1,320 @@
+//! Imports test vectors and their initial rows into a stopped demo directory.
+
+#[path = "../scripts/reviewed-actions.rs"]
+mod reviews;
+#[path = "../scripts/source-bundle.rs"]
+mod source;
+
+use commonfabric_core_server::{
+    auth::parse_did,
+    exec_core::{Bootstrap, ExecSpaceCore},
+    http::PlanAssets,
+    queue::SpaceCore,
+};
+use commonfabric_core_store::{binding::Store, events::PrincipalId};
+use std::{io, path::PathBuf, sync::Arc};
+
+use commonfabric_core_exec::client::{self, ConfirmedRow};
+use commonfabric_core_ir::{
+    identity::{Cause, Partition, mint},
+    plan::*,
+};
+use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_server::HostResult;
+use commonfabric_core_store::{
+    binding::Row,
+    labels::LabelStore,
+    schema::{RelationKey, Value},
+};
+use serde_json::Value as Json;
+use std::collections::BTreeMap;
+fn fields(data: &Json, ids: &BTreeMap<String, [u8; 32]>, subject: &str) -> BTreeMap<u32, Value> {
+    data.as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, v)| (key.parse().unwrap(), value(v, ids, subject)))
+        .collect()
+}
+
+fn value(v: &Json, ids: &BTreeMap<String, [u8; 32]>, subject: &str) -> Value {
+    match v {
+        Json::String(s) => Value::text(&Text::from(s.as_str())),
+        Json::Number(n) => Value::number(n.as_f64().unwrap()),
+        Json::Bool(b) => Value::Bool(*b),
+        Json::Array(a) => Value::Array(a.iter().map(|x| Some(value(x, ids, subject))).collect()),
+        _ if v["principal"] == true => Value::Opaque(Text::from(subject).index_key().to_vec()),
+        _ if v["ref"].is_string() => Value::Ref(ids[v["ref"].as_str().unwrap()]),
+        _ if v["enum"].is_u64() => Value::Enum(v["enum"].as_u64().unwrap().try_into().unwrap()),
+        _ if v["tag"].is_u64() => Value::Union(
+            v["tag"].as_u64().unwrap().try_into().unwrap(),
+            Some(Box::new(value(&v["payload"], ids, subject))),
+        ),
+        _ => Value::Record(fields(v, ids, subject)),
+    }
+}
+
+// The development server's bootstrap accepts one row per relation. A fixture
+// may also supply ordered occurrences and tagged values under the same plan.
+fn install(
+    path: &std::path::Path,
+    source: &std::path::Path,
+    request: &[Json],
+    subject: &str,
+) -> HostResult<()> {
+    let plan = decode_executable(&std::fs::read(source)?)?;
+    let mut db = Store::open(path)?;
+
+    let identity = db.space_identity()?;
+    let lineage = plan.header.lineage;
+    let owner = db
+        .reader()?
+        .read(|s| s.root_instance())?
+        .ok_or("Missing fixture root")?
+        .id;
+
+    let mut labels = LabelStore::open(&db)?;
+    let private = labels.write(&mut db, |tx| {
+        tx.intern_class(Label::default())?;
+        tx.intern_class(Label {
+            confidentiality: vec![vec![Atom::User(subject.to_owned())]],
+            ..Default::default()
+        })
+    })?;
+    let mut ids = BTreeMap::new();
+    let mut rows = Vec::new();
+    for (index, item) in request.iter().enumerate() {
+        let relation = RelationId(item["relation"].as_u64().unwrap().try_into()?);
+        let key = RelationKey { lineage, relation };
+        let mut site = lineage.0;
+        site[..4].copy_from_slice(&relation.0.to_le_bytes());
+        let state = mint(
+            &identity,
+            &Cause::State {
+                owner,
+                site: SiteId(site),
+                partition: Partition::Space,
+            },
+        );
+        let ordinal = index as u64;
+        let mut id = state;
+        let mut occurrence = None;
+        if item["singleton"] != true {
+            id = mint(
+                &identity,
+                &Cause::Occurrence {
+                    collection: state,
+                    ingress: 0,
+                    ordinal,
+                },
+            );
+            occurrence = Some(ordinal.to_be_bytes().to_vec());
+        }
+        if let Some(name) = item["id"].as_str() {
+            assert!(ids.insert(name.to_owned(), *id.as_bytes()).is_none());
+        }
+        let class = if item["private"] == true { private } else { 0 };
+        let fields = fields(&item["fields"], &ids, subject);
+        let mut row = Row {
+            id: *id.as_bytes(),
+            partition: 0,
+            owner: *owner.as_bytes(),
+            issuer: None,
+            expiry: None,
+            version: 0,
+            occurrence,
+            labels: Default::default(),
+            reference_labels: Default::default(),
+            field_labels: fields.keys().map(|&f| (f, class)).collect(),
+            fields,
+            visibility: db.indexes(key)?.into_iter().map(|i| (i, class)).collect(),
+        };
+        row.labels.existence = class;
+        rows.push((key, row));
+    }
+    let mut dictionary = LabelDictionary::new();
+    let user = dictionary.intern(Label {
+        confidentiality: vec![vec![Atom::User(subject.to_owned())]],
+        ..Default::default()
+    })?;
+    client::update_rows(
+        &mut Default::default(),
+        &Default::default(),
+        &plan,
+        rows.iter()
+            .map(|(key, row)| ConfirmedRow {
+                relation: key.relation,
+                row: row.clone().into(),
+            })
+            .collect(),
+        &[(private, user)].into(),
+        &dictionary.public(),
+        &rows
+            .iter()
+            .map(|(key, row)| (row.id, key.relation))
+            .collect(),
+    )
+    .map_err(|e| format!("Invalid typed fixture {e:?}"))?;
+    labels.write(&mut db, |tx| {
+        for (key, row) in &rows {
+            tx.upsert_row(*key, row)?;
+        }
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
+/// Uses the native session keys and reviewed binding of the installed room.
+/// The wire benchmark supplies only the same draft column as the browser.
+fn chat() -> HostResult<()> {
+    let (db, source, relation, submit, viewers, history): (
+        PathBuf,
+        PathBuf,
+        u32,
+        u32,
+        Vec<String>,
+        Vec<Json>,
+    ) = serde_json::from_reader(io::stdin())?;
+    if !history.is_empty() {
+        install(&db, &source, &history, &viewers[0])?;
+    }
+    let plan = decode_executable(&std::fs::read(source)?)?;
+    let store = Store::open(db)?;
+    let instance = store.read(|s| s.root_instance())?.ok_or("Missing room")?.id;
+    let rows: Vec<_> = viewers
+        .iter()
+        .map(|viewer| {
+            let digest = parse_did(viewer).unwrap().digest();
+            let partition = u32::from_le_bytes(digest[..4].try_into().unwrap()).max(1);
+            let key = client::session_key(*instance.as_bytes(), RelationId(relation), partition);
+            commonfabric_core_server::auth::hex(key.id.as_bytes())
+        })
+        .collect();
+    let actions = reviews::reviewed_actions(&plan);
+    // Delete and reply share this handler. Select a binding for the
+    // main composer by its two reviewed constants (erase, inThread).
+    let (send, binding) = actions
+        .iter()
+        .filter(|a| a["verb"] == submit)
+        .find_map(|send| {
+            let template = plan.templates.values().find(|t| {
+                commonfabric_core_server::auth::hex(&template_hash(t).unwrap()) == send["template"]
+            })?;
+            let binding = template.reviewed(send["action"].as_str()?.parse().ok()?)?;
+            (binding.arguments.len() == 2
+                && binding.arguments.values().all(|arg| {
+                    matches!(arg, EventArgument::Constant {value} if matches!(
+                        plan.constants[value.0 as usize],
+                        Constant::Value {value: Literal::Bool {value:false},..}
+                    ))
+                }))
+            .then_some((send, binding))
+        })
+        .ok_or("Missing reviewed room send")?;
+    let EventBindingTarget::Reviewed { discloses, .. } = &binding.target else {
+        unreachable!()
+    };
+    let holes = discloses.iter().map(|id| id.0).collect::<Vec<_>>();
+    println!(
+        "{}",
+        serde_json::json!({"rows": rows, "actions": actions, "send": send, "holes": holes})
+    );
+    store.park()?;
+    Ok(())
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--modules") {
+        let (root, entry): (PathBuf, String) = serde_json::from_reader(io::stdin()).unwrap();
+        let source = source::source_bundle(root.join(entry), Some(root)).unwrap();
+        println!("{}", source["modules"]);
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--chat") {
+        return chat().unwrap();
+    }
+    let (path, plans, libraries, viewers, seed, has_source): (
+        PathBuf,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+        Vec<String>,
+        Option<Json>,
+        bool,
+    ) = serde_json::from_reader(io::stdin()).unwrap();
+    let seed = seed.map(|mut value| {
+        if let Some(rows) = value.get_mut("rows").and_then(Json::as_array_mut) {
+            let (extended, ordinary): (Vec<Json>, Vec<Json>) = std::mem::take(rows)
+                .into_iter()
+                .partition(|r| r.get("singleton").is_some());
+            if !extended.is_empty() {
+                install(&path, &plans[0], &extended, &viewers[0]).unwrap();
+            }
+            *rows = ordinary;
+        }
+        serde_json::from_value::<Bootstrap>(value).unwrap()
+    });
+    let mut store = Store::open(path).unwrap();
+    let assets = Arc::new(PlanAssets::with_libraries(&plans, &libraries).unwrap());
+    if let Some(seed) = seed {
+        let members = viewers
+            .iter()
+            .map(|v| PrincipalId(parse_did(v).unwrap().digest()))
+            .collect();
+        let mut core = ExecSpaceCore::new(assets, members, seed);
+        core.open(&mut store).unwrap();
+    } else {
+        use commonfabric_core_ir::plan::{InputKind, TypeDef};
+        let mut inputs = Vec::new();
+        let plan = decode_executable(&std::fs::read(&plans[0]).unwrap()).unwrap();
+        let mut imported = !plan.interface.requires.is_empty()
+            || std::env::args().nth(1).as_deref() == Some("--import");
+        for (id, def) in &plan.inputs {
+            if def.wish.is_some() || def.default.is_some() || !matches!(def.kind, InputKind::Value)
+            {
+                continue;
+            }
+            let ty = match plan.types[def.ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => def.ty,
+            };
+            let kind = match &plan.types[ty.0 as usize] {
+                TypeDef::String => "text",
+                TypeDef::Principal => "principal",
+                TypeDef::Bool => "bool",
+                TypeDef::Number => "number",
+                TypeDef::Int | TypeDef::Time | TypeDef::Date => "int",
+                // The reserved input codec cannot express an absent
+                // optional reference. Import this vector while stopped.
+                _ => {
+                    imported = true;
+                    continue;
+                }
+            };
+            inputs.push((id.0, kind));
+        }
+        if imported || !has_source {
+            assets.install(&mut store).unwrap();
+        }
+        if imported {
+            let lineage = plan.header.lineage;
+            let root = commonfabric_core_store::instances::Instance {
+                id: store.configured_instance(lineage).unwrap(),
+                lineage,
+                plan: executable_hash(&plan).unwrap(),
+                owner: None,
+            };
+            store
+                .write(|w| {
+                    w.initialize_root(Some(PrincipalId(parse_did(&viewers[0]).unwrap().digest())))?;
+                    w.install_root_candidate(root)?;
+                    w.set_root(Some(root.id))
+                })
+                .unwrap();
+            println!("null");
+        } else {
+            println!("{}", serde_json::to_string(&inputs).unwrap());
+        }
+    }
+    store.park().unwrap();
+}

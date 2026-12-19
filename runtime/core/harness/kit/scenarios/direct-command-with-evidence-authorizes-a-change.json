@@ -1,0 +1,256 @@
+{
+  "title": "A call that changes something passes the gate in a turn whose prompt holds a direct command with accepted evidence, and its endpoint is sent that evidence",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-30"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-TOOL-4",
+      "AH-CFC-3"
+    ],
+    "requirements": [
+      "AGENT-30",
+      "AGENT-29",
+      "AGENT-34",
+      "RUN-26"
+    ],
+    "tests": [
+      "T-AGENT-7"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "list_flavors",
+            "place_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "place_order",
+                "input": {
+                  "loaves": 2
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Placed."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Order two loaves.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "turn-started",
+            "where": [
+              {
+                "pointer": "/body/parts/0/role",
+                "equals": "direct-command"
+              }
+            ]
+          },
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/check",
+                "equals": "gate"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "allowed"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "place_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              },
+              {
+                "pointer": "/body/record/effect",
+                "equals": "change"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "lacks": [
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/raw"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "place_order": 1
+        },
+        "calls": [
+          [
+            {
+              "pointer": "/context/evidence/0/influence/surface",
+              "equals": "kit"
+            },
+            {
+              "pointer": "/context/evidence/0/influence/subject",
+              "equals": "did:key:z6MkKitOwner"
+            },
+            {
+              "pointer": "/input/loaves",
+              "equals": 2
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "export": {
+        "contains": [
+          "\"check\":\"gate\""
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Placed."
+        }
+      }
+    }
+  ]
+}

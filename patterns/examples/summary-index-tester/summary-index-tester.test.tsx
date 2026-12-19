@@ -1,121 +1,85 @@
-/**
- * Lists a fixed set of summary index entries in the browser the tester shows,
- * filters them by name and by summary, and loads the tester itself in a test
- * space, which has no summary index.
- */
+/** Exercises the linked results in a supplied index. */
 
-import {
-  action,
-  assert,
-  NAME,
-  pattern,
-  TESTS,
-  UI,
-  Writable,
-} from "commonfabric";
-import type { SummarizablePiece } from "../../system/summary-index/summary-index.tsx";
-import {
-  childNodes,
-  countElements,
-  findElement,
-  hasText,
-  readValue,
-  textContent,
-} from "../../tools/test-support/vnode-helpers.ts";
-import SummaryIndexTester, {
-  SummaryIndexBrowser,
-} from "./summary-index-tester.tsx";
+import { control, field, test } from "@commonfabric/pattern-language/test";
 
-/**
- * The text of each row the view lists. A row's name is a link to its piece,
- * which carries no text, so the text is the entry's summary.
- */
-const rowSummaries = (root: unknown): string[] => {
-  const rows: string[] = [];
-  const walk = (node: unknown): void => {
-    if (findElement(node, "tr") === node) rows.push(textContent(node));
-    else childNodes(node).forEach((child) => walk(readValue(child)));
-  };
-  walk(readValue(findElement(root, "tbody")));
-  return rows;
-};
+import SummaryIndexBrowser from "./browser.tsx";
 
-export default pattern(() => {
-  const groceries = new Writable<SummarizablePiece>({
-    [NAME]: "Groceries",
-    summary: "Milk, eggs and bread",
+/** Links and summaries follow the same filter, in index order. */
+export const filter =
+  test("searches the summary and name, then clears the search", (t) => {
+    const a = t.owner("Ada");
+    const browser = SummaryIndexBrowser({
+      query: "",
+      entries: [{ name: "Groceries", summary: "Milk, eggs and bread" }, {
+        name: "Trip plan",
+        summary: "Train to the coast",
+      }],
+    });
+    return [
+      a.sees(browser.name, "Summary Index Tester"),
+      a.fills(control("status", "Index: 2 entries"), ""),
+      a.fills(control("status", "Showing 2 results"), ""),
+      a.sees(browser.summaries, ["Milk, eggs and bread", "Train to the coast"]),
+      a.fills(
+        control("rowgroup", "Milk, eggs and breadTrain to the coast"),
+        "",
+      ),
+      a.fills(control("link", "Groceries"), ""),
+      a.fills(control("link", "Trip plan"), ""),
+      a.fills(control("cell", "Milk, eggs and bread"), ""),
+      a.fills(control("cell", "Train to the coast"), ""),
+      a.fills(field("Search summaries"), "  COAST "),
+      a.sees(browser.summaries, ["Train to the coast"]),
+      a.fills(control("cell", "Train to the coast"), ""),
+      a.lacks(control("cell", "Milk, eggs and bread")),
+      a.fills(control("status", "Showing 1 results"), ""),
+      a.fills(control("status", "Index: 2 entries"), ""),
+      a.fills(field("Search summaries"), "grocer"),
+      a.sees(browser.summaries, ["Milk, eggs and bread"]),
+      a.fills(control("cell", "Milk, eggs and bread"), ""),
+      a.lacks(control("cell", "Train to the coast")),
+      a.fills(field("Search summaries"), "zebra"),
+      a.sees(browser.summaries, []),
+      a.fills(control("rowgroup", ""), ""),
+      a.fills(control("status", "Showing 0 results"), ""),
+      a.lacks(control("link", "Groceries")),
+      a.lacks(control("link", "Trip plan")),
+      a.fills(field("Search summaries"), ""),
+      a.sees(browser.name, "Summary Index Tester"),
+      a.fills(control("status", "Index: 2 entries"), ""),
+      a.fills(control("status", "Showing 2 results"), ""),
+      a.sees(browser.summaries, ["Milk, eggs and bread", "Train to the coast"]),
+      a.fills(
+        control("rowgroup", "Milk, eggs and breadTrain to the coast"),
+        "",
+      ),
+    ];
   });
-  const trip = new Writable<SummarizablePiece>({
-    [NAME]: "Trip plan",
-    summary: "Train to the coast",
+
+/** Equal names retain their own summaries and each session searches independently. */
+export const sessions =
+  test("keeps duplicate names in order and filters only the active session", (t) => {
+    const owner = t.owner("Ada");
+    const second = owner.session("Other");
+    const reader = t.reader("Ben");
+    const browser = SummaryIndexBrowser({
+      entries: [{ name: "Trip", summary: "Train" }, {
+        name: "Trip",
+        summary: "Bus",
+      }],
+    });
+    return [
+      owner.fills(field("Search summaries"), "  train "),
+      owner.sees(browser.summaries, ["Train"]),
+      owner.fills(control("link", "Trip"), ""),
+      second.sees(browser.summaries, ["Train", "Bus"]),
+      second.fills(field("Search summaries"), "BUS"),
+      second.sees(browser.summaries, ["Bus"]),
+      second.fills(control("link", "Trip"), ""),
+      reader.sees(browser.summaries, ["Train", "Bus"]),
+      owner.sees(browser.summaries, ["Train"]),
+      owner.fills(field("Search summaries"), "   "),
+      owner.sees(browser.summaries, ["Train", "Bus"]),
+      second.sees(browser.summaries, ["Bus"]),
+    ];
   });
-  const query = new Writable("");
-  const browser = SummaryIndexBrowser({
-    entries: [
-      { piece: groceries, name: "Groceries", summary: "Milk, eggs and bread" },
-      { piece: trip, name: "Trip plan", summary: "Train to the coast" },
-    ],
-    query,
-  });
-  const tester = SummaryIndexTester({});
-
-  const assert_named_and_counts_every_entry = assert(() =>
-    browser[NAME] === "Summary Index Tester" &&
-    hasText(browser[UI], "Index: 2 entries") &&
-    hasText(browser[UI], "Showing 2 results")
-  );
-  const assert_lists_every_entry_with_its_piece = assert(() =>
-    rowSummaries(browser[UI]).join() ===
-      "Milk, eggs and bread,Train to the coast" &&
-    countElements(browser[UI], "cf-cell-link") === 2
-  );
-
-  const action_search_summary = action(() => query.set("  COAST "));
-  const assert_lists_the_summary_match = assert(() =>
-    rowSummaries(browser[UI]).join() === "Train to the coast" &&
-    hasText(browser[UI], "Showing 1 results") &&
-    hasText(browser[UI], "Index: 2 entries")
-  );
-
-  const action_search_name = action(() => query.set("grocer"));
-  const assert_lists_the_name_match = assert(() =>
-    rowSummaries(browser[UI]).join() === "Milk, eggs and bread"
-  );
-
-  const action_search_nothing = action(() => query.set("zebra"));
-  const assert_lists_nothing = assert(() =>
-    rowSummaries(browser[UI]).length === 0 &&
-    hasText(browser[UI], "Showing 0 results")
-  );
-
-  const action_clear_search = action(() => query.set(""));
-
-  const assert_tester_lists_nothing_without_an_index = assert(() =>
-    tester[NAME] === "Summary Index Tester" &&
-    hasText(tester[UI], "Index: 0 entries") &&
-    rowSummaries(tester[UI]).length === 0
-  );
-
-  return {
-    [TESTS]: [
-      { assertion: assert_named_and_counts_every_entry },
-      { assertion: assert_lists_every_entry_with_its_piece },
-
-      { action: action_search_summary },
-      { assertion: assert_lists_the_summary_match },
-
-      { action: action_search_name },
-      { assertion: assert_lists_the_name_match },
-
-      { action: action_search_nothing },
-      { assertion: assert_lists_nothing },
-
-      { action: action_clear_search },
-      { assertion: assert_named_and_counts_every_entry },
-
-      { assertion: assert_tester_lists_nothing_without_an_index },
-    ],
-    browser,
-    tester,
-  };
-});

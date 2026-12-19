@@ -4,16 +4,13 @@ Status: draft 0.1
 
 This profile defines how an agent harness participates in Contextual Flow
 Control without becoming the source of authoritative CFC meaning. The
-[deployment mode matrix](../cfc-enforcement-matrix.md) defines the public
-enforcement-mode vocabulary. The clauses below are the complete harness-facing
-obligations; the runner owns broader label, policy, and release semantics.
+[runtime profile](../compiled-row-runtime/conformance-statement.md) records
+the decisions the kernel implements and the limits of its coverage. The
+clauses below define the harness obligations. The engine owns label,
+policy and release decisions.
 
-The public transport types include the
-[prompt-slot binding](../../../runtime/cf-harness/src/contracts/prompt-slot.ts),
-[invocation context](../../../runtime/cf-harness/src/contracts/cfc-invocation-context.ts),
-[mediated observation](../../../runtime/cf-harness/src/contracts/observation.ts),
-and [policy trace](../../../runtime/cf-harness/src/contracts/policy-trace.ts)
-contracts.
+The [harness records](../../../runtime/core/harness/records/README.md)
+define the wire types for the control protocol and exported runs.
 
 ## 1. Architectural split
 

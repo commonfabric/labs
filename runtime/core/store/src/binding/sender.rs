@@ -1,0 +1,232 @@
+//! SHARE-25 charges a row to the sender who created it until removal.
+//! A row's application owner and optional statement issuer serve other purposes.
+
+use std::{borrow::Cow, collections::BTreeMap};
+
+use rusqlite::params;
+
+use super::{Database, Error, Result, Row, Schema, Snapshot};
+use crate::{
+    log::SenderChange,
+    schema::{RelationKey, admin::PrincipalId},
+    sequencer::{EventOverlay, RowChange, RowKey},
+};
+
+/// Independent deployment bounds on live sender rows in one space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SenderLimits {
+    pub rows: u64,
+    pub rows_per_principal: u64,
+    pub bytes: u64,
+    pub bytes_per_principal: u64,
+}
+
+impl Default for SenderLimits {
+    fn default() -> Self {
+        Self {
+            rows: 1024,
+            rows_per_principal: 64,
+            bytes: 2 * 1024 * 1024,
+            bytes_per_principal: 256 * 1024,
+        }
+    }
+}
+
+// Use the logical row before value externalization. Count fixed-width header
+// and label slots, the occurrence key, and each field ID and encoded value.
+fn encoded_bytes(schema: &Schema, row: &Row) -> Result<u64> {
+    let mut fields = Cow::Borrowed(&row.fields);
+    schema
+        .normalize_values(&mut fields)
+        .map_err(Error::Format)?;
+    // ID, partition, owner, five row labels and version.
+    const HEADER: u64 = 32 + 4 + 32 + 5 * 4 + 8;
+    let mut bytes = HEADER
+        + 32 * u64::from(row.issuer.is_some())
+        + 8 * u64::from(row.expiry.is_some())
+        + row.occurrence.as_ref().map_or(0, |v| v.len() as u64)
+        + 4 * (row.field_labels.len() + row.visibility.len()) as u64
+        + 12 * row.reference_labels.len() as u64;
+    for (id, value) in fields.iter() {
+        let field = schema
+            .fields
+            .get(id)
+            .ok_or(Error::Format("Unknown sender row field"))?;
+        bytes += 4 + field.kind.store(value)?.len() as u64;
+    }
+    Ok(bytes)
+}
+
+pub(crate) type Origins = BTreeMap<RowKey, Option<PrincipalId>>;
+
+#[derive(Default)]
+struct Usage {
+    rows: u64,
+    bytes: u64,
+    affected: bool,
+}
+
+impl Snapshot<'_> {
+    /// Projects the final charge of each key over the durable rows and this
+    /// batch's accepted prefix. Only new rows acquire the acting principal.
+    pub(crate) fn fits_sender(
+        &self,
+        limits: SenderLimits,
+        actor: PrincipalId,
+        pending: &BTreeMap<RowKey, RowChange>,
+        origins: &Origins,
+        overlay: &mut EventOverlay,
+    ) -> Result<bool> {
+        let mut totals = BTreeMap::new();
+        self.db.scan(
+            "SELECT principal, COUNT(*), SUM(bytes) FROM sender_rows GROUP BY principal",
+            [],
+            |r| {
+                totals.insert(
+                    PrincipalId(r.get(0)?),
+                    Usage {
+                        rows: r.get(1)?,
+                        bytes: r.get(2)?,
+                        affected: false,
+                    },
+                );
+                Ok(true)
+            },
+        )?;
+        // Collapse repeated writes in the same order as BatchRows::merge.
+        let mut changes = BTreeMap::new();
+        for (&key, change) in pending {
+            changes.insert(key, (change.after.as_ref(), false));
+        }
+        for (relation, row) in &overlay.upserts {
+            changes.insert((*relation, row.id), (Some(row), true));
+        }
+        for &key in &overlay.deletes {
+            changes.insert(key, (None, true));
+        }
+        for (key, (row, current)) in changes {
+            let prior = charge(self.db, key)?;
+            if let Some((sender, bytes)) = prior {
+                let usage = totals
+                    .get_mut(&sender)
+                    .ok_or(Error::Format("Missing sender total"))?;
+                usage.rows = usage.rows.saturating_sub(1);
+                usage.bytes = usage.bytes.saturating_sub(bytes);
+            }
+            let Some(row) = row else { continue };
+            let created = match pending.get(&key) {
+                Some(change) => change.after.is_none(),
+                None => prior.is_none() && self.get(key.0, &key.1)?.is_none(),
+            };
+            let sender = if created {
+                overlay.sender_origins.insert(key, Some(actor));
+                Some(actor)
+            } else {
+                origins
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_else(|| prior.map(|v| v.0))
+            };
+            if let Some(sender) = sender {
+                let usage = totals.entry(sender).or_default();
+                usage.rows += 1;
+                usage.bytes += encoded_bytes(self.catalog.schema(key.0)?, row)?;
+                usage.affected |= current;
+            }
+        }
+        let mut space = Usage::default();
+        for usage in totals.values() {
+            // A member can grow one sender's rows past its own limit.
+            // Other senders keep their individual allowances.
+            if usage.affected
+                && (usage.rows > limits.rows_per_principal
+                    || usage.bytes > limits.bytes_per_principal)
+            {
+                return Ok(false);
+            }
+            space.rows += usage.rows;
+            space.bytes += usage.bytes;
+        }
+        Ok(space.rows <= limits.rows && space.bytes <= limits.bytes)
+    }
+}
+
+pub(super) fn remove(db: &Database, (relation, id): RowKey) -> Result<()> {
+    db.execute(
+        "DELETE FROM sender_rows WHERE lineage=? AND relation=? AND row_id=?",
+        params![relation.lineage.0, relation.relation.0, id],
+    )?;
+    Ok(())
+}
+
+fn charge(db: &Database, (relation, id): RowKey) -> Result<Option<(PrincipalId, u64)>> {
+    Ok(db
+        .query(
+            "SELECT principal, bytes FROM sender_rows WHERE lineage=? AND relation=? AND row_id=?",
+            params![relation.lineage.0, relation.relation.0, id],
+            |r| Ok((PrincipalId(r.get(0)?), r.get(1)?)),
+        )?
+        .pop())
+}
+
+pub(super) fn refresh(
+    db: &Database,
+    relation: RelationKey,
+    schema: &Schema,
+    row: &Row,
+) -> Result<()> {
+    if charge(db, (relation, row.id))?.is_some() {
+        db.execute(
+            "UPDATE sender_rows SET bytes=? WHERE lineage=? AND relation=? AND row_id=?",
+            params![
+                encoded_bytes(schema, row)?,
+                relation.lineage.0,
+                relation.relation.0,
+                row.id
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Records lifetime changes in the same transaction as the application row.
+pub(crate) fn transition(
+    db: &Database,
+    key: RowKey,
+    schema: &Schema,
+    new: bool,
+    row: Option<&Row>,
+    origins: &Origins,
+) -> Result<Option<SenderChange>> {
+    let (relation, id) = key;
+    let after = match row {
+        None => None,
+        Some(_) => match origins.get(&key) {
+            None => return Ok(None),
+            Some(sender) => *sender,
+        },
+    };
+    let before = if new {
+        None
+    } else {
+        charge(db, key)?.map(|v| v.0)
+    };
+    if before == after {
+        return Ok(None);
+    }
+    if let (Some(sender), Some(row)) = (after, row) {
+        db.execute(
+            "INSERT OR REPLACE INTO sender_rows VALUES(?,?,?,?,?)",
+            params![
+                relation.lineage.0,
+                relation.relation.0,
+                id,
+                sender.0,
+                encoded_bytes(schema, row)?
+            ],
+        )?;
+    } else if row.is_some() {
+        remove(db, key)?;
+    }
+    Ok(Some(SenderChange { before, after }))
+}

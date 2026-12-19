@@ -1,0 +1,108 @@
+{
+  "id": "t1-workshop-signup",
+  "tier": 1,
+  "title": "Repair café workshop signup",
+  "spec": {
+    "idea": {
+      "name": "A place at the repair table",
+      "does": "Lets the desk volunteer register people for a repair workshop and see who is coming.",
+      "people": [
+        "Lin",
+        "Sofia"
+      ],
+      "why": "A second visitor often arrives while the first is still looking for a model number. Lin needs to keep both slips open.",
+      "scenario": "Lin starts a slip for each visitor in a separate tab. Sofia sets out tools from the finished registrations."
+    },
+    "verbs": [
+      {
+        "name": "Prepare a slip",
+        "does": "Lin enters a visitor’s name, the item to repair and a workshop time. Unfinished slips stay in the tab where Lin starts them."
+      },
+      {
+        "name": "Book a place",
+        "does": "Require a listed time. Refuse an empty name or item, including one made up of spaces. Point out any problem and leave the entire slip in place. On success, put one registration on the roster and clear just that slip."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Saturday at the repair café",
+        "entries": [
+          {
+            "title": "10:00 a.m.",
+            "body": "Bring a lamp or small appliance to the front table.",
+            "sources": []
+          },
+          {
+            "title": "2:00 p.m.",
+            "body": "Bring a bag or garment to the sewing table.",
+            "sources": []
+          },
+          {
+            "title": "Desk note",
+            "body": "The roster starts empty. Each slip needs a time, even when only one workshop fits the item.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Unfinished slip and corrections",
+        "visibleTo": "Lin in the tab where the slip began"
+      },
+      {
+        "data": "Completed registrations",
+        "visibleTo": "Lin and Sofia"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 1,
+    "primitives": [
+      "PerSession",
+      "PerSpace",
+      "handler",
+      "UI"
+    ],
+    "surface": "native",
+    "agent": "",
+    "goals": [
+      {
+        "who": "Lin",
+        "role": "writer",
+        "tries": "start a morning booking for Owen’s lamp and an afternoon booking for Mei’s bag in separate tabs",
+        "succeedsWhen": "each tab retains its own three values when Lin switches between them and the roster is still empty"
+      },
+      {
+        "who": "Lin",
+        "role": "writer",
+        "tries": "try noon for Owen, then try a missing time and spaces in each required text field in turn",
+        "succeedsWhen": "each attempt identifies the bad entry, preserves every value as entered and leaves both the roster and Mei’s slip unchanged"
+      },
+      {
+        "who": "Lin",
+        "role": "writer",
+        "tries": "finish Owen’s booking for the morning while Mei waits",
+        "succeedsWhen": "Owen appears once with a lamp at 10:00 a.m., the first slip is blank and the second still holds Mei’s bag at 2:00 p.m."
+      },
+      {
+        "who": "Sofia",
+        "role": "reader",
+        "tries": "plan the tools for confirmed visitors",
+        "succeedsWhen": "only the lamp booking appears, with no unfinished booking for Mei"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Lin",
+        "what": "In either tab, any field value or validation error from the other tab while that other tab holds an unfinished slip, including after the first tab commits a booking"
+      },
+      {
+        "who": "Sofia",
+        "what": "Any visitor details or validation errors from an uncommitted booking, even after a failed attempt"
+      }
+    ],
+    "changes": [],
+    "notes": "Use two concurrent sessions for the same writer. Test invalid times through the verb even if the UI limits the choices. Restore valid values between refusals. Compare PerSession drafts with the PerSpace roster."
+  }
+}

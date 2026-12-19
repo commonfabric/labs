@@ -1,0 +1,528 @@
+//! A pure projection supplies candidates. Only a verified writer rule can
+//! consume a candidate and commit its marker with the target event.
+use super::*;
+
+impl<'a> Lower<'a, '_> {
+    pub(super) fn link_issues(&mut self) -> Result<()> {
+        if self
+            .plan
+            .rules
+            .values()
+            .any(|r| matches!(r.principal, RulePrincipal::Writer { .. }))
+        {
+            for slot in self.state.values() {
+                if let Some(i) = self.plan.inputs.get_mut(&slot.input) {
+                    i.scope = Some(self.plan.relations[&slot.relation].scope);
+                }
+            }
+        }
+
+        for id in self.plan.rules.keys().copied().collect::<Vec<_>>() {
+            let RulePrincipal::Writer { scope, .. } = self.plan.rules[&id].principal else {
+                continue;
+            };
+            let (&query, q) = self
+                .plan
+                .queries
+                .iter()
+                .rev()
+                .find(|(_, q)| q.issues(&self.plan, id))
+                .ok_or_else(|| {
+                    Error::error("", "PLAN-105", "Use the issued value in a projection")
+                })?;
+            if !self.plan.issue_scope_allows(q, scope) {
+                return Err(Error::error(
+                    "",
+                    "LANG-136",
+                    "An issue cannot read session or presence fields. Use PerUser for user fields",
+                ));
+            }
+            self.plan.rules.get_mut(&id).unwrap().query = query;
+        }
+        Ok(())
+    }
+
+    /// Slice each issue out of the UI frame before unrelated holes add
+    /// session inputs and presence reads to the rendering query.
+    pub(super) fn ui_issues(
+        &mut self,
+        frame: &Frame,
+        parameters: &[Parameter],
+        inputs: &Set<ViewInput>,
+    ) -> Result<()> {
+        let mut next = frame.block.parameters.len() as u32;
+        for ins in &frame.block.instructions {
+            let Some(ty) = ins.result else { continue };
+            let value = ValueId(next);
+            next += 1;
+            let issue = |op: &Operation| matches!(op, Operation::Issue { .. });
+            if !issue(&ins.operation)
+                && !matches!(&ins.operation,Operation::If{yes,no,..} if yes.body.contains_op(issue)||no.body.contains_op(issue))
+            {
+                continue;
+            }
+            let mut f = frame.clone_with_budget(self.graph.budget)?;
+            self.fork_projection(&mut f);
+            let row_type = self.ty(TypeDef::Row {
+                fields: [(FieldId(0), field_type(ty))].into(),
+            });
+            let row = f.push(
+                row_type,
+                Operation::RecordNew {
+                    fields: vec![RecordEntry { field: 0, value }],
+                },
+                Trace::new(),
+            );
+            let result = self.ty(TypeDef::Array { element: row_type });
+            let rows = f.push(
+                result,
+                Operation::ArrayNew {
+                    elements: vec![row.id],
+                },
+                Trace::new(),
+            );
+            f.block.exit = Exit::Return {
+                value: Some(rows.id),
+            };
+            let mut parameters = parameters.to_vec();
+            let mut inputs = inputs.clone();
+            view::compact(
+                &self.plan.functions,
+                &mut f.block,
+                &mut inputs,
+                &mut parameters,
+            )?;
+            let function = self.finish(f, result, false)?;
+            let reads = &self.plan.functions[function.0 as usize].effects.reads;
+            inputs.extend(
+                reads
+                    .relations
+                    .iter()
+                    .map(|&relation| ViewInput::Relation { relation }),
+            );
+            let query = (0..=u32::MAX)
+                .rev()
+                .map(QueryId)
+                .find(|id| !self.plan.queries.contains_key(id))
+                .unwrap();
+            let node = NodeId(0);
+            let site = self
+                .plan
+                .rules
+                .iter()
+                .find_map(|(id, rule)| match rule.principal {
+                    RulePrincipal::Writer { site, .. }
+                        if self.plan.functions[function.0 as usize].body.contains_op(
+                            |op| matches!(op,Operation::Issue{rule,..} if rule==id),
+                        ) =>
+                    {
+                        Some(site)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| frame.fail("Missing issue site"))?;
+            let arguments = parameters
+                .iter()
+                .map(|p| QueryArgument::Parameter { id: p.id })
+                .collect();
+            let operator = Operator::ApplyWithArguments {
+                sources: vec![],
+                arguments,
+                function,
+                site,
+            };
+            self.plan.queries.insert(
+                query,
+                QueryDef {
+                    parameters,
+                    nodes: vec![QueryNode { operator, row_type }],
+                    output: QueryEdge { node, row_type },
+                    viewer_dependent: inputs.contains(&ViewInput::Viewer),
+                    inputs,
+                    identity: ElementIdentity::Untraced,
+                    row_set_mode: RowSetMode::Strict,
+                    evaluation: Evaluation::Recompute,
+                    guards: vec![],
+                },
+            );
+            for target in [
+                LabelTarget::OperatorColumn {
+                    query,
+                    node,
+                    field: FieldId(0),
+                },
+                LabelTarget::ElementOrder { query, node },
+                LabelTarget::ElementExistence { query, node },
+            ] {
+                self.plan.labels.insert(target, LabelExpr::Dynamic);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn issue_value(
+        &mut self,
+        f: &mut Frame,
+        c: &'a CallExpression<'a>,
+        args: &[&'a Expression<'a>],
+        agent: bool,
+    ) -> Result<Value> {
+        if !f.pure {
+            return Err(f.fail("LANG-136 requires a derived position"));
+        }
+        let origin = (f.file.clone(), c.span.start);
+        let path = self
+            .sites
+            .get(&origin)
+            .cloned()
+            .ok_or_else(|| f.fail("declare the issue in the pattern body"))?;
+        let id = self.lock.relations.active[&path];
+        let site = self
+            .lock
+            .site_id(&path)
+            .map_err(|_| f.fail("missing issue site"))?;
+        let output = self.scalar(&self.graph.checked(&f.file, c.span)?.clone())?;
+        let mut attr = Field::new(Ty::Void);
+        attr.attributes = self.graph.facts.issue_attributes[&origin].clone();
+        let scope = if attr.attributes.iter().any(|(n, _)| n == "PerUser") {
+            Scope::PerUser
+        } else {
+            Scope::PerSpace
+        };
+        let handler = if agent {
+            HandlerId(self.lock.handlers.active[&path])
+        } else {
+            self.verb(f, args[0])?
+                .ok_or_else(|| f.fail("expected a bound verb"))?
+        };
+        let mut expr = args[usize::from(!agent)].get_inner_expression();
+        let guard = if let Expression::ConditionalExpression(test) = expr {
+            let yes = self.undefined(f, &test.alternate);
+            if !yes && !self.undefined(f, &test.consequent) {
+                return Err(f.fail("use undefined to hold an event"));
+            }
+            expr = if yes {
+                &test.consequent
+            } else {
+                &test.alternate
+            };
+            let cond = self.expr(f, &test.test)?;
+            Some((self.truthy(f, cond)?, yes))
+        } else {
+            None
+        };
+        let mut branch;
+        let frame = if let Some((cond, yes)) = &guard {
+            branch = self.branch_frame(f, u32::from(!yes))?;
+            branch.branch.extend(cond.trace.clone());
+            &mut branch
+        } else {
+            &mut *f
+        };
+        let mut key_expr = args.get(2).copied();
+        let event = if agent {
+            let opts = search::options(frame, expr)?;
+            key_expr = opts.get("key").copied();
+            if let Some(bound) = opts.get("ceiling") {
+                if attr
+                    .attributes
+                    .iter()
+                    .any(|(name, _)| name == "MaxConfidentiality")
+                {
+                    return Err(frame.fail("Specify one response ceiling"));
+                }
+                let Expression::ArrayExpression(parts) = bound.get_inner_expression() else {
+                    return Err(
+                        frame.fail("Use an array of principal inputs for the response ceiling")
+                    );
+                };
+                let mut clauses = Vec::new();
+                for item in &parts.elements {
+                    let Some(Binding::Field(name)) =
+                        item.as_expression().and_then(|e| self.binding(frame, e))
+                    else {
+                        return Err(frame.fail("Expected a principal input"));
+                    };
+                    if !self.policy_inputs.contains_key(&name) {
+                        return Err(frame.fail("Expected a principal input"));
+                    }
+                    let subject = Ty::record([("input", Ty::Literal(name.as_str().into()))]);
+                    clauses.push(Ty::record([
+                        (
+                            "type",
+                            Ty::Literal("https://commonfabric.org/cfc/atom/User".into()),
+                        ),
+                        ("subject", subject),
+                    ]));
+                }
+                attr.attributes
+                    .push(("MaxConfidentiality".into(), Some(Ty::Tuple(clauses.into()))));
+            }
+            self.agent_payload(frame, c, &opts)?
+        } else {
+            let ty = self.plan.handlers[&handler].argument_row_type;
+            let TypeDef::Row { fields } = self.plan.types[ty.0 as usize].clone() else {
+                return Err(frame.fail("expected a verb event"));
+            };
+            let mut values = Map::new();
+            if self.undefined(frame, expr) {
+                let opt = self.optional(ty);
+                frame.push(opt, Operation::OptionalNone, Trace::new())
+            } else {
+                if matches!(expr.get_inner_expression(), Expression::ObjectExpression(_)) {
+                    for (name, e) in search::options(frame, expr)? {
+                        let field = *self.events[&handler]
+                            .get(&name)
+                            .ok_or_else(|| frame.fail("unknown event field"))?;
+                        let want = self.read_type(&fields[&field]);
+                        values.insert(field, self.expected(frame, e, want)?);
+                    }
+                } else if fields.len() == 1 && self.events[&handler].contains_key("value") {
+                    values.insert(
+                        FieldId(0),
+                        self.expected(frame, expr, fields[&FieldId(0)].ty)?,
+                    );
+                } else {
+                    let row = self.expr(frame, expr)?;
+                    for (name, field) in self.events[&handler].clone() {
+                        values.insert(field, self.member(frame, row.clone(), &name, expr.span())?);
+                    }
+                }
+                self.event_record(frame, ty, values)
+            }
+        };
+        let key = if let Some(key) = key_expr {
+            self.expr(frame, key)?
+        } else {
+            self.text_value(frame, "")
+        };
+        if !self.plan.issue_key(key.ty) {
+            return Err(frame.fail("LANG-136 requires a scalar, reference or record key"));
+        }
+        let rule = RuleId(id);
+        if !self.plan.rules.contains_key(&rule) {
+            let bytes = self.ty(TypeDef::Bytes);
+            let int = self.ty(TypeDef::Int);
+            let response = self.response_relation(RelationId(id), bytes, int, Some(output), false);
+            self.plan.relations.get_mut(&RelationId(id)).unwrap().scope = scope;
+            let ceiling = if agent {
+                self.agent_handler(frame, c, &path, handler, EffectId(id), event.ty, response)?;
+                self.policy(&path, &attr, "MaxConfidentiality")?
+            } else {
+                None
+            };
+            self.plan.rules.insert(
+                rule,
+                RuleDef {
+                    query: QueryId(0),
+                    handler,
+                    trigger: RuleTrigger::Change,
+                    principal: RulePrincipal::Writer {
+                        site,
+                        scope,
+                        output,
+                        agent,
+                        ceiling,
+                    },
+                    mode: RuleMode::LatestState,
+                    budget: RuleBudget {
+                        fuel: 1_000_000,
+                        effects: 64,
+                        interval_seconds: 1,
+                    },
+                },
+            );
+        }
+        let owner = frame.slots.get("$issueOwner").map(|v| v.id);
+        let result = frame.push(
+            output,
+            Operation::Issue {
+                rule,
+                event: event.id,
+                key: key.id,
+                owner,
+            },
+            event.trace.into_iter().chain(key.trace).collect(),
+        );
+        if let Some((cond, yes)) = guard {
+            let active = frame
+                .clone_with_budget(self.graph.budget)?
+                .arm(output, Some(result.id));
+            let mut idle = self.branch_frame(f, u32::from(yes))?;
+            let pending = self.literal(&mut idle, TypeDef::Bool, Literal::Bool { value: true });
+            let empty = idle.push(
+                output,
+                Operation::RecordNew {
+                    fields: vec![RecordEntry {
+                        field: 1,
+                        value: pending.id,
+                    }],
+                },
+                Trace::new(),
+            );
+            let inactive = idle.arm(output, Some(empty.id));
+            let (a, b) = if yes {
+                (active, inactive)
+            } else {
+                (inactive, active)
+            };
+            return Ok(f.push(
+                output,
+                Operation::If {
+                    condition: cond.id,
+                    yes: Box::new(a),
+                    no: Box::new(b),
+                },
+                result.trace.into_iter().chain(cond.trace).collect(),
+            ));
+        }
+        Ok(result)
+    }
+
+    fn agent_payload(
+        &mut self,
+        f: &mut Frame,
+        c: &CallExpression,
+        opts: &Map<String, &'a Expression<'a>>,
+    ) -> Result<Value> {
+        let text = self.ty(TypeDef::String);
+        let strings = self.ty(TypeDef::Array { element: text });
+        let e = opts["prompt"];
+        if let Expression::ArrayExpression(array) = e.get_inner_expression()
+            && array.elements.is_empty()
+        {
+            return Err(f.fail("LANG-137 requires at least one prompt part"));
+        }
+        let prompt = if matches!(self.graph.checked(&f.file, e.span())?, Ty::Array(..)) {
+            self.expected(f, e, strings)?
+        } else {
+            let v = self.expected(f, e, text)?;
+            f.push(
+                strings,
+                Operation::ArrayNew {
+                    elements: vec![v.id],
+                },
+                v.trace,
+            )
+        };
+        let tools = if let Some(e) = opts.get("tools") {
+            self.expected(f, e, strings)?
+        } else {
+            f.push(
+                strings,
+                Operation::ArrayNew { elements: vec![] },
+                Trace::new(),
+            )
+        };
+        let profile = if let Some(e) = opts.get("profile") {
+            self.expected(f, e, text)?
+        } else {
+            self.text_value(f, "")
+        };
+        let progress = if let Some(e) = opts.get("progress") {
+            self.expr(f, e)?
+        } else {
+            self.literal(f, TypeDef::Bool, Literal::Bool { value: false })
+        };
+        let ty = &self.graph.facts.calls[&(f.file.clone(), c.span.start, c.span.end)].2[0];
+        let schema = self.data_schema(f, ty)?.to_string();
+        let schema = self.text_value(f, &schema);
+        let mut values = vec![prompt, tools, profile, progress, schema];
+        if let Some(inputs) = opts.get("inputs") {
+            for (name, e) in search::options(f, inputs)? {
+                values.push(self.text_value(f, &name));
+                let reference = if let Some(Binding::Field(field)) = self.binding(f, e)
+                    && let Some(slot) = self.state.get(&field)
+                    && slot.field.is_none()
+                {
+                    let id = slot.relation.0;
+                    let relation = self.literal(
+                        f,
+                        TypeDef::Int,
+                        Literal::Int {
+                            value: i64::from(id),
+                        },
+                    );
+                    let path = self.text_value(f, &field);
+                    let ty = self.layout(&[relation.ty, path.ty]);
+                    self.value_record(f, ty, &[relation, path])
+                } else {
+                    let v = self.expr(f, e)?;
+                    if !matches!(
+                        self.plan.types[v.ty.0 as usize],
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { .. } | RefKind::Instance { .. }
+                        }
+                    ) {
+                        return Err(f.fail("agent inputs must be references"));
+                    }
+                    v
+                };
+                values.push(reference);
+            }
+        }
+        let ty = self.ty(TypeDef::Row {
+            fields: values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (FieldId(i as u32), field_type(v.ty)))
+                .collect(),
+        });
+        Ok(self.value_record(f, ty, &values))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn agent_handler(
+        &mut self,
+        f: &Frame,
+        c: &CallExpression,
+        path: &str,
+        handler: HandlerId,
+        effect: EffectId,
+        arg: TypeId,
+        response: TypeId,
+    ) -> Result<()> {
+        let mut identity = self.frame(&f.file, true);
+        let v = identity.param(arg);
+        identity.block.exit = Exit::Return { value: Some(v.id) };
+        let request = self.finish(identity, arg, false)?;
+        let receiver = HandlerId(self.lock.handlers.active[&format!("{path}/receive")]);
+        let mut receive = self.frame(&f.file, false);
+        let v = receive.param(response);
+        receive.block.exit = Exit::Return { value: Some(v.id) };
+        self.internal_handler(receiver, receive, response, response)?;
+        self.plan.effects.insert(
+            effect,
+            EffectDef {
+                sink: "harness".into(),
+                request,
+                response,
+                repeatable: false,
+                receiver,
+                request_label: LabelExpr::Dynamic,
+            },
+        );
+        self.plan
+            .labels
+            .insert(LabelTarget::EffectRequest { effect }, LabelExpr::Dynamic);
+        let mut dispatch = self.frame(&f.file, false);
+        let value = dispatch.param(arg);
+        let dest = self.influence(&dispatch, "harness", c.span, None, true);
+        let sink = self.sink(
+            &dispatch,
+            c.span,
+            "harness",
+            value.trace,
+            &RelationPolicies::default(),
+            None,
+        );
+        sink.dynamic = true;
+        sink.destination.insert(dest);
+        dispatch.effect(Operation::Enqueue {
+            effect,
+            request: value.id,
+        });
+        let unit = self.ty(TypeDef::Unit);
+        self.internal_handler(handler, dispatch, arg, unit)
+    }
+}

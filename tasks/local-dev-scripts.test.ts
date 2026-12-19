@@ -93,7 +93,6 @@ function inheritedEnv(names: string[]): Record<string, string> {
 interface FakeServerPorts {
   shell: number;
   toolshed: number;
-  console: number;
   inspector: number;
 }
 
@@ -116,7 +115,7 @@ function startLocalDevCommands(ports: FakeServerPorts): ServerCommands {
   ];
   return {
     start: ["scripts/start-local-dev.sh", ...portArgs],
-    stop: ["scripts/stop-local-dev.sh", "--cf-harness", ...portArgs],
+    stop: ["scripts/stop-local-dev.sh", ...portArgs],
   };
 }
 
@@ -178,7 +177,7 @@ async function startWithFakeServers(
     path.join(repoRoot, "ports.json"),
     path.join(dir, "ports.json"),
   );
-  for (const server of ["shell", "toolshed", "cf-harness"]) {
+  for (const server of ["shell", "toolshed"]) {
     await Deno.mkdir(path.join(dir, "runtime", server), { recursive: true });
   }
   await Deno.mkdir(path.join(dir, path.dirname(SHARED_PATTERN)), {
@@ -214,20 +213,19 @@ async function startWithFakeServers(
   const notices = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   const lifelines = Deno.listen({ hostname: "127.0.0.1", port: 0 });
 
-  const [shell, toolshed, consolePort, inspector] = freePorts(4);
+  const [shell, toolshed, inspector] = freePorts(3);
   const ports = {
     shell,
     toolshed,
-    console: consolePort,
     inspector,
     ...options.ports,
   };
   const commands = (options.commands ?? startLocalDevCommands)(ports);
   const env = {
     ...inheritedEnv(["HOME", "DENO_DIR"]),
+    CELL_CLI: path.join(binDir, "deno"),
     ...commands.env,
     ...options.env,
-    CF_HARNESS_CONSOLE_PORT: String(ports.console),
     FAKE_DEV_SERVER_LOCK: lockFile,
     FAKE_DEV_SERVER_NOTICE_PORT: String(notices.addr.port),
     FAKE_DEV_SERVER_LIFELINE_PORT: String(lifelines.addr.port),
@@ -352,32 +350,6 @@ async function answers(port: number): Promise<boolean> {
   return response.ok;
 }
 
-/**
- * The console-launch arguments `start-local-dev.sh` builds for one fabric,
- * with `env` over the fixed values the rest of the launch needs.
- */
-async function consoleLaunchArgs(
-  env: Record<string, string>,
-): Promise<string[]> {
-  const { stdout } = await new Deno.Command("bash", {
-    args: ["-c", "source scripts/common/console-args.sh\nconsole_launch_args"],
-    cwd: repoRoot,
-    env: {
-      CONSOLE_PORT: "8135",
-      TOOLSHED_API_URL: "http://localhost:8000",
-      CONSOLE_STORE: "/store",
-      ...env,
-      PATH: Deno.env.get("PATH") ?? "",
-    },
-    clearEnv: true,
-    stdout: "piped",
-    stderr: "inherit",
-  }).output();
-  return new TextDecoder().decode(stdout).trim().split("\n").filter((line) =>
-    line !== ""
-  );
-}
-
 describe("local-dev-scripts", () => {
   describe("start-local-dev.sh", () => {
     it("names the server and the port an offset makes unreachable", async () => {
@@ -400,68 +372,6 @@ describe("local-dev-scripts", () => {
       expect(stderr).toMatch(/(shell|toolshed) exited before it became ready/);
     });
 
-    it("forwards `--allow-skill-scripts` to the console launch when named", async () => {
-      // The launch site sits behind the toolshed and shell coming up, so a
-      // test driving the whole script never reaches it. The arguments it
-      // builds are asserted directly instead, which is what a deleted
-      // forwarding line would otherwise slip past.
-      const named = await consoleLaunchArgs({
-        CF_HARNESS_ALLOW_SKILL_SCRIPTS_FLAG: "true",
-      });
-      expect(named).toContain("--allow-skill-scripts");
-
-      const unnamed = await consoleLaunchArgs({});
-      expect(unnamed).not.toContain("--allow-skill-scripts");
-      // The rest of the launch is unchanged either way.
-      expect(unnamed).toEqual([
-        "--port",
-        "8135",
-        "--fabric-api-url",
-        "http://localhost:8000",
-        "--store",
-        "/store",
-      ]);
-    });
-
-    it("forwards `--allow-browser-host` to the console server when named", async () => {
-      const named = await consoleLaunchArgs({
-        CF_HARNESS_ALLOW_BROWSER_HOST_FLAG: "true",
-        DB_PATH: "/space.sqlite",
-      });
-      // A server flag, so after the one `--`, beside `--space-db`.
-      expect(named.slice(named.indexOf("--"))).toEqual([
-        "--",
-        "--allow-browser-host",
-        "--space-db",
-        "/space.sqlite",
-      ]);
-      expect(named.filter((argument) => argument === "--")).toHaveLength(1);
-
-      const unnamed = await consoleLaunchArgs({ DB_PATH: "/space.sqlite" });
-      expect(unnamed).not.toContain("--allow-browser-host");
-      expect(unnamed.slice(unnamed.indexOf("--"))).toEqual([
-        "--",
-        "--space-db",
-        "/space.sqlite",
-      ]);
-    });
-
-    it("parses `--allow-skill-scripts` beside `--cf-harness`", async () => {
-      // What this reaches is the argument loop: the flag is recognized rather
-      // than falling into its catch-all, and the run still ends at the port
-      // check. It does NOT reach the console-launch invocation, so it says
-      // nothing about the flag being forwarded — that block sits behind the
-      // toolshed and shell coming up, which a stubbed `deno` never does.
-      const { code, stderr } = await runScript(
-        "start-local-dev.sh",
-        UNREACHABLE_SHELL_OFFSET,
-        { args: ["--cf-harness", "--allow-skill-scripts"] },
-      );
-
-      expect(code).toBe(PORT_UNREACHABLE_EXIT);
-      expect(stderr).not.toContain("--allow-skill-scripts");
-    });
-
     it("answers from the recorded list, not from the environment", async () => {
       const { code, stderr } = await runScript(
         "start-local-dev.sh",
@@ -476,14 +386,13 @@ describe("local-dev-scripts", () => {
       // A command runner that ends what a command leaves in its process
       // group, once the command returns, ends the group this way.
 
-      await using run = await startWithFakeServers({ args: ["--cf-harness"] });
+      await using run = await startWithFakeServers();
       expect((await run.child.status).code).toBe(0);
-      expect(await run.drained).toContain("Console:  http://");
       expect(() => Deno.kill(-run.child.pid, "SIGKILL")).toThrow(
         Deno.errors.NotFound,
       );
-      const { shell, toolshed, console: consolePort } = run.ports;
-      for (const port of [shell, toolshed, consolePort]) {
+      const { shell, toolshed } = run.ports;
+      for (const port of [shell, toolshed]) {
         expect(await answers(port)).toBe(true);
       }
 
@@ -521,31 +430,6 @@ describe("local-dev-scripts", () => {
       await run.ended();
     });
 
-    it("reports the console as not running and leaves the other servers serving when its port is already in use", async () => {
-      // The occupant stands in for a console left over from an earlier
-      // launch, which answers health checks on the port as a console would.
-
-      const occupant = Deno.serve(
-        { port: 0, onListen() {} },
-        () => new Response("ok"),
-      );
-      await using run = await startWithFakeServers({
-        args: ["--cf-harness"],
-        ports: { console: occupant.addr.port },
-      });
-      // Declared after the run so that it closes first: `stop-local-dev.sh`
-      // stops every `deno` listening on the run's ports, and this one is the
-      // process running the test.
-      await using _occupant = occupant;
-      expect((await run.child.status).code).toBe(0);
-      expect(await run.drained).toContain(
-        "Console:  NOT RUNNING — it exited before answering (exit 1)",
-      );
-      for (const port of [run.ports.shell, run.ports.toolshed]) {
-        expect(await answers(port)).toBe(true);
-      }
-    });
-
     it("ends its servers and exits 1 when a server binds and then answers 503", async () => {
       await using run = await startWithFakeServers({
         env: { FAKE_DEV_SERVER_UNHEALTHY: "toolshed" },
@@ -555,17 +439,6 @@ describe("local-dev-scripts", () => {
         `toolshed answered http://localhost:${run.ports.toolshed}/_health with HTTP 503, not 200`,
       );
       await run.ended();
-    });
-
-    it("reports the console as not running when it binds and then answers 503", async () => {
-      await using run = await startWithFakeServers({
-        args: ["--cf-harness"],
-        env: { FAKE_DEV_SERVER_UNHEALTHY: "console" },
-      });
-      expect((await run.child.status).code).toBe(0);
-      expect(await run.drained).toContain(
-        "Console:  NOT RUNNING — it answered /api/health with HTTP 503",
-      );
     });
 
     it("ends its servers when Ctrl-C interrupts it before they are ready", async () => {
@@ -594,29 +467,6 @@ describe("local-dev-scripts", () => {
         await run.ended();
       });
     }
-
-    it("ends the console alone when Ctrl-C interrupts it before the console is ready", async () => {
-      await using run = await startWithFakeServers({
-        args: ["--cf-harness"],
-        env: { FAKE_DEV_SERVER_SILENT: "console" },
-        awaitedLine: "Waiting for the cf-harness console to bind its port",
-      });
-      await Promise.all([run.holding(3), run.printed]);
-      Deno.kill(-run.child.pid, "SIGINT");
-      expect((await run.child.status).signal).toBe("SIGINT");
-      for (const port of [run.ports.shell, run.ports.toolshed]) {
-        expect(await answers(port)).toBe(true);
-      }
-      // Stopping the shell and toolshed alone ends every server only if the
-      // script ended the console.
-      await run.stop(
-        {},
-        startLocalDevCommands(run.ports).stop.filter((arg) =>
-          arg !== "--cf-harness"
-        ),
-      );
-      await run.ended();
-    });
 
     it("ends its servers with its process group when it stays attached for Codex", async () => {
       // SIGKILL leaves the script no chance to stop them, so they end only

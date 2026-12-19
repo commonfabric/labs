@@ -3,7 +3,7 @@
 The fabric value model: the `FabricValue` types, and the codecs, hashing,
 comparison, cloning, and debug rendering that operate on them. The normative
 description is the formal spec, starting at
-[`1-fabric-values.md`](../../docs/specs/space-model-formal-spec/1-fabric-values.md).
+[`1-fabric-values.md`](../../docs/history/specs/space-model-formal-spec/1-fabric-values.md).
 
 ## Every exported class is frozen
 
@@ -48,7 +48,7 @@ Two things follow for a class written here:
 
 The format has an implementation state how large a value it guarantees to
 handle, by eight measures, each guarantee at least a floor the format sets
-([`3-json-encoding.md`](../../docs/specs/space-model-formal-spec/3-json-encoding.md)
+([`3-json-encoding.md`](../../docs/history/specs/space-model-formal-spec/3-json-encoding.md)
 Section 12). This package encodes, decodes, hashes and compares any value within
 the figures below. Past one, it may refuse a value or may handle it. The figures
 for a registered symbol's key and for a record key are also the format's limits,
@@ -167,8 +167,7 @@ and the agreement is asserted at compile time: `api-agreement.ts`, a module
 nothing imports, asserts that `FabricInstance` and `FabricPrimitive`, and their
 constructors, are each the same type as their declarations, and each concrete
 class that `api.ts` declares asserts beside its own definition that it satisfies
-its declaration. `runtime/runner/` wires concrete implementations into builder
-exports.
+its declaration.
 
 The files and directories, in more detail:
 

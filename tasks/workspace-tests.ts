@@ -57,7 +57,7 @@ export function getPackageName(memberPath: string): string {
 export async function initializeDb(cwd: string = Deno.cwd()): Promise<boolean> {
   console.log("Initializing database dependencies...");
   const result = await new Deno.Command(Deno.execPath(), {
-    args: ["task", "initialize-db"],
+    args: ["task", "check-sqlite"],
     cwd,
     stdout: "piped",
     stderr: "piped",

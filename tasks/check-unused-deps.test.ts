@@ -34,7 +34,7 @@ test("importsAlias matches a side-effect import", () => {
 });
 
 test("importsAlias matches a dynamic import", () => {
-  assert(importsAlias('await import("dagre");', "dagre"));
+  assert(importsAlias('await import("example-graph");', "example-graph"));
 });
 
 //
@@ -55,7 +55,9 @@ test("importsAlias matches an import broken across lines", () => {
 });
 
 test("importsAlias matches a dynamic import with surrounding whitespace", () => {
-  assert(importsAlias('await import(\n  "dagre",\n);', "dagre"));
+  assert(
+    importsAlias('await import(\n  "example-graph",\n);', "example-graph"),
+  );
 });
 
 test("importsAlias matches a require call", () => {

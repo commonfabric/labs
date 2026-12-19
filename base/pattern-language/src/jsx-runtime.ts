@@ -1,0 +1,354 @@
+/** TypeScript JSX declarations for compiled-row views. */
+
+import type { Profile } from "../guest/contract.ts";
+import type { JSXElement } from "@commonfabric/api";
+
+import type {
+  BlobRef,
+  InstanceRef,
+  Presence,
+  Principal,
+  RowRef,
+  Text,
+  TextRange,
+  Wish,
+} from "./authoring.ts";
+
+type ViewChild<Native> =
+  | Native
+  | InstanceRef<object>
+  | Wish<unknown, "space" | "home", string>
+  | readonly ViewChild<Native>[];
+
+type NativeProps<Props> =
+  & Omit<Props, "key" | "children" | "style">
+  & {
+    key?: string | number;
+    discloses?: readonly unknown[];
+    style?: string | Record<string, string | number>;
+  }
+  & ("children" extends keyof Props
+    ? { children?: ViewChild<Props["children"]> }
+    : unknown);
+
+type NativeIntrinsic = {
+  [Tag in keyof globalThis.JSX.IntrinsicElements]: NativeProps<
+    globalThis.JSX.IntrinsicElements[Tag]
+  >;
+};
+
+/** Presentation attributes shared by the supported SVG shapes. */
+type ShapeProps = NativeProps<{
+  class?: string;
+  role?: string;
+  fill?: string;
+  stroke?: string;
+  strokeWidth?: string | number;
+  strokeLinecap?: "butt" | "round" | "square";
+  strokeLinejoin?: "miter" | "round" | "bevel";
+  opacity?: string | number;
+  transform?: string;
+}>;
+
+/**
+ * A control's event handler: one that reads data the control sends, or one
+ * that reads none of it.
+ */
+type ControlEvent<Data> =
+  | ((event: Data) => void)
+  | ((event: undefined) => void);
+
+/** A map location in degrees. */
+type MapPosition = { lat: number; lng: number };
+
+/** The visible center and zoom after a person moves the map. */
+type MapView = MapPosition & { zoom: number };
+
+/** A selectable pin with an optional plain text label. */
+type MapMarker = { position: MapPosition; title?: string };
+
+/** Coordinates accept either unitless values or lengths with explicit units. */
+type Dimensions<Key extends string> = Partial<Record<Key, string | number>>;
+
+/** Groups may nest other shapes. */
+type GroupProps = ShapeProps & { children?: ViewChild<JSXElement> };
+
+export declare namespace JSX {
+  type Element = JSXElement;
+  interface IntrinsicElements extends
+    Omit<
+      NativeIntrinsic,
+      | "input"
+      | "div"
+      | "cf-iframe"
+      | "cf-chip"
+      | "cf-code-editor"
+      | "cf-collapsible"
+      | "cf-file"
+      | "cf-heading"
+      | "cf-keybind"
+      | "cf-list-item"
+      | "cf-map"
+      | "cf-resizable-handle"
+      | "cf-resizable-panel"
+      | "cf-resizable-panel-group"
+      | "cf-separator"
+      | "cf-submit-input"
+      | "cf-text"
+      | "img"
+      | "audio"
+      | "video"
+      | "a"
+      | "form"
+      | "textarea"
+      | "time"
+      | "svg"
+      | "g"
+      | "path"
+      | "circle"
+      | "rect"
+      | "line"
+    > {
+    input: Omit<NativeIntrinsic["input"], "onInput"> & {
+      onInput?: ((event: Event) => void) | Presence<string>;
+    };
+    div: Omit<NativeIntrinsic["div"], "onPointerMove"> & {
+      onPointerMove?:
+        | ((event: PointerEvent) => void)
+        | Presence<{ x: number; y: number }>;
+    };
+    "cf-file": {
+      name?: string;
+      src?: BlobRef;
+      "oncf-files"?: (
+        event: { files: { file: BlobRef; name: string }[] },
+      ) => void;
+    };
+    img: Omit<NativeIntrinsic["img"], "src"> & { src: string | BlobRef };
+    audio: Omit<NativeIntrinsic["audio"], "src"> & { src: BlobRef };
+    video: Omit<NativeIntrinsic["video"], "src"> & { src: BlobRef };
+    "cf-space-act": {
+      act: "create" | "grant" | "revoke" | "leave" | "delete";
+      verb: string;
+      space?: string;
+      subject?: Principal | "everyone";
+      role?: string;
+      root?: string;
+      bindings?: readonly { id: number; value: string | number | boolean }[];
+      subjects?: readonly { role: string; subject: Principal | "everyone" }[];
+    };
+    "cf-principal": { value: Principal };
+    "cf-principal-input": {
+      "oncf-change"?: (event: { value: Principal }) => void;
+    };
+    // The display controls below take plain values. A view binding already
+    // follows its source, so none of them accepts a cell.
+    "cf-text":
+      & Omit<
+        NativeIntrinsic["cf-text"],
+        "variant" | "tone" | "block" | "truncate"
+      >
+      & {
+        variant?:
+          | "caption"
+          | "body-compact"
+          | "body"
+          | "body-large"
+          | "heading-sm"
+          | "heading-md"
+          | "heading-lg";
+        tone?:
+          | "default"
+          | "muted"
+          | "tertiary"
+          | "disabled"
+          | "primary"
+          | "success"
+          | "warning"
+          | "error";
+        block?: boolean;
+        truncate?: boolean;
+      };
+    "cf-heading":
+      & Omit<NativeIntrinsic["cf-heading"], "level" | "noMargin">
+      & { level?: number; noMargin?: boolean };
+    "cf-separator":
+      & Omit<NativeIntrinsic["cf-separator"], "orientation" | "decorative">
+      & { orientation?: "horizontal" | "vertical"; decorative?: boolean };
+    "cf-chip":
+      & Omit<
+        NativeIntrinsic["cf-chip"],
+        | "label"
+        | "color"
+        | "variant"
+        | "size"
+        | "removable"
+        | "interactive"
+        | "oncf-remove"
+        | "oncf-click"
+      >
+      & {
+        label?: string;
+        color?: "neutral" | "primary" | "accent" | "danger";
+        size?: "xs" | "sm" | "md" | "lg" | "xl";
+        removable?: boolean;
+        interactive?: boolean;
+        "oncf-remove"?: ControlEvent<Record<string, never>>;
+        "oncf-click"?: ControlEvent<Record<string, never>>;
+      };
+    "cf-list-item":
+      & Omit<
+        NativeIntrinsic["cf-list-item"],
+        "label" | "description" | "expandable" | "expanded" | "disabled"
+      >
+      & {
+        label?: string;
+        description?: string;
+        expandable?: boolean;
+        expanded?: boolean;
+        disabled?: boolean;
+        "oncf-click"?: ControlEvent<Record<string, never>>;
+        "oncf-expand"?: ControlEvent<{ expanded: boolean }>;
+      };
+    "cf-keybind":
+      & Omit<
+        NativeIntrinsic["cf-keybind"],
+        | "key"
+        | "name"
+        | "code"
+        | "ctrl"
+        | "meta"
+        | "alt"
+        | "shift"
+        | "ignoreEditable"
+        | "preventDefault"
+        | "stopPropagation"
+        | "allowRepeat"
+        | "oncf-keybind"
+      >
+      & {
+        name?: string;
+        code?: string;
+        ctrl?: boolean;
+        meta?: boolean;
+        alt?: boolean;
+        shift?: boolean;
+        ignoreEditable?: boolean;
+        preventDefault?: boolean;
+        stopPropagation?: boolean;
+        allowRepeat?: boolean;
+        "oncf-keybind"?: ControlEvent<{
+          code: string;
+          key: string;
+          alt: boolean;
+          ctrl: boolean;
+          meta: boolean;
+          shift: boolean;
+          repeat: boolean;
+        }>;
+      };
+    "cf-map":
+      & NativeProps<
+        { class?: string; className?: string; title?: string; id?: string }
+      >
+      & {
+        markers?: readonly MapMarker[];
+        center?: MapPosition;
+        zoom?: number;
+        selection?: number;
+        fitToBounds?: boolean;
+        interactive?: boolean;
+        "oncf-marker-click"?: ControlEvent<{ index: number }>;
+        "oncf-click"?: ControlEvent<MapPosition>;
+        "oncf-bounds-change"?: ControlEvent<MapView>;
+      };
+    "cf-collapsible":
+      & Omit<
+        NativeIntrinsic["cf-collapsible"],
+        "open" | "disabled" | "oncf-toggle"
+      >
+      & {
+        open?: boolean;
+        disabled?: boolean;
+        "oncf-toggle"?: ControlEvent<{ open: boolean }>;
+      };
+    "cf-resizable-panel-group":
+      & Omit<
+        NativeIntrinsic["cf-resizable-panel-group"],
+        "direction" | "stackBelow" | "oncf-resize"
+      >
+      & { direction?: "horizontal" | "vertical"; stackBelow?: number };
+    "cf-resizable-panel":
+      & Omit<
+        NativeIntrinsic["cf-resizable-panel"],
+        | "minSize"
+        | "defaultSize"
+        | "maxSize"
+        | "collapsible"
+        | "hideWhenStacked"
+      >
+      & {
+        minSize?: number;
+        defaultSize?: number;
+        maxSize?: number;
+        collapsible?: boolean;
+        hideWhenStacked?: boolean;
+      };
+    "cf-resizable-handle":
+      & Omit<NativeIntrinsic["cf-resizable-handle"], "withHandle">
+      & { withHandle?: boolean };
+    "cf-code-editor":
+      & Omit<
+        NativeIntrinsic["cf-code-editor"],
+        "$value" | "highlights" | "oncf-selection-change"
+      >
+      & {
+        $value?: Text;
+        "oncf-selection-change"?: (event: {
+          detail: {
+            from: number;
+            to: number;
+            version: number;
+            hasUnconfirmedBefore: boolean;
+          };
+        }) => void;
+        profiles?: readonly Profile[];
+        highlights?: readonly { range: TextRange; active: boolean }[];
+      };
+    a:
+      & Omit<
+        NativeIntrinsic["a"],
+        "href" | "rel" | "target" | "download" | "ping"
+      >
+      & {
+        href?: string | InstanceRef<object> | RowRef | undefined;
+      };
+    time: NativeIntrinsic["time"] & { datetime?: string };
+    svg: GroupProps & Dimensions<"width" | "height"> & {
+      viewBox?: string;
+      preserveAspectRatio?: string;
+      xmlns?: string;
+    };
+    g: GroupProps;
+    path: ShapeProps & { d?: string };
+    circle: ShapeProps & Dimensions<"cx" | "cy" | "r">;
+    rect: ShapeProps & Dimensions<"x" | "y" | "width" | "height" | "rx" | "ry">;
+    line: ShapeProps & Dimensions<"x1" | "y1" | "x2" | "y2">;
+    "cf-submit-input": NativeIntrinsic["cf-submit-input"] & {
+      onSubmit?: (event: { text: string }) => void;
+    };
+    form: Omit<NativeIntrinsic["form"], "action"> & { onSubmit?: () => void };
+    textarea: NativeIntrinsic["textarea"] & {
+      onInput?:
+        | ((event: { value: string; type: string }) => void)
+        | (() => void);
+    };
+  }
+  type ElementType =
+    | keyof IntrinsicElements
+    | ((props: never) => Element | InstanceRef<object> | null);
+}
+
+export declare const Fragment: unique symbol;
+export declare function jsx(type: unknown, props: unknown): JSX.Element;
+export declare const jsxs: typeof jsx;

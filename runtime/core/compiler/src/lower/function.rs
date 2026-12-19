@@ -1,0 +1,3521 @@
+//! Typed value slots are local to a block. Branches receive explicit
+//! arguments and calls receive captured values before authored arguments.
+use super::*;
+use crate::limits::Budget;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone, Default)]
+pub(super) struct Allocations {
+    pub ids: Set<usize>,
+    pub all_local: bool,
+}
+
+impl Allocations {
+    // An absent value contributes no nonlocal receiver to a join.
+    pub(super) fn empty() -> Self {
+        Self {
+            all_local: true,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) -> bool {
+        let before = (self.ids.len(), self.all_local);
+        self.ids.extend(&other.ids);
+        self.all_local &= other.all_local;
+        before != (self.ids.len(), self.all_local)
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Projection {
+    Field(u32),
+    Variant(u32),
+    Element,
+}
+
+#[derive(Clone, Default)]
+struct Allocation {
+    contents: Map<Projection, Allocations>,
+    // A fork shares the write history until a nonempty trace arrives.
+    writes: Rc<Trace>,
+    // A write of a constant can have an empty trace.
+    last_write: usize,
+}
+
+impl Allocation {
+    fn merge_writes(&mut self, trace: &Trace, file: &str, budget: &mut Budget) -> Result<bool> {
+        if trace.is_empty() {
+            return Ok(false);
+        }
+        let before = self.writes.len();
+        if Rc::strong_count(&self.writes) > 1 {
+            budget.charge(file, flow::TRACE_ENTRY_WORK * before)?;
+        }
+        budget.charge(file, flow::TRACE_ENTRY_WORK * trace.len())?;
+        Rc::make_mut(&mut self.writes).extend(trace.iter().cloned());
+        Ok(before != self.writes.len())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Value {
+    pub id: ValueId,
+    pub ty: TypeId,
+    pub trace: Trace,
+    pub allocations: Allocations,
+}
+
+impl Value {
+    /// Each influence reference and allocation ID costs one 64-bit entry
+    /// on every target, including when copying a shared value for a write.
+    pub(super) fn fact_work(&self) -> usize {
+        flow::TRACE_ENTRY_WORK * (self.trace.len() + self.allocations.ids.len())
+    }
+
+    pub(super) fn make_mut<'a>(
+        value: &'a mut Rc<Self>,
+        file: &str,
+        budget: &mut Budget,
+    ) -> Result<&'a mut Self> {
+        if Rc::strong_count(value) > 1 {
+            budget.charge(file, value.fact_work())?;
+        }
+        Ok(Rc::make_mut(value))
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) -> bool {
+        let before = self.trace.len();
+        self.trace.extend(other.trace.iter().cloned());
+        self.allocations.merge(&other.allocations) || before != self.trace.len()
+    }
+
+    pub(super) fn with_allocations(mut self, allocations: Allocations) -> Self {
+        self.allocations = allocations;
+        self
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Binding {
+    State,
+    Field(String),
+    Row(RelationId, ValueId),
+    Column(RelationId, ValueId, String),
+    Context,
+    ContextField(String),
+    Event,
+    EventField(String),
+    // A fork shares unchanged values with its parent. Pointer equality
+    // lets a join skip their trace and allocation sets entirely.
+    Local(Rc<Value>),
+    // The slot has a write history independent of the value it holds.
+    Mutable(LocalId, Rc<Value>, usize),
+    EventPath(String, Vec<String>),
+    Verb(HandlerId),
+    Dialog(Map<String, Binding>),
+    ProtectedComparatorCapture,
+}
+
+impl Binding {
+    fn value(&self) -> Option<&Value> {
+        match self {
+            Self::Local(v) | Self::Mutable(_, v, _) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Frame {
+    pub file: String,
+    pub id: FunctionId,
+    pub env: Map<Key, Binding>,
+    pub slots: Map<String, Value>,
+    pub snapshots: Map<String, Value>,
+    pub context: Map<String, Value>,
+    pub event: Option<Value>,
+    pub events: Map<String, (FieldId, TypeId)>,
+    pub types: Vec<TypeId>,
+    pub block: Block,
+    pub path: Vec<u32>,
+    pub calls: Vec<String>,
+    pub branch: Trace,
+    pub pure: bool,
+    pub returns: Option<TypeId>,
+    pub(super) return_trace: Trace,
+    pub(super) return_allocations: Allocations,
+    pub inline_callback: bool,
+    pub in_loop: bool,
+    // Helpers and branches advance the caller's write order. A helper's
+    // declaration can appear on either side of the call that writes.
+    write_count: usize,
+    pub(super) last_unknown_write: usize,
+    initializer_writes: Map<u32, usize>,
+    // Snapshot-backed mappers must leave their source collections unchanged.
+    pub(super) array_from_sources: Set<usize>,
+    // Sibling blocks reuse value slots, so collection identities span the function.
+    pub(super) next_allocation: Rc<Cell<usize>>,
+    // A field has its own identity. An array index or map key can select
+    // any of the values stored in the collection.
+    heap: Map<usize, Allocation>,
+    pub ready: Set<InputId>,
+}
+
+pub(super) fn allocates_collection(op: &Operation) -> bool {
+    matches!(
+        op,
+        Operation::ArrayNew { .. }
+            | Operation::ArrayConcat { .. }
+            | Operation::ArraySlice { .. }
+            | Operation::SetValues { .. }
+            | Operation::MapEntries { .. }
+            | Operation::SetNew { .. }
+            | Operation::MapNew { .. }
+    )
+}
+
+impl Frame {
+    pub fn empty(file: &str, id: FunctionId, pure: bool) -> Self {
+        let block = Block {
+            parameters: vec![],
+            result: None,
+            instructions: vec![],
+            exit: Exit::Return { value: None },
+        };
+        Self {
+            file: file.into(),
+            id,
+            block,
+            pure,
+            returns: None,
+            return_trace: Trace::new(),
+            return_allocations: Allocations::empty(),
+            inline_callback: false,
+            in_loop: false,
+            write_count: 0,
+            last_unknown_write: 0,
+            initializer_writes: Map::new(),
+            array_from_sources: Set::new(),
+            ready: Set::new(),
+            next_allocation: Rc::default(),
+            heap: Map::new(),
+            env: Map::new(),
+            slots: Map::new(),
+            snapshots: Map::new(),
+            context: Map::new(),
+            event: None,
+            events: Map::new(),
+            types: vec![],
+            path: vec![],
+            calls: vec![],
+            branch: Trace::new(),
+        }
+    }
+
+    pub fn param(&mut self, ty: TypeId) -> Value {
+        let id = ValueId(self.types.len() as u32);
+        self.types.push(ty);
+        self.block.parameters.push(ty);
+        Value {
+            id,
+            ty,
+            trace: Trace::new(),
+            allocations: Default::default(),
+        }
+    }
+
+    // Helpers and comparators use separate value slots but share allocation
+    // identities, including the contents of records and nested collections.
+    pub(super) fn take_call_heap(&mut self, caller: &mut Frame) {
+        self.write_count = caller.write_count;
+        self.next_allocation = caller.next_allocation.clone();
+        self.array_from_sources = caller.array_from_sources.clone();
+        self.heap = std::mem::take(&mut caller.heap);
+    }
+
+    pub(super) fn restore_call_heap(
+        &mut self,
+        caller: &mut Frame,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        caller.write_count = self.write_count;
+        caller.last_unknown_write = caller.last_unknown_write.max(self.last_unknown_write);
+        for binding in caller.env.values_mut() {
+            if let Binding::Local(value) | Binding::Mutable(_, value, _) = binding
+                && !value.allocations.ids.is_empty()
+            {
+                let writes = value
+                    .allocations
+                    .ids
+                    .iter()
+                    .filter_map(|id| self.heap.get(id))
+                    .map(|site| site.writes.len())
+                    .sum::<usize>();
+                budget.charge(
+                    &self.file,
+                    flow::TRACE_ENTRY_WORK * (value.allocations.ids.len() + writes),
+                )?;
+                if writes != 0 {
+                    self.refresh(Value::make_mut(value, &self.file, budget)?);
+                }
+            }
+        }
+        caller.heap = std::mem::take(&mut self.heap);
+        Ok(())
+    }
+
+    fn fresh_site(&self) -> usize {
+        let site = self.next_allocation.get();
+        self.next_allocation.set(site + 1);
+        site
+    }
+
+    pub(super) fn fresh_allocation(&self) -> Allocations {
+        Allocations {
+            ids: Set::from([self.fresh_site()]),
+            all_local: true,
+        }
+    }
+
+    pub fn push(&mut self, ty: TypeId, operation: Operation, trace: Trace) -> Value {
+        let id = ValueId(self.types.len() as u32);
+        self.types.push(ty);
+        let allocations = match operation {
+            Operation::RecordNew { .. } | Operation::UnionNew { .. } => self.fresh_allocation(),
+            ref op if allocates_collection(op) => self.fresh_allocation(),
+            Operation::OptionalNone => Allocations::empty(),
+            _ => Allocations::default(),
+        };
+        self.block.instructions.push(Instruction {
+            operation,
+            result: Some(ty),
+        });
+        Value {
+            id,
+            ty,
+            trace,
+            allocations,
+        }
+    }
+
+    pub(super) fn union(&mut self, ty: TypeId, tag: u32, payload: Value) -> Value {
+        let op = Operation::UnionNew {
+            tag,
+            value: payload.id,
+        };
+        let union = self.push(ty, op, payload.trace);
+        self.store(
+            &union.allocations,
+            Projection::Variant(tag),
+            &payload.allocations,
+        );
+        union
+    }
+
+    pub(super) fn store(&mut self, container: &Allocations, at: Projection, value: &Allocations) {
+        for &id in &container.ids {
+            self.heap
+                .entry(id)
+                .or_default()
+                .contents
+                .entry(at)
+                .or_insert_with(Allocations::empty)
+                .merge(value);
+        }
+    }
+
+    pub(super) fn project(&self, container: &Allocations, at: Projection) -> Allocations {
+        let mut result = Allocations {
+            ids: Set::new(),
+            all_local: container.all_local,
+        };
+        for id in &container.ids {
+            if let Some(value) = self.heap.get(id).and_then(|site| site.contents.get(&at)) {
+                result.merge(value);
+            }
+        }
+        result
+    }
+
+    /// Includes writes made through aliases since the value was captured.
+    pub(super) fn refresh(&self, value: &mut Value) {
+        self.include_writes(&mut value.trace, &value.allocations);
+    }
+
+    pub(super) fn include_writes(&self, trace: &mut Trace, allocations: &Allocations) {
+        for id in &allocations.ids {
+            if let Some(site) = self.heap.get(id) {
+                trace.extend(site.writes.iter().cloned());
+            }
+        }
+    }
+
+    /// Includes authored writes to fresh locals. Internal pushes that build
+    /// the result of a map or filter leave the allocation unmarked.
+    pub(super) fn has_writes(&self) -> bool {
+        self.write_count != 0
+    }
+
+    /// Checks the result and captures against the heap at initializer entry.
+    /// Writes during evaluation also prevent replay of a stateful callback.
+    pub(super) fn replay_safe(&self, graph: &mut Graph, key: &Key, source: Span) -> Result<bool> {
+        let before = self
+            .initializer_writes
+            .get(&source.start)
+            .copied()
+            .unwrap_or_default();
+        if self.write_count == before {
+            return Ok(true);
+        }
+        let written = |id: &usize| {
+            self.heap
+                .get(id)
+                .is_some_and(|site| site.last_write > before)
+        };
+        let changed = |key: &Key| match self.env.get(key) {
+            Some(Binding::Mutable(_, _, site)) if written(site) => true,
+            Some(Binding::Local(value) | Binding::Mutable(_, value, _)) => {
+                value.allocations.ids.iter().any(written)
+            }
+            _ => false,
+        };
+        Ok(self.last_unknown_write <= before
+            && !changed(key)
+            && !graph.captures(key, source)?.iter().any(changed))
+    }
+
+    /// Marks the boundary between captured allocations and callback locals.
+    pub(super) fn callback_start(&self) -> (usize, usize) {
+        (self.next_allocation.get(), self.write_count)
+    }
+
+    pub(super) fn wrote_capture(
+        &self,
+        (first_local, before): (usize, usize),
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        if self.write_count <= before {
+            return Ok(false);
+        }
+        if self.last_unknown_write > before {
+            return Ok(true);
+        }
+        for (_, site) in self.heap.range(..first_local) {
+            budget.charge(&self.file, 1)?;
+            if site.last_write > before {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // Only the receiver and its transitive containers observe the write.
+    // Following incoming edges keeps sibling fields independent.
+    pub(super) fn collection_write(
+        &mut self,
+        collection: &mut Value,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        self.write_count += 1;
+        if !collection.allocations.all_local || collection.allocations.ids.is_empty() {
+            self.last_unknown_write = self.write_count;
+        }
+        collection.trace.extend(self.branch.iter().cloned());
+        self.charge_heap(budget)?;
+        let mut parents = Map::<usize, Vec<usize>>::new();
+        for (&id, site) in &self.heap {
+            for &child in site.contents.values().flat_map(|v| &v.ids) {
+                parents.entry(child).or_default().push(id);
+            }
+        }
+        let mut affected = collection.allocations.ids.clone();
+        let mut pending = Vec::from_iter(affected.iter().copied());
+        while let Some(id) = pending.pop() {
+            if let Some(containers) = parents.get(&id) {
+                pending.extend(containers.iter().copied().filter(|&id| affected.insert(id)));
+            }
+        }
+        for &id in &affected {
+            let site = self.heap.entry(id).or_default();
+            site.last_write = self.write_count;
+            site.merge_writes(&collection.trace, &self.file, budget)?;
+        }
+        if collection.trace.is_empty() {
+            return Ok(());
+        }
+        let local = match self.definition(collection.id) {
+            Some(Operation::LocalGet { local }) => Some(*local),
+            _ => None,
+        };
+        let work = flow::TRACE_ENTRY_WORK * collection.trace.len();
+        for binding in self.env.values_mut() {
+            // Parameters can have a local slot without a known allocation.
+            let value = match binding {
+                Binding::Local(value) if value.id == collection.id => value,
+                Binding::Mutable(id, value, _) if Some(*id) == local => value,
+                Binding::Local(value) | Binding::Mutable(_, value, _)
+                    if !value.allocations.ids.is_disjoint(&affected) =>
+                {
+                    value
+                }
+                _ => continue,
+            };
+            budget.charge(&self.file, work)?;
+            Value::make_mut(value, &self.file, budget)?
+                .trace
+                .extend(collection.trace.iter().cloned());
+        }
+        Ok(())
+    }
+
+    /// Captured locals whose traces grew through assignment at this site.
+    /// A write through an alias alone does not establish that the local
+    /// receives the branch on every lowering pass.
+    pub(super) fn assigned_since(&self, incoming: &Frame) -> Set<LocalId> {
+        self.env
+            .iter()
+            .filter_map(|(key, binding)| {
+                let Binding::Mutable(id, value, site) = binding else {
+                    return None;
+                };
+                let Binding::Mutable(_, original, _) = incoming.env.get(key)? else {
+                    return None;
+                };
+                (value.trace.len() > original.trace.len()
+                    && self
+                        .heap
+                        .get(site)
+                        .is_some_and(|a| a.last_write > incoming.write_count))
+                .then_some(*id)
+            })
+            .collect()
+    }
+
+    fn binding_work(&self) -> usize {
+        self.env
+            .values()
+            .filter_map(Binding::value)
+            .map(Value::fact_work)
+            .sum()
+    }
+
+    /// Charges the heap copy before cloning the frame. Write traces stay shared.
+    pub(super) fn clone_with_budget(&self, budget: &mut Budget) -> Result<Self> {
+        self.charge_heap(budget)?;
+        Ok(self.clone())
+    }
+
+    // Charge one visit per heap key and projection, even for empty sets.
+    // Allocation IDs are copied. Shared write traces pay on mutation.
+    fn charge_heap(&self, budget: &mut Budget) -> Result<()> {
+        budget.charge(&self.file, self.heap.len())?;
+        for site in self.heap.values() {
+            budget.charge(&self.file, site.contents.len())?;
+            for value in site.contents.values() {
+                budget.charge(&self.file, flow::TRACE_ENTRY_WORK * value.ids.len())?;
+            }
+        }
+        Ok(())
+    }
+
+    // Join captured bindings without exporting child-local value slots.
+    // Loops repeat the transfer while the entry facts grow.
+    pub(super) fn merge_bindings(&mut self, inner: &Frame, budget: &mut Budget) -> Result<bool> {
+        budget.charge(
+            &self.file,
+            flow::TRACE_ENTRY_WORK
+                * (inner.return_trace.len() + inner.return_allocations.ids.len()),
+        )?;
+        self.write_count = self.write_count.max(inner.write_count);
+        self.last_unknown_write = self.last_unknown_write.max(inner.last_unknown_write);
+        self.return_trace.extend(inner.return_trace.iter().cloned());
+        let mut changed = self.return_allocations.merge(&inner.return_allocations);
+        inner.charge_heap(budget)?;
+        for (&id, site) in &inner.heap {
+            let target = self.heap.entry(id).or_default();
+            target.last_write = target.last_write.max(site.last_write);
+            if !Rc::ptr_eq(&target.writes, &site.writes) {
+                changed |= target.merge_writes(&site.writes, &self.file, budget)?;
+            }
+            for (&at, value) in &site.contents {
+                changed |= target
+                    .contents
+                    .entry(at)
+                    .or_insert_with(Allocations::empty)
+                    .merge(value);
+            }
+        }
+
+        for (key, binding) in &mut self.env {
+            let (target, value) = match (binding, inner.env.get(key)) {
+                (Binding::Mutable(id, target, _), Some(Binding::Mutable(other, value, _)))
+                    if id == other =>
+                {
+                    (target, value)
+                }
+                (Binding::Local(target), Some(Binding::Local(value))) if target.id == value.id => {
+                    (target, value)
+                }
+                _ => continue,
+            };
+            if !Rc::ptr_eq(target, value) {
+                budget.charge(&self.file, value.fact_work())?;
+                changed |= Value::make_mut(target, &self.file, budget)?.merge(value);
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Effect-only instructions do not consume SSA IDs.
+    pub(super) fn definition(&self, value: ValueId) -> Option<&Operation> {
+        let index = value.0 as usize;
+        if index < self.block.parameters.len() {
+            return None;
+        }
+        let offset = self.types.len().checked_sub(index + 1)?;
+        self.block
+            .instructions
+            .iter()
+            .rev()
+            .filter(|i| i.result.is_some())
+            .nth(offset)
+            .map(|i| &i.operation)
+    }
+
+    pub fn site(&self) -> InstructionSite {
+        InstructionSite {
+            function: self.id,
+            block_path: self.path.clone(),
+            instruction: self.block.instructions.len() as u32,
+        }
+    }
+
+    pub(super) fn effect(&mut self, operation: Operation) {
+        self.block.instructions.push(Instruction {
+            operation,
+            result: None,
+        });
+    }
+
+    pub fn bind(&mut self, p: &BindingPattern, b: Binding) -> Result<()> {
+        match p {
+            BindingPattern::BindingIdentifier(id) => {
+                let s = id
+                    .symbol_id
+                    .get()
+                    .ok_or_else(|| self.fail("missing lexical binding"))?;
+                self.env.insert((self.file.clone(), s), b);
+            }
+            BindingPattern::ObjectPattern(o) if o.rest.is_none() => {
+                for prop in &o.properties {
+                    let name = prop
+                        .key
+                        .static_name()
+                        .filter(|_| !prop.computed)
+                        .ok_or_else(|| self.fail("use a named binding"))?
+                        .into_owned();
+                    let field = match &b {
+                        Binding::Dialog(m) => m
+                            .get(&name)
+                            .cloned()
+                            .ok_or_else(|| self.fail("unknown dialog output"))?,
+                        Binding::State => Binding::Field(name),
+                        Binding::Row(rel, row) => Binding::Column(*rel, *row, name),
+                        Binding::Context => Binding::ContextField(name),
+                        Binding::Event => Binding::EventField(name),
+                        Binding::EventField(root) => Binding::EventPath(root.clone(), vec![name]),
+                        Binding::EventPath(root, path) => {
+                            let mut path = path.clone();
+                            path.push(name);
+                            Binding::EventPath(root.clone(), path)
+                        }
+                        _ => return Err(self.fail("destructure the event or state parameter")),
+                    };
+                    self.bind(&prop.value, field)?;
+                }
+            }
+            _ => return Err(self.fail("use a fixed binding")),
+        }
+        Ok(())
+    }
+
+    pub fn fail(&self, msg: &str) -> Error {
+        Error::error(&self.file, "PLAN-61", msg)
+    }
+}
+
+impl<'a> Lower<'a, '_> {
+    /// Represents a possibly absent column by its payload type and presence bit.
+    pub(super) fn sparse_field(&self, ty: TypeId) -> FieldType {
+        if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+            FieldType {
+                optional: true,
+                ..field_type(value)
+            }
+        } else {
+            field_type(ty)
+        }
+    }
+
+    pub(super) fn frame(&mut self, file: &str, pure: bool) -> Frame {
+        let id = FunctionId(self.plan.functions.len() as u32);
+        let frame = Frame::empty(file, id, pure);
+        self.plan
+            .functions
+            .push(commonfabric_core_ir::plan::Function {
+                signature: TypeId(0),
+                body: frame.block.clone(),
+                kind: FunctionKind::Pure,
+                locals: vec![],
+                effects: Default::default(),
+                calls: Default::default(),
+                result_label: LabelExpr::Dynamic,
+            });
+        frame
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        frame: Frame,
+        result: TypeId,
+        handler: bool,
+    ) -> Result<FunctionId> {
+        let signature = self.ty(TypeDef::Signature {
+            parameters: frame.block.parameters.clone(),
+            result,
+        });
+        let (effects, calls) = flow::derive(&self.plan, &frame.block)?;
+        let writes = !effects.effects.is_empty()
+            || !effects.writes.is_empty()
+            || !effects.removes.is_empty()
+            || !effects.writes_through_parameters.is_empty()
+            || !effects.creates.is_empty()
+            || !effects.sends.is_empty()
+            || !effects.context.is_empty();
+        if frame.pure && writes {
+            return Err(frame.fail("write in pure function"));
+        }
+        let id = frame.id;
+        let f = &mut self.plan.functions[id.0 as usize];
+        f.signature = signature;
+        f.body = frame.block;
+        f.calls = calls;
+        f.effects = effects;
+        if handler || writes || (!frame.pure && !f.effects.reads.relations.is_empty()) {
+            f.kind = FunctionKind::Handler
+        }
+        f.result_label = flow::result(&f.body, &f.effects);
+        self.plan.labels.insert(
+            LabelTarget::FunctionResult { function: id },
+            f.result_label.clone(),
+        );
+        Ok(id)
+    }
+
+    pub(super) fn handler(
+        &mut self,
+        file: &str,
+        id: HandlerId,
+        body: Body<'a>,
+        args: &[Ty],
+    ) -> Result<()> {
+        let mut f = self.frame(file, false);
+        let event = match &args[0] {
+            Ty::Void | Ty::Undefined => Map::new(),
+            t => t
+                .fields()
+                .cloned()
+                .unwrap_or_else(|| Map::from([("value".into(), Field::new(t.clone()))])),
+        };
+        let mut fields = Map::new();
+        for (i, (name, field)) in event.iter().enumerate() {
+            if schema::attribute(field, "Confidential").is_some() {
+                let owner = self
+                    .lock
+                    .handlers
+                    .active
+                    .iter()
+                    .find(|(_, v)| **v == id.0)
+                    .ok_or_else(|| Error::error("", "PLAN-45", "missing handler owner"))?
+                    .0
+                    .clone();
+                let floor = self
+                    .policy(&format!("{owner}.{name}"), field, "Confidential")?
+                    .ok_or_else(|| Error::error("", "PLAN-45", "missing event policy"))?;
+                self.plan
+                    .interface
+                    .event_floors
+                    .entry(id)
+                    .or_default()
+                    .insert(FieldId(i as u32), floor);
+            }
+            if field.attributes.iter().any(|(n, _)| {
+                !matches!(
+                    n.as_str(),
+                    "Default"
+                        | "PerSpace"
+                        | "PerSession"
+                        | "Presence"
+                        | "PerUser"
+                        | "Confidential"
+                        | "RequiresMemberIntegrity"
+                )
+            }) {
+                return Err(self.graph.error(
+                    file,
+                    body.params.span,
+                    "PLAN-50",
+                    "unsupported event policy",
+                ));
+            }
+            let ty = self.scalar(&field.ty)?;
+            if let Some(Ty::Tuple(path)) = schema::attribute(field, "RequiresMemberIntegrity") {
+                let [Ty::Literal(member), Ty::Literal(label), evidence] = path.as_slice() else {
+                    return Err(f.fail("expected a member path and evidence"));
+                };
+                let rel = self.relation(ty)?;
+                let name_str = std::str::from_utf8(member.index_key())
+                    .map_err(|_| f.fail("invalid field name"))?;
+                let via = FieldId(
+                    *self.lock.fields[&rel.0]
+                        .active
+                        .get(name_str)
+                        .ok_or_else(|| f.fail("unknown member"))?,
+                );
+                let slot = &self.plan.relations[&rel].fields[&via].ty;
+                let TypeDef::Reference {
+                    kind: RefKind::Instance { interface },
+                } = self.plan.types[slot.ty.0 as usize]
+                else {
+                    return Err(f.fail("expected instance field"));
+                };
+                let (&export, _) = self.plan.interface.requires[&interface]
+                    .outputs
+                    .iter()
+                    .find(|(_, e)| e.name.current == *label)
+                    .ok_or_else(|| f.fail("unknown instance export"))?;
+                let owner = self
+                    .lock
+                    .handlers
+                    .active
+                    .iter()
+                    .find(|(_, v)| **v == id.0)
+                    .ok_or_else(|| f.fail("unknown handler"))?
+                    .0
+                    .clone();
+                let mut claim = Field::new(Ty::Void);
+                claim
+                    .attributes
+                    .push(("RequiresIntegrity".into(), Some(evidence.clone())));
+                let policy = self
+                    .requirement(&format!("{owner}.{name}"), &claim)?
+                    .ok_or_else(|| f.fail("missing requirement"))?;
+                self.plan
+                    .interface
+                    .member_requirements
+                    .entry(id)
+                    .or_default()
+                    .insert(
+                        FieldId(i as u32),
+                        MemberRequirement {
+                            via,
+                            interface,
+                            export,
+                            policy,
+                        },
+                    );
+            }
+            let field = self.sparse_field(ty);
+            fields.insert(FieldId(i as u32), field);
+            f.events.insert(name.clone(), (FieldId(i as u32), ty));
+        }
+        self.events.insert(
+            id,
+            f.events
+                .iter()
+                .map(|(n, (id, _))| (n.clone(), *id))
+                .collect(),
+        );
+        let argument_row_type = self.ty(TypeDef::Row { fields });
+        f.event = Some(f.param(argument_row_type));
+        let mut state = Map::new();
+        for (i, p) in body.params.items.iter().enumerate() {
+            if p.initializer.is_some() || p.optional {
+                return Err(f.fail("use fixed handler parameters"));
+            }
+            match i {
+                0 if args[0].fields().is_none() && !event.is_empty() => {
+                    f.bind(&p.pattern, Binding::EventField("value".into()))?
+                }
+                0 => f.bind(&p.pattern, Binding::Event)?,
+                1 => {
+                    for name in args[1]
+                        .fields()
+                        .ok_or_else(|| f.fail("expected handler state"))?
+                        .keys()
+                    {
+                        let Some(slot) = self.state.get(name) else {
+                            let owner = self
+                                .lock
+                                .handlers
+                                .active
+                                .iter()
+                                .find(|(_, v)| **v == id.0)
+                                .ok_or_else(|| f.fail("unknown handler"))?
+                                .0
+                                .clone();
+                            let input = InputId(
+                                *self
+                                    .lock
+                                    .exports
+                                    .active
+                                    .get(&format!("capture:{owner}.{name}"))
+                                    .ok_or_else(|| f.fail("unknown handler state field"))?,
+                            );
+                            let ty = self.scalar(&args[1].fields().unwrap()[name].ty)?;
+                            let relation = self.relation(ty)?;
+                            let fields: Set<_> = self.plan.relations[&relation]
+                                .fields
+                                .keys()
+                                .copied()
+                                .collect();
+                            self.plan.inputs.insert(
+                                input,
+                                InputDef {
+                                    ty,
+                                    kind: InputKind::Reference {
+                                        reads: fields.clone(),
+                                        writes: fields,
+                                    },
+                                    default: None,
+                                    wish: None,
+                                    scope: None,
+                                    requires_integrity: None,
+                                },
+                            );
+                            let v = f.param(ty);
+                            state.insert(ParameterId(v.id.0), input);
+                            f.snapshots.insert(name.clone(), v);
+                            continue;
+                        };
+                        if slot.writable.is_none()
+                            && self
+                                .applications
+                                .range(
+                                    (f.file.clone(), body.body.span.start)
+                                        ..(f.file.clone(), body.body.span.end),
+                                )
+                                .next()
+                                .is_some()
+                            && matches!(
+                                self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize],
+                                TypeDef::Reference {
+                                    kind: RefKind::Collection { .. }
+                                }
+                            )
+                        {
+                            let value = f.param(self.plan.inputs[&slot.input].ty);
+                            state.insert(ParameterId(value.id.0), slot.input);
+                            f.slots.insert(name.clone(), value);
+                        }
+                        if let Some(input) = slot.writable {
+                            let input = if self.plan.inputs[&slot.input].wish.is_some()
+                                || matches!(
+                                    self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize],
+                                    TypeDef::Reference {
+                                        kind: RefKind::Instance { .. } | RefKind::Verb { .. }
+                                    }
+                                ) {
+                                slot.input
+                            } else {
+                                input
+                            };
+                            let v = f.param(self.plan.inputs[&input].ty);
+                            state.insert(ParameterId(v.id.0), input);
+                            f.slots.insert(name.clone(), v);
+                            for ((source, label), &member) in &self.projections {
+                                if name == source {
+                                    let value = f.param(self.plan.inputs[&member].ty);
+                                    state.insert(ParameterId(value.id.0), member);
+                                    f.slots.insert(format!("{source}.{label}"), value);
+                                }
+                            }
+                        }
+                    }
+                    f.bind(&p.pattern, Binding::State)?;
+                    self.snapshot(&mut f, p.span)?;
+                }
+                2 => f.bind(&p.pattern, Binding::Context)?,
+                _ => return Err(f.fail("unsupported handler context")),
+            }
+        }
+        if let Some(Expression::CallExpression(call)) =
+            body.returned().map(Expression::get_inner_expression)
+            && matches!(self.graph.operation(file,call)?, Ty::Author(name) if name=="open")
+        {
+            self.plan.interface.opened_handlers.insert(id);
+        }
+        let result = match self.body(&mut f, body)? {
+            Some(value) => value.ty,
+            None => self.ty(TypeDef::Unit),
+        };
+        let returned = if let Some(expr) = body.returned()
+            && self.plan.types[result.0 as usize] != TypeDef::Unit
+        {
+            self.graph.checked(file, expr.span())?.clone()
+        } else {
+            Ty::Void
+        };
+        self.tool_signatures.insert(id, (args[0].clone(), returned));
+        let function = self.finish(f, result, true)?;
+        let effects = self.plan.functions[function.0 as usize].effects.clone();
+        self.plan.handlers.insert(
+            id,
+            HandlerDef {
+                function,
+                argument_row_type,
+                state,
+                result,
+                exported_verb: None,
+                bound: false,
+                effects,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn binding(&self, f: &Frame, e: &Expression) -> Option<Binding> {
+        match e.get_inner_expression() {
+            Expression::Identifier(id) => f.env.get(&self.graph.symbol(&f.file, id)?).cloned(),
+            Expression::StaticMemberExpression(m) => match self.binding(f, &m.object)? {
+                Binding::Dialog(fields) => fields.get(m.property.name.as_str()).cloned(),
+                Binding::State => Some(Binding::Field(m.property.name.to_string())),
+                Binding::Context => Some(Binding::ContextField(m.property.name.to_string())),
+                Binding::Event => Some(Binding::EventField(m.property.name.to_string())),
+                Binding::Row(rel, row) => {
+                    Some(Binding::Column(rel, row, m.property.name.to_string()))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn influence(
+        &self,
+        f: &Frame,
+        name: &str,
+        span: Span,
+        policy: Option<PolicyId>,
+        dynamic: bool,
+    ) -> Rc<Influence> {
+        Rc::new(Influence {
+            file: f.file.clone(),
+            start: span.start,
+            length: span.end - span.start,
+            function: f.id.0,
+            read: name.into(),
+            location: flow::location(&self.graph.error(&f.file, span, "D18", "read")),
+            calls: f.calls.clone(),
+            input: None,
+            policy: policy.map(|id| id.0),
+            dynamic,
+        })
+    }
+
+    fn snapshot(&mut self, f: &mut Frame, span: Span) -> Result<()> {
+        let fields = f
+            .env
+            .iter()
+            .filter_map(|(key, b)| {
+                if let Binding::Field(name) = b
+                    && let Some(slot) = self.state.get(name)
+                    && !slot.explicit_ref
+                    && slot.field.is_some()
+                {
+                    return Some((key.clone(), name.clone()));
+                }
+                None
+            })
+            .collect::<Vec<_>>();
+        for (key, name) in fields {
+            let value = self.read(f, &name, span)?;
+            f.env.insert(key, Binding::Local(value.into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(&mut self, f: &mut Frame, name: &str, span: Span) -> Result<Value> {
+        if let Some(v) = f.snapshots.get(name) {
+            return Ok(v.clone());
+        }
+        let slot = self
+            .state
+            .get(name)
+            .ok_or_else(|| f.fail("unknown state field"))?;
+        let rel = &self.plan.relations[&slot.relation];
+        let Some(field) = slot.field else {
+            if self.plan.inputs[&slot.input].wish.is_some() && !f.ready.contains(&slot.input) {
+                return Err(f.fail("handle refusal before reading a wished collection"));
+            }
+            let trace: Trace = [self.influence(
+                f,
+                name,
+                span,
+                rel.policies.existence,
+                rel.policies.write_ceiling != rel.policies.declared_floor,
+            )]
+            .into();
+            if f.pure {
+                let v = f
+                    .slots
+                    .get(name)
+                    .ok_or_else(|| f.fail("missing collection binding"))?;
+                // A projection source runs before its guard. Keep private membership
+                // reads in the selected arm so other viewers never scan the rows.
+                // Loops share the projection snapshot across all iterations.
+                if !f.path.is_empty()
+                    && !f.in_loop
+                    && rel.policies.existence.is_some()
+                    && matches!(rel.source, RelationSource::Stored)
+                    && self.plan.inputs[&slot.input].wish.is_none()
+                    && let TypeDef::Array { element } = self.plan.types[v.ty.0 as usize]
+                {
+                    let ty = v.ty;
+                    let query = self.private_scan(slot.relation, element);
+                    return Ok(f.push(
+                        ty,
+                        Operation::Query {
+                            query,
+                            arguments: vec![],
+                            cardinality: Cardinality::Many,
+                        },
+                        trace,
+                    ));
+                }
+                return Ok(Value { trace, ..v.clone() });
+            }
+            f.branch.extend(trace.iter().cloned());
+            let relation = slot.relation;
+            let row_type = rel.row_type;
+            let element = self.ty(TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            });
+            let array = self.ty(TypeDef::Array { element });
+            return Ok(f.push(array, Operation::RowScan { relation }, trace));
+        };
+        let def = &rel.fields[&field];
+        let mut read = self.influence(
+            f,
+            name,
+            span,
+            def.floor,
+            def.write_ceiling.is_some() && def.write_ceiling != def.floor,
+        );
+        Rc::make_mut(&mut read).input = Some(slot.input.0);
+        let trace: Trace = [read].into();
+        let v = f
+            .slots
+            .get(name)
+            .ok_or_else(|| f.fail("unbound state field"))?;
+        if f.pure
+            || self.plan.inputs[&slot.input].wish.is_some()
+            || matches!(
+                self.plan.types[v.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. } | RefKind::Verb { .. }
+                }
+            )
+        {
+            if !matches!(
+                self.plan.types[v.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::FieldRef { .. }
+                }
+            ) {
+                return Ok(Value { trace, ..v.clone() });
+            }
+        } else {
+            f.branch.extend(trace.iter().cloned());
+        }
+        let ty = self.read_type(&def.ty.clone());
+        Ok(f.push(ty, Operation::FieldGet { reference: v.id }, trace))
+    }
+
+    // A writable binding identifies a field, but the label of an event,
+    // an indirect destination, or a path-dependent read needs the runtime.
+    fn read_label(&self, trace: &Trace) -> LabelExpr {
+        if trace.is_empty() || trace.iter().any(|i| i.dynamic) {
+            return LabelExpr::Dynamic;
+        }
+        let mut terms = vec![];
+        for name in trace.iter().map(|i| &i.read).collect::<Set<_>>() {
+            let Some(slot) = self.state.get(name) else {
+                return LabelExpr::Dynamic;
+            };
+            let relation = slot.relation;
+            terms.push(match slot.field {
+                Some(field) => LabelExpr::Field {
+                    field: FieldUse { relation, field },
+                },
+                None => LabelExpr::Existence { relation },
+            });
+        }
+        LabelExpr::Join { terms }
+    }
+
+    pub(super) fn write_flow(
+        &self,
+        f: &Frame,
+        span: Span,
+        name: &str,
+        value: Trace,
+        policies: &RelationPolicies,
+        def: Option<&FieldDef>,
+    ) -> Sink {
+        let site = f.site();
+        let ceiling = [
+            policies.declared_floor,
+            policies.write_ceiling,
+            def.and_then(|d| d.floor),
+            def.and_then(|d| d.write_ceiling),
+            def.and_then(|d| d.ty.requires_integrity),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        Sink {
+            write: true,
+            destination: Trace::new(),
+            site,
+            at: self.graph.error(&f.file, span, "D18", "unknown policy"),
+            name: format!("write to {name}"),
+            value,
+            branch: f.branch.clone(),
+            ceiling,
+            dynamic: policies.authorized_writers.is_some(),
+        }
+    }
+
+    pub(super) fn sink(
+        &mut self,
+        f: &Frame,
+        span: Span,
+        name: &str,
+        value: Trace,
+        policies: &RelationPolicies,
+        def: Option<&FieldDef>,
+    ) -> &mut Sink {
+        let site = f.site();
+        self.plan.labels.insert(
+            LabelTarget::SinkValue { site: site.clone() },
+            self.read_label(&value),
+        );
+        self.plan.labels.insert(
+            LabelTarget::SinkBranch { site: site.clone() },
+            self.read_label(&f.branch),
+        );
+        self.plan.labels.insert(
+            LabelTarget::SinkDestination { site: site.clone() },
+            LabelExpr::Dynamic,
+        );
+        self.sinks
+            .push(self.write_flow(f, span, name, value, policies, def));
+        self.sinks.last_mut().unwrap()
+    }
+
+    fn write_value(
+        &mut self,
+        f: &mut Frame,
+        name: &str,
+        span: Span,
+        e: &'a Expression<'a>,
+    ) -> Result<()> {
+        let slot = self
+            .state
+            .get(name)
+            .ok_or_else(|| f.fail("unknown state field"))?;
+        let field = slot.field.ok_or_else(|| f.fail("use a singleton field"))?;
+        let def = self.plan.relations[&slot.relation].fields[&field]
+            .ty
+            .clone();
+        let ty = self.read_type(&def);
+        let value = self.expected(f, e, ty)?;
+        self.write(f, name, span, value)
+    }
+
+    pub(super) fn write(
+        &mut self,
+        f: &mut Frame,
+        name: &str,
+        span: Span,
+        value: Value,
+    ) -> Result<()> {
+        let reference = f
+            .slots
+            .get(name)
+            .filter(|_| !f.pure)
+            .ok_or_else(|| {
+                self.graph
+                    .error(&f.file, span, "PLAN-37", "write outside handler")
+            })?
+            .id;
+        let slot = &self.state[name];
+        let rel = &self.plan.relations[&slot.relation];
+        let def = rel.fields[&slot.field.ok_or_else(|| f.fail("use a singleton field"))?].clone();
+        let policies = rel.policies.clone();
+        let ty = self.read_type(&def.ty);
+        let value = self.cast_value(f, value, ty, span)?;
+        self.sink(f, span, name, value.trace, &policies, Some(&def));
+        f.effect(Operation::FieldSet {
+            reference,
+            value: value.id,
+        });
+        Ok(())
+    }
+
+    pub(super) fn literal(&mut self, f: &mut Frame, t: TypeDef, v: Literal) -> Value {
+        let ty = self.ty(t);
+        let constant = self.constant(ty, v);
+        f.push(ty, Operation::Constant { constant }, Trace::new())
+    }
+
+    pub(super) fn expr(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
+        self.expression(f, e)
+            .map_err(|error| self.locate(&f.file, e.span(), error))
+    }
+
+    /// Reads a handler argument with its event influence.
+    fn event_field(&self, f: &mut Frame, name: &str, span: Span) -> Result<Value> {
+        let &(field, ty) = f
+            .events
+            .get(name)
+            .ok_or_else(|| f.fail("unknown event field"))?;
+        let row = f.event.as_ref().ok_or_else(|| f.fail("missing event"))?.id;
+        Ok(f.push(
+            ty,
+            Operation::RowGet { row, field },
+            [self.influence(f, name, span, None, true)].into(),
+        ))
+    }
+
+    fn expression(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
+        self.graph.budget.charge(&f.file, 32)?;
+        let e = e.get_inner_expression();
+        let s = e.span();
+        if let Some(b) = self.binding(f, e) {
+            if let Some(value) = b.value() {
+                self.graph.budget.charge(&f.file, value.fact_work())?;
+            }
+            return match b {
+                Binding::Field(name) => self.read(f, &name, s),
+                Binding::Local(v) => Ok(Rc::unwrap_or_clone(v)),
+                Binding::Mutable(local, v, _) => Ok(f
+                    .push(v.ty, Operation::LocalGet { local }, v.trace.clone())
+                    .with_allocations(v.allocations.clone())),
+                Binding::EventPath(name, path) => {
+                    let (field, ty) = f.events[&name];
+                    let row = f.event.as_ref().ok_or_else(|| f.fail("missing event"))?.id;
+                    let mut value = f.push(
+                        ty,
+                        Operation::RowGet { row, field },
+                        [self.influence(f, &name, s, None, true)].into(),
+                    );
+                    for name in path {
+                        value = self.member(f, value, &name, s)?
+                    }
+                    Ok(value)
+                }
+                Binding::Column(relation, row, name) => {
+                    let field = FieldId(
+                        *self.lock.fields[&relation.0]
+                            .active
+                            .get(&name)
+                            .ok_or_else(|| f.fail("unknown row column"))?,
+                    );
+                    let def = &self.plan.relations[&relation].fields[&field];
+                    let trace =
+                        [self.influence(f, &name, s, def.floor, def.write_ceiling.is_some())]
+                            .into();
+                    Ok(f.push(
+                        self.read_type(&def.ty.clone()),
+                        Operation::RowGet { row, field },
+                        trace,
+                    ))
+                }
+                Binding::ContextField(name) if f.pure => {
+                    let mut value = f
+                        .context
+                        .get(&name)
+                        .cloned()
+                        .ok_or_else(|| f.fail("unbound pattern context"))?;
+                    value
+                        .trace
+                        .insert(self.influence(f, &name, s, None, name == "viewer"));
+                    if name == "utcDay" {
+                        return Ok(f.push(
+                            self.ty(TypeDef::Number),
+                            Operation::ContextNumber { value: value.id },
+                            value.trace,
+                        ));
+                    }
+                    Ok(value)
+                }
+                Binding::ContextField(name) => {
+                    let trace = Trace::from([self.influence(f, &name, s, None, true)]);
+                    if matches!(name.as_str(), "issuer" | "sessionKey") {
+                        let ty = self.ty(TypeDef::Principal);
+                        return Ok(f.push(
+                            ty,
+                            Operation::Context {
+                                value: if name == "sessionKey" {
+                                    ContextValue::SessionKey
+                                } else {
+                                    ContextValue::Principal
+                                },
+                            },
+                            trace,
+                        ));
+                    }
+                    if !matches!(name.as_str(), "time" | "utcDay") {
+                        return Err(self.graph.error(
+                            &f.file,
+                            s,
+                            "PLAN-61",
+                            "unsupported handler context member",
+                        ));
+                    }
+                    let ty = self.ty(TypeDef::Time);
+                    let time = f.push(
+                        ty,
+                        Operation::Context {
+                            value: ContextValue::Time,
+                        },
+                        trace,
+                    );
+                    let number = self.ty(TypeDef::Number);
+                    let seconds = f.push(
+                        number,
+                        Operation::ContextNumber { value: time.id },
+                        time.trace,
+                    );
+                    if name == "time" {
+                        return Ok(seconds);
+                    }
+                    let day = self.literal(
+                        f,
+                        TypeDef::Number,
+                        Literal::Number {
+                            value: Number::new(86400.),
+                        },
+                    );
+                    let days = self.binary(f, seconds, "/", day)?;
+                    let floor = commonfabric_core_oplib::profile::BootstrapLibraryOp::MathFloor;
+                    Ok(f.push(
+                        number,
+                        Operation::Library {
+                            op: LibraryOpId(floor as u32),
+                            arguments: vec![days.id],
+                            regex: None,
+                        },
+                        days.trace,
+                    ))
+                }
+                Binding::EventField(name) => self.event_field(f, &name, s),
+                Binding::ProtectedComparatorCapture => Err(f.fail(
+                    "A comparator in an `Array.from` mapper cannot capture the source `Map` or `Set`.",
+                )),
+                _ => Err(f.fail("read a named scalar field")),
+            };
+        }
+        match e {
+            Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
+                let t = self.graph.checked(&f.file, s)?.clone();
+                let ty = self.scalar(&t)?;
+                if !matches!(
+                    self.plan.types[ty.0 as usize],
+                    TypeDef::Record { .. } | TypeDef::Array { .. }
+                ) {
+                    return Err(f.fail("expected a record or array"));
+                }
+                self.expected(f, e, ty)
+            }
+            Expression::ChainExpression(c) => {
+                let member = c
+                    .expression
+                    .as_member_expression()
+                    .ok_or_else(|| f.fail("unsupported optional call"))?;
+                self.chain(f, member)
+            }
+            Expression::NewExpression(n) => self.construct(f, n),
+            Expression::Identifier(id)
+                if matches!(id.name.as_str(), "Infinity" | "NaN")
+                    && self.graph.symbol(&f.file, id).is_none() =>
+            {
+                Ok(self.literal(
+                    f,
+                    TypeDef::Number,
+                    Literal::Number {
+                        value: Number::new(if id.name == "NaN" {
+                            f64::NAN
+                        } else {
+                            f64::INFINITY
+                        }),
+                    },
+                ))
+            }
+            Expression::NumericLiteral(n) => Ok(self.literal(
+                f,
+                TypeDef::Number,
+                Literal::Number {
+                    value: Number::new(n.value),
+                },
+            )),
+            Expression::BigIntLiteral(n) => {
+                let value = n
+                    .value
+                    .as_str()
+                    .parse()
+                    .map_err(|_| f.fail("expected a signed 64-bit integer"))?;
+                Ok(self.literal(f, TypeDef::Int, Literal::Int { value }))
+            }
+            Expression::BooleanLiteral(b) => {
+                Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value: b.value }))
+            }
+            Expression::TemplateLiteral(template) => {
+                let mut parts = vec![];
+                for (i, q) in template.quasis.iter().enumerate() {
+                    let text = crate::frontend::template(q)
+                        .ok_or_else(|| f.fail("invalid template escape"))?;
+                    parts.push(self.literal(f, TypeDef::String, Literal::String { value: text }));
+                    if let Some(e) = template.expressions.get(i) {
+                        // The checker requires a printable scalar at each interpolation.
+                        let v = self.expr(f, e)?;
+                        let v = self.present(f, v)?;
+                        parts.push(self.stringify(f, v)?);
+                    }
+                }
+                Ok(if parts.len() == 1 {
+                    parts.remove(0)
+                } else {
+                    self.library(f, Op::StringConcat, TypeDef::String, parts)
+                })
+            }
+            Expression::StringLiteral(l) => Ok(self.literal(
+                f,
+                TypeDef::String,
+                Literal::String {
+                    value: crate::frontend::literal(l),
+                },
+            )),
+            Expression::UnaryExpression(u) => {
+                if u.operator.as_str() == "-"
+                    && let Expression::BigIntLiteral(n) = u.argument.get_inner_expression()
+                {
+                    let value = format!("-{}", n.value)
+                        .parse()
+                        .map_err(|_| f.fail("expected a signed 64-bit integer"))?;
+                    return Ok(self.literal(f, TypeDef::Int, Literal::Int { value }));
+                }
+                let v = self.expr(f, &u.argument)?;
+                let operation = match u.operator.as_str() {
+                    "!" => {
+                        let test = self.truthy(f, v)?;
+                        return Ok(f.push(test.ty, Operation::Not { value: test.id }, test.trace));
+                    }
+                    "-" if self.plan.types[v.ty.0 as usize] == TypeDef::Number => {
+                        Operation::NumberNegate { value: v.id }
+                    }
+                    _ => return Err(f.fail("unsupported unary operation")),
+                };
+                Ok(f.push(v.ty, operation, v.trace))
+            }
+            Expression::BinaryExpression(b)
+                if matches!(b.operator.as_str(), "===" | "!==")
+                    && matches!(b.right.get_inner_expression(),Expression::Identifier(id) if id.name=="undefined" && self.graph.symbol(&f.file,id).is_none()) =>
+            {
+                let v = self.expr(f, &b.left)?;
+                let ty = self.ty(TypeDef::Bool);
+                let some = f.push(ty, Operation::OptionalIsSome { value: v.id }, v.trace);
+                if b.operator.as_str() == "===" {
+                    Ok(f.push(ty, Operation::Not { value: some.id }, some.trace))
+                } else {
+                    Ok(some)
+                }
+            }
+            Expression::BinaryExpression(b) => {
+                let left = self.expr(f, &b.left)?;
+                let right = if matches!(b.operator.as_str(), "===" | "!==")
+                    && let TypeDef::Enum { cases } = &self.plan.types[left.ty.0 as usize]
+                    && let Expression::StringLiteral(l) = b.right.get_inner_expression()
+                {
+                    let name = crate::frontend::literal(l);
+                    let tag = cases
+                        .iter()
+                        .find(|(_, text)| **text == name)
+                        .map(|(&tag, _)| tag)
+                        .ok_or_else(|| f.fail("unknown enum literal"))?;
+                    let constant = self.constant(left.ty, Literal::Enum { tag });
+                    f.push(left.ty, Operation::Constant { constant }, Trace::new())
+                } else {
+                    self.expr(f, &b.right)?
+                };
+                self.binary(f, left, b.operator.as_str(), right)
+            }
+            Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Author(n) if n=="open") =>
+            {
+                let v = self.expr(
+                    f,
+                    call.arguments[0]
+                        .as_expression()
+                        .ok_or_else(|| f.fail("expected a reference"))?,
+                )?;
+                let v = self.present(f, v)?;
+                if self.member_records.contains(&v.ty) {
+                    Ok(self.instance(f, v)?.0)
+                } else {
+                    Ok(v)
+                }
+            }
+            Expression::ComputedMemberExpression(m)
+                if self.graph.author(&f.file, m.expression.span(), "TITLE") =>
+            {
+                if let Expression::Identifier(id) = m.object.get_inner_expression()
+                    && let Some(Expression::CallExpression(call)) = self
+                        .graph
+                        .symbol(&f.file, id)
+                        .and_then(|k| self.graph.initializer(&k))
+                    && self
+                        .applications
+                        .contains_key(&(f.file.clone(), call.span.start))
+                {
+                    return self.library_call(f, call, true);
+                }
+                let v = self.expr(f, &m.object)?;
+                self.member(f, v, "[TITLE]", s)
+            }
+            Expression::ComputedMemberExpression(m) if matches!(m.expression.get_inner_expression(),Expression::Identifier(id) if self.graph.author(&f.file,id.span,"UI")) =>
+            {
+                let instance = self.expr(f, &m.object)?;
+                let (member, _) = self.instance(f, instance)?;
+                let op = LibraryOpId::member(LibraryOpId::MEMBER_VIEW, member.ty, ExportFieldId(0))
+                    .ok_or_else(|| f.fail("member exceeds plan limits"))?;
+                let boolean = self.ty(TypeDef::Bool);
+                let mut trace = member.trace;
+                trace.insert(self.influence(f, "[UI]", s, None, true));
+                Ok(f.push(
+                    self.optional(boolean),
+                    Operation::Library {
+                        op,
+                        arguments: vec![member.id],
+                        regex: None,
+                    },
+                    trace,
+                ))
+            }
+            Expression::ComputedMemberExpression(m)
+                if matches!(
+                    self.graph
+                        .checked(&f.file, m.object.get_inner_expression().span())?,
+                    Ty::Tuple(_)
+                ) =>
+            {
+                let Expression::NumericLiteral(index) = m.expression.get_inner_expression() else {
+                    return Err(f.fail("use a constant tuple index"));
+                };
+                let v = self.expr(f, &m.object)?;
+                self.tuple_field(f, &v, index.value as u32)
+            }
+            Expression::ComputedMemberExpression(m)
+                if matches!(
+                    m.expression.get_inner_expression(),
+                    Expression::NumericLiteral(_)
+                ) =>
+            {
+                let Expression::NumericLiteral(index) = m.expression.get_inner_expression() else {
+                    unreachable!()
+                };
+                let v = self.expr(f, &m.object)?;
+                let TypeDef::Array { element } = self.plan.types[v.ty.0 as usize] else {
+                    return Err(f.fail("expected an indexed array"));
+                };
+                // A nonempty separator always produces a first segment when
+                // the limit is one, even for an empty source string.
+                if index.value != 0.
+                    || !matches!(m.object.get_inner_expression(),Expression::CallExpression(call)
+                    if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,method) if method=="split")
+                    && matches!(call.arguments.as_slice(),[Argument::StringLiteral(sep),Argument::NumericLiteral(limit)] if !sep.value.is_empty() && limit.value==1.))
+                {
+                    return Err(f.fail("use at() for a possibly absent array element"));
+                }
+                let i = self.literal(
+                    f,
+                    TypeDef::Int,
+                    Literal::Int {
+                        value: index.value as i64,
+                    },
+                );
+                Ok(f.push(
+                    element,
+                    Operation::ArrayGet {
+                        array: v.id,
+                        index: i.id,
+                        out_of_range: OutOfRange::Fault,
+                    },
+                    v.trace,
+                ))
+            }
+            Expression::StaticMemberExpression(m)
+                if m.property.name == "version"
+                    && matches!(
+                        self.graph
+                            .checked(&f.file, m.object.get_inner_expression().span())?,
+                        Ty::Text
+                    ) =>
+            {
+                self.text_operation(f, &m.object, LibraryOpId::TEXT_VERSION, &[], s)
+            }
+            Expression::StaticMemberExpression(m) if m.property.name == "length" => {
+                let v = self.method_operand(f, &m.object)?;
+                if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
+                    && let Ty::Tuple(items) = self
+                        .graph
+                        .checked(&f.file, m.object.get_inner_expression().span())?
+                {
+                    let len = items.len();
+                    let mut result = self.literal(
+                        f,
+                        TypeDef::Number,
+                        Literal::Number {
+                            value: Number::new(len as f64),
+                        },
+                    );
+                    result.trace = v.trace;
+                    return Ok(result);
+                }
+                if self.plan.types[v.ty.0 as usize] == TypeDef::String {
+                    return Ok(self.library(f, Op::StringLength, TypeDef::Number, vec![v]));
+                }
+                Ok(self.array_length(f, v))
+            }
+            Expression::CallExpression(c)
+                if matches!(self.graph.operation(&f.file, c)?, Ty::Pattern(..)) =>
+            {
+                self.library_call(f, c, false)
+            }
+            Expression::CallExpression(c) => {
+                if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="anchorsOf") {
+                    let e = c
+                        .arguments
+                        .first()
+                        .and_then(|a| a.as_expression())
+                        .ok_or_else(|| f.fail("expected a text field"))?;
+                    return self.text_operation(f, e, LibraryOpId::TEXT_ANCHORS, &[], s);
+                }
+                if let Ty::Method(receiver, n) = self.graph.operation(&f.file, c)?
+                    && **receiver == Ty::Text
+                    && matches!(n.as_str(), "range" | "anchor")
+                    && let Some(m) = c.callee.as_member_expression()
+                {
+                    let op = if n == "range" {
+                        LibraryOpId::TEXT_RANGE
+                    } else {
+                        LibraryOpId::TEXT_ANCHOR
+                    };
+                    return self.text_operation(f, m.object(), op, &c.arguments, s);
+                }
+                if let Ty::Method(receiver, n) = self.graph.operation(&f.file, c)?
+                    && matches!(receiver.as_ref(), Ty::Writable(_))
+                    && n == "get"
+                    && let Some(m) = c.callee.as_member_expression()
+                {
+                    if let Some(Binding::Field(name)) = self.binding(f, m.object()) {
+                        return self.read(f, &name, s);
+                    }
+                    return self.expr(f, m.object());
+                }
+                if let Ty::Method(receiver, method) = self.graph.operation(&f.file, c)?
+                    && matches!(&**receiver, Ty::String | Ty::Text | Ty::Literal(_))
+                    && let Some(m) = c.callee.as_member_expression()
+                {
+                    let (op, ty) = match method.as_str() {
+                        "split" => (
+                            Op::StringSplit,
+                            TypeDef::Array {
+                                element: self.ty(TypeDef::String),
+                            },
+                        ),
+                        "normalize" => (Op::StringNormalize, TypeDef::String),
+                        "codePointAt" => (
+                            Op::StringCodePointAt,
+                            TypeDef::Optional {
+                                value: self.ty(TypeDef::Number),
+                            },
+                        ),
+                        "repeat" => (Op::StringRepeat, TypeDef::String),
+                        "padStart" => (Op::StringPadStart, TypeDef::String),
+                        "padEnd" => (Op::StringPadEnd, TypeDef::String),
+                        "indexOf" => (Op::StringIndexOf, TypeDef::Number),
+                        "lastIndexOf" => (Op::StringLastIndexOf, TypeDef::Number),
+                        "replace" => (Op::StringReplace, TypeDef::String),
+                        "trim" => (Op::StringTrim, TypeDef::String),
+                        "trimStart" => (Op::StringTrimStart, TypeDef::String),
+                        "trimEnd" => (Op::StringTrimEnd, TypeDef::String),
+                        "toLowerCase" => (Op::StringLowerCase, TypeDef::String),
+                        "toUpperCase" => (Op::StringUpperCase, TypeDef::String),
+                        "includes" => (Op::StringIncludes, TypeDef::Bool),
+                        "startsWith" => (Op::StringStartsWith, TypeDef::Bool),
+                        "endsWith" => (Op::StringEndsWith, TypeDef::Bool),
+                        "slice" => (Op::StringSlice, TypeDef::String),
+                        _ => {
+                            return Err(self.graph.error(
+                                &f.file,
+                                s,
+                                "PLAN-61",
+                                format!("unsupported string method {method}"),
+                            ));
+                        }
+                    };
+                    let mut args = vec![self.method_operand(f, m.object())?];
+                    if op == Op::StringNormalize && c.arguments.is_empty() {
+                        args.push(self.literal(
+                            f,
+                            TypeDef::String,
+                            Literal::String {
+                                value: "NFC".into(),
+                            },
+                        ));
+                    }
+                    if op == Op::StringSplit
+                        && let Some(arg) = c.arguments.first().and_then(Argument::as_expression)
+                        && matches!(
+                            self.graph
+                                .checked(&f.file, arg.get_inner_expression().span())?,
+                            Ty::Regex
+                        )
+                    {
+                        return Err(self.graph.error(
+                            &f.file,
+                            s,
+                            "PLAN-61",
+                            "use a string separator for split",
+                        ));
+                    }
+                    if op == Op::StringReplace
+                        && let [search, repl] = c.arguments.as_slice()
+                        && let Some(search) = search.as_expression()
+                        && matches!(search.get_inner_expression(), Expression::RegExpLiteral(_))
+                    {
+                        let regex = self.regex(f, search)?;
+                        args.push(
+                            self.method_operand(
+                                f,
+                                repl.as_expression()
+                                    .ok_or_else(|| f.fail("expected replacement"))?,
+                            )?,
+                        );
+                        return Ok(self.library_regex(f, Op::RegExpReplace, ty, args, Some(regex)));
+                    }
+                    for arg in &c.arguments {
+                        let expr = arg
+                            .as_expression()
+                            .ok_or_else(|| f.fail("use positional arguments"))?;
+                        args.push(self.method_operand(f, expr)?);
+                    }
+                    return Ok(self.library(f, op, ty, args));
+                }
+                if !matches!(
+                    self.graph.operation(&f.file, c)?,
+                    Ty::Function(..) | Ty::Generic(..)
+                ) {
+                    return self.intrinsic(f, c);
+                }
+                self.call(f, c)?
+                    .ok_or_else(|| f.fail("expected a value from helper"))
+            }
+            Expression::Identifier(id) => {
+                if let Some(key) = self.graph.target(&f.file, id)
+                    && let Some(init) = self.graph.initializer(&key)
+                    && matches!(
+                        init,
+                        Expression::NumericLiteral(_)
+                            | Expression::BigIntLiteral(_)
+                            | Expression::BooleanLiteral(_)
+                            | Expression::StringLiteral(_)
+                    )
+                {
+                    return self.expr(f, init);
+                }
+                Err(self.graph.error(
+                    &f.file,
+                    s,
+                    "PLAN-35",
+                    format!(
+                        "cannot capture `{}` here because it is not a scalar literal. \
+                         You can compute it inside the callback, read it from state, \
+                         or bind a constant scalar.",
+                        id.name
+                    ),
+                ))
+            }
+            Expression::ConditionalExpression(c) => {
+                let condition = self.expr(f, &c.test)?;
+                self.choose(f, &c.test, condition, [&c.consequent, &c.alternate], s)
+            }
+            Expression::LogicalExpression(l) => {
+                if l.operator.as_str() == "&&" && self.undefined(f, &l.left) {
+                    let ty = self.scalar(&self.graph.checked(&f.file, s)?.clone())?;
+                    return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
+                }
+                if l.operator.as_str() != "&&"
+                    && (self.undefined(f, &l.left)
+                        || matches!(l.left.get_inner_expression(), Expression::NullLiteral(_)))
+                {
+                    return self.expr(f, &l.right);
+                }
+                let left = self.expr(f, &l.left)?;
+                self.logical(f, left, l)
+            }
+            Expression::StaticMemberExpression(m) => {
+                let v = self.expr(f, &m.object)?;
+                self.member(f, v, m.property.name.as_str(), s)
+            }
+            _ => Err(self.graph.error(
+                &f.file,
+                s,
+                "PLAN-61",
+                "unsupported expression, use a scalar or a resolved helper",
+            )),
+        }
+    }
+
+    /// An arm with no instructions only needs the forwarded slots.
+    pub(super) fn forwarding_arm(
+        &mut self,
+        f: &Frame,
+        result: Option<TypeId>,
+        exit: Exit,
+    ) -> Result<Box<Arm>> {
+        self.graph.budget.charge(
+            &f.file,
+            f.types.len() * (size_of::<TypeId>() + size_of::<ValueId>()),
+        )?;
+        Ok(Box::new(Arm {
+            arguments: (0..f.types.len() as u32).map(ValueId).collect(),
+            body: Block {
+                parameters: f.types.clone(),
+                result,
+                instructions: vec![],
+                exit,
+            },
+        }))
+    }
+
+    pub(super) fn branch_frame(&mut self, f: &Frame, index: u32) -> Result<Frame> {
+        self.graph.budget.charge(
+            &f.file,
+            64 * (f.env.len() + 1) + flow::TRACE_ENTRY_WORK * f.branch.len()
+                // Each forwarded value copies two type IDs and one arm argument.
+                + f.types.len() * (2 * size_of::<TypeId>() + size_of::<ValueId>()),
+        )?;
+        f.charge_heap(self.graph.budget)?;
+        let mut inner = Frame {
+            file: f.file.clone(),
+            id: f.id,
+            env: f.env.clone(),
+            slots: f.slots.clone(),
+            snapshots: f.snapshots.clone(),
+            context: f.context.clone(),
+            event: f.event.clone(),
+            events: f.events.clone(),
+            types: f.types.clone(),
+            block: Block {
+                parameters: f.types.clone(),
+                result: None,
+                instructions: vec![],
+                exit: Exit::Yield { value: None },
+            },
+            path: f.path.clone(),
+            calls: f.calls.clone(),
+            branch: f.branch.clone(),
+            pure: f.pure,
+            returns: f.returns,
+            return_trace: Trace::new(),
+            return_allocations: Allocations::empty(),
+            inline_callback: f.inline_callback,
+            in_loop: f.in_loop,
+            write_count: f.write_count,
+            last_unknown_write: f.last_unknown_write,
+            initializer_writes: Map::new(),
+            array_from_sources: f.array_from_sources.clone(),
+            ready: f.ready.clone(),
+            next_allocation: f.next_allocation.clone(),
+            heap: f.heap.clone(),
+        };
+        inner
+            .path
+            .extend([f.block.instructions.len() as u32, index]);
+        Ok(inner)
+    }
+
+    pub(super) fn array_length(&mut self, f: &mut Frame, v: Value) -> Value {
+        let int = self.ty(TypeDef::Int);
+        let len = f.push(int, Operation::ArrayLen { array: v.id }, v.trace);
+        let number = self.ty(TypeDef::Number);
+        f.push(
+            number,
+            Operation::Convert {
+                from: NumericType::Int,
+                to: NumericType::Number,
+                value: len.id,
+                loss: ConversionLoss::Fault,
+            },
+            len.trace,
+        )
+    }
+
+    fn choose(
+        &mut self,
+        f: &mut Frame,
+        test: &'a Expression<'a>,
+        condition: Value,
+        branches: [&'a Expression<'a>; 2],
+        span: Span,
+    ) -> Result<Value> {
+        let condition = self.truthy(f, condition)?;
+        let joined = self.graph.checked(&f.file, span)?;
+        let optional = if matches!(joined, Ty::Optional(_)) {
+            Some(self.scalar(&joined.clone())?)
+        } else {
+            None
+        };
+        let mut branch_value = |index,
+                                branch: &'a Expression<'a>,
+                                other: Option<TypeId>|
+         -> Result<_> {
+            let mut inner = self.branch_frame(f, index)?;
+            inner.branch.extend(condition.trace.iter().cloned());
+            self.narrow_wish(&mut inner, test, index == 0)?;
+            let value = if self.undefined(f, branch) {
+                let ty = optional.ok_or_else(|| f.fail("expected an optional result"))?;
+                inner.push(ty, Operation::OptionalNone, Trace::new())
+            } else if let Some(ty) = other
+                && matches!(self.plan.types[ty.0 as usize], TypeDef::Array { .. })
+                && matches!(branch.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty())
+            {
+                // A stored collection can retain row references through a slice.
+                self.expected(&mut inner, branch.get_inner_expression(), ty)?
+            } else if f.path.is_empty()
+                && let Expression::CallExpression(call) = branch.get_inner_expression()
+                && let Ty::Author(name) = self.graph.operation(&f.file, call)?.clone()
+                && matches!(
+                    name.as_str(),
+                    "fetch" | "fetchText" | "fetchJson" | "generateText" | "generateObject"
+                )
+            {
+                self.request_value(&mut inner, call, &name, Some((f, &condition, index)))?
+            } else if matches!(
+                branch.get_inner_expression(),
+                Expression::ObjectExpression(_)
+            ) && let Ty::Record(fields) = self.graph.checked(&f.file, span)?
+            {
+                let ty = self.scalar(&Ty::Record(fields.clone()))?;
+                self.expected(&mut inner, branch, ty)?
+            } else {
+                self.expr(&mut inner, branch)?
+            };
+            let value = if let Some(ty) = optional {
+                let source = self
+                    .graph
+                    .checked(&f.file, branch.get_inner_expression().span())?
+                    .clone();
+                self.convert_checked_value(&mut inner, value, ty, Some(&source))?
+            } else if matches!(
+                self.plan.types[value.ty.0 as usize],
+                TypeDef::Optional { .. }
+            ) && self
+                .graph
+                .checked(&f.file, branch.get_inner_expression().span())?
+                .printable()
+            {
+                self.present(&mut inner, value)?
+            } else {
+                value
+            };
+            Ok((inner, value))
+        };
+        let empty_first = matches!(branches[0].get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
+        let ((mut yes, mut a), (mut no, mut b)) = if empty_first {
+            let no = branch_value(1, branches[1], None)?;
+            (branch_value(0, branches[0], Some(no.1.ty))?, no)
+        } else {
+            let yes = branch_value(0, branches[0], None)?;
+            let no = branch_value(1, branches[1], Some(yes.1.ty))?;
+            (yes, no)
+        };
+        if a.ty != b.ty {
+            let checked = self.graph.checked(&f.file, span)?;
+            if !checked.printable() {
+                return Err(self.graph.error(
+                    &f.file,
+                    span,
+                    "PLAN-61",
+                    format!(
+                        "Use the same type in both branches. Found `{}` and `{}`.",
+                        self.type_name(a.ty),
+                        self.type_name(b.ty)
+                    ),
+                ));
+            }
+            // An enum and a string literal can share a string result. Mixed
+            // primitives retain their tags until the interpolation reads them.
+            if matches!(checked, Ty::String)
+                || matches!(checked,Ty::Union(items) if items.iter().all(|t|matches!(t,Ty::Literal(_))))
+            {
+                a = self.stringify(&mut yes, a)?;
+                b = self.stringify(&mut no, b)?;
+            } else {
+                let ty = self.scalar(&checked.clone())?;
+                a = self.cast_value(&mut yes, a, ty, branches[0].span())?;
+                b = self.cast_value(&mut no, b, ty, branches[1].span())?;
+            }
+        }
+        f.merge_bindings(&yes, self.graph.budget)?;
+        f.merge_bindings(&no, self.graph.budget)?;
+        let mut trace = condition.trace;
+        trace.extend(a.trace);
+        trace.extend(b.trace);
+        if !f.pure {
+            f.branch.extend(yes.branch.iter().cloned());
+            f.branch.extend(no.branch.iter().cloned());
+        }
+        let mut result = f.push(
+            a.ty,
+            Operation::If {
+                condition: condition.id,
+                yes: Box::new(yes.arm(a.ty, Some(a.id))),
+                no: Box::new(no.arm(b.ty, Some(b.id))),
+            },
+            trace,
+        );
+        result.allocations = a.allocations;
+        result.allocations.merge(&b.allocations);
+        Ok(result)
+    }
+
+    // A switch proves the tag before extracting a payload. A nested
+    // conditional can also need a wider set of cases than either arm.
+    pub(super) fn convert_scalar_cases(
+        &mut self,
+        f: &mut Frame,
+        value: Value,
+        target: TypeId,
+    ) -> Result<Value> {
+        let mut arms = Map::new();
+        let mut cases = Vec::new();
+        match &self.plan.types[value.ty.0 as usize] {
+            TypeDef::Enum { cases: names } => {
+                for (tag, name) in names.clone() {
+                    // Tags are local to each enum. Match the source text in the target.
+                    let (ty, literal) =
+                        if matches!(self.plan.types[target.0 as usize], TypeDef::Enum { .. }) {
+                            let tag = self.enum_tag(f, target, &name)?;
+                            (target, Literal::Enum { tag })
+                        } else {
+                            (self.ty(TypeDef::String), Literal::String { value: name })
+                        };
+                    let constant = self.constant(ty, literal);
+                    cases.push((tag, ty, Operation::Constant { constant }));
+                }
+            }
+            TypeDef::Union { cases: types } if !self.variants.contains_key(&value.ty) => {
+                for (&tag, &ty) in types {
+                    cases.push((
+                        tag,
+                        ty,
+                        Operation::UnionGet {
+                            union: value.id,
+                            tag,
+                        },
+                    ));
+                }
+            }
+            _ => return Err(f.fail("expected a printable scalar")),
+        }
+        for (tag, ty, operation) in cases {
+            let mut arm = self.branch_frame(f, tag)?;
+            let payload = arm.push(ty, operation, value.trace.clone());
+            let result = if matches!(self.plan.types[target.0 as usize], TypeDef::String) {
+                self.stringify(&mut arm, payload)?
+            } else {
+                self.convert_value(&mut arm, payload, target)?
+            };
+            arms.insert(tag, arm.arm(target, Some(result.id)));
+        }
+        Ok(f.push(
+            target,
+            Operation::Switch {
+                value: value.id,
+                arms,
+                default: None,
+            },
+            value.trace,
+        ))
+    }
+
+    pub(super) fn method_operand(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
+        let value = self.expr(f, e)?;
+        let value = self.present(f, value)?;
+        self.widen_enum(f, value)
+    }
+
+    pub(super) fn widen_enum(&mut self, f: &mut Frame, value: Value) -> Result<Value> {
+        if matches!(self.plan.types[value.ty.0 as usize], TypeDef::Enum { .. }) {
+            self.stringify(f, value)
+        } else {
+            Ok(value)
+        }
+    }
+
+    pub(super) fn stringify(&mut self, f: &mut Frame, value: Value) -> Result<Value> {
+        Ok(match self.plan.types[value.ty.0 as usize] {
+            TypeDef::String => value,
+            TypeDef::Union { .. } | TypeDef::Enum { .. } => {
+                let string = self.ty(TypeDef::String);
+                self.convert_scalar_cases(f, value, string)?
+            }
+            TypeDef::Number => self.library(f, Op::NumberToString, TypeDef::String, vec![value]),
+            TypeDef::Int => self.library(f, Op::IntToString, TypeDef::String, vec![value]),
+            TypeDef::Bool => {
+                let mut arm = |i, text: &str| -> Result<_> {
+                    let mut frame = self.branch_frame(f, i)?;
+                    let v = self.literal(
+                        &mut frame,
+                        TypeDef::String,
+                        Literal::String { value: text.into() },
+                    );
+                    Ok(Box::new(frame.arm(v.ty, Some(v.id))))
+                };
+                let yes = arm(0, "true")?;
+                let no = arm(1, "false")?;
+                f.push(
+                    self.ty(TypeDef::String),
+                    Operation::If {
+                        condition: value.id,
+                        yes,
+                        no,
+                    },
+                    value.trace,
+                )
+            }
+            _ => return Err(f.fail("expected a printable scalar")),
+        })
+    }
+
+    pub(super) fn library(
+        &mut self,
+        f: &mut Frame,
+        op: Op,
+        ty: TypeDef,
+        values: Vec<Value>,
+    ) -> Value {
+        self.library_regex(f, op, ty, values, None)
+    }
+
+    fn library_regex(
+        &mut self,
+        f: &mut Frame,
+        op: Op,
+        ty: TypeDef,
+        values: Vec<Value>,
+        regex: Option<ConstantId>,
+    ) -> Value {
+        let arguments = values.iter().map(|v| v.id).collect();
+        let trace = values.into_iter().flat_map(|v| v.trace).collect();
+        f.push(
+            self.ty(ty),
+            Operation::Library {
+                op: LibraryOpId(op as u32),
+                arguments,
+                regex,
+            },
+            trace,
+        )
+    }
+
+    pub(super) fn binary(&mut self, f: &mut Frame, a: Value, op: &str, b: Value) -> Result<Value> {
+        if matches!(self.plan.types[a.ty.0 as usize], TypeDef::Optional { .. })
+            || matches!(self.plan.types[b.ty.0 as usize], TypeDef::Optional { .. })
+        {
+            return self.compare_optional(f, a, op, b);
+        }
+        // Tags are comparable only within the same enum.
+        let (a, b) = if a.ty == b.ty && matches!(op, "===" | "!==") {
+            (a, b)
+        } else {
+            (self.widen_enum(f, a)?, self.widen_enum(f, b)?)
+        };
+        let (left, right) = (a.id, b.id);
+        if self.plan.types[a.ty.0 as usize] == TypeDef::String && a.ty == b.ty {
+            let result = match op {
+                "+" => self.library(f, Op::StringConcat, TypeDef::String, vec![a, b]),
+                "<" | ">=" => self.library(f, Op::StringLess, TypeDef::Bool, vec![a, b]),
+                ">" | "<=" => self.library(f, Op::StringGreater, TypeDef::Bool, vec![a, b]),
+                "===" | "!==" => {
+                    // Both strict comparisons are false only for equal strings.
+                    let lt =
+                        self.library(f, Op::StringLess, TypeDef::Bool, vec![a.clone(), b.clone()]);
+                    let gt = self.library(f, Op::StringGreater, TypeDef::Bool, vec![a, b]);
+                    f.push(
+                        lt.ty,
+                        Operation::BoolEq {
+                            left: lt.id,
+                            right: gt.id,
+                        },
+                        lt.trace,
+                    )
+                }
+                _ => return Err(f.fail("unsupported string operator")),
+            };
+            return Ok(if matches!(op, ">=" | "<=" | "!==") {
+                f.push(result.ty, Operation::Not { value: result.id }, result.trace)
+            } else {
+                result
+            });
+        }
+        let mut trace = a.trace;
+        trace.extend(b.trace);
+        let arithmetic = match op {
+            "+" => Some(Arithmetic::Add),
+            "-" => Some(Arithmetic::Subtract),
+            "*" => Some(Arithmetic::Multiply),
+            "/" => Some(Arithmetic::Divide),
+            "%" => Some(Arithmetic::Remainder),
+            _ => None,
+        };
+        if a.ty != b.ty {
+            return Err(f.fail("mixed numeric operands"));
+        }
+        if let Some(op) = arithmetic {
+            if self.plan.types[a.ty.0 as usize] != TypeDef::Number {
+                return Err(f.fail("use number arithmetic"));
+            }
+            return Ok(f.push(a.ty, Operation::NumberArithmetic { op, left, right }, trace));
+        }
+        let op = match op {
+            "===" => Comparison::Equal,
+            "!==" => Comparison::NotEqual,
+            "<" => Comparison::Less,
+            ">" => Comparison::Greater,
+            "<=" => Comparison::LessEqual,
+            ">=" => Comparison::GreaterEqual,
+            _ => return Err(f.fail("unsupported comparison")),
+        };
+        let ty = self.ty(TypeDef::Bool);
+        match self.plan.types[a.ty.0 as usize] {
+            TypeDef::Bool
+            | TypeDef::Enum { .. }
+            | TypeDef::Principal
+            | TypeDef::Blob
+            | TypeDef::Reference { .. }
+                if matches!(op, Comparison::Equal | Comparison::NotEqual) =>
+            {
+                let eq = if matches!(self.plan.types[a.ty.0 as usize], TypeDef::Bool) {
+                    Operation::BoolEq { left, right }
+                } else if matches!(self.plan.types[a.ty.0 as usize], TypeDef::Reference { .. }) {
+                    Operation::RefEq { left, right }
+                } else if self.plan.types[a.ty.0 as usize] == TypeDef::Blob {
+                    Operation::BlobEq { left, right }
+                } else if self.plan.types[a.ty.0 as usize] == TypeDef::Principal {
+                    let set = f.push(
+                        self.ty(TypeDef::Set { element: a.ty }),
+                        Operation::SetNew { values: vec![left] },
+                        trace.clone(),
+                    );
+                    Operation::SetHas {
+                        set: set.id,
+                        value: right,
+                    }
+                } else {
+                    Operation::EnumEq { left, right }
+                };
+                let eq = f.push(ty, eq, trace);
+                if op == Comparison::NotEqual {
+                    Ok(f.push(ty, Operation::Not { value: eq.id }, eq.trace))
+                } else {
+                    Ok(eq)
+                }
+            }
+            TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
+            TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
+            _ => Err(f.fail("use a numeric or boolean comparison")),
+        }
+    }
+
+    /// Retains the reference beside the normal string read. The read supplies
+    /// the same flow trace and reference effects as an ordinary field access.
+    fn text_operation(
+        &mut self,
+        f: &mut Frame,
+        object: &'a Expression<'a>,
+        op: LibraryOpId,
+        args: &'a [Argument<'a>],
+        span: Span,
+    ) -> Result<Value> {
+        let (op, reference, mut trace) = if let Some(Binding::Field(name)) = self.binding(f, object)
+        {
+            let slot = &self.state[&name];
+            let field = slot.field.ok_or_else(|| f.fail("expected a text field"))?;
+            if self.plan.relations[&slot.relation].fields[&field].storage
+                != StorageClass::CollaborativeText
+            {
+                return Err(f.fail("expected a stored Text field"));
+            }
+            let reference = f
+                .slots
+                .get(&name)
+                .ok_or_else(|| f.fail("missing text binding"))?
+                .id;
+            (op, reference, self.read(f, &name, span)?.trace)
+        } else {
+            let source = match object.get_inner_expression() {
+                Expression::Identifier(id) => self
+                    .graph
+                    .symbol(&f.file, id)
+                    .and_then(|key| self.graph.initializer(&key))
+                    .ok_or_else(|| f.fail("expected a text source"))?,
+                e => e,
+            };
+            let Expression::StaticMemberExpression(m) = source else {
+                return Err(f.fail("expected a stored Text field"));
+            };
+            let instance = self.expr(f, &m.object)?;
+            let TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } = self.plan.types[instance.ty.0 as usize]
+            else {
+                return Err(f.fail("expected an instance"));
+            };
+            let (&field, _) = self.plan.interface.requires[&interface]
+                .outputs
+                .iter()
+                .find(|(_, e)| e.name.current.index_key() == m.property.name.as_bytes())
+                .ok_or_else(|| f.fail("expected a Text export"))?;
+            let kind = match op {
+                LibraryOpId::TEXT_VERSION => LibraryOpId::MEMBER_VERSION,
+                LibraryOpId::TEXT_RANGE => LibraryOpId::MEMBER_RANGE,
+                _ => return Err(f.fail("read-only text export")),
+            };
+            let op = LibraryOpId::member(kind, instance.ty, field)
+                .ok_or_else(|| f.fail("member exceeds plan limits"))?;
+            (op, instance.id, self.expr(f, object)?.trace)
+        };
+        let mut arguments = vec![reference];
+        for arg in args {
+            let e = arg
+                .as_expression()
+                .ok_or_else(|| f.fail("expected a positional argument"))?;
+            let value = if op == LibraryOpId::TEXT_APPLY {
+                let element = self.scalar(&Ty::text_change())?;
+                let ty = self.ty(TypeDef::Array { element });
+                self.expected(f, e, ty)?
+            } else {
+                self.expr(f, e)?
+            };
+            trace.extend(value.trace);
+            arguments.push(value.id);
+        }
+        let ty = if op == LibraryOpId::TEXT_APPLY {
+            self.ty(TypeDef::String)
+        } else {
+            self.scalar(&self.graph.checked(&f.file, span)?.clone())?
+        };
+        Ok(f.push(
+            ty,
+            Operation::Library {
+                op,
+                arguments,
+                regex: None,
+            },
+            trace,
+        ))
+    }
+
+    fn call(&mut self, f: &mut Frame, c: &'a CallExpression<'a>) -> Result<Option<Value>> {
+        if !f.pure
+            && c.arguments.is_empty()
+            && matches!(self.binding(f, &c.callee), Some(Binding::ContextField(name)) if name == "random")
+        {
+            let trace = Trace::from([self.influence(f, "random", c.span, None, true)]);
+            return Ok(Some(f.push(
+                self.ty(TypeDef::Number),
+                Operation::Context {
+                    value: ContextValue::Random,
+                },
+                trace,
+            )));
+        }
+        let fail = || {
+            self.graph
+                .error(&f.file, c.span, "PLAN-4", "call a resolved helper")
+        };
+        let Expression::Identifier(id) = c.callee.get_inner_expression() else {
+            return Err(fail());
+        };
+        let key = self.graph.target(&f.file, id).ok_or_else(fail)?;
+        let body = self.graph.helper(&key).ok_or_else(fail)?;
+        let inner = self.helper_frame(f, &key, c.span)?;
+        let mut values = vec![];
+        for arg in &c.arguments {
+            let arg = arg
+                .as_expression()
+                .ok_or_else(|| f.fail("use positional arguments"))?;
+            match self.binding(f, arg) {
+                Some(Binding::State) => values.push(Binding::State),
+                Some(Binding::Field(n))
+                    if !f.pure
+                        && self.state.get(&n).is_some_and(|s| s.field.is_none())
+                        && self.probes_parameter(&key.0, body, values.len(), &c.arguments) =>
+                {
+                    values.push(Binding::Field(n))
+                }
+                Some(Binding::Field(n)) if matches!(self.graph.operation(&f.file,c)?,Ty::Function(ps,_,_) if matches!(ps.get(values.len()),Some(Ty::Writable(_)))) => {
+                    values.push(Binding::Field(n))
+                }
+                _ => {
+                    let v = self.expr(f, arg)?;
+                    values.push(self.helper_argument(f, v)?)
+                }
+            }
+        }
+        let ret = self.graph.operation(&f.file, c)?.clone();
+        self.invoke_helper(f, inner, key, body, values, &ret)
+    }
+
+    // Resolve row references in the caller so the helper receives their origin.
+    pub(super) fn helper_argument(&self, f: &mut Frame, mut v: Value) -> Result<Binding> {
+        if matches!(
+            self.plan.types[v.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::RowRef { .. }
+            }
+        ) {
+            v = self.resolve_row(f, v)?.1;
+        }
+        Ok(Binding::Local(v.into()))
+    }
+
+    pub(super) fn helper_frame(&mut self, f: &Frame, key: &Key, span: Span) -> Result<Frame> {
+        if self.active.len() >= 48 || !self.active.insert(key.clone()) {
+            return Err(self.graph.error(
+                &f.file,
+                span,
+                "PLAN-35",
+                "use a bounded, acyclic helper graph",
+            ));
+        }
+        let loc = flow::location(&self.graph.error(&f.file, span, "PLAN-35", "call"));
+        let mut inner = self.frame(&key.0, f.pure);
+        inner.branch = f.branch.clone();
+        inner.calls = f.calls.clone();
+        inner.calls.push(loc);
+        Ok(inner)
+    }
+
+    pub(super) fn invoke_helper(
+        &mut self,
+        f: &mut Frame,
+        mut inner: Frame,
+        key: Key,
+        body: Body<'a>,
+        mut values: Vec<Binding>,
+        signature: &Ty,
+    ) -> Result<Option<Value>> {
+        inner.take_call_heap(f);
+        let mut arguments = vec![];
+        let captures = self.graph.captures(&key, body.body.span)?;
+        let mut capture = |inner: &mut Frame, v: &Value| {
+            let mut param = inner.param(v.ty);
+            arguments.push(v.id);
+            param.trace = v.trace.clone();
+            param.allocations = v.allocations.clone();
+            inner.refresh(&mut param);
+            param
+        };
+        for k in captures {
+            if let Some(b) = f.env.get(&k) {
+                if matches!(b, Binding::Row(..) | Binding::Column(..)) {
+                    return Err(f.fail("pass the projected field as a scalar helper argument"));
+                }
+                let b = if let Binding::Mutable(local, v, _) = b.clone() {
+                    let value = f
+                        .push(v.ty, Operation::LocalGet { local }, v.trace.clone())
+                        .with_allocations(v.allocations.clone());
+                    Binding::Local(capture(&mut inner, &value).into())
+                } else if let Binding::Local(v) = b {
+                    Binding::Local(capture(&mut inner, v).into())
+                } else {
+                    b.clone()
+                };
+                inner.env.insert(k, b);
+            }
+        }
+        if inner
+            .env
+            .values()
+            .any(|b| matches!(b, Binding::Context | Binding::ContextField(_)))
+        {
+            for (name, v) in &f.context {
+                let p = capture(&mut inner, v);
+                inner.context.insert(name.clone(), p);
+            }
+        }
+        if inner
+            .env
+            .values()
+            .chain(&values)
+            .any(|b| matches!(b, Binding::State | Binding::Field(_)))
+        {
+            for (name, v) in &f.slots {
+                let p = capture(&mut inner, v);
+                inner.slots.insert(name.clone(), p);
+            }
+        }
+        if let Some(v) = &f.event
+            && inner
+                .env
+                .values()
+                .any(|b| matches!(b, Binding::Event | Binding::EventField(_)))
+        {
+            inner.event = Some(capture(&mut inner, v));
+            inner.events = f.events.clone();
+        }
+        if body.params.items.len() != values.len() {
+            return Err(f.fail("helper argument count"));
+        }
+        // Destructuring emits field reads. Reserve every parameter slot first.
+        for binding in &mut values {
+            if let Binding::Local(value) = binding {
+                *value = capture(&mut inner, value).into();
+            }
+        }
+        for (p, b) in body.params.items.iter().zip(values) {
+            if p.initializer.is_some() {
+                return Err(f.fail("use fixed helper parameters"));
+            }
+            if let Binding::Local(v) = b {
+                self.bind_value(&mut inner, &p.pattern, Rc::unwrap_or_clone(v))?;
+            } else {
+                inner.bind(&p.pattern, b)?;
+            }
+        }
+        self.graph.budget.charge(
+            &f.file,
+            64 * (arguments.len() + inner.env.len() + 1)
+                + inner.binding_work()
+                + flow::TRACE_ENTRY_WORK * inner.branch.len(),
+        )?;
+        if let Ty::Function(_, ret, _) = signature
+            && !matches!(ret.as_ref(), Ty::Void | Ty::Undefined)
+        {
+            inner.returns = Some(self.scalar(ret)?);
+        }
+        let mut result = self.body(&mut inner, body)?;
+        if inner.pure
+            && let Some(value) = &mut result
+        {
+            value.trace.append(&mut inner.return_trace);
+        }
+        inner.restore_call_heap(f, self.graph.budget)?;
+        // A state capture supplies every slot. Keep only the slots used
+        // by the helper so callers inherit its actual input scopes.
+        if inner.pure && !inner.slots.is_empty() {
+            view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
+        }
+        f.branch.extend(inner.branch.clone());
+        let ty = result
+            .as_ref()
+            .map(|v| v.ty)
+            .unwrap_or_else(|| self.ty(TypeDef::Unit));
+        let function = self.finish(inner, ty, false)?;
+        if let Some([name]) = self.graph.sources[key.0.as_str()]
+            .value_exports
+            .get(&key.1)
+            .map(Vec::as_slice)
+        {
+            self.operations
+                .insert(function, (key.0.clone(), name.clone()));
+        }
+        self.active.remove(&key);
+        let op = Operation::Call {
+            function,
+            arguments,
+        };
+        if let Some(v) = result {
+            Ok(Some(
+                f.push(ty, op, v.trace).with_allocations(v.allocations),
+            ))
+        } else {
+            f.effect(op);
+            Ok(None)
+        }
+    }
+
+    pub(super) fn body(&mut self, f: &mut Frame, body: Body<'a>) -> Result<Option<Value>> {
+        for (index, st) in body.body.statements.iter().enumerate() {
+            if let Statement::ReturnStatement(r) = st {
+                if index + 1 != body.body.statements.len() {
+                    return Err(f.fail("unreachable statement"));
+                }
+                if let Some(e) = &r.argument {
+                    let mut v = if let Some(ty) = f.returns {
+                        self.expected(f, e, ty)?
+                    } else {
+                        self.expr(f, e)?
+                    };
+                    v.allocations.merge(&f.return_allocations);
+                    f.block.exit = Exit::Return { value: Some(v.id) };
+                    return Ok(Some(v));
+                }
+            } else if let Statement::SwitchStatement(sw) = st
+                && f.returns.is_some()
+                && index + 1 == body.body.statements.len()
+            {
+                let v = self
+                    .dispatch(f, sw, f.returns)?
+                    .ok_or_else(|| f.fail("expected switch result"))?;
+                f.block.exit = Exit::Return { value: Some(v.id) };
+                return Ok(Some(v));
+            } else if body.expression
+                && let Statement::ExpressionStatement(st) = st
+            {
+                if let Expression::CallExpression(c) = st.expression.get_inner_expression()
+                    && self.graph.writes(&f.file, c)
+                {
+                    self.action(f, &st.expression)?;
+                } else {
+                    let v = self.expr(f, &st.expression)?;
+                    f.block.exit = Exit::Return { value: Some(v.id) };
+                    return Ok(Some(v));
+                }
+            } else {
+                self.statement(f, st)?
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn statement(&mut self, f: &mut Frame, st: &'a Statement<'a>) -> Result<()> {
+        self.lower_statement(f, st)
+            .map_err(|error| self.locate(&f.file, st.span(), error))
+    }
+
+    fn lower_statement(&mut self, f: &mut Frame, st: &'a Statement<'a>) -> Result<()> {
+        match st {
+            Statement::FunctionDeclaration(_) => Ok(()),
+            Statement::SwitchStatement(sw) => self.dispatch(f, sw, None).map(|_| ()),
+            Statement::ForOfStatement(st) => self.for_of(f, st),
+            Statement::ReturnStatement(_) if f.inline_callback => {
+                Err(f.fail("use a conditional expression or a final callback return"))
+            }
+            Statement::ReturnStatement(r) if r.argument.is_some() && f.returns.is_some() => {
+                let v = self.expected(f, r.argument.as_ref().unwrap(), f.returns.unwrap())?;
+                f.return_allocations.merge(&v.allocations);
+                if f.pure {
+                    f.return_trace
+                        .extend(f.branch.iter().chain(&v.trace).cloned());
+                }
+                f.branch.extend(v.trace);
+                f.block.exit = Exit::Return { value: Some(v.id) };
+                Ok(())
+            }
+            Statement::VariableDeclaration(v) if v.kind != VariableDeclarationKind::Var => {
+                for decl in &v.declarations {
+                    let e = decl
+                        .init
+                        .as_ref()
+                        .ok_or_else(|| f.fail("initialize the binding"))?
+                        .get_inner_expression();
+                    if matches!(e, Expression::ArrowFunctionExpression(_)) {
+                        continue;
+                    }
+                    if f.pure
+                        && v.kind == VariableDeclarationKind::Const
+                        && let Expression::CallExpression(c) = e
+                        && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
+                        && (self.sites.contains_key(&(f.file.clone(), c.span.start))
+                            || output.fields().is_some_and(|fields| {
+                                fields.contains_key("[UI]") || fields.contains_key("[TITLE]")
+                            }) && self
+                                .applications
+                                .contains_key(&(f.file.clone(), c.span.start)))
+                    {
+                        continue;
+                    }
+                    if let Expression::CallExpression(c) = e.get_inner_expression()
+                        && let Ty::Author(n) = self.graph.operation(&f.file, c)?
+                        && matches!(
+                            n.as_str(),
+                            "llmDialog"
+                                | "generateText"
+                                | "generateObject"
+                                | "fetchText"
+                                | "fetchJson"
+                                | "fetch"
+                        )
+                    {
+                        if n == "llmDialog" {
+                            let dialog = self.dialog(f, c)?;
+                            f.bind(&decl.id, dialog)?;
+                        } else {
+                            let value = self.expr(f, e)?;
+                            self.bind_value(f, &decl.id, value)?;
+                        }
+                        continue;
+                    }
+                    if f.pure && f.path.is_empty() && f.has_writes() {
+                        f.initializer_writes.insert(e.span().start, f.write_count);
+                    }
+                    let binding = if v.kind == VariableDeclarationKind::Let {
+                        let k = decl
+                            .id
+                            .get_binding_identifier()
+                            .and_then(|i| i.symbol_id.get())
+                            .ok_or_else(|| f.fail("expected a mutable name"))?;
+                        let ty =
+                            self.scalar(&self.graph.facts.bindings[&(f.file.clone(), k)].clone())?;
+                        let value = self.expected(f, e, ty)?;
+                        let locals = &mut self.plan.functions[f.id.0 as usize].locals;
+                        let local = LocalId(locals.len() as u32);
+                        locals.push(ty);
+                        f.effect(Operation::LocalSet {
+                            local,
+                            value: value.id,
+                        });
+                        Binding::Mutable(local, value.into(), f.fresh_site())
+                    } else if let Some(id) = self.verb(f, e)? {
+                        Binding::Verb(id)
+                    } else if matches!(self.binding(f, e), Some(Binding::State)) {
+                        Binding::State
+                    } else if let Some(Binding::Field(name)) = self.binding(f, e)
+                        && self.state.get(&name).is_some_and(|s| s.explicit_ref)
+                    {
+                        Binding::Field(name)
+                    } else if decl.type_annotation.is_some()
+                        && matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
+                        && let Some(id) = decl
+                            .id
+                            .get_binding_identifier()
+                            .and_then(|i| i.symbol_id.get())
+                        && let Some(Ty::Record(fields)) =
+                            self.graph.facts.bindings.get(&(f.file.clone(), id))
+                        && fields.values().all(|field| field.attributes.is_empty())
+                    {
+                        // The annotation supplies the enum and union tags that
+                        // a literal alone cannot encode in the record slots.
+                        let ty = self.scalar(&Ty::Record(fields.clone()))?;
+                        Binding::Local(self.expected(f, e, ty)?.into())
+                    } else {
+                        Binding::Local(self.expr(f, e)?.into())
+                    };
+                    if let Binding::Local(value) = binding {
+                        self.bind_value(f, &decl.id, Rc::unwrap_or_clone(value))?;
+                        continue;
+                    }
+                    f.bind(&decl.id, binding)?;
+                    if matches!(decl.id, BindingPattern::ObjectPattern(_)) {
+                        self.snapshot(f, decl.span)?
+                    }
+                }
+                Ok(())
+            }
+            Statement::ExpressionStatement(st) => self.action(f, &st.expression),
+            Statement::BlockStatement(b) => {
+                for st in &b.body {
+                    if matches!(
+                        f.block.exit,
+                        Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
+                    ) && !f.path.is_empty()
+                    {
+                        return Err(f.fail("unreachable statement after return"));
+                    }
+                    self.statement(f, st)?
+                }
+                Ok(())
+            }
+            Statement::ReturnStatement(r) if r.argument.is_none() && !f.path.is_empty() => {
+                f.block.exit = Exit::Return { value: None };
+                Ok(())
+            }
+            Statement::ThrowStatement(t) if !f.path.is_empty() => {
+                if let Expression::NewExpression(new) = t.argument.get_inner_expression()
+                    && let Expression::Identifier(id) = &new.callee
+                    && id.name == "Error"
+                    && self.graph.symbol(&f.file, id).is_none()
+                    && let [Argument::StringLiteral(message)] = new.arguments.as_slice()
+                {
+                    let reason = self.literal(
+                        f,
+                        TypeDef::String,
+                        Literal::String {
+                            value: crate::frontend::literal(message),
+                        },
+                    );
+                    f.block.exit = Exit::Fault { reason: reason.id };
+                    return Ok(());
+                }
+                Err(self.graph.error(
+                    &f.file,
+                    t.span,
+                    "PLAN-61",
+                    "throw an Error with a literal message",
+                ))
+            }
+            Statement::IfStatement(i) => {
+                let cond = self.expr(f, &i.test)?;
+                let cond = self.truthy(f, cond)?;
+                f.branch.extend(cond.trace);
+                let mut arms = vec![];
+                let mut after = f.branch.clone();
+                for (index, st) in [Some(&i.consequent), i.alternate.as_ref()]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut inner = self.branch_frame(f, index as u32)?;
+                    self.narrow_wish(&mut inner, &i.test, index == 0)?;
+                    if let Some(st) = st {
+                        self.statement(&mut inner, st)?
+                    }
+                    if inner.branch != f.branch {
+                        for mut read in inner.branch.difference(&f.branch).cloned() {
+                            Rc::make_mut(&mut read).dynamic = true;
+                            after.insert(read);
+                        }
+                    }
+                    f.merge_bindings(&inner, self.graph.budget)?;
+                    arms.push(Box::new(Arm {
+                        arguments: (0..f.types.len() as u32).map(ValueId).collect(),
+                        body: inner.block,
+                    }));
+                }
+                f.branch = after;
+                f.effect(Operation::If {
+                    condition: cond.id,
+                    no: arms.pop().unwrap(),
+                    yes: arms.pop().unwrap(),
+                });
+                Ok(())
+            }
+            _ => Err(self.graph.error(
+                &f.file,
+                st.span(),
+                "PLAN-61",
+                match st {
+                    Statement::SwitchStatement(_) => "switch statements require branch lowering",
+                    Statement::VariableDeclaration(_) => {
+                        "mutable bindings require local variable lowering"
+                    }
+                    _ => "unsupported statement, use const, if, a call or a state assignment",
+                },
+            )),
+        }
+    }
+
+    /// Resolves the owner once so assignments and writable setters check
+    /// the same column policy and record the same destination influences.
+    fn write_column(
+        &mut self,
+        f: &mut Frame,
+        owner: &'a Expression<'a>,
+        name: &str,
+        span: Span,
+        operator: &str,
+        rhs: &'a Expression<'a>,
+    ) -> Result<()> {
+        if f.pure {
+            return Err(self
+                .graph
+                .error(&f.file, span, "PLAN-37", "write outside handler"));
+        }
+        let row = self.expr(f, owner)?;
+        let row = self.present(f, row)?;
+        let (relation, row) = self.resolve_row(f, row)?;
+        let field = FieldId(
+            *self.lock.fields[&relation.0]
+                .active
+                .get(name)
+                .ok_or_else(|| f.fail("unknown row field"))?,
+        );
+        let def = self.plan.relations[&relation].fields[&field].clone();
+        let value = if operator == "=" {
+            let ty = self.read_type(&def.ty);
+            self.expected(f, rhs, ty)?
+        } else {
+            let old = self.member(f, row.clone(), name, span)?;
+            let rhs = self.expr(f, rhs)?;
+            self.binary(f, old, operator.trim_end_matches('='), rhs)?
+        };
+        self.sink(
+            f,
+            span,
+            name,
+            value.trace,
+            &self.plan.relations[&relation].policies.clone(),
+            Some(&def),
+        )
+        .destination = row.trace;
+        f.effect(Operation::RowSet {
+            row: row.id,
+            field,
+            value: value.id,
+        });
+        Ok(())
+    }
+
+    fn local_assignment(
+        &mut self,
+        f: &mut Frame,
+        id: &IdentifierReference,
+        op: &str,
+        rhs: Option<&'a Expression<'a>>,
+    ) -> Result<()> {
+        let key = self
+            .graph
+            .symbol(&f.file, id)
+            .ok_or_else(|| f.fail("unresolved assignment"))?;
+        let Some(Binding::Mutable(local, old, site)) = f.env.get(&key).cloned() else {
+            return Err(f.fail("assign a mutable binding"));
+        };
+        let mut v = if let ("=", Some(e)) = (op, rhs) {
+            self.expected(f, e, old.ty)?
+        } else {
+            let lhs = f.push(old.ty, Operation::LocalGet { local }, old.trace.clone());
+            let rhs = match rhs {
+                Some(e) => self.expr(f, e)?,
+                None => self.literal(
+                    f,
+                    TypeDef::Number,
+                    Literal::Number {
+                        value: Number::new(1.),
+                    },
+                ),
+            };
+            let op = match op {
+                "++" => "+",
+                "--" => "-",
+                _ => op.trim_end_matches('='),
+            };
+            self.binary(f, lhs, op, rhs)?
+        };
+        v.trace.extend(f.branch.iter().cloned());
+        f.effect(Operation::LocalSet { local, value: v.id });
+        f.write_count += 1;
+        f.heap.entry(site).or_default().last_write = f.write_count;
+        f.env.insert(key, Binding::Mutable(local, v.into(), site));
+        Ok(())
+    }
+
+    fn action(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<()> {
+        match e.get_inner_expression() {
+            Expression::AssignmentExpression(a) => {
+                if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left {
+                    return self.local_assignment(f, id, a.operator.as_str(), Some(&a.right));
+                }
+                let m = a
+                    .left
+                    .as_member_expression()
+                    .ok_or_else(|| f.fail("write a named state field"))?;
+                let (_, name) = m
+                    .static_property_info()
+                    .ok_or_else(|| f.fail("dynamic assignment"))?;
+                if !matches!(self.binding(f, m.object()), Some(Binding::State)) {
+                    return self.write_column(
+                        f,
+                        m.object(),
+                        name,
+                        a.span,
+                        a.operator.as_str(),
+                        &a.right,
+                    );
+                }
+                if a.operator.as_str() == "=" {
+                    return self.write_value(f, name, a.span, &a.right);
+                }
+                let v = {
+                    let old = self.read(f, name, a.span)?;
+                    let rhs = self.expr(f, &a.right)?;
+                    self.binary(f, old, a.operator.as_str().trim_end_matches('='), rhs)?
+                };
+                self.write(f, name, a.span, v)
+            }
+            Expression::UpdateExpression(u) => {
+                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument {
+                    return self.local_assignment(f, id, u.operator.as_str(), None);
+                }
+                let m = u
+                    .argument
+                    .as_member_expression()
+                    .ok_or_else(|| f.fail("update a named state field"))?;
+                let (_, name) = m
+                    .static_property_info()
+                    .ok_or_else(|| f.fail("dynamic update"))?;
+                if !matches!(self.binding(f, m.object()), Some(Binding::State)) {
+                    return Err(f.fail("update a bound state field"));
+                }
+                let old = self.read(f, name, u.span)?;
+                let one = self.literal(
+                    f,
+                    TypeDef::Number,
+                    Literal::Number {
+                        value: Number::new(1.),
+                    },
+                );
+                let v = self.binary(
+                    f,
+                    old,
+                    if u.operator.as_str() == "++" {
+                        "+"
+                    } else {
+                        "-"
+                    },
+                    one,
+                )?;
+                self.write(f, name, u.span, v)
+            }
+            Expression::CallExpression(c)
+                if matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_)) =>
+            {
+                if let Some(Binding::Field(name)) = self.binding(f, &c.callee) {
+                    let target = self.read(f, &name, c.span)?;
+                    let TypeDef::Reference {
+                        kind: RefKind::Verb { signature },
+                    } = self.plan.types[target.ty.0 as usize]
+                    else {
+                        return Err(f.fail("expected verb reference"));
+                    };
+                    let TypeDef::Signature { parameters, .. } =
+                        &self.plan.types[signature.0 as usize]
+                    else {
+                        unreachable!()
+                    };
+                    let ty = parameters[0];
+                    if !c.arguments.is_empty() {
+                        return Err(f.fail("expected a void verb"));
+                    }
+                    let event = self.event_record(f, ty, Map::new());
+                    let sink = self.sink(
+                        f,
+                        c.span,
+                        "bound verb",
+                        event.trace,
+                        &RelationPolicies::default(),
+                        None,
+                    );
+                    sink.dynamic = true;
+                    sink.destination = target.trace;
+                    f.effect(Operation::SendVerb {
+                        reference: target.id,
+                        event: event.id,
+                    });
+                    return Ok(());
+                }
+                let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() else {
+                    return Err(f.fail("call an instance verb"));
+                };
+                let receiver = self.expr(f, &m.object)?;
+                let (receiver, interface, verb, ty) =
+                    self.member_verb(f, receiver, m.property.name.as_str())?;
+                let args = self.event_values(f, interface, verb, ty, c)?;
+                let event = self.event_record(f, ty, args);
+                self.send_member(f, c.span, receiver, interface, verb, event);
+                Ok(())
+            }
+            Expression::CallExpression(c) if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="fetch") => {
+                self.enqueue_fetch(f, c)
+            }
+            Expression::CallExpression(c)
+                if matches!(self.graph.operation(&f.file, c)?, Ty::Method(t, n)
+                    if matches!((t.as_ref(), n.as_str()),
+                        (Ty::Map(..), "set" | "delete") | (Ty::Set(_), "add" | "delete") | (Ty::Array(..), "forEach")
+                        | (Ty::Array(_, crate::types::Mode::Mutable), "push"))) =>
+            {
+                self.intrinsic(f, c)?;
+                Ok(())
+            }
+            Expression::CallExpression(c) if self.graph.writes(&f.file, c) => {
+                let Some(m) = c.callee.as_member_expression() else {
+                    return Err(f.fail("use a bound write operation"));
+                };
+                let Some(Binding::Field(name)) = self.binding(f, m.object()) else {
+                    if let Ty::Method(receiver, method) = self.graph.operation(&f.file, c)?
+                        && matches!(receiver.as_ref(), Ty::Writable(_))
+                        && method == "set"
+                        && let Expression::StaticMemberExpression(column) =
+                            m.object().get_inner_expression()
+                        && let [arg] = c.arguments.as_slice()
+                        && let Some(rhs) = arg.as_expression()
+                    {
+                        let member = self.expr(f, &column.object)?;
+                        if self.is_instance(member.ty) {
+                            let (member, interface) = self.instance(f, member)?;
+                            let contract = &self.plan.interface.requires[&interface];
+                            let (&id, output) = contract
+                                .outputs
+                                .iter()
+                                .find(|(_, e)| {
+                                    e.name.current.index_key() == column.property.name.as_bytes()
+                                })
+                                .ok_or_else(|| f.fail("unknown writable export"))?;
+                            let mut ty = output.ty.ty;
+                            if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+                                ty = value
+                            }
+                            let TypeDef::Reference {
+                                kind: RefKind::Writable { row_type, field },
+                            } = self.plan.types[ty.0 as usize]
+                            else {
+                                return Err(f.fail("expected writable export"));
+                            };
+                            let TypeDef::Row { fields } = &self.plan.types[row_type.0 as usize]
+                            else {
+                                return Err(f.fail("invalid writable signature"));
+                            };
+                            let value = self.expected(f, rhs, fields[&field].ty)?;
+                            let event = self.event_record(f, row_type, [(field, value)].into());
+                            let verb = VerbId(u32::MAX - id.0);
+                            let result = self.ty(TypeDef::Unit);
+                            let setter = ContractVerb {
+                                name: export(&format!("$set:{}", column.property.name)),
+                                argument_row_type: row_type,
+                                result,
+                                caller_requirements: None,
+                            };
+                            let setter = MemberSetter {
+                                field: id,
+                                verb: setter,
+                            };
+                            if self
+                                .plan
+                                .interface
+                                .member_setters
+                                .entry(interface)
+                                .or_default()
+                                .insert(verb, setter.clone())
+                                .is_some_and(|old| old != setter)
+                            {
+                                return Err(f.fail("ambiguous writable export"));
+                            }
+                            self.send_member(f, c.span, member, interface, verb, event);
+                            return Ok(());
+                        }
+                        return self.write_column(
+                            f,
+                            &column.object,
+                            column.property.name.as_str(),
+                            c.span,
+                            "=",
+                            rhs,
+                        );
+                    }
+                    return Err(f.fail("write a state field"));
+                };
+                if let Ty::Method(_, method) = self.graph.operation(&f.file, c)?
+                    && matches!(method.as_str(), "remove" | "moveAfter")
+                {
+                    let move_after = method == "moveAfter";
+                    let mut rows = vec![];
+                    let mut destination = Trace::new();
+                    for arg in &c.arguments {
+                        let v = self.expr(
+                            f,
+                            arg.as_expression()
+                                .ok_or_else(|| f.fail("expected reference"))?,
+                        )?;
+                        let v = self.present(f, v)?;
+                        let (rel, row) = self.resolve_row(f, v)?;
+                        if rel != self.state[&name].relation {
+                            return Err(f.fail("wrong collection"));
+                        }
+                        destination.extend(row.trace);
+                        rows.push(row.id)
+                    }
+                    let op = match rows.as_slice() {
+                        [row] if !move_after => Operation::RowRemove { row: *row },
+                        [row, previous] if move_after => Operation::RowMoveAfter {
+                            row: *row,
+                            previous: *previous,
+                        },
+                        _ => return Err(f.fail("invalid collection mutation")),
+                    };
+                    self.sink(
+                        f,
+                        c.span,
+                        &name,
+                        Trace::new(),
+                        &self.plan.relations[&self.state[&name].relation]
+                            .policies
+                            .clone(),
+                        None,
+                    )
+                    .destination = destination;
+                    f.effect(op);
+                    return Ok(());
+                }
+                let [arg] = c.arguments.as_slice() else {
+                    return Err(f.fail("write one value"));
+                };
+                let arg = arg
+                    .as_expression()
+                    .ok_or_else(|| f.fail("write one argument"))?;
+                match self.graph.operation(&f.file, c)? {
+                    Ty::Method(_, method) if method == "applyChanges" => {
+                        let value = self.text_operation(
+                            f,
+                            m.object(),
+                            LibraryOpId::TEXT_APPLY,
+                            &c.arguments,
+                            c.span,
+                        )?;
+                        self.write(f, &name, c.span, value)
+                    }
+                    Ty::Method(_, method) if method == "set" => {
+                        self.write_value(f, &name, c.span, arg)
+                    }
+                    Ty::Method(_, method) if method == "push" => self.create(f, &name, c.span, arg),
+                    _ => Err(f.fail("unsupported write operation")),
+                }
+            }
+            Expression::CallExpression(c) => {
+                self.call(f, c)?;
+                Ok(())
+            }
+            _ => Err(f.fail("use a handler call or state assignment")),
+        }
+    }
+
+    /// Resolves a source name to the stable column and its initializer type.
+    fn row_field(
+        &mut self,
+        f: &Frame,
+        relation: RelationId,
+        name: &str,
+        span: Span,
+    ) -> Result<(u32, TypeId, Option<ConstantId>)> {
+        let field = *self.lock.fields[&relation.0]
+            .active
+            .get(name)
+            .ok_or_else(|| self.plan_error(&f.file, span, format!("unknown row field `{name}`")))?;
+        let column = &self.plan.relations[&relation].fields[&FieldId(field)];
+        let default = column.default;
+        Ok((field, self.read_type(&column.ty.clone()), default))
+    }
+
+    /// Evaluates the argument once and translates local record slots to
+    /// durable field IDs. The caller fills omitted columns and checks the write.
+    fn creation_fields(
+        &mut self,
+        f: &mut Frame,
+        relation: RelationId,
+        arg: &'a Expression<'a>,
+    ) -> Result<(Vec<RecordEntry>, Trace)> {
+        let span = arg.span();
+        let checked = self.graph.checked(&f.file, span)?.clone();
+        let permitted = checked
+            .fields()
+            .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?;
+        let mut fields = vec![];
+        let mut trace = Trace::new();
+        if let Expression::ObjectExpression(obj) = arg.get_inner_expression() {
+            let mut children = Allocations::empty();
+            for prop in &obj.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    return Err(self.plan_error(&f.file, prop.span(), "use named fields"));
+                };
+                let key = p
+                    .key
+                    .static_name()
+                    .filter(|_| !p.computed)
+                    .ok_or_else(|| self.plan_error(&f.file, p.span, "use named fields"))?;
+                if !permitted.contains_key(key.as_ref()) {
+                    // An assertion can hide a field whose initializer still runs.
+                    if !self.undefined(f, &p.value) {
+                        self.expr(f, &p.value)?;
+                    }
+                    continue;
+                }
+                let (field, ty, default) = self.row_field(f, relation, &key, p.span)?;
+                let value = if default.is_some()
+                    && matches!(
+                        self.graph
+                            .checked(&f.file, p.value.get_inner_expression().span())?,
+                        Ty::Optional(_) | Ty::Undefined
+                    ) {
+                    let optional = self.optional(ty);
+                    let value = self.expected(f, &p.value, optional)?;
+                    self.present_or(f, value, default)?
+                } else {
+                    self.expected(f, &p.value, ty)?
+                };
+                children.merge(&value.allocations);
+                trace.extend(value.trace);
+                fields.push(RecordEntry {
+                    field,
+                    value: value.id,
+                });
+            }
+            f.include_writes(&mut trace, &children);
+            return Ok((fields, trace));
+        }
+
+        let (record, names) = if matches!(self.binding(f, arg), Some(Binding::Event)) {
+            (None, f.events.keys().cloned().collect())
+        } else {
+            let value = self.expr(f, arg)?;
+            let names = self
+                .names
+                .get(&value.ty)
+                .cloned()
+                .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?;
+            trace.extend(value.trace.iter().cloned());
+            (Some(value), names)
+        };
+        self.graph.budget.charge(&f.file, 64 * names.len())?;
+        // Preserve the original producers of direct event copies for the
+        // authorship check, and leave omitted optional fields absent.
+        let entries = match record.as_ref().and_then(|v| f.definition(v.id)) {
+            Some(Operation::RecordNew { fields }) => Some(
+                fields
+                    .iter()
+                    .map(|e| (e.field, e.value))
+                    .collect::<Map<_, _>>(),
+            ),
+            _ => None,
+        };
+        for (index, key) in names.iter().enumerate() {
+            // A narrowed alias keeps the original slot indices, but only
+            // fields visible at the push site were checked for creation.
+            let Some(source) = permitted.get(key) else {
+                continue;
+            };
+            let (field, ty, default) = self.row_field(f, relation, key, span)?;
+            let value = match (&record, &entries) {
+                (_, Some(entries)) => {
+                    let Some(&id) = entries.get(&(index as u32)) else {
+                        continue;
+                    };
+                    // The enclosing record already contributed the full trace.
+                    Value {
+                        id,
+                        ty: f.types[id.0 as usize],
+                        trace: Trace::new(),
+                        allocations: Default::default(),
+                    }
+                }
+                (Some(record), None) => self.member(f, record.clone(), key, span)?,
+                (None, None) => self.event_field(f, key, span)?,
+            };
+            let use_default = default.is_some()
+                && matches!(
+                    self.plan.types[value.ty.0 as usize],
+                    TypeDef::Optional { .. }
+                );
+            let target = if use_default { self.optional(ty) } else { ty };
+            let value = self
+                .convert_checked_value(f, value, target, Some(&source.ty))
+                .map_err(|error| self.locate(&f.file, span, error))?;
+            let value = if use_default {
+                self.present_or(f, value, default)?
+            } else {
+                value
+            };
+            trace.extend(value.trace);
+            fields.push(RecordEntry {
+                field,
+                value: value.id,
+            });
+        }
+        Ok((fields, trace))
+    }
+
+    fn create(
+        &mut self,
+        f: &mut Frame,
+        name: &str,
+        span: Span,
+        arg: &'a Expression<'a>,
+    ) -> Result<()> {
+        let slot = self
+            .state
+            .get(name)
+            .filter(|s| s.field.is_none())
+            .ok_or_else(|| f.fail("append to a row collection"))?;
+        let relation = slot.relation;
+        let row_type = self.plan.relations[&relation].row_type;
+        let (mut fields, mut trace) = self.creation_fields(f, relation, arg)?;
+        let rel = &self.plan.relations[&relation];
+        for (&id, def) in &rel.fields {
+            if !def.ty.optional && !fields.iter().any(|e| e.field == id.0) {
+                if rel.owner_column == Some(id) {
+                    let v = f.push(
+                        def.ty.ty,
+                        Operation::Context {
+                            value: ContextValue::Principal,
+                        },
+                        [self.influence(f, "issuer", span, None, true)].into(),
+                    );
+                    trace.extend(v.trace);
+                    fields.push(RecordEntry {
+                        field: id.0,
+                        value: v.id,
+                    });
+                    continue;
+                }
+                let constant = def
+                    .default
+                    .ok_or_else(|| f.fail("provide every required row field"))?;
+                let v = f.push(def.ty.ty, Operation::Constant { constant }, Trace::new());
+                fields.push(RecordEntry {
+                    field: id.0,
+                    value: v.id,
+                });
+            }
+        }
+        // Creation admits membership and each initialized field atomically.
+        // A field-specific writer, attestation or ceiling needs the commit
+        // check even when membership alone would be statically public.
+        let field_checks = fields.iter().any(|e| {
+            let col = &rel.fields[&FieldId(e.field)];
+            col.floor.is_some()
+                || col.write_ceiling.is_some()
+                || col.ty.requires_integrity.is_some()
+        });
+        let record = f
+            .push(row_type, Operation::RecordNew { fields }, trace.clone())
+            .id;
+        let path = self
+            .sites
+            .get(&(f.file.clone(), span.start))
+            .ok_or_else(|| f.fail("allocation requires a named handler"))?;
+        let site = self
+            .lock
+            .site_id(path)
+            .map_err(|_| f.fail("missing allocation site"))?;
+        self.sink(f, span, name, trace, &rel.policies.clone(), None)
+            .dynamic |= field_checks;
+        let ty = self.ty(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type },
+        });
+        f.push(
+            ty,
+            Operation::RowCreate {
+                relation,
+                site,
+                record,
+            },
+            Trace::new(),
+        );
+        Ok(())
+    }
+}

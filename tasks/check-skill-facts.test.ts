@@ -89,7 +89,7 @@ async function captureConsole(
 const TREE = new Tree([
   "deno.jsonc",
   "docs/development/skill-audit.md",
-  "runtime/runner/src/cell.ts",
+  "runtime/client/src/mod.ts",
   "scripts/check-local-dev.sh",
   "skills/agent-browser/SKILL.md",
   "skills/agent-browser/scripts/form-automation.sh",
@@ -104,12 +104,12 @@ const TREE = new Tree([
 ], [".claude/skills/lit-component"]);
 
 test("Tree knows files, directories, and their ancestors", () => {
-  assert(TREE.has("runtime/runner/src/cell.ts"));
-  assert(TREE.has("runtime/runner/src"));
+  assert(TREE.has("runtime/client/src/mod.ts"));
+  assert(TREE.has("runtime/client/src"));
   assert(TREE.has("runtime"));
-  assert(TREE.isDir("runtime/runner"));
-  assertEquals(TREE.isDir("runtime/runner/src/cell.ts"), false);
-  assertEquals(TREE.has("runtime/runner/src/nope.ts"), false);
+  assert(TREE.isDir("runtime/client"));
+  assertEquals(TREE.isDir("runtime/client/src/mod.ts"), false);
+  assertEquals(TREE.has("runtime/client/src/nope.ts"), false);
 });
 
 test("Tree.has resolves a path below a symlinked directory", () => {
@@ -129,7 +129,7 @@ test("Tree.has rejects a path below an ordinary file", () => {
 
   assert(TREE.has("docs/common/concepts/computed"));
   assertEquals(TREE.has("docs/common/concepts/computed/computed.md"), false);
-  assertEquals(TREE.has("runtime/runner/src/cell.ts/nested.ts"), false);
+  assertEquals(TREE.has("runtime/client/src/mod.ts/nested.ts"), false);
 });
 
 test("Tree.filesMatching selects and sorts", () => {
@@ -142,8 +142,8 @@ test("Tree.filesMatching selects and sorts", () => {
 
 test("citedPath accepts a plain path", () => {
   assertEquals(
-    citedPath("runtime/runner/src/cell.ts"),
-    "runtime/runner/src/cell.ts",
+    citedPath("runtime/client/src/mod.ts"),
+    "runtime/client/src/mod.ts",
   );
 });
 
@@ -191,7 +191,7 @@ test("citedPath rejects a token that is only slashes", () => {
 });
 
 test("isRooted accepts a repo-root directory", () => {
-  assert(isRooted("runtime/runner/src/cell.ts", "skills/cf-review", TREE));
+  assert(isRooted("runtime/client/src/mod.ts", "skills/cf-review", TREE));
   assert(isRooted("scripts/check-local-dev.sh", "skills/cf", TREE));
 });
 
@@ -253,7 +253,7 @@ test("skillDirOf finds the skill a doc belongs to", () => {
 const EXPORTS = new Map<string, unknown>([
   ["@commonfabric/ui", { ".": "./src/index.ts" }],
   ["@commonfabric/data-model", { "./value-hash": "./value-hash.ts" }],
-  ["@commonfabric/runner", "./mod.ts"],
+  ["@commonfabric/client", "./mod.ts"],
 ]);
 
 test("collectDrift is silent on a doc whose citations all resolve", () => {
@@ -261,8 +261,8 @@ test("collectDrift is silent on a doc whose citations all resolve", () => {
     path: "skills/agent-browser/SKILL.md",
     text: [
       "Run `scripts/form-automation.sh` to drive a form.",
-      "The cell lives in `runtime/runner/src/cell.ts`.",
-      'Import from "@commonfabric/runner" and "@commonfabric/data-model/value-hash".',
+      "The module lives in `runtime/client/src/mod.ts`.",
+      'Import from "@commonfabric/client" and "@commonfabric/data-model/value-hash".',
     ].join("\n"),
   }];
   assertEquals(collectDrift(docs, TREE, EXPORTS), []);
@@ -271,12 +271,12 @@ test("collectDrift is silent on a doc whose citations all resolve", () => {
 test("collectDrift reports a vanished path with its line", () => {
   const docs = [{
     path: "skills/cf-review/SKILL.md",
-    text: "Line one.\nThe helper is in `runtime/runner/src/gone.ts`.\n",
+    text: "Line one.\nThe helper is in `runtime/client/src/gone.ts`.\n",
   }];
   assertEquals(collectDrift(docs, TREE, EXPORTS), [{
     file: "skills/cf-review/SKILL.md",
     line: 2,
-    message: "path does not exist: runtime/runner/src/gone.ts",
+    message: "path does not exist: runtime/client/src/gone.ts",
   }]);
 });
 
@@ -572,7 +572,7 @@ test("the scan covers skills, AGENTS.md guides, rules, and hooks", async () => {
   assert(paths.has("skills/README.md"), "skills/ not scanned");
   assert(paths.has("AGENTS.md"), "the root AGENTS.md is not scanned");
   assert(
-    paths.has("base/ts-transformers/AGENTS.md"),
+    paths.has("runtime/shell/AGENTS.md"),
     "a package AGENTS.md is not scanned",
   );
   assert(

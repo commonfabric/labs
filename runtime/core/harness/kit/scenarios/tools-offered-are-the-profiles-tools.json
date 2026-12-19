@@ -1,0 +1,97 @@
+{
+  "title": "The tools a model is offered are the tools the profile states, in every request of the run",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-TOOL-1"
+    ],
+    "requirements": [
+      "TOOL-4",
+      "RUN-13"
+    ],
+    "tests": [
+      "T-TOOL-2"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "write_file",
+            "read_file"
+          ]
+        }
+      ]
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "List your tools."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "every_request": {
+        "tools": {
+          "exactly": [
+            "finish",
+            "write_file",
+            "read_file"
+          ]
+        }
+      }
+    }
+  ]
+}

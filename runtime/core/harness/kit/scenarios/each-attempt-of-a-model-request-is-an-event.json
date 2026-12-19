@@ -1,0 +1,126 @@
+{
+  "title": "Each attempt of a model request that is sent again is an event",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-17"
+    ],
+    "does": "Records each attempt in the run's artifacts, and sends its caller no event for one."
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-5"
+    ],
+    "requirements": [
+      "AGENT-17"
+    ],
+    "tests": [
+      "T-AGENT-16"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "status": {
+            "code": 503,
+            "body": {
+              "error": {
+                "message": "The service is overloaded.",
+                "type": "server_error"
+              }
+            }
+          }
+        }
+      },
+      {
+        "respond": {
+          "status": {
+            "code": 503,
+            "body": {
+              "error": {
+                "message": "The service is overloaded.",
+                "type": "server_error"
+              }
+            }
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "model-attempt",
+            "where": [
+              {
+                "pointer": "/body/number",
+                "equals": 1
+              }
+            ]
+          },
+          {
+            "kind": "model-attempt",
+            "where": [
+              {
+                "pointer": "/body/number",
+                "equals": 2
+              }
+            ]
+          },
+          {
+            "kind": "model-attempt",
+            "where": [
+              {
+                "pointer": "/body/number",
+                "equals": 3
+              }
+            ]
+          },
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Hello."
+        }
+      }
+    }
+  ]
+}

@@ -141,7 +141,7 @@ describe("check-control-characters", () => {
       for (
         const path of [
           "base/content-hash/test/fixture-frank.txt",
-          "runtime/memory/memory.tldr",
+          "patterns-legacy/system/home/home.tsx",
           "docs/history/specs/pattern-id-retirement.md",
           "base/static/assets/types/es2023.d.ts",
         ]

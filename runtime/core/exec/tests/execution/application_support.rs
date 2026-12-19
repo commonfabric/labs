@@ -1,0 +1,566 @@
+//! A captured row links to a second row outside the parent window.
+
+use super::*;
+use commonfabric_core_exec::{InstalledPlan, Reference, eval::QueryOutput, render::Command};
+use commonfabric_core_ir::identity::Id;
+use commonfabric_core_store::schema::Value as Stored;
+use commonfabric_core_verify::verify_plan_with_imports;
+
+const LINKS: FieldId = FieldId(2);
+const ITEMS: RelationId = RelationId(1);
+const ITEM: TypeId = TypeId(9);
+const LINK: TypeId = TypeId(10);
+const INPUT: InputId = InputId(0);
+const LIST: QueryId = QueryId(1);
+
+fn key(id: u8) -> RowKey {
+    RowKey {
+        relation: ITEMS,
+        id: Id::from_bytes([id; 32]),
+    }
+}
+
+fn graph_plan() -> ExecutablePlan {
+    let mut plan = linked_plan();
+    let array = plan_type(&mut plan, TypeDef::Array { element: LINK });
+    let relation = plan.relations.get_mut(&ITEMS).unwrap();
+    let mut column = relation.fields[&COUNT].clone();
+    column.ty.ty = array;
+    column.ty.optional = true;
+    let TypeDef::Row { fields } = &mut plan.types[ITEM.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(LINKS, column.ty.clone());
+    relation.fields.insert(LINKS, column);
+    plan
+}
+
+fn child() -> ExecutablePlan {
+    let mut plan = graph_plan();
+    plan.header.lineage = LineageId([2; 32]);
+    plan.inputs.insert(
+        INPUT,
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: LINK,
+            kind: InputKind::Reference {
+                reads: [KEY, COUNT].into(),
+                writes: Default::default(),
+            },
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let mut body = PureBody::new(vec![ITEM]);
+    let link = body.add(
+        LINK,
+        Operation::RowGet {
+            row: ValueId(0),
+            field: COUNT,
+        },
+    );
+    let target = body.add(
+        LINK,
+        Operation::RowResolve {
+            relation: ITEMS,
+            row: link,
+        },
+    );
+    let value = body.add(
+        INT,
+        Operation::RowGet {
+            row: target,
+            field: KEY,
+        },
+    );
+    let result = body.add(
+        ROW,
+        Operation::RecordNew {
+            fields: vec![RecordEntry {
+                field: KEY.0,
+                value,
+            }],
+        },
+    );
+    let function = body.finish(&mut plan, ROW, result);
+    let reads = &mut plan.functions[function.0 as usize].effects.reads;
+    reads.relations.insert(ITEMS);
+    reads.fields.extend([KEY, COUNT].map(|field| FieldUse {
+        relation: ITEMS,
+        field,
+    }));
+    let query = plan.queries.get_mut(&LIST).unwrap();
+    query.parameters.push(Parameter {
+        id: ParameterId(0),
+        ty: LINK,
+        source: ParameterSource::Input { input: INPUT },
+    });
+    query.inputs.insert(ViewInput::Binding { input: INPUT });
+    query.nodes[0].operator = Operator::PointRead {
+        relation: ITEMS,
+        reference: QueryArgument::Parameter { id: ParameterId(0) },
+    };
+    query.nodes.push(QueryNode {
+        row_type: ROW,
+        operator: Operator::Map {
+            from: edge(0, ITEM),
+            function,
+            sub_key: None,
+        },
+    });
+    query.output = edge(1, ROW);
+    let view = plan.views.get_mut(&VIEW).unwrap();
+    view.row_type = ROW;
+    view.inputs = query.inputs.clone();
+    plan
+}
+
+struct Fixture {
+    parent: ExecutablePlan,
+    child: InstalledPlan,
+    labels: LabelDictionary,
+    world: World,
+    window: QueryOutput,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let child = child();
+        let hash = executable_hash(&child).unwrap();
+        let child = InstalledPlan::from_executable(child, hash).unwrap();
+        let mut parent = graph_plan();
+        let sub_plan = SubPlanUseId(0);
+        parent.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                site: SiteId([5; 32]),
+                target: SubPlanTarget::Plan { hash },
+                mode: SubPlanMode::PerRow { query: LIST },
+                bindings: [(INPUT, Binding::Column { field: COUNT })].into(),
+            },
+        );
+        let TemplateNode::Element { children, .. } =
+            &mut parent.templates.get_mut(&TemplateId(0)).unwrap().root
+        else {
+            unreachable!()
+        };
+        children.push(TemplateNode::Application {
+            sub_plan,
+            bindings: Default::default(),
+        });
+        let verified = verify_plan_with_imports(&parent, &[&child]).unwrap();
+        let mut labels = LabelDictionary::new();
+        let mut target = linked(3, 2);
+        target.row.fields.insert(KEY.0, Stored::Int(93));
+        let world = materialize(
+            &Default::default(),
+            &parent,
+            [linked(1, 2), linked(2, 3), target],
+            &mut labels,
+            &Default::default(),
+        )
+        .unwrap();
+        let mut window = Evaluator::new(
+            &verified,
+            &world,
+            &session(&labels, "reader", 0),
+            &SpaceIdentity::new(&[6; 32]),
+            &Default::default(),
+            &Default::default(),
+        )
+        .query(LIST, &[], &mut labels, 65536, &mut Default::default())
+        .unwrap();
+        window.rows.truncate(1);
+        assert_eq!(window.rows[0].id, key(1).id);
+        Self {
+            parent,
+            child,
+            labels,
+            world,
+            window,
+        }
+    }
+
+    fn pack(&mut self, viewer: &str, display: &str) -> Result<views::Output, Refusal> {
+        let verified = verify_plan_with_imports(&self.parent, &[&self.child]).unwrap();
+        views::pack(
+            &Evaluator::new(
+                &verified,
+                &self.world,
+                &session(&self.labels, viewer, 0),
+                &SpaceIdentity::new(&[6; 32]),
+                &Default::default(),
+                &Default::default(),
+            ),
+            session(&self.labels, display, 0).clearance(),
+            VIEW,
+            &self.window,
+            &mut self.labels,
+        )
+    }
+}
+
+#[test]
+fn child_resolves_the_second_hop_without_extending_the_parent_window() {
+    let mut f = Fixture::new();
+    let packed = f.pack("reader", "reader").unwrap();
+    assert_eq!(packed.rows.len(), 1);
+    assert_eq!(packed.rows[0].id, key(1).id);
+    let image = [((VIEW, 0), packed)].into();
+    let delivered = views::restore(&f.parent, &image, &mut f.labels).unwrap();
+    assert_eq!(delivered[&(LIST, 0)].rows.len(), 1);
+    let mut first = baseline(&f.parent);
+    first.rows.clear();
+    first.plans.push(PlanBytes {
+        hash: f.child.verified().hash(),
+        bytes: encode_executable(f.child.verified().executable()).unwrap(),
+    });
+    let mut core = BrowserCore::default();
+    core.first_with_views(
+        first,
+        vec![],
+        vec![],
+        views::diff(&Default::default(), &image),
+    )
+    .unwrap();
+    let batch = core.tick_composed(0.).unwrap();
+    hole(&batch.roots, 7);
+    assert!(batch.children.iter().any(|c| matches!(
+        c, Command::Render(Change::SetHole { value, .. }) if *value.value == Value::Int(93)
+    )));
+}
+
+#[test]
+fn a_cycle_and_repeated_roots_deliver_each_target_once() {
+    let mut f = Fixture::new();
+    let mut second = f.window.rows[0].clone();
+    second.id = key(4).id;
+    f.window.rows.push(second);
+    let packed = f.pack("reader", "reader").unwrap();
+    assert_eq!(
+        packed.support.keys().cloned().collect::<Vec<_>>(),
+        [key(2), key(3)]
+    );
+    assert_eq!(f.pack("reader", "reader").unwrap(), packed);
+}
+
+#[test]
+fn either_clearance_can_withhold_a_row_and_its_descendants_like_an_absent_target() {
+    for membership in [false, true] {
+        let mut f = Fixture::new();
+        let private = Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            integrity: vec![],
+        };
+        let label = f.labels.intern(private.clone()).unwrap();
+        let mut target = f.world.rows.remove(&key(3)).unwrap();
+        let absent = f.pack("reader", "reader").unwrap();
+        assert_eq!(absent.support.len(), 1);
+        target.fields.insert(
+            COUNT,
+            Datum::new(Value::Reference(Reference::Row(key(1))), f.labels.public()),
+        );
+        if membership {
+            target.existence = label;
+        } else {
+            target.fields.get_mut(&KEY).unwrap().label = label;
+        }
+        f.world.rows.insert(key(3), target);
+        assert_eq!(f.pack("reader", "other").unwrap(), absent);
+        assert_eq!(f.pack("other", "reader").unwrap(), absent);
+        let allowed = f.pack("reader", "reader").unwrap();
+        assert!(allowed.support.contains_key(&key(1)));
+        let row = &allowed.support[&key(3)];
+        if membership {
+            assert_eq!(row.label, private);
+        } else {
+            assert_eq!(row.fields[&KEY.0].labels, [private]);
+        }
+    }
+}
+
+#[test]
+fn membership_ceiling_applies_before_lookup_even_for_a_public_row() {
+    let mut f = Fixture::new();
+    let relation = RelationId(2);
+    f.parent
+        .relations
+        .insert(relation, f.parent.relations[&ITEMS].clone());
+    let mut other = linked(3, 2);
+    other.relation = relation;
+    f.world = materialize(
+        &Default::default(),
+        &f.parent,
+        [linked(2, 3), other],
+        &mut f.labels,
+        &Default::default(),
+    )
+    .unwrap();
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("reader".into())]],
+        integrity: vec![],
+    };
+    f.world
+        .existence_ceilings
+        .insert(relation, f.labels.intern(private.clone()).unwrap());
+    let target = RowKey { relation, ..key(3) };
+    assert_eq!(
+        f.pack("reader", "reader").unwrap().support[&target].label,
+        private
+    );
+    let denied = f.pack("other", "other").unwrap();
+    assert_eq!(denied.support.len(), 1);
+    f.world.rows.remove(&target).unwrap();
+    assert_eq!(f.pack("other", "other").unwrap(), denied);
+}
+
+#[test]
+fn expiry_removes_only_support_after_the_deadline() {
+    let mut f = Fixture::new();
+    let before = f.pack("reader", "reader").unwrap();
+    let mut target = linked(3, 2);
+    target.row.expiry = Some(10);
+    f.world = materialize(
+        &BrowserPolicy {
+            time: 11,
+            ..Default::default()
+        },
+        &f.parent,
+        [linked(2, 3), target],
+        &mut f.labels,
+        &Default::default(),
+    )
+    .unwrap();
+    let after = f.pack("reader", "reader").unwrap();
+    assert_eq!(after.rows, before.rows);
+    assert_eq!(after.support.len(), 1);
+    let changes = views::diff(&[((VIEW, 0), before)].into(), &[((VIEW, 0), after)].into());
+    assert!(matches!(
+        changes[&(VIEW, 0)].as_slice(),
+        [views::Edit::Update { support: Some(ITEMS), id, label: None, .. }] if *id == key(3).id
+    ));
+}
+
+#[test]
+fn chains_stop_at_the_depth_limit_and_back_edges_cost_no_extra_hop() {
+    use commonfabric_core_oplib::collections::MAX_DEPTH;
+    let mut f = Fixture::new();
+    let last = MAX_DEPTH as u8 + 1;
+    f.world = materialize(
+        &Default::default(),
+        &f.parent,
+        (2..last)
+            .map(|id| linked(id, id + 1))
+            .chain([linked(last, 2)]),
+        &mut f.labels,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(f.pack("reader", "reader").unwrap().support.len(), MAX_DEPTH);
+    f.world.rows.get_mut(&key(last)).unwrap().fields.insert(
+        COUNT,
+        Datum::new(
+            Value::Reference(Reference::Row(key(last + 1))),
+            f.labels.public(),
+        ),
+    );
+    assert_eq!(f.pack("reader", "reader"), Err(Refusal::Limit));
+}
+
+#[test]
+fn nested_links_share_one_budget_including_distinct_missing_targets() {
+    use commonfabric_core_oplib::collections::MAX_ELEMENTS;
+    let mut f = Fixture::new();
+    let link = |key| Datum::new(Value::Reference(Reference::Row(key)), f.labels.public());
+    let mut children = vec![link(key(1)), link(key(1))];
+    for i in 0..MAX_ELEMENTS - 3 {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        children.push(link(RowKey {
+            relation: ITEMS,
+            id: Id::from_bytes(bytes),
+        }));
+    }
+    f.world.rows.get_mut(&key(2)).unwrap().fields.insert(
+        LINKS,
+        Datum::new(Value::Array(children.clone()), f.labels.public()),
+    );
+    let packed = f.pack("reader", "reader").unwrap();
+    assert_eq!(packed.support.len(), 3);
+    assert!(packed.support.contains_key(&key(1)));
+    children.push(Datum::new(
+        Value::Reference(Reference::Row(key(4))),
+        f.labels.public(),
+    ));
+    f.world
+        .rows
+        .get_mut(&key(2))
+        .unwrap()
+        .fields
+        .insert(LINKS, Datum::new(Value::Array(children), f.labels.public()));
+    assert_eq!(f.pack("reader", "reader"), Err(Refusal::Limit));
+}
+
+#[test]
+fn a_nested_label_withholds_the_entire_target_and_traversal_stops_there() {
+    let mut f = Fixture::new();
+    let mut target = f.world.rows.remove(&key(3)).unwrap();
+    let absent = f.pack("reader", "other").unwrap();
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("reader".into())]],
+        integrity: vec![],
+    };
+    let child = Datum::new(
+        Value::Reference(Reference::Row(key(1))),
+        f.labels.intern(private.clone()).unwrap(),
+    );
+    target.fields.insert(
+        LINKS,
+        Datum::new(Value::Array(vec![child]), f.labels.public()),
+    );
+    f.world.rows.insert(key(3), target);
+    assert_eq!(f.pack("reader", "other").unwrap(), absent);
+    let allowed = f.pack("reader", "reader").unwrap();
+    assert_eq!(
+        allowed.support[&key(3)].fields[&LINKS.0].labels,
+        [Label::default(), private]
+    );
+    assert!(allowed.support.contains_key(&key(1)));
+}
+
+#[test]
+fn references_in_uncaptured_columns_do_not_start_a_traversal() {
+    let mut f = Fixture::new();
+    let row = &mut f.window.rows[0];
+    let mut fields = row.fields().unwrap().clone();
+    let link = Datum::new(Value::Reference(Reference::Row(key(1))), f.labels.public());
+    fields.insert(
+        LINKS.0,
+        Datum::new(Value::Array(vec![link]), f.labels.public()),
+    );
+    row.record = Datum::new(Value::Record(fields), row.record.label.clone());
+    let packed = f.pack("reader", "reader").unwrap();
+    assert_eq!(packed.support.len(), 2);
+    assert!(!packed.support.contains_key(&key(1)));
+}
+
+#[test]
+fn nested_computed_capture_accepts_a_present_optional_reference_in_a_local_row() {
+    let mut f = Fixture::new();
+    let leaf = f.child.verified();
+    let mut middle = child();
+    middle.header.lineage = LineageId([3; 32]);
+    let optional = plan_type(&mut middle, TypeDef::Optional { value: LINK });
+    let projection = plan_type(
+        &mut middle,
+        TypeDef::Row {
+            fields: [
+                (
+                    KEY,
+                    FieldType {
+                        optional: true,
+                        ..field(LINK)
+                    },
+                ),
+                (COUNT, field(LINK)),
+            ]
+            .into(),
+        },
+    );
+    let mut body = PureBody::new(vec![ITEM]);
+    let link = body.add(
+        LINK,
+        Operation::RowGet {
+            row: ValueId(0),
+            field: COUNT,
+        },
+    );
+    let wrapped = body.add(optional, Operation::OptionalSome { value: link });
+    let output = body.add(
+        projection,
+        Operation::RecordNew {
+            fields: vec![
+                RecordEntry {
+                    field: KEY.0,
+                    value: wrapped,
+                },
+                RecordEntry {
+                    field: COUNT.0,
+                    value: link,
+                },
+            ],
+        },
+    );
+    let map = body.finish(&mut middle, projection, output);
+    let reads = &mut middle.functions[map.0 as usize].effects.reads;
+    reads.relations.insert(ITEMS);
+    reads.fields.insert(FieldUse {
+        relation: ITEMS,
+        field: COUNT,
+    });
+    let query = middle.queries.get_mut(&LIST).unwrap();
+    query.nodes[1] = QueryNode {
+        row_type: projection,
+        operator: Operator::Map {
+            from: edge(0, ITEM),
+            function: map,
+            sub_key: None,
+        },
+    };
+    query.output = edge(1, projection);
+    middle.views.get_mut(&VIEW).unwrap().row_type = projection;
+    let mut capture = PureBody::new(vec![projection]);
+    let link = capture.add(
+        LINK,
+        Operation::RowGet {
+            row: ValueId(0),
+            field: COUNT,
+        },
+    );
+    let function = capture.finish(&mut middle, LINK, link);
+    let sub_plan = SubPlanUseId(0);
+    middle.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            target: SubPlanTarget::Plan { hash: leaf.hash() },
+            mode: SubPlanMode::PerRow { query: LIST },
+            site: SiteId([7; 32]),
+            bindings: [(INPUT, Binding::Compute { function })].into(),
+        },
+    );
+    let template = middle.templates.get_mut(&TemplateId(0)).unwrap();
+    template.holes.clear();
+    middle.handlers.get_mut(&HANDLER).unwrap().bound = false;
+    template.root = TemplateNode::Application {
+        sub_plan,
+        bindings: Default::default(),
+    };
+    verify_plan_with_imports(&middle, &[&f.child]).unwrap();
+    f.parent.sub_plans.get_mut(&sub_plan).unwrap().target = SubPlanTarget::Plan {
+        hash: executable_hash(&middle).unwrap(),
+    };
+    let mut first = baseline(&f.parent);
+    first.rows = vec![linked(1, 2), linked(2, 3), linked(3, 4), linked(4, 1)];
+    first.rows[3].row.fields.insert(KEY.0, Stored::Int(81));
+    for plan in [&middle, leaf.executable()] {
+        first.plans.push(PlanBytes {
+            hash: executable_hash(plan).unwrap(),
+            bytes: encode_executable(plan).unwrap(),
+        });
+    }
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let paint = core.tick_composed(0.).unwrap();
+    let mut mounts = paint.children.iter().filter_map(|c| match c {
+        Command::MountSlot {
+            instance, parent, ..
+        } => Some((*instance, &parent.instance)),
+        _ => None,
+    });
+    let (outer, _) = mounts.next().unwrap();
+    let (inner, parent) = mounts.next().unwrap();
+    assert_eq!(*parent, InstanceRef::Explicit(outer));
+    assert!(paint.children.iter().any(|c| matches!(c,Command::Render(Change::SetHole{instance,value,..}) if *instance==InstanceRef::Explicit(inner) && *value.value==Value::Int(81))));
+    assert!(core.tick_composed(1.).unwrap().children.is_empty());
+}

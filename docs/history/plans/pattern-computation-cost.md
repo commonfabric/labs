@@ -125,7 +125,7 @@ than competing with them.
   [`packages/runner/src/builtins/index.ts`](../../../runtime/runner/src/builtins/index.ts).
   `map.ts` documents the element-identity rules every new operator must follow.
 - **A declarative query surface.** The SQLite builtin ships;
-  [`docs/specs/sqlite-builtin/`](../../specs/sqlite-builtin/README.md) is
+  [`docs/specs/sqlite-builtin/`](../specs/sqlite-builtin/README.md) is
   as-built, with its remaining phases and open questions recorded there. Any
   proposal for a new declarative layer should first say why that one is not the
   vehicle.

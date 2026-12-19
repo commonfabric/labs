@@ -6,9 +6,10 @@
 // JSX, or a set of interface members, and they lean on identifiers that the
 // surrounding (elided) code would provide. A bare `deno check --doc-only` checks
 // each block as a standalone module, so every fragment fails. Instead, each
-// block opts into one of four "contexts" by starting with a short comment, and
+// block opts into a context by starting with a short comment, and
 // this checker splices the block into the matching scaffold before checking it:
 //
+//   // Shown as a compiled pattern.          -> standalone with compiled pattern JSX
 //   // Shown at module scope.                  -> top level of a module
 //   // Shown inside a pattern body.            -> inside `function () { ... }`
 //   // Shown inside a handler.                 -> inside `function () { ... }`
@@ -30,9 +31,12 @@
 import { walk } from "@std/fs/walk";
 import { dirname, fromFileUrl, join, toFileUrl } from "@std/path";
 
+import { checkRowTypes } from "../tasks/typecheck.ts";
+
 const DOCS_DIR = dirname(fromFileUrl(import.meta.url));
 
 export type Context =
+  | "compiled"
   | "module"
   | "pattern"
   | "jsx"
@@ -42,6 +46,7 @@ export type Context =
   | "standalone";
 
 const MARKERS: Array<[RegExp, Context]> = [
+  [/^\/\/\s*Shown as a compiled pattern\.?\s*$/i, "compiled"],
   [/^\/\/\s*Shown at module scope\.?\s*$/i, "module"],
   [/^\/\/\s*Shown inside a pattern body\.?\s*$/i, "pattern"],
   [/^\/\/\s*Shown inside a handler\.?\s*$/i, "pattern"],
@@ -392,7 +397,7 @@ function looksLikeClassBody(body: string): boolean {
 
 export function render(ctx: Context, rawBody: string, docDir: string): string {
   const { src, ambient } = resolveImports(rawBody, docDir);
-  if (ctx === "standalone") return src + "\n";
+  if (ctx === "standalone" || ctx === "compiled") return src + "\n";
   const pre = preamble(src, ambient);
   switch (ctx) {
     case "module":
@@ -431,23 +436,26 @@ const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 const PARSE_ABORT =
   /SyntaxError|Expression expected|Declaration or statement expected|cannot be used outside of modules/;
 
-async function denoCheck(paths: string[]): Promise<{ code: number; out: string }> {
+async function denoCheck(jobs: Job[]): Promise<{ code: number; out: string }> {
   // The Deno running this gate is the Deno that checks the blocks. Starting the
   // program named `deno` would start whichever copy comes first on `PATH`, so
   // the gate would type-check against a compiler that is not the pinned one.
-  const { code, stdout, stderr } = await new Deno.Command(Deno.execPath(), {
-    args: ["check", "--frozen", ...paths],
-    cwd: dirname(DOCS_DIR),
-    stdout: "piped",
-    stderr: "piped",
-  }).output();
+  const paths = jobs.map((j) => j.tmp);
+  const { code, stdout, stderr } = jobs[0].ctx === "compiled"
+    ? await checkRowTypes(dirname(DOCS_DIR), paths)
+    : await new Deno.Command(Deno.execPath(), {
+        args: ["check", "--frozen", ...paths],
+        cwd: dirname(DOCS_DIR),
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
   const out = new TextDecoder().decode(stdout) +
     new TextDecoder().decode(stderr);
   return { code, out };
 }
 
-async function checkFile(path: string): Promise<string> {
-  const { code, out } = await denoCheck([path]);
+async function checkFile(job: Job): Promise<string> {
+  const { code, out } = await denoCheck([job]);
   return code === 0 ? "" : out;
 }
 
@@ -521,7 +529,12 @@ async function run(tmpDir: string): Promise<number> {
     if (ctx === "skip") return;
     const id = `b${idx}`;
     const tmp = join(tmpDir, `${id}.${extFor(block.lang, ctx, body)}`);
-    Deno.writeTextFileSync(tmp, render(ctx, body, block.docDir));
+    // The commonfabric examples use the global DOM declarations. Compiled
+    // patterns use the authoring package's narrower control vocabulary.
+    const jsx = tmp.endsWith(".tsx") && ctx !== "compiled"
+      ? "/** @jsxRuntime classic */\n/** @jsx docElement */\n/** @jsxFrag docFragment */\ndeclare function docElement(): JSX.Element;\ndeclare const docFragment: unique symbol;\n"
+      : "";
+    Deno.writeTextFileSync(tmp, jsx + render(ctx, body, block.docDir));
     jobs.push({ block, ctx, tmp, id });
   });
   const byId = new Map(jobs.map((j) => [j.id, j]));
@@ -533,10 +546,14 @@ async function run(tmpDir: string): Promise<number> {
   // re-checking that batch's files one at a time.
   const CHUNK = 250;
   const chunks: Job[][] = [];
-  for (let i = 0; i < jobs.length; i += CHUNK) {
-    chunks.push(jobs.slice(i, i + CHUNK));
+  // Each invocation resolves JSX against one runtime.
+  const groups = Map.groupBy(jobs, (j) => j.ctx === "compiled");
+  for (const group of groups.values()) {
+    for (let i = 0; i < group.length; i += CHUNK) {
+      chunks.push(group.slice(i, i + CHUNK));
+    }
   }
-  const results = await pool(chunks, 3, (c) => denoCheck(c.map((j) => j.tmp)));
+  const results = await pool(chunks, 3, denoCheck);
 
   let failures = 0;
   const report = (job: Job, msgs: string[]) => {
@@ -548,7 +565,7 @@ async function run(tmpDir: string): Promise<number> {
     );
   };
   const perFile = async (chunk: Job[]) => {
-    const outs = await pool(chunk, 8, (j) => checkFile(j.tmp));
+    const outs = await pool(chunk, 8, (j) => checkFile(j));
     chunk.forEach((job, i) => {
       if (outs[i]) {
         report(

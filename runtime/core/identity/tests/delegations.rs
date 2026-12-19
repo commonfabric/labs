@@ -1,0 +1,346 @@
+//! T-IDENT-1, 2, 6, 7, 8, 11, 13, 14. Each case selects signed canonical bytes.
+//! Key n is derived from the repeated byte n + 1 in both implementations.
+
+use commonfabric_core_identity::*;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+#[derive(Deserialize)]
+struct Vectors {
+    keys: Vec<String>,
+    links: BTreeMap<String, String>,
+    records: BTreeMap<String, String>,
+    proof: BTreeMap<String, String>,
+    cases: Vec<Case>,
+}
+
+#[derive(Deserialize)]
+struct ReadVectors {
+    links: BTreeMap<String, Statement>,
+    records: BTreeMap<String, String>,
+    cases: Vec<Case>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Statement {
+    bytes: String,
+    signed_by: u8,
+}
+
+#[derive(Deserialize)]
+struct ExpectedRead {
+    principal: usize,
+    expires: u64,
+    scope: String,
+}
+
+#[derive(Deserialize)]
+struct Case {
+    name: String,
+    chain: Vec<String>,
+    signer: usize,
+    actor: Option<usize>,
+    time: Option<u64>,
+    scope: Option<String>,
+    profile: Option<usize>,
+    record: Option<String>,
+    revoked: Option<String>,
+    change: Option<String>,
+    grant: Option<String>,
+    read: Option<ExpectedRead>,
+    request: Option<String>,
+    allowed: Option<bool>,
+}
+
+impl Vectors {
+    fn bytes(&self, hex: &str, change: Option<&str>) -> Vec<u8> {
+        let mut bytes = hex::decode(hex).unwrap();
+        match change {
+            None => (),
+            Some("tampered") => *bytes.last_mut().unwrap() ^= 1,
+            Some("trailing") => bytes.push(0),
+            Some("truncated") => {
+                bytes.pop();
+            }
+            Some(name) if name.starts_with("legacy") => {
+                return hex::decode(&self.proof[&name[6..]]).unwrap();
+            }
+            Some(name) => {
+                bytes.truncate(bytes.len() - PRINCIPAL_SIGNATURE_LEN);
+                bytes.extend(hex::decode(&self.proof[name]).unwrap());
+            }
+        }
+        bytes
+    }
+
+    fn verify(&self, case: &Case) -> Result<MlDsa65Did, IdentityError> {
+        let time = case.time.unwrap_or(200);
+        let change = case.change.as_deref();
+        let chain = case
+            .chain
+            .iter()
+            .map(|n| {
+                let bytes = self.bytes(&self.links[n], change);
+                let link = Delegation::decode(&bytes)?;
+                assert_eq!(link.encode()?, bytes);
+                Ok(link)
+            })
+            .collect::<Result<Vec<_>, IdentityError>>()?;
+        let signer = self.keys[case.signer].parse()?;
+        let scope = case
+            .scope
+            .as_ref()
+            .map(|s| Scope::decode(&hex::decode(s).unwrap()))
+            .transpose()?;
+        if let Some(name) = &case.record {
+            let bytes = self.bytes(&self.records[name], change);
+            let record = Revocation::decode(&bytes)?;
+            assert_eq!(record.encode()?, bytes);
+            record.verify(&chain, time, |_| false)?;
+            return Ok(record.issuer);
+        }
+        let revoked = case
+            .revoked
+            .as_ref()
+            .map(|n| {
+                let record = Revocation::decode(&self.bytes(&self.records[n], None))?;
+                record.verify(&[], time, |_| false)?;
+                Ok::<_, IdentityError>(record)
+            })
+            .transpose()?;
+        if let Some(profile) = case.profile {
+            chain[0].verify_control(&self.keys[profile].parse()?, time)?;
+        }
+        let authority = verify_chain(&chain, &signer, scope.as_ref(), time, |link| {
+            revoked.as_ref().is_some_and(|r| r.revokes(link))
+        })?;
+        if let Some(name) = &case.grant {
+            let grant = ReadDelegation::decode(&self.bytes(&self.links[name], None))?;
+            let read = authority.verify_reads_for(&grant, time, |link| {
+                revoked.as_ref().is_some_and(|r| r.revokes(link))
+            })?;
+            let expected = case.read.as_ref().expect("unexpected read grant");
+            assert_eq!(
+                read.reads_for_principal.as_str(),
+                self.keys[expected.principal]
+            );
+            assert_eq!(read.expires, expected.expires);
+            assert_eq!(hex::encode(read.scope.encode().unwrap()), expected.scope);
+            if let Some(request) = &case.request {
+                let requested = Scope::decode(&hex::decode(request).unwrap()).unwrap();
+                assert_eq!(scope_within(&requested, &read.scope), case.allowed.unwrap());
+            }
+        }
+        assert_eq!(
+            authority.acts_for,
+            chain.iter().any(|l| l.kind == Kind::ActsFor)
+        );
+        assert_eq!(authority.issuer.as_str(), self.keys[0]);
+        assert_eq!(
+            authority.scope,
+            scope
+                .or_else(|| chain.last().map(|l| l.scope.clone()))
+                .unwrap_or(Scope::ALL)
+        );
+        assert_eq!(authority.expires, chain.last().and_then(|l| l.expires));
+        Ok(authority.principal)
+    }
+}
+
+#[test]
+fn shared_vectors() {
+    let v: Vectors = serde_json::from_str(include_str!("vectors/delegations.json")).unwrap();
+    for case in &v.cases {
+        let actual = v.verify(case).ok().map(|id| id.to_string());
+        assert_eq!(
+            actual.as_ref(),
+            case.actor.map(|n| &v.keys[n]),
+            "{}",
+            case.name
+        );
+    }
+    for (name, hex) in &v.links {
+        if name.starts_with("perpetual") {
+            continue;
+        }
+        let link = Delegation::decode(&v.bytes(hex, None)).unwrap();
+        let index = v
+            .keys
+            .iter()
+            .position(|s| s == link.issuer.as_str())
+            .unwrap();
+        let key = SigningKey::from_seed(&[index as u8 + 1; 32]);
+        assert_eq!(
+            key.try_sign_deterministic(&link.signing_bytes().unwrap())
+                .unwrap()
+                .as_slice(),
+            link.signature
+        );
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+#[test]
+fn issued_ids_are_fresh_and_revocations_are_issuer_local() {
+    let key = SigningKey::from_seed(&[3; 32]);
+    let delegate = SigningKey::from_seed(&[4; 32]);
+    let issue = || {
+        Delegation::issue(
+            &key,
+            delegate.did().clone(),
+            Kind::Represents,
+            Scope::ALL,
+            0,
+            Some(u64::MAX),
+        )
+        .unwrap()
+    };
+    let link = issue();
+    let another = issue();
+    assert_ne!(link.id, another.id);
+    link.verify(u64::MAX - 1).unwrap();
+    let record = Revocation::sign(&key, key.did().clone(), Target::Id(link.id)).unwrap();
+    record.verify(&[], 1, |_| false).unwrap();
+    assert!(record.revokes(&link));
+    assert!(!record.revokes(&another));
+    assert!(Revocation::sign(&delegate, key.did().clone(), Target::Id(link.id)).is_err());
+    let all = Revocation::sign(
+        &key,
+        key.did().clone(),
+        Target::Delegate(delegate.did().clone()),
+    )
+    .unwrap();
+    all.verify(&[], 1, |_| false).unwrap();
+    assert!(all.verify(&[link], 1, |_| false).is_err());
+    assert!(all.revokes(&another));
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+#[test]
+fn only_the_live_representative_can_sign_a_delegated_revocation() {
+    let root = SigningKey::from_seed(&[1; 32]);
+    let device = SigningKey::from_seed(&[2; 32]);
+    let stranger = SigningKey::from_seed(&[3; 32]);
+    let issue = |kind| {
+        Delegation::issue(&root, device.did().clone(), kind, Scope::ALL, 1, Some(10)).unwrap()
+    };
+    let chain = [issue(Kind::Represents)];
+    let agent = [issue(Kind::ActsFor)];
+    let sign = |key, links: &[Delegation]| {
+        Revocation::sign_with_chain(
+            key,
+            root.did().clone(),
+            Target::Id([1; 16]),
+            links,
+            2,
+            |_| false,
+        )
+    };
+    let mut proof = sign(&device, &chain).unwrap();
+    proof.verify(&chain, 2, |_| false).unwrap();
+    assert!(proof.verify(&[], 2, |_| false).is_err());
+    assert!(proof.verify(&agent, 2, |_| false).is_err());
+    assert!(proof.verify(&chain, 10, |_| false).is_err());
+    assert!(proof.verify(&chain, 2, |_| true).is_err());
+    assert!(sign(&stranger, &chain).is_err());
+    assert!(sign(&root, &chain).is_err());
+    assert!(sign(&device, &agent).is_err());
+    proof.signature[0] ^= 1;
+    assert!(proof.verify(&chain, 2, |_| false).is_err());
+}
+
+#[test]
+fn rejects_noncanonical_sets_and_flags() {
+    let did = MlDsa65Did::from_digest([4; 32]);
+    let scope = Scope {
+        spaces: Covered::Only(vec![did.clone(), did]),
+        ..Scope::ALL
+    };
+    assert!(scope.encode().is_err());
+    let mut bytes = Scope::ALL.encode().unwrap();
+    *bytes.last_mut().unwrap() = 2;
+    assert!(Scope::decode(&bytes).is_err());
+}
+
+#[test]
+fn shared_read_and_chain_vectors() {
+    let mut v: Vectors = serde_json::from_str(include_str!("vectors/delegations.json")).unwrap();
+    let extra: ReadVectors = serde_json::from_str(include_str!("vectors/reads-for.json")).unwrap();
+    for (name, statement) in extra.links {
+        let bytes = hex::decode(&statement.bytes).unwrap();
+        let key = SigningKey::from_seed(&[statement.signed_by + 1; 32]);
+        let (payload, proof) = bytes.split_at(bytes.len() - PRINCIPAL_SIGNATURE_LEN);
+        assert_eq!(
+            key.try_sign_deterministic(payload).unwrap().as_slice(),
+            proof
+        );
+        if let Ok(grant) = ReadDelegation::decode(&bytes) {
+            assert!(Delegation::decode(&bytes).is_err());
+            assert_eq!(grant.signing_bytes().unwrap(), payload);
+            assert_eq!(grant.encode().unwrap(), bytes);
+        } else {
+            let link = Delegation::decode(&bytes).unwrap();
+            assert_eq!(link.signing_bytes().unwrap(), payload);
+            assert_eq!(link.encode().unwrap(), bytes);
+        }
+        v.links.insert(name, statement.bytes);
+    }
+    for (name, hex) in extra.records {
+        let bytes = hex::decode(&hex).unwrap();
+        let record = Revocation::decode(&bytes).unwrap();
+        record.verify(&[], 200, |_| false).unwrap();
+        assert_eq!(record.encode().unwrap(), bytes);
+        v.records.insert(name, hex);
+    }
+    for case in &extra.cases {
+        let actual = v.verify(case).ok().map(|id| id.to_string());
+        assert_eq!(
+            actual.as_ref(),
+            case.actor.map(|n| &v.keys[n]),
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+#[test]
+fn reads_for_requires_a_reader_scope_and_expiry() {
+    let key = SigningKey::from_seed(&[1; 32]);
+    let profile = SigningKey::from_seed(&[2; 32]);
+    let issue = |role, expires| {
+        ReadDelegation::issue(
+            &key,
+            profile.did().clone(),
+            ReadsFor,
+            Scope { role, ..Scope::ALL },
+            0,
+            expires,
+        )
+    };
+    for role in [Role::Owner, Role::Writer, Role::Sender] {
+        assert!(issue(role, Some(100)).is_err());
+    }
+    assert!(issue(Role::Reader, None).is_err());
+    let grant = issue(Role::Reader, Some(100)).unwrap();
+    let session = verify_chain(&[], profile.did(), None, 0, |_| false).unwrap();
+    let read = session.verify_reads_for(&grant, 0, |_| false).unwrap();
+    assert_eq!(read.reads_for_principal, *key.did());
+
+    let mut bytes = grant.encode().unwrap();
+    let kind = b"cf-row/delegation\0".len() + grant.id.len() + 2 * DID_LEN;
+    assert_eq!(bytes[kind], 2);
+    bytes[kind] = 3;
+    assert!(ReadDelegation::decode(&bytes).is_err());
+    assert!(Delegation::decode(&bytes).is_err());
+    bytes[kind] = Kind::Represents as u8;
+    let relabeled = Delegation::decode(&bytes).unwrap();
+    assert!(relabeled.verify(0).is_err());
+
+    bytes[kind] = 2;
+    let scope = kind + 1 + size_of::<u32>();
+    let owner = Scope::ALL.encode().unwrap();
+    bytes[scope..scope + owner.len()].copy_from_slice(&owner);
+    assert!(ReadDelegation::decode(&bytes).is_err());
+}

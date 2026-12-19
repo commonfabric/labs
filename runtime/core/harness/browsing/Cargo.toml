@@ -1,0 +1,20 @@
+[package]
+name = "harness-browsing"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonfabric-core-kernel = { path = "../../kernel" }
+getrandom = "0.4"
+harness-loop = { path = "../loop" }
+harness-records = { path = "../records" }
+harness-web = { path = "../web" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+harness-kit = { path = "../kit" }
+tokio = { version = "1", features = ["test-util"] }

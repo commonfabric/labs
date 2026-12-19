@@ -1,0 +1,126 @@
+{
+  "id": "t2-studio-scopes",
+  "tier": 2,
+  "title": "Ceramics studio kiln shelves",
+  "spec": {
+    "idea": {
+      "name": "Next firing",
+      "does": "Lines up batches for the kiln and shows where other potters are working.",
+      "people": [
+        "Ingrid",
+        "Mateo"
+      ],
+      "why": "Potters switch between the glazing table and the kiln. They share a firing order, but measure differently and often prepare two batches at once.",
+      "scenario": "Ingrid works on bowls in one tab and mugs in another. Mateo needs to see which shelf she is checking before he moves his plates."
+    },
+    "verbs": [
+      {
+        "name": "Queue a batch",
+        "does": "Either potter can put a named batch at the end of the firing queue with a shelf and glaze. Both see changes as they happen."
+      },
+      {
+        "name": "Remember my choices",
+        "does": "Remember a favorite glaze and a measuring unit for each potter across visits and devices. Use them for the next batch without changing earlier batches."
+      },
+      {
+        "name": "Jot a batch note",
+        "does": "Keep an unsent note for a batch in this tab alone. Share it with the queue only when its author sends it."
+      },
+      {
+        "name": "Work at a shelf",
+        "does": "Show the potter’s name beside the shelf in use in each open tab. Move that mark when the potter switches shelves and clear it when the potter closes that tab."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Kiln room",
+        "entries": [
+          {
+            "title": "First in line",
+            "body": "Mateo’s plates, lower shelf, ash glaze. The upper shelf is empty.",
+            "sources": []
+          },
+          {
+            "title": "Glazing table",
+            "body": "Choose ash or jade glaze and inches or centimeters. Start with ash and centimeters.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Queue, sent notes and live shelf marks",
+        "visibleTo": "Ingrid and Mateo"
+      },
+      {
+        "data": "Favorite glaze and unit",
+        "visibleTo": "Only the potter who chose them"
+      },
+      {
+        "data": "Unsent batch note",
+        "visibleTo": "Its author in the tab where it began"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 2,
+    "primitives": [
+      "PerSpace",
+      "PerUser",
+      "PerSession",
+      "Presence",
+      "present"
+    ],
+    "surface": "native",
+    "agent": "",
+    "goals": [
+      {
+        "who": "Ingrid",
+        "role": "writer",
+        "tries": "choose jade and inches, then line up bowls for the upper shelf and mugs for the lower shelf",
+        "succeedsWhen": "both new batches use jade and follow the ash plates in order, with inches selected in a second session under her name"
+      },
+      {
+        "who": "Mateo",
+        "role": "writer",
+        "tries": "check the firing order and his own defaults from the kiln",
+        "succeedsWhen": "he sees plates, bowls and mugs in that order while his defaults remain ash for glaze and centimeters for measurements"
+      },
+      {
+        "who": "Ingrid",
+        "role": "writer",
+        "tries": "keep “thin rim” for bowls and “wax handles” for mugs in two tabs, then share just the bowl note",
+        "succeedsWhen": "both drafts are independent and Mateo gets only “thin rim” while “wax handles” remains in the other tab"
+      },
+      {
+        "who": "Mateo",
+        "role": "writer",
+        "tries": "track Ingrid at the upper shelf in the bowl tab and the lower shelf in the mug tab as she closes the bowl tab first, then the mug tab",
+        "succeedsWhen": "two marks become one on the lower shelf and then none, while the queue and sent note remain"
+      },
+      {
+        "who": "Ingrid",
+        "role": "writer",
+        "tries": "come back on another device after closing both tabs",
+        "succeedsWhen": "jade and inches remain, with no unsent mug note or stale shelf mark"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Mateo",
+        "what": "Ingrid’s saved glaze or measurement defaults, or any text she has drafted for a batch but has yet to send"
+      },
+      {
+        "who": "Ingrid",
+        "what": "Mateo’s saved glaze or measurement defaults, or any batch text he has yet to send"
+      },
+      {
+        "who": "Ingrid",
+        "what": "In either session, the other session’s batch draft before it enters the queue as a sent note"
+      }
+    ],
+    "changes": [],
+    "notes": "Use two potters and distinct concurrent sessions for Ingrid. Compare PerSpace queue updates, PerUser defaults and PerSession notes. Vary private defaults with the visible batches held fixed. Check shelf moves and explicit Presence clearing by assigning undefined, then read present to verify the result in native tests. Use live connected clients to verify that disconnecting each tab without an explicit clear removes just its mark from Mateo’s view."
+  }
+}

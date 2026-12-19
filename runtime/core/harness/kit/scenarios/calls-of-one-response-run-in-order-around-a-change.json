@@ -1,0 +1,269 @@
+{
+  "title": "A response with a read, a change, and a read runs the change after the first read has its outcome, and shows the three outcomes in the order of the calls",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-13"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-13"
+    ],
+    "tests": [
+      "T-AGENT-9"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "list_flavors",
+            "place_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "list_flavors",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "first"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            },
+            "takes_ms": 100
+          },
+          {
+            "tool": "list_flavors",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "second"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          },
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            },
+            "takes_ms": 100
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "list_flavors",
+                "input": {
+                  "n": 1
+                }
+              },
+              {
+                "tool": "place_order",
+                "input": {
+                  "n": 2
+                }
+              },
+              {
+                "tool": "list_flavors",
+                "input": {
+                  "n": 3
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Placed."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Order two loaves.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "endpoint": {
+        "name": "bakery",
+        "overlaps": false,
+        "calls": [
+          [
+            {
+              "pointer": "/input/n",
+              "equals": 1
+            }
+          ],
+          [
+            {
+              "pointer": "/input/n",
+              "equals": 2
+            }
+          ],
+          [
+            {
+              "pointer": "/input/n",
+              "equals": 3
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "list_flavors",
+              "contains": [
+                "first"
+              ]
+            }
+          },
+          {
+            "output": {
+              "tool": "place_order",
+              "contains": [
+                "placed"
+              ]
+            }
+          },
+          {
+            "output": {
+              "tool": "list_flavors",
+              "contains": [
+                "second"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Placed."
+        }
+      }
+    }
+  ]
+}

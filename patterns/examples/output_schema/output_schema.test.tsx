@@ -1,35 +1,37 @@
-import { action, assert, pattern, TESTS, UI } from "commonfabric";
-import {
-  findElement,
-  fireClick,
-  hasExactText,
-} from "../../tools/test-support/vnode-helpers.ts";
+/** Exercises the declared output through the displayed number. */
+
+import { button, test } from "@commonfabric/pattern-language/test";
+
 import OutputSchema from "./main.tsx";
 
-// The one control the pattern renders: a button labelled with the value.
-const counterButton = (root: unknown): unknown =>
-  findElement(root, "cf-button");
-
-export default pattern(() => {
+/** Each click requires the button to display the preceding result. */
+export const clicks = test("increments the number on the button", (t) => {
+  const owner = t.owner("Ada");
+  const writer = t.writer("Ben");
+  const reader = t.reader("Cam");
   const subject = OutputSchema({ value: 4 });
-
-  const action_click = action(() =>
-    fireClick(counterButton(subject[UI]), "the counter button")
-  );
-
-  const assert_starts_at_four = assert(() =>
-    subject.value === 4 && hasExactText(counterButton(subject[UI]), "4")
-  );
-  const assert_click_counts_up = assert(() =>
-    subject.value === 5 && hasExactText(counterButton(subject[UI]), "5")
-  );
-
-  return {
-    [TESTS]: [
-      { assertion: assert_starts_at_four },
-      { action: action_click },
-      { assertion: assert_click_counts_up },
-    ],
-    subject,
-  };
+  return [
+    owner.sees(subject.value, 4),
+    owner.presses(button("4")),
+    owner.sees(subject.value, 5),
+    owner.lacks(button("4")),
+    writer.presses(button("5")),
+    reader.sees(subject.value, 6),
+    reader.sends(subject.increment, {}).refused("policy"),
+    owner.sees(subject.value, 6),
+  ];
 });
+
+/** A headless increment and a click use the same defaulted value. */
+export const defaults =
+  test("starts at zero when the input is omitted", (t) => {
+    const owner = t.owner("Ada");
+    const subject = OutputSchema({});
+    return [
+      owner.sees(subject.name, "pattern output issue"),
+      owner.sees(subject.value, 0),
+      owner.sends(subject.increment, {}),
+      owner.presses(button("1")),
+      owner.sees(subject.value, 2),
+    ];
+  });

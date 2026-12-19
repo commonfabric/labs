@@ -95,7 +95,8 @@ const BLOCK_OPENER = "/" + "*";
 describe("check-address-examples", () => {
   describe("governedKind()", () => {
     it("returns `markdown` for a Markdown document", () => {
-      expect(governedKind("docs/specs/collection-naming.md")).toBe("markdown");
+      expect(governedKind("docs/specs/compiled-row-runtime/18-addresses.md"))
+        .toBe("markdown");
     });
 
     it("returns `source` for TypeScript", () => {
@@ -307,6 +308,62 @@ describe("check-address-examples", () => {
   });
 
   describe("collectFindings()", () => {
+    it("accepts canonical row addresses alongside cell references", () => {
+      const did = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
+      const documents = markdown([
+        "Use `cf://host` or `cf://[::1]:8443`.",
+        "Read `cf://host/" + did + "/~root/a%2Fb` or `/tracker/items`.",
+      ].join("\n"));
+
+      expect(collectFindings(documents, [])).toEqual([]);
+    });
+
+    it("reports noncanonical row addresses in spans, fences and comments", () => {
+      const documents = [
+        ...markdown([
+          "Read `CF://host`.",
+          "Read `cf://[::1]:443`.",
+          "```text",
+          "  cf://host",
+          "  cf://host/my-space",
+          "```",
+        ].join("\n")),
+        ...typescript(LINE_OPENER + " Read `cf://host/did:key:z6Mkabc`."),
+      ];
+      const findings = collectFindings(documents, []);
+
+      expect(findings.map(({ line, example }) => [line, example])).toEqual([
+        [1, "CF://host"],
+        [2, "cf://[::1]:443"],
+        [5, "cf://host/my-space"],
+        [1, "cf://host/did:key:z6Mkabc"],
+      ]);
+      for (const finding of findings) {
+        expect(finding.message).toContain("not an address");
+      }
+    });
+
+    it("limits an abbreviated space identifier exemption to its exact example and file", () => {
+      const example = "cf://bakery.example/did:peer:3zQmBakerySpace";
+      const text = "`" + example + "` or `cf://host/space/other`";
+      const path = "docs/specs/compiled-row-runtime/18-addresses.md";
+      const findings = collectFindings(
+        [
+          { kind: "markdown", path, text },
+          ...markdown(text),
+        ],
+        EXEMPTIONS.filter((entry) =>
+          entry.file === path && entry.example === example
+        ),
+      );
+
+      expect(findings.map(({ file, example }) => [file, example])).toEqual([
+        ["doc.md", example],
+        ["doc.md", "cf://host/space/other"],
+        [path, "cf://host/space/other"],
+      ]);
+    });
+
     it("returns nothing for an address the parser reads", () => {
       const documents = markdown(
         "Read `//bakery/glaze-tracker/items/0/title`, or `/tracker@user`.\n",
@@ -571,7 +628,9 @@ describe("check-address-examples", () => {
 
       const documents = await readDocuments(REPO_ROOT);
       const stale = EXEMPTIONS.filter((entry) =>
-        collectFindings(documents, [entry]).some((finding) =>
+        collectFindings(documents.filter((doc) => doc.path === entry.file), [
+          entry,
+        ]).some((finding) =>
           finding.file === entry.file && finding.example === entry.example &&
           finding.line === undefined
         )

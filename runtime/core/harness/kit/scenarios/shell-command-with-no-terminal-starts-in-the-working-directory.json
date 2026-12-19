@@ -1,0 +1,173 @@
+{
+  "title": "A shell command with no terminal starts in the session's working directory, whatever directory an earlier command changed to",
+  "tier": 2,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "TOOL-21"
+    ],
+    "does": "Carries the working directory one `bash` call changed to into the calls after it."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "TOOL-21"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "bash"
+          ]
+        }
+      ]
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "cd /tmp"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Change the directory and print it.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "bash"
+            }
+          },
+          {
+            "output": {
+              "tool": "bash",
+              "contains": [
+                "/workspace"
+              ],
+              "lacks": [
+                "/tmp"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "bash"
+              },
+              {
+                "pointer": "/body/record/input/text",
+                "contains": "cd /tmp"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "bash"
+              },
+              {
+                "pointer": "/body/record/input/text",
+                "contains": "pwd"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

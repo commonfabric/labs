@@ -1,0 +1,31 @@
+[package]
+name = "commonfabric-core-exec"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["server"]
+server = ["commonfabric-core-store/server", "commonfabric-core-oplib/server"]
+
+[dependencies]
+commonfabric-core-identity = { path = "../identity" }
+commonfabric-core-ir = { path = "../ir", default-features = false }
+commonfabric-core-kernel = { path = "../kernel", default-features = false }
+commonfabric-core-verify = { path = "../verify", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+serde_json = "1"
+commonfabric-core-store = { path = "../store" }
+commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text", "server"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+commonfabric-core-store = { path = "../store", default-features = false }
+commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text", "browser"] }
+
+[dev-dependencies]
+commonfabric-core-reference = { path = "../reference" }
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+commonfabric-core-compiler = { path = "../compiler" }

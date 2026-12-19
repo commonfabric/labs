@@ -1,42 +1,25 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
   <head>
-    <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/assets/cf.svg" />
-    <meta
-      name="viewport"
-      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover"
-    />
-    <meta name="color-scheme" content="light dark" />
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <meta name="referrer" content="no-referrer">
     <script>
-    // Apply saved theme preference before first paint to prevent flash
+    // Paint the saved scheme while the shell module downloads.
     try {
-      const t = localStorage.getItem("cf-theme-preference");
-      if (t === "light" || t === "dark") {
-        document.documentElement.setAttribute("data-theme", t);
+      const scheme = localStorage.getItem("cf-theme-preference");
+      if (scheme === "light" || scheme === "dark") {
+        document.documentElement.style.colorScheme = scheme;
       }
-    } catch (e) {}
+    } catch {
+      // The color-scheme metadata follows the device without storage.
+    }
     </script>
     <title>Common Fabric</title>
-    <!-- cf-code-editor loads KaTeX by this name when it first draws math. -->
-    <script type="importmap">
-    { "imports": { "cf-katex-render": "/scripts/katex-render.js" } }
-    </script>
-    <link rel="stylesheet" href="/styles/index.css" />
-    <link rel="stylesheet" href="/styles/katex-fonts.css" />
-    <link rel="manifest" href="/manifest.webmanifest" />
-    <meta name="theme-color" content="#f3f3f3" />
-    <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-    <meta name="apple-mobile-web-app-title" content="Common Fabric" />
-    <link
-      rel="apple-touch-icon"
-      href="/assets/icons/cf-apple-touch-icon.png"
-    />
+    <link rel="icon" href="data:,">
   </head>
   <body>
-    <x-root-view></x-root-view>
-    <script type="module" src="/scripts/index.js"></script>
+    <script type="module" src="/scripts/bootstrap.js"></script>
   </body>
 </html>

@@ -1,79 +1,25 @@
-export type CrewTool = "water" | "firebreak" | "evacuate";
+/** Shared projection and the events accepted from the frame. */
 
-export type CrewColor = "amber" | "blue" | "mint" | "violet";
+import type { Principal } from "@commonfabric/pattern-language";
 
-interface ActionBase {
+/** The engine attributes each intent to its authenticated crew. */
+
+export interface Intent {
   id: string;
-  actorId: string;
+  actorId: Principal;
   turn: number;
-}
-
-export interface WaterAction extends ActionBase {
-  type: "water";
+  type: string;
   tileId: string;
 }
 
-export interface FirebreakAction extends ActionBase {
-  type: "firebreak";
-  tileId: string;
-}
+/** The frame receives only these inputs and capabilities. */
 
-export interface EvacuateAction extends ActionBase {
-  type: "evacuate";
-  tileId: string;
-}
-
-export interface AdvanceTurnAction extends ActionBase {
-  type: "advance-turn";
-}
-
-export type SimulationAction =
-  | WaterAction
-  | FirebreakAction
-  | EvacuateAction
-  | AdvanceTurnAction;
-
-export interface IframeInputData {
-  title: string;
-  briefing: string;
-  seed: number;
-  columns: number;
-  rows: number;
-  initialFireCount: number;
-  maximumTurns: number;
-}
-
-export interface IframeStateData {
-  actions: SimulationAction[];
-}
-
-export interface IframeOutputData {
-  crew: {
-    name: string;
-    color: CrewColor;
-    preferredTool: CrewTool;
+export interface Contract {
+  inputs: { actions: Intent[]; name: string; color: string; tool: string };
+  // deno-lint-ignore ban-types -- the guest asks for identity alone
+  self: {};
+  verbs: {
+    act: { id: string; turn: number; type: string; tileId: string };
+    crew: { name: string; color: string; tool: string };
   };
 }
-
-export const DEFAULT_INPUT: IframeInputData = {
-  title: "Firebreak Commons",
-  briefing:
-    "Coordinate water drops, firebreaks, and evacuations before advancing the shared wildfire.",
-  seed: 0x5f37_59df,
-  columns: 9,
-  rows: 7,
-  initialFireCount: 3,
-  maximumTurns: 12,
-};
-
-export const DEFAULT_STATE: IframeStateData = {
-  actions: [],
-};
-
-export const DEFAULT_OUTPUT: IframeOutputData = {
-  crew: {
-    name: "Commons crew",
-    color: "amber",
-    preferredTool: "water",
-  },
-};

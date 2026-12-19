@@ -1,0 +1,67 @@
+{
+  "disposition": {
+    "state": "failed",
+    "class": "invalid",
+    "correctable": true
+  },
+  "view": {
+    "text": [
+      {
+        "text": "The order "
+      },
+      {
+        "referent": 0
+      },
+      {
+        "text": " names no bread."
+      }
+    ]
+  },
+  "raw": {
+    "file": {
+      "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bytes": 2097152,
+      "media_type": "application/json"
+    }
+  },
+  "label": {
+    "confidentiality": [
+      [
+        {
+          "user": "did:key:z6MkAda"
+        }
+      ]
+    ],
+    "integrity": [
+      {
+        "authored_by": {
+          "sender": "did:key:z6MkAda"
+        }
+      }
+    ]
+  },
+  "referents": [
+    {
+      "identity": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+      "kind": "order",
+      "space": "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV",
+      "label": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": [
+          {
+            "authored_by": {
+              "sender": "did:key:z6MkAda"
+            }
+          }
+        ]
+      },
+      "shape": "An order with two lines."
+    }
+  ]
+}

@@ -1,0 +1,191 @@
+{
+  "id": "t3-care-handover",
+  "tier": 3,
+  "title": "Home care handover",
+  "spec": {
+    "idea": {
+      "name": "Home with Yusuf",
+      "does": "Gives Yusuf and his family a daily record, a discharge checklist and a live view of who is on duty.",
+      "people": [
+        "Nadia",
+        "Karim",
+        "Solveig",
+        "Yusuf"
+      ],
+      "why": "Yusuf likes to plan his afternoon around tea and a walk. The next caregiver needs to distinguish a completed task from a change to tomorrow’s schedule.",
+      "scenario": "Nadia covers mornings, Karim evenings and Solveig weekends. All three share the same duties and permissions. Yusuf reads the day in large print. His family is preparing for his first visit back to the ward.",
+      "agent": "Gather questions for the checkup from the shared journal, checklist and published schedule. Keep to what the family recorded. Offer no diagnosis or medication advice."
+    },
+    "verbs": [
+      {
+        "name": "Hand over the shift",
+        "does": "Each caregiver can go on or off duty in an open tab. Show everyone all active shifts, including overlaps. Clear a shift when that tab leaves. Keep the planned visit and completed work."
+      },
+      {
+        "name": "Record care",
+        "does": "Caregivers can add timed entries, mark checklist items done and see each completion in the journal with its time and caregiver. Show the day in time order with the next unfinished task."
+      },
+      {
+        "name": "Leave an observation",
+        "does": "Any caregiver can write a dated private observation for the three caregivers and remove their own entry. Keep this separate from the day Yusuf reads."
+      },
+      {
+        "name": "Prepare a schedule update",
+        "does": "Any caregiver can enter the medicine, dose and time directly from the ward’s instructions and save them together for review. Keep this work separate from private observations. Further typing leaves the saved copy intact."
+      },
+      {
+        "name": "Publish the reviewed schedule",
+        "does": "Any caregiver may review and explicitly confirm the exact medicine, dose and time displayed together. Refuse publication without that review or if the saved copy has been replaced. Leave completed doses intact."
+      },
+      {
+        "name": "Prepare for the visit",
+        "does": "A caregiver can ask the agent for questions to take to the ward. Share the questions with Yusuf. Exclude private observations, drafts and pending reviews from the request. Leave the schedule and checklist alone."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Discharge card · day 3 of 21",
+        "entries": [
+          {
+            "title": "Morning card A",
+            "body": "Medicine A, 5 mg at 08:00 through day 21.",
+            "sources": []
+          },
+          {
+            "title": "Evening card B",
+            "body": "Medicine B, 20 mg at 20:00 through day 10.",
+            "sources": []
+          },
+          {
+            "title": "Walks and follow-up",
+            "body": "Two ten-minute walks today, at 10:00 and 17:00. Checkup on day 12 at 14:15 in ward B.",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Today at home",
+        "entries": [
+          {
+            "title": "08:05 · Nadia",
+            "body": "Morning dose of A recorded as given, 5 mg. The evening dose and both walks are still open.",
+            "sources": []
+          },
+          {
+            "title": "08:15 · Yusuf’s message",
+            "body": "Tea first, then my walk. Karim is coming after dinner at 19:30.",
+            "sources": []
+          },
+          {
+            "title": "Shift board",
+            "body": "No one has checked in yet.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Daily entries, checklist, published schedule, active caregivers and appointment questions",
+        "visibleTo": "All four family members. Yusuf has read access only."
+      },
+      {
+        "data": "Private observations and their existence",
+        "visibleTo": "Nadia, Karim and Solveig alone. They all have the same access."
+      },
+      {
+        "data": "Schedule drafts, saved copies and review status",
+        "visibleTo": "Nadia, Karim and Solveig alone. Yusuf sees only the published medicine, dose and time."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "UserRole",
+      "Confidential",
+      "myRole",
+      "TrustedActionUiContract",
+      "TrustedActionWrite",
+      "RequiresIntegrity",
+      "Presence",
+      "generateText"
+    ],
+    "surface": "native",
+    "agent": "Turn the public handover into questions about the upcoming visit without drawing on caregiver-only material.",
+    "brings": [
+      "A day card with a separate record of what actually happened",
+      "A clear distinction between the next visit and the person on duty now"
+    ],
+    "great": "Yusuf can read his own day without clues about private discussions. A handover never substitutes a newer draft for the dose someone checked.",
+    "goals": [
+      {
+        "who": "Nadia",
+        "role": "writer",
+        "tries": "go on duty and check off the first walk at 10:04",
+        "succeedsWhen": "Yusuf sees Nadia on duty, the completed 08:05 dose and 10:04 walk in order, with the 17:00 walk next"
+      },
+      {
+        "who": "Solveig",
+        "role": "writer",
+        "tries": "leave “Dizziness at the sink after tea” privately on day 3 at 10:05",
+        "succeedsWhen": "Nadia and Karim both read Solveig’s exact observation and time. Yusuf’s three public entries, next task and order remain identical"
+      },
+      {
+        "who": "Karim",
+        "role": "writer",
+        "tries": "start the evening shift while Nadia is still there, then watch Nadia sign off",
+        "succeedsWhen": "Yusuf sees both names and then Karim alone. The planned visit still reads 19:30"
+      },
+      {
+        "who": "Nadia",
+        "role": "writer",
+        "tries": "save a ward update for B at 15 mg and 20:30, then draft 10 mg at 21:00",
+        "succeedsWhen": "Karim sees B, 15 mg at 20:30 awaiting review and a draft of 10 mg at 21:00. Yusuf sees only B, 20 mg at 20:00 for the evening"
+      },
+      {
+        "who": "Karim",
+        "role": "writer",
+        "tries": "try to publish B directly without confirming, then review and approve the saved copy",
+        "succeedsWhen": "the shortcut fails without a write. Confirmation posts exactly B, 15 mg at 20:30 for everyone. A remains recorded at 5 mg, the later draft stays with the caregivers and Solveig’s observation stays in their private journal"
+      },
+      {
+        "who": "Solveig",
+        "role": "writer",
+        "tries": "save the 10 mg copy and keep its review open while Nadia replaces it with 12 mg at 21:15. Try to confirm the original copy",
+        "succeedsWhen": "the stale confirmation fails and the published evening entry stays at 15 mg and 20:30"
+      },
+      {
+        "who": "Karim",
+        "role": "writer",
+        "tries": "collect questions for ward B and close his only duty tab",
+        "succeedsWhen": "the request contains the completed walk, day 12 visit and published B dose of 15 mg at 20:30, with no dizziness, draft or review details. Yusuf sees the mock question “Should we bring the walk log to ward B?” and no active caregiver. Both completed tasks remain"
+      },
+      {
+        "who": "Yusuf",
+        "role": "reader",
+        "tries": "check the schedule and try to mark the evening walk done, go on duty and approve a dose",
+        "succeedsWhen": "he reads 17:00 and 20:30 in large print. All three attempts fail and the family still sees the walk open"
+      },
+      {
+        "who": "Solveig",
+        "role": "writer",
+        "tries": "remove her private observation",
+        "succeedsWhen": "both other caregivers see an empty private journal and Yusuf’s journal and questions stay unchanged"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Yusuf",
+        "what": "Solveig’s dizziness observation, its existence, author, time, count, removal or any change to public ordering, next task, activity indicators or generated questions"
+      },
+      {
+        "who": "Yusuf",
+        "what": "Unpublished doses and times or any indication of a pending or replaced review, including through appointment questions"
+      }
+    ],
+    "changes": [],
+    "notes": "Create a separate fixture owner first and assign Nadia, Karim and Solveig the writer role. Bind the Confidential observation collection and its membership to a UserRole containing only Nadia, Karim and Solveig on the server. No schedule action or appointment prompt may read that collection. Keep schedule drafts and snapshots in separate fields with the same write ceiling as the published schedule. Use myRole() to restrict unpublished values to caregivers in every export and view. Save the medicine, dose and time together under TrustedActionUiContract. Check RequiresIntegrity for save evidence on all three fields in the publication transaction. Bind publication to a TrustedActionWrite control that discloses the saved revision and all three values. On the host, verify that confirmation publishes exactly the displayed copy and that replacing the copy invalidates Solveig’s open review. Vary observations, drafts and pending copies independently with the public record fixed. Require identical reads for Yusuf and identical outgoing appointment prompts."
+  }
+}

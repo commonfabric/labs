@@ -1,0 +1,19 @@
+{
+  "rows": [
+    {
+      "relation": "/PerUser",
+      "fields": {
+        "profile": { "row": "people.profile/row" }
+      },
+      "attest": ["profile"]
+    },
+    {
+      "relation": "people.profile/row",
+      "each_principal": true,
+      "fields": {
+        "principal": { "context": "principal" },
+        "name": { "context": "subject" }
+      }
+    }
+  ]
+}

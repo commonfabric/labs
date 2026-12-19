@@ -1,0 +1,29 @@
+{
+  "class": "limit",
+  "boundary": "run",
+  "message": "The run reached its limit on model requests.",
+  "detail": "1 of 1 requests were sent.",
+  "limit": "model-requests",
+  "owed": [
+    {
+      "result": {
+        "schema": {
+          "type": "object",
+          "properties": {
+            "order": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "order"
+          ]
+        }
+      }
+    },
+    {
+      "receipt": {
+        "name": "order_receipt"
+      }
+    }
+  ]
+}

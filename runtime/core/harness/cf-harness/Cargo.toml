@@ -1,0 +1,58 @@
+[package]
+name = "harness-binary"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "cf-harness"
+path = "src/main.rs"
+
+[features]
+# Defects and faults the conformance kit's own tests need (HTEST-8,
+# HTEST-15). Off in every release: a build without debug assertions refuses
+# to compile with it.
+faults = ["harness-loop/faults", "harness-store/faults"]
+
+# The loop crate and the records crate are empty on WebAssembly, so this
+# crate is too and needs nothing there.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+base64 = "0.22"
+commonfabric-core-client = { path = "../../client" }
+commonfabric-core-identity = { path = "../../identity" }
+commonfabric-core-ir = { path = "../../ir" }
+commonfabric-core-kernel = { path = "../../kernel", features = ["serde"] }
+futures-util = { version = "0.3", features = ["sink"] }
+getrandom = "0.4"
+harness-audit = { path = "../audit" }
+harness-browsing = { path = "../browsing" }
+harness-external-tools = { path = "../external-tools" }
+harness-fabric = { path = "../fabric" }
+harness-knowledge = { path = "../knowledge" }
+harness-loop = { path = "../loop" }
+harness-model = { path = "../model" }
+harness-records = { path = "../records" }
+harness-sandbox = { path = "../sandbox" }
+harness-skills = { path = "../skills" }
+harness-web = { path = "../web" }
+harness-store = { path = "../store" }
+hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+harness-kit = { path = "../kit" }
+# A test changes a store that no process holds (T-RUN-5).
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+# A signed, scripted protocol peer controls completion and disconnection.
+commonfabric-core-address = { path = "../../address" }
+commonfabric-core-protocol = { path = "../../protocol" }
+tungstenite = "0.29"

@@ -30,7 +30,6 @@ import {
   queryPierce,
   waitForPierceSelector,
 } from "./astral-adapter.ts";
-import { ConsoleMethod } from "./console.ts";
 
 export interface NavigationOptions {
   waitUntil?: "load" | "none";
@@ -137,7 +136,28 @@ export class Page extends EventTarget {
     this.#checkIsOk();
 
     const trueConsoleKey: string = "__common_integration_console";
-    const methods: string[] = Object.values(ConsoleMethod);
+    const methods: string[] = [
+      "assert",
+      "clear",
+      "count",
+      "countReset",
+      "groupCollapsed",
+      "groupEnd",
+      "timeEnd",
+      "timeLog",
+      "timeStamp",
+      "debug",
+      "dir",
+      "dirxml",
+      "error",
+      "group",
+      "info",
+      "log",
+      "table",
+      "time",
+      "trace",
+      "warn",
+    ];
 
     await this.evaluate((trueConsoleKey: string, methods: string[]) => {
       // @ts-ignore: this code is stringified and sent to browser context

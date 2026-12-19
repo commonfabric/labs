@@ -1,9 +1,13 @@
-import type { CellHandle } from "@commonfabric/runtime-client";
 import { css, html } from "lit";
 import { property, state } from "lit/decorators.js";
 import { BaseElement } from "../../core/base-element.ts";
-import { subscribeToDrag, subscribeToEndDrag } from "../../core/drag-state.ts";
-import type { DragState } from "../../core/drag-state.ts";
+import {
+  type DragItem,
+  dragReference,
+  type DragState,
+  subscribeToDrag,
+  subscribeToEndDrag,
+} from "../../core/drag-channel.ts";
 
 /** How many released drops have yet to dispatch or fail. */
 let pendingDrops = 0;
@@ -30,11 +34,7 @@ let earlierDrops: Promise<void> = Promise.resolve();
  * @fires cf-drop - When a valid drop occurs (drag ends while over this zone)
  *
  * A detail's `sourceCell` is the dragged cell's link rather than its
- * `CellHandle`. A detail crosses to the worker as a `FabricValue`, which a
- * handle is not, and the crossing converts only a detail that is a handle
- * outright (`toSerializableValue()` in `@commonfabric/html`'s
- * `src/main/events.ts`). A handler that declares `sourceCell` a `Writable<T>`
- * receives the link as that cell. `sourceCellRef` names the same cell as plain
+ * `CellHandle`. `sourceCellRef` names the same cell as plain
  * id, space and path, leaving out the main thread's display copy of its label.
  *
  * A drop delivers the drag's `droppedCell` where it has one, once that has
@@ -172,7 +172,7 @@ export class CFDropZone extends BaseElement {
 
     if (isOver && dragState) {
       this.emit("cf-drag-enter", {
-        sourceCell: dragState.cell.toSigilLink(),
+        sourceCell: dragReference(dragState.cell),
         type: dragState.type,
       });
     } else {
@@ -196,11 +196,9 @@ export class CFDropZone extends BaseElement {
       const dropZoneRect = this.getBoundingClientRect();
 
       // Emit drop event with pointer coordinates and drop zone rect
-      const drop = (cell: CellHandle) => {
-        const { id, space, path } = cell.ref();
+      const drop = (cell: DragItem) => {
         this.emit("cf-drop", {
-          sourceCell: cell.toSigilLink(),
-          sourceCellRef: { id, space, path },
+          sourceCell: dragReference(cell),
           type: dragState.type,
           pointerX: dragState.pointerX,
           pointerY: dragState.pointerY,

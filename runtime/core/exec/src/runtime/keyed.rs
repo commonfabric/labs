@@ -1,0 +1,530 @@
+//! Equality ranges for loaded images, event overlays and conflict checks.
+
+use super::{Change, Datum, Row, RowKey, Staged, Value, World, value::ScalarKey};
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A range includes misses. A change can cross either end of the range.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyRange {
+    pub relation: RelationId,
+    pub index: SearchIndexId,
+    pub fields: Vec<FieldId>,
+    pub values: Vec<Datum>,
+}
+
+impl KeyRange {
+    fn matches(&self, row: &Row) -> bool {
+        self.fields.iter().zip(&self.values).all(|(field, value)| {
+            row.fields
+                .get(field)
+                .is_some_and(|v| v.value.same_key(&value.value))
+        })
+    }
+
+    /// Independent full-image oracle for checking a directory load. Observe
+    /// nonmatches even after the requested prefix has been collected.
+    pub fn recompute(&self, world: &World, limit: usize) -> SeekResult {
+        let mut result = SeekResult::default();
+        for key in world.ordered_keys(self.relation) {
+            let row = world.rows.get(&key).expect("ordered row");
+            let order = world.row_order.get(&key);
+            for label in contributors(row, &self.fields).chain(order.map(|v| &v.1)) {
+                if !result.labels.contains(label) {
+                    result.labels.push(label.clone());
+                }
+            }
+            if result.rows.len() < limit && self.matches(row) {
+                result.rows.push((key, row.clone(), order.map(|v| v.0)));
+            }
+        }
+        result
+    }
+
+    pub fn conflicts(&self, key: &RowKey, before: Option<&Row>, after: Option<&Row>) -> bool {
+        self.relation == key.relation
+            && (before.is_some_and(|r| self.matches(r)) || after.is_some_and(|r| self.matches(r)))
+    }
+}
+
+/// A host seek returns the matching rows and every contributing class.
+#[derive(Default)]
+pub struct SeekResult {
+    pub labels: Vec<TimedLabel>,
+    pub rows: Vec<(RowKey, Row, Option<u64>)>,
+}
+
+pub type Seek<'a> = dyn Fn(&KeyRange, usize, &mut LabelDictionary) -> Result<Option<SeekResult>, crate::Refusal>
+    + 'a;
+
+type Key = Vec<ScalarKey>;
+type Position = (bool, u64, RowKey);
+
+pub(super) fn scalar(values: impl IntoIterator<Item = impl AsRef<Value>>) -> Option<Key> {
+    values
+        .into_iter()
+        .map(|v| ScalarKey::new(v.as_ref()))
+        .collect()
+}
+
+fn row_key(fields: &[FieldId], row: &Row) -> Option<Key> {
+    fields
+        .iter()
+        .map(|f| ScalarKey::new(&row.fields.get(f)?.value))
+        .collect()
+}
+
+#[derive(Default)]
+pub(super) struct Updates(BTreeMap<(RelationId, SearchIndexId), Delta>);
+
+#[derive(Default)]
+struct Delta {
+    cursor: usize,
+    rows: BTreeMap<Key, BTreeSet<RowKey>>,
+    previous: BTreeMap<RowKey, (Key, Vec<TimedLabel>)>,
+    departures: BTreeMap<Key, usize>,
+    changed: BTreeSet<RowKey>,
+    moved: bool,
+    created: BTreeMap<RowKey, usize>,
+    labels: LabelCounts,
+}
+
+impl Updates {
+    /// Each staged write enters a range index at most once per event.
+    pub(super) fn advance(
+        &mut self,
+        range: &KeyRange,
+        key: &Key,
+        world: &World,
+        staged: &[Staged],
+        rows: &super::RowTable<Option<Row>>,
+        fetched: &super::RowTable<Row>,
+    ) -> usize {
+        let delta = self.0.entry((range.relation, range.index)).or_default();
+        for (i, entry) in staged.iter().enumerate().skip(delta.cursor) {
+            let row = match &entry.change {
+                Change::Create(k, _) if k.relation == range.relation => {
+                    delta.labels.add(&entry.label);
+                    delta.created.insert(k.clone(), i);
+                    k
+                }
+                Change::MoveAfter(k, _) if k.relation == range.relation => {
+                    delta.labels.add(&entry.label);
+                    delta.moved = true;
+                    continue;
+                }
+                Change::Set(k, f, _) if range.fields.contains(f) => k,
+                Change::Remove(k) => k,
+                _ => continue,
+            };
+            if row.relation != range.relation {
+                continue;
+            }
+            if delta.changed.insert(row.clone())
+                && let Some(old) = world
+                    .rows
+                    .get(row)
+                    .or_else(|| fetched.get(row))
+                    .and_then(|v| row_key(&range.fields, v))
+            {
+                *delta.departures.entry(old).or_default() += 1;
+            }
+            if let Some((old, labels)) = delta.previous.remove(row) {
+                delta.rows.get_mut(&old).unwrap().remove(row);
+                delta.labels.remove(labels);
+            }
+            if let Some(Some(value)) = rows.get(row)
+                && let Some(new) = row_key(&range.fields, value)
+            {
+                let labels = delta.labels.insert(contributors(value, &range.fields));
+                delta
+                    .rows
+                    .entry(new.clone())
+                    .or_default()
+                    .insert(row.clone());
+                delta.previous.insert(row.clone(), (new, labels));
+            }
+        }
+        delta.cursor = staged.len();
+        if delta.moved {
+            world.rows.len()
+        } else {
+            delta.departures.get(key).copied().unwrap_or(0)
+        }
+    }
+
+    pub(super) fn merge(
+        &self,
+        range: &KeyRange,
+        key: &Key,
+        world: &World,
+        overlay: &super::Overlay,
+        mut found: Vec<Position>,
+    ) -> (Vec<RowKey>, Vec<TimedLabel>, bool) {
+        let delta = &self.0[&(range.relation, range.index)];
+        found.retain(|(_, _, k)| !delta.changed.contains(k));
+        let mut appended = vec![];
+        for k in delta.rows.get(key).into_iter().flatten() {
+            if let Some(i) = delta.created.get(k) {
+                appended.push((*i, k.clone()));
+            } else {
+                let order = world
+                    .row_order
+                    .get(k)
+                    .map(|p| p.0)
+                    .or_else(|| overlay.fetched_order.get(k).copied());
+                found.push((order.is_none(), order.unwrap_or_default(), k.clone()));
+            }
+        }
+        found.sort();
+        appended.sort();
+        let mut ordered: Vec<_> = found
+            .into_iter()
+            .map(|(_, _, k)| k)
+            .chain(appended.into_iter().map(|(_, k)| k))
+            .collect();
+        if delta.moved {
+            // The anchor need not match this range. Moves already require a
+            // complete order, so replay them before selecting its members.
+            let mut order = world.ordered_keys(range.relation);
+            for entry in &overlay.staged {
+                if let Change::Create(k, _) | Change::MoveAfter(k, _) = &entry.change
+                    && k.relation == range.relation
+                {
+                    entry.change.reorder(&mut order);
+                }
+            }
+            let members: BTreeSet<_> = ordered.into_iter().collect();
+            order.retain(|k| members.contains(k));
+            ordered = order;
+        }
+        (ordered, delta.labels.current(), !delta.previous.is_empty())
+    }
+}
+
+fn contributors<'a>(row: &'a Row, fields: &'a [FieldId]) -> impl Iterator<Item = &'a TimedLabel> {
+    std::iter::once(&row.existence).chain(
+        fields
+            .iter()
+            .filter_map(|f| row.fields.get(f).map(|v| &v.label)),
+    )
+}
+
+/// A class contributes until its last row leaves the index. Staged
+/// occurrence edits contribute independently of their row's current key.
+#[derive(Default)]
+struct LabelCounts(Vec<(TimedLabel, usize)>);
+
+impl LabelCounts {
+    fn add(&mut self, label: &TimedLabel) {
+        if let Some((_, n)) = self.0.iter_mut().find(|(v, _)| v == label) {
+            *n += 1;
+        } else {
+            self.0.push((label.clone(), 1));
+        }
+    }
+
+    fn insert<'a>(&mut self, labels: impl Iterator<Item = &'a TimedLabel>) -> Vec<TimedLabel> {
+        let mut added = Vec::new();
+        for label in labels {
+            if !added.contains(label) {
+                self.add(label);
+                added.push(label.clone());
+            }
+        }
+        added
+    }
+
+    fn remove(&mut self, labels: Vec<TimedLabel>) {
+        for label in labels {
+            self.0.iter_mut().find(|(v, _)| *v == label).unwrap().1 -= 1;
+        }
+        self.0.retain(|(_, n)| *n > 0);
+    }
+
+    fn current(&self) -> Vec<TimedLabel> {
+        self.0.iter().map(|(label, _)| label.clone()).collect()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Indexes(BTreeMap<(RelationId, Vec<FieldId>), Index>);
+
+#[derive(Default)]
+struct Index {
+    entries: BTreeMap<Key, BTreeSet<Position>>,
+    previous: BTreeMap<RowKey, (Key, Position, Vec<TimedLabel>)>,
+    labels: LabelCounts,
+    dirty: BTreeSet<RowKey>,
+    ready: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    key_bytes: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    order: std::rc::Rc<()>,
+}
+
+impl Indexes {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        // Each position also has an inverse entry holding its keys and labels.
+        self.0
+            .iter()
+            .map(|((_, fields), index)| {
+                index.previous.len() * (256 + 128 * fields.len())
+                    + 64 * index.dirty.len()
+                    + index.key_bytes
+            })
+            .sum()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn changed(&mut self, key: &RowKey) {
+        for ((r, _), index) in &mut self.0 {
+            if key.relation == *r {
+                index.dirty.insert(key.clone());
+            }
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        world: &World,
+        relation: RelationId,
+        fields: &[FieldId],
+        partition: Option<&[u8]>,
+    ) -> &Index {
+        #[cfg(not(target_arch = "wasm32"))]
+        let order = if partition.is_none() {
+            let (order, moved) = world.row_order.take_positions(relation);
+            for key in moved {
+                self.changed(&key);
+            }
+            Some(order)
+        } else {
+            None
+        };
+        let index = self.0.entry((relation, fields.to_vec())).or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(order) = order
+            && !std::rc::Rc::ptr_eq(&index.order, &order)
+        {
+            *index = Index {
+                order,
+                ..Default::default()
+            };
+        }
+        let included = |key: &RowKey| {
+            partition.is_none_or(|p| world.partitions.get(key).is_some_and(|v| v == p))
+        };
+        if !index.ready {
+            for (key, row) in world
+                .rows
+                .range(RowKey::start(relation)..)
+                .take_while(|(k, _)| k.relation == relation)
+            {
+                if included(key) {
+                    index.insert(world, fields, key, row);
+                }
+            }
+            index.ready = true;
+        }
+        for key in std::mem::take(&mut index.dirty) {
+            if let Some((old, position, labels)) = index.previous.remove(&key) {
+                let entries = index.entries.get_mut(&old).unwrap();
+                entries.remove(&position);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    index.key_bytes -= key_bytes(&old, entries.is_empty());
+                }
+                if entries.is_empty() {
+                    index.entries.remove(&old);
+                }
+                index.labels.remove(labels);
+            }
+            if included(&key)
+                && let Some(row) = world.rows.get(&key)
+            {
+                index.insert(world, fields, &key, row);
+            }
+        }
+        index
+    }
+
+    pub(super) fn lookup(
+        &mut self,
+        world: &World,
+        range: &KeyRange,
+        key: &Key,
+        limit: usize,
+        partition: Option<&[u8]>,
+    ) -> (Vec<Position>, Vec<TimedLabel>) {
+        let index = self.refresh(world, range.relation, &range.fields, partition);
+        (
+            index
+                .entries
+                .get(key)
+                .into_iter()
+                .flatten()
+                .take(limit)
+                .cloned()
+                .collect(),
+            index.labels.current(),
+        )
+    }
+}
+
+/// Each row owns its inverse key. The forward index owns one more
+/// copy per distinct key, shared by all positions in its bucket.
+#[cfg(not(target_arch = "wasm32"))]
+fn key_bytes(key: &Key, distinct: bool) -> usize {
+    fn payload_bytes(part: &ScalarKey) -> usize {
+        match part {
+            ScalarKey::Union(_, inner) => size_of::<ScalarKey>() + payload_bytes(inner),
+            ScalarKey::Text(t) | ScalarKey::Principal(t) => t.index_key().len(),
+            ScalarKey::Bytes(b) | ScalarKey::Opaque(b) => b.0.len(),
+            _ => 0,
+        }
+    }
+    let bytes: usize = key.iter().map(payload_bytes).sum();
+    bytes * (1 + usize::from(distinct))
+}
+
+impl Index {
+    fn insert(&mut self, world: &World, fields: &[FieldId], key: &RowKey, row: &Row) {
+        let Some(value) = row_key(fields, row) else {
+            return;
+        };
+        let occurrence = world.row_order.get(key);
+        let position = (
+            occurrence.is_none(),
+            occurrence.map_or(0, |v| v.0),
+            key.clone(),
+        );
+        let labels = self
+            .labels
+            .insert(contributors(row, fields).chain(occurrence.map(|v| &v.1)));
+        let entries = self.entries.entry(value.clone()).or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.key_bytes += key_bytes(&value, entries.is_empty());
+        }
+        entries.insert(position.clone());
+        self.previous.insert(key.clone(), (value, position, labels));
+    }
+}
+
+#[test]
+fn removing_a_staged_row_releases_its_key_label_but_keeps_the_order_observation() {
+    use super::{Destination, Overlay};
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_kernel::{Atom, Label};
+
+    let mut dictionary = LabelDictionary::new();
+    let public = dictionary.public();
+    let private = dictionary
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let relation = RelationId(1);
+    let field = FieldId(0);
+    let range = KeyRange {
+        relation,
+        index: SearchIndexId(0),
+        fields: vec![field],
+        values: vec![Datum::new(Value::Int(1), public.clone())],
+    };
+    let key = scalar(range.values.iter().map(|v| &v.value)).unwrap();
+    let id = RowKey {
+        relation,
+        id: Id::from_bytes([1; 32]),
+    };
+    let row = Row {
+        existence: public.clone(),
+        fields: [(field, Datum::new(Value::Int(1), private.clone()))].into(),
+    };
+    let stage = |change| Staged {
+        change,
+        label: public.clone(),
+        destination: Destination::Membership(relation),
+        site: InstructionSite {
+            function: FunctionId(0),
+            block_path: vec![],
+            instruction: 0,
+        },
+        bound_verbs: Default::default(),
+        text: None,
+    };
+    let world = World::default();
+    let mut overlay = Overlay::default();
+    let mut updates = Updates::default();
+    let mut seek = |overlay: &Overlay| {
+        updates.advance(
+            &range,
+            &key,
+            &world,
+            &overlay.staged,
+            &overlay.rows,
+            &overlay.fetched,
+        );
+        updates.merge(&range, &key, &world, overlay, vec![])
+    };
+    overlay
+        .staged
+        .push(stage(Change::Create(id.clone(), row.clone())));
+    overlay.rows.insert(id.clone(), Some(row));
+    let (rows, labels, live) = seek(&overlay);
+    assert!(live && labels.contains(&private));
+    assert_eq!(rows.as_slice(), std::slice::from_ref(&id));
+    overlay.staged.push(stage(Change::Remove(id.clone())));
+    overlay.rows.insert(id, None);
+    assert_eq!(seek(&overlay), (vec![], vec![public], false));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn projection_bytes_charge_both_owned_copies_of_long_index_keys() {
+    use commonfabric_core_ir::identity::Id;
+
+    let mut world = World::default();
+    let public = LabelDictionary::new().public();
+    let relation = RelationId(1);
+    let field = FieldId(0);
+    let mut keys = vec![];
+    const MIB: usize = 1024 * 1024;
+    for n in 1..=6 {
+        let key = RowKey {
+            relation,
+            id: Id::from_bytes([n; 32]),
+        };
+        let value = Value::Bytes(Bytes(vec![n % 5; MIB]));
+        world.rows.insert(
+            key.clone(),
+            Row {
+                existence: public.clone(),
+                fields: [(field, Datum::new(value, public.clone()))].into(),
+            },
+        );
+        keys.push(key);
+    }
+    let rows = world.projection_bytes();
+    assert!(rows + 6 * MIB < 16 * MIB);
+    world
+        .rows
+        .keyed
+        .borrow_mut()
+        .refresh(&world, relation, &[field], None);
+    // Six inverse keys share five distinct forward keys.
+    assert!((rows + 11 * MIB..rows + 12 * MIB).contains(&world.projection_bytes()));
+    for key in keys {
+        world.rows.remove(&key);
+    }
+    world
+        .rows
+        .keyed
+        .borrow_mut()
+        .refresh(&world, relation, &[field], None);
+    assert!(world.projection_bytes() < MIB);
+}

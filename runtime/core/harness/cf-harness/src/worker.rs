@@ -1,0 +1,1681 @@
+//! The worker follows the engine's HarnessRequests projection (EFFECT-55).
+//! A subscription supplies both the initial state after restart and changes
+//! to live leases. Only the engine's guarded verbs decide ownership.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use commonfabric_core_client::{
+    self as client, Address, Id, Read, Result, TypedEdit, TypedField, TypedValue as Value,
+};
+use commonfabric_core_ir::plan::Text;
+use commonfabric_core_kernel::{IntegrityAtom, can_write};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use harness_fabric::{Delegated, Settings};
+use harness_loop::{Canceled, Clock};
+use harness_records::{
+    CapturedCommand, Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice,
+    ProfileName, PromptEvidence, PromptPart, PromptRole, ProtocolError, ProviderSource, RunOutcome,
+    RunStatus, SessionId, SessionOpenParams, SessionStatus, Timestamp, TurnStartParams,
+};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+use crate::{
+    configuration::Configuration,
+    service::{Grant, PAGE, Service},
+    wiring::SystemClock,
+};
+
+/// One configured request pattern and a chain to its worker's key.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Queue {
+    fabric: Settings,
+    profile: ProfileName,
+    surface: String,
+    #[serde(default)]
+    home: bool,
+    #[serde(default = "default_lease")]
+    lease_ms: u64,
+    #[serde(default = "default_progress")]
+    progress_ms: u64,
+}
+
+fn default_lease() -> u64 {
+    30_000
+}
+fn default_progress() -> u64 {
+    1_000
+}
+
+const PREFIX: &str = "cf-request:";
+
+pub(crate) fn reserved(key: &IdempotencyKey) -> bool {
+    key.as_str().starts_with(PREFIX)
+}
+
+/// The service keeps the permit and signal while the run outlives a subscription.
+pub(crate) struct Lease {
+    pub(crate) signal: Canceled,
+    claims: usize,
+    _permit: OwnedSemaphorePermit,
+}
+
+struct Worker {
+    permits: Arc<Semaphore>,
+    engine: Delegated,
+    plan: Id,
+    ceiling: Label,
+    queue: Queue,
+    service: Arc<Service>,
+    grant: Grant,
+}
+
+#[derive(Clone)]
+struct Request {
+    id: String,
+    prompt: String,
+    label: Label,
+    response: Label,
+    claims: usize,
+    status: String,
+    ours: bool,
+    until: u64,
+    progress: bool,
+    task: Option<Task>,
+}
+
+#[derive(Clone)]
+struct Task {
+    parts: Vec<(String, Label)>,
+    tools: Vec<String>,
+    profile: String,
+    schema: serde_json::Value,
+    ceiling: Option<Label>,
+    inputs: serde_json::Value,
+}
+
+/// Retry one locator independently. Removing its notice aborts both the
+/// subscription and any pending retry.
+async fn notice_loop<F: Future<Output = Result<()>>>(mut follow: impl FnMut() -> F) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let started = tokio::time::Instant::now();
+        let Err(error) = follow().await else {
+            return;
+        };
+        if started.elapsed() >= Duration::from_secs(60) {
+            delay = Duration::from_secs(1);
+        }
+        eprintln!("cf-harness: notice unavailable: {error}");
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+fn input_handle(
+    target: &Address,
+    value: &serde_json::Value,
+    response: &Label,
+) -> Result<harness_records::Referent> {
+    let mut path = vec![];
+    let (id, kind, shape) = if let Some(row) = value.get("row") {
+        let relation = u32::try_from(value["relation"].as_u64().ok_or("Missing row relation")?)?;
+        if value["space"].as_str() != target.space() {
+            return Err("Invalid row space".into());
+        }
+        (row, "row", format!("relation/{relation}"))
+    } else if let Some(relation) = value.get("collection") {
+        let relation = u32::try_from(relation.as_u64().ok_or("Invalid collection relation")?)?;
+        path.push(
+            value["path"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .ok_or("Missing collection path")?
+                .to_owned(),
+        );
+        (
+            &value["instance"],
+            "collection",
+            format!("relation/{relation}"),
+        )
+    } else {
+        (&value["instance"], "instance", "instance".into())
+    };
+    let id = client::fixed(id.as_str().ok_or("Missing input reference")?)?;
+    let address = client::at(target, client::Entity::Row(id), path)?;
+    Ok(harness_records::Referent {
+        identity: address.to_string(),
+        kind: kind.into(),
+        space: address.space().map(str::to_owned),
+        label: Some(response.clone()),
+        shape,
+    })
+}
+
+fn compatible(row: &Request, profile: &str) -> bool {
+    row.task
+        .as_ref()
+        .is_none_or(|task| task.profile.is_empty() || task.profile == profile)
+}
+
+fn unbounded(row: &Request) -> bool {
+    row.task.as_ref().is_some_and(|task| task.ceiling.is_none())
+}
+
+/// The conversation label belongs to the run even when the model
+/// supplied neither a structured result nor a final message.
+fn completed(
+    outcome: RunOutcome,
+    labels: Option<harness_records::EventLabels>,
+    typed: bool,
+) -> Option<(Option<String>, Option<Label>)> {
+    let RunOutcome::Completed {
+        result, message, ..
+    } = outcome
+    else {
+        return None;
+    };
+    let text = match result {
+        Some(serde_json::Value::String(text)) if !typed => Some(text),
+        Some(value) => Some(value.to_string()),
+        None if typed => None,
+        None => message,
+    };
+    Some((text, labels.map(|l| l.conversation)))
+}
+
+fn output_bound(response: &Label, conversation: &Label) -> Label {
+    let mut label = commonfabric_core_kernel::join_labels(&response.0, &conversation.0);
+    label.integrity.clear();
+    Label(label)
+}
+
+/// The common read bound is the disjunction of the two CNFs. Distribute
+/// the disjunction and discard clauses implied by an existing one.
+fn narrow(profile: &Label, declared: Option<&Label>) -> Label {
+    use commonfabric_core_kernel::is_more_restrictive_cnf;
+    let Some(declared) = declared else {
+        return profile.clone();
+    };
+    let mut result = Label::default();
+    let clauses = &mut result.0.confidentiality;
+    for left in &profile.0.confidentiality {
+        for right in &declared.0.confidentiality {
+            let mut union = left.clone();
+            union.extend_from_slice(right);
+            union.sort();
+            union.dedup();
+            let single = std::slice::from_ref(&union);
+            if !is_more_restrictive_cnf(single, clauses) {
+                clauses.retain(|c| !is_more_restrictive_cnf(std::slice::from_ref(c), single));
+                clauses.push(union);
+            }
+        }
+    }
+    clauses.sort();
+    result
+}
+
+/// Decode the stock projection separately from the direct queue protocol.
+/// The history and optional milestone each contribute nested labels.
+fn stock(
+    field: &TypedField,
+    row: &std::collections::BTreeMap<u32, Value>,
+    issuer: &str,
+    signer: &str,
+) -> Option<Request> {
+    let text = |id| {
+        if let Value::Text(s) = row.get(&id)? {
+            Some(s.clone())
+        } else {
+            None
+        }
+    };
+    let principal = |id, did: &str| matches!(row.get(&id),Some(Value::Opaque(v)) if v==Text::from(did).index_key());
+    let Value::Array(history) = row.get(&1)? else {
+        return None;
+    };
+    let Value::Number(until) = row.get(&4)? else {
+        return None;
+    };
+    let id = text(11)?;
+    client::fixed::<32>(&id).ok()?;
+    let milestone = match row.get(&5) {
+        Some(Value::Record(fields)) if fields.len() == 3 => 3,
+        None => 0,
+        _ => return None,
+    };
+    if !principal(12, issuer)
+        || row.keys().any(|k| *k > 16)
+        || field.labels.len() != 1 + row.len() + 3 * history.len() + milestone
+    {
+        return None;
+    }
+    let label = |id| {
+        field
+            .labels
+            .get(
+                1 + row.range(..id).count()
+                    + if id > 1 { 3 * history.len() } else { 0 }
+                    + if id > 5 { milestone } else { 0 },
+            )
+            .cloned()
+            .map(Label)
+    };
+    let mut response = label(13)?;
+    let task = if [3, 6, 7, 9, 10, 14, 16].iter().any(|i| row.contains_key(i)) {
+        // The connector stamps the immutable request fields together. Only
+        // that authenticated projection can attest to the embedded labels.
+        let stamp = label(11)?;
+        if !stamp.0.integrity.iter().any(|atom|matches!(atom,IntegrityAtom::PolicyCertified{policy_id,..} if !policy_id.is_empty()))
+            || [3,6,7,9,10,12,14,16].into_iter().any(|i|!row.contains_key(&i)||label(i).as_ref()!=Some(&stamp)) {
+            return None;
+        }
+        response = stamp;
+        response.0.integrity.clear();
+        let encoded = text(10)?;
+        let ceiling: Option<Label> = if encoded.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str(&encoded).ok()?)
+        };
+        let parts: Vec<(String, Label)> = serde_json::from_str(&text(9)?).ok()?;
+        if ceiling.as_ref().is_some_and(|l| l != &response)
+            || parts
+                .iter()
+                .any(|(_, part)| !can_write(&part.0, &response.0))
+        {
+            return None;
+        }
+        Some(Task {
+            parts,
+            inputs: serde_json::from_str(&text(3)?).unwrap_or_default(),
+            tools: serde_json::from_str(&text(16)?).ok()?,
+            schema: serde_json::from_str(&text(14)?).ok()?,
+            profile: text(6)?,
+            ceiling,
+        })
+    } else {
+        None
+    };
+    Some(Request {
+        id,
+        prompt: text(8)?,
+        label: label(8)?,
+        response,
+        claims: history.len(),
+        status: text(15)?,
+        ours: principal(0, signer),
+        until: (until * 1000.) as u64,
+        progress: matches!(row.get(&7), Some(Value::Bool(true))),
+        task,
+    })
+}
+
+/// The system pattern projects one record per row. Its field IDs are in
+/// name order. Labels are in preorder, so the five trailing scalar labels
+/// stay together regardless of the length of the claimant history.
+fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
+    let Value::Record(row) = field.value.as_ref()? else {
+        return None;
+    };
+    let principal = |id, did: &str| matches!(row.get(&id), Some(Value::Opaque(v)) if v == Text::from(did).index_key());
+    if row.contains_key(&15) {
+        return stock(field, row, issuer, signer);
+    }
+    if !principal(6, issuer) {
+        return None;
+    }
+    let (
+        Value::Array(history),
+        Value::Number(until),
+        Value::Text(prompt),
+        Value::Text(id),
+        Value::Text(_),
+        Value::Text(status),
+    ) = (
+        row.get(&1)?,
+        row.get(&3)?,
+        row.get(&4)?,
+        row.get(&5)?,
+        row.get(&7)?,
+        row.get(&8)?,
+    )
+    else {
+        return None;
+    };
+    client::fixed::<32>(id).ok()?;
+    // Reject unknown record layouts before interpreting any label as
+    // evidence. Each history item has a record label and two scalar labels.
+    if row.keys().any(|id| *id > 9)
+        || !matches!(row.get(&2), Some(Value::Number(_)))
+        || !matches!(row.get(&9), None | Some(Value::Bool(_)))
+        || field.labels.len() != 1 + row.len() + 3 * history.len()
+    {
+        return None;
+    }
+    let progress = matches!(row.get(&9), Some(Value::Bool(true)));
+    let tail = 5 + usize::from(row.contains_key(&9));
+    let labels = &field.labels[field.labels.len() - tail..];
+    Some(Request {
+        id: id.clone(),
+        prompt: prompt.clone(),
+        label: Label(labels[0].clone()),
+        response: Label(labels[3].clone()),
+        claims: history.len(),
+        status: status.clone(),
+        ours: principal(0, signer),
+        until: (until * 1000.0) as u64,
+        progress,
+        task: None,
+    })
+}
+
+// Only an explicit removal sends None. A disconnected subscription drops
+// its senders without making any assertion about ownership.
+type Updates = watch::Receiver<Option<Request>>;
+
+#[derive(Default)]
+struct Rows(HashMap<Id, watch::Sender<Option<Request>>>);
+
+impl Rows {
+    fn remove(&mut self, id: &Id) {
+        if let Some(tx) = self.0.remove(id) {
+            tx.send_replace(None);
+        }
+    }
+
+    fn finished(&mut self, id: &Id) {
+        if self.0.get(id).is_some_and(watch::Sender::is_closed) {
+            self.0.remove(id);
+        }
+    }
+
+    fn update(&mut self, id: Id, row: Request, in_flight: bool) -> Option<Updates> {
+        self.finished(&id);
+        if let Some(tx) = self.0.get(&id) {
+            tx.send_replace(Some(row));
+            return None;
+        }
+        if row.status == "completed" && !in_flight {
+            return None;
+        }
+        let (tx, rx) = watch::channel(Some(row));
+        self.0.insert(id, tx);
+        Some(rx)
+    }
+}
+
+impl Worker {
+    fn address(&self, name: &str) -> Result<Address> {
+        let base = &self.engine.target;
+        client::at(
+            base,
+            base.entity().ok_or("Missing queue instance")?.clone(),
+            vec![name.into()],
+        )
+    }
+
+    /// A request key is local to the authenticated queue and requester.
+    fn key(&self, row: &Request) -> IdempotencyKey {
+        let namespace = format!("{}:{}", self.engine.target, self.engine.issuer);
+        format!("{PREFIX}{}:{}", Digest::of(namespace.as_bytes()), row.id).into()
+    }
+
+    /// Binds only the prompt itself. The connector keeps the authenticated
+    /// event's authorship on that field and leaves generated text unvouched.
+    fn parts(&self, row: &Request) -> Vec<PromptPart> {
+        let subject = self.engine.issuer.to_string();
+        let mut parts = vec![];
+        if row.claims > 1 {
+            let mut context = row.response.clone();
+            context.0.integrity.clear();
+            parts.push(PromptPart {
+                role: PromptRole::Context,
+                content: "An earlier run may have acted on this request.".into(),
+                label: (!context.is_public()).then_some(context),
+                evidence: None,
+                data: None,
+            });
+        }
+        let direct = [(row.prompt.clone(), row.label.clone())];
+        for (index, (prompt, label)) in row
+            .task
+            .as_ref()
+            .map_or(direct.as_slice(), |task| task.parts.as_slice())
+            .iter()
+            .enumerate()
+        {
+            let mut label = label.clone();
+            if unbounded(row) && !can_write(&row.response.0, &label.0) {
+                label.0.confidentiality = commonfabric_core_kernel::join_confidentiality(
+                    &label.0.confidentiality,
+                    &row.response.0.confidentiality,
+                );
+            }
+            let authored = label
+                .0
+                .integrity
+                .iter()
+                .any(|a| matches!(a,IntegrityAtom::AuthoredBy{sender,..} if sender==&subject))
+                && self.grant.commands.admit(&self.queue.surface, &subject);
+            let evidence = authored.then(|| {
+                PromptEvidence::direct_command(
+                    CapturedCommand {
+                        source: "request".into(),
+                        kernel_name: "cf-harness".into(),
+                        surface: self.queue.surface.clone(),
+                        subject: subject.clone(),
+                        capture: if row.task.is_some() {
+                            format!("{}:{index}", self.key(row))
+                        } else {
+                            self.key(row).to_string()
+                        },
+                        slot_digest: Digest::of(b"requests.prompt").to_bytes(),
+                        label: label.clone(),
+                    },
+                    prompt,
+                )
+            });
+            parts.push(PromptPart {
+                role: if authored {
+                    PromptRole::DirectCommand
+                } else {
+                    PromptRole::Context
+                },
+                content: prompt.clone().into(),
+                label: (!label.is_public()).then_some(label),
+                evidence,
+                data: None,
+            });
+        }
+        parts
+    }
+
+    /// A durable event is replayed with its original signed bytes. A new
+    /// claim after expiry has a different history length and event ID.
+    async fn verb(&self, name: &str, args: serde_json::Value, id: Id) -> Result<bool> {
+        let mut client = self.engine.client.clone();
+        let reply = if let Some((_, verb, stored)) = client.journaled(id)? {
+            if verb != name || stored != args {
+                return Err("Inconsistent request event".into());
+            }
+            client.replay(id).await?
+        } else {
+            client
+                .call_pinned(&self.address(name)?, args, id, self.plan)
+                .await?
+                .json
+        };
+        match reply["status"].as_str() {
+            Some("committed") => Ok(true),
+            Some("refused") => Ok(false),
+            _ => Err("The request event has no definitive receipt".into()),
+        }
+    }
+
+    fn lease_args(&self, row: &Request) -> serde_json::Value {
+        json!({"requestId": row.id, "leaseMs": self.queue.lease_ms})
+    }
+
+    /// Only a refusal advances the attempt. After a disconnect the journal
+    /// takes us back to the first attempt without a definitive refusal.
+    async fn claim(&self, row: &Request, attempt: &mut usize) -> Result<bool> {
+        let base = format!(
+            "claim:{}:{}:{}",
+            self.key(row),
+            self.engine.signer,
+            row.claims
+        );
+        loop {
+            let event = if *attempt == 0 {
+                base.clone()
+            } else {
+                format!("{base}:{attempt}")
+            };
+            let id = Digest::of(event.as_bytes()).to_bytes();
+            if row.status == "claimed" && self.engine.client.journaled_refusal(id)? {
+                *attempt += 1;
+                continue;
+            }
+            return self.verb("claim", self.lease_args(row), id).await;
+        }
+    }
+
+    /// Waits for capacity before claiming, and rechecks the projection
+    /// whenever an update wins the race with admission.
+    async fn bounded(&self, updates: Updates) -> Result<()> {
+        let bounds = {
+            let current = updates.borrow();
+            let Some(row) = current.as_ref() else {
+                return Ok(());
+            };
+            if !compatible(row, self.queue.profile.as_str()) {
+                return Ok(());
+            }
+            row.task.as_ref().map(|task| {
+                // RULING-PENDING(IDENT-26) Without a declared ceiling, claims
+                // carry the request bound and each output binds its conversation.
+                let ceiling = narrow(&self.ceiling, task.ceiling.as_ref());
+                let queue_bound = if unbounded(row) {
+                    row.response.clone()
+                } else {
+                    ceiling.clone()
+                };
+                (ceiling, queue_bound)
+            })
+        };
+        let Some((ceiling, queue_bound)) = bounds else {
+            return self.follow(updates).await;
+        };
+        let mut engine = self
+            .queue
+            .fabric
+            .connect(
+                &queue_bound,
+                &format!(
+                    "requests:{}:{}:{:?}",
+                    self.engine.target, self.engine.issuer, queue_bound
+                ),
+            )
+            .await?;
+        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
+            return Err("Request identity changed".into());
+        }
+        engine.target = self.engine.target.clone();
+        let mut grant = self.grant.clone();
+        grant.inline_profiles = true;
+        Self {
+            permits: self.permits.clone(),
+            engine,
+            plan: self.plan,
+            ceiling,
+            queue: self.queue.clone(),
+            service: self.service.clone(),
+            grant,
+        }
+        .follow(updates)
+        .await
+    }
+
+    async fn follow(&self, mut updates: Updates) -> Result<()> {
+        let mut permit = None;
+        let mut history = 0;
+        let mut attempt = 0;
+        loop {
+            let Some(row) = updates.borrow_and_update().clone() else {
+                return Ok(());
+            };
+            if !compatible(&row, self.queue.profile.as_str())
+                || self.service.profile(&self.queue.profile).is_none()
+            {
+                return Ok(());
+            }
+            let key = self.key(&row);
+            let session = self.service.session_of_key(&key).map_err(problem)?;
+            let active = session.as_ref().and_then(|s| self.service.active_lease(s));
+            let ours = row.status == "claimed"
+                && row.ours
+                && row.until > client::now()
+                && active
+                    .as_ref()
+                    .is_none_or(|lease| lease.claims == row.claims);
+            if !ours && let Some(session) = session {
+                self.service
+                    .supersede_stored(&session)
+                    .await
+                    .map_err(problem)?;
+                return Ok(());
+            }
+            let takeover = row.until.div_ceil(1000).saturating_mul(1000);
+            if !ours && row.status == "claimed" && takeover > client::now() {
+                permit = None;
+                tokio::select! {
+                    () = SystemClock.at(Timestamp(takeover)) => (),
+                    changed = updates.changed() => if changed.is_err() { return Ok(()); },
+                }
+                continue;
+            }
+            if !matches!(row.status.as_str(), "pending" | "claimed") {
+                return Ok(());
+            }
+            if active.is_none() && permit.is_none() {
+                tokio::select! {
+                    acquired = self.permits.clone().acquire_owned() => permit = Some(acquired?),
+                    changed = updates.changed() => if changed.is_err() { return Ok(()); },
+                }
+                continue;
+            }
+            if ours {
+                if !unbounded(&row) && !can_write(&self.ceiling.0, &row.response.0) {
+                    return Err("Request read bound exceeds the response label".into());
+                }
+                let lease = if let Some(active) = active {
+                    if !active.signal.renew(Timestamp(row.until)) {
+                        return Ok(());
+                    }
+                    active
+                } else {
+                    Arc::new(Lease {
+                        claims: row.claims,
+                        signal: Canceled::leased(Arc::new(SystemClock), Timestamp(row.until)),
+                        _permit: permit.take().expect("run admitted"),
+                    })
+                };
+                return tokio::select! {
+                    biased;
+                    result = Self::maintain(&row, &mut updates, &lease.signal, self.queue.lease_ms,
+                        || async { self.verb("renew", self.lease_args(&row), client::random()?).await }) => result,
+                    result = self.run(&row, lease.clone()) => result,
+                };
+            }
+            if history != row.claims {
+                history = row.claims;
+                attempt = 0;
+            }
+            if !self.claim(&row, &mut attempt).await? {
+                permit = None;
+                if row.status == "claimed" {
+                    // The handler's clock advances in whole seconds. A
+                    // refusal before expiry produces no projection delta.
+                    let delay = Duration::from_secs(1 << attempt.min(5));
+                    tokio::select! {
+                        biased;
+                        changed = updates.changed() => if changed.is_err() { return Ok(()); },
+                        () = tokio::time::sleep(delay) => attempt += 1,
+                    }
+                    continue;
+                }
+                eprintln!("cf-harness: the engine refused a claim.");
+            }
+            // Only the committed claimant and deadline authorize the run.
+            if updates.changed().await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Neither a stuck renewal nor a stuck model request extends a lease.
+    /// Only the projected, committed deadline can advance the signal.
+    async fn maintain<F: Future<Output = Result<bool>>>(
+        row: &Request,
+        updates: &mut Updates,
+        signal: &Canceled,
+        lease: u64,
+        renew_lease: impl Fn() -> F,
+    ) -> Result<()> {
+        let mut until = row.until;
+        loop {
+            // A renewal in the original second cannot advance leaseUntil.
+            let renew_at = until.saturating_sub((lease / 2).min(lease - 1000));
+            let renew = async {
+                SystemClock.at(Timestamp(renew_at)).await;
+                renew_lease().await
+            };
+            tokio::pin!(renew);
+            let mut committed = false;
+            let next = loop {
+                // A projection and its receipt can arrive in either order.
+                // Losing the row stops the run even while a verb is blocked.
+                let Some(current) = updates
+                    .borrow_and_update()
+                    .clone()
+                    .filter(|r| r.ours && r.status == "claimed" && r.claims == row.claims)
+                else {
+                    signal.supersede();
+                    return Ok(());
+                };
+                if committed && current.until > until {
+                    break current.until;
+                }
+                tokio::select! {
+                    biased;
+                    () = SystemClock.at(Timestamp(until)) => {
+                        signal.supersede();
+                        return Ok(());
+                    }
+                    changed = updates.changed() => if changed.is_err() { return Ok(()); },
+                    accepted = &mut renew, if !committed => {
+                        if !accepted? {
+                            signal.supersede();
+                            return Ok(());
+                        }
+                        committed = true;
+                    }
+                }
+            };
+            if !signal.renew(Timestamp(next)) {
+                return Ok(());
+            }
+            until = next;
+        }
+    }
+
+    fn choice(&self, row: &Request) -> Result<ProfileChoice> {
+        use harness_records::{LoopTool, ProfileOwed};
+        let Some(task) = &row.task else {
+            return Ok(ProfileChoice::Name(self.queue.profile.clone()));
+        };
+        if task.parts.is_empty() {
+            return Err("Missing prompt parts".into());
+        }
+        if (unbounded(row) && !can_write(&row.response.0, &self.ceiling.0))
+            || task
+                .parts
+                .iter()
+                .any(|(_, label)| !can_write(&label.0, &self.ceiling.0))
+        {
+            return Err("Prompt exceeds requested ceiling".into());
+        }
+        let mut profile = self
+            .service
+            .profile(&self.queue.profile)
+            .ok_or("Missing profile")?
+            .clone();
+        profile.ceiling = self.ceiling.clone();
+        if !task.tools.is_empty() {
+            let offered = |name: &str| {
+                profile
+                    .providers
+                    .iter()
+                    .any(|p| p.tools.iter().any(|t| t.as_str() == name))
+                    || profile.loop_tools.iter().any(|t| t.name() == name)
+                    || profile.model.native_tools.iter().any(|t| t == name)
+            };
+            if !task.tools.iter().all(|t| offered(t)) {
+                return Err("Unavailable request tool".into());
+            }
+            for provider in &mut profile.providers {
+                provider
+                    .tools
+                    .retain(|t| task.tools.iter().any(|n| n == t.as_str()))
+            }
+            profile.providers.retain(|p| !p.tools.is_empty());
+            profile
+                .model
+                .native_tools
+                .retain(|t| task.tools.contains(t));
+            profile.loop_tools.retain(|t| {
+                matches!(t, LoopTool::Finish) || task.tools.iter().any(|n| n == t.name())
+            });
+        }
+        profile
+            .loop_tools
+            .retain(|t| !matches!(t, LoopTool::ReportProgress | LoopTool::SubmitResult));
+        profile.loop_tools.push(LoopTool::SubmitResult);
+        if row.progress {
+            profile.loop_tools.push(LoopTool::ReportProgress)
+        }
+        profile
+            .owes
+            .retain(|o| !matches!(o, ProfileOwed::Result { .. }));
+        profile.owes.push(ProfileOwed::Result {
+            schema: task.schema.clone(),
+        });
+        if !task.inputs.is_object() {
+            return Err("Invalid request inputs".into());
+        }
+        Ok(ProfileChoice::Inline(Box::new(profile)))
+    }
+
+    fn inputs(
+        &self,
+        row: &Request,
+    ) -> Result<std::collections::BTreeMap<String, harness_records::Referent>> {
+        let mut inputs = std::collections::BTreeMap::new();
+        let Some(task) = &row.task else {
+            return Ok(inputs);
+        };
+        for (name, value) in task.inputs.as_object().ok_or("Invalid request inputs")? {
+            inputs.insert(
+                name.clone(),
+                input_handle(&self.engine.target, value, &row.response)?,
+            );
+        }
+        Ok(inputs)
+    }
+
+    async fn run(&self, row: &Request, lease: Arc<Lease>) -> Result<()> {
+        let profile = match self.choice(row) {
+            Ok(profile) => profile,
+            Err(_) if row.task.is_some() => return self.record(row, String::new(), None).await,
+            Err(e) => return Err(e),
+        };
+        let prompt = match &profile {
+            ProfileChoice::Name(name) => self
+                .service
+                .profile(name)
+                .and_then(|p| p.prompt_confidentiality.clone()),
+            ProfileChoice::Inline(profile) => profile.prompt_confidentiality.clone(),
+        };
+        let Ok(inputs) = self.inputs(row) else {
+            return self.record(row, String::new(), None).await;
+        };
+        let caller = if inputs.is_empty() {
+            None
+        } else {
+            let bindings = inputs
+                .iter()
+                .map(|(n, r)| (n, r.request_digest()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            Some(harness_records::CallerRecord::try_from(
+                harness_records::RawJson::encode(&bindings)?,
+            )?)
+        };
+        let session = self
+            .service
+            .open_session(
+                &self.grant,
+                SessionOpenParams {
+                    prompt_confidentiality: None,
+                    profile,
+                    child_profiles: Default::default(),
+                    idempotency_key: Some(self.key(row)),
+                    credential_owner: None,
+                    attribution: None,
+                    caller,
+                },
+            )
+            .await
+            .map_err(problem)?;
+        let state = self.service.state(&session).map_err(problem)?;
+        // Replaying a closed session bypasses provider restoration. Its
+        // output still belongs to the ceiling recorded when it ran.
+        if state.ceiling != self.ceiling {
+            return Err("The request profile's ceiling changed".into());
+        }
+        if state.status == SessionStatus::Failed {
+            return Err("Cannot recover the request log".into());
+        }
+        let (mut durable, mut listening) = self.service.followed(&session).map_err(problem)?;
+        if state.status == SessionStatus::Open
+            && !state.run.as_ref().is_some_and(|run| {
+                matches!(
+                    run.status,
+                    RunStatus::Completed | RunStatus::Cancelled | RunStatus::Failed
+                )
+            })
+        {
+            let mut parts = self.parts(row);
+            if !inputs.is_empty() {
+                let mut handles = std::collections::BTreeMap::new();
+                for (name, referent) in inputs {
+                    let handle = self
+                        .service
+                        .request_handle(&session, &name, referent)
+                        .map_err(|_| "Cannot bind request input")?;
+                    handles.insert(name, handle);
+                }
+                parts.push(PromptPart {
+                    role: PromptRole::Context,
+                    content: serde_json::to_string(&handles)?.into(),
+                    label: Some(row.response.clone()),
+                    evidence: None,
+                    data: None,
+                });
+            }
+            self.service
+                .start_with(
+                    &self.grant,
+                    TurnStartParams {
+                        prompt_confidentiality: prompt,
+                        session: session.clone(),
+                        parts,
+                        idempotency_key: Some(self.key(row)),
+                    },
+                    Some(lease.clone()),
+                )
+                .await
+                .map_err(problem)?;
+        }
+        let progress = async {
+            if row.progress {
+                self.progress(row, &session, &mut listening.notices).await;
+            }
+            std::future::pending::<()>().await
+        };
+        let (text, conversation) = tokio::select! {
+            result = self.result(&session, &mut durable,row.task.is_some()) => result?,
+            () = progress => unreachable!(),
+        };
+        self.service.close(&session).await.map_err(problem)?;
+        // Empty text is outside every JSON result schema. This distinguishes
+        // a failed typed run from a successful JSON string, including "".
+        if let Some(result) = text.or_else(|| row.task.is_some().then(String::new))
+            && !lease.signal.is_canceled()
+        {
+            self.record(row, result, conversation).await?;
+        }
+        Ok(())
+    }
+
+    async fn output(
+        &self,
+        row: &Request,
+        conversation: Option<Label>,
+        name: &str,
+        args: serde_json::Value,
+        id: Id,
+    ) -> Result<bool> {
+        if !unbounded(row) {
+            return self.verb(name, args, id).await;
+        }
+        let bound = output_bound(
+            &row.response,
+            conversation.as_ref().unwrap_or(&self.ceiling),
+        );
+        if bound == row.response {
+            return self.verb(name, args, id).await;
+        }
+        let mut engine = self
+            .queue
+            .fabric
+            .connect(
+                &bound,
+                &format!(
+                    "output:{}:{}:{bound:?}",
+                    self.engine.target, self.engine.issuer
+                ),
+            )
+            .await?;
+        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
+            return Err("Request identity changed".into());
+        }
+        engine.target = self.engine.target.clone();
+        Self {
+            permits: self.permits.clone(),
+            engine,
+            plan: self.plan,
+            ceiling: bound,
+            queue: self.queue.clone(),
+            service: self.service.clone(),
+            grant: self.grant.clone(),
+        }
+        .verb(name, args, id)
+        .await
+    }
+
+    async fn record(
+        &self,
+        row: &Request,
+        result: String,
+        conversation: Option<Label>,
+    ) -> Result<()> {
+        // The engine deduplicates events under the requester. Keep a
+        // replay stable, but never reuse a displaced claimant's receipt.
+        let event = Digest::of(format!("recordResult:{}:{}", self.key(row), row.claims).as_bytes());
+        if !self
+            .output(
+                row,
+                conversation,
+                "recordResult",
+                json!({"requestId": row.id, "result": result}),
+                event.to_bytes(),
+            )
+            .await?
+        {
+            return Err("The engine refused the request result".into());
+        }
+        Ok(())
+    }
+
+    /// A terminal event survives a crash before the result's receipt.
+    async fn result(
+        &self,
+        session: &SessionId,
+        durable: &mut watch::Receiver<u64>,
+        typed: bool,
+    ) -> Result<(Option<String>, Option<Label>)> {
+        let mut from = 0;
+        loop {
+            let end = *durable.borrow_and_update();
+            while from < end {
+                let page = self
+                    .service
+                    .page(session, from, PAGE.min(end - from))
+                    .map_err(problem)?;
+                if page.is_empty() {
+                    return Err("Missing request events".into());
+                }
+                from += page.len() as u64;
+                for event in page {
+                    match event.body {
+                        EventBody::RunCompleted(ended) => {
+                            if let Some(answer) =
+                                completed(ended.report.outcome, event.labels, typed)
+                            {
+                                return Ok(answer);
+                            }
+                        }
+                        EventBody::RunFailed(_) | EventBody::RunCancelled(_) => {
+                            return Ok((None, event.labels.map(|l| l.conversation)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            durable.changed().await?;
+        }
+    }
+
+    /// Only report_progress supplies a progress message. Provider notices
+    /// on this same follow belong to a different audience.
+    async fn progress(
+        &self,
+        row: &Request,
+        session: &SessionId,
+        notices: &mut tokio::sync::mpsc::Receiver<harness_records::Notice>,
+    ) {
+        let mut call = None;
+        let mut latest = None;
+        let mut next = tokio::time::Instant::now();
+        loop {
+            tokio::select! {
+                biased;
+                notice = notices.recv() => match notice.map(|n| n.body) {
+                    Some(NoticeBody::ToolCallStarted {call: id, tool, ..}) if tool == "report_progress" => call = Some(id),
+                    Some(NoticeBody::ToolProgress {call: id, message}) if Some(&id) == call.as_ref() => latest = Some(message),
+                    None => return,
+                    _ => {}
+                },
+                () = tokio::time::sleep_until(next), if latest.is_some() => {
+                    let args = json!({"requestId":row.id, "message":latest.take()});
+                    if let Ok(id) = client::random() {
+                        let verb=if row.task.is_some(){"recordProgress"}else{"reportProgress"};
+                        let conversation=self.service.request_conversation(session);
+                        let _ = self.output(row,conversation,verb,args,id).await;
+                    }
+                    next = tokio::time::Instant::now() + Duration::from_millis(self.queue.progress_ms);
+                }
+            }
+        }
+    }
+
+    /// Home carries only a queue locator. Verify the signed deployment's
+    /// stock plan before interpreting prompt labels from the source space.
+    async fn announced(&self, space: String, queue: Id, id: Id) -> Result<()> {
+        let target = Address::new(
+            self.engine.target.authority().clone(),
+            Some(space),
+            Some(client::Entity::Row(queue)),
+            vec![],
+        )?;
+        let mut engine = self
+            .queue
+            .fabric
+            .connect(
+                &self.ceiling,
+                &format!("requests:{target}:{}:{id:?}", self.engine.issuer),
+            )
+            .await?;
+        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
+            return Err("Request identity changed".into());
+        }
+        let plan = engine.client.describe_labeled(&target).await?.plan_hash.0;
+        if engine.client.system_lineage("harness_requests_plan") != Some(plan) {
+            return Err("Unrecognized request queue".into());
+        }
+        engine.target = target;
+        Self {
+            permits: self.permits.clone(),
+            engine,
+            plan,
+            ceiling: self.ceiling.clone(),
+            queue: self.queue.clone(),
+            service: self.service.clone(),
+            grant: self.grant.clone(),
+        }
+        .watch(Some(id))
+        .await
+    }
+
+    async fn home(&self) -> Result<()> {
+        let client = &self.engine.client;
+        let address = client::at(
+            &Address::new(
+                self.engine.target.authority().clone(),
+                Some(self.engine.issuer.to_string()),
+                None,
+                vec![],
+            )?,
+            client::Entity::Root,
+            vec!["agentNotices".into()],
+        )?;
+        let mut stream = client
+            .follow_handle(
+                &address,
+                Read {
+                    count: Some(client.limits.window),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        // Home projects a single array. Reconcile by request, keeping
+        // existing followers alive when another notice arrives or settles.
+        let mut watching = HashMap::new();
+        let mut active = FuturesUnordered::new();
+        loop {
+            let delivery = tokio::select! {
+                Some(_) = active.next(), if !active.is_empty() => continue,
+                delivery = stream.next() => delivery?,
+            };
+            for edit in delivery.changes.into_values().flatten() {
+                let rows = match edit {
+                    TypedEdit::Remove(_) => vec![],
+                    TypedEdit::Update(update) if update.support.is_none() => {
+                        let Some(Value::Array(rows)) = update
+                            .fields
+                            .into_iter()
+                            .find(|field| field.field_name.as_deref() == Some("agentNotices"))
+                            .and_then(|field| field.value)
+                        else {
+                            continue;
+                        };
+                        rows
+                    }
+                    _ => continue,
+                };
+                let mut seen = HashSet::new();
+                for value in rows.into_iter().flatten() {
+                    let Value::Record(record) = value else {
+                        continue;
+                    };
+                    let (Some(Value::Text(queue)), Some(Value::Text(id)), Some(Value::Text(space))) =
+                        (record.get(&0), record.get(&1), record.get(&2))
+                    else {
+                        continue;
+                    };
+                    let (Ok(queue), Ok(id)) = (client::fixed(queue), client::fixed(id)) else {
+                        continue;
+                    };
+                    let key = (space.clone(), queue, id);
+                    seen.insert(key.clone());
+                    watching.entry(key).or_insert_with(|| {
+                        let space = space.clone();
+                        let (future, stop) =
+                            futures_util::future::abortable(notice_loop(move || {
+                                self.announced(space.clone(), queue, id)
+                            }));
+                        active.push(future);
+                        stop
+                    });
+                }
+                watching.retain(|key, stop| {
+                    if seen.contains(key) {
+                        return true;
+                    }
+                    stop.abort();
+                    false
+                });
+            }
+        }
+    }
+
+    async fn watch(&self, only: Option<Id>) -> Result<()> {
+        let address = self.address("requests")?;
+        let client = &self.engine.client;
+        let count = client.limits.window;
+        let open = |after| {
+            client.follow_handle(
+                &address,
+                Read {
+                    count: Some(count),
+                    after,
+                    ..Default::default()
+                },
+            )
+        };
+        let read = |after, stream: Option<client::FollowHandle>| async move {
+            let mut stream = match stream {
+                Some(stream) => stream,
+                None => open(after).await?,
+            };
+            let delivery = stream.next().await?;
+            Ok::<_, client::ClientError>((stream, delivery))
+        };
+        let mut pages = FuturesUnordered::new();
+        pages.push(read(None, None));
+        let mut cursors = HashSet::new();
+        let mut rows = Rows::default();
+        let mut followers = FuturesUnordered::new();
+        loop {
+            let page = tokio::select! {
+                Some(id) = followers.next(), if !followers.is_empty() => {
+                    rows.finished(&id);
+                    continue;
+                }
+                Some(page) = pages.next() => page,
+                else => return Err("Request subscription ended".into()),
+            };
+            let (stream, delivery) = page?;
+            pages.push(read(None, Some(stream)));
+            for edit in delivery.changes.into_values().flatten() {
+                match edit {
+                    // Requests append in admission order. Keep earlier pages
+                    // live for lease changes while following new requests.
+                    TypedEdit::Place { id, at }
+                        if at.checked_add(1) == Some(count) && cursors.insert(id) =>
+                    {
+                        pages.push(read(Some(id), None));
+                    }
+                    TypedEdit::Remove(id) => {
+                        rows.remove(&id);
+                    }
+                    TypedEdit::Update(update)
+                        if update.support.is_none() && only.is_none_or(|id| update.id == id) =>
+                    {
+                        let Some(row) = update
+                            .fields
+                            .iter()
+                            .find_map(|f| {
+                                request(f, self.engine.issuer.as_str(), &self.engine.signer)
+                            })
+                            .filter(|r| client::fixed::<32>(&r.id).ok() == Some(update.id))
+                        else {
+                            rows.remove(&update.id);
+                            continue;
+                        };
+                        let in_flight = row.status == "completed"
+                            && self
+                                .service
+                                .request_in_flight(&self.key(&row))
+                                .map_err(problem)?;
+                        let id = update.id;
+                        if let Some(rx) = rows.update(id, row, in_flight) {
+                            followers.push(async move {
+                                if let Err(error) = self.bounded(rx).await {
+                                    eprintln!("cf-harness: request failed: {error}");
+                                }
+                                id
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn problem(error: ProtocolError) -> String {
+    error.message
+}
+
+/// Validates the profile tree before claiming work. A Fabric provider
+/// must use the same person's delegation, even if its target differs.
+fn validate(service: &Service, queue: &Queue) -> std::result::Result<(), String> {
+    let mut seen = HashSet::new();
+    let mut profiles = vec![&queue.profile];
+    while let Some(name) = profiles.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        let profile = service.profile(name).ok_or("Unknown request profile.")?;
+        for entry in &profile.providers {
+            if let ProviderSource::BuiltIn { provider, settings } = &entry.source
+                && provider == "fabric"
+                && !queue.fabric.same_authority(settings)
+            {
+                return Err("The request profile uses another Fabric delegation.".into());
+            }
+        }
+        profiles.extend(&profile.child_profiles);
+    }
+    Ok(())
+}
+
+/// Keeps admission independent per person, including while reconnecting.
+async fn supervise(
+    service: Arc<Service>,
+    queue: Queue,
+    ceiling: Label,
+    grant: Grant,
+    identity: (String, String),
+) {
+    let journal = format!("requests:{}\n{}", identity.0, identity.1);
+    let permits = Arc::new(Semaphore::new(8));
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let started = tokio::time::Instant::now();
+        let attempt = async {
+            let discovery = if queue.home {
+                Label(commonfabric_core_kernel::Label {
+                    confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                        identity.1.clone(),
+                    )]],
+                    ..Default::default()
+                })
+            } else {
+                ceiling.clone()
+            };
+            let mut engine = queue.fabric.connect(&discovery, &journal).await?;
+            if engine.target.to_string() != identity.0 || engine.issuer.as_str() != identity.1 {
+                return Err("Request delegation changed person".into());
+            }
+            let plan = if queue.home {
+                [0; 32]
+            } else {
+                engine
+                    .client
+                    .describe_labeled(&engine.target)
+                    .await?
+                    .plan_hash
+                    .0
+            };
+            let worker = Worker {
+                permits: permits.clone(),
+                plan,
+                ceiling: ceiling.clone(),
+                engine,
+                service: service.clone(),
+                queue: queue.clone(),
+                grant: grant.clone(),
+            };
+            if queue.home {
+                worker.home().await
+            } else {
+                worker.watch(None).await
+            }
+        };
+        if let Err(error) = attempt.await {
+            if started.elapsed() >= Duration::from_secs(60) {
+                delay = Duration::from_secs(1);
+            }
+            eprintln!(
+                "cf-harness: request queue {} unavailable: {error}. Retrying in {}s.",
+                Digest::of(journal.as_bytes()),
+                delay.as_secs()
+            );
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// Validates all local settings before any queue can claim a request.
+pub(crate) fn serve(
+    service: &Arc<Service>,
+    config: &Configuration,
+) -> std::result::Result<(), String> {
+    if config.requests.is_empty() {
+        return Err("No request queues configured.".into());
+    }
+    let mut queues = Vec::new();
+    let mut subscriptions = HashSet::new();
+    for queue in &config.requests {
+        validate(service, queue)?;
+        if !(1001..=9_007_199_254_740_991).contains(&queue.lease_ms) {
+            return Err(
+                "A renewable request lease must exceed one second and fit an exact integer.".into(),
+            );
+        }
+        if queue.progress_ms == 0 {
+            return Err("A request progress interval must be positive.".into());
+        }
+        let profile = service
+            .profile(&queue.profile)
+            .ok_or("Unknown request profile.")?;
+        let identity = queue
+            .fabric
+            .request_queue(&profile.ceiling)
+            .map_err(|e| e.to_string())?;
+        if !subscriptions.insert(identity.clone()) {
+            return Err("Duplicate request queue for one person.".into());
+        }
+        queues.push(supervise(
+            service.clone(),
+            queue.clone(),
+            profile.ceiling.clone(),
+            Grant {
+                commands: config.surfaces.clone(),
+                any_owner: true,
+                ..Grant::default()
+            },
+            identity,
+        ));
+    }
+    for queue in queues {
+        service.spawn(queue);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_completed_run_keeps_its_label_without_report_fields() {
+        let conversation = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("reader".into())]],
+            ..Default::default()
+        });
+        for message in [None, Some("answer".to_string())] {
+            let outcome = RunOutcome::Completed {
+                result: None,
+                message: message.clone(),
+                ending: harness_records::Ending::Completed,
+            };
+            let labels = harness_records::EventLabels {
+                label_assumed: false,
+                event: None,
+                conversation: conversation.clone(),
+            };
+            let (text, bound) = completed(outcome, Some(labels), false).unwrap();
+            assert_eq!(text, message);
+            assert_eq!(
+                output_bound(&Label::default(), &bound.unwrap()),
+                conversation
+            );
+        }
+    }
+
+    fn claimed() -> Request {
+        Request {
+            id: "01".repeat(32),
+            prompt: "hello".into(),
+            label: Label::default(),
+            response: Label::default(),
+            claims: 1,
+            status: "claimed".into(),
+            ours: true,
+            until: client::now() + 30_000,
+            progress: false,
+            task: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_25_dropping_the_subscription_preserves_a_live_lease() {
+        let row = claimed();
+        let signal = Canceled::leased(Arc::new(SystemClock), Timestamp(row.until));
+        let (tx, mut rx) = watch::channel(Some(row.clone()));
+        drop(tx);
+        Worker::maintain(&row, &mut rx, &signal, 30_000, std::future::pending)
+            .await
+            .unwrap();
+        assert!(!signal.is_canceled());
+    }
+
+    #[tokio::test]
+    async fn run_27_explicit_removal_supersedes_the_lease() {
+        let row = claimed();
+        let signal = Canceled::leased(Arc::new(SystemClock), Timestamp(row.until));
+        let mut rows = Rows::default();
+        let mut rx = rows.update([1; 32], row.clone(), false).unwrap();
+        rows.remove(&[1; 32]);
+        Worker::maintain(&row, &mut rx, &signal, 30_000, std::future::pending)
+            .await
+            .unwrap();
+        assert!(signal.is_canceled());
+    }
+
+    #[test]
+    fn run_27_completed_history_needs_no_followers() {
+        let mut rows = Rows::default();
+        let mut row = claimed();
+        row.status = "completed".into();
+        assert!(rows.update([1; 32], row, false).is_none());
+        assert!(rows.0.is_empty());
+    }
+
+    #[test]
+    fn run_27_an_exited_follower_can_be_replaced() {
+        let mut rows = Rows::default();
+        drop(rows.update([1; 32], claimed(), false).unwrap());
+        let rx = rows
+            .update([1; 32], claimed(), false)
+            .expect("replacement follower");
+        assert!(rx.borrow().as_ref().unwrap().ours);
+        rows.finished(&[1; 32]);
+        assert_eq!(rows.0.len(), 1);
+        drop(rx);
+        rows.finished(&[1; 32]);
+        assert!(rows.0.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stock_tests {
+    use super::*;
+    use commonfabric_core_kernel::Atom;
+    fn fixture() -> TypedField {
+        let mut row = std::collections::BTreeMap::new();
+        for (i, s) in [
+            (3, "{}"),
+            (6, ""),
+            (8, "do"),
+            (14, "{}"),
+            (15, "pending"),
+            (16, "[]"),
+        ] {
+            row.insert(i, Value::Text(s.into()));
+        }
+        row.insert(1, Value::Array(vec![]));
+        row.insert(4, Value::Number(0.));
+        row.insert(7, Value::Bool(true));
+        row.insert(
+            9,
+            Value::Text(json!([["do", Label::default()]]).to_string()),
+        );
+        row.insert(10, Value::Text(json!(Label::default()).to_string()));
+        row.insert(11, Value::Text("01".repeat(32)));
+        row.insert(12, Value::Opaque(Text::from("Ada").index_key().to_vec()));
+        row.insert(13, Value::Text(String::new()));
+        let mut labels = vec![commonfabric_core_kernel::Label::default(); 1 + row.len()];
+        for id in [3, 6, 7, 9, 10, 11, 12, 14, 16] {
+            labels[1 + row.range(..id).count()]
+                .integrity
+                .push(IntegrityAtom::PolicyCertified {
+                    policy_id: "harness".into(),
+                    enforcer: None,
+                });
+        }
+        TypedField {
+            field_id: 0,
+            field_name: None,
+            value: Some(Value::Record(row)),
+            labels,
+            wrapped: false,
+            references: Default::default(),
+        }
+    }
+
+    #[test]
+    fn uncertified_prompt_and_options_never_reach_a_run() {
+        let mut field = fixture();
+        assert!(request(&field, "Ada", "worker").is_some());
+        for id in [9, 10, 6, 3, 7, 14, 16] {
+            let Some(Value::Record(row)) = &field.value else {
+                panic!()
+            };
+            let index = 1 + row.range(..id).count();
+            let stamp = std::mem::take(&mut field.labels[index].integrity);
+            assert!(request(&field, "Ada", "worker").is_none(), "{id}");
+            field.labels[index].integrity = stamp;
+        }
+    }
+    #[test]
+    fn private_prompt_cannot_target_public_response() {
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        let mut private = Label::default();
+        private.0.confidentiality = vec![vec![Atom::User("Ada".into())]];
+        row.insert(9, Value::Text(json!([["do", private]]).to_string()));
+        assert!(request(&field, "Ada", "worker").is_none());
+    }
+    #[test]
+    fn omitted_ceiling_is_valid() {
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        row.insert(10, Value::Text(String::new()));
+        assert!(request(&field, "Ada", "worker").is_some());
+    }
+
+    #[test]
+    fn invalid_inputs_settle_as_a_typed_failure() {
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        row.insert(3, Value::Text("{".into()));
+        let request = request(&field, "Ada", "worker").expect("claimable for error delivery");
+        assert!(!request.task.unwrap().inputs.is_object());
+    }
+
+    #[test]
+    fn ceiling_meet_is_independent_of_clause_order() {
+        let user = |name: &str| Atom::User(name.into());
+        let mut profile = Label::default();
+        profile.0.confidentiality = vec![vec![user("Ada")]];
+        let mut declared = Label::default();
+        declared.0.confidentiality = vec![vec![user("Ben"), user("Ada")]];
+        let mut expected = declared.clone();
+        expected.0.confidentiality[0].reverse();
+        assert_eq!(narrow(&profile, Some(&declared)), expected);
+        assert_eq!(narrow(&declared, Some(&expected)), expected);
+        assert_eq!(narrow(&profile, None), profile);
+        assert_eq!(narrow(&profile, Some(&Label::default())), Label::default());
+        assert_eq!(output_bound(&Label::default(), &profile), profile);
+        assert!(output_bound(&Label::default(), &Label::default()).is_public());
+    }
+
+    #[test]
+    fn a_different_profile_leaves_the_request_unclaimed() {
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        row.insert(6, Value::Text("reader".into()));
+        let row = request(&field, "Ada", "worker").unwrap();
+        assert!(!compatible(&row, "other"));
+        assert!(compatible(&row, "reader"));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_notice_does_not_cancel_a_healthy_space() {
+        let (failed, seen) = tokio::sync::oneshot::channel();
+        let mut failed = Some(failed);
+        let revoked = notice_loop(|| {
+            if let Some(tx) = failed.take() {
+                tx.send(()).unwrap();
+            }
+            std::future::ready(Err("revoked".into()))
+        });
+        tokio::select! {
+            biased;
+            _=revoked=>panic!("a revoked space stopped the follower"),
+            result=seen=>result.unwrap(),
+        }
+    }
+}

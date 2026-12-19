@@ -1,0 +1,129 @@
+{
+  "title": "Canceling a run during its child's model request cancels the child with it, and leaves no process",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-43"
+    ],
+    "does": "Today's harness holds its child profiles itself."
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-3"
+    ],
+    "requirements": [
+      "AGENT-18",
+      "AGENT-43"
+    ],
+    "tests": [
+      "T-AGENT-15"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "helper"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "helper": {
+        "base": "base",
+        "merge": {
+          "loop_tools": []
+        }
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Do it.",
+                  "profile": "helper"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Too late."
+          }
+        },
+        "hold": true
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Ask the helper."
+          }
+        ]
+      }
+    },
+    {
+      "await_request": {
+        "count": 2
+      }
+    },
+    {
+      "cancel": {}
+    },
+    {
+      "await_run_end": {}
+    },
+    {
+      "await_close": {
+        "step": 2
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "child-completed",
+            "where": [
+              {
+                "pointer": "/body/child/state",
+                "equals": "cancelled"
+              }
+            ]
+          },
+          {
+            "kind": "run-cancelled"
+          }
+        ],
+        "last": {
+          "kind": "run-cancelled"
+        }
+      }
+    },
+    {
+      "processes": {
+        "left": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,333 @@
+/** Drives the compiled row shell and its Wasm core in a fresh Chrome profile. */
+
+import { readBrowserDevice } from "./row-device.fixture.ts";
+import { expect } from "@std/expect";
+import { existsSync } from "@std/fs/exists";
+import { dirname, join } from "@std/path";
+
+import { didFromDigest } from "@commonfabric/lib-shell/row";
+
+import {
+  decodeServerMessage,
+  FrameReader,
+} from "@commonfabric/client/protocol";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { chrome, type Page } from "../../client/integration/browser.ts";
+import {
+  createSpace,
+  instantiate,
+} from "../../client/integration/directory.ts";
+import { RowDriver } from "../../client/src/driver/mod.ts";
+import { commitGesture } from "../../client/scripts/browser-transfers.ts";
+import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import { rowLocation } from "../src/row/mod.ts";
+import {
+  installBuild,
+  invite,
+  seedCounter,
+  withDirectory,
+} from "./row-shell-directory.ts";
+
+// Playwright's stable Chrome channel on headless Linux images.
+const unavailable = Deno.build.os === "linux" &&
+  !existsSync("/opt/google/chrome/chrome");
+
+describe("row-shell-browser", { ignore: unavailable }, () => {
+  it("joins with a linked device and renders committed clicks across a Chrome reload", async () => {
+    const owner = new SigningKey();
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const principal = new SigningKey(seed).did;
+    await chrome(async (page) => {
+      await withDirectory(
+        owner,
+        principal,
+        async (deployment) => {
+          const link = await invite(deployment, owner);
+          const address = link.searchParams.get("address")!.replace(
+            /~space$/,
+            "~root",
+          );
+          const root = rowLocation(link, { address, embed: false });
+          const { space, instance } = await seedCounter(
+            deployment,
+            owner,
+            address,
+          );
+          const errors: string[] = [];
+          page.on("pageerror", (e) => errors.push(e.message));
+          page.on("console", (msg) => {
+            if (msg.type() === "error") errors.push(msg.text());
+          });
+          const records: string[] = [];
+          let prompts = 0;
+          await page.exposeFunction("promptRoot", () => {
+            if (++prompts !== 1) throw new Error("Unexpected second prompt");
+            return seed.toHex();
+          });
+          await page.exposeFunction(
+            "recordLink",
+            (verb: string, statement: string) => {
+              expect(verb).toBe("record-delegation");
+              records.push(statement);
+            },
+          );
+          page.on("websocket", (socket) => {
+            socket.on("socketerror", (e) => errors.push(String(e)));
+          });
+          const shell = await page.goto(link.href);
+          expect(shell?.status()).toBe(200);
+          expect(shell?.headers()["content-security-policy"]).toBe(
+            "frame-src 'none'",
+          );
+          expect(
+            await page.evaluate(
+              () => [
+                document.body.dataset.fragmentCleared,
+                location.hash,
+                location.href,
+              ],
+            ),
+          )
+            .toEqual(["true", "", link.origin + "/join"]);
+          expect(prompts).toBe(0);
+          await page.getByRole("button", { name: "Join", exact: true }).click();
+          await page.getByText(/^(Joined|Invitation unavailable)$/).waitFor();
+          expect(await page.locator("pre").textContent(), errors.join("\n"))
+            .toBe("Joined");
+          expect(records).toHaveLength(1);
+          const delegation = decodeDelegation(
+            Uint8Array.fromBase64(records[0]),
+          );
+          expect(delegation.kind).toBe("represents");
+          expect(delegation.issuer).toBe(principal);
+          expect(delegation.delegate).not.toBe(principal);
+          const storage = () =>
+            page.evaluate(async () => ({
+              local: { ...localStorage },
+              session: { ...sessionStorage },
+              databases: await indexedDB.databases(),
+            }));
+          const saved = await storage();
+          const device = await page.evaluate(readBrowserDevice);
+          expect(new SigningKey(Uint8Array.fromHex(device.deviceSeed)).did)
+            .toBe(delegation.delegate);
+          expect(Object.keys(saved.local)).toEqual([]);
+          expect(saved.session).toEqual({});
+          expect(saved.databases.map((d) => d.name)).toContain("cf.row");
+          expect(device).toEqual({
+            principal,
+            deviceSeed: device.deviceSeed,
+            chain: records,
+          });
+          for (
+            const secret of [seed.toHex(), seed.toBase64(), link.hash.slice(1)]
+          ) {
+            expect(JSON.stringify(saved)).not.toContain(secret);
+          }
+          seed.fill(0);
+
+          const counter = (count: number) =>
+            page.getByRole("button", { name: String(count), exact: true });
+          return {
+            space,
+            visit: async () => {
+              const firsts: {
+                principal: string;
+                space: string;
+                instance: string;
+                position: bigint;
+              }[] = [];
+              page.on("websocket", (socket) => {
+                socket.on("framereceived", ({ payload }) => {
+                  if (typeof payload === "string") return;
+                  const msg = decodeServerMessage(new Uint8Array(payload));
+                  if (msg.kind !== "first") return;
+                  const ids = new FrameReader(msg.identifiers, "payload");
+                  ids.identifier(); // Session ID changes across reload.
+                  firsts.push({
+                    principal: ids.text(),
+                    space: ids.identifier(),
+                    instance: ids.identifier(),
+                    position: msg.positions.space,
+                  });
+                });
+              });
+              const [socket] = await Promise.all([
+                page.waitForEvent("websocket"),
+                page.goto(root.href),
+              ]);
+              await counter(1).waitFor();
+
+              expect(firsts).toHaveLength(1);
+              expect(firsts[0]).toMatchObject({ principal, space, instance });
+              const tab = await page.evaluate(() => history.state.cfTab);
+              expect(tab).toBeTruthy();
+              for (const count of [1, 2, 3]) {
+                await commitGesture(socket, () => counter(count).click());
+                await counter(count + 1).waitFor();
+              }
+              await page.reload();
+              await counter(4).waitFor();
+              expect(firsts).toEqual([
+                firsts[0],
+                {
+                  principal,
+                  space,
+                  instance,
+                  position: firsts[0].position + 3n,
+                },
+              ]);
+              expect(await page.evaluate(() => history.state.cfTab)).toBe(tab);
+              expect(await storage()).toEqual(saved);
+              expect(prompts).toBe(1);
+              await page.close();
+              expect(errors).toEqual([]);
+            },
+          };
+        },
+        installBuild("../shell/test/row-shell-page.ts"),
+      );
+    }, ["--disable-updater-scheduler"]);
+  });
+});
+
+/** Saves source and opens a new instance in a fresh space or beside the installed root. */
+async function exerciseInstance(
+  source: URL,
+  visit: (page: Page) => Promise<void>,
+  standalone = false,
+) {
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  const owner = new SigningKey(seed);
+  await withDirectory(
+    owner,
+    owner.did,
+    async ({ url, identity, space: installed }, _, dir) => {
+      const space = standalone
+        ? (await createSpace(url, identity, owner)).space
+        : installed;
+      const key = join(dirname(dir), "owner.key");
+      await Deno.writeFile(key, seed, { mode: 0o600 });
+      const driver = await RowDriver.connectDirectory(
+        url,
+        owner,
+        identity,
+        space,
+      );
+      try {
+        const entry = "main.tsx";
+        const { result } = await driver.save(
+          {
+            entry,
+            modules: new Map([[entry, await Deno.readFile(source)]]),
+          },
+          "init",
+          undefined,
+          {
+            condition: { kind: "first" },
+            clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+          },
+        );
+        if (
+          result.kind !== "accepted" || result.outcome.kind !== "committed"
+        ) throw new Error("Save failed");
+        const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
+        const instance = await instantiate(driver, lineage, false);
+        const base = new URL(url);
+        const did = didFromDigest(Uint8Array.fromHex(space));
+        const route = rowLocation(base, {
+          address: `cf://${base.host}/${did}/cfrow1:${instance}`,
+          embed: false,
+        });
+        await chrome(async (page) => {
+          const closed: number[] = [];
+          let admitted = false;
+          page.on("websocket", (socket) => {
+            socket.on("framereceived", ({ payload }) => {
+              if (typeof payload === "string") return;
+              const message = decodeServerMessage(new Uint8Array(payload));
+              if (message.kind === "presence" && message.admitted) {
+                admitted = true;
+              }
+              if (message.kind === "editorClosed") closed.push(message.subId);
+            });
+          });
+          await page.goto(route.href);
+          await page.getByLabel("Identity key file").setInputFiles(key);
+          await visit(page);
+          expect(closed).toEqual([]);
+          if (await page.locator("cf-code-editor").count()) {
+            expect(admitted).toBe(true);
+          }
+        });
+      } finally {
+        await driver.close();
+      }
+    },
+    installBuild("../shell/src/row/start.ts"),
+    false,
+    {},
+    "commonfabric-row-server",
+    // The shell also creates the owner's personal space at sign-in.
+    standalone ? 3 : 2,
+  );
+}
+
+describe("directory instances", { ignore: unavailable }, () => {
+  for (const standalone of [true, false]) {
+    const location = standalone
+      ? "a fresh space"
+      : "a space with an installed root";
+    it(`persists edits to a note instantiated in ${location}`, async () => {
+      await exerciseInstance(
+        new URL("../../../patterns/system/notes/note.tsx", import.meta.url),
+        async (page) => {
+          const editor = page.locator(
+            "cf-code-editor[data-version] textarea:not([readonly])",
+          );
+          await editor.waitFor();
+          const peer = await page.context().newPage();
+          await peer.goto(page.url());
+          await peer.locator(
+            'cf-code-editor[data-version="0"] textarea:not([readonly])',
+          ).waitFor();
+          await editor.pressSequentially("Milk");
+          const confirmed = page.locator(
+            'cf-code-editor[data-pending=false]:not([data-version="0"]) textarea',
+          );
+          await confirmed.waitFor();
+          const version = await page.locator("cf-code-editor").getAttribute(
+            "data-version",
+          );
+          const remote = peer.locator(
+            `cf-code-editor[data-version="${version}"] textarea`,
+          );
+          await remote.waitFor();
+          expect(await remote.inputValue()).toBe("Milk");
+          await peer.close();
+          await page.reload();
+          await editor.waitFor();
+          expect(await editor.inputValue()).toBe("Milk");
+        },
+        standalone,
+      );
+    });
+  }
+  it("renders the local draft and commits it with Add item", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.locator("cf-input input").pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await page.getByRole("button", { name: "Add item" }).click();
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        await page.locator('span:text-is("Milk")').waitFor({ state: "hidden" });
+        expect(await page.locator("cf-input input").inputValue()).toBe("");
+        await page.reload();
+        await item.waitFor();
+      },
+    );
+  });
+});

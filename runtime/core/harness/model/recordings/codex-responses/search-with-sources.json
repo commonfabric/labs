@@ -1,0 +1,157 @@
+{
+  "about": "A search the service ran: the request offers the service's own search, and the response holds the search and a message that cites what it found.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/codex-native-search.test.ts, `searchOutput` sent as the test's `sse` helper sends it",
+  "format": "codex-responses",
+  "entry": {
+    "models": {
+      "gpt-5.4": {
+        "native_tools": {
+          "web_search": {
+            "destination": {
+              "confidentiality": [],
+              "integrity": []
+            },
+            "tool": {
+              "external_web_access": true,
+              "type": "web_search"
+            }
+          }
+        }
+      }
+    }
+  },
+  "request": {
+    "session": "run-search",
+    "model": {
+      "gateway": "main",
+      "model": "gpt-5.4",
+      "native_tools": [
+        "web_search"
+      ]
+    },
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Find a public source."
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/backend-api/codex/responses",
+  "sent": {
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "input": [
+      {
+        "content": [
+          {
+            "text": "Find a public source.",
+            "type": "input_text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "instructions": "You are a helpful assistant.",
+    "model": "gpt-5.4",
+    "parallel_tool_calls": true,
+    "prompt_cache_key": "run-search",
+    "reasoning": {
+      "summary": "auto"
+    },
+    "store": false,
+    "stream": true,
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "external_web_access": true,
+        "type": "web_search"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "item": {
+          "encrypted_content": "synthetic-reasoning",
+          "id": "rs_one",
+          "type": "reasoning"
+        },
+        "type": "response.output_item.done"
+      },
+      {
+        "item": {
+          "action": {
+            "query": "synthetic public source",
+            "type": "search"
+          },
+          "id": "ws_one",
+          "status": "completed",
+          "type": "web_search_call"
+        },
+        "type": "response.output_item.done"
+      },
+      {
+        "item": {
+          "content": [
+            {
+              "annotations": [
+                {
+                  "end_index": 16,
+                  "start_index": 0,
+                  "title": "Example source",
+                  "type": "url_citation",
+                  "url": "https://example.test/source"
+                }
+              ],
+              "text": "A sourced answer.",
+              "type": "output_text"
+            }
+          ],
+          "id": "msg_one",
+          "role": "assistant",
+          "status": "completed",
+          "type": "message"
+        },
+        "type": "response.output_item.done"
+      },
+      {
+        "response": {
+          "output": [],
+          "status": "completed"
+        },
+        "type": "response.completed"
+      }
+    ]
+  },
+  "expect": {
+    "text": "A sourced answer.",
+    "native_evidence": {
+      "search_calls": [
+        {
+          "action": {
+            "query": "synthetic public source",
+            "type": "search"
+          },
+          "id": "ws_one",
+          "status": "completed",
+          "type": "web_search_call"
+        }
+      ],
+      "sources": [
+        {
+          "title": "Example source",
+          "url": "https://example.test/source"
+        }
+      ]
+    },
+    "continuation": true
+  }
+}

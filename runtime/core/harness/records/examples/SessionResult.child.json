@@ -1,0 +1,41 @@
+{
+  "session": {
+    "session": "ses_91c2",
+    "status": "closed",
+    "opened": 1797238825800,
+    "profile": "research",
+    "ceiling": {
+      "confidentiality": [],
+      "integrity": []
+    },
+    "mode": "enforce-explicit",
+    "reduced_assurance": [
+      {
+        "reason": "unvouched-provider",
+        "provider": "browser"
+      },
+      {
+        "reason": "general-network"
+      }
+    ],
+    "parent": {
+      "session": "ses_7f3a",
+      "run": "run_1",
+      "call": "run_1:resp_3:0"
+    },
+    "run": {
+      "turn": "turn_c1",
+      "run": "run_c1",
+      "status": {
+        "status": "completed"
+      },
+      "parts": [
+        {
+          "role": "context",
+          "text": "Find the opening hours of the mill."
+        }
+      ]
+    },
+    "next_position": 11
+  }
+}

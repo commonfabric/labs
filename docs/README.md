@@ -43,11 +43,9 @@ cover it, and the absence is visible only to someone who already knows the
 command exists.
 
 For the surfaces a caller types that half is mechanical:
-`deno task check-command-docs` fails when a command the CLI accepts, or a verb
-shuttle accepts, is described in no live document, and takes a recorded reason
-instead where one genuinely needs none. Prose belongs with the code it
-describes — the README of the package that implements the command, or the
-feature document that owns the surface — which is where the gate looks.
+`deno task check-command-docs` checks public commands against the
+[CLI manual](development/cf.md) and Clap help. The completion gate checks
+the same argument tree for undecided value slots.
 
 ## Historical documentation
 
@@ -71,8 +69,8 @@ because your own change is what completed the plan — archive the document:
 
 1. `git mv` it to `docs/history/<original path>`, dropping a leading `docs/`
    from the original path (so `docs/specs/foo.md` becomes
-   `docs/history/specs/foo.md`, and `runtime/cli/BAR.md` becomes
-   `docs/history/runtime/cli/BAR.md`).
+   `docs/history/specs/foo.md`, and `runtime/client/BAR.md` becomes
+   `docs/history/runtime/client/BAR.md`).
 2. Prepend the metadata header described in
    [`history/README.md`](history/README.md).
 3. Fix references: repoint links elsewhere in the repo to the new path, and
@@ -137,9 +135,7 @@ held to the same standard.
 
 - [`why.md`](why.md) — what Common Fabric is for: the trust model it inverts,
   and which parts already run
-- [`how.md`](how.md) — the same argument as code: what the compiler emits for
-  an ordinary pattern, where the runtime checks the result, what the exits
-  are, and what is not built yet
+- [`how.md`](how.md) — from a view and a handler to a committed change
 - [`inverting-the-physics-of-trust.md`](inverting-the-physics-of-trust.md) —
   the long form of the argument, including the hardware and the objections
 - [`FAQ.md`](FAQ.md) — frequently asked questions with pointers to the
@@ -151,10 +147,13 @@ held to the same standard.
   policies that govern continuous integration
 - [`features/`](features/README.md) — one document per feature, or per aspect
   of the runtime: how it behaves and what to know before changing it
-- [`specs/`](specs/README.md) — technical specifications of current and
-  intended behavior
+- [`specs/`](specs/README.md) — the [runtime](specs/compiled-row-runtime/README.md),
+  CFC, agent and product contracts, the filesystem and test infrastructure.
+  The [cutover archive](history/INDEX.md#runtime-specifications-superseded-at-cutover)
+  lists superseded runtime specifications
 - [`plans/`](plans/README.md) — pending implementation plans
-- [`tutorial/`](tutorial/README.md) — the two-part system tutorial
+- [Write a compiled pattern](common/patterns/compiled.md) — guided example
+  from an entry module through installation and update
 - [`history/`](history/README.md) — archived point-in-time records (see
   above), listed in [`history/INDEX.md`](history/INDEX.md)
 - [`check.md`](check.md) — how the TypeScript code blocks embedded in these

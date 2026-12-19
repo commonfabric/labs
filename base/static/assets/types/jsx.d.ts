@@ -1,1 +1,1 @@
-../../../../runtime/html/src/jsx.d.ts
+../../../pattern-language/src/dom.d.ts

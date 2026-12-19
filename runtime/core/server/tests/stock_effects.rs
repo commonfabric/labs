@@ -1,0 +1,1349 @@
+//! Exercises committed browser events, demand and interrupted HTTP attempts
+//! across writer restarts with the same space and restore journals.
+
+#![cfg(not(target_arch = "wasm32"))]
+#![forbid(unsafe_code)]
+
+#[path = "support/connectors.rs"]
+mod connectors;
+#[path = "support/dormant.rs"]
+mod dormant;
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
+
+use commonfabric_core_server::directory::sharded_path;
+use std::{
+    collections::BTreeSet,
+    fs,
+    net::SocketAddr,
+    path::Path,
+    process::{Child, Command, Stdio},
+};
+
+use commonfabric_core_exec::outbox::{SinkSpec, State, idempotency_key};
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_server::{
+    connectors::{
+        OutboxDispatcher,
+        http::{HttpRequest, HttpResponse},
+    },
+    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, SubscribeMessage, ViewWindow},
+};
+use commonfabric_core_store::{
+    binding::Store,
+    events::{PrincipalId, pending_internal},
+    labels::{Grant, LabelStore},
+    log::read_batch,
+    members::{Role, Subject},
+    outbox::OutboxResponse,
+    schema::{RelationKey, Value as Stored},
+};
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use serde_json::json;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time::timeout,
+};
+use tokio_tungstenite::tungstenite::Message;
+
+use socket::*;
+
+const SINK: [u8; 32] = [8; 32];
+const GRANT: [u8; 32] = [9; 32];
+const SITE: SiteId = SiteId([10; 32]);
+const RECEIVER: HandlerId = HandlerId(1);
+
+fn principal() -> PrincipalId {
+    PrincipalId(key(1).did().to_bytes())
+}
+
+fn payload() -> Vec<u8> {
+    HttpRequest {
+        headers: Default::default(),
+        method: "POST".into(),
+        path: "/write".into(),
+    }
+    .encode(b"one")
+}
+
+/// The ordinary gesture creates a row and enqueues. The demand variant
+/// computes the same request from a single installed input row. Only the
+/// private receiver can create the row carrying the terminal status.
+fn application(demand: bool) -> ExecutablePlan {
+    use fixture::*;
+    let mut p = fixture();
+    scan_template(&mut p, REL, ROW).prediction = Prediction::ConfirmedOnly;
+    let bytes = TypeId(p.types.len() as u32);
+    p.types.push(TypeDef::Bytes);
+    let response = TypeId(p.types.len() as u32);
+    p.types.push(TypeDef::Row {
+        fields: [(KEY, field(INT)), (COUNT, field(bytes))].into(),
+    });
+    let signature = TypeId(p.types.len() as u32);
+    p.types.push(TypeDef::Signature {
+        parameters: vec![response],
+        result: UNIT,
+    });
+    let mut receive = p.functions[1].clone();
+    receive.signature = signature;
+    receive.body.parameters = vec![response];
+    receive.body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::RowGet {
+                row: ValueId(0),
+                field: KEY,
+            },
+        ),
+        instruction(
+            Some(ROW),
+            Operation::RecordNew {
+                fields: vec![RecordEntry {
+                    field: 0,
+                    value: ValueId(1),
+                }],
+            },
+        ),
+        instruction(
+            Some(REF),
+            Operation::RowCreate {
+                relation: REL,
+                site: SiteId([6; 32]),
+                record: ValueId(2),
+            },
+        ),
+    ];
+    let mut receiver = p.handlers[&HANDLER].clone();
+    receiver.argument_row_type = response;
+    receiver.exported_verb = None;
+    receiver.bound = false;
+    receiver.function = FunctionId(p.functions.len() as u32);
+    p.functions.push(receive);
+    p.handlers.insert(RECEIVER, receiver);
+
+    let signature = TypeId(p.types.len() as u32);
+    p.types.push(TypeDef::Signature {
+        parameters: vec![],
+        result: bytes,
+    });
+    p.constants.push(Constant::Value {
+        ty: bytes,
+        value: Literal::Bytes {
+            value: Bytes(payload()),
+        },
+    });
+    let mut request = p.functions[0].clone();
+    request.signature = signature;
+    request.effects = Default::default();
+    request.body.parameters.clear();
+    request.body.instructions = vec![instruction(
+        Some(bytes),
+        Operation::Constant {
+            constant: ConstantId(1),
+        },
+    )];
+    request.body.exit = Exit::Return {
+        value: Some(ValueId(0)),
+    };
+    let effect = EffectId(1);
+    p.effects.insert(
+        effect,
+        EffectDef {
+            sink: "delivery".into(),
+            request: FunctionId(p.functions.len() as u32),
+            response,
+            repeatable: true,
+            receiver: RECEIVER,
+            request_label: LabelExpr::Dynamic,
+        },
+    );
+    p.functions.push(request);
+    let mut send = p.functions[1].clone();
+    let mut handler = p.handlers[&HANDLER].clone();
+    if demand {
+        send.body.instructions.clear();
+        send.effects.creates.clear();
+        handler.exported_verb = None;
+        handler.bound = false;
+        p.rules.insert(
+            RuleId(1),
+            RuleDef {
+                query: QueryId(1),
+                trigger: RuleTrigger::Demand { view: VIEW },
+                principal: RulePrincipal::InstalledBy,
+                handler: HandlerId(2),
+                mode: RuleMode::LatestState,
+                budget: RuleBudget {
+                    fuel: 1_000_000,
+                    effects: 1,
+                    interval_seconds: 1,
+                },
+            },
+        );
+    }
+    let argument = ValueId(1 + send.body.instructions.len() as u32);
+    send.body.instructions.extend([
+        instruction(
+            Some(bytes),
+            Operation::Constant {
+                constant: ConstantId(1),
+            },
+        ),
+        instruction(
+            None,
+            Operation::Enqueue {
+                effect,
+                request: argument,
+            },
+        ),
+    ]);
+    send.effects.effects.insert(effect);
+    handler.effects = send.effects.clone();
+    if demand {
+        handler.function = FunctionId(p.functions.len() as u32);
+        p.functions.push(send);
+        p.handlers.insert(HandlerId(2), handler);
+    } else {
+        p.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = handler.effects.clone();
+        p.functions[1] = send;
+        p.handlers.insert(HANDLER, handler);
+    }
+    commonfabric_core_verify::verify_plan(&p).unwrap();
+    p
+}
+
+fn install_grant(store: &mut Store, grant: bool) {
+    LabelStore::open(store)
+        .unwrap()
+        .write(store, |tx| {
+            tx.intern_class(Label::default())?;
+            if grant {
+                tx.record_grant(Grant {
+                    id: GRANT,
+                    resource: SINK,
+                    kind: "send".into(),
+                    grantee: Atom::User(key(1).did().to_string()),
+                    deadline: None,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn spec() -> SinkSpec {
+    SinkSpec {
+        sink_id: SINK,
+        ceiling: vec![],
+        integrity: vec![],
+        response_confidentiality: vec![],
+        repeatable: true,
+        idempotent: true,
+        max_retries: 0,
+        max_response_bytes: 4096,
+    }
+}
+
+/// The sink records a logical write before it acknowledges the HTTP request.
+struct Sink {
+    listener: TcpListener,
+    keys: BTreeSet<String>,
+    attempts: Vec<String>,
+}
+
+impl Sink {
+    async fn new() -> Self {
+        Self {
+            listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            keys: BTreeSet::new(),
+            attempts: vec![],
+        }
+    }
+
+    async fn accept(&mut self) -> TcpStream {
+        self.accept_body(b"one").await
+    }
+
+    async fn accept_body(&mut self, expected: &[u8]) -> TcpStream {
+        self.request("/write", "fetch-token", expected).await
+    }
+
+    async fn request(&mut self, path: &str, token: &str, expected: &[u8]) -> TcpStream {
+        let (stream, _) = self.listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+        }
+        assert!(head.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
+        assert_eq!(
+            head.lines()
+                .filter(|line| line.starts_with("authorization:"))
+                .collect::<Vec<_>>(),
+            [format!("authorization: Bearer {token}")]
+        );
+        let mut body = vec![0; expected.len()];
+        reader.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, expected);
+        let key = head
+            .lines()
+            .find_map(|line| line.strip_prefix("idempotency-key: "))
+            .unwrap();
+        assert_eq!(key.len(), 64);
+        self.attempts.push(key.into());
+        self.keys.insert(key.into());
+        reader.into_inner()
+    }
+
+    async fn reply(mut stream: TcpStream) {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+            .await
+            .unwrap();
+    }
+}
+
+/// Reaps the interrupted server even if the sink assertion fails.
+struct ServerProcess(Child);
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        self.0.wait().unwrap();
+    }
+}
+
+fn effect_config(
+    addr: SocketAddr,
+    hash: PlanHash,
+    derived: Option<(EffectId, SiteId)>,
+) -> serde_json::Value {
+    let (effect, site) = derived.unwrap_or((EffectId(1), SITE));
+    let connector = if derived.is_some() {
+        json!({"post":{"path":"/write"}})
+    } else {
+        json!({"http":{"methods":["POST"]}})
+    };
+    json!([{
+        "space":key(10).did().as_str(), "credential_file":"http.json",
+        "url":format!("http://{addr}/"), "sink_id":hex(&SINK),
+        "connector":connector, "timeout_ms":30_000, "max_response_bytes":4096,
+        "idempotent":true, "repeatable":true,
+        "bindings":[{
+            "plan_hash":hex(&hash.0), "effect":effect.0, "name":"delivery",
+            "site":hex(&site.0), "grant":hex(&GRANT), "lifetime_ms":60_000,
+            "demand_installer":derived.map(|_| key(1).did().to_string())
+        }]
+    }])
+}
+
+/// Run the stock listener in a child so the parent can interrupt sync.
+#[test]
+#[ignore = "child process entry point for the effect tests"]
+fn connector_host() {
+    let root = std::path::PathBuf::from(std::env::var_os("ROW_EFFECT_FIXTURE").unwrap());
+    let options = commonfabric_core_server::launch::Options {
+        base: root.clone(),
+        ..Default::default()
+    };
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    if std::env::var_os("ROW_EFFECT_SINGLE_BLOCKING_THREAD").is_some() {
+        runtime.max_blocking_threads(1);
+    }
+    runtime
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(commonfabric_core_server::launch::serve(
+            root.join("server.json"),
+            options,
+            None,
+        ))
+        .unwrap();
+}
+
+async fn binary(root: &Path) -> (ServerProcess, SocketAddr) {
+    start_host(root, false).await
+}
+
+async fn start_host(root: &Path, single_thread: bool) -> (ServerProcess, SocketAddr) {
+    use std::io::{BufRead, BufReader};
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    if single_thread {
+        command.env("ROW_EFFECT_SINGLE_BLOCKING_THREAD", "1");
+    }
+    let mut child = ServerProcess(
+        command
+            .args(["--ignored", "--exact", "connector_host", "--nocapture"])
+            .env("ROW_EFFECT_FIXTURE", root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = child.0.stderr.take().unwrap();
+    let (ready, address) = oneshot::channel();
+    std::thread::spawn(move || {
+        let mut lines = BufReader::new(stderr).lines().map_while(Result::ok);
+        if let Some(line) = lines.next() {
+            let _ = ready.send(line);
+        }
+        for line in lines {
+            eprintln!("{line}");
+        }
+    });
+    let line = address.await.expect("server startup");
+    let addr = line
+        .strip_prefix("Compiled-row server listening on ")
+        .unwrap_or_else(|| panic!("{line}"))
+        .parse()
+        .unwrap();
+    (child, addr)
+}
+fn compiled_demand() -> ExecutablePlan {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    let source = r#"import { embed, pattern, type PerSpace } from "@commonfabric/pattern-language";
+interface Input { query: PerSpace<string> }
+export const Search = pattern<Input, { waiting: boolean }>(s => {
+    const answer = embed({ sink: "delivery", text: s.query });
+    return { waiting: answer.pending };
+});"#;
+    let result = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(p),
+        ..
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    decode_plan(&p.with_debug()).unwrap().executable
+}
+
+async fn subscribe_in(
+    socket: &mut Socket,
+    space: [u8; 32],
+    view: ViewId,
+    instance: &[u8],
+    text: &str,
+) -> u64 {
+    let digest =
+        commonfabric_core_exec::outbox::derived::request_digest(SINK, &[], text.as_bytes());
+    let mut parameters = 2u32.to_le_bytes().to_vec();
+    parameters.push(4);
+    parameters.extend((text.encode_utf16().count() as u32).to_le_bytes());
+    parameters.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    parameters.push(5);
+    parameters.extend(32u32.to_le_bytes());
+    parameters.extend(digest);
+    let request = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 1,
+        request_id: 42,
+        space: space.to_vec(),
+        instance: instance.to_vec(),
+        view: view.0,
+        parameters,
+        window: ViewWindow {
+            cursor: vec![],
+            count: 1,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    });
+    socket
+        .send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let reply = receive(socket).await;
+    let ServerMessage::First(first) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(first.request_id, 42);
+    first.positions.space
+}
+
+fn verify_compiled(path: &Path, site: &commonfabric_core_exec::outbox::derived::Site, sink: &Sink) {
+    let store = Store::open(path).unwrap();
+    let (origin, received, row) = store
+        .reader()
+        .unwrap()
+        .read(|s| {
+            let head = s.image_positions()?;
+            assert_eq!(head.batch, 2);
+            let first = read_batch(s, head.generation, 1)?.unwrap();
+            let second = read_batch(s, head.generation, 2)?.unwrap();
+            assert_eq!((first.events.len(), second.events.len()), (1, 1));
+            assert!(first.events[0].outcome.applied() && second.events[0].outcome.applied());
+            assert!(pending_internal(s)?.is_empty());
+            let rows = s.scan_relation(site.relation)?;
+            assert_eq!(rows.len(), 1);
+            Ok((
+                first.events[0].ingress,
+                second.events[0].ingress,
+                rows.into_iter().next().unwrap(),
+            ))
+        })
+        .unwrap();
+    let key = idempotency_key(&store.space_identity().unwrap(), origin, site.call_site, 0);
+    assert_eq!(sink.keys, BTreeSet::from([hex(&key)]));
+    let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
+    let outbox = dispatcher.outbox();
+    let request = outbox.request(key).unwrap().unwrap();
+    assert_eq!(request.state, State::Completed);
+    assert_eq!(request.payload_bytes, b"one");
+    assert_eq!(request.principal, principal());
+    assert_eq!(request.binding.owning_row, Some(row.id));
+    assert_eq!(row.fields[&5], Stored::Bytes(key.to_vec()));
+    assert_eq!(row.fields[&8], Stored::Int(1));
+    let response = outbox.response(key).unwrap().unwrap();
+    assert_eq!(response.ingress, received);
+    let OutboxResponse::Ok(bytes) = response.response else {
+        panic!()
+    };
+    assert_eq!(HttpResponse::decode(&bytes).unwrap().1, b"done");
+    assert_eq!(row.fields[&10], Stored::Bytes(bytes));
+    assert!(outbox.ready().unwrap().is_empty());
+}
+async fn signed_socket(addr: SocketAddr, signer: u8) -> Socket {
+    use commonfabric_core_abi::session::{ClientKind, Control, Open};
+    use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_bytes};
+    use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+
+    let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+    let (inner, _) = connect_async(request).await.unwrap();
+    let mut socket = Socket {
+        inner,
+        instance: [0; 32],
+    };
+    let challenge = socket.next().await.unwrap().unwrap().into_data();
+    let Control::Challenge {
+        identity, nonce, ..
+    } = Control::decode(&challenge).unwrap()
+    else {
+        panic!("Expected challenge");
+    };
+    assert_eq!(identity, key(99).did().as_str());
+    let open = Control::Open(Open {
+        kind: ClientKind::Row,
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [8; 16],
+        signing_key: key(signer).did().to_string(),
+        signature: key(signer)
+            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
+            .unwrap()
+            .to_vec(),
+        chain: vec![],
+        scope: None,
+        client: None,
+    });
+    let reply = exchange(&mut socket, open.encode().unwrap()).await;
+    assert!(matches!(
+        Control::decode(&reply).unwrap(),
+        Control::Welcome { .. }
+    ));
+    socket
+}
+
+async fn exchange(socket: &mut Socket, bytes: Vec<u8>) -> Vec<u8> {
+    socket.send(Message::Binary(bytes.into())).await.unwrap();
+    socket.next().await.unwrap().unwrap().into_data().to_vec()
+}
+
+fn directory_config(root: &Path, sink: &Sink) -> PlanHash {
+    directory_plan(root, sink, &application(false), None)
+}
+
+fn directory_plan(
+    root: &Path,
+    sink: &Sink,
+    plan: &ExecutablePlan,
+    derived: Option<(EffectId, SiteId)>,
+) -> PlanHash {
+    let hash = executable_hash(plan).unwrap();
+    fs::create_dir(root.join("public")).unwrap();
+    for n in [10, 11] {
+        installed::synthetic(root, n, plan);
+    }
+    let effects = effect_config(sink.listener.local_addr().unwrap(), hash, derived);
+    connectors::credential(
+        root,
+        "http.json",
+        &format!("http://{}", sink.listener.local_addr().unwrap()),
+        "fetch-token",
+    );
+    connectors::deployment(root, effects);
+    hash
+}
+
+async fn create_root(addr: SocketAddr, signer: u8) -> ([u8; 32], [u8; 32]) {
+    create_plan_root(addr, signer, application(false).header.lineage).await
+}
+
+async fn create_plan_root(
+    addr: SocketAddr,
+    signer: u8,
+    lineage: LineageId,
+) -> ([u8; 32], [u8; 32]) {
+    use commonfabric_core_abi::{
+        resolve::{Resolve, Resolved, ResolvedMessage},
+        space::{Create, CreateResult, Created, Genesis},
+    };
+    let mut owner = signed_socket(addr, 1).await;
+    let space = key(signer).did().digest();
+    let mut genesis = Genesis {
+        space_id: space,
+        first_owner: principal().0,
+        created_at_ms: 7,
+        root: Some(lineage),
+        signature: vec![],
+    };
+    genesis.signature = key(signer)
+        .try_sign(&genesis.signing_bytes())
+        .unwrap()
+        .to_vec();
+    let create = Create {
+        request_id: 1,
+        genesis,
+    };
+    let created = exchange(&mut owner, create.encode().unwrap()).await;
+    assert!(
+        matches!(Created::decode(&created).unwrap().result, CreateResult::Created {space_id,..} if space_id == space)
+    );
+    let resolve = Resolve {
+        request_id: 2,
+        address: format!("cf://{addr}/{}/~root", key(signer).did().as_str()),
+    };
+    let bytes = exchange(&mut owner, resolve.encode().unwrap()).await;
+    let Resolved::Found { entity, .. } = ResolvedMessage::decode(&bytes).unwrap().result else {
+        panic!("Missing installed root");
+    };
+    (space, entity)
+}
+
+async fn directory_event(
+    addr: SocketAddr,
+    space: [u8; 32],
+    entity: [u8; 32],
+    hash: PlanHash,
+    granted: bool,
+) -> Socket {
+    let (mut owner, _) = subscription(
+        signed_socket(addr, 1).await,
+        space.to_vec(),
+        entity.to_vec(),
+        false,
+        fixture::VIEW.0,
+    )
+    .await;
+    let mut event = browser_event(&owner, 1, hash, &[7; 32]);
+    event.space = space.to_vec();
+    let bytes = exchange(
+        &mut owner,
+        commonfabric_core_abi::Core::encode_event(&event).unwrap(),
+    )
+    .await;
+    let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+        panic!("Missing event receipt")
+    };
+    assert_eq!(frame.outcomes.len(), 1);
+    match &frame.outcomes[0].kind {
+        Outcome::Committed { .. } if granted => assert_eq!(frame.deltas.len(), 1),
+        Outcome::Refused { reason } if !granted => {
+            assert_eq!(reason.class(), ReasonClass::Policy);
+            assert!(frame.deltas.is_empty());
+        }
+        other => panic!("Unexpected directory event outcome {other:?}"),
+    }
+    owner
+}
+
+#[tokio::test]
+async fn serve_binds_http_and_model_credentials_to_their_spaces_and_requires_a_send_grant() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("public")).unwrap();
+        let mut sink = Sink::new().await;
+        let addr = sink.listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let http = application(false);
+        let mut model = http.clone();
+        let Constant::Value {
+            value: Literal::Bytes { value: bytes },
+            ..
+        } = &mut model.constants[1]
+        else {
+            panic!()
+        };
+        *bytes = Bytes(br#"{"prompt":"hello"}"#.to_vec());
+        let fetch = executable_hash(&http).unwrap();
+        let generate = executable_hash(&model).unwrap();
+        let mut sinks = effect_config(addr, fetch, None);
+        let mut provider = effect_config(addr, generate, None)[0].take();
+        provider["space"] = json!(key(11).did().as_str());
+        provider["url"] = json!(format!("{origin}/generate"));
+        provider["credential_file"] = json!("model.json");
+        provider["connector"] = json!({"model":{"default":"small","allowed":["small"]}});
+        sinks.as_array_mut().unwrap().push(provider.clone());
+        provider["space"] = json!(key(13).did().as_str());
+        sinks.as_array_mut().unwrap().push(provider);
+        connectors::credential(root, "http.json", &origin, "fetch-token");
+        connectors::credential(root, "model.json", &origin, "model-token");
+        connectors::deployment(root, sinks);
+
+        // The neighboring space has the same plan, sink ID and grant ID.
+        for (n, plan, grant) in [
+            (10, &http, true),
+            (11, &model, true),
+            (12, &http, true),
+            (13, &model, false),
+        ] {
+            installed::synthetic(root, n, plan);
+            let mut store = Store::open(installed::path(root, n)).unwrap();
+            install_grant(&mut store, grant);
+            store.park().unwrap();
+        }
+        let (server, listener) = binary(root).await;
+        let (space, entity) = create_root(listener, 10).await;
+        let (neighbor, other) = create_root(listener, 12).await;
+        let (provider, target) = create_root(listener, 11).await;
+        drop(directory_event(listener, neighbor, other, fetch, false).await);
+        let (ungranted, denied) = create_root(listener, 13).await;
+        drop(directory_event(listener, ungranted, denied, generate, false).await);
+        let mut owner = directory_event(listener, space, entity, fetch, true).await;
+        Sink::reply(sink.accept().await).await;
+        settled(&mut owner).await;
+        drop(owner);
+        assert!(sink.listener.accept().now_or_never().is_none());
+        let mut owner = directory_event(listener, provider, target, generate, true).await;
+        let mut stream = sink
+            .request(
+                "/generate",
+                "model-token",
+                br#"{"model":"small","prompt":"hello"}"#,
+            )
+            .await;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        settled(&mut owner).await;
+        drop((owner, server));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn serve_refuses_missing_public_or_mismatched_credentials_before_listening() {
+    use commonfabric_core_server::launch;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("public")).unwrap();
+    let addr = Sink::new().await.listener.local_addr().unwrap();
+    let config = effect_config(addr, PlanHash([1; 32]), None);
+    for (name, origin, bearer) in [
+        ("missing", "", ""),
+        (
+            "public/token",
+            format!("http://{addr}").as_str(),
+            "private-token",
+        ),
+        ("unscoped", "", "private-token"),
+        ("wrong", "http://127.0.0.1:0", "private-token"),
+        ("empty", format!("http://{addr}").as_str(), ""),
+    ] {
+        if name != "missing" {
+            connectors::credential(root, name, origin, bearer);
+        }
+        let mut sinks = config.clone();
+        sinks[0]["credential_file"] = json!(name);
+        let options = connectors::deployment(root, sinks);
+        let (ready, _started) = oneshot::channel();
+        let error = timeout(
+            LIMIT,
+            launch::serve(root.join("server.json"), options, Some(ready)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(!message.contains("private-token"));
+        match name {
+            "missing" => assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::NotFound
+            ),
+            "public/token" => assert!(message.contains("private files")),
+            _ => assert!(message.contains("Unauthorized connector origin")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receiver_row() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut sink = Sink::new().await;
+        let hash = directory_config(root, &sink);
+        let (child, addr) = binary(root).await;
+        let (space, entity) = create_root(addr, 10).await;
+        let (neighbor, other) = create_root(addr, 11).await;
+        drop(child);
+
+        // A connector names an existing grant. Provision it under the
+        // exclusive writer lock, independently of the signed genesis.
+        let data = sharded_path(&root.join("spaces/data"), space);
+        let mut store = Store::open(data.join("space.sqlite")).unwrap();
+        install_grant(&mut store, true);
+        store.park().unwrap();
+
+        let (child, addr) = binary(root).await;
+        let refused = directory_event(addr, neighbor, other, hash, false).await;
+        let owner = directory_event(addr, space, entity, hash, true).await;
+        let held = sink.accept().await;
+        drop(child);
+        drop((owner, refused, held));
+        let spaces = root.join("spaces");
+        let untouched = dormant::neighbors(&spaces);
+        // A restart without the connector must leave delivery recoverable.
+        drop(
+            commonfabric_core_server::directory::Directory::open(&spaces, Default::default())
+                .unwrap(),
+        );
+
+        let (child, addr) = binary(root).await;
+        let retry = sink.accept().await;
+        assert_eq!(sink.attempts.len(), 2);
+        assert_eq!(sink.attempts[0], sink.attempts[1]);
+        assert_eq!(sink.keys.len(), 1);
+        Sink::reply(retry).await;
+        let (owner, first) = subscription(
+            signed_socket(addr, 1).await,
+            space.to_vec(),
+            entity.to_vec(),
+            false,
+            fixture::VIEW.0,
+        )
+        .await;
+        drop((owner, child));
+        let row = verify(&data, &sink, 0, false);
+        assert!(first.rows.windows(32).any(|v| v == row));
+        let denied = sharded_path(&root.join("spaces/data"), neighbor);
+        verify_refused(&denied, false);
+        untouched();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn directory_writer_commits_before_the_http_response_arrives() {
+    overlapping_requests(false, false).await;
+}
+
+#[tokio::test]
+async fn retry_releases_the_writer_and_fast_reply_precedes_slow_retry() {
+    overlapping_requests(true, false).await;
+}
+
+#[tokio::test]
+async fn suspended_http_connector_leaves_the_only_blocking_thread_for_the_next_event() {
+    overlapping_requests(false, true).await;
+}
+
+async fn overlapping_requests(retry: bool, single_thread: bool) {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut sink = Sink::new().await;
+        let hash = directory_config(root, &sink);
+        if retry {
+            let path = root.join("server.json");
+            let mut config: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            config["sinks"][0]["max_retries"] = json!(1);
+            fs::write(path, config.to_string()).unwrap();
+        }
+        let (child, addr) = binary(root).await;
+        let (space, entity) = create_root(addr, 10).await;
+        drop(child);
+        let data = sharded_path(&root.join("spaces/data"), space);
+        let mut store = Store::open(data.join("space.sqlite")).unwrap();
+        install_grant(&mut store, true);
+        store.park().unwrap();
+        let (_child, addr) = start_host(root, single_thread).await;
+        let mut owner = directory_event(addr, space, entity, hash, true).await;
+        let mut first = sink.accept().await;
+        if retry {
+            drop(first);
+            first = sink.accept().await;
+            assert_eq!(sink.attempts[0], sink.attempts[1]);
+        }
+        let mut event = browser_event(&owner, 1, hash, &[8; 32]);
+        event.space = space.to_vec();
+        let reply = exchange(
+            &mut owner,
+            commonfabric_core_abi::Core::encode_event(&event).unwrap(),
+        )
+        .await;
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&reply).unwrap() else {
+            panic!()
+        };
+        assert_eq!(frame.outcomes[0].client_event_id, event.id);
+        assert!(
+            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+            "{frame:?}"
+        );
+        // Leave the first request blocked until the second receiver's
+        // committed change reaches the subscription.
+        Sink::reply(sink.accept().await).await;
+        assert_eq!(sink.keys.len(), 2);
+        settled(&mut owner).await;
+        Sink::reply(first).await;
+        settled(&mut owner).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn directory_publishes_a_live_reply_and_parks_before_the_next_read() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut sink = Sink::new().await;
+        let hash = directory_config(root, &sink);
+        let (child, addr) = binary(root).await;
+        let (space, entity) = create_root(addr, 10).await;
+        drop(child);
+        let data = sharded_path(&root.join("spaces/data"), space);
+        let mut store = Store::open(data.join("space.sqlite")).unwrap();
+        install_grant(&mut store, true);
+        store.park().unwrap();
+        fs::write(
+            root.join("spaces/parking.json"),
+            r#"{"idle_ms":0,"sweep_ms":10}"#,
+        )
+        .unwrap();
+
+        let (child, addr) = binary(root).await;
+        let mut owner = directory_event(addr, space, entity, hash, true).await;
+        Sink::reply(sink.accept().await).await;
+        let delta = settled(&mut owner).await;
+        drop(owner);
+
+        wait_for_park(&data).await;
+        let (owner, first) = subscription(
+            signed_socket(addr, 1).await,
+            space.to_vec(),
+            entity.to_vec(),
+            false,
+            fixture::VIEW.0,
+        )
+        .await;
+        drop((owner, child));
+        let row = verify(&data, &sink, 0, false);
+        assert!(delta.windows(32).any(|v| v == row));
+        assert!(first.rows.windows(32).any(|v| v == row));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn signed_directory_compiled_demand_recovers_and_coalesces() {
+    directory_demand(true).await
+}
+
+#[tokio::test]
+async fn signed_directory_compiled_demand_publishes_pending_and_settled_positions() {
+    directory_demand(false).await
+}
+
+// The compiler's internal demand view projects the request tuple. Neither
+// recording the request nor settling it changes that tuple. Check the durable
+// positions on explicit window replies and reject unsolicited empty deltas.
+async fn assert_position(socket: &mut Socket, space: u64) {
+    for request_id in 43.. {
+        let window = ClientMessage::Window(commonfabric_core_server::protocol::WindowMessage {
+            sub_id: 1,
+            request_id,
+            window: ViewWindow {
+                cursor: vec![],
+                count: 1,
+            },
+        });
+        socket
+            .send(Message::Binary(window.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let reply = receive(socket).await;
+        let ServerMessage::Frame(frame) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(frame.deltas.len(), 1);
+        let delta = &frame.deltas[0];
+        assert_eq!(delta.sub_id, 1);
+        assert_eq!(delta.request_id, Some(request_id));
+        if delta.positions.space == space {
+            return;
+        }
+        // The reply can race the connector's durable commit.
+        assert_eq!(delta.positions.space, space - 1);
+    }
+}
+
+async fn directory_demand(restart: bool) {
+    use commonfabric_core_exec::outbox::derived::Site;
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut sink = Sink::new().await;
+        let plan = compiled_demand();
+        let (&rule, def) = plan.rules.iter().next().unwrap();
+        let RuleTrigger::Demand { view } = def.trigger else {
+            panic!()
+        };
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let site = Site::from_plan(&verified, [0; 32], rule, "delivery").unwrap();
+        directory_plan(root, &sink, &plan, Some((EffectId(rule.0), site.call_site)));
+        let (child, addr) = binary(root).await;
+        let (space, instance) = create_plan_root(addr, 10, plan.header.lineage).await;
+        drop(child);
+        let path = sharded_path(&root.join("spaces/data"),space)
+            .join("space.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        store
+            .set_member(
+                Subject::Principal(PrincipalId(key(2).did().digest())),
+                Some(Role::Reader),
+            )
+            .unwrap();
+        install_grant(&mut store, true);
+        store.park().unwrap();
+        let (child, addr) = binary(root).await;
+        let mut viewer = signed_socket(addr, 2).await;
+        assert!(sink.listener.accept().now_or_never().is_none());
+        assert_eq!(
+            subscribe_in(&mut viewer, space, view, &instance, "one").await,
+            0
+        );
+        let held = sink.accept().await;
+        assert_position(&mut viewer, 1).await;
+        let (child, addr, viewer) = if restart {
+            drop((child, viewer, held));
+            let (child, addr) = binary(root).await;
+            let retry = sink.accept().await;
+            assert_eq!(sink.attempts.len(), 2);
+            assert_eq!(sink.keys.len(), 1);
+            Sink::reply(retry).await;
+            let mut viewer = signed_socket(addr, 2).await;
+            assert_eq!(
+                subscribe_in(&mut viewer, space, view, &instance, "one").await,
+                2
+            );
+            (child, addr, viewer)
+        } else {
+            Sink::reply(held).await;
+            assert_position(&mut viewer, 2).await;
+            (child, addr, viewer)
+        };
+        let mut equal = signed_socket(addr, 1).await;
+        assert_eq!(
+            subscribe_in(&mut equal, space, view, &instance, "one").await,
+            2
+        );
+        assert!(sink.listener.accept().now_or_never().is_none());
+        // A second request on the same socket waits for activation to finish.
+        use commonfabric_core_abi::resolve::{Resolve, Resolved, ResolvedMessage};
+        let resolve = Resolve {
+            request_id: 3,
+            address: format!("cf://{addr}/{}/~root", key(10).did().as_str()),
+        };
+        let bytes = exchange(&mut equal, resolve.encode().unwrap()).await;
+        assert!(matches!(ResolvedMessage::decode(&bytes).unwrap().result, Resolved::Found { entity, .. } if entity == instance));
+        drop((viewer, equal, child));
+        verify_compiled(&path, &site, &sink);
+        if !restart {
+            let (child, addr) = binary(root).await;
+            let mut different = signed_socket(addr, 2).await;
+            assert_eq!(
+                subscribe_in(&mut different, space, view, &instance, "two").await,
+                2
+            );
+            let held = sink.accept_body(b"two").await;
+            assert_position(&mut different, 3).await;
+            Sink::reply(held).await;
+            assert_position(&mut different, 4).await;
+            assert_eq!(sink.keys.len(), 2);
+            drop(child);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn signed_branch_records_an_unsent_effect_and_dispatches_only_on_merge() {
+    timeout(LIMIT, branch_effect(true)).await.unwrap();
+}
+
+#[tokio::test]
+async fn signed_branch_merge_rechecks_the_grant_before_committing_rows() {
+    timeout(LIMIT, branch_effect(false)).await.unwrap();
+}
+
+async fn branch_effect(granted: bool) {
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    use commonfabric_core_server::protocol::{Disposition, EventMessage, FrameMessage, Shown};
+    use commonfabric_core_store::history::Branch;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut sink = Sink::new().await;
+    let hash = directory_config(root, &sink);
+    let (child, addr) = binary(root).await;
+    let (space, instance) = create_root(addr, 10).await;
+    drop(child);
+    let data = sharded_path(&root.join("spaces/data"), space);
+    let path = data.join("space.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    let admin = commonfabric_core_server::resolve::space_instance(&store).unwrap();
+    install_grant(&mut store, true);
+    store.park().unwrap();
+    let command = |verb: SpaceVerbId, n: u64| {
+        ClientMessage::Event(EventMessage {
+            client_event_id: vec![verb as u8; 32],
+            space: space.to_vec(),
+            instance: admin.as_bytes().to_vec(),
+            plan: None,
+            handler: verb as u32,
+            created_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as f64,
+            owning_row: None,
+            arguments: arguments(&[(1, Stored::Bytes(n.to_le_bytes().to_vec()))].into()).unwrap(),
+            session_values: vec![],
+            dependencies: vec![],
+            evidence: None,
+        })
+        .encode()
+        .unwrap()
+    };
+    let result = |bytes: &[u8]| {
+        let (frame, _) = FrameMessage::decode_batch(bytes).unwrap();
+        let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
+            panic!("{frame:?}")
+        };
+        let Disposition::Committed {
+            result: Shown::Value(v),
+            ..
+        } = &receipt.disposition
+        else {
+            panic!("{receipt:?}")
+        };
+        v.clone()
+    };
+    let (child, addr) = binary(root).await;
+    let mut owner = signed_socket(addr, 1).await;
+    let Stored::Bytes(bytes) = result(&exchange(&mut owner, command(SpaceVerbId::Branch, 0)).await)
+    else {
+        panic!()
+    };
+    let branch = u64::from_le_bytes(bytes.try_into().unwrap());
+    owner.instance = instance;
+    let mut gesture = browser_event(&owner, 1, hash, &[7; 32]);
+    gesture.space = space.to_vec();
+    let raw = commonfabric_core_abi::Core::encode_event(&gesture).unwrap();
+    let scoped = ClientMessage::decode(&raw)
+        .unwrap()
+        .encode_scoped(Some(branch))
+        .unwrap();
+    let reply = exchange(&mut owner, scoped).await;
+    result(&reply);
+    drop((owner, child));
+
+    let store = Store::open(&path).unwrap();
+    let image = Branch::open(&store, principal(), branch).unwrap();
+    assert_eq!(image.effects().len(), 1);
+    assert_eq!(image.effects()[0].payload, payload());
+    let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
+    assert!(dispatcher.outbox().ready().unwrap().is_empty());
+    assert!(
+        dispatcher
+            .outbox()
+            .request(image.effects()[0].key)
+            .unwrap()
+            .is_none()
+    );
+    dispatcher.into_store().park().unwrap();
+    if !granted {
+        let mut effects = effect_config(sink.listener.local_addr().unwrap(), hash, None);
+        effects[0]["bindings"][0]["grant"] = json!(hex(&[42; 32]));
+        connectors::deployment(root, effects);
+    }
+    let (child, addr) = binary(root).await;
+    let (mut owner, _) = subscription(
+        signed_socket(addr, 1).await,
+        space.to_vec(),
+        instance.to_vec(),
+        false,
+        fixture::VIEW.0,
+    )
+    .await;
+    assert!(sink.listener.accept().now_or_never().is_none());
+    let merged = exchange(&mut owner, command(SpaceVerbId::Merge, branch)).await;
+    let Stored::Array(outcomes) = result(&merged) else {
+        panic!()
+    };
+    let [Some(Stored::Record(fields))] = outcomes.as_slice() else {
+        panic!("{outcomes:?}")
+    };
+    if !granted {
+        assert_eq!(fields[&2], Stored::text(&"refused".into()));
+        assert_eq!(fields[&3], Stored::Enum(ReasonClass::Policy as u32));
+        drop((owner, child));
+        verify_refused(&data, true);
+        assert!(sink.listener.accept().now_or_never().is_none());
+        return;
+    }
+    assert_eq!(fields[&2], Stored::text(&"committed".into()));
+    assert_eq!(
+        FrameMessage::decode_batch(&merged).unwrap().0.deltas.len(),
+        1
+    );
+    Sink::reply(sink.accept().await).await;
+    let delta = settled(&mut owner).await;
+    drop((owner, child));
+    let row = verify(&data, &sink, 0, true);
+    assert!(delta.windows(32).any(|v| v == row));
+}
+async fn settled(socket: &mut Socket) -> Vec<u8> {
+    let ServerMessage::Frame(frame) = receive(socket).await else {
+        panic!("Missing receiver frame")
+    };
+    assert!(frame.outcomes.is_empty() && frame.replies.is_empty());
+    assert_eq!(frame.deltas.len(), 1);
+    let delta = frame.deltas.into_iter().next().unwrap();
+    assert_eq!(delta.sub_id, 1);
+    assert_eq!(delta.request_id, None);
+    assert!(!delta.delta.is_empty());
+    delta.delta
+}
+
+fn verify(root: &Path, sink: &Sink, status: i64, merged: bool) -> [u8; 32] {
+    let store = Store::open(root.join("space.sqlite")).unwrap();
+    let relation = RelationKey {
+        lineage: LineageId([1; 32]),
+        relation: fixture::REL,
+    };
+    let (origin, received, id) = store
+        .reader()
+        .unwrap()
+        .read(|s| {
+            let head = s.image_positions()?;
+            // The fork precedes replay and the merge receipt precedes egress.
+            assert_eq!(head.batch, if merged { 4 } else { 2 });
+            let first = read_batch(s, head.generation, if merged { 2 } else { 1 })?.unwrap();
+            let second = read_batch(s, head.generation, head.batch)?.unwrap();
+            assert_eq!((first.events.len(), second.events.len()), (1, 1));
+            assert!(first.events[0].outcome.applied() && second.events[0].outcome.applied());
+            assert!(pending_internal(s)?.is_empty());
+            let rows = s.scan_relation(relation)?;
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().any(|r| r.fields[&0] == Stored::Int(7)));
+            let response = rows
+                .iter()
+                .find(|r| r.fields[&0] == Stored::Int(status))
+                .unwrap();
+            Ok((
+                first.events[0].ingress,
+                second.events[0].ingress,
+                response.id,
+            ))
+        })
+        .unwrap();
+    let key = idempotency_key(&store.space_identity().unwrap(), origin, SITE, 0);
+    assert_eq!(sink.keys, BTreeSet::from([hex(&key)]));
+    let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
+    let outbox = dispatcher.outbox();
+    let request = outbox.request(key).unwrap().unwrap();
+    assert_eq!(request.batch, if merged { 2 } else { 1 });
+    assert_eq!(request.state, State::Completed);
+    assert_eq!(request.attempt, 1);
+    assert_eq!(request.principal, principal());
+    assert_eq!(request.payload_bytes, payload());
+    let response = outbox.response(key).unwrap().unwrap();
+    assert_eq!(response.ingress, received);
+    if status == 0 {
+        let OutboxResponse::Ok(bytes) = response.response else {
+            panic!("Expected a successful HTTP response")
+        };
+        let (head, body) = HttpResponse::decode(&bytes).unwrap();
+        assert_eq!(head.status, 200);
+        assert_eq!(body, b"done");
+    }
+    assert!(outbox.ready().unwrap().is_empty());
+    id
+}
+
+fn verify_refused(root: &Path, merged: bool) {
+    let store = Store::open(root.join("space.sqlite")).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|s| {
+            let head = s.image_positions()?;
+            let batch = read_batch(s, head.generation, head.batch - u64::from(merged))?.unwrap();
+            assert!(!batch.events[0].outcome.applied());
+            assert!(
+                s.scan_relation(RelationKey {
+                    lineage: LineageId([1; 32]),
+                    relation: fixture::REL
+                })?
+                .is_empty()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
+    assert!(dispatcher.outbox().ready().unwrap().is_empty());
+}
+
+async fn wait_for_park(root: &Path) {
+    let path = root.join("space.sqlite");
+    tokio::task::spawn_blocking(move || installed::wait_for_park(path))
+        .await
+        .unwrap();
+}
+
+#[path = "support/harness_delivery.rs"]
+mod harness_delivery;

@@ -6,12 +6,12 @@ Concept design. No implementation or deployment is currently planned. The
 one-shot implementation details remain here so the design can be evaluated
 independently if it is reconsidered.
 
-[Common Fabric URLs](../specs/fabric-urls.md) is the source of truth for URL
+[Common Fabric URLs](../history/specs/fabric-urls.md) records the proposed URL
 syntax, DNS namespace resolution, registry targets, redirects, and displayed
 URLs. This plan describes one implementation of that specification.
 
 The concept is independent of the active
-[random space identities](random-space-identities.md) plan. It accepts every
+[random space identities](../history/plans/random-space-identities.md) plan. It accepts every
 valid space DID, including existing deterministically derived DIDs.
 Implementing it would not change how a space DID is created. Conversely,
 random space identities use existing DID routes without this registry.
@@ -28,7 +28,7 @@ random space identities use existing DID routes without this registry.
   viewer-independent meaning when another user opens it.
 - The browser hostname identifies the ASP. ASP routing is not encoded in a
   query parameter.
-- Every toolshed process in an ASP reads and writes one logical authoritative
+- Every registry process in an ASP reads and writes one logical authoritative
   registry. Process-local memory is never authoritative.
 - Registration ownership and space ownership are separate facts. Owning a name
   permits changing that entry. Owning a space gives that owner's names priority
@@ -46,7 +46,7 @@ random space identities use existing DID routes without this registry.
 
 ## Connected specifications
 
-- [Common Fabric URLs](../specs/fabric-urls.md) is the normative contract. This
+- [Common Fabric URLs](../history/specs/fabric-urls.md) is the archived design. This
   plan does not narrow its namespace, redirect, registration, or presentation
   behavior.
 - [CFC space principals](https://github.com/commonfabric/specs/blob/5fb2c64357f643f7344d00cdb049f0d9e5983ef0/cfc/03-core-concepts.md#361-space-principals)
@@ -58,35 +58,18 @@ random space identities use existing DID routes without this registry.
   makes the ACL the membership record. The displayed-URL algorithm reads that
   ownership fact rather than treating registration ownership as space
   ownership.
-- [Pattern import resolution](../specs/pattern-imports/README.md#open-questions)
+- [Pattern import resolution](../history/specs/pattern-imports/README.md#open-questions)
   keeps stable `cf:` source references DID-based. Browser names resolve through
   Common Fabric URLs before a retained source reference is stored.
-- [Piece source routing](../specs/piece-source-lifecycle.md#common-fabric-browser-link-receipt)
+- [Piece source routing](../history/specs/piece-source-lifecycle.md#common-fabric-browser-link-receipt)
   consumes the ASP and DID produced by Common Fabric URL resolution. The move
   redirect proposed here preserves old browser URLs. Replacing an open storage
   session remains part of the separate space-transfer and runtime-routing work.
-- [Shell routes](../../runtime/shell/README.md#routes) and the
-  [navigation guide](../common/patterns/navigation.md) consume the shared URL
-  parser. Higher-priority application and embed routes stay outside the
-  catch-all resolver.
-- The [Home space list](../common/conventions/HOME_SPACE.md#spaces) is personal
-  display metadata. It does not become an implicit registry or change what a
-  public URL resolves to.
-- The [FUSE path specification](../specs/fuse-filesystem/2-path-scheme.md#space-name-resolution)
-  uses explicit name-to-DID mappings. It can remember a resolved Common Fabric
-  URL, but directory lookup does not claim or derive a registry name.
-- [Toolshed request authentication](../specs/toolshed-access-control.md#request-proof-format)
-  supplies the existing identity-proof vocabulary for registry mutations.
-- [Toolshed storage configuration](../development/CONFIGURATION.md#memory-store)
-  describes Common Memory storage rather than a deployment-wide metadata
-  database. The registry therefore needs the separate PostgreSQL authority in
-  this plan.
-- Earlier `ct-space` work proposed an
-  [address book](https://github.com/commonfabric/labs/blob/a81a9009f7adb46eddd96b411e564deba8eaf7d0/docs/acl.md)
-  and
-  [provider-directed petname resolution](https://github.com/commonfabric/labs/blob/f5c70f5fca70d80a6a58902ea318f3b65fe97d06/docs/space-petnames.md).
-  Common Fabric URLs now settles the browser-facing contract those documents
-  left open.
+- [Addresses](../specs/compiled-row-runtime/18-addresses.md) defines the
+  syntax a registry must resolve to.
+- [Identity and delegation](../specs/compiled-row-runtime/22-identity-and-delegation.md)
+  governs authority for registry mutations.
+- The proposed registry uses a separate PostgreSQL authority.
 
 ## Preparation
 
@@ -95,7 +78,7 @@ random space identities use existing DID routes without this registry.
 - Inventory existing named URLs and record their exact current DID and ASP.
   Produce migration rows before changing route resolution. If the inventory is
   empty, add no compatibility rows or compatibility code.
-- Confirm the production toolshed topology, including replicas, load balancers,
+- Confirm the production registry topology, including replicas, load balancers,
   PostgreSQL writers and readers, failover fencing, and DNS resolvers. Record
   which component owns the public ASP hostname.
 - Verify the current ACL operation that answers whether an identity owns a
@@ -116,7 +99,7 @@ random space identities use existing DID routes without this registry.
 ## Changes to make
 
 - Add one authoritative PostgreSQL registry per ASP hostname.
-  - Route every toolshed process for that hostname to the same logical primary
+  - Route every registry process for that hostname to the same logical primary
     for every authoritative forward lookup, presentation lookup, mutation, and
     read-after-write response. Do not serve registry answers from an
     asynchronously replicated reader.
@@ -124,14 +107,14 @@ random space identities use existing DID routes without this registry.
     must not expose two independently writable registries for one hostname.
     Close every pooled connection to the former primary before the promoted
     primary serves reads or writes.
-  - Let stateless toolshed processes be added or removed without moving
+  - Let stateless registry processes be added or removed without moving
     registry state.
   - Use bounded database connection pools and bounded request bodies. Apply
     backpressure when the pool is full.
-  - Set one deployment-wide connection budget and divide it across toolshed
+  - Set one deployment-wide connection budget and divide it across registry
     replicas. Adding processes must not multiply connections beyond the
     database's admitted load.
-  - Do not cache registry answers in a toolshed process. Indexed PostgreSQL
+  - Do not cache registry answers in a registry process. Indexed PostgreSQL
     reads are the initial high-load design and preserve one answer across all
     frontends. A later shared cache must preserve the same consistency contract
     before it can replace those reads.
@@ -182,7 +165,7 @@ random space identities use existing DID routes without this registry.
 - Define one parser and formatter for Common Fabric paths.
   - Percent-decode each component exactly once before validation.
   - Recognize the optional `@namespace`, optional space, and optional piece DID
-    from [Common Fabric URLs](../specs/fabric-urls.md).
+    from [Common Fabric URLs](../history/specs/fabric-urls.md).
   - Accept namespaces only in the lowercase ASCII DNS-hostname form specified
     there. Enforce its total and per-label byte limits. Reject a trailing dot,
     empty label, uppercase input, and a label whose first or last character is
@@ -198,14 +181,14 @@ random space identities use existing DID routes without this registry.
     After the piece loads, replace it with the piece-DID form. New code emits
     only piece DIDs.
 
-- Implement namespace resolution consistently across toolshed processes.
+- Implement namespace resolution consistently across registry processes.
   - Look up only the namespace's `FABRIC` record. If exactly one valid record is
     present, use its value as the secondary server's HTTPS hostname. If no
     record is present, use the namespace verbatim as that hostname. Reject a
     present response that does not contain exactly one valid hostname.
   - Put accepted `FABRIC` answers or the accepted absence of a record, together
     with their expiry, in a shared PostgreSQL-backed namespace cache. Do not let
-    each toolshed process independently choose an authoritative answer.
+    each registry process independently choose an authoritative answer.
   - Publish a refreshed answer atomically. Requests either observe the prior
     published answer or the replacement, never a partially refreshed value.
   - Coordinate refresh ownership in PostgreSQL so high traffic produces one
@@ -389,7 +372,7 @@ random space identities use existing DID routes without this registry.
   - Test viewer-specific displayed-name selection without viewer-specific
     resolution.
   - Race claims, retargets, transfers, and deactivations through different
-    toolshed processes. Assert one committed order and immediate visibility.
+    registry processes. Assert one committed order and immediate visibility.
   - Route repeated requests for one name across every production frontend and
     assert identical results before and after mutations.
   - Exercise database failover and prove the old writer is fenced before the
@@ -428,7 +411,7 @@ random space identities use existing DID routes without this registry.
     but before activation. Prove the missing move redirect does not make the
     prepared copy available.
   - Race moves for one DID to different destinations through different
-    toolshed processes. Prove one reservation reaches the handoff and the other
+    registry processes. Prove one reservation reaches the handoff and the other
     fails.
   - Exercise same-ASP DID, remote DID, remote short-name, namespace-and-space,
     empty home-space, and piece URLs through two moves. Prove each reaches the
@@ -443,11 +426,11 @@ random space identities use existing DID routes without this registry.
 
 ## Result
 
-`https://toolshed.example/space` resolves the registered name `space` on that
+`https://registry.example/space` resolves the registered name `space` on that
 ASP. A space-move redirect keeps an old DID URL and every old name that reaches
 that DID working after an ASP-to-ASP transfer. Namespaced and moved spaces
 follow the redirects defined by Common Fabric URLs. After a piece loads, an
 owner-owned registered name is preferred, then a viewer-owned name, then the
-home-space empty path, and finally the space DID. Every toolshed process
+home-space empty path, and finally the space DID. Every registry process
 produces the same forward-resolution answer because the registry and namespace
 cache have one shared authoritative state.

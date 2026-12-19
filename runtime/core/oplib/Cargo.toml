@@ -1,0 +1,32 @@
+[package]
+name = "commonfabric-core-oplib"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["text", "search", "unicode-normalization"]
+# Shared tooling builds select the full operation surface through server.
+browser = []
+server = ["search", "dep:serde_json", "unicode-normalization"]
+search = []
+text = []
+
+[dependencies]
+zmij = "=1.0.23"
+libm = { version = "=0.2.15", default-features = false, features = ["force-soft-floats"] }
+unicode-normalization = { version = "=0.1.25", default-features = false, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+serde_json = { version = "1", optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+unicode-normalization = { version = "=0.1.25", default-features = false }
+
+[build-dependencies]
+serde_json = "1"
+unicode-normalization = { version = "=0.1.25", default-features = false }

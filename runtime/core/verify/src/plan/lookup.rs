@@ -1,0 +1,366 @@
+//! The stored field reads that determine a PLAN-101 index. The compiler,
+//! verifier and evaluator use the same proof about the query's data flow.
+
+use super::*;
+
+pub struct Lookup {
+    pub relation: RelationId,
+    pub equality: Option<Equality>,
+    pub sort: Option<(FieldId, Direction)>,
+    group_keys: Vec<OrderKey>,
+    pub grouped: Option<SearchIndexId>,
+    pub window: Option<Window>,
+}
+
+pub struct Equality {
+    pub field: FieldId,
+    pub argument: QueryArgument,
+    pub member: Option<u32>,
+}
+
+impl Lookup {
+    pub fn keys(&self) -> Vec<OrderKey> {
+        if self.grouped.is_some() && self.sort.is_none() {
+            return self.group_keys.clone();
+        }
+        let asc = |column| OrderKey {
+            column,
+            direction: Direction::Ascending,
+        };
+        let mut keys = Vec::new();
+        if let Some(eq) = &self.equality {
+            keys.push(asc(OrderColumn::Field { field: eq.field }));
+        }
+        if let Some((field, direction)) = &self.sort {
+            keys.extend(sorted_window_key(*field, direction.clone()));
+        } else {
+            if self.window.is_some() {
+                keys.push(asc(OrderColumn::InputOrder));
+            }
+            keys.push(asc(OrderColumn::RowIdentity));
+        }
+        keys
+    }
+
+    /// A longer key can serve a full equal range only when its additional
+    /// columns cannot restrict visibility (PLAN-101).
+    pub fn accepts(&self, def: &RelationDef, keys: &[OrderKey]) -> bool {
+        let expected = self.keys();
+        if keys == expected {
+            return true;
+        }
+        self.sort.is_none()
+            && self.window.is_none()
+            && self.equality.is_some()
+            && keys.first() == expected.first()
+            && keys.iter().skip(1).all(|k| match k.column {
+                OrderColumn::Field { field } => def.fields.get(&field).is_some_and(|f| {
+                    f.floor.is_none()
+                        && f.write_ceiling.is_none()
+                        && def.policies.write_ceiling.is_none()
+                }),
+                _ => true,
+            })
+    }
+}
+
+/// Recognizes one chain of row-preserving operators and a final projection.
+pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
+    let q = plan.queries.get(&id)?;
+    let [scan, rest @ ..] = q.nodes.as_slice() else {
+        return None;
+    };
+    let Operator::Scan { relation } = scan.operator else {
+        return None;
+    };
+    let def = plan.relations.get(&relation)?;
+    if !matches!(def.source, RelationSource::Stored)
+        || !q.guards.is_empty()
+        || q.output.node.0 as usize != rest.len()
+        || rest.len() > 5
+    {
+        return None;
+    }
+    let mut read = Lookup {
+        relation,
+        equality: None,
+        sort: None,
+        group_keys: vec![],
+        grouped: None,
+        window: None,
+    };
+    for (i, node) in rest.iter().enumerate() {
+        let from = match &node.operator {
+            Operator::FirstRows {
+                from,
+                key,
+                compare: inner,
+                ..
+            } if i == 0 => {
+                let sort = inner.map(|id| row_field_sort(plan, id)).unwrap_or(None);
+                if inner.is_some() && !matches!(sort,Some((r,_,_)) if r==relation) {
+                    return None;
+                }
+                if let Some(QueryNode {
+                    operator: Operator::Sort { compare, .. },
+                    ..
+                }) = rest.get(1)
+                {
+                    if sort.is_none()
+                        || row_field_sort(plan, *compare) != sort
+                        || !matches!(rest.get(2)?.operator, Operator::Window { .. })
+                    {
+                        return None;
+                    }
+                } else if !rest[1..]
+                    .iter()
+                    .all(|n| matches!(n.operator, Operator::Map { .. }))
+                {
+                    return None;
+                }
+                let body = &plan.functions.get(key.0 as usize)?.body;
+                let [resolve, column] = body.instructions.as_slice() else {
+                    return None;
+                };
+                let Operation::RowResolve {
+                    relation: r,
+                    row: ValueId(0),
+                } = resolve.operation
+                else {
+                    return None;
+                };
+                let Operation::RowGet {
+                    row: ValueId(1),
+                    field,
+                } = column.operation
+                else {
+                    return None;
+                };
+                if r != relation
+                    || !matches!(
+                        body.exit,
+                        Exit::Return {
+                            value: Some(ValueId(2))
+                        }
+                    )
+                    || def.fields.get(&field)?.ty.optional
+                {
+                    return None;
+                }
+                let mut expected = vec![OrderKey {
+                    column: OrderColumn::Field { field },
+                    direction: Direction::Ascending,
+                }];
+                if let Some((_, rank, direction)) = sort {
+                    expected.extend(sorted_window_key(rank, direction));
+                } else {
+                    expected.extend([OrderColumn::InputOrder, OrderColumn::RowIdentity].map(
+                        |column| OrderKey {
+                            column,
+                            direction: Direction::Ascending,
+                        },
+                    ));
+                }
+                read.group_keys = expected.clone();
+                read.grouped = Some(def.indexes.iter().find_map(|(&id, index)| {
+                    matches!(index,IndexDef::Ordered{keys} if *keys==expected).then_some(id)
+                })?);
+                from
+            }
+            Operator::Project {
+                from,
+                sources,
+                arguments,
+                function,
+                filter: true,
+                first: false,
+            } if i == 0 && sources.is_empty() => {
+                read.equality = Some(equality(plan, relation, *function, arguments)?);
+                from
+            }
+            Operator::Sort { from, compare } if read.sort.is_none() && read.window.is_none() => {
+                let (source, field, direction) = row_field_sort(plan, *compare)?;
+                if source != relation {
+                    return None;
+                }
+                read.sort = Some((field, direction));
+                from
+            }
+            Operator::Window { from, spec }
+                if read.window.is_none()
+                    && spec.anchor == WindowAnchor::Slice
+                    && spec.direction == Direction::Ascending
+                    && matches!(
+                        spec.order.as_slice(),
+                        [
+                            OrderKey {
+                                column: OrderColumn::InputOrder,
+                                direction: Direction::Ascending
+                            },
+                            OrderKey {
+                                column: OrderColumn::RowIdentity,
+                                direction: Direction::Ascending
+                            }
+                        ]
+                    ) =>
+            {
+                read.window = Some(spec.clone());
+                from
+            }
+            // A terminal list projection cannot change which rows the
+            // window needs. Captures are evaluated on the selected rows.
+            Operator::Project {
+                from,
+                sources,
+                first: false,
+                ..
+            } if read.window.is_some()
+                && sources.is_empty()
+                && matches!(
+                    rest.last()?.operator,
+                    Operator::Project { filter: false, .. }
+                ) =>
+            {
+                from
+            }
+            Operator::Map {
+                from,
+                function,
+                sub_key: None,
+            } if rest[i + 1..]
+                .iter()
+                .all(|n| matches!(n.operator, Operator::Map { .. })) =>
+            {
+                let reads = &plan.functions.get(function.0 as usize)?.effects.reads;
+                if reads.relations.iter().any(|r| *r != relation)
+                    || reads.fields.iter().any(|r| r.relation != relation)
+                    || !reads.queries.is_empty()
+                    || !reads.inputs.is_empty()
+                {
+                    return None;
+                }
+                from
+            }
+            _ => return None,
+        };
+        if from.node.0 as usize != i {
+            return None;
+        }
+    }
+    (read.grouped.is_some()
+        || read.equality.is_some()
+        || (read.window.is_some()
+            && (read.sort.is_some()
+                || matches!(
+                    rest.last()?.operator,
+                    Operator::Project { filter: false, .. }
+                ))))
+    .then_some(read)
+}
+
+// The complete body must compute the equality. A residual condition could
+// discard a row after the index has already stopped at the window boundary.
+fn equality(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    function: FunctionId,
+    args: &[QueryArgument],
+) -> Option<Equality> {
+    let body = &plan.functions.get(function.0 as usize)?.body;
+    let n = body.parameters.len();
+    if n != args.len() + 1 || n > 2 || body.instructions.len() > 7 {
+        return None;
+    }
+    let (last, prefix) = body.instructions.split_last()?;
+    let result = (n + prefix.len()) as u32;
+    if !matches!(body.exit,Exit::Return{value:Some(ValueId(id))} if id==result) {
+        return None;
+    }
+    let (left, right, prefix) = match last.operation {
+        Operation::BoolEq { left, right }
+            if matches!(prefix.last()?.operation, Operation::Library { .. }) =>
+        {
+            let [before @ .., less, greater] = prefix else {
+                return None;
+            };
+            let (
+                Operation::Library {
+                    op: a,
+                    arguments,
+                    regex: None,
+                },
+                Operation::Library {
+                    op: b,
+                    arguments: other,
+                    regex: None,
+                },
+            ) = (&less.operation, &greater.operation)
+            else {
+                return None;
+            };
+            if a.0 != BootstrapLibraryOp::StringLess as u32
+                || b.0 != BootstrapLibraryOp::StringGreater as u32
+                || arguments != other
+                || left.0 != result - 2
+                || right.0 != result - 1
+            {
+                return None;
+            }
+            let [a, b] = arguments.as_slice() else {
+                return None;
+            };
+            (*a, *b, before)
+        }
+        Operation::IntCompare {
+            op: Comparison::Equal,
+            left,
+            right,
+        }
+        | Operation::NumberCompare {
+            op: Comparison::Equal,
+            left,
+            right,
+        }
+        | Operation::BoolEq { left, right }
+        | Operation::EnumEq { left, right } => (left, right, prefix),
+        _ => return None,
+    };
+    let mut resolved = None;
+    let mut column = None;
+    let mut bound = args.first().cloned().map(|arg| (ValueId(0), arg, None));
+    for (i, ins) in prefix.iter().enumerate() {
+        let id = ValueId((n + i) as u32);
+        match ins.operation {
+            Operation::RowResolve { relation: r, row }
+                if r == relation && row.0 as usize == n - 1 && resolved.is_none() =>
+            {
+                resolved = Some(id)
+            }
+            Operation::RowGet { row, field } if Some(row) == resolved && column.is_none() => {
+                column = Some((id, field))
+            }
+            Operation::Constant { constant } if bound.is_none() => {
+                bound = Some((id, QueryArgument::Constant { id: constant }, None))
+            }
+            Operation::RecordGet {
+                record: ValueId(0),
+                field,
+            } if n == 2 && bound.as_ref()?.2.is_none() => {
+                bound = Some((id, args[0].clone(), Some(field)))
+            }
+            _ => return None,
+        }
+    }
+    let (value, argument, member) = bound?;
+    let (row, field) = column?;
+    let def = plan.relations.get(&relation)?.fields.get(&field)?;
+    (!def.ty.optional
+        && def.nested_path.is_none()
+        && def.ty.requires_integrity.is_none()
+        && ((left, right) == (row, value) || (right, left) == (row, value)))
+        .then_some(Equality {
+            field,
+            argument,
+            member,
+        })
+}

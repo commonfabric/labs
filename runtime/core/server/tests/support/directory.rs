@@ -1,0 +1,392 @@
+// Shared signed-directory socket harness for live protocol tests.
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+fn id(n: u8) -> [u8; 32] {
+    key(n).did().digest()
+}
+fn person(n: u8) -> Subject {
+    Subject::Principal(PrincipalId(id(n)))
+}
+
+#[derive(Default)]
+struct Records(std::sync::Mutex<Vec<Target>>);
+impl Revocations for Records {
+    fn revoked(&self, _: &MlDsa65Did, id: DelegationId, delegate: &MlDsa65Did) -> Option<bool> {
+        let records = self.0.lock().unwrap();
+        Some(
+            records.contains(&Target::Id(id))
+                || records.contains(&Target::Delegate(delegate.clone())),
+        )
+    }
+    fn record(&self, _: &MlDsa65Did, target: &Target) -> HostResult<()> {
+        self.0.lock().unwrap().push(target.clone());
+        Ok(())
+    }
+}
+
+fn policy() -> CreationPolicy {
+    CreationPolicy {
+        creators: [(did(&id(1)), 2)].into(),
+        sender_role: true,
+        invitation_lifetime_ms: 60_000,
+        invitation_by_secret: true,
+        ..Default::default()
+    }
+}
+
+struct Server {
+    addr: SocketAddr,
+    sessions: commonfabric_core_server::lifecycle::Sessions,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<HostResult<()>>,
+}
+
+impl Server {
+    async fn start(dir: &Path, server: u8) -> Self {
+        Self::start_with(dir, server, SessionConfig::default()).await
+    }
+    async fn start_with(dir: &Path, server: u8, config: SessionConfig) -> Self {
+        let public = dir.join("public");
+        fs::create_dir_all(&public).unwrap();
+        let auth = Auth::new(
+            key(server),
+            SessionConfig {
+                delegations: Some(Policy {
+                    represents_ms: 120000,
+                    reads_for_ms: 120_000,
+                    acts_for_ms: 60000,
+                    revocations: Arc::new(Records::default()),
+                }),
+                ..config
+            },
+        )
+        .unwrap();
+        let sessions = auth.sessions();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, done) = oneshot::channel();
+        let shutdown = async {
+            let _ = done.await;
+        };
+        let (path, policy) = if dir.join("creation.json").is_file() {
+            (
+                dir.join("spaces"),
+                serde_json::from_slice(&fs::read(dir.join("creation.json")).unwrap()).unwrap(),
+            )
+        } else {
+            (dir.join("directory"), policy())
+        };
+        let task = tokio::spawn(serve_directory(
+            listener,
+            public,
+            auth,
+            path,
+            policy,
+            commonfabric_core_server::compile::CompileConfig {
+                mode: commonfabric_core_server::compile::CompileMode::InProcess,
+                ..Default::default()
+            },
+            shutdown,
+        ));
+        Self {
+            addr,
+            stop,
+            task,
+            sessions,
+        }
+    }
+    async fn stop(self) {
+        drop(self.sessions);
+        self.stop.send(()).unwrap();
+        timeout(LIMIT, self.task).await.unwrap().unwrap().unwrap();
+    }
+    async fn open(&self, n: u8, chain: Vec<Vec<u8>>) -> (Socket, Control) {
+        self.scoped(n, chain, None).await
+    }
+    async fn scoped(
+        &self,
+        n: u8,
+        chain: Vec<Vec<u8>>,
+        scope: Option<Vec<u8>>,
+    ) -> (Socket, Control) {
+        open_at(self.addr, n, chain, scope).await
+    }
+    async fn connect(&self, n: u8) -> Socket {
+        let (socket, control) = self.open(n, vec![]).await;
+        assert!(matches!(control, Control::Welcome { .. }));
+        socket
+    }
+}
+async fn open_at(
+    addr: SocketAddr,
+    n: u8,
+    chain: Vec<Vec<u8>>,
+    scope: Option<Vec<u8>>,
+) -> (Socket, Control) {
+    open_requiring(addr, n, chain, scope, vec![]).await
+}
+async fn open_requiring(
+    addr: SocketAddr,
+    n: u8,
+    chain: Vec<Vec<u8>>,
+    scope: Option<Vec<u8>>,
+    requires: Vec<String>,
+) -> (Socket, Control) {
+    open_features(addr, n, chain, scope, requires, vec!["base".into()]).await
+}
+async fn open_features(
+    addr: SocketAddr,
+    n: u8,
+    chain: Vec<Vec<u8>>,
+    scope: Option<Vec<u8>>,
+    requires: Vec<String>,
+    understands: Vec<String>,
+) -> (Socket, Control) {
+    let (socket, reply, _) = open_with_anchor(addr, n, chain, scope, requires, understands).await;
+    (socket, reply)
+}
+async fn open_with_anchor(
+    addr: SocketAddr,
+    n: u8,
+    chain: Vec<Vec<u8>>,
+    scope: Option<Vec<u8>>,
+    requires: Vec<String>,
+    understands: Vec<String>,
+) -> (Socket, Control, [u8; 32]) {
+    let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+    let (inner, _) = connect_async(request).await.unwrap();
+    let mut socket = Socket {
+        inner,
+        instance: [0; 32],
+    };
+    let Control::Challenge {
+        nonce,
+        identity,
+        offers,
+        ..
+    } = Control::decode(&receive(&mut socket).await).unwrap()
+    else {
+        panic!()
+    };
+    assert!(requires.iter().all(|name| offers.contains(name)));
+    let open = Control::Open(Open {
+        kind: ClientKind::Row,
+        understands,
+        requires,
+        client_nonce: [8; 16],
+        signing_key: did(&id(n)),
+        signature: key(n)
+            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
+            .unwrap()
+            .to_vec(),
+        chain,
+        scope,
+        client: None,
+    });
+    let reply = exchange(&mut socket, open.encode().unwrap()).await;
+    let anchor = commonfabric_core_identity::session_anchor(
+        &identity,
+        &nonce,
+        &[8; 16],
+        key(n).public_key(),
+    );
+    (socket, Control::decode(&reply).unwrap(), anchor)
+}
+
+async fn receive(s: &mut Socket) -> Vec<u8> {
+    timeout(LIMIT, s.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .to_vec()
+}
+async fn exchange(s: &mut Socket, bytes: Vec<u8>) -> Vec<u8> {
+    s.send(Message::Binary(bytes.into())).await.unwrap();
+    receive(s).await
+}
+
+fn genesis(n: u8, owner: u8, time: u64) -> Create {
+    let mut g = Genesis {
+        space_id: id(n),
+        first_owner: id(owner),
+        created_at_ms: time,
+        root: None,
+        signature: vec![],
+    };
+    g.signature = key(n).try_sign(&g.signing_bytes()).unwrap().to_vec();
+    Create {
+        request_id: 1,
+        genesis: g,
+    }
+}
+
+async fn create(s: &mut Socket, m: &Create) -> [u8; 32] {
+    let bytes = exchange(s, m.encode().unwrap()).await;
+    let Created {
+        request_id: 1,
+        result:
+            CreateResult::Created {
+                space_id,
+                space_instance,
+                ..
+            },
+        ..
+    } = Created::decode(&bytes).unwrap()
+    else {
+        panic!("Create refused")
+    };
+    assert_eq!(space_id, m.genesis.space_id);
+    space_instance
+}
+
+fn subscription(space: [u8; 32], instance: [u8; 32], view: u32) -> Vec<u8> {
+    ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: view,
+        request_id: 9,
+        space: space.to_vec(),
+        instance: instance.to_vec(),
+        view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 20,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    })
+    .encode()
+    .unwrap()
+}
+
+type Space = ([u8; 32], [u8; 32]);
+
+async fn subscribe(s: &mut Socket, (space, instance): Space, view: u32) -> FirstMessage {
+    let result = exchange(s, subscription(space, instance, view)).await;
+    let ServerMessage::First(m) = ServerMessage::decode(&result).unwrap() else {
+        panic!("Subscription refused")
+    };
+    assert_eq!(&m.dictionaries.identifiers[4..36], &instance);
+    assert_eq!(m.sub_id, view);
+    m
+}
+
+async fn setup(server: &Server) -> (Socket, Space) {
+    let mut s = server.connect(1).await;
+    let instance = create(&mut s, &genesis(10, 1, 7)).await;
+    (s, (id(10), instance))
+}
+
+fn review(space: [u8; 32], verb: SpaceVerbId) -> Vec<u8> {
+    Review {
+        space_id: space,
+        request_id: 5,
+        verb_id: verb as u32,
+    }
+    .encode()
+    .unwrap()
+}
+async fn nonce(s: &mut Socket, space: [u8; 32], verb: SpaceVerbId) -> [u8; 32] {
+    let n = Nonce::decode(&exchange(s, review(space, verb)).await).unwrap();
+    assert!(n.expires_at_ms >= now());
+    n.nonce
+}
+
+fn evidence(
+    signer: u8,
+    space: [u8; 32],
+    verb: SpaceVerbId,
+    args: &[u8],
+    nonce: [u8; 32],
+) -> Vec<u8> {
+    evidence_on(ReviewSurface::Terminal, signer, space, verb, args, nonce)
+}
+
+fn evidence_on(
+    surface: ReviewSurface,
+    signer: u8,
+    space: [u8; 32],
+    verb: SpaceVerbId,
+    args: &[u8],
+    nonce: [u8; 32],
+) -> Vec<u8> {
+    let mut bytes = space_review_signing_bytes(&core::Review {
+        space_id: space,
+        verb_id: verb,
+        args_digest: content_hash(args),
+        nonce,
+        gesture_time_ms: now() as i64,
+        surface,
+    });
+    bytes.extend(key(signer).try_sign(&bytes).unwrap());
+    bytes
+}
+
+fn event(
+    (space, instance): Space,
+    n: u8,
+    verb: SpaceVerbId,
+    arguments: Vec<u8>,
+    evidence: Option<Vec<u8>>,
+) -> EventMessage {
+    EventMessage {
+        space: space.to_vec(),
+        instance: instance.to_vec(),
+        handler: verb as u32,
+        client_event_id: vec![n; 32],
+        plan: None,
+        created_at_ms: now() as f64,
+        arguments,
+        evidence,
+        session_values: vec![],
+        owning_row: None,
+        dependencies: vec![],
+    }
+}
+
+async fn signed(
+    s: &mut Socket,
+    target: Space,
+    n: u8,
+    verb: SpaceVerb<'_>,
+    signer: u8,
+) -> EventMessage {
+    let proof = if verb == SpaceVerb::Leave {
+        None
+    } else {
+        let challenge = nonce(s, target.0, verb.id()).await;
+        Some(evidence(
+            signer,
+            target.0,
+            verb.id(),
+            &verb.arguments(),
+            challenge,
+        ))
+    };
+    event(target, n, verb.id(), verb.arguments(), proof)
+}
+
+async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
+    let bytes = exchange(s, ClientMessage::Event(m.clone()).encode().unwrap()).await;
+    let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
+    assert_eq!(frame.outcomes[0].client_event_id, m.client_event_id);
+    frame
+}
+async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb<'_>) -> FrameMessage {
+    let m = signed(s, target, n, verb, 1).await;
+    let f = invoke(s, m).await;
+    assert!(
+        matches!(f.outcomes[0].kind, Outcome::Committed { .. }),
+        "{f:?}"
+    );
+    f
+}

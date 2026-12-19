@@ -1,0 +1,13 @@
+{
+  "schema": {
+    "name": "WorkerResult",
+    "revision": 1
+  },
+  "request": "req_58d1",
+  "claimant": "did:key:z6MkHarness",
+  "event": "result:req_58d1",
+  "state": "completed",
+  "result": {
+    "order": "Two sourdough loaves for Friday."
+  }
+}

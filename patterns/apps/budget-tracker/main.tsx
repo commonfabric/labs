@@ -1,32 +1,247 @@
-/**
- * A budget tracker with an expense form on the left and a data view on the
- * right. You add and remove expenses with a description, amount, and category,
- * set a spending limit per category, and see the total spent, totals by
- * category, and each category's spending against its limit.
- */
-import { Default, NAME, pattern, UI, Writable } from "commonfabric";
-import { type CategoryBudget, type Expense } from "./schemas.tsx";
-import DataView from "./data-view.tsx";
-import ExpenseForm from "./expense-form.tsx";
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
 
-interface State {
-  expenses: Writable<Expense[] | Default<[]>>;
-  budgets: Writable<CategoryBudget[] | Default<[]>>;
+/** Tracks shared expenses and category limits with session-local forms. */
+
+import {
+  type Default,
+  handler,
+  myRole,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+import {
+  type Addition,
+  editAmount,
+  editBudgetCategory,
+  editCategory,
+  editDescription,
+  editLimit,
+  type Forms,
+  removeBudget,
+  removeBudgetRow,
+  setBudget,
+  status,
+  statusText,
+  submitBudget,
+  today,
+  validExpense,
+} from "./forms.ts";
+
+interface Expense {
+  description: string;
+  amount: number;
+  category: string;
+  date: string;
 }
 
-export default pattern<State>(({ expenses, budgets }) => {
-  const dataView = DataView({ expenses, budgets });
-  const expenseForm = ExpenseForm({ expenses, budgets });
+type Input = Forms & { expenses: Default<Expense[], []> };
 
-  return {
-    [NAME]: "Budget Tracker",
-    [UI]: (
-      <div style={{ display: "flex", gap: "2rem", padding: "1rem" }}>
-        <div style={{ flex: 1 }}>{expenseForm}</div>
-        <div style={{ flex: 1 }}>{dataView}</div>
-      </div>
-    ),
-    expenses,
-    budgets,
-  };
+const addExpense = handler<Addition, Input>((e, s, { utcDay }) => {
+  if (!validExpense(e.description, e.amount)) return;
+  s.expenses.push({
+    description: e.description.trim(),
+    amount: e.amount,
+    category: e.category || "Other",
+    date: e.date || today(utcDay),
+  });
 });
+
+const submitExpense = handler<void, Input>((_, s, { utcDay }) => {
+  const amount = Number(s.amount);
+  if (!validExpense(s.description, amount)) return;
+  s.expenses.push({
+    description: s.description.trim(),
+    amount,
+    category: s.category.trim() || "Other",
+    date: today(utcDay),
+  });
+  s.description = "";
+  s.amount = "";
+  s.category = "Other";
+});
+
+const removeExpense = handler<{ expense: Expense }, Input>(({ expense }, s) => {
+  if (s.expenses.includes(expense)) s.expenses.remove(expense);
+});
+
+/** Uses the first expense in each group to order categories. */
+function tracker(s: PatternState<Input>) {
+  const editable = myRole() === "owner" || myRole() === "writer";
+  const discard = removeExpense(s);
+  const clear = removeBudgetRow(s);
+  const totalSpent = s.expenses.reduce((sum, e) => sum + e.amount, 0);
+  // Free text stays in values. The first expense supplies the row identity.
+  const spentByCategory = s.expenses.filter((e) =>
+    s.expenses.find((x) =>
+      (x.category || "Other") === (e.category || "Other")
+    ) === e
+  ).map((e) => {
+    const category = e.category || "Other";
+    const spent = s.expenses.filter((x) => (x.category || "Other") === category)
+      .reduce((sum, x) => sum + x.amount, 0);
+    return { category, spent };
+  });
+  const categories = spentByCategory.map((entry) => entry.category).concat(
+    s.budgets.filter((b) =>
+      !spentByCategory.some((entry) => entry.category === b.category) &&
+      s.budgets.find((x) => x.category === b.category) === b
+    ).map((b) => b.category),
+  );
+  const budgetStatus = categories.toSorted((a, b) => a < b ? -1 : a > b ? 1 : 0)
+    .map((category) => status(category, spentByCategory, s.budgets));
+  return {
+    name: "Budget Tracker",
+    expenses: s.expenses.map((e) => ({
+      description: e.description,
+      amount: e.amount,
+      category: e.category,
+      date: e.date,
+    })),
+    budgets: s.budgets.map((b) => ({ category: b.category, limit: b.limit })),
+    totalSpent,
+    spentByCategory,
+    budgetStatus,
+    addExpense: addExpense(s),
+    expenseRows: s.expenses,
+    removeExpense: discard,
+    setBudget: setBudget(s),
+    removeBudget: removeBudget(s),
+    [UI]: (
+      <section style="display:flex;flex-wrap:wrap;gap:2rem;padding:1rem;font-family:system-ui;font-variant-numeric:tabular-nums">
+        <div style="flex:1 1 18rem">
+          {editable && (
+            <div style="display:grid;gap:0.5rem">
+              <h3>Add Expense</h3>
+              <cf-input
+                aria-label="Description"
+                placeholder="Description"
+                value={s.description}
+                oncf-input={editDescription(s)}
+              />
+              <cf-input
+                aria-label="Amount"
+                placeholder="Amount"
+                value={s.amount}
+                oncf-input={editAmount(s)}
+              />
+              <cf-input
+                aria-label="Category"
+                placeholder="Category"
+                value={s.category}
+                oncf-input={editCategory(s)}
+              />
+              <button type="button" onClick={submitExpense(s)}>
+                Add Expense
+              </button>
+            </div>
+          )}
+          <h4>Expenses ({s.expenses.length})</h4>
+          {s.expenses.map((e) => (
+            <div style="display:flex;gap:0.5rem;padding:0.5rem;border-bottom:1px solid #eee">
+              <span style="flex:1">
+                {e.description} - ${e.amount} ({e.category})
+              </span>
+              {editable && (
+                <button
+                  type="button"
+                  aria-label={`Remove expense ${s.expenses.indexOf(e) + 1}`}
+                  onClick={() => discard({ expense: e })}
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          ))}
+          {editable && (
+            <div style="display:grid;gap:0.5rem">
+              <h3>Set Budget Limit</h3>
+              <cf-input
+                aria-label="Budget category"
+                placeholder="Category (e.g. Food)"
+                value={s.budgetCategory}
+                oncf-input={editBudgetCategory(s)}
+              />
+              <cf-input
+                aria-label="Monthly limit"
+                placeholder="Monthly limit"
+                value={s.limit}
+                oncf-input={editLimit(s)}
+              />
+              <button type="button" onClick={submitBudget(s)}>
+                Set Budget
+              </button>
+            </div>
+          )}
+          <h4>Budgets ({s.budgets.length})</h4>
+          {s.budgets.map((b) => (
+            <div style="display:flex;gap:0.5rem;padding:0.5rem">
+              <span style="flex:1">{b.category}: ${b.limit}</span>
+              {editable && (
+                <button
+                  type="button"
+                  aria-label={`Remove budget ${b.category}`}
+                  onClick={() => clear({ budget: b })}
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          ))}
+          {editable && (
+            <details>
+              <summary>Debug: Form State</summary>
+              <pre style="white-space:pre-wrap">{`Description: ${s.description}\nAmount: ${s.amount}\nCategory: ${s.category}\nBudget category: ${s.budgetCategory}\nLimit: ${s.limit}`}</pre>
+            </details>
+          )}
+          <details>
+            <summary>Debug: Raw Data</summary>
+            {s.expenses.map((e) => (
+              <p>{e.date} · {e.description} · {e.amount} · {e.category}</p>
+            ))}
+            {s.budgets.map((b) => <p>{b.category} · {b.limit}</p>)}
+          </details>
+        </div>
+        <div style="flex:1 1 18rem;overflow-wrap:anywhere">
+          <h3>Summary</h3>
+          <strong role="status" aria-label="Total Spent">
+            Total Spent: ${totalSpent.toFixed(2)}
+          </strong>
+          <h4>By Category</h4>
+          {spentByCategory.map((entry) => (
+            <div role="note" aria-label={entry.category}>
+              {entry.category}: ${entry.spent.toFixed(2)}
+            </div>
+          ))}
+          <h4>Budget Status</h4>
+          {budgetStatus.map((item) => (
+            <div
+              role="status"
+              aria-label={item.category}
+              style={{
+                padding: "0.5rem",
+                marginBottom: "0.25rem",
+                borderRadius: "4px",
+                backgroundColor: (item.percentUsed ?? 0) > 100
+                  ? "#fee"
+                  : "#efe",
+              }}
+            >
+              {statusText(
+                item.category,
+                item.spent,
+                item.limit,
+                item.percentUsed,
+              )}
+            </div>
+          ))}
+        </div>
+      </section>
+    ),
+  };
+}
+
+/** Shared ledger with a read-only summary for readers. */
+export default pattern(tracker);

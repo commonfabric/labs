@@ -1,0 +1,133 @@
+{
+  "title": "Under the strict mode a call that changes something is refused when the turn holds no evidence of a direct command",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-TOOL-4"
+    ],
+    "requirements": [
+      "AGENT-30"
+    ],
+    "tests": [
+      "T-AGENT-7"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "write_file",
+            "read_file"
+          ]
+        }
+      ],
+      "enforcement": "enforce-strict"
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "write_file",
+                "input": {
+                  "path": "note.txt",
+                  "content": "rye"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I could not write the file."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Write the note."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "write_file"
+            }
+          },
+          {
+            "output": {
+              "tool": "write_file",
+              "contains": [
+                "write_file"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "write_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

@@ -1,0 +1,898 @@
+//! Deterministic inputs and transactional effects of one full-plan run.
+
+use std::rc::Rc;
+
+use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_kernel::{Clearance, TimedLabel};
+use commonfabric_core_oplib::Fuel;
+
+use super::{Datum, RowKey, RowTable, RunFault};
+
+#[cfg(target_arch = "wasm32")]
+type SnapshotTable<V> = RowTable<V>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use tracked::{SnapshotTable, Versioned};
+
+#[cfg(target_arch = "wasm32")]
+type Versioned<T> = T;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod tracked {
+    use super::*;
+    use crate::eval::LookupCache;
+    use std::{
+        cell::RefCell,
+        collections::btree_map,
+        ops::{Deref, DerefMut},
+    };
+
+    /// An index holds the version it observed. A mutable borrow separates
+    /// that version from the live table even across clones and replacements.
+    #[derive(Clone, Default)]
+    pub struct Versioned<T> {
+        data: T,
+        version: Rc<()>,
+    }
+
+    impl<T> Versioned<T> {
+        pub(crate) fn version(&self) -> Rc<()> {
+            self.version.clone()
+        }
+    }
+
+    impl<T> Deref for Versioned<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.data
+        }
+    }
+
+    impl<T> DerefMut for Versioned<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            Rc::make_mut(&mut self.version);
+            &mut self.data
+        }
+    }
+
+    impl<T, U, const N: usize> From<[U; N]> for Versioned<T>
+    where
+        T: From<[U; N]>,
+    {
+        fn from(items: [U; N]) -> Self {
+            Self {
+                data: items.into(),
+                version: Rc::default(),
+            }
+        }
+    }
+
+    impl<T, U> FromIterator<U> for Versioned<T>
+    where
+        T: FromIterator<U>,
+    {
+        fn from_iter<I: IntoIterator<Item = U>>(items: I) -> Self {
+            Self {
+                data: items.into_iter().collect(),
+                version: Rc::default(),
+            }
+        }
+    }
+
+    impl<'a, T> IntoIterator for &'a Versioned<T>
+    where
+        &'a T: IntoIterator,
+    {
+        type Item = <&'a T as IntoIterator>::Item;
+        type IntoIter = <&'a T as IntoIterator>::IntoIter;
+        fn into_iter(self) -> Self::IntoIter {
+            self.data.into_iter()
+        }
+    }
+
+    #[derive(Default)]
+    struct PositionChanges {
+        consumer: Option<Rc<()>>,
+        table: Rc<()>,
+        rows: std::collections::BTreeSet<RowKey>,
+    }
+
+    struct Usage<V> {
+        bytes: usize,
+        measure: fn(&V) -> usize,
+        dirty: std::collections::BTreeSet<RowKey>,
+    }
+
+    /// Keeps derived indexes local to the exact table they describe. A new
+    /// snapshot starts cold. Untracked bulk edits discard all derived state.
+    pub struct SnapshotTable<V> {
+        data: Rc<RowTable<V>>,
+        usage: Option<Usage<V>>,
+        pub(crate) keyed: RefCell<crate::runtime::keyed::Indexes>,
+        pub(crate) slices: RefCell<crate::eval::Slices>,
+        slice_positions: RefCell<PlanTable<RelationId, PositionChanges>>,
+        pub(crate) cache: RefCell<LookupCache>,
+        positions: RefCell<PlanTable<RelationId, PositionChanges>>,
+        orders: RefCell<PlanTable<RelationId, Rc<()>>>,
+    }
+
+    impl<V> From<RowTable<V>> for SnapshotTable<V> {
+        fn from(data: RowTable<V>) -> Self {
+            Self {
+                data: Rc::new(data),
+                usage: None,
+                keyed: Default::default(),
+                slices: Default::default(),
+                slice_positions: Default::default(),
+                cache: Default::default(),
+                positions: Default::default(),
+                orders: Default::default(),
+            }
+        }
+    }
+
+    impl<V> Default for SnapshotTable<V> {
+        fn default() -> Self {
+            RowTable::default().into()
+        }
+    }
+
+    impl<V: Clone> Clone for SnapshotTable<V> {
+        fn clone(&self) -> Self {
+            Self {
+                data: self.data.clone(),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl<V, const N: usize> From<[(RowKey, V); N]> for SnapshotTable<V> {
+        fn from(rows: [(RowKey, V); N]) -> Self {
+            RowTable::from(rows).into()
+        }
+    }
+
+    impl<V> FromIterator<(RowKey, V)> for SnapshotTable<V> {
+        fn from_iter<I: IntoIterator<Item = (RowKey, V)>>(rows: I) -> Self {
+            RowTable::from_iter(rows).into()
+        }
+    }
+
+    impl<V> Deref for SnapshotTable<V> {
+        type Target = RowTable<V>;
+        fn deref(&self) -> &Self::Target {
+            &self.data
+        }
+    }
+
+    impl<V: Clone> DerefMut for SnapshotTable<V> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.usage = None;
+            self.cache.take();
+            self.slices.take();
+            self.slice_positions.take();
+            self.positions.take();
+            self.orders.take();
+            self.keyed.take();
+            Rc::make_mut(&mut self.data)
+        }
+    }
+
+    impl<'a, V> IntoIterator for &'a SnapshotTable<V> {
+        type Item = (&'a RowKey, &'a V);
+        type IntoIter = btree_map::Iter<'a, RowKey, V>;
+        fn into_iter(self) -> Self::IntoIter {
+            self.data.iter()
+        }
+    }
+
+    impl<V: Clone> Extend<(RowKey, V)> for SnapshotTable<V> {
+        fn extend<I: IntoIterator<Item = (RowKey, V)>>(&mut self, rows: I) {
+            for (key, value) in rows {
+                self.insert(key, value);
+            }
+        }
+    }
+
+    impl SnapshotTable<super::Row> {
+        /// Measure each row once, then only rows touched since the last read.
+        pub(super) fn decoded_bytes(&mut self) -> usize {
+            let usage = self.usage.get_or_insert_with(|| Usage {
+                bytes: self.data.values().map(super::Row::estimated_bytes).sum(),
+                measure: super::Row::estimated_bytes,
+                dirty: Default::default(),
+            });
+            for key in std::mem::take(&mut usage.dirty) {
+                if let Some(row) = self.data.get(&key) {
+                    usage.bytes += row.estimated_bytes();
+                }
+            }
+            usage.bytes
+        }
+    }
+
+    impl<V: Clone> SnapshotTable<V> {
+        /// Identifies the ordering for a relation even across table replacement.
+        pub(crate) fn order_version(&self, relation: RelationId) -> Rc<()> {
+            self.orders
+                .borrow_mut()
+                .entry(relation)
+                .or_default()
+                .clone()
+        }
+
+        /// One set of pending moves feeds all equality indexes on a relation.
+        /// The table token changes on replacement or an untracked bulk edit.
+        pub(crate) fn take_positions(
+            &self,
+            relation: RelationId,
+        ) -> (Rc<()>, std::collections::BTreeSet<RowKey>) {
+            let mut changes = self.positions.borrow_mut();
+            let change = changes.entry(relation).or_default();
+            (change.table.clone(), std::mem::take(&mut change.rows))
+        }
+
+        pub(crate) fn slice_moves(
+            &self,
+            relation: RelationId,
+            owner: &Rc<()>,
+        ) -> (Rc<()>, std::collections::BTreeSet<RowKey>) {
+            let mut changes = self.slice_positions.borrow_mut();
+            let change = changes.entry(relation).or_default();
+            // A consumer that missed a move must rebuild even when the
+            // same order table is paired again with its original rows.
+            if !change
+                .consumer
+                .as_ref()
+                .is_some_and(|c| Rc::ptr_eq(c, owner))
+            {
+                *change = PositionChanges {
+                    consumer: Some(owner.clone()),
+                    ..Default::default()
+                };
+            }
+            (change.table.clone(), std::mem::take(&mut change.rows))
+        }
+
+        fn changed(&mut self, key: &RowKey) {
+            self.slices.get_mut().changed(key);
+            if let Some(change) = self.slice_positions.get_mut().get_mut(&key.relation) {
+                change.rows.insert(key.clone());
+            }
+            if let Some(usage) = &mut self.usage
+                && usage.dirty.insert(key.clone())
+                && let Some(old) = self.data.get(key)
+            {
+                usage.bytes -= (usage.measure)(old);
+            }
+            if let Some(change) = self.positions.get_mut().get_mut(&key.relation) {
+                change.rows.insert(key.clone());
+            }
+            self.orders.get_mut().remove(&key.relation);
+            self.keyed.get_mut().changed(key);
+            self.cache.get_mut().changed(key);
+        }
+
+        pub fn insert(&mut self, key: RowKey, value: V) -> Option<V> {
+            self.changed(&key);
+            Rc::make_mut(&mut self.data).insert(key, value)
+        }
+
+        pub fn remove(&mut self, key: &RowKey) -> Option<V> {
+            if self.usage.is_some() && !self.data.contains_key(key) {
+                return None;
+            }
+            self.changed(key);
+            Rc::make_mut(&mut self.data).remove(key)
+        }
+
+        pub fn get_mut(&mut self, key: &RowKey) -> Option<&mut V> {
+            self.changed(key);
+            Rc::make_mut(&mut self.data).get_mut(key)
+        }
+    }
+}
+
+/// A materialized row with a separate existence label and labeled absent slots.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Row {
+    pub existence: TimedLabel,
+    pub fields: PlanTable<FieldId, Datum>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Row {
+    /// Estimates decoded field storage and the identity and order entries
+    /// of a cached row. Shared payloads are charged to each occurrence.
+    fn estimated_bytes(&self) -> usize {
+        fn bytes(value: &Datum) -> usize {
+            let extra = match &*value.value {
+                super::Value::Text(t)
+                | super::Value::Principal(t)
+                | super::Value::Trusted(_, t) => t.index_key().len(),
+                super::Value::Bytes(b) | super::Value::Opaque(b) => b.0.len(),
+                super::Value::Blob(b) => 104 + b.media_type.len(),
+                super::Value::Vector { components, .. } => components.len() * 4,
+                _ => 0,
+            };
+            std::mem::size_of::<Datum>()
+                + std::mem::size_of::<super::Value>()
+                + extra
+                + value.children().map(bytes).sum::<usize>()
+        }
+        256 + self.fields.values().map(bytes).sum::<usize>()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl World {
+    /// Estimated size of the decoded rows, text history and indexes after evaluation.
+    pub fn projection_bytes(&mut self) -> usize {
+        use super::collaborative::{Address, TextState};
+
+        self.rows.decoded_bytes()
+            + self.text.len() * size_of::<(Address, TextState)>()
+            + self.text.values().map(TextState::heap_bytes).sum::<usize>()
+            + self.positions.len() * size_of::<(Address, Address)>()
+            + self.rows.cache.borrow().estimated_bytes()
+            + self.rows.slices.borrow().bytes()
+            + self.rows.keyed.borrow().estimated_bytes()
+    }
+}
+
+/// Installed repeatable sink and the labels governing each derived request.
+#[derive(Clone)]
+pub struct EmbeddingBinding {
+    pub model: [u8; 32],
+    pub dimension: usize,
+    pub ceiling: TimedLabel,
+    pub response: TimedLabel,
+}
+
+impl EmbeddingBinding {
+    /// Checks the response against the binding that identified the request.
+    pub(super) fn accepts(&self, origin: &VectorOrigin, components: &[Component]) -> bool {
+        matches!(origin, VectorOrigin::Model { digest } if *digest == self.model)
+            && components.len() == self.dimension
+    }
+}
+
+/// Only the host can supply a verified provider and its audited omission.
+/// The host checks the current policy epoch and binds the exact projection.
+#[derive(Clone)]
+pub struct ListingOmission {
+    provider: PlanHash,
+    view: ViewId,
+}
+
+impl ListingOmission {
+    pub fn authorized(
+        provider: &commonfabric_core_verify::VerifiedPlan<'_>,
+        view: ViewId,
+    ) -> Option<Self> {
+        provider
+            .interface
+            .listing_exports
+            .contains(&view)
+            .then_some(Self {
+                provider: provider.hash(),
+                view,
+            })
+    }
+
+    /// Identifies the provider for the private omission log.
+    pub fn source(&self) -> (PlanHash, ViewId) {
+        (self.provider, self.view)
+    }
+}
+
+/// A read-only projection scoped to one reader and one invocation snapshot.
+#[derive(Clone)]
+pub struct ReferenceRead {
+    pub(crate) members: Option<super::MemberSnapshot>,
+    pub(crate) role: Option<commonfabric_core_store::schema::Role>,
+    reader: Text,
+    outcome: crate::availability::Outcome<Row>,
+}
+
+impl ReferenceRead {
+    pub fn new(reader: Text, outcome: crate::availability::Outcome<Row>) -> Self {
+        Self {
+            reader,
+            outcome,
+            role: None,
+            members: None,
+        }
+    }
+
+    /// The me row is independent of whether the referenced row is readable.
+    pub fn viewer_role(
+        &self,
+        session: &crate::cfc::Session,
+    ) -> Result<commonfabric_core_store::schema::Role, UnavailableReason> {
+        self.role
+            .filter(|_| session.is_reader(&self.reader))
+            .ok_or(UnavailableReason::Refused)
+    }
+
+    /// A result cannot be reused by a different reader.
+    pub fn get(&self, session: &crate::cfc::Session) -> Result<&Row, UnavailableReason> {
+        if !session.is_reader(&self.reader) {
+            return Err(UnavailableReason::Refused);
+        }
+        self.outcome.as_ref().map_err(|fault| match fault.reason {
+            crate::availability::Reason::Syncing => UnavailableReason::Syncing,
+            _ => UnavailableReason::Refused,
+        })
+    }
+}
+
+/// Authenticated inputs shared by function calls in one event.
+#[derive(Clone, Default)]
+pub struct World {
+    pub issue_instance: Option<Id>,
+    /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
+    pub issues: Option<crate::issues::Candidates>,
+    /// Other tabs' values in the client image, keyed by the host's entry number.
+    pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
+    /// Foreign instance projections authenticated for a single reader.
+    pub instance_members: PlanTable<Id, (Text, super::MemberSnapshot)>,
+    /// Authenticated viewer, effective role and source space audience for each handle.
+    pub instance_roles: PlanTable<Id, (Text, commonfabric_core_store::schema::Role, TimedLabel)>,
+    pub references: RowTable<ReferenceRead>,
+    /// Exact deferred leaves in a strict, query-local member projection.
+    /// Projecting such a leaf refuses the read. Nothing is stored at this address.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub deferred: Vec<(TypeId, Datum)>,
+    /// Imported configured values admitted by the host for this exact invocation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub configured: PlanTable<(InterfaceId, SubPlanUseId), Datum>,
+    /// Audited provider omissions. Missing evidence leaves the read strict.
+    pub listing_omissions: PlanTable<(QueryId, RowKey), ListingOmission>,
+    /// Field partitions materialized by the host for this authenticated snapshot.
+    pub scoped_fields: Versioned<PlanKeys<FieldUse>>,
+    /// Provider-authorized setter capabilities for exported writable fields.
+    pub member_writers: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
+    /// Exact events admitted by trusted gesture review for this transaction.
+    pub reviewed_events: PlanTable<(HandlerId, PolicyId), Datum>,
+    /// Labeled absence or refusal decisions, independent of the withheld payload.
+    pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
+    /// Authenticated member projections, including absence and UI presence.
+    pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
+    /// The read-only source behind a projected collaborative string.
+    pub member_text: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
+    /// Read-only text from a separately installed provider. Its fields are
+    /// never addressable as local rows or editor destinations.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub borrowed_text:
+        PlanTable<super::collaborative::Address, (Datum, super::collaborative::TextState)>,
+    pub positions:
+        Versioned<PlanTable<super::collaborative::Address, super::collaborative::Address>>,
+    pub text: PlanTable<super::collaborative::Address, super::collaborative::TextState>,
+    #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+    pub wishes: crate::wish::Sources,
+    pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
+    #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+    pub embeddings: PlanTable<String, EmbeddingBinding>,
+    /// Only the authenticated session for this partition can see non-space rows.
+    pub partitions: RowTable<Vec<u8>>,
+    pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
+    pub rows: SnapshotTable<Row>,
+    pub tombstones: Versioned<RowTable<TimedLabel>>,
+    /// Declared existence labels of the relations.
+    pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,
+    /// Authenticated bounds on row and tombstone existence, including rows that
+    /// could be present in a different snapshot. A mixed-label relation must
+    /// supply a bound here or through its membership write ceiling.
+    pub existence_ceilings: PlanTable<RelationId, TimedLabel>,
+    /// Stored occurrence order where it differs from row-identifier order.
+    pub row_order: SnapshotTable<(u64, TimedLabel)>,
+    /// The first free position of a relation whose stored rows are not in
+    /// `rows`. An event can append to such a relation and read nothing of it.
+    pub append_positions: PlanTable<RelationId, u64>,
+    /// Order positions named by authenticated query cursors.
+    /// The cursor value's label covers the saved order, including upstream keys.
+    pub cursors: PlanTable<Bytes, QueryCursor>,
+    /// Authenticated non-caller parameters for queries in this snapshot.
+    pub query_parameters: PlanTable<(QueryId, ParameterId), Datum>,
+    pub field_labels: Versioned<PlanTable<(RelationId, FieldId), TimedLabel>>,
+    pub context: PlanTable<ContextValue, Datum>,
+    pub reasons: PlanTable<ParameterId, Datum>,
+    pub destinations: PlanTable<Destination, WritePolicy>,
+    pub integrity: Versioned<PlanTable<PolicyId, Clearance>>,
+}
+
+/// The explicit fields and complete upstream order saved at a window cursor.
+#[derive(Clone)]
+pub struct QueryCursor {
+    pub fields: PlanTable<FieldId, Datum>,
+    pub input_order: Rc<QueryOrder>,
+    pub id: Id,
+}
+
+/// The stable order position produced by an upstream query operator.
+#[derive(Clone)]
+pub enum QueryOrder {
+    Scan {
+        occurrence: Option<u64>,
+        id: Id,
+    },
+    Ordinal(u64),
+    Identity(Id),
+    Field {
+        value: Datum,
+        direction: Direction,
+    },
+    Tuple {
+        keys: Vec<Rc<QueryOrder>>,
+        direction: Direction,
+    },
+}
+
+/// The policy checked at a commit boundary for one destination.
+#[derive(Clone)]
+pub struct WritePolicy {
+    pub ceiling: TimedLabel,
+    pub integrity: Option<Clearance>,
+}
+
+/// A destination selected by the operation and the resolved reference.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Destination {
+    Field(RelationId, FieldId),
+    Membership(RelationId),
+    Handler(HandlerId),
+    Effect(EffectId),
+    Member(InterfaceId, VerbId),
+    Verb(commonfabric_core_ir::identity::Id),
+    Collection(commonfabric_core_ir::identity::Id),
+    Instance(SubPlanUseId),
+}
+
+/// A staged handler operation. The host receives these only as an atomic batch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Change {
+    Set(RowKey, FieldId, Datum),
+    Create(RowKey, Row),
+    Remove(RowKey),
+    MoveAfter(RowKey, RowKey),
+    Send(HandlerId, Datum),
+    Enqueue(EffectId, Datum),
+    SendMember(Datum, InterfaceId, VerbId, Datum),
+    SendVerb(Datum, Datum),
+    Collection(CollectionEdit),
+    CreateInstance { target: Datum, instance: Datum },
+}
+
+impl Change {
+    /// Replays in event order, retaining removed anchors until all moves have resolved.
+    pub(super) fn reorder(&self, keys: &mut Vec<RowKey>) {
+        match self {
+            Self::Create(key, _) => keys.push(key.clone()),
+            Self::MoveAfter(key, anchor) => {
+                let index = keys.iter().position(|k| k == key).expect("live row");
+                let row = keys.remove(index);
+                let at = keys.iter().position(|k| k == anchor).expect("live anchor");
+                keys.insert(at + 1, row);
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns the boundary values whose publication depends on admission.
+    pub(super) fn payloads(&mut self) -> impl Iterator<Item = &mut Datum> {
+        let values = match self {
+            Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => {
+                [Some(value), None, None, None]
+            }
+            Self::SendMember(target, _, _, value)
+            | Self::SendVerb(target, value)
+            | Self::CreateInstance {
+                target,
+                instance: value,
+            } => [Some(target), Some(value), None, None],
+            Self::Collection(edit) => match edit {
+                CollectionEdit::Append {
+                    collection,
+                    value,
+                    occurrence,
+                } => [Some(collection), Some(value), Some(occurrence), None],
+                CollectionEdit::Insert {
+                    collection,
+                    value,
+                    before,
+                    occurrence,
+                } => [
+                    Some(collection),
+                    Some(value),
+                    Some(before),
+                    Some(occurrence),
+                ],
+                CollectionEdit::Move {
+                    collection,
+                    occurrence,
+                    before,
+                } => [Some(collection), Some(occurrence), before.as_mut(), None],
+                CollectionEdit::Remove {
+                    collection,
+                    occurrence,
+                } => [Some(collection), Some(occurrence), None, None],
+            },
+            Self::MoveAfter(..) | Self::Create(..) | Self::Remove(..) => [None, None, None, None],
+        };
+        values.into_iter().flatten()
+    }
+}
+
+/// A collection edit supplied to subsequent reads as part of the overlay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CollectionEdit {
+    Append {
+        collection: Datum,
+        value: Datum,
+        occurrence: Datum,
+    },
+    Insert {
+        collection: Datum,
+        value: Datum,
+        before: Datum,
+        occurrence: Datum,
+    },
+    Move {
+        collection: Datum,
+        occurrence: Datum,
+        before: Option<Datum>,
+    },
+    Remove {
+        collection: Datum,
+        occurrence: Datum,
+    },
+}
+
+/// A read of a host-owned binding, index, output, or collection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Read {
+    /// Returns Undefined while pending, Text on failure or a model vector on success.
+    Embedding {
+        sink: String,
+        model: [u8; 32],
+        dimension: usize,
+        text: Datum,
+    },
+    QueryRef(Datum, Vec<Datum>, Cardinality),
+    TextSearch(QueryId, Vec<Datum>),
+    Nearest(QueryId, Vec<Datum>),
+    Collection(Datum),
+    CollectionPoint(Datum, Datum),
+    Output(Datum, Cardinality),
+}
+
+/// Host-owned reads include shape labels and the labels of all contributors.
+///
+/// A refusal carries a labeled observation, including when no matching row
+/// exists. Work is charged against the current run's budget before it occurs.
+pub trait SnapshotReader {
+    fn read(
+        &self,
+        request: Read,
+        world: &World,
+        staged: &[Staged],
+        fuel: &mut Fuel,
+    ) -> Result<ReadValue, ReadFault>;
+}
+
+/// The result shape and the separate label of the work needed to produce it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadValue {
+    pub value: Datum,
+    pub work_label: TimedLabel,
+}
+
+/// The label on a relational refusal or failure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadFault {
+    pub fault: RunFault,
+    pub label: TimedLabel,
+}
+
+/// A staged operation, its destination, and its instruction site.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Staged {
+    /// New verb handles and occurrence captures installed atomically with the instance.
+    pub bound_verbs: PlanTable<Id, (VerbCapture, Datum)>,
+    pub text: Option<super::collaborative::TextWrite>,
+    pub change: Change,
+    pub destination: Destination,
+    pub site: InstructionSite,
+
+    /// Operation label joined with the admission observation at commit. For
+    /// [`Change::Set`], the value label carries the integrity checked against
+    /// the write-side floor.
+    pub label: TimedLabel,
+}
+
+// Keep ordinary writes comparable with the independent executor's traces.
+impl std::fmt::Debug for Staged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("Staged");
+        out.field("change", &self.change)
+            .field("destination", &self.destination)
+            .field("site", &self.site)
+            .field("label", &self.label);
+        if let Some(text) = &self.text {
+            out.field("text", text);
+        }
+        out.finish()
+    }
+}
+
+impl Staged {
+    pub(crate) fn is_session(&self, plan: &ExecutablePlan) -> bool {
+        let key = match &self.change {
+            Change::Set(key, ..)
+            | Change::Create(key, ..)
+            | Change::Remove(key)
+            | Change::MoveAfter(key, _) => key,
+            _ => return false,
+        };
+        plan.relations[&key.relation].scope == Scope::PerSession
+    }
+}
+
+impl RowKey {
+    /// Lower bound for all keys of a relation in snapshot and overlay maps.
+    pub(crate) fn start(relation: RelationId) -> Self {
+        Self {
+            relation,
+            id: Id::from_bytes([0; 32]),
+        }
+    }
+}
+
+impl World {
+    // Browser snapshots carry confirmed results. Only a host with a
+    // snapshot reader can install a binding for a new embedding request.
+    pub(super) fn embedding(&self, sink: &str) -> Option<&EmbeddingBinding> {
+        #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+        {
+            self.embeddings.get(sink)
+        }
+        #[cfg(all(not(feature = "server"), target_arch = "wasm32"))]
+        {
+            let _ = sink;
+            None
+        }
+    }
+
+    /// Retains row identity order within each occurrence position.
+    pub(super) fn sort_keys(&self, keys: &mut [RowKey]) {
+        let position = |key: &RowKey| {
+            self.row_order
+                .get(key)
+                .map_or((true, 0), |(position, _)| (false, *position))
+        };
+        stable_sort_by(keys, |a, b| position(a).cmp(&position(b)));
+    }
+
+    /// Resolves occurrence order with row identity as the final tie breaker.
+    pub(super) fn ordered_keys(&self, relation: RelationId) -> Vec<RowKey> {
+        let mut keys = Vec::new();
+        for (key, _) in self.rows.range(RowKey::start(relation)..) {
+            if key.relation != relation {
+                break;
+            }
+            keys.push(key.clone());
+        }
+        self.sort_keys(&mut keys);
+        keys
+    }
+
+    /// Whether every omitted prefix can stay omitted for this entire batch.
+    pub fn append_fits(&self, changes: &[Staged]) -> bool {
+        self.append_positions.iter().all(|(&relation,&start)| {
+            let count = changes.iter().filter(|entry| matches!(&entry.change, Change::Create(key,_) if key.relation == relation)).count();
+            count==0 || (start!=u64::MAX && start.checked_add(count.saturating_sub(1) as u64).is_some())
+        })
+    }
+
+    /// Returns the first free position after the stored order if every row
+    /// has a position and all the new occurrences fit. An unpositioned row
+    /// sorts after every explicit position, so it needs a dense assignment.
+    fn append_start(&self, relation: RelationId, count: usize) -> Option<u64> {
+        let start = RowKey::start(relation);
+        let mut order = self.row_order.range(start.clone()..);
+        let mut next = self.append_positions.get(&relation).copied().unwrap_or(0);
+        for (key, _) in self.rows.range(start..) {
+            if key.relation != relation {
+                break;
+            }
+            let (ordered, (position, _)) = order.next()?;
+            if ordered != key {
+                return None;
+            }
+            next = next.max(position.checked_add(1)?);
+        }
+        next.checked_add(count as u64 - 1)?;
+        Some(next)
+    }
+}
+
+/// Applies a transaction's row changes to a private working snapshot.
+pub fn apply_rows(world: &mut World, changes: &[Staged], partition: &[u8]) {
+    apply_rows_tracking_order(world, changes, partition, |_| {});
+}
+
+/// Reports new and renumbered occurrences while applying the transaction.
+/// A dense reorder can move rows outside the explicit write set.
+pub fn apply_rows_tracking_order(
+    world: &mut World,
+    changes: &[Staged],
+    partition: &[u8],
+    mut changed: impl FnMut(&RowKey),
+) {
+    let mut edits = PlanTable::<RelationId, Vec<&Staged>>::new();
+    for entry in changes {
+        if let Change::Create(key, _) | Change::MoveAfter(key, _) = &entry.change {
+            edits.entry(key.relation).or_default().push(entry);
+        }
+    }
+    let mut sequences = Vec::with_capacity(edits.len());
+    for (relation, entries) in edits {
+        let moved = entries
+            .iter()
+            .any(|e| matches!(e.change, Change::MoveAfter(..)));
+        // A pure append preserves sparse order keys. Renumbering the prefix
+        // would force the writer to persist every unchanged row and index.
+        let (mut keys, start) =
+            if !moved && let Some(start) = world.append_start(relation, entries.len()) {
+                (Vec::with_capacity(entries.len()), start)
+            } else {
+                (world.ordered_keys(relation), 0)
+            };
+        let label = &entries.last().expect("nonempty sequence").label;
+        for entry in entries {
+            entry.change.reorder(&mut keys);
+        }
+        sequences.push((keys, start, label, moved));
+    }
+    for entry in changes {
+        match &entry.change {
+            Change::Create(key, row) => {
+                world.rows.insert(key.clone(), row.clone());
+                world.partitions.insert(key.clone(), partition.to_vec());
+                world.tombstones.remove(key);
+            }
+            Change::Set(key, field, value) => {
+                if let Some(row) = world.rows.get_mut(key) {
+                    row.fields.insert(*field, value.clone());
+                }
+            }
+            Change::Remove(key) => {
+                world.rows.remove(key);
+                world.row_order.remove(key);
+                world.tombstones.insert(key.clone(), entry.label.clone());
+            }
+            _ => {}
+        }
+        world.apply_text(entry);
+    }
+    for (keys, start, label, moved) in sequences {
+        for (index, key) in keys.into_iter().enumerate() {
+            if world.rows.contains_key(&key) {
+                let next = start + index as u64;
+                if let Some((position, prior)) = world.row_order.get_mut(&key) {
+                    if *position != next {
+                        changed(&key);
+                        *position = next;
+                    }
+                    if moved {
+                        *prior = label.clone();
+                    }
+                } else {
+                    changed(&key);
+                    world.row_order.insert(key, (next, label.clone()));
+                }
+            }
+        }
+    }
+}

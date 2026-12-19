@@ -1,0 +1,107 @@
+{
+  "title": "A gateway that keeps failing ends the run after the number of attempts its profile states, each an event",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-17"
+    ],
+    "does": "Today's harness sends a request at most four times, whatever its caller states."
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-5"
+    ],
+    "requirements": [
+      "AGENT-17"
+    ],
+    "tests": [
+      "T-AGENT-16"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "limits": {
+        "model_attempts": 2
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "status": {
+            "code": 503,
+            "body": {}
+          }
+        }
+      },
+      {
+        "respond": {
+          "status": {
+            "code": 503,
+            "body": {}
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "model-attempt",
+            "where": [
+              {
+                "pointer": "/body/number",
+                "equals": 1
+              },
+              {
+                "pointer": "/body/result/retried",
+                "equals": true
+              }
+            ]
+          },
+          {
+            "kind": "model-attempt",
+            "where": [
+              {
+                "pointer": "/body/number",
+                "equals": 2
+              },
+              {
+                "pointer": "/body/result/retried",
+                "equals": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "failed"
+      }
+    }
+  ]
+}

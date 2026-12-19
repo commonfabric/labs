@@ -1,0 +1,116 @@
+{
+  "title": "Over the chat completions format, a prompt part that is an image is shown to the model with the turn's text, as the bytes the caller sent",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-50",
+      "AGENT-48"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "model": {
+        "model": "kit-chat"
+      },
+      "attachments": {
+        "media_types": [
+          "image/png",
+          "image/jpeg",
+          "image/gif",
+          "image/webp"
+        ],
+        "max_bytes": 20971520
+      }
+    }
+  },
+  "fixtures": {
+    "sandbox": [
+      {
+        "path": "loaf.png",
+        "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+      }
+    ]
+  },
+  "gateway": {
+    "format": "chat-completions",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "A loaf."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "What is this?"
+          },
+          {
+            "role": "context",
+            "image": {
+              "media_type": "image/png",
+              "file": "loaf.png"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 1
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "What is this?"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "images": [
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "A loaf."
+        }
+      }
+    }
+  ]
+}

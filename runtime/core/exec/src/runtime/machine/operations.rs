@@ -1,0 +1,1474 @@
+//! Evaluation of the plan instruction table.
+
+use crate::try_map;
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_oplib::{search, vector};
+
+use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
+use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
+
+// The compiled member loop pairs each handle with its exported fields.
+// It copies even unused columns. Forward a refused leaf through that copy
+// only when no other instruction or branch can inspect this slot. A later
+// field read (including a predicate or sort key) still refuses.
+#[cfg(not(target_arch = "wasm32"))]
+fn member_copy(frame: &Frame<'_>) -> bool {
+    use Operation::*;
+    if !matches!(
+        frame.block.instructions[frame.next - 1].operation,
+        RowGet { .. }
+    ) {
+        return false;
+    }
+    let leaf = ValueId(frame.slots.len() as u32);
+    let Exit::Branch { target } = &frame.block.exit else {
+        return false;
+    };
+    if target.arguments.contains(&leaf) {
+        return false;
+    }
+    let mut copied = false;
+    for instruction in &frame.block.instructions[frame.next..] {
+        match &instruction.operation {
+            RowGet { row, .. } if *row != leaf => {}
+            RecordNew { fields } => copied |= fields.iter().any(|e| e.value == leaf),
+            ArrayPush { array, value } if *array != leaf && *value != leaf => {}
+            Constant { .. } => {}
+            IntArithmetic { left, right, .. } if *left != leaf && *right != leaf => {}
+            _ => return false,
+        }
+    }
+    copied
+}
+
+impl Machine<'_, '_, '_> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn constant(&mut self, id: ConstantId) -> Step<Datum> {
+        let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
+            return Err(Failure::invalid_plan());
+        };
+        let mut stack = vec![(value, 0)];
+        while let Some((value, depth)) = stack.pop() {
+            if depth > commonfabric_core_oplib::collections::MAX_DEPTH {
+                return Err(Failure::value_depth());
+            }
+            let size = match value {
+                Literal::String { value } => value.index_key().len(),
+                Literal::Bytes { value } | Literal::Opaque { value } => value.0.len(),
+                Literal::Vector { components, .. } => components.len().saturating_mul(4),
+                Literal::Record { fields } => {
+                    for field in fields {
+                        stack.push((&field.value, depth + 1));
+                    }
+                    fields.len().saturating_mul(32)
+                }
+                Literal::Array { elements } => {
+                    for element in elements {
+                        stack.push((element, depth + 1));
+                    }
+                    elements.len().saturating_mul(32)
+                }
+                Literal::Union { payload, .. } | Literal::Some { value: payload } => {
+                    stack.push((payload, depth + 1));
+                    0
+                }
+                _ => 0,
+            };
+            self.charge(1 + size as u64)?;
+            self.allocate(32 + size)?;
+        }
+        let label = self.operation_label()?;
+        Ok(Datum::new(Value::literal(value, &label), label))
+    }
+
+    // Projection keeps the selected component's label. A row reference
+    // additionally observes authenticated membership and the field policy.
+    fn project(&mut self, frame: &Frame<'_>, id: ValueId, field: FieldId) -> Step<Option<Slot>> {
+        let source = self.arg(frame, id)?;
+        // Only a display-only leaf can be absent.
+        // Resolve row existence normally, even when its field is unreadable.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(reads) = &self.display_reads
+            && reads.slots.get(frame.slots.len()) == Some(&true)
+        {
+            let display = reads.display.clone();
+            let clearance = self.environment.session.clearance();
+            let item = match source.value.as_ref() {
+                Value::Record(data) => data.get(&field.0).cloned(),
+                Value::Reference(Reference::Row(key)) => {
+                    let item = self.existence(key, &source)?.fields.get(&field).cloned();
+                    let floor = self
+                        .environment
+                        .world
+                        .field_labels
+                        .get(&(key.relation, field))
+                        .ok_or_else(Failure::policy_unavailable)?;
+                    if !self.labels.can_access_id(clearance, floor)?
+                        || !self.labels.can_access_id(&display, floor)?
+                    {
+                        return self.immutable_result(Value::Undefined);
+                    }
+                    item
+                }
+                _ => return Err(Failure::invalid_value()),
+            };
+            if let Some(item) = item
+                && (!crate::cfc::readable(&item, clearance, self.labels)?
+                    || !crate::cfc::readable(&item, &display, self.labels)?)
+            {
+                return self.immutable_result(Value::Undefined);
+            }
+        }
+        match source.value.as_ref() {
+            Value::Record(data) => match data.get(&field.0) {
+                None => self.immutable_result(Value::Undefined),
+                #[cfg(not(target_arch = "wasm32"))]
+                Some(item)
+                    if matches!(*item.value, Value::Reason(UnavailableReason::Refused))
+                        && self
+                            .environment
+                            .world
+                            .deferred
+                            .iter()
+                            .any(|(_, leaf)| std::rc::Rc::ptr_eq(&leaf.value, &item.value)) =>
+                {
+                    self.charge((frame.block.instructions.len() - frame.next) as u64)?;
+                    if member_copy(frame) {
+                        return self.select_field(&source, item);
+                    }
+                    Err(Failure::read_refused())
+                }
+                Some(item) => self.select_field(&source, item),
+            },
+            Value::Reference(Reference::Row(key)) => self
+                .project_field(frame, key, field, &source)
+                .map(Slot::immutable)
+                .map(Some),
+            _ => Err(Failure::invalid_value()),
+        }
+    }
+
+    fn literal_fields(
+        &mut self,
+        frame: &Frame<'_>,
+        entries: &[RecordEntry],
+        base: Option<ValueId>,
+    ) -> Step<Value> {
+        // Evaluate in instruction order, then sort once. A replacement
+        // follows the base field and wins when the table coalesces keys.
+        let mut fields = match base {
+            None => Vec::new(),
+            Some(id) => {
+                let source = self.branch_arg(frame, id)?;
+                let Value::Record(data) = source.value.as_ref() else {
+                    return Err(Failure::invalid_value());
+                };
+                self.charge(data.len() as u64)?;
+                try_map(data, |(&key, value)| {
+                    self.child(&source, value).map(|child| (key, child))
+                })?
+            }
+        };
+        self.charge(entries.len() as u64)?;
+        let shape = self.operands.clone();
+        for entry in entries {
+            fields.push((entry.field, self.arg(frame, entry.value)?));
+        }
+        self.operands = shape;
+        Ok(Value::Record(crate::table(fields)))
+    }
+
+    fn payload(&mut self, frame: &Frame<'_>, source: ValueId) -> Step<Datum> {
+        let data = self.frozen_arg(frame, source)?;
+        self.inspect(&data, false)?;
+        Ok(data)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn publish_message(&mut self, frame: &Frame<'_>, op: &Operation) -> Step<Option<Slot>> {
+        use Operation::*;
+        let (destination, change) = match *op {
+            Send { handler, event } => (
+                Destination::Handler(handler),
+                Change::Send(handler, self.payload(frame, event)?),
+            ),
+            Enqueue { effect, request } => (
+                Destination::Effect(effect),
+                Change::Enqueue(effect, self.payload(frame, request)?),
+            ),
+            SendMember {
+                member,
+                interface,
+                verb,
+                event,
+            } => {
+                let receiver = self.arg(frame, member)?;
+                let payload = self.payload(frame, event)?;
+                if let Some(setter) = self
+                    .plan
+                    .interface
+                    .member_setters
+                    .get(&interface)
+                    .and_then(|setters| setters.get(&verb))
+                {
+                    let writer = self
+                        .environment
+                        .world
+                        .member_writers
+                        .get(&(Self::handle(&receiver)?, interface, setter.field))
+                        .ok_or_else(Failure::policy_unavailable)?
+                        .clone();
+                    self.use_read_label(&receiver.label)?;
+                    self.use_read_label(&writer.label)?;
+                    (
+                        Destination::Verb(Self::handle(&writer)?),
+                        Change::SendVerb(writer, payload),
+                    )
+                } else {
+                    (
+                        Destination::Member(interface, verb),
+                        Change::SendMember(receiver, interface, verb, payload),
+                    )
+                }
+            }
+            SendVerb { reference, event } => {
+                let receiver = self.arg(frame, reference)?;
+                let data = self.payload(frame, event)?;
+                (
+                    Destination::Verb(Self::handle(&receiver)?),
+                    Change::SendVerb(receiver, data),
+                )
+            }
+            _ => return Err(Failure::invalid_plan()),
+        };
+        self.stage(frame, destination, change)?;
+        Ok(None)
+    }
+
+    /// Uses the verified instruction as the operand descriptor. Only
+    /// operations whose control flow depends on the input join the branch.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn unary(&mut self, frame: &Frame<'_>, op: &Operation, id: ValueId) -> Step<Option<Slot>> {
+        use Operation::*;
+        let value = self.arg(frame, id)?;
+        if matches!(
+            op,
+            IntNegate { .. }
+                | DecimalNegate { .. }
+                | Convert { .. }
+                | OptionalIsSome { .. }
+                | OptionalGet { .. }
+                | UnionGet { .. }
+        ) {
+            self.branch_on()?;
+        }
+        let result = match op {
+            Not { .. } => {
+                let Value::Bool(value) = &*value.value else {
+                    return Err(Failure::invalid_value());
+                };
+                Value::Bool(!value)
+            }
+            NumberNegate { .. } | IntNegate { .. } | DecimalNegate { .. } => {
+                numeric::negate(&value.value, &mut self.fuel)?
+            }
+            // A collection's length is lowered as an integer followed by
+            // conversion to Number. Preserve an unavailable length per row.
+            Convert {
+                from: NumericType::Int,
+                to: NumericType::Number,
+                ..
+            } if matches!(*value.value, Value::Reason(_)) => (*value.value).clone(),
+            Convert { from, to, loss, .. } => {
+                numeric::convert(from, to, &value.value, loss, &mut self.fuel)?
+            }
+            OptionalIsSome { .. } => Value::Bool(*value.value != Value::Undefined),
+            OptionalGet { .. } => match &*value.value {
+                Value::Undefined => return Err(RunFault::Range.into()),
+                Value::Some(inner) => {
+                    return self.select(&value, inner);
+                }
+                // Map and array lookups use the selected datum directly.
+                _ if value.alias.is_some() || value.selected => return self.select(&value, &value),
+                value => value.clone(),
+            },
+            UnionTag { .. } => {
+                let Value::Union { tag, .. } = &*value.value else {
+                    return Err(Failure::invalid_value());
+                };
+                Value::Int(i64::from(*tag))
+            }
+            UnionGet { tag, .. } => {
+                let Value::Union {
+                    tag: actual,
+                    payload,
+                } = &*value.value
+                else {
+                    return Err(Failure::invalid_value());
+                };
+                if tag != actual {
+                    return Err(RunFault::Range.into());
+                }
+                return self.select(&value, payload);
+            }
+            LabelMeets { requirement, .. } => {
+                let label = if frame.unconditional() {
+                    value.label
+                } else {
+                    self.labels.without_authorship(&value.label)?
+                };
+                Value::Bool(self.meets_requirement(*requirement, &label)?)
+            }
+            BlobType { .. } | BlobSize { .. } => {
+                let Value::Blob(file) = &*value.value else {
+                    return Err(Failure::invalid_value());
+                };
+                if matches!(op, BlobSize { .. }) {
+                    numeric::number(file.size as f64)
+                } else {
+                    Value::Text(Text::from(file.media_type.as_str()))
+                }
+            }
+            ContextNumber { .. } => match *value.value {
+                Value::Time(ticks) | Value::Date(ticks) => numeric::number(ticks as f64),
+                _ => return Err(Failure::invalid_value()),
+            },
+            ReasonIs { reason, .. } => {
+                let value = if let Value::Some(child) = &*value.value {
+                    let observed = self.child(&value, child)?;
+                    self.operand(&observed.label)?;
+                    &child.value
+                } else {
+                    &value.value
+                };
+                Value::Bool(**value == Value::Reason(*reason))
+            }
+            ToVector { .. } => {
+                self.inspect(&value, false)?;
+                let Value::Array(values) = &*value.value else {
+                    return Err(Failure::invalid_value());
+                };
+                let numbers = try_map(values, |v| numeric::as_number(&v.value))?;
+                let vector = vector::Vector::new("numbers", &numbers, &mut self.fuel)
+                    .map_err(numeric::fault)?;
+                let components = try_map(vector.components(), |&n| {
+                    Component::new(n).map_err(|_| RunFault::Range)
+                })?;
+                Value::Vector {
+                    origin: VectorOrigin::Numbers,
+                    components,
+                }
+            }
+            RowExists { .. } => {
+                Value::Bool(matches!(&*value.value, Value::Record(_)) || self.exists(&value)?)
+            }
+            _ => return Err(Failure::invalid_plan()),
+        };
+        self.immutable_result(result)
+    }
+
+    /// Reads both inputs before inspecting either one. Deep comparisons
+    /// observe children left to right, including their work and labels.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn binary(
+        &mut self,
+        frame: &Frame<'_>,
+        op: &Operation,
+        left: ValueId,
+        right: ValueId,
+    ) -> Step<Value> {
+        use Operation::*;
+        let (left, right) = self.pair(frame, left, right)?;
+        if matches!(op, BlobEq { .. }) {
+            let (Value::Blob(_), Value::Blob(_)) = (&*left.value, &*right.value) else {
+                return Err(Failure::invalid_value());
+            };
+            return Ok(Value::Bool(left.value.same_key(&right.value)));
+        }
+        if matches!(op, BoolEq { .. } | EnumEq { .. }) {
+            return Ok(Value::Bool(left.value == right.value));
+        }
+        if matches!(op, RefEq { .. } | Distance { .. }) {
+            self.inspect(&left, false)?;
+            self.inspect(&right, false)?;
+            if let Distance { metric, .. } = op {
+                let left = self.vector(&left.value)?;
+                let right = self.vector(&right.value)?;
+                let distance =
+                    vector::distance(&left, &right, numeric::metric(metric), &mut self.fuel)
+                        .map_err(numeric::fault)?;
+                return Ok(distance.map_or(Value::Undefined, numeric::number));
+            }
+            return Ok(Value::Bool(
+                match (Self::reference(&left)?, Self::reference(&right)?) {
+                    (
+                        Reference::Field {
+                            row: a, field: fa, ..
+                        },
+                        Reference::Field {
+                            row: b, field: fb, ..
+                        },
+                    ) => a == b && fa == fb,
+                    _ => self.equal_data(&left, &right)?,
+                },
+            ));
+        }
+        // Faulting arithmetic changes the control path as well as the result.
+        if !matches!(
+            op,
+            NumberArithmetic {
+                op: Arithmetic::Add
+                    | Arithmetic::Subtract
+                    | Arithmetic::Multiply
+                    | Arithmetic::Divide
+                    | Arithmetic::Remainder,
+                ..
+            } | NumberCompare { .. }
+                | IntCompare { .. }
+        ) {
+            self.branch_on()?;
+        }
+        let (a, b, fuel) = (left.value.as_ref(), right.value.as_ref(), &mut self.fuel);
+        match op {
+            IntArithmetic { op, .. } | NumberArithmetic { op, .. } => {
+                numeric::arithmetic(op, a, b, fuel)
+            }
+            DecimalArithmetic {
+                op,
+                scale,
+                rounding,
+                ..
+            } => numeric::decimal_arithmetic(op, a, b, *scale, rounding.as_ref(), fuel),
+            IntCompare { op, .. } | NumberCompare { op, .. } | DecimalCompare { op, .. } => {
+                numeric::comparison(op, a, b, fuel)
+            }
+            _ => return Err(Failure::invalid_plan()),
+        }
+        .map_err(Into::into)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn operation(
+        &mut self,
+        frame: &Frame<'_>,
+        instruction: &Instruction,
+        calls: usize,
+    ) -> Step<Option<Slot>> {
+        use Operation::*;
+        let value = match &instruction.operation {
+            Constant { constant } => return Ok(Some(Slot::immutable(self.constant(*constant)?))),
+            Null => Value::Null,
+            Not { value }
+            | NumberNegate { value }
+            | IntNegate { value }
+            | DecimalNegate { value }
+            | Convert { value, .. }
+            | OptionalIsSome { value }
+            | OptionalGet { value }
+            | UnionTag { value }
+            | UnionGet { union: value, .. }
+            | LabelMeets { value, .. }
+            | ContextNumber { value }
+            | BlobType { value }
+            | BlobSize { value }
+            | ReasonIs { value, .. }
+            | ToVector { numbers: value }
+            | RowExists { row: value } => return self.unary(frame, &instruction.operation, *value),
+            BoolEq { left, right }
+            | EnumEq { left, right }
+            | BlobEq { left, right }
+            | RefEq { left, right }
+            | Distance { left, right, .. }
+            | NumberArithmetic { left, right, .. }
+            | IntArithmetic { left, right, .. }
+            | DecimalArithmetic { left, right, .. }
+            | NumberCompare { left, right, .. }
+            | IntCompare { left, right, .. }
+            | DecimalCompare { left, right, .. } => {
+                self.binary(frame, &instruction.operation, *left, *right)?
+            }
+            Library { op, arguments, .. }
+                if matches!(
+                    *op,
+                    LibraryOpId::SPACE_MEMBERS | LibraryOpId::VIEWER_MEMBERS
+                ) =>
+            {
+                let mut args = arguments.iter();
+                if *op == LibraryOpId::VIEWER_MEMBERS {
+                    self.arg(frame, *args.next().ok_or_else(Failure::invalid_plan)?)?;
+                }
+                let reference = args.next().map(|id| self.arg(frame, *id)).transpose()?;
+                match self.environment.world.space_members(
+                    self.environment.session,
+                    reference.as_ref().map(|d| d.value.as_ref()),
+                ) {
+                    Ok(list) => {
+                        self.use_read_label(&list.label)?;
+                        if list.rows.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
+                            return Err(Failure::limit());
+                        }
+                        self.charge(list.rows.len() as u64)?;
+                        self.allocate(std::mem::size_of_val(&*list.rows))?;
+                        Value::Array(list.rows.iter().map(|(_, row)| row.clone()).collect())
+                    }
+                    Err(_) if self.handler.is_some() => return Err(Failure::read_refused()),
+                    Err(reason) => Value::Reason(reason),
+                }
+            }
+            Library {
+                op,
+                arguments,
+                regex,
+            } => {
+                let arguments = self.frozen_args(frame, arguments)?;
+                self.branch_on()?;
+                for argument in &arguments {
+                    self.inspect(argument, false)?;
+                }
+                if *op == LibraryOpId::UNAVAILABLE {
+                    return self.immutable_result(Value::Bool(matches!(
+                        *arguments[0].value,
+                        Value::Reason(_)
+                    )));
+                }
+                if let Some((kind, receiver, field)) = op.member_parts() {
+                    let TypeDef::Reference {
+                        kind: RefKind::Instance { interface },
+                    } = self.plan.types[receiver.0 as usize]
+                    else {
+                        return Err(Failure::invalid_plan());
+                    };
+                    let handle = Self::handle(&arguments[0])?;
+                    let world = self.environment.world;
+                    if matches!(
+                        kind,
+                        LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
+                    ) {
+                        let status = world
+                            .member_unavailable
+                            .get(&(
+                                handle,
+                                interface,
+                                (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
+                            ))
+                            .ok_or_else(Failure::read_refused)?;
+                        if !matches!(*status.value, Value::Bool(_)) {
+                            return Err(Failure::invalid_value());
+                        }
+                        self.use_read_label(&status.label)?;
+                        return self.select(&arguments[0], status);
+                    }
+                    let mut value = world
+                        .member_values
+                        .get(&(
+                            handle,
+                            interface,
+                            (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
+                        ))
+                        .cloned()
+                        .ok_or_else(Failure::read_refused)?;
+                    self.use_read_label(&value.label)?;
+                    if kind != LibraryOpId::MEMBER_VIEW {
+                        let output = &self
+                            .plan
+                            .interface
+                            .requires
+                            .get(&interface)
+                            .ok_or_else(Failure::invalid_plan)?
+                            .outputs[&field];
+                        self.check_integrity(output.ty.requires_integrity, &value.label)?;
+                    }
+                    if kind == LibraryOpId::MEMBER_VALUE || kind == LibraryOpId::MEMBER_VIEW {
+                        // Selection contributes confidentiality. The direct export
+                        // retains only the evidence on that exact stored value.
+                        let observed = self.operation_label()?;
+                        value.label = self.overwrite_label(&observed, &value.label)?;
+                        let value = self.inherit_selection(arguments[0].selected, value)?;
+                        return Ok(Some(Slot::immutable(value)));
+                    }
+                    // RULING-PENDING(LABEL-95) Keep the projected source's label on ranges.
+                    let link = world
+                        .member_text
+                        .get(&(handle, interface, field))
+                        .cloned()
+                        .ok_or_else(Failure::invalid_value)?;
+                    self.use_read_label(&link.label)?;
+                    let mut args = arguments;
+                    args[0] = link;
+                    return self.text_operation(
+                        if kind == LibraryOpId::MEMBER_VERSION {
+                            LibraryOpId::TEXT_VERSION
+                        } else {
+                            LibraryOpId::TEXT_RANGE
+                        },
+                        &args,
+                    );
+                }
+                if op.is_text_field() {
+                    return self.text_operation(*op, &arguments);
+                }
+                let regex = regex
+                    .map(|id| {
+                        self.plan
+                            .constants
+                            .get(id.0 as usize)
+                            .ok_or(RunFault::InvalidPlan)
+                    })
+                    .transpose()?;
+                crate::eval::library::run(
+                    *op,
+                    &arguments,
+                    regex,
+                    &self.operation_label()?,
+                    &mut self.fuel,
+                )?
+            }
+            RecordGet { record, field } => {
+                return self.project(frame, *record, FieldId(*field));
+            }
+            RowSeek {
+                relation,
+                index,
+                values,
+                first,
+            } => {
+                let args = self.frozen_args(frame, values)?;
+                return self.seek_rows(*relation, *index, args, *first).map(Some);
+            }
+            RowScan { relation } => return self.scan_references(*relation).map(Some),
+            RowProbe {
+                relation,
+                row,
+                field,
+                reason,
+            } => {
+                let link = self.arg(frame, *row)?;
+                let key = Self::row_key(&link)?;
+                if key.relation != *relation {
+                    return Err(RunFault::InvalidValue.into());
+                }
+                self.use_read_label(&link.label)?;
+                let unavailable = self
+                    .environment
+                    .world
+                    .references
+                    .get(key)
+                    .and_then(|read| read.get(self.environment.session).err());
+                if unavailable.is_some() && self.handler.is_some() {
+                    return Err(Failure::read_refused());
+                }
+                if unavailable.is_none() {
+                    self.read_field(key, *field, &link)?;
+                }
+                Value::Bool(unavailable.is_some_and(|r| reason.is_none_or(|wanted| wanted == r)))
+            }
+            MyRole { viewer, reference } => {
+                if self.handler.is_some() {
+                    return Err(Failure::invalid_plan());
+                }
+                let _ = self.arg(frame, *viewer)?;
+                let reference = reference.map(|id| self.arg(frame, id)).transpose()?;
+                let (role, label) = self.environment.world.my_role(
+                    self.environment.session,
+                    reference.as_ref().map(|d| d.value.as_ref()),
+                    self.labels,
+                )?;
+                self.operand(&label)?;
+                match role {
+                    Some(role) => crate::runtime::membership::role_value(role),
+                    None => Value::Reason(UnavailableReason::Refused),
+                }
+            }
+            PrincipalOf { values, kind } => {
+                let fields = self.args(frame, values)?;
+                let observed = self.operation_label()?;
+                let (subject, label) = self.labels.principal_of(
+                    self.environment.session.clearance(),
+                    fields.iter().map(|v| &v.label),
+                    &observed,
+                    *kind == atom_kind::REPRESENTS_PRINCIPAL,
+                )?;
+                let result = if let Some(reason) = fields.iter().find_map(|v| match *v.value {
+                    Value::Reason(r) => Some(r),
+                    _ => None,
+                }) {
+                    Value::Reason(reason)
+                } else if let Some(name) = subject {
+                    let principal = Value::Principal(Text::from(name.as_str()));
+                    self.allocate_value(&principal)?;
+                    Value::Some(Datum::new(principal, label.clone()))
+                } else {
+                    Value::Undefined
+                };
+                self.allocate_value(&result)?;
+                return Ok(Some(Slot::immutable(Datum::new(result, label))));
+            }
+            RowResolve { relation, row } => {
+                let link = self.arg(frame, *row)?;
+                let key = Self::row_key(&link)?;
+                if matches!(
+                    instruction.result.map(|id| &self.plan.types[id.0 as usize]),
+                    Some(TypeDef::Optional { .. })
+                ) {
+                    // A membership probe observes the requested collection even for
+                    // a reference owned by another relation of the same row type.
+                    if key.relation != *relation {
+                        let label = self.relation_existence(*relation)?;
+                        self.use_read_label(&label)?;
+                        Value::Undefined
+                    } else if self.exists(&link)? {
+                        Value::Some(link)
+                    } else {
+                        Value::Undefined
+                    }
+                } else {
+                    if key.relation != *relation {
+                        return Err(Failure::invalid_value());
+                    }
+                    self.existence(key, &link)?;
+                    if link.selected {
+                        return self.select(&link, &link);
+                    }
+                    Value::Reference(Reference::Row(key.clone()))
+                }
+            }
+            RowMoveAfter { row, previous } => {
+                let (link, anchor) = self.pair(frame, *row, *previous)?;
+                let key = Self::row_key(&link)?;
+                let before = Self::row_key(&anchor)?;
+                if key.relation != before.relation {
+                    return Err(Failure::invalid_value());
+                }
+                self.existence(key, &link)?;
+                self.existence(before, &anchor)?;
+                if key != before {
+                    self.stage(
+                        frame,
+                        Destination::Membership(key.relation),
+                        Change::MoveAfter(key.clone(), before.clone()),
+                    )?;
+                }
+                return Ok(None);
+            }
+            RowGet { row, field } => {
+                return self.project(frame, *row, *field);
+            }
+            RecordNew { fields } => self.literal_fields(frame, fields, None)?,
+            RecordWith { record, fields } => self.literal_fields(frame, fields, Some(*record))?,
+            OptionalNone => Value::Undefined,
+            OptionalSome { value } | UnionNew { value, .. } => {
+                let shape = self.operands.clone();
+                let payload = self.arg(frame, *value)?;
+                self.operands = shape;
+                match instruction.operation {
+                    UnionNew { tag, .. } => Value::Union { tag, payload },
+                    _ => Value::Some(payload),
+                }
+            }
+            ArrayNew { .. }
+            | ArrayLen { .. }
+            | ArrayGet { .. }
+            | ArrayPush { .. }
+            | ArraySet { .. }
+            | ArraySlice { .. }
+            | ArrayConcat { .. }
+            | ArrayPop { .. }
+            | ArrayShift { .. }
+            | ArraySplice { .. }
+            | ArrayReverse { .. }
+            | ArrayFill { .. }
+            | ArraySort { .. } => return self.array(frame, instruction, calls),
+            MapNew { .. }
+            | MapGet { .. }
+            | MapSet { .. }
+            | MapHas { .. }
+            | MapDelete { .. }
+            | MapSize { .. }
+            | MapEntries { .. }
+            | MapClear { .. }
+            | SetNew { .. }
+            | SetAdd { .. }
+            | SetHas { .. }
+            | SetDelete { .. }
+            | SetSize { .. }
+            | SetValues { .. }
+            | SetClear { .. } => return self.keyed(frame, instruction),
+            FieldGet { reference } => {
+                let link = self.arg(frame, *reference)?;
+                let Reference::Field { row, field, .. } = Self::reference(&link)? else {
+                    return Err(Failure::invalid_value());
+                };
+                return Ok(Some(Slot::immutable(
+                    self.project_field(frame, row, *field, &link)?,
+                )));
+            }
+            RowCreate {
+                relation,
+                site,
+                record,
+            } => {
+                let record = self.arg(frame, *record)?;
+                self.create_row(frame, *relation, *site, record)?
+            }
+            RowSet {
+                row: reference,
+                value,
+                ..
+            }
+            | FieldSet { reference, value } => {
+                let (destination, payload) = self.pair(frame, *reference, *value)?;
+                let (key, field) = match (destination.value.as_ref(), &instruction.operation) {
+                    (Value::Reference(Reference::Row(key)), RowSet { field, .. }) => (key, *field),
+                    (
+                        Value::Reference(Reference::Field {
+                            row,
+                            field,
+                            writable: true,
+                        }),
+                        FieldSet { .. },
+                    ) => (row, *field),
+                    _ => {
+                        self.branch_on()?;
+                        return Err(Failure::invalid_value());
+                    }
+                };
+                self.write_field(frame, key, field, &destination, payload)?;
+                return Ok(None);
+            }
+            RowRemove { row } => {
+                let source = self.arg(frame, *row)?;
+                self.remove_row(frame, &source)?;
+                return Ok(None);
+            }
+            Query {
+                query,
+                arguments,
+                cardinality,
+            } => {
+                let arguments = self.frozen_args(frame, arguments)?;
+                return Ok(Some(Slot::immutable(self.query(
+                    *query,
+                    arguments,
+                    cardinality,
+                    calls,
+                )?)));
+            }
+            QueryRef {
+                reference,
+                arguments,
+                cardinality,
+            } => {
+                let reference = self.arg(frame, *reference)?;
+                let arguments = self.frozen_args(frame, arguments)?;
+                return self
+                    .relational(|| Read::QueryRef(reference, arguments, cardinality.clone()));
+            }
+            TextSearch { query, arguments } | Nearest { query, arguments } => {
+                let arguments = self.frozen_args(frame, arguments)?;
+                return self.relational(|| {
+                    if matches!(instruction.operation, TextSearch { .. }) {
+                        Read::TextSearch(*query, arguments)
+                    } else {
+                        Read::Nearest(*query, arguments)
+                    }
+                });
+            }
+            CollectionRead { collection } => {
+                let collection = self.arg(frame, *collection)?;
+                return self.relational(|| Read::Collection(collection));
+            }
+            CollectionPointRead {
+                collection,
+                reference,
+            } => {
+                let (collection, reference) = self.pair(frame, *collection, *reference)?;
+                return self.relational(|| Read::CollectionPoint(collection, reference));
+            }
+            OutputRead {
+                output,
+                cardinality,
+            } => {
+                let output = self.arg(frame, *output)?;
+                return self.relational(|| Read::Output(output, cardinality.clone()));
+            }
+            CollectionAppend { collection, value }
+            | CollectionInsert {
+                collection, value, ..
+            } => {
+                let collection = self.arg(frame, *collection)?;
+                let value = self.payload(frame, *value)?;
+                Self::storable(&value)?;
+                let handle = Self::handle(&collection)?;
+                let before = if let CollectionInsert { before, .. } = instruction.operation {
+                    Some(self.arg(frame, before)?)
+                } else {
+                    None
+                };
+                let occurrence = self.occurrence(handle)?;
+                let edit = match before {
+                    Some(before) => CollectionEdit::Insert {
+                        collection,
+                        value,
+                        before,
+                        occurrence: occurrence.clone(),
+                    },
+                    None => CollectionEdit::Append {
+                        collection,
+                        value,
+                        occurrence: occurrence.clone(),
+                    },
+                };
+                self.stage(
+                    frame,
+                    Destination::Collection(handle),
+                    Change::Collection(edit),
+                )?;
+                return Ok(Some(Slot::immutable(occurrence)));
+            }
+            CollectionMove {
+                collection,
+                occurrence,
+                ..
+            }
+            | CollectionRemove {
+                collection,
+                occurrence,
+            } => {
+                let (collection, occurrence) = self.pair(frame, *collection, *occurrence)?;
+                let before = match instruction.operation {
+                    CollectionMove { before, .. } => {
+                        before.map(|value| self.arg(frame, value)).transpose()?
+                    }
+                    _ => None,
+                };
+                self.branch_on()?;
+                let handle = Self::handle(&collection)?;
+                let edit = if matches!(instruction.operation, CollectionMove { .. }) {
+                    CollectionEdit::Move {
+                        collection,
+                        occurrence,
+                        before,
+                    }
+                } else {
+                    CollectionEdit::Remove {
+                        collection,
+                        occurrence,
+                    }
+                };
+                self.stage(
+                    frame,
+                    Destination::Collection(handle),
+                    Change::Collection(edit),
+                )?;
+                return Ok(None);
+            }
+            PatternRef { sub_plan } => {
+                self.plan
+                    .sub_plans
+                    .get(sub_plan)
+                    .ok_or_else(Failure::invalid_plan)?;
+                Value::Reference(Reference::Pattern {
+                    use_id: *sub_plan,
+                    bindings: PlanTable::new(),
+                })
+            }
+            PatternBind {
+                reference,
+                bindings,
+            } => {
+                let reference = self.arg(frame, *reference)?;
+                self.pattern_bind(frame, &reference, bindings)?
+            }
+            InstanceCreate { sub_plan, bindings } => {
+                let reference = Datum::new(
+                    Value::Reference(Reference::Pattern {
+                        use_id: *sub_plan,
+                        bindings: PlanTable::new(),
+                    }),
+                    self.operation_label()?,
+                );
+                return self.create_instance(frame, *sub_plan, &reference, bindings);
+            }
+            InstanceCreateRef {
+                sub_plan,
+                reference,
+                bindings,
+            } => {
+                let reference = self.arg(frame, *reference)?;
+                return self.create_instance(frame, *sub_plan, &reference, bindings);
+            }
+            RequireIntegrity { value, meets } => {
+                let meets = self.branch_arg(frame, *meets)?;
+                if *meets.value != Value::Bool(true) {
+                    return Err(Failure::read_refused());
+                }
+                let value = self.arg(frame, *value)?;
+                return Ok(Some(Slot::immutable(self.with_branch(value)?)));
+            }
+            SearchRanks { keys, target, spec } => {
+                let (keys, target) = self.pair(frame, *keys, *target)?;
+                return self.search_ranks(&keys, &target, spec).map(Some);
+            }
+            ReasonOf { .. } => return Err(Failure::invalid_plan()),
+            Send { .. } | SendVerb { .. } | SendMember { .. } | Enqueue { .. } => {
+                return self.publish_message(frame, &instruction.operation);
+            }
+            Context { value } => {
+                if self.plan.functions[frame.function.0 as usize].kind != FunctionKind::Handler {
+                    return Err(Failure::invalid_plan());
+                }
+                if *value == ContextValue::Random {
+                    self.random()?
+                } else {
+                    let datum = self
+                        .environment
+                        .world
+                        .context
+                        .get(value)
+                        .ok_or_else(Failure::policy_unavailable)?
+                        .clone();
+                    self.use_read_label(&datum.label)?;
+                    (*datum.value).clone()
+                }
+            }
+            LocalGet { local } => {
+                let locals = frame.locals.borrow();
+                let source = locals[local.0 as usize]
+                    .clone()
+                    .ok_or_else(Failure::invalid_plan)?;
+                return self.transfer(source).map(Some);
+            }
+            LocalSet { local, value } => {
+                let mut slot = self.transfer(frame.slot(*value)?.clone())?;
+                if !frame.unconditional() {
+                    slot.datum = self.without_authorship(slot.datum)?;
+                }
+                frame.locals.borrow_mut()[local.0 as usize] = Some(slot);
+                return Ok(None);
+            }
+            Issue {
+                rule,
+                event,
+                key,
+                owner,
+            } => {
+                use commonfabric_core_ir::identity::Id;
+                let event = self.frozen_arg(frame, *event)?;
+                let key = self.frozen_arg(frame, *key)?;
+                let owner = if let Some(slot) = owner {
+                    let row = self.arg(frame, *slot)?;
+                    let Value::Reference(Reference::Row(key)) = &*row.value else {
+                        return Err(Failure::invalid_value());
+                    };
+                    Some(key.id)
+                } else {
+                    None
+                };
+                let world = self.environment.world;
+                let instance = world.issue_instance.unwrap_or(Id::from_bytes([0; 32]));
+                let RulePrincipal::Writer { site, scope, .. } = self.plan.rules[rule].principal
+                else {
+                    return Err(Failure::invalid_plan());
+                };
+                let marker = crate::issues::marker(
+                    self.environment.identity,
+                    instance,
+                    site,
+                    owner,
+                    (scope == Scope::PerUser).then(|| self.environment.session.principal_key()),
+                    &key.value,
+                )
+                .map_err(|_| Failure::invalid_value())?;
+                let row = crate::RowKey {
+                    relation: RelationId(rule.0),
+                    id: marker,
+                };
+                if let Some(prior) = world
+                    .rows
+                    .get(&row)
+                    .filter(|_| self.environment.in_scope(&row))
+                {
+                    self.use_read_label(&prior.existence)?;
+                    if let Some(out) = prior.fields.get(&FieldId(11)) {
+                        self.use_read_label(&out.label)?;
+                        return Ok(Some(Slot::immutable(self.with_branch(out.clone())?)));
+                    }
+                } else if let Some(pending) = &world.issues
+                    && pending.rule == *rule
+                    && !matches!(&*event.value, Value::Undefined)
+                {
+                    let mut event = match &*event.value {
+                        Value::Some(inner) => inner.clone(),
+                        _ => event,
+                    };
+                    event.label = self.operation_label()?;
+                    pending
+                        .events
+                        .borrow_mut()
+                        .entry(marker)
+                        .or_insert((owner, event));
+                }
+                Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
+            }
+            Embedding { sink, text } => {
+                let mut input = self.arg(frame, *text)?;
+                let binding = self
+                    .environment
+                    .world
+                    .embedding(sink)
+                    .filter(|binding| binding.dimension > 0)
+                    .ok_or_else(Failure::policy_unavailable)?;
+                input.label = self.operation_label()?;
+                let response = if self.labels.can_write_ids(&input.label, &binding.ceiling)? {
+                    let mut response = self.read(|| Read::Embedding {
+                        sink: sink.clone(),
+                        model: binding.model,
+                        dimension: binding.dimension,
+                        text: input,
+                    })?;
+                    self.use_read_label(&binding.response)?;
+                    response.label = self.operation_label()?;
+                    response
+                } else {
+                    // SEARCH-32 exposes a labeled error without contacting the sink.
+                    self.branch_on()?;
+                    Datum::new(
+                        Value::Text(Text::from("Embedding request exceeds sink ceiling")),
+                        input.label,
+                    )
+                };
+                let label = response.label.clone();
+                let mut fields = PlanTable::new();
+                let pending = match &*response.value {
+                    Value::Undefined => true,
+                    Value::Text(_) => {
+                        fields.insert(0, response);
+                        false
+                    }
+                    Value::Vector { origin, components } if binding.accepts(origin, components) => {
+                        fields.insert(2, response);
+                        false
+                    }
+                    _ => return Err(Failure::invalid_value()),
+                };
+                fields.insert(1, Datum::new(Value::Bool(pending), label));
+                Value::Record(fields)
+            }
+            Copy { value } => {
+                let datum = self.branch_arg(frame, *value)?;
+                if let Value::Object(fields) = &*datum.value {
+                    self.charge(fields.len() as u64)?;
+                }
+                self.charge(datum.value.allocation_bytes() as u64)?;
+                self.allocate_value(&datum.value)?;
+                let datum = self.with_branch(datum)?;
+                let mut copy = Datum::new((*datum.value).clone(), datum.label);
+                if datum.selected {
+                    copy.mark_selected();
+                }
+                let mutable = matches!(
+                    &*copy.value,
+                    Value::Array(_) | Value::Map(_) | Value::Set(_)
+                );
+                return self.new_slot(copy, mutable).map(Some);
+            }
+            Block { .. } | If { .. } | Switch { .. } | Loop { .. } | Call { .. } => {
+                return Err(Failure::invalid_plan());
+            }
+        };
+        self.immutable_result(value)
+    }
+
+    /// Reads the reason carried by the root argument or its authenticated host guard.
+    pub(super) fn reason_of(
+        &mut self,
+        root: &Frame<'_>,
+        input: ParameterId,
+        calls: usize,
+    ) -> Step<Slot> {
+        let argument = self.arg(root, ValueId(input.0))?;
+        let reason = if matches!(*argument.value, Value::Reason(_)) {
+            Some(argument)
+        } else if self.plan.functions[root.function.0 as usize].kind == FunctionKind::Handler
+            || (self.legacy_reasons && calls == self.environment.depth)
+        {
+            self.environment.world.reasons.get(&input).cloned()
+        } else {
+            None
+        };
+        let value = if let Some(reason) = reason {
+            self.use_read_label(&reason.label)?;
+            (*reason.value).clone()
+        } else {
+            Value::Undefined
+        };
+        self.result(value, false)
+    }
+
+    fn relational(&mut self, request: impl FnOnce() -> Read) -> Step<Option<Slot>> {
+        Ok(Some(Slot::immutable(self.read(request)?)))
+    }
+
+    /// Pattern reference equality includes labels on bound inputs. Compare
+    /// their effective labels in structural order after the depth check in
+    /// `inspect`, leaving shared bindings and live aliases in place.
+    fn equal_data(&mut self, left: &Datum, right: &Datum) -> Step<bool> {
+        if !left.pending_selection && !right.pending_selection {
+            return Ok(left.value == right.value);
+        }
+        let same_shape = match (&*left.value, &*right.value) {
+            (
+                Value::Reference(Reference::Pattern {
+                    use_id: a,
+                    bindings: x,
+                }),
+                Value::Reference(Reference::Pattern {
+                    use_id: b,
+                    bindings: y,
+                }),
+            ) => a == b && x.keys().eq(y.keys()),
+            (Value::Record(a), Value::Record(b)) => a.keys().eq(b.keys()),
+            (Value::Object(a), Value::Object(b)) => {
+                a.iter().map(|p| &p.0).eq(b.iter().map(|p| &p.0))
+            }
+            (Value::Array(a), Value::Array(b)) | (Value::Set(a), Value::Set(b)) => {
+                a.len() == b.len()
+            }
+            (Value::Map(a), Value::Map(b)) => a.len() == b.len(),
+            (Value::Some(_), Value::Some(_)) => true,
+            (Value::Union { tag: a, .. }, Value::Union { tag: b, .. }) => a == b,
+            _ => false,
+        };
+        if !same_shape {
+            return Ok(false);
+        }
+        for (a, b) in left.children().zip(right.children()) {
+            let a = self.child(left, a)?;
+            let b = self.child(right, b)?;
+            if a.label != b.label || !self.equal_data(&a, &b)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn pattern_bind(
+        &mut self,
+        frame: &Frame<'_>,
+        reference: &Datum,
+        additions: &PlanTable<InputId, ValueId>,
+    ) -> Step<Value> {
+        let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
+            return Err(Failure::invalid_value());
+        };
+        self.inspect(reference, false)?;
+        let mut bindings = bindings.clone();
+        if reference.selected {
+            for binding in bindings.values_mut() {
+                self.strip_authorship(binding)?;
+            }
+        }
+        for (input, value) in additions {
+            let value = self.arg(frame, *value)?;
+            self.inspect(&value, false)?;
+            if bindings.insert(*input, value).is_some() {
+                return Err(Failure::invalid_value());
+            }
+        }
+        Ok(Value::Reference(Reference::Pattern {
+            use_id: *use_id,
+            bindings,
+        }))
+    }
+
+    fn create_instance(
+        &mut self,
+        frame: &Frame<'_>,
+        use_id: SubPlanUseId,
+        reference: &Datum,
+        bindings: &PlanTable<InputId, ValueId>,
+    ) -> Step<Option<Slot>> {
+        let site = self
+            .plan
+            .sub_plans
+            .get(&use_id)
+            .ok_or_else(Failure::invalid_plan)?
+            .site;
+        let mut target = self.pattern_bind(frame, reference, bindings)?;
+        let mut captured = PlanTable::new();
+        if let Some(captures) = self.plan.interface.verb_captures.get(&use_id) {
+            let Value::Reference(Reference::Pattern { bindings, .. }) = &mut target else {
+                return Err(Failure::invalid_value());
+            };
+            for (input, capture) in captures {
+                let row = bindings.get_mut(input).ok_or_else(Failure::invalid_value)?;
+                self.existence(Self::row_key(row)?, row)?;
+                let handle = self.created_id(site)?;
+                captured.insert(handle, (capture.clone(), row.clone()));
+                *row = Datum::new(
+                    Value::Reference(Reference::Handle(handle)),
+                    self.operation_label()?,
+                );
+            }
+        }
+        let label = self.operation_label()?;
+        let target = self.freeze(Datum::new(target, label), 0)?;
+        let instance = Value::Reference(Reference::Handle(self.created_id(site)?));
+        let label = self.operation_label()?;
+        let instance = Datum::new(instance, label.clone());
+        self.stage(
+            frame,
+            Destination::Instance(use_id),
+            Change::CreateInstance {
+                target,
+                instance: instance.clone(),
+            },
+        )?;
+        self.overlay
+            .staged
+            .last_mut()
+            .ok_or_else(Failure::invalid_plan)?
+            .bound_verbs = captured;
+        Ok(Some(Slot::immutable(instance)))
+    }
+
+    /// Ranks authorized keys using the exact text or vector search library.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn search_ranks(&mut self, keys: &Datum, target: &Datum, spec: &SearchSpec) -> Step<Slot> {
+        self.inspect(keys, false)?;
+        self.inspect(target, false)?;
+        self.branch_on()?;
+        let Value::Array(keys) = &*keys.value else {
+            return Err(Failure::invalid_value());
+        };
+        let label = self.operation_label()?;
+        let record = |position: usize, rank, spans| {
+            let mut fields = PlanTable::from([
+                (0, Datum::new(Value::Int(position as i64), label.clone())),
+                (
+                    1,
+                    Datum::new(Value::Number(Number::new(rank)), label.clone()),
+                ),
+            ]);
+            if let Some(spans) = spans {
+                fields.insert(2, Datum::new(Value::Array(spans), label.clone()));
+            }
+            Datum::new(Value::Record(fields), label.clone())
+        };
+        let mut ranks = Vec::new();
+        match spec {
+            SearchSpec::Text {
+                weights,
+                any,
+                prefix,
+            } => {
+                let Value::Text(query) = &*target.value else {
+                    return Err(Failure::invalid_value());
+                };
+                self.allocate(keys.len().saturating_mul(32))?;
+                // Charge and validate every field even when the host supplies
+                // search results and no local scan consumes the documents.
+                let mut documents = search::scan_buffer(keys.len());
+                for key in keys {
+                    let Value::Array(fields) = &*key.value else {
+                        return Err(Failure::invalid_value());
+                    };
+                    self.charge(fields.len() as u64)?;
+                    self.allocate(fields.len().saturating_mul(32))?;
+                    let mut document = search::scan_buffer(fields.len());
+                    for field in fields {
+                        let Value::Text(text) = &*field.value else {
+                            return Err(Failure::invalid_value());
+                        };
+                        if search::LOCAL_SCAN {
+                            document.push(text.clone());
+                        }
+                    }
+                    if search::LOCAL_SCAN {
+                        documents.push(document);
+                    }
+                }
+                let options = search::Options {
+                    weights: weights
+                        .as_ref()
+                        .filter(|_| search::LOCAL_SCAN)
+                        .map(|weights| {
+                            crate::map_vec(weights, |weight| f64::from_bits(weight.bits()))
+                        }),
+                    any: *any,
+                    prefix: *prefix,
+                };
+                let hits = search::search_text(&documents, query, &options, &mut self.fuel)
+                    .map_err(numeric::fault)?;
+                for hit in hits {
+                    self.allocate(512usize.saturating_mul(1 + hit.spans.len()))?;
+                    let spans = crate::map_vec(hit.spans, |span| {
+                        let mut fields = PlanTable::new();
+                        for (id, value) in
+                            [span.field, span.start, span.end].into_iter().enumerate()
+                        {
+                            fields.insert(
+                                id as u32,
+                                Datum::new(Value::Number(Number::new(value as f64)), label.clone()),
+                            );
+                        }
+                        Datum::new(Value::Record(fields), label.clone())
+                    });
+                    ranks.push(record(hit.position, hit.score, Some(spans)));
+                }
+            }
+            SearchSpec::Vector { metric } => {
+                let target = available_vector(target);
+                if let Some(target) = target {
+                    let target = self.vector(target)?;
+                    let metric = numeric::metric(metric);
+                    let target = vector::Prepared::new(&target, metric, &mut self.fuel)
+                        .map_err(numeric::fault)?;
+                    let mut matches = Vec::new();
+                    for (position, key) in keys.iter().enumerate() {
+                        let Some(key) = available_vector(key) else {
+                            continue;
+                        };
+                        let row = self.vector(key)?;
+                        if let Some(distance) = target
+                            .distance(
+                                row.source(),
+                                row.components().iter().copied(),
+                                &mut self.fuel,
+                            )
+                            .map_err(numeric::fault)?
+                        {
+                            self.allocate(32)?;
+                            matches.push((position, distance));
+                        }
+                    }
+                    let comparisons =
+                        matches.len() as u64 * u64::from(matches.len().next_power_of_two().ilog2());
+                    self.charge(comparisons)?;
+                    stable_sort_by(&mut matches, |a, b| a.1.total_cmp(&b.1));
+                    for (position, distance) in matches {
+                        self.allocate(512)?;
+                        ranks.push(record(position, distance, None));
+                    }
+                }
+            }
+        }
+        self.result(Value::Array(ranks), false)
+    }
+
+    fn vector(&mut self, value: &Value) -> Step<vector::Vector> {
+        let Value::Vector { origin, components } = value else {
+            return Err(Failure::invalid_value());
+        };
+        Ok(numeric::vector(origin, components, &mut self.fuel).map_err(numeric::fault)?)
+    }
+}
+
+/// Views a direct or optional vector as a search key.
+fn available_vector(value: &Datum) -> Option<&Value> {
+    match &*value.value {
+        Value::Undefined => None,
+        Value::Some(value) => Some(&value.value),
+        value => Some(value),
+    }
+}

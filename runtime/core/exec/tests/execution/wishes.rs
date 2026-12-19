@@ -1,0 +1,443 @@
+use super::*;
+use commonfabric_core_exec::wish::{Root, Unavailable, home_space};
+use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
+use std::sync::Arc;
+
+const ID: InputId = InputId(12);
+const FLOOR: PolicyId = PolicyId(0);
+enum Payload {
+    Number,
+    Profile(&'static str),
+    Link,
+}
+struct Source {
+    plan: ExecutablePlan,
+    identity: SpaceIdentity,
+    value: Option<(i64, Label)>,
+    payload: Payload,
+}
+impl Root for Source {
+    fn plan(&self) -> commonfabric_core_exec::VerifiedPlan<'_> {
+        verify_plan(&self.plan).unwrap()
+    }
+    fn identity(&self) -> &SpaceIdentity {
+        &self.identity
+    }
+    fn materialize(&self, _time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+        let mut data = world(labels);
+        if let Some((n, label)) = &self.value {
+            let mut row = key(&self.identity, 1);
+            let value = match self.payload {
+                Payload::Number => Value::Int(*n),
+                Payload::Profile(name) => Value::Record(
+                    [(0, Datum::new(Value::Text(name.into()), labels.public()))].into(),
+                ),
+                Payload::Link => Value::Reference(commonfabric_core_exec::Reference::Row(key(
+                    &self.identity,
+                    2,
+                ))),
+            };
+            if !matches!(self.payload, Payload::Number) {
+                row.relation = OFFER;
+                data.existence.insert(OFFER, labels.public());
+                data.field_labels.insert((OFFER, KEY), labels.public());
+            }
+            data.rows.insert(
+                row,
+                Row {
+                    existence: labels.public(),
+                    fields: [(
+                        KEY,
+                        Datum::new(value, labels.intern(label.clone()).unwrap()),
+                    )]
+                    .into(),
+                },
+            );
+        }
+        Ok(data)
+    }
+}
+fn source(name: &str, value: Option<(i64, Label)>) -> Arc<Source> {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let export = |s: &str| ExportName {
+        current: s.into(),
+        former: Default::default(),
+    };
+    plan.interface.outputs.insert(
+        VIEW,
+        ExportOutput {
+            name: export(name),
+            row_type: ROW,
+            label: LabelExpr::Dynamic,
+            fields: [(
+                ExportFieldId(0),
+                ExportField {
+                    name: export("value"),
+                    field: KEY,
+                    ty: field(INT),
+                },
+            )]
+            .into(),
+        },
+    );
+    Arc::new(Source {
+        plan,
+        identity: SpaceIdentity::new(&[4; 32]),
+        value,
+        payload: Payload::Number,
+    })
+}
+const OFFER: RelationId = RelationId(5);
+fn profile_type(plan: &mut ExecutablePlan) -> TypeId {
+    let name = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::String);
+    let profile = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(name))].into(),
+    });
+    profile
+}
+fn offered_profile(payload: Payload, label: Label) -> Arc<Source> {
+    let mut root = Arc::try_unwrap(source("profile", Some((0, label))))
+        .ok()
+        .unwrap();
+    let plan = &mut root.plan;
+    let ty = if matches!(payload, Payload::Link) {
+        REF
+    } else {
+        profile_type(plan)
+    };
+    root.payload = payload;
+    let row_type = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: [(KEY, field(ty))].into(),
+    });
+    let mut relation = plan.relations[&REL].clone();
+    relation.row_type = row_type;
+    relation.fields.get_mut(&KEY).unwrap().ty = field(ty);
+    plan.relations.insert(OFFER, relation);
+    let query = QueryId(2);
+    let view = ViewId(2);
+    let inputs: BTreeSet<_> = [ViewInput::Relation { relation: OFFER }].into();
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            inputs: inputs.clone(),
+            nodes: vec![QueryNode {
+                row_type,
+                operator: Operator::Scan { relation: OFFER },
+            }],
+            output: QueryEdge {
+                node: NodeId(0),
+                row_type,
+            },
+            ..point_query()
+        },
+    );
+    plan.views.insert(
+        view,
+        ViewDef {
+            inputs,
+            query,
+            row_type,
+            template: None,
+            ..plan.views[&VIEW].clone()
+        },
+    );
+    let mut output = plan.interface.outputs.remove(&VIEW).unwrap();
+    output.row_type = row_type;
+    output.fields.get_mut(&ExportFieldId(0)).unwrap().ty = field(ty);
+    plan.interface.outputs.insert(view, output);
+    Arc::new(root)
+}
+fn reader(source: WishSource, ty: TypeId) -> ExecutablePlan {
+    let mut plan = fixture();
+    plan.inputs.insert(
+        ID,
+        InputDef {
+            ty,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            scope: None,
+            wish: Some(WishSpec {
+                source,
+                name: "count".into(),
+            }),
+        },
+    );
+    plan
+}
+
+#[test]
+fn t_data_24_space_wish_tracks_root_and_binding_and_distinguishes_empty() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 2);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let mut data = world(&labels);
+    let local = [7; 32];
+    data.wishes.reset(local);
+    data.wishes.no_root(local);
+    let mut plan = reader(WishSource::Space, INT);
+    let read = |p: &ExecutablePlan, d: &World, l: &mut LabelDictionary| {
+        Evaluator::new(
+            &verify_plan(p).unwrap(),
+            d,
+            &viewer,
+            &identity,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .wish(ID, l)
+    };
+    assert_eq!(
+        read(&plan, &data, &mut labels).unwrap_err(),
+        Unavailable::Root
+    );
+    data.wishes.designate(local, source("other", None));
+    assert_eq!(
+        read(&plan, &data, &mut labels).unwrap_err(),
+        Unavailable::Export
+    );
+    data.wishes.designate(local, source("count", None));
+    assert_eq!(
+        read(&reader(WishSource::Space, GROUP), &data, &mut labels).unwrap_err(),
+        Unavailable::Shape
+    );
+    plan.inputs.get_mut(&ID).unwrap().ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value: INT });
+    assert_eq!(
+        *read(&plan, &data, &mut labels).unwrap().value,
+        Value::Undefined
+    );
+    data.wishes.designate(local, source("other", None));
+    assert_eq!(
+        *read(&plan, &data, &mut labels).unwrap().value,
+        Value::Undefined
+    );
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("Alice".into())]],
+        ..Default::default()
+    };
+    data.wishes
+        .designate(local, source("count", Some((7, private))));
+    assert_eq!(
+        *read(&plan, &data, &mut labels).unwrap().value,
+        Value::Undefined
+    );
+    let plan = reader(WishSource::Space, INT);
+    assert_eq!(
+        read(&plan, &data, &mut labels).unwrap_err(),
+        Unavailable::Refused
+    );
+    for n in [2, 5] {
+        data.wishes
+            .designate(local, source("count", Some((n, Label::default()))));
+        assert_eq!(
+            *read(&plan, &data, &mut labels).unwrap().value,
+            Value::Int(n)
+        );
+        assert!(data.inputs.is_empty());
+    }
+    let row = key(&identity, 2);
+    data.rows.insert(
+        row.clone(),
+        Row {
+            existence: labels.public(),
+            fields: [(KEY, Datum::new(Value::Int(9), labels.public()))].into(),
+        },
+    );
+    data.inputs.insert(ID, (row, KEY));
+    let result = Evaluator::new(
+        &verify_plan(&plan).unwrap(),
+        &data,
+        &viewer,
+        &identity,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .input(ID, &mut labels)
+    .unwrap();
+    assert_eq!(*result.value, Value::Int(9));
+}
+
+#[test]
+fn t_label_33_a_home_cannot_speak_for_a_different_principal() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 2);
+    let mut data = world(&labels);
+    let mut plan = reader(WishSource::Home, INT);
+    let ty = profile_type(&mut plan);
+    let input = plan.inputs.get_mut(&ID).unwrap();
+    input.ty = ty;
+    input.wish.as_mut().unwrap().name = "profile".into();
+    input.requires_integrity = Some(FLOOR);
+    require_bob(&mut plan, &mut data);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let verified = verify_plan(&plan).unwrap();
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    for subject in ["Alice", "Bob"] {
+        let label = Label {
+            integrity: vec![IntegrityAtom::RepresentsPrincipal {
+                subject: subject.into(),
+            }],
+            ..Default::default()
+        };
+        data.wishes.designate(
+            home_space("Bob"),
+            offered_profile(Payload::Profile(subject), label.clone()),
+        );
+        let evaluator = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        if subject == "Bob" {
+            let value = evaluator.input(ID, &mut labels).unwrap();
+            assert_eq!(value.label, labels.intern(label).unwrap());
+        } else {
+            assert_eq!(
+                evaluator.wish(ID, &mut labels).unwrap_err(),
+                Unavailable::Integrity
+            );
+            assert_eq!(
+                evaluator.input(ID, &mut labels).unwrap_err(),
+                Refusal::Refused
+            );
+        }
+    }
+}
+
+#[test]
+fn t_data_24_a_collection_offer_keeps_zero_and_one_rows_distinct_from_refusal() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Alice", 1);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let mut data = world(&labels);
+    let mut plan = reader(WishSource::Home, INT);
+    let ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Array { element: ROW });
+    plan.inputs.get_mut(&ID).unwrap().ty = ty;
+    let verified = verify_plan(&plan).unwrap();
+    let read = |data: &World, labels: &mut LabelDictionary| {
+        Evaluator::new(
+            &verified,
+            data,
+            &viewer,
+            &identity,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .wish(ID, labels)
+    };
+    assert_eq!(read(&data, &mut labels).unwrap_err(), Unavailable::Space);
+    for (count, value) in [(0, None), (1, Some((3, Label::default())))] {
+        data.wishes
+            .designate(home_space("Alice"), source("count", value));
+        let result = read(&data, &mut labels).unwrap();
+        let Value::Array(values) = &*result.value else {
+            panic!("Expected offered rows")
+        };
+        assert_eq!(values.len(), count);
+    }
+}
+
+#[test]
+fn t_label_33_a_wished_reference_retains_its_shared_write_restriction() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 2);
+    let mut data = world(&labels);
+    let mut plan = reader(WishSource::Home, REF);
+    let input = plan.inputs.get_mut(&ID).unwrap();
+    input.wish.as_mut().unwrap().name = "profile".into();
+    input.kind = InputKind::Reference {
+        reads: [KEY].into(),
+        writes: Default::default(),
+    };
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let verified = verify_plan(&plan).unwrap();
+    for private in [true, false] {
+        let mut label = Label::default();
+        if private {
+            label.confidentiality.push(vec![Atom::User("Bob".into())]);
+        }
+        data.wishes
+            .designate(home_space("Bob"), offered_profile(Payload::Link, label));
+        let value = Evaluator::new(
+            &verified,
+            &data,
+            &viewer,
+            &identity,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .input(ID, &mut labels)
+        .unwrap();
+        assert!(matches!(*value.value, Value::Reference(_)));
+        let ceiling = labels.public();
+        assert_eq!(
+            labels.can_write_ids(&value.label, &ceiling).unwrap(),
+            !private
+        );
+    }
+}
+
+fn require_bob(plan: &mut ExecutablePlan, data: &mut World) {
+    plan.policies.insert(
+        FLOOR,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: Default::default(),
+            },
+            integrity: IntegrityExpr::Atom {
+                atom: PolicyAtom {
+                    kind: atom_kind::REPRESENTS_PRINCIPAL,
+                    parameters: vec![AtomParameter::Context {
+                        value: ContextValue::Principal,
+                    }],
+                    guards: Default::default(),
+                    evidence: Default::default(),
+                },
+            },
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    data.integrity.insert(
+        FLOOR,
+        Clearance::new(
+            &make_principal(0, &[]),
+            &[IntegrityPattern::RepresentsPrincipal {
+                subject: "Bob".into(),
+            }],
+            MemoPosition::default(),
+        ),
+    );
+}
+
+#[test]
+fn empty_wish_requires_evidence_for_existence() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 1);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let mut data = world(&labels);
+    data.wishes
+        .designate(home_space("Bob"), source("count", None));
+    let mut plan = reader(WishSource::Home, INT);
+    let ty = plan_type(&mut plan, TypeDef::Array { element: ROW });
+    plan.inputs.get_mut(&ID).unwrap().ty = ty;
+    require_bob(&mut plan, &mut data);
+    for floor in [None, Some(FLOOR)] {
+        plan.inputs.get_mut(&ID).unwrap().requires_integrity = floor;
+        let verified = verify_plan(&plan).unwrap();
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        let value = evaluator.wish(ID, &mut labels);
+        if floor.is_some() {
+            assert_eq!(value.unwrap_err(), Unavailable::Integrity);
+        } else {
+            assert!(value.is_ok());
+        }
+    }
+}

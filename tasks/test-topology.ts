@@ -1,5 +1,5 @@
 /**
- * Every test surface this repository has, declared once.
+ * Every test surface the Deno lanes run, declared once.
  *
  * Nothing else knows about a test surface: the full run's job matrix is
  * computed from here, the lane runner reads the working tree through here,
@@ -18,10 +18,7 @@ import { coverageGateSuite } from "@commonfabric/ci/coverage-gates";
 import type { Suite } from "@commonfabric/ci/suite";
 import { LINUX } from "./ci-capabilities.ts";
 import { loadBinarySuites } from "./test-topology/binaries.ts";
-import { loadCliSuites } from "./test-topology/cli.ts";
 import { loadGateSuites } from "./test-topology/gates.ts";
-import { loadPackageIntegrationSuites } from "./test-topology/package-integration.ts";
-import { loadPatternSuites } from "./test-topology/patterns.ts";
 import {
   coverageMembers,
   loadUnitSuites,
@@ -44,9 +41,6 @@ export async function loadTopology(
   const suites = [
     ...await loadGateSuites(root),
     ...await loadUnitSuites(root, RUNS_WHOLE),
-    ...await loadPatternSuites(root),
-    ...await loadPackageIntegrationSuites(root),
-    ...await loadCliSuites(root),
     ...loadBinarySuites(),
   ].map((suite) => ({ ...suite, needs: [...suite.needs, LINUX] }));
   // Built from the measured sets the suites above declare.

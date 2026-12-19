@@ -359,15 +359,10 @@ describe("test-gap", () => {
   });
 
   describe("setupCosts()", () => {
-    it("returns what opening a capability costs, and what building its binary costs where it builds one", () => {
+    it("returns what opening a capability costs", () => {
       const costs = setupCosts(
         sampleManifestForTestingOnly({
           entries: [
-            sampleEntryForTestingOnly(test("build-binary toolshed"), {
-              suite: "binaries-opposite",
-              unit: "toolshed",
-              cost: 90,
-            }),
             sampleEntryForTestingOnly(test("build-binary cf"), {
               suite: "binaries",
               unit: "cf",
@@ -375,16 +370,14 @@ describe("test-gap", () => {
             }),
           ],
           calibration: {
-            setupCost: { "toolshed-baked-opposite": 20, toolshed: 5 },
+            setupCost: { cf: 5 },
             suites: {},
             prologue: 0,
           },
         }),
         CAPABILITIES,
       );
-      expect(costs.get("toolshed-baked-opposite")).toBe(110);
-      expect(costs.get("toolshed-baked")).toBe(0);
-      expect(costs.get("toolshed")).toBe(5);
+      expect(costs.get("cf")).toBe(5);
     });
   });
 
@@ -574,23 +567,6 @@ describe("test-gap", () => {
       expect(result.projectedSeconds).toBeCloseTo(near.cost);
     });
 
-    it("sets apart a unit whose suite shares the checkout with its owner's servers", () => {
-      const result = gapOf({
-        manifest: sampleManifestForTestingOnly({ entries: [near] }),
-        suites: [bakery({}, {}, ["local-dev-servers"])],
-        ci: running([]),
-        reached: new Map([["bakery\tnear.test.ts", 1]]),
-        budgetSeconds: 600,
-        registry: CAPABILITIES,
-      });
-      expect(result.apart.map(({ unit }) => unit.unit)).toEqual([
-        "near.test.ts",
-      ]);
-      expect(result.apart[0]?.reason).toMatch(/share the checkout/);
-      expect(result.chosen).toEqual([]);
-      expect(result.over).toEqual([]);
-    });
-
     it("sets apart a unit needing what the machine lacks, before charging anything, and runs the rest", () => {
       const fused = { ...bakery({}, {}, ["deno", "fuse"]), id: "fused" };
       const fusing = entry("fusing > mounts", "fusing.test.ts", {
@@ -620,12 +596,12 @@ describe("test-gap", () => {
         manifest: sampleManifestForTestingOnly({
           entries: [near],
           calibration: {
-            setupCost: { toolshed: 20, fuse: 1000 },
+            setupCost: { cf: 20, fuse: 1000 },
             suites: {},
             prologue: 0,
           },
         }),
-        suites: [bakery({}, {}, ["toolshed", "fuse"])],
+        suites: [bakery({}, {}, ["cf", "fuse"])],
         ci: running([]),
         reached: new Map([["bakery\tnear.test.ts", 1]]),
         budgetSeconds: 600,
@@ -688,7 +664,7 @@ describe("test-gap", () => {
       }, registry);
       expect(asked).toEqual([]);
       expect(opened.envFor(["fuse", "jq"])).toEqual({});
-      expect(registry.get("toolshed")).toBe(CAPABILITIES.get("toolshed"));
+      expect(registry.get("cf")).toBe(CAPABILITIES.get("cf"));
     });
   });
 
@@ -894,7 +870,7 @@ describe("test-gap", () => {
 
     describe("a run holding a suite whose capability builds a binary", () => {
       /**
-       * A registry whose `toolshed-baked` notes the tree it builds from, and
+       * A registry whose `cf` notes the tree it builds from, and
        * throws `failure` once it has, where one is given.
        */
       function noting(
@@ -902,10 +878,10 @@ describe("test-gap", () => {
         failure?: Error,
       ) {
         const registry = new Map<string, LabsCapability>(CAPABILITIES);
-        registry.set("toolshed-baked", {
-          id: "toolshed-baked",
+        registry.set("cf", {
+          id: "cf",
           description: "a stand-in that builds nothing",
-          builds: "toolshed-baked-default",
+          builds: true,
           async open(context) {
             seen.push({
               ...(context.buildFrom === undefined
@@ -926,7 +902,7 @@ describe("test-gap", () => {
         root: string,
         registry: ReadonlyMap<string, Capability>,
       ): Promise<GapRun> {
-        const suite = bakery(units, {}, ["toolshed-baked"]);
+        const suite = bakery(units, {}, ["cf"]);
         const manifest = sampleManifestForTestingOnly({ entries: [passing] });
         return runGap(gapOver(manifest, ["good.test.ts"]), {
           root,

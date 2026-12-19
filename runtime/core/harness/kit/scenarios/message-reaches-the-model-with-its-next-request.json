@@ -1,0 +1,134 @@
+{
+  "title": "Prompt parts sent to a run in flight reach the model with its next request, as context where they carry no evidence",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "RUN-7"
+    ],
+    "does": "Has no request that adds prompt parts to a turn in flight."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "RUN-7",
+      "AGENT-50"
+    ],
+    "tests": [
+      "T-RUN-2"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {}
+              }
+            ]
+          }
+        },
+        "hold": true
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Rye it is."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Pick a bread."
+          }
+        ]
+      }
+    },
+    {
+      "await_request": {
+        "count": 1
+      }
+    },
+    {
+      "message": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Make it rye."
+          }
+        ]
+      }
+    },
+    {
+      "release": {
+        "step": 1
+      }
+    },
+    {
+      "await_run_end": {}
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "lacks_text": [
+          "Make it rye."
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "equals": "Pick a bread."
+            }
+          },
+          {
+            "message": {
+              "contains": [
+                "Make it rye."
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "turn-started"
+          },
+          {
+            "kind": "turn-message"
+          },
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    }
+  ]
+}

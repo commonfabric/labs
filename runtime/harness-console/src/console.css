@@ -1,0 +1,221 @@
+/* The session list and the selected run share a single scrolling page. */
+:root {
+  font: 15px/1.5 system-ui, sans-serif;
+  color: #162c32;
+  background: #f5f6f4;
+  --accent: #006858;
+  --line: #d7dfdd;
+}
+* {
+  box-sizing: border-box;
+}
+body,
+h1,
+h2,
+p {
+  margin: 0;
+}
+[hidden] {
+  display: none !important;
+}
+header,
+.row,
+nav {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+}
+header {
+  background: #112d33;
+  color: white;
+  padding: 16px 4vw;
+}
+.mark,
+small {
+  font: bold 12px monospace;
+  letter-spacing: .1em;
+}
+.mark {
+  color: #102c32;
+  background: #a0ecd1;
+  padding: 6px;
+  border-radius: 5px;
+  margin-right: 10px;
+}
+h1 {
+  font-size: 1.5rem;
+  letter-spacing: -.03em;
+  overflow-wrap: anywhere;
+}
+h2 {
+  font-size: 1.08rem;
+}
+p,
+label,
+small {
+  color: #52666a;
+}
+form,
+aside,
+section {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-width: 0;
+}
+#login,
+main {
+  max-width: 1160px;
+  margin: 4vh auto;
+  padding: 0 20px;
+}
+#login,
+section,
+#create {
+  background: white;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+#login {
+  max-width: 440px;
+  margin: 10vh auto;
+  padding: 32px;
+}
+main {
+  display: grid;
+  grid-template-columns: 260px minmax(0,1fr);
+  gap: 28px;
+}
+section {
+  display: block;
+}
+label {
+  display: grid;
+  gap: 6px;
+  font-weight: 550;
+  font-size: .88rem;
+}
+input,
+textarea,
+button {
+  font: inherit;
+  color: inherit;
+  background: white;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  min-width: 0;
+}
+textarea {
+  resize: vertical;
+}
+button {
+  cursor: pointer;
+  color: var(--accent);
+  font-size: .9rem;
+  font-weight: 600;
+}
+button:hover,
+button[aria-pressed=true] {
+  background: #e3f6ef;
+  border-color: var(--accent);
+}
+.primary {
+  background: var(--accent);
+  color: white;
+}
+.primary:hover {
+  background: #004739;
+}
+button:disabled {
+  opacity: .5;
+  cursor: default;
+}
+#sessions {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+#sessions button {
+  text-align: left;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+#status {
+  color: var(--accent);
+}
+nav {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 20px 0;
+}
+nav button {
+  border-color: transparent;
+}
+article {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+article strong {
+  display: block;
+  font-size: .95rem;
+}
+article p,
+#progress {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+pre {
+  padding: 14px;
+  background: #f5f6f4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+summary {
+  font-size: .82rem;
+  color: var(--accent);
+  cursor: pointer;
+}
+#approvals h2,
+#prompts h2 {
+  margin: 20px 0 8px;
+}
+#pending:empty::after {
+  content: "No approvals pending";
+}
+#decisions:empty::after {
+  content: "No decisions recorded";
+}
+#parts:empty::after {
+  content: "No prompts yet";
+}
+#compose {
+  position: sticky;
+  bottom: 0;
+  background: white;
+  border-top: 1px solid var(--line);
+  padding: 16px 0;
+}
+#error:not(:empty) {
+  background: #ffebe6;
+  color: #832d14;
+  padding: 12px 4vw;
+}
+@media (max-width:720px) {
+  main {
+    grid-template-columns: minmax(0,1fr);
+  }
+  header {
+    flex-wrap: wrap;
+  }
+  #login {
+    margin: 24px 12px;
+  }
+  section {
+    padding: 14px;
+  }
+}

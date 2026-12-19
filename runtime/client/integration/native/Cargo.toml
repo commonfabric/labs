@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "row-review"
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+[dependencies]
+commonfabric-core-kernel = { path = "../../../core/kernel" }
+commonfabric-core-store = { path = "../../../core/store" }
+commonfabric-row-review = { path = "../../src/trusted/native" }
+serde_json = "1"
+sha2 = "0.10"

@@ -1,0 +1,97 @@
+{
+  "about": "A stream that states an overload in an `error` event: the request may be sent again.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/transport-retry.test.ts, `OVERLOADED_EVENT`",
+  "format": "responses",
+  "request": {
+    "session": "run-responses",
+    "model": {
+      "gateway": "main",
+      "model": "gpt-5.6-terra"
+    },
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read the notes."
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/responses",
+  "sent": {
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "input": [
+      {
+        "content": [
+          {
+            "text": "Read the notes.",
+            "type": "input_text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "model": "gpt-5.6-terra",
+    "parallel_tool_calls": true,
+    "prompt_cache_key": "run-responses",
+    "store": false,
+    "stream": true,
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "description": "Read a file",
+        "name": "read_file",
+        "parameters": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "strict": null,
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "error": {
+          "code": "server_is_overloaded",
+          "message": "Our servers are currently overloaded. Please try again later.",
+          "type": "service_unavailable_error"
+        },
+        "type": "error"
+      }
+    ]
+  },
+  "expect": {
+    "failure": {
+      "class": "gateway",
+      "retried": true,
+      "retry_after_ms": 10
+    }
+  }
+}

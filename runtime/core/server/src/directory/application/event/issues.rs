@@ -1,0 +1,1113 @@
+//! Evaluate trigger queries with the causing session's projection. Marker
+//! rows and handler writes share the sequencer transaction.
+use super::*;
+use crate::directory::{
+    restore::{self, DeferredScan},
+    routing::RuleWriter,
+};
+use commonfabric_core_exec::{issues::Candidates, outbox::idempotency_key};
+use commonfabric_core_store::schema::Value as Stored;
+use std::collections::BTreeSet;
+
+struct LocalScan {
+    batch: u64,
+    retained: Option<DeferredScan>,
+    deferred: BTreeSet<Vec<u8>>,
+    unseen: BTreeSet<Vec<u8>>,
+}
+
+impl super::super::Subscription {
+    pub(in crate::directory) fn user_issues(
+        &self,
+        live: &Live,
+        peer: &Peer,
+    ) -> Option<([u8; 32], InstancePlan, ViewId)> {
+        let installed = self.current(live, peer, None)?;
+        installed
+            .plan
+            .rules
+            .iter()
+            .any(|(&id, r)| {
+                matches!(
+                    r.principal,
+                    RulePrincipal::Writer {
+                        scope: Scope::PerUser,
+                        ..
+                    }
+                ) && installed
+                    .plan
+                    .views
+                    .get(&self.window.slot)
+                    .is_some_and(|v| installed.plan.queries[&v.query].issues(&installed.plan, id))
+            })
+            .then(|| (self.instance(), installed, self.window.slot))
+    }
+}
+
+// The target pins the affected instance and plan. A restricted session
+// requires its live chain and can never recover as an unrestricted writer.
+const ISSUE_SCAN: u32 = u32::MAX - 4;
+const RESTRICTED_SCAN: u32 = u32::MAX - 3;
+
+impl Live {
+    pub(super) fn stage_issues(
+        &mut self,
+        source: &QueuedEvent,
+        peer: Option<&Peer>,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        overlay: &mut EventOverlay,
+    ) -> HostResult<bool> {
+        if !overlay.commit_decision.applied()
+            || !installed
+                .plan
+                .rules
+                .values()
+                .any(|r| matches!(r.principal, RulePrincipal::Writer { .. }))
+        {
+            return Ok(false);
+        }
+        let handler = if RuleWriter::new(PrincipalId(source.principal), peer)
+            .session
+            .is_some()
+        {
+            RESTRICTED_SCAN
+        } else {
+            ISSUE_SCAN
+        };
+        self.stage_internal(source, instance, installed.hash.0, handler, overlay)?;
+        Ok(true)
+    }
+
+    /// Complete the scan only after all its marker transactions commit.
+    /// A restart partway through skips every already materialized key.
+    pub(in crate::directory) fn drain_issues(
+        self,
+        peer: Option<&Peer>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool)> {
+        self.drain_issue_scan(None, peer, settings)
+    }
+
+    pub(in crate::directory) fn drain_issue_scan(
+        mut self,
+        retry: Option<u64>,
+        peer: Option<&Peer>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool)> {
+        let pending = self.reader.borrow_mut().read(pending_internal)?;
+        let mut changed = false;
+        for entry in pending {
+            let event = entry.event;
+            let target = event.target();
+            if !matches!(target.handler, ISSUE_SCAN | RESTRICTED_SCAN) {
+                continue;
+            }
+            let ingress = event.ingress();
+            if retry.is_some_and(|id| id != ingress)
+                || retry.is_none() && self.application.issue_deadlines.contains_key(&ingress)
+            {
+                continue;
+            }
+            let retained = self
+                .core
+                .store()
+                .deferred_scan(ingress)?
+                .map(|bytes| rmp_serde::from_slice::<restore::DeferredScan>(&bytes))
+                .transpose()?;
+            if let Some(scan) = &retained
+                && retry.is_none()
+            {
+                self.application
+                    .issue_deadlines
+                    .insert(ingress, scan.deadline);
+                continue;
+            }
+            let actor = event.principal();
+            let batch = entry.causing_batch.ok_or("Missing issue source")?;
+            let mut scan = LocalScan {
+                batch,
+                unseen: retained
+                    .as_ref()
+                    .map(|s| s.targets.clone())
+                    .unwrap_or_default(),
+                retained,
+                deferred: Default::default(),
+            };
+            let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
+            let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
+            let peer = peer.filter(|p| p.session.principal == actor);
+            let writer = RuleWriter::new(actor, peer);
+            let installed = installation(&mut self.reader.borrow_mut(), key, actor, hash)?;
+            let mut outcome = "refused";
+            if let Some(installed) = installed
+                && scan.retained.as_ref().is_none_or(|s| s.writer == writer)
+                && (target.handler == ISSUE_SCAN
+                    || peer.is_some_and(|p| {
+                        p.access(&self).is_some_and(Role::can_write)
+                            && p.verified.live(now()).is_ok()
+                    }))
+                && self.core.role(actor).is_some_and(Role::can_write)
+            {
+                self = self.prepare_actor(actor, target.instance, &installed, settings)?;
+                let fired;
+                let deferred;
+                (self, fired, deferred) = self.evaluate_issues(
+                    peer,
+                    actor,
+                    (target.instance, &installed),
+                    None,
+                    (Some(&mut scan), None),
+                    settings,
+                )?;
+                changed |= fired;
+                if !scan.unseen.is_empty() {
+                    restore::settle_withdrawn(self.core.store().path(), batch, &scan.unseen)?;
+                }
+                if let Some(deadline) = deferred {
+                    restore::defer_scan(
+                        self.core.store().path(),
+                        ingress,
+                        &DeferredScan {
+                            writer,
+                            deadline,
+                            targets: scan.deferred,
+                        },
+                    )?;
+                    self.application.issue_deadlines.insert(ingress, deadline);
+                    if let Some(directory) = self.application.directory.upgrade() {
+                        directory.schedule_issue(
+                            self.core.space_id(),
+                            ingress,
+                            deadline,
+                            self.application.writer.clone(),
+                        );
+                    }
+                }
+                if fired {
+                    if retry.is_some() {
+                        self.application.response_writer = Some(actor);
+                    }
+                    self.publish_response(target.instance)?;
+                    if retry.is_some() {
+                        self.application.response_writer = None;
+                    }
+                }
+                if deferred.is_some() {
+                    continue;
+                }
+                outcome = "delivered";
+            }
+            // A refusal settles the scan but cannot establish withdrawal.
+            // Keep its source and writer pinned to the triggering event.
+            self.application.issue_deadlines.remove(&ingress);
+            let mut store = self.core.into_store()?;
+            store.write(|w| {
+                commonfabric_core_store::events::complete_internal(
+                    w,
+                    event.ingress(),
+                    batch,
+                    outcome.as_bytes(),
+                )
+            })?;
+            self.core = SpaceInstance::open(store, settings.sender_role)?;
+            settings.configure(&mut self.core);
+        }
+        Ok((self, changed))
+    }
+}
+
+impl Live {
+    /// VIEW-90 binds a space trigger to the causing session, including
+    /// its live delegation chain and write bound.
+    pub(in crate::directory) fn fire_space_issues(
+        mut self,
+        cause: &crate::directory::catalog::PendingRule,
+        peer: Option<&Peer>,
+        current: bool,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, Option<u64>)> {
+        let writer = &cause.writer;
+        let actor = writer.actor;
+        if !current
+            || !self.core.role(actor).is_some_and(Role::can_write)
+            || (writer.session.is_some() && peer.is_none())
+            || peer.is_some_and(|p| {
+                !p.access(&self).is_some_and(Role::can_write) || p.verified.live(now()).is_err()
+            })
+        {
+            let mut targets = self.core.store().queued_issues(cause.id)?;
+            if targets.is_empty() {
+                targets.push(EventTarget {
+                    instance: self.instance,
+                    handler: ISSUE_SCAN,
+                    owning_row: None,
+                });
+            }
+            self = self.refuse_issues(writer, targets, settings)?;
+            return Ok((self, None));
+        }
+        let mut retry = None;
+        for instance in self.core.rule_instances().collect::<Vec<_>>() {
+            let id = instance.instance_id;
+            let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
+                continue;
+            };
+            let Some(installed) = installation(&mut self.reader.borrow_mut(), id, actor, row.plan)?
+            else {
+                continue;
+            };
+            if !installed.plan.rules.values().any(|r| {
+                matches!(
+                    r.principal,
+                    RulePrincipal::Writer {
+                        scope: Scope::PerSpace,
+                        ..
+                    }
+                )
+            }) {
+                continue;
+            }
+            let target = *id.as_bytes();
+            self = self.prepare_actor(actor, target, &installed, settings)?;
+            let changed;
+            let deferred;
+            (self, changed, deferred) = self.evaluate_issues(
+                peer,
+                actor,
+                (target, &installed),
+                None,
+                (None, Some(cause.id)),
+                settings,
+            )?;
+            retry = retry.into_iter().chain(deferred).min();
+            if changed {
+                self.publish_response(target)?;
+            }
+        }
+        if retry.is_none() {
+            // A newer projection may have withdrawn a deferred candidate.
+            let remaining = self.core.store().queued_issues(cause.id)?;
+            self = self.refuse_issues(writer, remaining, settings)?;
+        }
+        Ok((self, retry))
+    }
+
+    fn refuse_issues(
+        mut self,
+        writer: &RuleWriter,
+        targets: Vec<EventTarget>,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let actor = writer.actor;
+        for target in targets {
+            self = self.with_ingress()?;
+            let time = now() as i64;
+
+            let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+                actor,
+                target,
+                target.owning_row.map(|key| key.to_vec()),
+                time,
+                time,
+            )?
+            else {
+                return Err("Missing refusal ingress".into());
+            };
+            let queued = entry.queue([0; 32], vec![], None, time, [0; 32]);
+            let mut store = self.core.into_store()?;
+            let overlay = EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
+                ReasonClass::Policy,
+            )));
+            let mut effects = Effects::default();
+            effects.refused_writer = writer.proof.clone();
+            let report = commit(
+                &mut store,
+                &mut self.application.sequencing,
+                &self.application.effects,
+                None,
+                queued,
+                (overlay, vec![], effects),
+                None,
+            )?;
+            let store =
+                Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
+            self.core = SpaceInstance::open(store, settings.sender_role)?;
+            settings.configure(&mut self.core);
+        }
+        Ok(self)
+    }
+
+    pub(in crate::directory) fn fire_issues(
+        self,
+        peer: Option<&Peer>,
+        actor: PrincipalId,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        view: Option<ViewId>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool)> {
+        let (live, changed, _) = self.evaluate_issues(
+            peer,
+            actor,
+            (instance, installed),
+            view,
+            (None, None),
+            settings,
+        )?;
+        Ok((live, changed))
+    }
+
+    fn evaluate_issues(
+        mut self,
+        peer: Option<&Peer>,
+        actor: PrincipalId,
+        (instance, installed): ([u8; 32], &InstancePlan),
+        view: Option<ViewId>,
+        (mut local, cause): (Option<&mut LocalScan>, Option<i64>),
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool, Option<u64>)> {
+        let source = local.as_ref().map(|scan| scan.batch);
+        let mut retry = None;
+        let plan = &installed.plan;
+        let verified =
+            commonfabric_core_verify::verify_plan(plan).map_err(|_| "Invalid issue plan")?;
+
+        let mut changed = false;
+        let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
+        let mut incomplete = BTreeMap::new();
+        const HOP_LIMIT: u32 = 32;
+        for depth in 1..=HOP_LIMIT + 1 {
+            let mut fired = false;
+            for (&id, rule) in &plan.rules {
+                let RulePrincipal::Writer { scope, agent, .. } = rule.principal else {
+                    continue;
+                };
+                if view.is_none() && source.is_none() && scope != Scope::PerSpace {
+                    continue;
+                }
+                if view.is_some_and(|v| {
+                    scope != Scope::PerUser || !plan.queries[&plan.views[&v].query].issues(plan, id)
+                }) {
+                    continue;
+                }
+                // A durable target names the handler. Every writer rule sharing
+                // it must complete on every pass to establish withdrawal.
+                let attempt = checking_withdrawal.then(|| {
+                    let count = incomplete.entry(rule.handler).or_insert(0usize);
+                    *count += 1;
+                    count
+                });
+                let Some(mut projected) = (match peer {
+                    Some(peer) => self.projection(peer, instance, installed, false),
+                    None => self
+                        .execution()
+                        .project_for(actor, None, instance, installed, false),
+                }) else {
+                    continue;
+                };
+                let Ok((caller, _)) =
+                    projected
+                        .policy
+                        .session(&projected.session, 0, &projected.labels)
+                else {
+                    continue;
+                };
+                let candidates = Candidates::new(id);
+                projected.world.issues = Some(candidates.clone());
+                let Ok(result) = Evaluator::new(
+                    &verified,
+                    &projected.world,
+                    &caller,
+                    &self.application.identity,
+                    &Default::default(),
+                    &Default::default(),
+                )
+                .query(
+                    rule.query,
+                    &[],
+                    &mut projected.labels,
+                    rule.budget.fuel,
+                    &mut Default::default(),
+                ) else {
+                    continue;
+                };
+                if let Some(count) = attempt {
+                    *count -= 1;
+                }
+                let relation = RelationKey {
+                    lineage: plan.header.lineage,
+                    relation: RelationId(id.0),
+                };
+                let time = now() as i64;
+                #[cfg(test)]
+                let time = self.application.issue_time.map_or(time, |at| at as i64);
+                let interval = rule.budget.interval_seconds.saturating_mul(1000);
+                let window = time as u64 / interval;
+                // VIEW-69 charges independent intervals for each trigger
+                // class. Refused events consume the same allowance.
+                let mut usage = std::collections::HashMap::new();
+                for (key, row) in &projected.world.rows {
+                    if key.relation == relation.relation
+                        && let Some(Value::Int(at)) = row.fields.get(&FieldId(6)).map(|v| &*v.value)
+                        && *at as u64 / interval == window
+                    {
+                        let label = projected.labels.resolve(&row.existence)?.clone();
+                        *usage.entry(label).or_insert(0usize) += 1;
+                    }
+                }
+                let mut unmarked = Vec::new();
+                for (key, (row_owner, mut arg)) in candidates.events.take() {
+                    let marker = *key.as_bytes();
+                    let target = EventTarget {
+                        instance,
+                        handler: rule.handler.0,
+                        owning_row: Some(marker),
+                    };
+                    // A returned candidate remains present even if disclosure
+                    // or admission later prevents it from firing.
+                    if let Some(scan) = local.as_mut()
+                        && let Some(retained) = &scan.retained
+                    {
+                        let key = target.encode();
+                        if !retained.targets.contains(&key) {
+                            continue;
+                        }
+                        scan.unseen.remove(&key);
+                    }
+                    if self
+                        .reader
+                        .borrow_mut()
+                        .read(|s| s.get(relation, &marker))?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let Some(label) = commonfabric_core_exec::outbox::native::disclosure(
+                        &arg,
+                        &mut projected.labels,
+                    ) else {
+                        continue;
+                    };
+                    arg.label = projected.labels.join_ids(&result.existence, &label)?;
+                    // RULING-PENDING(IDENT-26) Account for the same floor on
+                    // the trigger, the marker and the handler invocation.
+                    if let Some(floor) = peer.and_then(|p| p.verified.write_bound()) {
+                        let bound = projected.labels.intern(floor)?;
+                        arg.label = projected.labels.join_ids(&arg.label, &bound)?;
+                    }
+                    let shape = projected.labels.resolve(&arg.label)?.clone();
+                    unmarked.push((target, marker, row_owner, arg, shape));
+                }
+                if unmarked.is_empty() {
+                    continue;
+                }
+                let writers = crate::directory::restore::issue_writers(
+                    self.core.store().path(),
+                    source,
+                    cause,
+                    &RuleWriter::new(actor, peer),
+                    unmarked.iter().map(|(target, ..)| *target),
+                )?;
+                for ((target, marker, row_owner, arg, shape), (writer, owns)) in
+                    unmarked.into_iter().zip(writers)
+                {
+                    if !owns || writer != RuleWriter::new(actor, peer) {
+                        continue;
+                    }
+                    let used = usage.entry(shape.clone()).or_default();
+                    if *used >= rule.budget.effects as usize {
+                        // The cause owns this key until a later interval or refusal.
+                        if let Some(scan) = local.as_mut() {
+                            scan.deferred.insert(target.encode());
+                        }
+                        let deadline = (window + 1).saturating_mul(interval);
+                        retry = retry.into_iter().chain([deadline]).min();
+                        continue;
+                    }
+                    self = self.with_ingress()?;
+                    let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+                        actor,
+                        target,
+                        Some(marker.to_vec()),
+                        time,
+                        time,
+                    )?
+                    else {
+                        continue;
+                    };
+                    let queued = entry.queue(installed.hash.0, vec![], None, time, marker);
+                    let reviewed = plan.handlers[&rule.handler]
+                        .exported_verb
+                        .is_some_and(|verb| {
+                            settings
+                                .reviewed_actions
+                                .iter()
+                                .any(|s| s.matches_export(installed.hash, verb))
+                        });
+                    let prepared = if reviewed {
+                        Err(ReasonClass::Evidence)
+                    } else if depth > HOP_LIMIT {
+                        Err(ReasonClass::Budget)
+                    } else {
+                        self.execution().run(
+                            Input::Issue(peer, id, marker, &arg, &projected.labels),
+                            installed,
+                            instance,
+                            rule.handler,
+                            &queued,
+                            &self.application.effects,
+                        )
+                    };
+                    *used += 1;
+                    let mut store = self.core.into_store()?;
+                    let class = LabelStore::open(&store)?
+                        .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
+                    let failure = match &prepared {
+                        Ok((_, _, effects)) => effects.issue_failure.unwrap_or(ReasonClass::Policy),
+                        Err(reason) => *reason,
+                    };
+                    let mut prepared = prepared.unwrap_or_else(|reason| {
+                        (
+                            EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
+                            vec![],
+                            Effects::default(),
+                        )
+                    });
+                    let success = prepared.0.commit_decision.applied();
+                    if !success {
+                        prepared = (
+                            EventOverlay::new(EventOutcome::Accepted(vec![])),
+                            vec![],
+                            Effects::default(),
+                        );
+                    }
+                    let request = prepared.1.first().map(|r| {
+                        idempotency_key(
+                            &self.application.identity,
+                            queued.ingress,
+                            r.site,
+                            r.ordinal,
+                        )
+                    });
+                    let pending = agent && request.is_some();
+                    let mut output = BTreeMap::from([(1, Stored::Bool(pending))]);
+                    let mut result_class = class;
+                    if !success || agent && !pending {
+                        output.insert(0, Stored::text(&failure.name().into()));
+                    } else if let Some((value, result)) = prepared.2.issue_result.take() {
+                        let shape = shape.join(&result);
+                        result_class = LabelStore::open(&store)?
+                            .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
+                        output.insert(2, value);
+                    }
+                    let fields = BTreeMap::from([
+                        (0, Stored::Bytes(instance.to_vec())),
+                        (1, Stored::Bytes(marker.to_vec())),
+                        (2, Stored::Bytes(marker.to_vec())),
+                        (3, Stored::Int(i64::from(class))),
+                        (4, Stored::Int(i64::from(depth))),
+                        (
+                            5,
+                            Stored::Bytes(request.map_or_else(Vec::new, |r| r.to_vec())),
+                        ),
+                        (6, Stored::Int(time)),
+                        (7, Stored::Bytes(actor.0.to_vec())),
+                        (8, Stored::Int(i64::from(!pending))),
+                        (11, Stored::Record(output)),
+                    ]);
+                    prepared.0.upserts.push((
+                        relation,
+                        Row {
+                            id: marker,
+                            owner: row_owner.map(|id| *id.as_bytes()).unwrap_or_else(|| {
+                                if projected.configured && scope == Scope::PerUser {
+                                    actor.0
+                                } else {
+                                    owner(instance, actor.0, scope)
+                                }
+                            }),
+                            partition: if scope == Scope::PerSpace {
+                                0
+                            } else {
+                                projected.policy.partition
+                            },
+                            issuer: None,
+                            expiry: None,
+                            version: 0,
+                            occurrence: None,
+                            labels: binding::RowLabels {
+                                declared: class,
+                                derived: class,
+                                integrity: class,
+                                existence: class,
+                                link: class,
+                            },
+                            field_labels: fields
+                                .keys()
+                                .map(|&k| (k, if k == 11 { result_class } else { class }))
+                                .collect(),
+                            fields,
+                            reference_labels: Default::default(),
+                            visibility: store
+                                .indexes(relation)?
+                                .into_iter()
+                                .map(|index| (index, class))
+                                .collect(),
+                        },
+                    ));
+                    let report = commit(
+                        &mut store,
+                        &mut self.application.sequencing,
+                        &self.application.effects,
+                        Some(plan),
+                        queued,
+                        prepared,
+                        peer.map(|peer| Caller {
+                            peer,
+                            message: None,
+                            generation: self.generation,
+                            signed: None,
+                            replay: None,
+                        }),
+                    )?;
+                    if report.outcomes.iter().any(|(_, o)| o.applied()) {
+                        crate::directory::restore::materialized_issue(store.path(), target)?;
+                    }
+                    self.application.pending |= !report.outbox.is_empty();
+                    fired |= success && !report.changed.is_empty();
+                    changed |= !report.changed.is_empty();
+                    let mut store = Self::install_batch(
+                        &mut self.engine,
+                        &mut self.application,
+                        store,
+                        &report,
+                    )?;
+                    self.application.replenish(&mut store)?;
+                    self.core = SpaceInstance::open(store, settings.sender_role)?;
+                    settings.configure(&mut self.core);
+                }
+            }
+            if !fired {
+                break;
+            }
+        }
+        if let Some(scan) = local
+            && !scan.unseen.is_empty()
+        {
+            let complete: Vec<_> = incomplete
+                .into_iter()
+                .filter(|(_, count)| *count == 0)
+                .map(|(handler, _)| {
+                    EventTarget {
+                        instance,
+                        handler: handler.0,
+                        owning_row: None,
+                    }
+                    .encode()
+                })
+                .collect();
+            scan.unseen
+                .retain(|key| complete.iter().any(|prefix| key.starts_with(prefix)));
+        }
+        Ok((self, changed, retry))
+    }
+}
+
+pub(in crate::directory) struct Notice {
+    pub(in crate::directory) requester: [u8; 32],
+    source: [u8; 32],
+    queue: [u8; 32],
+    request: [u8; 32],
+    status: String,
+    ingress: u64,
+    batch: u64,
+}
+
+impl Live {
+    pub(super) fn stage_internal(
+        &mut self,
+        source: &QueuedEvent,
+        instance: [u8; 32],
+        request: [u8; 32],
+        handler: u32,
+        overlay: &mut EventOverlay,
+    ) -> HostResult<()> {
+        let target = EventTarget {
+            instance,
+            handler,
+            owning_row: Some(request),
+        };
+        let time = source.admitted_at_ms;
+        if let Some(Admission::New(next)) = self.application.reserved()?.admit(
+            PrincipalId(source.principal),
+            target,
+            None,
+            time,
+            time,
+        )? {
+            overlay
+                .rule_firings
+                .push(commonfabric_core_store::sequencer::RuleFiring {
+                    source_ingress: source.ingress,
+                    rule: handler,
+                    ingress: next.ingress(),
+                    principal: source.principal,
+                    target: target.encode(),
+                });
+        }
+        Ok(())
+    }
+
+    /// The durable handoff names only the source row. Read its latest state
+    /// on redelivery so a delayed wake cannot revive a completed request.
+    pub(in crate::directory) fn notices(&self) -> HostResult<Vec<Notice>> {
+        use crate::directory::system::REQUESTS;
+        let relation = crate::connectors::requests();
+        let fields = &REQUESTS.compiled.updated_lock.fields[&relation.relation.0].active;
+        let mut reader = self.reader.borrow_mut();
+        let mut notices = vec![];
+        for pending in reader.read(pending_internal)? {
+            let e = pending.event;
+            let target = e.target();
+            if !matches!(
+                target.handler,
+                crate::connectors::NOTICE | crate::connectors::CANCEL_NOTICE
+            ) || self
+                .application
+                .effects
+                .harness_target(target.instance)
+                .is_none()
+            {
+                continue;
+            }
+            let Some(request) = target.owning_row else {
+                continue;
+            };
+            let Some(row) = reader.read(|s| s.get(relation, &request))? else {
+                continue;
+            };
+            if row.owner != target.instance
+                || row.fields.get(&fields["requester"])
+                    != Some(&Stored::Opaque(
+                        Text::from(did(&e.principal().0).as_str())
+                            .index_key()
+                            .to_vec(),
+                    ))
+            {
+                continue;
+            }
+            let Some(Stored::Text(state)) = row.fields.get(&fields["status"]) else {
+                continue;
+            };
+            notices.push(Notice {
+                requester: e.principal().0,
+                source: self.core.space_id(),
+                queue: target.instance,
+                request,
+                status: if target.handler == crate::connectors::CANCEL_NOTICE {
+                    "canceled".into()
+                } else {
+                    String::from_utf8(state.clone())?
+                },
+                ingress: e.ingress(),
+                batch: pending.causing_batch.ok_or("Missing notice batch")?,
+            });
+        }
+        Ok(notices)
+    }
+
+    pub(in crate::directory) fn acknowledge_notice(
+        mut self,
+        notice: &Notice,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        if !self
+            .reader
+            .borrow_mut()
+            .read(pending_internal)?
+            .iter()
+            .any(|record| {
+                record.event.ingress() == notice.ingress
+                    && record.causing_batch == Some(notice.batch)
+            })
+        {
+            return Ok(self);
+        }
+        let mut store = self.core.into_store()?;
+        store.write(|w| {
+            commonfabric_core_store::events::complete_internal(
+                w,
+                notice.ingress,
+                notice.batch,
+                b"delivered",
+            )
+        })?;
+        self.core = SpaceInstance::open(store, settings.sender_role)?;
+        settings.configure(&mut self.core);
+        Ok(self)
+    }
+
+    pub(in crate::directory) fn announce(
+        mut self,
+        n: &Notice,
+        delivered: &mut bool,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        use crate::{auth::hex, directory::system::HOME_ROOT};
+        let actor = PrincipalId(n.requester);
+        if !self.core.role(actor).is_some_and(Role::is_owner) {
+            return Ok(self);
+        }
+        let Some(root) = self.reader.borrow_mut().read(|s| s.root_instance())? else {
+            return Ok(self);
+        };
+        if root.plan != HOME_ROOT.hash() {
+            return Ok(self);
+        }
+        let Some(installed) =
+            installation(&mut self.reader.borrow_mut(), root.id, actor, root.plan)?
+        else {
+            return Ok(self);
+        };
+        self = self.prepare_actor(actor, *root.id.as_bytes(), &installed, settings)?;
+        let verb = HOME_ROOT.verb("announceAgent");
+        let handler = installed.plan.interface.verbs[&VerbId(verb)].handler;
+        let target = EventTarget {
+            instance: *root.id.as_bytes(),
+            handler: verb,
+            owning_row: None,
+        };
+        let fields = &HOME_ROOT.compiled.updated_lock.verb_fields()[&verb];
+        let mut values = BTreeMap::new();
+        for (name, text) in [
+            ("queue", hex(&n.queue)),
+            ("requestId", hex(&n.request)),
+            ("space", did(&n.source)),
+            ("status", n.status.clone()),
+        ] {
+            let slot = fields
+                .iter()
+                .position(|f| f == name)
+                .ok_or("Missing notice field")?;
+            values.insert(slot as u32, text);
+        }
+        self = self.with_ingress()?;
+        let time = now() as i64;
+        let retry = commonfabric_core_ir::bundle::content_hash(
+            &[n.source.as_slice(), &n.request, &n.ingress.to_be_bytes()].concat(),
+        );
+        let Some(Admission::New(entry)) =
+            self.application
+                .reserved()?
+                .admit(actor, target, Some(retry.to_vec()), time, time)?
+        else {
+            return Ok(self);
+        };
+        let queued = entry.queue(root.plan.0, vec![], None, time, retry);
+        let prepared = self.execution().run(
+            Input::Notice(&values),
+            &installed,
+            target.instance,
+            handler,
+            &queued,
+            &self.application.effects,
+        );
+        let prepared = match prepared {
+            Ok(value) if value.0.commit_decision.applied() => value,
+            _ => {
+                *delivered = false;
+                return Ok(self);
+            }
+        };
+        let mut store = self.core.into_store()?;
+        let report = commit(
+            &mut store,
+            &mut self.application.sequencing,
+            &self.application.effects,
+            Some(&installed.plan),
+            queued,
+            prepared,
+            None,
+        )?;
+        let store = Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
+        self.core = SpaceInstance::open(store, settings.sender_role)?;
+        settings.configure(&mut self.core);
+        if !report.changed.is_empty() {
+            self.publish_response(target.instance)?;
+        }
+        Ok(self)
+    }
+}
+
+/// Bind a queue update to the issuing site through the durable reservation.
+/// A worker supplies neither the target relation nor the response label.
+fn marker_row(
+    live: &Live,
+    plan: &ExecutablePlan,
+    request: &commonfabric_core_store::outbox::Request,
+) -> Option<(RelationKey, Row, TypeId)> {
+    let binding = &request.binding;
+    let (&id, _) = plan
+        .effects
+        .iter()
+        .find(|(_, e)| e.receiver.0 == binding.handler)?;
+    let RulePrincipal::Writer {
+        agent: true,
+        output,
+        ..
+    } = plan.rules.get(&RuleId(id.0))?.principal
+    else {
+        return None;
+    };
+    let relation = RelationKey {
+        lineage: plan.header.lineage,
+        relation: RelationId(id.0),
+    };
+    let mut reader = live.reader.borrow_mut();
+    let row = reader
+        .read(|s| s.get(relation, &binding.owning_row.unwrap_or_default()))
+        .ok()??;
+    (binding.owning_row == Some(row.id)
+        && row.fields.get(&0) == Some(&Stored::Bytes(binding.instance.to_vec()))
+        && row.fields.get(&5) == Some(&Stored::Bytes(request.request_id.to_vec()))
+        && row.fields.get(&8) == Some(&Stored::Int(0)))
+    .then_some((relation, row, output))
+}
+
+impl Live {
+    pub(super) fn progress_marker(
+        &self,
+        id: [u8; 32],
+        overlay: &EventOverlay,
+        effects: &mut Effects,
+    ) -> HostResult<Option<[u8; 32]>> {
+        use crate::directory::system::REQUESTS;
+        let Some(request) = commonfabric_core_store::outbox::Outbox::lookup(self.core.store(), id)?
+        else {
+            return Ok(None);
+        };
+        if request.binding.owning_row.is_none() {
+            return Ok(None);
+        }
+        let origin = request.binding.instance;
+        let key = commonfabric_core_ir::identity::Id::from_bytes(origin);
+        let Some(source) = self.reader.borrow_mut().read(|s| s.instance(key))? else {
+            return Ok(None);
+        };
+        let Some(installed) = installation(
+            &mut self.reader.borrow_mut(),
+            key,
+            request.principal,
+            source.plan,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some((relation, mut row, _)) = marker_row(self, &installed.plan, &request) else {
+            return Ok(None);
+        };
+        let queue = crate::connectors::requests();
+        let Some((_, update)) = overlay
+            .upserts
+            .iter()
+            .find(|(r, v)| *r == queue && v.id == id)
+        else {
+            return Ok(None);
+        };
+        let milestone =
+            REQUESTS.compiled.updated_lock.fields[&queue.relation.0].active["milestone"];
+        let Some(Stored::Record(out)) = row.fields.get_mut(&11) else {
+            return Ok(None);
+        };
+        if let Some(v) = update.fields.get(&milestone) {
+            out.insert(2, v.clone());
+        } else {
+            out.remove(&2);
+        }
+        // RULING-PENDING(IDENT-26) Progress and result use the response bound.
+        let label = update
+            .field_labels
+            .get(&milestone)
+            .ok_or("Missing milestone label")?;
+        row.field_labels.insert(11, *label);
+        effects.progress = Some((relation, row));
+        Ok(Some(origin))
+    }
+}
+
+impl Response {
+    pub(super) fn finish_agent(
+        &self,
+        live: &Live,
+        installed: &InstancePlan,
+    ) -> Result<Prepared, ReasonClass> {
+        let plan = &installed.plan;
+        let (relation, mut row, output) =
+            marker_row(live, plan, &self.request).ok_or(ReasonClass::Policy)?;
+        let task = crate::connectors::AgentPayload::decode(&self.request.payload_bytes)
+            .ok_or(ReasonClass::Invalid)?;
+        let TypeDef::Record { fields } = &plan.types[output.0 as usize] else {
+            return Err(ReasonClass::Invalid);
+        };
+        let ty = fields.get(&3).ok_or(ReasonClass::Invalid)?.ty;
+        let Some(Stored::Record(out)) = row.fields.get_mut(&11) else {
+            return Err(ReasonClass::Invalid);
+        };
+        out.insert(1, Stored::Bool(false));
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let decode = || {
+            let OutboxResponse::Ok(bytes) = &self.result.response else {
+                return None;
+            };
+            let text = Text::from_index_key(bytes).ok()?;
+            let json = serde_json::from_str(&String::from_utf16(&text.to_utf16()).ok()?).ok()?;
+            let value =
+                commonfabric_core_exec::outbox::native::decode(&task.schema, &json, &label)?;
+            client::encode_field(plan, ty, &Datum::new(value, label.clone())).ok()
+        };
+        if let Some(result) = decode() {
+            out.insert(3, result);
+        } else {
+            out.insert(0, Stored::text(&"Agent request failed".into()));
+        }
+        row.fields.insert(8, Stored::Int(1));
+        let mut effects = Effects::default();
+        let mut class = self.result.label;
+        if task.unbounded {
+            use crate::directory::system::REQUESTS;
+            let queue = crate::connectors::requests();
+            let field = REQUESTS.compiled.updated_lock.fields[&queue.relation.0].active["result"];
+            if let Some(request) = live
+                .reader
+                .borrow_mut()
+                .read(|s| s.get(queue, &self.request.request_id))
+                .map_err(|_| ReasonClass::Invalid)?
+            {
+                let labels =
+                    LabelStore::open(live.core.store()).map_err(|_| ReasonClass::Policy)?;
+                let actual = *request
+                    .field_labels
+                    .get(&field)
+                    .ok_or(ReasonClass::Policy)?;
+                let base = labels.class_shape(class).ok_or(ReasonClass::Policy)?;
+                let output = labels.class_shape(actual).ok_or(ReasonClass::Policy)?;
+                let prior = labels
+                    .class_shape(*row.field_labels.get(&11).ok_or(ReasonClass::Policy)?)
+                    .ok_or(ReasonClass::Policy)?;
+                let shape = base.join(output).join(prior);
+                class = if let Some(id) = labels.find_class(&shape) {
+                    id
+                } else {
+                    let id = labels.next_class(0).map_err(|_| ReasonClass::Policy)?;
+                    effects.staged_labels.push(shape);
+                    id
+                };
+            }
+        }
+        row.field_labels.insert(11, class);
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        overlay.upserts.push((relation, row));
+        Ok((overlay, vec![], effects))
+    }
+}

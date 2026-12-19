@@ -64,6 +64,14 @@ such as `deno task ci lane` and `deno task ci coverage-gate`, are entries of
 `tasks/ci.ts`, which hands `LABS` to the package; the code they run is under
 `base/ci/src`.
 
+The lane topology reads the active workspace members. The frozen Cell
+packages listed in `FROZEN_CELL_PACKAGES` remain importable for the Deno
+harness. They contribute neither unit tests nor coverage members. The
+workspace type check still runs. Tests listed in
+`tasks/test-topology/compiled-row.ts` run with their native prerequisites
+in `compiled-row-core.yml`. A member whose tests all run there has no
+Deno units to measure, independently of the coverage exclusion list.
+
 ## The modes
 
 ### `explain <identity>`
@@ -466,19 +474,11 @@ event it repeats, so it does not see a label changed since. A re-run of the
 lanes alone reuses the count and arguments `plan` gave the first attempt.
 
 Each lane checks out the whole history, installs Deno and the dependencies,
-restores its caches, runs the lane, and then uploads what it produced. Each of
-the two Toolshed binaries a lane can build, `toolshed-baked-default` and
-`toolshed-baked-opposite`, is cached under `.ci-cache/binaries/<name>` with an
-exact key, `lane-binary-<name>-<binary cache key>`, and no restore prefix, since
-a lane uses a binary it finds without asking what it was built from. The pattern
-compile byte cache is under `.ci-cache/compile`, keyed
-`cc-lane-<fingerprint>-tests-<lane>-<hash of the pattern sources>` and restored
-from the prefix `cc-lane-<fingerprint>-`, so a lane can start from the cache
-another lane or an earlier commit left and saves a fresher one.
+restores its caches, runs the lane, and then uploads what it produced.
 
 A lane uploads three artifacts. `lane-kept-tests-<lane>-a<attempt>`, where
 the lane failed or excused a failure too flaky to fail the run for, holds the
-working directory it kept, with each Toolshed server's log, and the core of any
+working directory it kept, with the core of any
 process in the lane that crashed natively. A lane that passed after excusing a
 failure says it kept its directory through the lane step's `kept` output, which
 the upload step reads.
@@ -536,17 +536,8 @@ failed, and not in a run that was cancelled. It reads what every lane uploaded:
 A run the next day's test-order workflow calls runs no `Status`, since the
 commit's own run already covers it.
 
-On a push, the jobs that build the `toolshed` and `cf` binaries run beside the
-lanes. `attest-binaries` waits for both builds and for `tests`, and
-`deploy-shell-staging` waits for `tests`, so nothing is attested or published
-until every test has passed. Rapids server deployment follows the coordinated
-infra candidate through `rapids-release.yml`; see
-[deploying](deploying.md#coordinated-rapids-releases). A pull request builds
-nothing there: the `binaries` suites compile each
-binary as a test that it still compiles. The servers the full run's lanes start
-are built by the lanes, from the same sources and the same build task, without
-the commit and the shell endpoints the release binaries carry; the jobs that
-build the release binaries check what those add.
+The [compiled row workflow](../../.github/workflows/compiled-row-core.yml)
+runs native and browser checks separately. See [deployment](deploying.md).
 
 ## Running locally what a pull request leaves out
 
@@ -609,26 +600,6 @@ budget is charged, so that a failure the machine causes is not reported as the
 change's. A dry run lists such units, with what is missing, among those left
 out.
 
-A Toolshed binary is built afresh, since one found in the lanes' cache
-directory may have been built from other sources. The build runs in a snapshot
-of the working tree, a worktree on no branch removed when the run ends,
-because a build rewrites files of the tree it runs in while it runs. Such a
-capability is charged what a lane is charged for opening it and what the
-`binaries` suites' test of that build takes, since a lane mostly restores the
-binary where this run builds it. The cost model measures nothing that says how
-long making the snapshot takes, so the budget leaves it out. A Toolshed server
-a lane starts, here as in continuous integration, keeps its spaces and caches
-in a directory of its own in the lane's work directory, beside its log. The
-suites are told a store as `MEMORY_DIR`: the server run from source tells them
-its own, since the shell suites read it through `cf inspect`, and a baked
-server gives them one of their own beside it, since the integration tests
-beside it start servers of their own that read that name. A lane in
-continuous integration that failed, or that excused a failure, uploads each
-server's log and not its store. A suite
-whose capability shares the checkout with its owner's own servers, as the
-local development stack does, is not run here, and the run lists its units
-apart.
-
 Each batch is judged by `judgeBatch` in `base/ci/src/ci-lane.ts`, as a pull
 request's lane judges it, with the tests a flake rate excuses on the default
 branch excused here too. Such a test is one the manifest holds back from pull
@@ -655,8 +626,8 @@ A **measured set** is one suite's units over one workspace member's lines.
 `deno task test-selection coverage` lists them.
 
 Each set has a **coverage gate**: a test of its own, of kind `gate`, owned by
-the set's member and named for its suite and member, such as `["gate", "memory",
-"coverage-gate workspace-unit/runtime/memory"]`. Naming the member as well as
+the set's member and named for its suite and member, such as `["gate", "navigation",
+"coverage-gate workspace-unit/runtime/navigation"]`. Naming the member as well as
 the suite keeps apart the gates of two members that record under one scope.
 The gates make up the `coverage-gate` suite of the topology, one unit per set,
 and building that suite throws where two sets would come to one identity. No
@@ -823,8 +794,8 @@ The measurements also carry a `cold` mark where any lane left a
 capability it opened reported that the coverage measured under it cannot be
 compared with that of a run that found it as most runs do. The dashboard leaves
 such a run out of its trend. [Incomparable coverage and cold
-runs](COVERAGE.md#incomparable-coverage-and-cold-runs) says which capability
-reports it here, and why its run's figure differs.
+runs](COVERAGE.md#incomparable-coverage-and-cold-runs) describes how the lane
+reports this condition.
 
 One set can come out of that with no baseline. A lane that saw a unit of
 a measured set fail writes a marker beside that set's report, and the
@@ -936,7 +907,7 @@ measurement to look at rather than a setting to fix.
 | `RERUN_BUDGET_SECONDS` | 300 | seconds | chosen | What one lane of the full run may spend rerunning its failures. Up when failures go without reruns for want of it; down when a broken default branch holds every lane this much longer than it needs. |
 | `COVERAGE_COMMENT_LINES` | 25 | lines | chosen | Up when coverage comments are too noisy; down when debt is climbing unnoticed. |
 | `LOCAL_COVERAGE_MAX_SECONDS` | 30 | seconds | chosen | Up when too many sets are reported as expensive for the report to be worth reading; down when one is quietly eating a lane. Nothing is excluded either way; it only decides what the summary mentions. |
-| `EXCLUDED_FROM_COVERAGE_GATE` | 8 | workspace members | chosen | Not a quantity. A member comes off when it gains a measured set, as when its tests come to fit the run's budget. A member goes on when its own tests stop being what covers it. |
+| `EXCLUDED_FROM_COVERAGE_GATE` | 2 | workspace members | chosen | Not a quantity. A member comes off when it gains a measured set, as when its tests come to fit the run's budget. A member goes on when its own tests stop being what covers it. |
 | `LOCAL_COVERAGE_BASELINE_DAYS` | 7 | days | chosen | Up when branches based further back are being reported for want of a baseline they contain; down when the manifest carries more history than anybody reads. |
 | `NEW_REAL_TEST_FAILURE_BREADTH_WINDOW_DAYS` | 2 | days | chosen | Up when a broken runner's failures are being counted as new real test failures; down when genuine breadth is being written off as environmental. |
 | `SAME_COMMIT_REACH_DAYS` | 2 | days | chosen | How far back the fold remembers a commit's outcomes, so that a rerun landing in a later batch than the run it repeats is still read as the test disagreeing with itself. Up when reruns land far enough behind that their disagreement is being counted as a new real test failure; down when the fold's memory is the thing that will not fit. It costs the number of identities that have failed times the number of commits, so it is the dial to check first when a run runs out of memory. |
@@ -2365,7 +2336,7 @@ each group as a `deno test` of its own, and the tests of every group write their
 results into the one spool the run names. A lane groups the files it selects the
 same way. The topology refuses a `--serial` or `--all-access`
 pattern that names no test file, and so does the runner, which also refuses such
-an `--ignore`. `runtime/cli` uses both options, and `dashboard` uses
+an `--ignore`. `dashboard` uses
 `--all-access`.
 
 ## A case that fails only when its siblings do not run
@@ -2473,21 +2444,6 @@ its bound, where one packed over it finishes early. A change adding many files
 at once therefore reads as filling a lane well before it does, and the lane
 summary says how many seconds of its projection stand on units nothing has
 measured.
-
-A step added to `runtime/cli/integration/integration.sh` needs an arm of
-the script's `case "$SECTION"` table that runs that step and nothing else.
-The `cli-core` suite makes a unit of each arm that runs one step, and of
-each standalone script beside it, and of nothing else; an arm that runs
-several steps is for running the script by hand, and no lane is pointed at
-one. A step no single-step arm runs is a step no lane can run.
-`runtime/cli/test/integration-sections.test.ts` fails on one.
-`runtime/cli/integration/fuse-exec.sh` is cut the other way. Each arm other
-than `all` is a section of phases over one mount, and the `cli-fuse` suite
-makes a unit of each section. A phase only one section runs belongs to that
-section's unit. A phase several sections run, the prelude among them,
-belongs to the suite rather than to any unit.
-`runtime/cli/test/fuse-sections.test.ts` holds the table to every phase
-being reachable and to the orderings the phases depend on.
 
 A new test *surface* — a new script, harness, or kind of test — is a new suite
 in `tasks/test-topology/`, never a new job, and [the record

@@ -1,0 +1,209 @@
+{
+  "title": "Canceling a run whose call is pending sends the call's cancellation to the endpoint, records `cancelled` once, and leaves no process",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-18"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-3"
+    ],
+    "requirements": [
+      "AGENT-18",
+      "AGENT-9",
+      "TOOL-40"
+    ],
+    "tests": [
+      "T-TOOL-9",
+      "T-AGENT-15"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "spaces": [
+                "did:key:z6MkShop"
+              ]
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "confirm_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "confirm_order",
+            "title": "confirm_order",
+            "description": "The kit's tool confirm_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "confirm_order",
+            "outcome": {
+              "disposition": {
+                "state": "pending",
+                "on": "person"
+              }
+            },
+            "then": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "confirmed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "confirm_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Order two loaves.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "await_call": {
+        "endpoint": "bakery",
+        "call": 1
+      }
+    },
+    {
+      "cancel": {}
+    },
+    {
+      "await_run_end": {}
+    }
+  ],
+  "expect": [
+    {
+      "endpoint": {
+        "name": "bakery",
+        "canceled": 1
+      }
+    },
+    {
+      "run": {
+        "state": "cancelled"
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "cancel-requested"
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "confirm_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "interrupted"
+              },
+              {
+                "pointer": "/body/record/outcome/view/text",
+                "equals": "The call was sent and interrupted. Its effect is unknown."
+              }
+            ]
+          },
+          {
+            "kind": "run-cancelled"
+          }
+        ],
+        "last": {
+          "kind": "run-cancelled"
+        },
+        "count": [
+          {
+            "of": {
+              "kind": "run-cancelled"
+            },
+            "is": 1
+          }
+        ]
+      }
+    },
+    {
+      "processes": {
+        "left": 0
+      }
+    }
+  ]
+}

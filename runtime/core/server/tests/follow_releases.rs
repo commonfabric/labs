@@ -1,0 +1,575 @@
+//! Exercises Home upgrades across server restarts, including schema changes
+//! and recovery from a root rejected by the current verifier.
+#![cfg(not(target_arch = "wasm32"))]
+
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[path = "support/release_cli.rs"]
+mod release_cli;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
+
+use commonfabric_core_compiler::{CompileResponse, LockMode, PlanLock, compile_in_process};
+use commonfabric_core_identity::SigningKey;
+use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_ir::plan::{
+    PlanHash, Prediction, TemplateNode, decode_executable, executable_hash,
+};
+use commonfabric_core_server::directory::system::HOME_ROOT;
+use commonfabric_core_server::protocol::*;
+use commonfabric_core_store::{
+    binding::{Row, SourcePlan, Store},
+    events::PrincipalId,
+    schema::RelationKey,
+    space::AdminChange,
+};
+use commonfabric_core_verify::{PlanRejection, PlanSchema, verify_plan};
+use futures_util::SinkExt;
+use release_cli::{Server, database, did, setup};
+use std::{fs, path::Path};
+use tokio_tungstenite::tungstenite::Message;
+
+const ROOT: &str = r#"
+import {handler, pattern, type PatternState, type Confidential, type CurrentPrincipal, type Default, UI} from '@commonfabric/pattern-language';
+type State = {title: Confidential<Default<string,"empty">, readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;}]>};
+const update = handler<{},State>((_,s) => {s.title = "Ada";});
+export const Profile = pattern((s: PatternState<State>) => ({
+    update: update(s), title: s.title,
+    [UI]: <button onClick={update(s)}>Update</button>
+}));
+"#;
+const CONSUMER: &str = r#"
+import {pattern, type PatternState, type Wish} from '@commonfabric/pattern-language';
+type State = {title?: Wish<string,"home","title">};
+export const Page = pattern((s: PatternState<State>) => ({message: s.title ?? "Unavailable"}));
+"#;
+
+struct Retained {
+    instance: [u8; 32],
+    hash: PlanHash,
+    view: u32,
+    verb: u32,
+    relation: RelationKey,
+    rows: Vec<Row>,
+}
+
+// Install through the storage boundary while the process is stopped.
+// The live listener never accepts an executable from the fixture.
+fn retain_rejected(path: &Path) -> Retained {
+    let mut db = Store::open(path).unwrap();
+    let (root, bytes, batch) = db
+        .read(|s| {
+            let root = s.root_instance()?.unwrap();
+            Ok((
+                root,
+                s.plan_bytes(root.plan)?.unwrap(),
+                s.image_positions()?.batch,
+            ))
+        })
+        .unwrap();
+    let files = db.source_bundle(root.plan).unwrap().unwrap().files.unwrap();
+    let mut plan = decode_executable(&bytes).unwrap();
+    verify_plan(&plan).unwrap();
+    let TemplateNode::Element { events, .. } =
+        &mut plan.templates.values_mut().next().unwrap().root
+    else {
+        panic!()
+    };
+    events.values_mut().next().unwrap().prediction = Prediction::SessionLocal;
+    assert_eq!(
+        verify_plan(&plan).unwrap_err(),
+        PlanRejection::EventPrediction
+    );
+    let hash = executable_hash(&plan).unwrap();
+    assert_eq!(
+        PlanSchema::stored(&plan, root.plan).unwrap_err(),
+        PlanRejection::HashMismatch
+    );
+    let source = files.record("fixture").unwrap();
+    db.install_plans_with_source(
+        &[SourcePlan {
+            plan: &plan,
+            entry: &files.entry,
+            export: "Profile",
+            debug: None,
+        }],
+        &source,
+        Some(&files),
+    )
+    .unwrap();
+    let owner = PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest());
+    db.write(|w| {
+        w.install_root_candidate(commonfabric_core_store::instances::Instance {
+            plan: hash,
+            ..root
+        })?;
+        w.record_admin(
+            batch,
+            owner,
+            AdminChange::Install {
+                lineage: root.lineage.0,
+                plan: hash.0,
+                bundle: Some(source.bundle_hash),
+            },
+        )
+    })
+    .unwrap();
+    let lock = PlanLock::parse(std::str::from_utf8(&files.lock).unwrap()).unwrap();
+    let relation = RelationKey {
+        lineage: root.lineage,
+        relation: *plan.relations.keys().next().unwrap(),
+    };
+    let rows = db.read(|s| s.scan_relation(relation)).unwrap();
+    assert!(!rows.is_empty());
+    db.park().unwrap();
+    Retained {
+        instance: *root.id.as_bytes(),
+        hash,
+        view: lock.views.active["entry#Profile.title"],
+        verb: plan.interface.verbs.keys().next().unwrap().0,
+        relation,
+        rows,
+    }
+}
+
+async fn assert_closed(s: &Server<'_>, old: &Retained) {
+    let mut socket = socket::authenticate_url(format!("{}/ws", s.origin), 1).await;
+    let space = SigningKey::from_seed(&[1; 32]).did().digest().to_vec();
+    for once in [true, false] {
+        let request = SubscribeMessage {
+            sub_id: 3,
+            request_id: 1,
+            space: space.clone(),
+            instance: old.instance.to_vec(),
+            view: old.view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        };
+        let bytes = request
+            .encode_read(&ReadOptions {
+                once,
+                ..Default::default()
+            })
+            .unwrap();
+        socket.send(Message::Binary(bytes.into())).await.unwrap();
+        let reply = socket::receive(&mut socket).await;
+        assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
+    }
+    let event = ClientMessage::Event(EventMessage {
+        space,
+        instance: old.instance.to_vec(),
+        handler: old.verb,
+        client_event_id: vec![17; 32],
+        plan: Some(old.hash.0),
+        created_at_ms: commonfabric_core_client::now() as f64,
+        arguments: vec![0; 4],
+        evidence: None,
+        session_values: vec![],
+        owning_row: None,
+        dependencies: vec![],
+    });
+    socket
+        .send(Message::Binary(event.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let reply = socket::receive(&mut socket).await;
+    assert!(
+        matches!(&reply, ServerMessage::Frame(f) if f.replies.iter().chain(&f.outcomes).any(|o| matches!(o.kind,Outcome::Rejected {..}))),
+        "{reply:?}"
+    );
+}
+
+async fn recover(auto: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    fs::write(root.join("main.tsx"), ROOT).unwrap();
+    fs::write(root.join("consumer.tsx"), CONSUMER).unwrap();
+    let s = Server::start(root, &cli);
+    let home = s.call(1, &["home", "setup", "main.tsx", "--lock", "profile.lock"]);
+    let base = home["address"].as_str().unwrap();
+    let lineage = home["lineage"].as_str().unwrap();
+    assert_eq!(
+        s.call(1, &["follows", base])["edits"],
+        serde_json::json!([])
+    );
+    s.call(1, &["call", &format!("{base}/~root/update"), "{}"]);
+    let db = database(root, base);
+    let app = s.call(1, &["create"]);
+    let address = app["address"].as_str().unwrap();
+    let installed = s.call(1, &["save", address, "consumer.tsx", "--first"]);
+    let consumer = s.call(
+        1,
+        &[
+            "instantiate",
+            address,
+            installed["lineage"].as_str().unwrap(),
+        ],
+    );
+    let message = format!("{}/message", consumer["instance"].as_str().unwrap());
+    assert!(s.call(1, &["read", &message]).to_string().contains("Ada"));
+    drop(s);
+    let old = retain_rejected(&db);
+    let s = Server::start(root, &cli);
+    let base = s.address(base);
+    let message = s.address(&message);
+    assert_closed(&s, &old).await;
+    assert!(
+        s.call(1, &["lineages", &base])
+            .to_string()
+            .contains(&hex::encode(old.hash.0))
+    );
+    let wish = s.call(1, &["read", &message]);
+    assert!(wish["edits"].to_string().contains("Unavailable"), "{wish}");
+    assert!(!wish.to_string().contains("Ada"));
+    fs::write(
+        root.join("main.tsx"),
+        ROOT.replace("Update</button>", "Save</button>"),
+    )
+    .unwrap();
+    let saved = if auto {
+        let publication = s.call(1, &["create"]);
+        let source = publication["address"].as_str().unwrap();
+        let saved = s.call(
+            1,
+            &[
+                "save",
+                source,
+                "main.tsx",
+                "--first",
+                "--lock",
+                "profile.lock",
+            ],
+        );
+        s.call(
+            1,
+            &[
+                "publish",
+                source,
+                lineage,
+                "--audience",
+                "everyone",
+                "--offer-source",
+            ],
+        );
+        s.call(
+            1,
+            &[
+                "follow",
+                &base,
+                lineage,
+                "--source",
+                source,
+                "--publisher",
+                &did(1),
+                "--mode",
+                "auto",
+                "--hold-ms",
+                "0",
+                "--keep-source",
+            ],
+        );
+        s.call(1, &["wake-followers", source, lineage]);
+        let follows = s.call(1, &["follows", &base]);
+        assert!(follows.to_string().contains("current"), "{follows}");
+        saved
+    } else {
+        s.call(1, &["save", &base, "main.tsx", "--lock", "profile.lock"])
+    };
+    assert_eq!(
+        s.call(1, &["resolve", &format!("{base}/~root")])["target"]["plan_hash"],
+        saved["plan_hash"]
+    );
+    assert!(
+        s.call(1, &["read", &format!("{base}/~root/title")])
+            .to_string()
+            .contains("Ada")
+    );
+    assert!(s.call(1, &["read", &message]).to_string().contains("Ada"));
+    drop(s);
+    let db = Store::open(db).unwrap();
+    assert_eq!(
+        db.read(|s| s.scan_relation(old.relation)).unwrap(),
+        old.rows
+    );
+}
+
+#[tokio::test]
+async fn owner_save_repairs_rejected_home() {
+    recover(false).await;
+}
+
+#[tokio::test]
+async fn automatic_release_repairs_rejected_home() {
+    recover(true).await;
+}
+
+#[test]
+fn home_lineage_is_pinned_to_the_original_pattern_names() {
+    assert_eq!(
+        HOME_ROOT.plan.header.lineage.0,
+        content_hash(br#"["Home","InboxNotice","NoteCard","SpaceDetails","TaskCard"]"#)
+    );
+}
+
+#[test]
+fn startup_releases_reintroduced_home_fields_and_relations_once_and_upgrades_the_follower() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let s = Server::start(root, &cli);
+    let home = s.call(1, &["home", "create", "--lock", "home.lock"]);
+    let base = home["address"].as_str().unwrap();
+    let lineage = home["lineage"].as_str().unwrap();
+    let catalog = base.replace(&did(1), &did(9));
+
+    // Retiring a draft field and a collection reserves their IDs. Startup
+    // must allocate fresh IDs when the bundle declares them again.
+    for (file, source) in &HOME_ROOT.request.modules {
+        let earlier = source
+            .replace("spaceLabel: Draft;", "")
+            .replace("spaceLabel", "title")
+            .replace(
+                "directory: PerSpace<Private<Default<{ label: string }[], []>>>;",
+                "",
+            )
+            .replace("state.directory", "state.spaces")
+            .replace("home.label", "home.name");
+        fs::write(root.join(file), earlier).unwrap();
+    }
+    let earlier = s.call(
+        9,
+        &[
+            "save",
+            &catalog,
+            "main.tsx",
+            "--lock",
+            "home.lock",
+            "--update-lock",
+        ],
+    );
+    s.call(9, &["publish", &catalog, lineage, "--offer-source"]);
+    assert_eq!(
+        s.call(1, &["wake-followers", &catalog, lineage])["woken"],
+        1
+    );
+    assert_eq!(
+        s.call(1, &["resolve", &format!("{base}/~root")])["target"]["plan_hash"],
+        earlier["plan_hash"]
+    );
+    drop(s);
+
+    let mut request = HOME_ROOT.request.clone();
+    request.lock = Some(PlanLock::parse(earlier["lock"].as_str().unwrap()).unwrap());
+    request.lock_mode = LockMode::Update;
+    let CompileResponse::Analyzed {
+        executable: Some(updated),
+        ..
+    } = compile_in_process(&request)
+    else {
+        panic!("Cannot extend the Home lock")
+    };
+    let fresh = &HOME_ROOT.compiled.updated_lock;
+    let session = fresh.relations.active["entry#Home/PerSession"];
+    assert_ne!(
+        updated.updated_lock.fields[&session].active["spaceLabel"],
+        fresh.fields[&session].active["spaceLabel"]
+    );
+    assert_ne!(
+        updated.updated_lock.relations.active["entry#Home.directory"],
+        fresh.relations.active["entry#Home.directory"]
+    );
+    assert_ne!(updated.plan_hash, HOME_ROOT.hash().0);
+    let expected = hex::encode(updated.plan_hash);
+    for _ in 0..2 {
+        let s = Server::start(root, &cli);
+        let catalog = s.address(&catalog);
+        let publications = s.call(9, &["publications", &catalog]);
+        let head = publications["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edit| &edit["fields"])
+            .find(|row| row["1"] == lineage)
+            .unwrap();
+        assert_eq!(head["4"], hex::encode(3u64.to_le_bytes()));
+        assert_eq!(head["5"], expected);
+        assert_eq!(
+            s.call(1, &["wake-followers", &catalog, lineage])["woken"],
+            1
+        );
+        let resolved = s.call(1, &["resolve", &format!("{}/~root", s.address(base))]);
+        assert_eq!(
+            resolved["address"],
+            s.address(home["instance"].as_str().unwrap())
+        );
+        assert_eq!(resolved["target"]["plan_hash"], expected);
+        assert_eq!(
+            s.call(1, &["read", &format!("{}/~root/spaces", s.address(base))])["status"],
+            "first"
+        );
+    }
+}
+
+#[test]
+fn merge_installs_the_rehearsed_release_with_its_apply_signature_and_survives_restore() {
+    merge_release(false);
+}
+
+#[test]
+fn merge_records_the_original_apply_delegation_after_reopen() {
+    merge_release(true);
+}
+
+fn merge_release(delegated: bool) {
+    use commonfabric_core_identity::{Delegation, Kind, Scope};
+    use commonfabric_core_server::directory::Directory;
+    use commonfabric_core_store::{history::Branch, log::read_batch, signers, space::Provenance};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    fs::write(root.join("main.tsx"), ROOT).unwrap();
+    let s = Server::start(root, &cli);
+    let publisher = s.call(1, &["create"]);
+    let source = publisher["address"].as_str().unwrap();
+    let saved = s.call(1, &["save", source, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    s.call(1, &["publish", source, lineage, "--audience", "everyone"]);
+    let consumer = s.call(1, &["create"]);
+    let space = consumer["address"].as_str().unwrap();
+    let follow = s.call(
+        1,
+        &[
+            "follow",
+            space,
+            lineage,
+            "--source",
+            source,
+            "--publisher",
+            &did(1),
+            "--mode",
+            "review",
+            "--hold-ms",
+            "0",
+        ],
+    );
+    let branch = s.call(1, &["branch", space, &follow["position"].to_string()]);
+    let id = branch["branch"].as_u64().unwrap();
+    let owner = SigningKey::from_seed(&[1; 32]);
+    let signer = if delegated { 2 } else { 1 };
+    let key = SigningKey::from_seed(&[signer; 32]);
+    let number = id.to_string();
+    let mut args = vec!["apply", space, lineage, "1", "--branch", &number];
+    let expected = delegated.then(|| {
+        s.call(1, &["create", "--home"]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let link = Delegation::issue(
+            &owner,
+            key.did().clone(),
+            Kind::ActsFor,
+            Scope::ALL,
+            now,
+            Some(now + 120_000),
+        )
+        .unwrap();
+        fs::write(root.join("agent.link"), link.encode().unwrap()).unwrap();
+        args.extend(["--delegation", "agent.link"]);
+        Provenance {
+            delegate: PrincipalId(key.did().digest()),
+            delegation_ids: vec![link.id],
+        }
+    });
+    s.call(signer, &args);
+    drop(s);
+    let path = database(root, space);
+    let original = {
+        let store = Store::open(&path).unwrap();
+        let branch = Branch::open(&store, PrincipalId(owner.did().digest()), id).unwrap();
+        let [apply] = branch.events() else {
+            panic!("Expected one rehearsal")
+        };
+        assert_eq!(apply.provenance, expected);
+        assert_eq!(
+            apply.signature.as_ref().unwrap().len(),
+            commonfabric_core_identity::SIGNATURE_LEN
+        );
+        assert_eq!(
+            store
+                .read(|s| signers::by_id(s, apply.signer_id.unwrap()))
+                .unwrap()
+                .as_ref(),
+            Some(key.public_key())
+        );
+        apply.clone()
+    };
+    let s = Server::start(root, &cli);
+    let space = s.address(space);
+    let backup = root.join("before-merge.sqlite");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
+        .unwrap();
+    let source = s.address(source);
+    s.call(1, &["wake-followers", &source, lineage]);
+    let fields = |server: &Server<'_>, space: &str| {
+        let view = server.call(1, &["follows", space]);
+        view["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["op"] == "update")
+            .unwrap()["fields"]
+            .clone()
+    };
+    assert_eq!(fields(&s, &space)["17"], "staged");
+    let merge = s.call(1, &["merge", &space, &id.to_string()]);
+    let live = fields(&s, &space);
+    assert_eq!(live["17"], "current", "{merge}");
+    assert!(live["22"].is_null());
+    assert_eq!(live["16"].as_array().unwrap().len(), 1);
+    let plan = saved["plan_hash"].as_str().unwrap();
+    assert!(
+        s.call(1, &["lineages", &space]).to_string().contains(plan),
+        "{merge}"
+    );
+    drop(s);
+    let store = Store::open(&path).unwrap();
+    let space_id = store.space_genesis().unwrap().unwrap().space_id;
+    let history = store.follow_history().unwrap();
+    let ingress = store
+        .read(|s| {
+            let head = s.image_positions()?;
+            let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
+            let [apply] = batch.events.as_slice() else {
+                panic!("Expected a replayed release")
+            };
+            assert!(apply.outcome.applied());
+            assert_eq!(apply.signer_id, original.signer_id);
+            assert_eq!(apply.signature, original.signature);
+            Ok(apply.ingress)
+        })
+        .unwrap();
+    assert_eq!(store.event_provenance(ingress).unwrap(), expected);
+    drop(store);
+    Directory::restore_backup(&root.join("spaces"), space_id, &backup, false).unwrap();
+    assert_eq!(
+        Store::open(&path).unwrap().follow_history().unwrap(),
+        history
+    );
+    let s = Server::start(root, &cli);
+    let space = s.address(&space);
+    s.call(1, &["wake-followers", &s.address(&source), lineage]);
+    assert_eq!(fields(&s, &space)["16"], live["16"]);
+    assert!(s.call(1, &["lineages", &space]).to_string().contains(plan));
+}

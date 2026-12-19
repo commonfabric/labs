@@ -26,9 +26,6 @@ function alignedFiles() {
     dockerfiles: {
       "dashboard/Dockerfile":
         "FROM --platform=linux/amd64 denoland/deno:2.9.4\n",
-      "runtime/toolshed/Dockerfile": "FROM denoland/deno:2.9.4 AS builder\n" +
-        "RUN deno install --frozen\n" +
-        "FROM denoland/deno:2.9.4\n",
     },
     checkSh: "# The exact Deno version is pinned in mise.toml.\n" +
       'DENO_VERSION_MIN="2.8.0"\nDENO_VERSION_MAX="2.10.0"\n' +
@@ -90,7 +87,9 @@ test("parseDockerfileDenoVersions finds every FROM line", () => {
   );
   assertEquals(
     parseDockerfileDenoVersions(
-      alignedFiles().dockerfiles["runtime/toolshed/Dockerfile"],
+      "FROM denoland/deno:2.9.4 AS builder\n" +
+        "RUN deno install --frozen\n" +
+        "FROM denoland/deno:2.9.4\n",
     ),
     ["2.9.4", "2.9.4"],
   );
@@ -304,7 +303,7 @@ test("findProblems accepts a digest-pinned image on the pin", () => {
     ...alignedFiles(),
     dockerfiles: {
       ...alignedFiles().dockerfiles,
-      "runtime/toolshed/Dockerfile":
+      "dashboard/Dockerfile":
         "FROM denoland/deno:2.9.4@sha256:abc123 AS builder\n" +
         "FROM denoland/deno:2.9.4\n",
     },
@@ -404,7 +403,7 @@ test("main reports each problem and returns 1 when misaligned", async () => {
     ...alignedFiles(),
     dockerfiles: {
       ...alignedFiles().dockerfiles,
-      "runtime/toolshed/Dockerfile": "FROM denoland/deno:2.5.0 AS builder\n",
+      "dashboard/Dockerfile": "FROM denoland/deno:2.5.0 AS builder\n",
     },
     checkSh: alignedFiles().checkSh.replace(
       'DENO_VERSION_MAX="2.10.0"',

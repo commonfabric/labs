@@ -1,48 +1,17 @@
-/**
- * A member of a handler's state handed to `equals` is compared by its link.
- *
- * `equals(state.selected, event.panel)` only compares `state.selected`, so the
- * handler's state schema gives it as a comparable cell rather than reading
- * its value. The comparison is still by link: the same cell matches, and a
- * different cell holding an equal value does not.
- *
- * Run: deno task cf test patterns/dev/regression/member-identity-argument.test.tsx
- */
-import {
-  assert,
-  equals,
-  handler,
-  pattern,
-  TESTS,
-  Writable,
-} from "commonfabric";
+/** Compares an event row to a selected row by identity. */
 
-interface Panel {
-  name: string;
-}
+import { button, test } from "@commonfabric/pattern-language/test";
 
-const compare = handler<
-  { panel: Writable<Panel> },
-  { selected: Writable<Panel>; found: Writable<string> }
->((event, state) => {
-  state.found.set(equals(state.selected, event.panel) ? "same" : "different");
-});
+import Subject from "./member-identity-argument.tsx";
 
-export default pattern(() => {
-  const selected = new Writable<Panel>({ name: "a" });
-  const lookalike = new Writable<Panel>({ name: "a" });
-  const found = new Writable<string>("");
-  const check = compare({ selected, found });
-
-  const assertSameMatches = assert(() => found.get() === "same");
-  const assertLookalikeDiffers = assert(() => found.get() === "different");
-
-  return {
-    [TESTS]: [
-      { action: check, event: { panel: selected } },
-      { assertion: assertSameMatches },
-      { action: check, event: { panel: lookalike } },
-      { assertion: assertLookalikeDiffers },
-    ],
-  };
+/** Equal names on distinct rows must compare differently. */
+export const identity = test("passes a selected row and its lookalike", (t) => {
+  const owner = t.owner("Ada");
+  const subject = Subject({ panels: [{ name: "a" }, { name: "a" }] });
+  return [
+    owner.presses(button("Compare a 0")),
+    owner.sees(subject.found, "same"),
+    owner.presses(button("Compare a 1")),
+    owner.sees(subject.found, "different"),
+  ];
 });

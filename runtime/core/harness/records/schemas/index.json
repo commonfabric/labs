@@ -1,0 +1,374 @@
+{
+  "bundle": "harness-records.schema.json",
+  "endpoint_requests": [
+    {
+      "body": null,
+      "method": "GET",
+      "path": "/tools",
+      "returns": "ToolList"
+    },
+    {
+      "body": null,
+      "method": "GET",
+      "path": "/health",
+      "returns": "Health"
+    },
+    {
+      "body": "CallRequest",
+      "method": "POST",
+      "path": "/calls",
+      "returns": "ToolOutcome"
+    },
+    {
+      "body": null,
+      "method": "GET",
+      "path": "/calls/{id}",
+      "returns": "ToolOutcome"
+    },
+    {
+      "body": null,
+      "method": "DELETE",
+      "path": "/calls/{id}",
+      "returns": null
+    }
+  ],
+  "export_files": [
+    {
+      "form": "document",
+      "holds": "The root session's signature over the files of the whole tree.",
+      "path": "seal.json",
+      "schema": "ExportSeal"
+    },
+    {
+      "form": "document",
+      "holds": "The snapshot.",
+      "path": "snapshot.json",
+      "schema": "Snapshot"
+    },
+    {
+      "form": "lines",
+      "holds": "The events in order, each with its labels and its raw members.",
+      "path": "events.jsonl",
+      "schema": "Event"
+    },
+    {
+      "form": "lines",
+      "holds": "The transcript read from the events.",
+      "path": "transcript.jsonl",
+      "schema": "TranscriptEntry"
+    },
+    {
+      "form": "lines",
+      "holds": "The events of the kind `decision`, with the labels and the evidence each was made on.",
+      "path": "decisions.jsonl",
+      "schema": "Event"
+    },
+    {
+      "form": "document",
+      "holds": "The handle table.",
+      "path": "handles.json",
+      "schema": "HandleTable"
+    },
+    {
+      "form": "document",
+      "holds": "The usage of each run.",
+      "path": "usage.json",
+      "schema": "UsageLedger"
+    },
+    {
+      "form": "lines",
+      "holds": "The terminal report of each run, in order.",
+      "path": "reports.jsonl",
+      "schema": "TerminalReport"
+    },
+    {
+      "form": "directory",
+      "holds": "The files of outputs and of attachments, each named by the digest of its content.",
+      "path": "outputs",
+      "schema": null
+    },
+    {
+      "form": "directory",
+      "holds": "One directory for each child, named by the child's session and laid out as this one is.",
+      "path": "children",
+      "schema": null
+    }
+  ],
+  "methods": [
+    {
+      "name": "connect",
+      "params": "ConnectParams",
+      "result": "ConnectResult"
+    },
+    {
+      "name": "describe",
+      "params": "DescribeParams",
+      "result": "CapabilityDescription"
+    },
+    {
+      "name": "session.open",
+      "params": "SessionOpenParams",
+      "result": "SessionResult"
+    },
+    {
+      "name": "session.get",
+      "params": "SessionParams",
+      "result": "SessionResult"
+    },
+    {
+      "name": "session.list",
+      "params": "SessionListParams",
+      "result": "SessionListResult"
+    },
+    {
+      "name": "session.close",
+      "params": "SessionParams",
+      "result": "SessionResult"
+    },
+    {
+      "name": "turn.start",
+      "params": "TurnStartParams",
+      "result": "TurnResult"
+    },
+    {
+      "name": "turn.message",
+      "params": "TurnMessageParams",
+      "result": "TurnResult"
+    },
+    {
+      "name": "turn.cancel",
+      "params": "SessionParams",
+      "result": "TurnResult"
+    },
+    {
+      "name": "events.read",
+      "params": "EventsReadParams",
+      "result": "EventsReadResult"
+    },
+    {
+      "name": "events.follow",
+      "params": "EventsFollowParams",
+      "result": "EventsFollowResult"
+    },
+    {
+      "name": "events.stop",
+      "params": "EventsStopParams",
+      "result": "EventsStopResult"
+    },
+    {
+      "name": "export",
+      "params": "ExportParams",
+      "result": "ExportResult"
+    }
+  ],
+  "records": [
+    {
+      "name": "Message",
+      "revision": 6
+    },
+    {
+      "name": "Request",
+      "revision": 6
+    },
+    {
+      "name": "Response",
+      "revision": 2
+    },
+    {
+      "name": "EventFrame",
+      "revision": 4
+    },
+    {
+      "name": "NoticeFrame",
+      "revision": 1
+    },
+    {
+      "name": "ConnectParams",
+      "revision": 1
+    },
+    {
+      "name": "ConnectResult",
+      "revision": 1
+    },
+    {
+      "name": "DescribeParams",
+      "revision": 5
+    },
+    {
+      "name": "CapabilityDescription",
+      "revision": 2
+    },
+    {
+      "name": "SessionOpenParams",
+      "revision": 5
+    },
+    {
+      "name": "SessionParams",
+      "revision": 3
+    },
+    {
+      "name": "SessionListParams",
+      "revision": 1
+    },
+    {
+      "name": "SessionResult",
+      "revision": 2
+    },
+    {
+      "name": "SessionListResult",
+      "revision": 1
+    },
+    {
+      "name": "TurnStartParams",
+      "revision": 5
+    },
+    {
+      "name": "TurnMessageParams",
+      "revision": 5
+    },
+    {
+      "name": "TurnResult",
+      "revision": 1
+    },
+    {
+      "name": "EventsReadParams",
+      "revision": 1
+    },
+    {
+      "name": "EventsReadResult",
+      "revision": 4
+    },
+    {
+      "name": "EventsFollowParams",
+      "revision": 1
+    },
+    {
+      "name": "EventsFollowResult",
+      "revision": 1
+    },
+    {
+      "name": "EventsStopParams",
+      "revision": 1
+    },
+    {
+      "name": "EventsStopResult",
+      "revision": 1
+    },
+    {
+      "name": "ExportParams",
+      "revision": 1
+    },
+    {
+      "name": "ExportResult",
+      "revision": 1
+    },
+    {
+      "name": "Event",
+      "revision": 5
+    },
+    {
+      "name": "SentEvent",
+      "revision": 4
+    },
+    {
+      "name": "Notice",
+      "revision": 1
+    },
+    {
+      "name": "Snapshot",
+      "revision": 5
+    },
+    {
+      "name": "TerminalReport",
+      "revision": 2
+    },
+    {
+      "name": "Failure",
+      "revision": 2
+    },
+    {
+      "name": "HandleTable",
+      "revision": 2
+    },
+    {
+      "name": "UsageLedger",
+      "revision": 2
+    },
+    {
+      "name": "TranscriptEntry",
+      "revision": 2
+    },
+    {
+      "name": "SessionRemoval",
+      "revision": 1
+    },
+    {
+      "name": "ExportSeal",
+      "revision": 1
+    },
+    {
+      "name": "Profile",
+      "revision": 4
+    },
+    {
+      "name": "ProfileSet",
+      "revision": 4
+    },
+    {
+      "name": "ToolDescriptor",
+      "revision": 1
+    },
+    {
+      "name": "CallContext",
+      "revision": 1
+    },
+    {
+      "name": "ToolOutcome",
+      "revision": 4
+    },
+    {
+      "name": "Health",
+      "revision": 1
+    },
+    {
+      "name": "ToolList",
+      "revision": 3
+    },
+    {
+      "name": "CallRequest",
+      "revision": 3
+    },
+    {
+      "name": "EndpointError",
+      "revision": 1
+    },
+    {
+      "name": "FinishInput",
+      "revision": 1
+    },
+    {
+      "name": "SubmitResultInput",
+      "revision": 1
+    },
+    {
+      "name": "ReportProgressInput",
+      "revision": 1
+    },
+    {
+      "name": "DelegateInput",
+      "revision": 1
+    },
+    {
+      "name": "LoopClass",
+      "revision": 1
+    },
+    {
+      "name": "WorkerClaim",
+      "revision": 1
+    },
+    {
+      "name": "WorkerResult",
+      "revision": 1
+    }
+  ]
+}

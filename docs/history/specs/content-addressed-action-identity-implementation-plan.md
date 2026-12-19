@@ -7,7 +7,7 @@ reason: "Executed migration plan; the live spec is docs/specs/content-addressed-
 
 # Content-Addressed Action Identity — Implementation Plan
 
-Companion to [`content-addressed-action-identity.md`](../../specs/content-addressed-action-identity.md)
+Companion to [`content-addressed-action-identity.md`](content-addressed-action-identity.md)
 (the design). One PR per letter; each lands green and is independently
 revertible. Phase 0 (ordinal-free `implementationRef` + legacy-alias shim)
 shipped in #3997; A–D shipped in #4006/#4008/#4009/#4013; E shipped in five

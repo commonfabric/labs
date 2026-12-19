@@ -1,0 +1,659 @@
+//! Headless gestures through the native browser ABI and loopback server.
+//!
+//! Install a compiled bundle, then call `fire` with a viewer index and a DOM
+//! selector. Each viewer owns a socket, a Core (including its BrowserCore) and
+//! a Deno process running the row-client codec and renderer over a test DOM.
+//! Only the renderer supplies the gesture bytes. No test needs a verb ID.
+//!
+//! `app.fire(0, click("Save").nth(1)).await` clicks the second Save button.
+//! `app.fire(1, on("cf-input", "cf-input", json!({"value": "tea"}))).await`
+//! delivers component detail. Omit `nth` to require a unique match.
+
+use super::{bundle, installed, socket::*};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    net::SocketAddr,
+    process::{Child, Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use commonfabric_core_abi::Core;
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
+    isolated::{read_frame, write_frame},
+};
+use commonfabric_core_ir::plan::PlanHash;
+use commonfabric_core_server::{HostResult, protocol::*};
+use futures_util::SinkExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
+use tokio_tungstenite::tungstenite::Message;
+
+const SPACE: u8 = 7;
+
+/// Compiles an inline entry. Multi-file tests can pass their own CompiledPlan to install.
+pub fn compile(source: &str) -> CompiledPlan {
+    compile_modules([("main.tsx".into(), source.into())].into())
+}
+
+pub fn compile_modules(modules: BTreeMap<String, String>) -> CompiledPlan {
+    match compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules,
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    }) {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => *plan,
+        CompileResponse::Rejected(errors) => panic!("{errors:?}"),
+        _ => panic!("Expected a compiled pattern"),
+    }
+}
+
+/// A rendered element with its descendant text, attributes and live editor value.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct Element {
+    tag: String,
+    pub text: String,
+    pub attributes: BTreeMap<String, String>,
+    pub value: String,
+    events: Vec<String>,
+}
+
+/// A snapshot in DOM order, including any refusal in this render batch.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct View {
+    elements: Vec<Element>,
+    pub refused: bool,
+}
+
+impl View {
+    pub fn all<'a>(&'a self, tag: &str) -> impl Iterator<Item = &'a Element> {
+        self.elements.iter().filter(move |e| e.tag == tag)
+    }
+
+    pub fn one(&self, tag: &str) -> &Element {
+        let mut matches = self.all(tag);
+        let first = matches
+            .next()
+            .unwrap_or_else(|| panic!("Missing <{tag}> in {self:?}"));
+        assert!(matches.next().is_none(), "Ambiguous <{tag}>");
+        first
+    }
+}
+
+/// Selects a mounted listener by tag, event, optional exact text and zero-based occurrence.
+pub struct Gesture<'a> {
+    tag: &'a str,
+    event: &'a str,
+    text: Option<&'a str>,
+    index: Option<usize>,
+    detail: Value,
+}
+
+/// Dispatch a DOM event with the supplied CustomEvent detail.
+pub fn on<'a>(tag: &'a str, event: &'a str, detail: Value) -> Gesture<'a> {
+    Gesture {
+        tag,
+        event,
+        text: None,
+        index: None,
+        detail,
+    }
+}
+
+/// Select a button by its full rendered text.
+pub fn click(text: &str) -> Gesture<'_> {
+    on("button", "click", Value::Null).text(text)
+}
+
+impl<'a> Gesture<'a> {
+    pub fn text(mut self, text: &'a str) -> Self {
+        self.text = Some(text);
+        self
+    }
+
+    pub fn nth(mut self, index: usize) -> Self {
+        self.index = Some(index);
+        self
+    }
+
+    fn select(&self, view: &View) -> Vec<u8> {
+        let mut matches = view.elements.iter().enumerate().filter(|(_, el)| {
+            el.tag == self.tag
+                && self.text.is_none_or(|s| el.text == s)
+                && el.events.iter().any(|e| e == self.event)
+        });
+        let (index, _) = matches.nth(self.index.unwrap_or(0)).unwrap_or_else(|| {
+            panic!(
+                "No {} on <{}> {:?} in {view:?}",
+                self.event, self.tag, self.text
+            )
+        });
+        assert!(
+            self.index.is_some() || matches.next().is_none(),
+            "Ambiguous gesture"
+        );
+        serde_json::to_vec(&json!({"index":index,"event":self.event,"detail":self.detail})).unwrap()
+    }
+}
+
+/// Immediate DOM and outbound message before any network round trip.
+pub struct Submission {
+    actor: usize,
+    pub predicted: View,
+    pub event: Option<EventMessage>,
+}
+
+/// The actor's submission and correlated server outcome. Local gestures have no outcome.
+pub struct Delivery {
+    pub submission: Submission,
+    pub outcome: Option<Outcome>,
+    pub broadcasts: usize,
+}
+
+struct Renderer(Child);
+
+impl Renderer {
+    fn new() -> Self {
+        Self(
+            Command::new("deno")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["run", "--frozen", "tests/support/renderer.ts"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("Deno is required for the row renderer"),
+        )
+    }
+
+    fn request(&mut self, op: u8, bytes: &[u8]) -> Vec<u8> {
+        let pipe = self.0.stdin.as_mut().unwrap();
+        pipe.write_all(&[op]).unwrap();
+        write_frame(pipe, bytes).unwrap();
+        self.read()
+    }
+
+    fn read(&mut self) -> Vec<u8> {
+        read_frame(self.0.stdout.as_mut().unwrap()).expect("Renderer exited")
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+struct Viewer {
+    signer: u8,
+    socket: Socket,
+    core: Core,
+    renderer: Renderer,
+    view: View,
+    request: u32,
+    subscription: u32,
+}
+
+fn success(bytes: &[u8]) -> &[u8] {
+    bytes
+        .strip_prefix(b"CRAB\x01\0")
+        .unwrap_or_else(|| panic!("Browser core error {bytes:?}"))
+}
+
+/// The bridge inserts the wall clock immediately after the CRAB header.
+fn timed(mut frame: Vec<u8>) -> Vec<u8> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64;
+    frame.splice(5..5, now.to_le_bytes());
+    frame
+}
+
+impl Viewer {
+    async fn open(addr: SocketAddr, hash: PlanHash, view: u32, signer: u8) -> Self {
+        let (socket, first) = connect_view(addr, SPACE, hash, signer, false, view).await;
+        Self::start(socket, first, signer)
+    }
+
+    fn start(socket: Socket, first: FirstMessage, signer: u8) -> Self {
+        let mut viewer = Self {
+            signer,
+            socket,
+            core: Core::default(),
+            renderer: Renderer::new(),
+            view: View::default(),
+            request: first.request_id,
+            subscription: first.sub_id,
+        };
+        viewer.deliver(&ServerMessage::First(first));
+        viewer
+    }
+
+    fn paint(&mut self, op: u8, reply: Vec<u8>) -> Option<EventMessage> {
+        self.view = serde_json::from_slice(&self.renderer.request(op, success(&reply))).unwrap();
+        let bytes = self.renderer.read();
+        if bytes.is_empty() {
+            return None;
+        }
+        let ClientMessage::Event(event) = ClientMessage::decode(&bytes).unwrap() else {
+            panic!("Expected a browser event")
+        };
+        Some(event)
+    }
+
+    fn deliver(&mut self, message: &ServerMessage) {
+        success(&self.core.deliver(&message.encode().unwrap()));
+        let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
+        assert!(self.paint(b'T', batch).is_none());
+    }
+
+    async fn send(&mut self, message: ClientMessage) {
+        self.socket
+            .send(Message::Binary(message.encode().unwrap().into()))
+            .await
+            .unwrap();
+    }
+
+    async fn frame(&mut self) -> FrameMessage {
+        let message = timeout(LIMIT, receive(&mut self.socket))
+            .await
+            .expect("Missing server frame");
+        self.deliver(&message);
+        let ServerMessage::Frame(frame) = message else {
+            panic!("Expected a frame, got {message:?}")
+        };
+        frame
+    }
+
+    /// A peer may have no visible delta. A correlated window reply bounds its
+    /// stream without a sleep. Count only unsolicited frames as broadcasts.
+    async fn sync(&mut self) -> usize {
+        self.request += 1;
+        self.send(ClientMessage::Window(WindowMessage {
+            sub_id: self.subscription,
+            request_id: self.request,
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+        }))
+        .await;
+        let mut broadcasts = 0;
+        loop {
+            let before = self.view.elements.clone();
+            let frame = self.frame().await;
+            assert!(frame.outcomes.is_empty());
+            if frame
+                .deltas
+                .iter()
+                .any(|d| d.request_id == Some(self.request))
+            {
+                assert_eq!(
+                    before, self.view.elements,
+                    "Window refresh changed the peer DOM"
+                );
+                return broadcasts;
+            }
+            broadcasts += 1;
+        }
+    }
+}
+
+/// A single installed space with independently authenticated viewers in caller order.
+pub struct Harness {
+    addr: SocketAddr,
+    hash: PlanHash,
+    root: u32,
+    viewers: Vec<Viewer>,
+    providers: BTreeMap<String, ([u8; 32], u32)>,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<HostResult<()>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Harness {
+    /// Serve one space with plan defaults. Signers are test key seeds and
+    /// can repeat to open independent sessions for the same principal.
+    pub async fn install(plan: CompiledPlan, signers: &[u8]) -> Self {
+        let dir = Self::seed(&plan, signers);
+        Self::start(dir, plan, signers).await
+    }
+
+    /// Opens viewers in order with only the owner named in the member list.
+    pub async fn everyone_writes(plan: CompiledPlan, signers: &[u8]) -> Self {
+        use commonfabric_core_store::{
+            binding::Store,
+            members::{Role, Subject},
+        };
+        let dir = Self::seed(&plan, &signers[..1]);
+        Store::open(installed::path(dir.path(), SPACE))
+            .unwrap()
+            .set_member(Subject::Everyone, Some(Role::Writer))
+            .unwrap();
+        Self::start(dir, plan, signers).await
+    }
+
+    fn seed(plan: &CompiledPlan, signers: &[u8]) -> tempfile::TempDir {
+        assert!(!signers.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let write = |hash: &[u8], bytes: &[u8]| {
+            let name = hex(hash);
+            fs::write(path.join(format!("{name}.plan")), bytes).unwrap();
+            name
+        };
+        let libraries: Vec<_> = plan
+            .links
+            .iter()
+            .map(|p| write(&p.plan_hash, &p.plan_bytes))
+            .collect();
+        let mut inputs = bundle::singleton_inputs(&plan.updated_lock);
+        let verified = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes).unwrap();
+        let unbound: Vec<_> = inputs
+            .iter()
+            .filter_map(|&[i, r, f]| {
+                verified
+                    .inputs
+                    .get(&commonfabric_core_ir::plan::InputId(i))
+                    .is_some_and(|def| def.wish.is_some())
+                    .then_some((r, f))
+            })
+            .collect();
+        inputs.retain(|[_, r, f]| !unbound.contains(&(*r, *f)));
+        let hash = write(&plan.plan_hash, &plan.plan_bytes);
+        let assets = commonfabric_core_server::http::PlanAssets::with_libraries(
+            &[path.join(format!("{hash}.plan"))],
+            &libraries
+                .iter()
+                .map(|h| path.join(format!("{h}.plan")))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        installed::seed(
+            &path,
+            SPACE,
+            &verified,
+            assets,
+            signers,
+            commonfabric_core_server::exec_core::Bootstrap {
+                inputs,
+                ..Default::default()
+            },
+        );
+        dir
+    }
+
+    /// Installs two independent roots under the reader's ordered member input.
+    pub async fn members(plan: CompiledPlan, signers: &[u8], note_reader: Option<u8>) -> Self {
+        use commonfabric_core_ir::{
+            identity::{Cause, Id, Partition, mint},
+            plan::*,
+        };
+        use commonfabric_core_server::{
+            exec_core::{Bootstrap, MemberInput, SeedRow},
+            http::PlanAssets,
+        };
+        use commonfabric_core_store::{
+            binding::Store,
+            instances::{InterfaceCell, InterfaceRow, Labeled},
+            schema::{Value as Stored, key::Kind},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let reader = decode_executable(&plan.plan_bytes).unwrap();
+        let (&interface, contract) = reader.interface.requires.first_key_value().unwrap();
+        let title = contract.outputs.first_key_value().unwrap().0.0;
+        let input = plan.updated_lock.exports.active[&format!("input:{}.items", plan.root)];
+        let mut inputs = bundle::singleton_inputs(&plan.updated_lock);
+        let [_, relation, field] = *inputs.iter().find(|v| v[0] == input).unwrap();
+        inputs.retain(|v| (v[1], v[2]) != (relation, field));
+        installed::create(path, SPACE, &key(signers[0]), &reader);
+        let mut paths = vec![path.join("reader.plan")];
+        fs::write(&paths[0], &plan.plan_bytes).unwrap();
+        let collection = [8; 32];
+        let mut store = Store::open(installed::path(path, SPACE)).unwrap();
+        store.prepare_instances().unwrap();
+        let cards = plan.updated_lock.relations.active[&format!("{}.cards", plan.root)];
+        let name_field = plan.updated_lock.fields[&cards].active["name"];
+        let mut site = reader.header.lineage.0;
+        site[..4].copy_from_slice(&cards.to_le_bytes());
+        let mut providers = BTreeMap::new();
+        let mut signers_for_rows = signers.iter();
+        for (i, link) in plan.links.iter().enumerate() {
+            let mut provider = decode_executable(&link.plan_bytes).unwrap();
+            if !provider.interface.provides.contains_key(&interface) {
+                continue;
+            }
+            provider.header.lineage = LineageId([i as u8 + 10; 32]);
+            let hash = executable_hash(&provider).unwrap();
+            let file = path.join(format!("{i}.plan"));
+            fs::write(&file, encode_executable(&provider).unwrap()).unwrap();
+            paths.push(file);
+            let user = key(*signers_for_rows.next().unwrap())
+                .did()
+                .to_string()
+                .encode_utf16()
+                .collect::<Vec<_>>();
+            let occurrence = mint(
+                &store.space_identity().unwrap(),
+                &Cause::State {
+                    owner: store.configured_instance(reader.header.lineage).unwrap(),
+                    site: SiteId(site),
+                    partition: Partition::User(&user),
+                },
+            );
+            let name = link.root.split_once('#').unwrap().1;
+            let owner = store.configured_instance(provider.header.lineage).unwrap();
+            let view = plan.updated_lock.views.active[&format!("{}.[UI]", link.root)];
+            providers.insert(name.to_string(), (*owner.as_bytes(), view));
+            // The occurrence has its own identity. The handle names the
+            // installed provider, whose live membership the server checks.
+            let row = InterfaceRow {
+                instance: *owner.as_bytes(),
+                plan: hash.0,
+                existence: 0,
+                allow_skip: false,
+                fields: [(
+                    title,
+                    InterfaceCell::Value(Labeled {
+                        label: 0,
+                        value: Stored::text(&Text::from(name)),
+                    }),
+                )]
+                .into(),
+            };
+            store
+                .write(|w| {
+                    w.put_interface(
+                        Id::from_bytes(collection),
+                        occurrence,
+                        &row,
+                        &[(FieldId(title), Kind::Text)].into(),
+                        &[],
+                    )
+                })
+                .unwrap();
+        }
+        drop(store);
+        installed::seed(
+            path,
+            SPACE,
+            &reader,
+            PlanAssets::load(&paths).unwrap(),
+            signers,
+            Bootstrap {
+                inputs,
+                rows: vec![SeedRow {
+                    relation: cards,
+                    each_principal: true,
+                    subject: None,
+                    fields: [(name_field, json!("Card"))].into(),
+                    attest: Default::default(),
+                }],
+                members: [(
+                    input,
+                    MemberInput {
+                        collection,
+                        order: title,
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            },
+        );
+        if let Some(reader) = note_reader {
+            use commonfabric_core_kernel::{Atom, Label};
+            use commonfabric_core_store::labels::LabelStore;
+            let mut store = Store::open(installed::path(path, SPACE)).unwrap();
+            let mut labels = LabelStore::open(&store).unwrap();
+            let class = labels
+                .write(&mut store, |tx| {
+                    tx.intern_class(Label {
+                        confidentiality: vec![vec![Atom::User(key(reader).did().to_string())]],
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+            store
+                .write(|w| w.label_instance(Id::from_bytes(providers["Note"].0), class))
+                .unwrap();
+        }
+        let mut app = Self::start(dir, plan, signers).await;
+        app.providers = providers;
+        app
+    }
+
+    /// Subscribe directly to the installed provider, independently of the reader.
+    pub async fn watch_provider(&mut self, name: &str, signer: u8) -> usize {
+        let (instance, view) = self.providers[name];
+        let socket = authenticate_url(format!("ws://{}/ws", self.addr), signer).await;
+        let (socket, first) = subscription(
+            socket,
+            key(SPACE).did().digest().to_vec(),
+            instance.to_vec(),
+            false,
+            view,
+        )
+        .await;
+        self.viewers.push(Viewer::start(socket, first, signer));
+        self.viewers.len() - 1
+    }
+
+    async fn start(dir: tempfile::TempDir, plan: CompiledPlan, signers: &[u8]) -> Self {
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let root = plan.updated_lock.views.active[&format!("{}.[UI]", plan.root)];
+        let hash = PlanHash(plan.plan_hash);
+        let mut viewers = Vec::new();
+        for &signer in signers {
+            viewers.push(Viewer::open(addr, hash, root, signer).await);
+        }
+        Self {
+            addr,
+            hash,
+            root,
+            viewers,
+            stop,
+            task,
+            providers: Default::default(),
+            _dir: dir,
+        }
+    }
+
+    pub fn view(&self, index: usize) -> &View {
+        &self.viewers[index].view
+    }
+
+    /// Stage a gesture separately to model two users acting on the same baseline.
+    pub fn submit(&mut self, actor: usize, gesture: Gesture<'_>) -> Submission {
+        let viewer = &mut self.viewers[actor];
+        let encoded = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        self.predict(actor, encoded)
+    }
+
+    /// Runs an SDK call on the rendered guest port and returns its final receipt.
+    pub async fn guest_bump(&mut self, actor: usize) -> Delivery {
+        let encoded = self.viewers[actor].renderer.request(b'B', &[]);
+        let submission = self.predict(actor, encoded);
+        let result = self.settle(submission).await;
+        let committed = matches!(result.outcome, Some(Outcome::Committed { .. }));
+        let receipt = self.viewers[actor]
+            .renderer
+            .request(b'O', &[committed.into()]);
+        assert_eq!(
+            receipt,
+            b"committed",
+            "{:?}, predicted {:?}, sent {}",
+            result.outcome,
+            result.submission.predicted,
+            result.submission.event.is_some()
+        );
+        result
+    }
+
+    fn predict(&mut self, actor: usize, encoded: Vec<u8>) -> Submission {
+        let viewer = &mut self.viewers[actor];
+        let reply = viewer.core.submit(&timed(encoded));
+        let event = viewer.paint(b'S', reply);
+        Submission {
+            actor,
+            predicted: viewer.view.clone(),
+            event,
+        }
+    }
+
+    /// Send a staged event once and drain each viewer's own frames. The
+    /// server sends the outcome only to the originating session.
+    pub async fn settle(&mut self, submission: Submission) -> Delivery {
+        let mut broadcasts = 0;
+        let mut outcome = None;
+        if let Some(event) = &submission.event {
+            let viewer = &mut self.viewers[submission.actor];
+            viewer.send(ClientMessage::Event(event.clone())).await;
+            let frame = viewer.frame().await;
+            let [receipt] = frame.outcomes.as_slice() else {
+                panic!("Expected one settlement, got {:?}", frame.outcomes)
+            };
+            assert_eq!(receipt.client_event_id, event.client_event_id);
+            outcome = Some(receipt.kind.clone());
+            for (index, peer) in self.viewers.iter_mut().enumerate() {
+                if index != submission.actor {
+                    broadcasts += peer.sync().await;
+                }
+            }
+        }
+        Delivery {
+            submission,
+            outcome,
+            broadcasts,
+        }
+    }
+
+    /// Dispatch, paint the immediate result, then settle any outbound event.
+    pub async fn fire(&mut self, actor: usize, gesture: Gesture<'_>) -> Delivery {
+        let submission = self.submit(actor, gesture);
+        self.settle(submission).await
+    }
+
+    /// Reauthenticate the same principal with an empty client and DOM.
+    pub async fn reload(&mut self, index: usize) {
+        let viewer = &mut self.viewers[index];
+        viewer.socket.close(None).await.unwrap();
+        *viewer = Viewer::open(self.addr, self.hash, self.root, viewer.signer).await;
+    }
+
+    pub async fn shutdown(self) {
+        drop(self.viewers);
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+    }
+}

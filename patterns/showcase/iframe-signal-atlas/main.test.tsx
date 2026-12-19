@@ -1,69 +1,249 @@
-/**
- * Instantiates Signal Propagation Atlas and reads back its name, the defaults
- * its `state` and `output` start from, and the one `cf-iframe` its view
- * renders: the guest's document and bundle, and the resources it hands the
- * guest with the kind each one is bridged as.
- */
+/** Exercises the projections and gestures of Signal Propagation Atlas. */
 
-import { assert, dataFile, NAME, pattern, TESTS, UI } from "commonfabric";
 import {
-  findElement,
-  propValue,
-} from "../../tools/test-support/vnode-helpers.ts";
-import {
-  canonicalJson,
-  contextResource,
-} from "../../tools/test-support/iframe-pattern.ts";
-import { DEFAULT_INPUT, DEFAULT_OUTPUT, DEFAULT_STATE } from "./contract.ts";
-import SignalPropagationAtlas from "./main.tsx";
+  button,
+  control,
+  field,
+  test,
+} from "@commonfabric/pattern-language/test";
 
-const GUEST_HTML = dataFile("./guest.html");
-const GUEST_SCRIPT = dataFile("./guest.js");
+import App from "./main.tsx";
 
-export default pattern(() => {
-  const atlas = SignalPropagationAtlas({});
+/** Two editors share a scene while each controls their own view. */
+export const scene =
+  test("Signal Propagation Atlas synchronizes edits across principals", (t) => {
+    const a = t.owner("Ada");
+    const b = t.writer("Ben");
+    const r = t.reader("Reader");
+    const tab = a.session("Field");
+    const p = App({});
+    return [
+      a.sends(p.start, undefined),
+      b.sends(p.start, undefined),
+      r.sends(p.start, undefined).refused("policy"),
+      a.sends(p.setTime, { value: 25 }),
+      b.sees(p.cursor, 72),
+      a.sends(p.bookmark, {
+        id: "mark",
+        observationId: "obs-aurora-12",
+        note: "Revisit",
+        time: 2,
+      }),
+      b.sees(p.bookmarks, []),
+      a.sees(p.bookmarks, [{ note: "Revisit" }]),
+      b.sends(p.observe, {
+        newId: "new",
+        label: "North",
+        x: 1,
+        y: 2,
+        observedAt: 18,
+        strength: 0.8,
+        band: "echo",
+      }),
+      r.sees(p.observations, (rows) => rows.length === 7),
 
-  const assert_name = assert(() => atlas[NAME] === "Signal Propagation Atlas");
-  const assert_state_starts_at_default = assert(() =>
-    canonicalJson(atlas.state) === canonicalJson(DEFAULT_STATE)
-  );
-  const assert_output_starts_at_default = assert(() =>
-    canonicalJson(atlas.output) === canonicalJson(DEFAULT_OUTPUT)
-  );
-  const assert_frame_loads_guest_document = assert(() =>
-    propValue(findElement(atlas[UI], "cf-iframe"), "src") === GUEST_HTML
-  );
-  const assert_frame_runs_guest_bundle = assert(() =>
-    propValue(findElement(atlas[UI], "cf-iframe"), "script") === GUEST_SCRIPT
-  );
-  const assert_context_names_four_resources = assert(() =>
-    Object.keys(
-      propValue(findElement(atlas[UI], "cf-iframe"), "$context") ?? {},
-    ).sort().join(",") === "input,output,personalAtlas,state"
-  );
-  const assert_context_input_holds_default = assert(() =>
-    canonicalJson(contextResource(atlas[UI], "input")) ===
-      canonicalJson(DEFAULT_INPUT)
-  );
-  // Only the input is read-only and only the atlas is a database; `state`
-  // and `output` are bridged as the ordinary writable cells they are.
-  const assert_resource_kinds = assert(() =>
-    canonicalJson(
-      propValue(findElement(atlas[UI], "cf-iframe"), "resourceKinds"),
-    ) === canonicalJson({ input: "readonly", personalAtlas: "sqlite" })
-  );
+      a.sends(p.link, {
+        newId: "route",
+        fromObservationId: "new",
+        toObservationId: "obs-aurora-12",
+        departedAt: 30,
+        duration: 5,
+        band: "echo",
+      }),
+      b.sees(p.routes, (rows) => rows.length === 6),
+      a.sends(p.setBand, { value: "echo" }),
+      a.sends(p.layer, { layer: "terrain", enabled: false }),
+      a.sends(p.pan, { x: 1, y: 2, scale: 2 }),
+      a.sends(p.select, { id: "new" }),
+      a.sends(p.hypothesize, {
+        id: "h",
+        title: "Echo",
+        narrative: "Repeated pulse",
+        time: 3,
+      }),
+      tab.sees(p.hypotheses, [{ title: "Echo" }]),
+      b.sees(p.hypotheses, []),
+      tab.sees(p.cursor, 72),
+      tab.sees(p.terrain, true),
+      tab.sees(p.band, "all"),
+      tab.sees(p.scale, 1),
+      tab.sees(p.selected, ""),
+    ];
+  });
 
-  return {
-    [TESTS]: [
-      { assertion: assert_name },
-      { assertion: assert_state_starts_at_default },
-      { assertion: assert_output_starts_at_default },
-      { assertion: assert_frame_loads_guest_document },
-      { assertion: assert_frame_runs_guest_bundle },
-      { assertion: assert_context_names_four_resources },
-      { assertion: assert_context_input_holds_default },
-      { assertion: assert_resource_kinds },
-    ],
-    atlas,
-  };
-});
+/** The two writers can reuse IDs without sharing either private collection. */
+export const fieldbooks =
+  test("isolates fieldbooks across writers and shares them across sessions", (t) => {
+    const a = t.owner("Ada");
+    const b = t.writer("Ben");
+    const tab = b.session("Other");
+    const r = t.reader("Reader");
+    const p = App({});
+    return [
+      a.sends(p.start, undefined),
+      a.sends(p.bookmark, {
+        id: "x",
+        observationId: "obs-aurora-12",
+        note: "Ada's note",
+        time: 1,
+      }),
+      a.sends(p.hypothesize, {
+        id: "h",
+        title: "North",
+        narrative: "Ada's theory",
+        time: 2,
+      }),
+      b.sees(p.bookmarks, []),
+      b.sees(p.hypotheses, []),
+      b.sends(p.bookmark, {
+        id: "x",
+        observationId: "obs-cinder-27",
+        note: "Ben's note",
+        time: 3,
+      }),
+      b.sends(p.hypothesize, {
+        id: "h",
+        title: "South",
+        narrative: "Ben's theory",
+        time: 4,
+      }),
+      tab.sees(p.bookmarks, [{ note: "Ben's note" }]),
+      tab.sees(p.hypotheses, [{ narrative: "Ben's theory" }]),
+      a.sees(p.bookmarks, [{ note: "Ada's note" }]),
+      a.sees(p.hypotheses, [{ narrative: "Ada's theory" }]),
+      r.sees(p.bookmarks, []),
+      r.sees(p.hypotheses, []),
+    ];
+  });
+
+/** The field and zoom control use the bounds of the rendered map. */
+export const bounds =
+  test("refuses invalid measurements, zoom and bookmark targets", (t) => {
+    const a = t.owner("Ada");
+    const p = App({});
+    return [
+      a.sends(p.observe, {
+        newId: "n",
+        label: "North",
+        x: 121,
+        y: 2,
+        observedAt: 10,
+        strength: 1,
+        band: "echo",
+      }).refused("handler"),
+      a.sends(p.observe, {
+        newId: "n",
+        label: "North",
+        x: 1,
+        y: -1,
+        observedAt: 10,
+        strength: 1,
+        band: "echo",
+      }).refused("handler"),
+      a.sends(p.pan, { x: 1, y: 2, scale: 0.74 }).refused("handler"),
+      a.sends(p.pan, { x: 1, y: 2, scale: 5.1 }).refused("handler"),
+      a.sends(p.bookmark, {
+        id: "x",
+        observationId: "n",
+        note: "Missing",
+        time: 1,
+      }).refused("handler"),
+      a.sees(p.bookmarks, []),
+      a.sees(p.scale, 1),
+      a.sees(p.observations, []),
+    ];
+  });
+
+/** Private entries remain readable while the map accepts shared edits. */
+export const panel =
+  test("renders only the viewer's fieldbook beside the shared map", (t) => {
+    const a = t.owner("Ada");
+    const b = t.writer("Ben");
+    const p = App({});
+    return [
+      a.sends(p.start, undefined),
+      a.sends(p.select, { id: "obs-aurora-12" }),
+      a.fills(field("Bookmark note"), "First light"),
+      a.presses(button("Add bookmark")),
+      a.fills(field("Hypothesis title"), "Reflection"),
+      a.fills(field("Hypothesis narrative"), "Ice reflects pulses"),
+      a.presses(button("Add hypothesis")),
+      a.sees(control("listitem", "Bookmark").all.textContent, [
+        "Aurora Shelf — First light",
+      ]),
+      a.sees(control("listitem", "Hypothesis").all.textContent, [
+        "Reflection — Ice reflects pulses",
+      ]),
+      b.lacks(control("listitem", "Bookmark")),
+      b.lacks(control("listitem", "Hypothesis")),
+      b.sends(p.select, { id: "obs-cinder-27" }),
+      b.fills(field("Bookmark note"), "Late drift"),
+      b.presses(button("Add bookmark")),
+      b.fills(field("Hypothesis title"), "Tides"),
+      b.fills(field("Hypothesis narrative"), "Currents carry signals"),
+      b.presses(button("Add hypothesis")),
+      b.sees(control("listitem", "Bookmark").all.textContent, [
+        "Cinder Cay — Late drift",
+      ]),
+      b.sees(control("listitem", "Hypothesis").all.textContent, [
+        "Tides — Currents carry signals",
+      ]),
+      a.sends(p.observe, {
+        newId: "east",
+        label: "East",
+        x: 76,
+        y: 20,
+        observedAt: 40,
+        strength: 0.4,
+        band: "pulse",
+      }),
+      b.sees(p.observations, (rows) => rows[6].label === "East"),
+      b.sends(p.observe, {
+        newId: "west",
+        label: "West",
+        x: 14,
+        y: 36,
+        observedAt: 45,
+        strength: 0.6,
+        band: "echo",
+      }),
+      a.sees(p.observations, (rows) => rows[7].label === "West"),
+      a.sees(control("listitem", "Bookmark").all.textContent, [
+        "Aurora Shelf — First light",
+      ]),
+      a.sees(control("listitem", "Hypothesis").all.textContent, [
+        "Reflection — Ice reflects pulses",
+      ]),
+    ];
+  });
+
+/** Route departures share the map's timeline and layers have fixed names. */
+export const mapControls =
+  test("rejects departures outside the timeline and unknown layers", (t) => {
+    const a = t.owner("Ada");
+    const p = App({});
+    return [
+      a.sends(p.start, undefined),
+      a.sends(p.link, {
+        newId: "early",
+        fromObservationId: "obs-aurora-12",
+        toObservationId: "obs-cinder-27",
+        departedAt: -1,
+        duration: 5,
+        band: "echo",
+      }).refused("handler"),
+      a.sends(p.link, {
+        newId: "late",
+        fromObservationId: "obs-aurora-12",
+        toObservationId: "obs-cinder-27",
+        departedAt: 101,
+        duration: 5,
+        band: "echo",
+      }).refused("handler"),
+      a.sees(p.routes, (rows) => rows.length === 5),
+      a.sends(p.layer, { layer: "unknown", enabled: false }).refused("handler"),
+      a.sees(p.propagation, true),
+      a.sends(p.layer, { layer: "propagation", enabled: false }),
+      a.sees(p.propagation, false),
+    ];
+  });

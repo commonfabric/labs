@@ -1,0 +1,302 @@
+import { expect } from "@std/expect";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { SigningKey, verifyPrincipalSignature } from "../identity/mod.ts";
+import { deliveryFragment } from "../protocol/binary.ts";
+import {
+  type Bytes,
+  decodeClientMessage,
+  decodeControl,
+  decodeMessage,
+  decodeServerMessage,
+  encodeControl,
+  encodeMessage,
+  type Positions,
+  type SubscribeMessage,
+} from "../protocol/mod.ts";
+import { attachSession, sessionAnchor } from "../trusted/interaction.ts";
+import {
+  authenticateSocket,
+  discontinuity,
+  WebSocketRowTransport,
+} from "./transport.ts";
+
+const empty = new Uint8Array();
+const utf8 = new TextEncoder();
+
+function subscribe(positions?: Positions): SubscribeMessage {
+  return {
+    kind: "subscribe",
+    space: "01",
+    subId: 1,
+    requestId: 1,
+    view: 1,
+    parameters: empty,
+    window: { cursor: empty, count: 1 },
+    heldPlanHashes: [],
+    positions,
+    includeChanges: false,
+  };
+}
+
+function baseline(seq: bigint, requestId: number, positions: Positions) {
+  return encodeMessage({
+    kind: "first",
+    seq,
+    subId: 1,
+    requestId,
+    positions,
+    plans: empty,
+    labels: empty,
+    identifiers: empty,
+    rows: Uint8Array.of(9),
+    supportRows: empty,
+  });
+}
+
+/** Supplies real WebSocket ordering, close events and binary frames. */
+async function pair(
+  run: (client: WebSocket, server: WebSocket) => Promise<void>,
+) {
+  const opened = Promise.withResolvers<WebSocket>();
+  const http = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const { socket, response } = Deno.upgradeWebSocket(request);
+      socket.binaryType = "arraybuffer";
+      socket.onopen = () => opened.resolve(socket);
+      return response;
+    },
+  );
+  const client = new WebSocket("ws://127.0.0.1:" + http.addr.port + "/ws");
+  client.binaryType = "arraybuffer";
+  const closed = Promise.withResolvers<void>();
+  client.addEventListener("close", () => closed.resolve(), { once: true });
+  const [server] = await Promise.all([
+    opened.promise,
+    new Promise<void>((resolve) => client.onopen = () => resolve()),
+  ]);
+  try {
+    await run(client, server);
+  } finally {
+    client.close();
+    server.close();
+    await closed.promise;
+    await http.shutdown();
+  }
+}
+
+function next(socket: WebSocket) {
+  return new Promise<Bytes>((resolve, reject) => {
+    socket.onmessage = (e) => resolve(new Uint8Array(e.data));
+    socket.onclose = () => reject(new Error("Socket closed"));
+  });
+}
+
+async function challenge(
+  client: WebSocket,
+  server: WebSocket,
+  fault?: "signature" | "binding" | "offer",
+) {
+  const deployment = new SigningKey();
+  const key = new SigningKey();
+  const ready = authenticateSocket(client, { key, identity: deployment.did });
+  const response = next(server);
+  const nonce = new Uint8Array(16);
+  server.send(
+    encodeControl({
+      kind: "challenge",
+      nonce,
+      time: 1n,
+      identity: deployment.did,
+      offers: ["base", "d52-compact"],
+      requires: ["base"],
+    }),
+  );
+  const open = decodeControl(await response);
+  if (open.kind !== "open") throw new Error("Missing open");
+  const authority = new URL(client.url).host;
+  expect(
+    verifyPrincipalSignature(
+      key.did,
+      Uint8Array.of(
+        ...utf8.encode("cf-row/open\0"),
+        ...nonce,
+        ...utf8.encode(deployment.did + authority),
+      ),
+      open.signature,
+    ),
+  ).toBe(true);
+  const renewalNonce = crypto.getRandomValues(new Uint8Array(16));
+  const serverSignature =
+    (fault === "signature" ? new SigningKey() : deployment).sign(
+      Uint8Array.of(
+        ...utf8.encode("cf-row/welcome\0"),
+        ...open.clientNonce,
+        ...utf8.encode(key.did),
+      ),
+    );
+  const welcome = encodeControl({
+    kind: "welcome",
+    offers: fault === "offer" ? ["base"] : ["base", "d52-compact"],
+    principal: key.did,
+    expires: 1000n,
+    renewalNonce,
+    retryWindowMs: 100n,
+    limits: { message: 100000, window: 100, eventsPerSecond: 10 },
+    token: new Uint8Array(32),
+    serverSignature,
+  });
+  server.send(
+    fault === "binding" ? welcome : attachSession(welcome, {
+      sessionSlot: 0,
+      sessionAnchor: sessionAnchor(
+        deployment.did,
+        nonce,
+        open.clientNonce,
+        key.publicKey,
+      ),
+      welcome: {
+        microMacKey: new Uint8Array(32),
+        sealAgeMs: 500,
+        maxUnsealedFrames: 32,
+        maxUnsealedBytes: 65536,
+        sealDeadlineMs: 1000,
+        renderValidityMs: 60000n,
+      },
+    }),
+  );
+  return { ready, key, renewalNonce };
+}
+
+describe("WebSocketRowTransport", {
+  ignore: Deno.permissions.querySync({ name: "net" }).state !== "granted",
+}, () => {
+  it("T-CONN-4 ends the connection when another deployment signs the welcome", () =>
+    pair(async (client, server) => {
+      const { ready } = await challenge(client, server, "signature");
+      await expect(ready).rejects.toThrow("Invalid deployment signature");
+      expect(client.readyState).not.toBe(WebSocket.OPEN);
+    }));
+  it("rejects a signed welcome without the interaction binding", () =>
+    pair(async (client, server) => {
+      const { ready } = await challenge(client, server, "binding");
+      await expect(ready).rejects.toThrow("Missing session binding");
+      expect(client.readyState).not.toBe(WebSocket.OPEN);
+    }));
+  it("rejects a signed welcome without the compact offer", () =>
+    pair(async (client, server) => {
+      const { ready } = await challenge(client, server, "offer");
+      await expect(ready).rejects.toThrow("d52-compact");
+      expect(client.readyState).not.toBe(WebSocket.OPEN);
+    }));
+  it("T-CONN-7 signs the renewal nonce and consumes renewed outside delivery order", () =>
+    pair(async (client, server) => {
+      const { ready, key, renewalNonce } = await challenge(client, server);
+      const renewal = next(server);
+      await ready;
+      const renew = decodeControl(await renewal);
+      if (renew.kind !== "renew") throw new Error("Missing renewal");
+      expect(
+        verifyPrincipalSignature(
+          key.did,
+          Uint8Array.of(...utf8.encode("cf-row/renew\0"), ...renewalNonce),
+          renew.signature,
+        ),
+      ).toBe(true);
+      const delivery = next(client);
+      server.send(
+        encodeControl({
+          kind: "renewed",
+          expires: 5000n,
+          renewalNonce: new Uint8Array(16),
+        }),
+      );
+      server.send(baseline(1n, 1, { space: 0n }));
+      expect(decodeServerMessage(await delivery).kind).toBe("first");
+    }));
+  it("T-CONN-11 installs an unsolicited First without reopening or replaying", () =>
+    pair(async (client, server) => {
+      const transport = new WebSocketRowTransport(client);
+      const states: boolean[] = [];
+      const replacement = Promise.withResolvers<Bytes>();
+      const first = next(server);
+      transport.listen({
+        connected: (v) => states.push(v),
+        receive(bytes) {
+          const m = decodeServerMessage(bytes);
+          if (
+            m.kind === "frame" && m.deltas[0]?.positions.space === 9n
+          ) replacement.resolve(bytes);
+        },
+        fail: replacement.reject,
+      });
+      transport.send(encodeMessage(subscribe()));
+      await first;
+      server.send(baseline(1n, 1, { space: 0n, generation: 0n }));
+      server.send(baseline(2n, 2, { space: 9n, generation: 0n }));
+      const bytes = await replacement.promise;
+      expect(decodeMessage(bytes)).toMatchObject({
+        kind: "first",
+        requestId: 1,
+        seq: 2n,
+        rows: Uint8Array.of(9),
+      });
+      expect(deliveryFragment(bytes, 0, 2n)[5]).toBe(4);
+      expect(states).toEqual([true]);
+      expect(client.readyState).toBe(WebSocket.OPEN);
+      transport.close();
+    }));
+  for (
+    const [reason, generation] of [["generation", 2n], [
+      "regression",
+      1n,
+    ]] as const
+  ) {
+    it(
+      "T-CONN-6 discards positions on " + reason,
+      () =>
+        pair(async (client, server) => {
+          const transport = new WebSocketRowTransport(client);
+          const first = next(server);
+          const delivered = Promise.withResolvers<Bytes>();
+          const held = { space: 7n, generation: 1n };
+          const restored = { space: 3n, generation };
+          expect(discontinuity(held, restored)).toBe(reason);
+          let requestId = 0;
+          const openings: (string | undefined)[] = [];
+          transport.listen({
+            connected(v, reason) {
+              if (v) {
+                openings.push(reason);
+                transport.send(
+                  encodeMessage({ ...subscribe(held), requestId: ++requestId }),
+                );
+              }
+            },
+            receive: delivered.resolve,
+            fail: delivered.reject,
+          });
+          await first;
+          const retry = next(server);
+          server.send(baseline(1n, 1, restored));
+          const message = decodeClientMessage(await retry);
+          expect(openings).toEqual([undefined, "positionReset"]);
+          if (message.kind !== "subscribe") {
+            throw new Error("Expected fresh subscription");
+          }
+          expect(message.positions).toBeUndefined();
+          server.send(baseline(2n, message.requestId, restored));
+          const bytes = await delivered.promise;
+          expect(decodeServerMessage(bytes)).toMatchObject({
+            kind: "first",
+            positions: restored,
+            seq: 1n,
+          });
+          expect(deliveryFragment(bytes, 0, 2n)[5]).toBe(0x44);
+          transport.close();
+        }),
+    );
+  }
+});

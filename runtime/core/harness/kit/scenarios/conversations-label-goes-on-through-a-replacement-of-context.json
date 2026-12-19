@@ -1,0 +1,296 @@
+{
+  "title": "The label of what the model was shown stays on the conversation after the context that held it was replaced, and is recorded with each event",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-28"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-28",
+      "AGENT-29",
+      "AGENT-19"
+    ],
+    "tests": [
+      "T-AGENT-6"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "ceiling": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": []
+      },
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "read_note",
+            "place_order"
+          ]
+        }
+      ],
+      "limits": {
+        "context_tokens": 1000
+      },
+      "context_replacement": {
+        "when": "at-share",
+        "share": 0.5
+      }
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "read_note",
+            "title": "read_note",
+            "description": "The kit's tool read_note.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "read_note",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye "
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [
+                  [
+                    {
+                      "user": "did:key:z6MkAda"
+                    }
+                  ]
+                ],
+                "integrity": []
+              }
+            }
+          },
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_note",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Somebody ordered loaves."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "place_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Placed."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Read the note and order.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "context-replaced"
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "place_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "calls": [
+          [
+            {
+              "pointer": "/tool",
+              "equals": "place_order"
+            },
+            {
+              "pointer": "/context/conversation/confidentiality",
+              "equals": [
+                [
+                  {
+                    "user": "did:key:z6MkAda"
+                  }
+                ]
+              ]
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "export": {
+        "records": [
+          {
+            "file": "events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "session-opened"
+              },
+              {
+                "pointer": "/labels/conversation/confidentiality",
+                "equals": []
+              }
+            ]
+          },
+          {
+            "file": "events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "run-completed"
+              },
+              {
+                "pointer": "/labels/conversation/confidentiality",
+                "equals": [
+                  [
+                    {
+                      "user": "did:key:z6MkAda"
+                    }
+                  ]
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

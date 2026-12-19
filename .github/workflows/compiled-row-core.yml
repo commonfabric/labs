@@ -1,0 +1,354 @@
+name: Compiled row core
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - "bin/cf"
+      - "runtime/core/**"
+      - "runtime/client/**"
+      - "runtime/shell/**"
+      - "runtime/lib-shell/**"
+      - "runtime/ui/**"
+      - "patterns/**"
+      - "runtime/integration/**"
+      - "runtime/harness-console/**"
+      - "runtime/state-inspector/**"
+      - "runtime/fuse/**"
+      - "base/**"
+      - "runtime/navigation/**"
+      - "tasks/check-iframe-bundles.ts"
+      - "tasks/iframe-guest-bundles.ts"
+      - "tasks/pattern-files.ts"
+      - "tasks/check-row-patterns.ts"
+      - "tasks/test-topology/compiled-row.ts"
+      - ".github/row-binaryen/**"
+      - "deno.jsonc"
+      - "deno.lock"
+      - "docs/specs/compiled-row-runtime/**"
+      - "docs/specs/agent-harness/**"
+      - "docs/history/plans/compiled-row-runtime/**"
+      - ".github/workflows/compiled-row-core.yml"
+
+concurrency:
+  group: compiled-row-core-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Keep debug symbols off in CI dev builds so the 30+ crate workspace fits
+  # comfortably on the runner disk and links faster.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  rust:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - &checkout
+        name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: 🔧 Set up Deno for compiled workload tests
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - name: 🔎 Check host boundary (SERVER-6)
+        working-directory: .
+        run: deno task check-host-boundary
+
+      - name: 🧪 Check compiled row ruling markers
+        working-directory: .
+        run: deno task check-ruling-markers
+
+      # Compare the PR merge commit with its base parent. Only the builds
+      # depend on the paths listed under push, so every PR checks SERVER-6.
+      - &core-changes
+        name: Check for compiled row changes
+        id: changes
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- bin/cf runtime/core runtime/client \
+            patterns runtime/integration runtime/harness-console runtime/state-inspector runtime/fuse \
+            runtime/navigation \
+            tasks/check-iframe-bundles.ts tasks/iframe-guest-bundles.ts tasks/pattern-files.ts \
+            tasks/check-row-patterns.ts tasks/test-topology/compiled-row.ts .github/row-binaryen \
+            base/api/cfc-authoring.ts 'runtime/ui/src/v2/row-components*.ts' \
+            base/pattern-language base/pattern-compiler docs/specs/compiled-row-runtime \
+            docs/specs/agent-harness \
+            docs/history/plans/compiled-row-runtime .github/workflows/compiled-row-core.yml; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+            if git diff --quiet HEAD^1 HEAD -- runtime/shell runtime/lib-shell runtime/ui \
+              deno.jsonc deno.lock; then
+              echo "skip_browser=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: 🔧 Install the workspace toolchain
+        if: &build steps.changes.outputs.unchanged != 'true'
+        run: rustup show
+
+      - name: 🔎 Check the catalog and results script
+        if: *build
+        run: |
+          python3 -B check-test-catalog.py
+          python3 -B -m unittest test_results.py floors/test_check_test_catalog.py
+          python3 -B harness/records/read_examples.py
+
+      - name: 🔎 Check formatting
+        if: *build
+        run: cargo fmt --all --check
+
+      - name: 🔎 Check native and WebAssembly lints
+        if: *build
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --target wasm32-unknown-unknown --all-targets -- -D warnings
+          cargo clippy --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --all-targets -- -D warnings
+
+      - name: 🏗️ Compile Topics scale fixtures
+        if: *build
+        working-directory: .
+        run: deno run -A --frozen base/pattern-compiler/test/harness/topics-scale.ts --prepare
+
+      - name: 🧪 Run native tests
+        if: *build
+        run: |
+          # The server's signed worker fixture launches the sibling binary.
+          cargo build --locked -p harness-binary --bin cf-harness
+          cargo test --locked --workspace --exclude commonfabric-core-workloads
+
+      - name: 🧪 Check native pattern language table parity
+        if: *build
+        working-directory: .
+        run: deno test -A --frozen base/pattern-language/test/table-parity.test.ts --shuffle=$(deno task -q test-seed)
+
+      - name: 🧪 Run showcase model tests
+        if: *build
+        working-directory: .
+        run: deno test -A --frozen --shuffle=$(deno task -q test-seed) patterns/showcase/iframe-*/*.test.mts
+
+      - name: 🔎 Compare both ABI builds and reject the UTF-16 mutant
+        if: *build
+        run: bash tests/two_builds/run.sh
+
+      - name: 🧪 Run WebAssembly tests
+        if: *build
+        run: |
+          cargo test --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --lib
+          cargo test --locked --workspace --target wasm32-unknown-unknown --lib
+
+  rust-workloads:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - *checkout
+
+      - name: 🔧 Set up Deno for compiled workload tests
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - *core-changes
+
+      - name: 🔧 Install the workspace toolchain
+        if: *build
+        run: rustup show
+
+      - name: 🧪 Run native workload tests
+        if: *build
+        run: cargo test --locked -p commonfabric-core-workloads
+
+  harness-kit:
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - *checkout
+
+      - name: 🔎 Check for harness changes
+        id: harness
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- runtime/core \
+            docs/specs/agent-harness 'docs/specs/compiled-row-runtime/2[6-9]-*.md' \
+            .github/workflows/compiled-row-core.yml; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 🔧 Install the workspace toolchain
+        if: &kit steps.harness.outputs.unchanged != 'true'
+        run: rustup show
+
+      - name: 🧪 Run the harness kit against the Rust binary
+        if: *kit
+        run: |
+          cargo test --locked -p harness-kit
+          cargo test --locked -p harness-binary --test scenarios
+
+      - name: 🧪 Test the Fabric provider against a signed deployment
+        if: *kit
+        run: |
+          cargo build --locked -p commonfabric-core-cf --bin cf
+          cargo test --locked -p harness-binary --test fabric -- --include-ignored
+
+      - name: 🧪 Run the harness kit against harnesses with defects
+        if: *kit
+        run: cargo test --locked -p harness-binary --features faults --test faults
+
+      - name: 🧪 Check that a release of the harness has no defect
+        if: *kit
+        run: cargo test --locked -p harness-binary --test release -- --ignored
+
+  browser-and-harness:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *core-changes
+
+      - &browser-deno
+        name: 🔧 Set up Deno
+        if: &browser steps.changes.outputs.skip_browser != 'true'
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - &browser-toolchain
+        name: 🔧 Install the workspace toolchain and browser build tools
+        if: *browser
+        working-directory: runtime/core
+        run: |
+          rustup show
+          npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
+          echo "$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - &browser-chrome
+        name: 🔧 Verify Playwright and its stable Chrome channel
+        if: *browser
+        working-directory: runtime/client
+        run: |
+          deno run -A --frozen playwright-core --version
+          if ! test -x /opt/google/chrome/chrome; then
+            deno run -A --frozen playwright-core install --with-deps chrome
+          fi
+          test -x /opt/google/chrome/chrome
+          # The native client's web views run WebKit. Deno's Node layer
+          # stops while Playwright unpacks WebKit, so Node installs the
+          # version the package pins.
+          npx -y "$(grep -o 'playwright-core@[0-9.]*' deno.jsonc)" install --with-deps webkit
+
+      - &browser-build
+        name: 🏗️ Build the signed server, CLI and compiler
+        if: *browser
+        working-directory: runtime/core
+        run: cargo build --locked --bin commonfabric-row-server --bin cf --bin commonfabric-compiler
+
+      - &browser-assets
+        name: 🏗️ Build the browser assets
+        if: *browser
+        run: deno task row-assets
+
+      - name: 🔎 Check and execute compiled row patterns
+        if: *browser
+        run: |
+          deno task check-iframe-bundles
+          deno task check-row-patterns
+          runtime/core/target/debug/cf test patterns/ --seed "$(deno task -q test-seed)"
+          runtime/core/target/debug/cf test runtime/core/workloads/mail/main.test.ts --seed "$(deno task -q test-seed)"
+
+      - name: 🧪 Exercise showcase guests in Chrome
+        if: *browser
+        run: deno test -A --frozen --shuffle=$(deno task -q test-seed) patterns/showcase/iframe-guests.test.mts
+
+      - name: 🧪 Run native client browser and unit tests
+        if: *browser
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            runtime/client/
+
+      - name: 🧪 Run the shell against the native server and packaged assets
+        if: *browser
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            runtime/shell/test/row-shell-browser.test.ts \
+            runtime/shell/test/row-host-browser.test.ts \
+            runtime/shell/test/row-auth-browser.test.ts \
+            runtime/shell/test/row-history-scrubber.test.ts \
+            runtime/shell/test/row-shell-live.test.ts \
+            runtime/shell/test/row-assets.test.ts \
+            runtime/shell/test/row-entry.test.ts
+
+      - name: 🧪 Run the harness console browser test
+        if: *browser
+        working-directory: runtime/harness-console
+        run: deno task console-browser-test
+
+  inspection-and-scale:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *core-changes
+
+      - *browser-deno
+      - *browser-toolchain
+      - *browser-chrome
+      - *browser-build
+      - *browser-assets
+
+      - name: 🧪 Run scale, inspector, mount, vector and compiler tests
+        if: *browser
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            runtime/state-inspector/row/ \
+            runtime/fuse/row-mount/ \
+            runtime/core/workloads/tests/ base/pattern-compiler/test/
+
+  wasm-budget:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - *checkout
+      - *core-changes
+      - uses: ./.github/actions/deno-setup
+        if: *build
+        with:
+          cache: "false"
+
+      - name: 🔧 Install the workspace toolchain
+        if: *build
+        run: rustup show
+
+      - name: 🔎 Enforce the CORE-17 browser startup budget
+        if: *build
+        run: |
+          npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
+          export PATH="$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin:$PATH"
+          bash wasm/build-browser.sh "$RUNNER_TEMP/row-browser.wasm"
+          mv target/browser "$RUNNER_TEMP/first-browser-target"
+          bash wasm/build-browser.sh "$RUNNER_TEMP/rebuilt.wasm"
+          cmp "$RUNNER_TEMP/row-browser.wasm" "$RUNNER_TEMP/rebuilt.wasm" # CORE-18
+          ./check-wasm-size.sh --browser-abi target/browser/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          ./check-wasm-size.sh --enforce --browser-abi "$RUNNER_TEMP/row-browser.wasm"
+          deno run --allow-read --frozen wasm/collaborative.test.mjs "$RUNNER_TEMP/row-browser.wasm"

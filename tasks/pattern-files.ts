@@ -1,18 +1,13 @@
-/**
- * The set of authored pattern entry files in the repository, and the baselines
- * recorded for them.
- *
- * Shared by `cfcheck.ts` (type-checks them) and `pattern-compat.ts` (proves
- * each one can still be applied over its deployed predecessors). The two must
- * agree on the set: a file cfcheck compiles but pattern-compat skips is a
- * pattern that can ship without an updatability proof.
- */
+/** Compiled row sources and the keys used by historical compatibility records. */
 
+import { exists } from "@std/fs/exists";
+import { walk } from "@std/fs/walk";
+import { dirname } from "@std/path/dirname";
 import { fromFileUrl } from "@std/path/from-file-url";
 import { join } from "@std/path/join";
 import { relative } from "@std/path/relative";
-import { currentPatternKey } from "@commonfabric/runner";
-import { CONNECTOR_PATTERN_SOURCES } from "../connectors/pattern-sources.ts";
+
+import { ROW_PATTERNS_DIR } from "./package-layout.ts";
 
 /** The repository root, absolute, whatever directory a task was started in. */
 export const REPO_ROOT = fromFileUrl(new URL("..", import.meta.url)).replace(
@@ -21,9 +16,6 @@ export const REPO_ROOT = fromFileUrl(new URL("..", import.meta.url)).replace(
 );
 
 export const PATTERNS_DIR = "patterns";
-
-/** The recorded contracts of every pattern, one directory per pattern key. */
-export const BASELINES_DIR = `${PATTERNS_DIR}/baselines`;
 
 /** A source tree whose authored modules are checked as patterns. */
 export interface PatternTree {
@@ -37,14 +29,8 @@ export interface PatternTree {
   readonly programRoot?: string;
 }
 
-/** Every source tree covered by the pattern type and compatibility checks. */
-export const PATTERN_TREES: readonly PatternTree[] = [
-  { directory: PATTERNS_DIR },
-  ...CONNECTOR_PATTERN_SOURCES.map((source) => ({
-    ...source,
-    programRoot: ".",
-  })),
-];
+/** No Cell source trees participate in pattern compatibility checks. */
+export const PATTERN_TREES: readonly PatternTree[] = [];
 
 /**
  * Exclusions are expressed relative to the patterns root, not to the repo
@@ -83,10 +69,7 @@ export function normalizePatternPath(path: string): string {
 
 /**
  * A pattern's identity in the baseline tree: its path relative to the patterns
- * root, e.g. `system/home/home.tsx`. This is also the suffix of the toolshed route
- * that serves it (`/api/patterns/system/home/home.tsx`), which is what the updater
- * resolves against — so a baseline directory is named by the same string the
- * update mechanism keys on.
+ * root, e.g. `system/home/main.tsx`.
  */
 export function patternKey(path: string, patternsDir?: string): string {
   const normalizedPath = normalizePatternPath(path);
@@ -95,6 +78,9 @@ export function patternKey(path: string, patternsDir?: string): string {
     return normalizedPath.startsWith(prefix)
       ? normalizedPath.slice(prefix.length)
       : normalizedPath;
+  }
+  if (normalizedPath.startsWith(`${PATTERNS_DIR}/`)) {
+    return normalizedPath.slice(PATTERNS_DIR.length + 1);
   }
   for (const tree of PATTERN_TREES) {
     const prefix = `${tree.directory}/`;
@@ -143,6 +129,14 @@ export function isPatternSource(
 ): boolean {
   if (!path.endsWith(".ts") && !path.endsWith(".tsx")) return false;
   if (path.endsWith(".test.ts") || path.endsWith(".test.tsx")) return false;
+  const normalized = normalizePatternPath(path).replace(/^\.\//, "");
+  if (
+    normalized.split("/").includes("patterns-legacy") ||
+    normalized.startsWith(`${ROW_PATTERNS_DIR}/`) ||
+    normalized.startsWith(
+      `${normalizePatternPath(REPO_ROOT)}/${ROW_PATTERNS_DIR}/`,
+    )
+  ) return false;
   const key = patternKey(path, patternsDir);
   if (NON_PATTERN_FILES.has(key)) return false;
   const fileName = iframeFileName(key);
@@ -188,6 +182,13 @@ function iframeFileName(key: string): string | undefined {
 export async function collectPatternFiles(
   dir: string = PATTERNS_DIR,
 ): Promise<string[]> {
+  if (
+    normalizePatternPath(dir).split("/").includes("patterns-legacy") ||
+    normalizePatternPath(dir).replace(/\/$/, "").split("/").at(-1) ===
+      ROW_PATTERNS_DIR
+  ) {
+    return [];
+  }
   const files: string[] = [];
 
   async function walk(current: string) {
@@ -225,89 +226,24 @@ export async function collectAllPatternFiles(
     .sort();
 }
 
-/**
- * Every pattern key that has a baseline directory, including retired ones.
- *
- * A pattern's own directory is named for its file (`home.tsx`), so a name
- * ending in `.ts`/`.tsx` terminates the walk and anything else is an
- * intermediate path segment (`system/`). That is the only thing distinguishing
- * the two — baselines live at `<dir>/<pattern path>/<file>.json`, and a pattern
- * path is exactly the route suffix the updater keys on.
- */
-export async function collectBaselineKeys(
-  baselinesDir: string,
+/** Returns the compiled-row entries and their modules relative to `repoRoot`. */
+export async function collectRowPatternFiles(
+  repoRoot: string,
 ): Promise<string[]> {
-  const keys: string[] = [];
-  async function walk(current: string, prefix: string) {
-    let entries: Deno.DirEntry[];
-    try {
-      entries = [...Deno.readDirSync(current)];
-    } catch (error) {
-      if (error instanceof Deno.errors.NotFound) return;
-      throw error;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory) continue;
-      const key = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) {
-        keys.push(key);
-      } else {
-        await walk(`${current}/${entry.name}`, key);
-      }
-    }
+  const files: string[] = [];
+  for await (
+    const entry of walk(join(repoRoot, ROW_PATTERNS_DIR), {
+      includeDirs: false,
+      exts: [".ts", ".tsx"],
+    })
+  ) {
+    if (!entry.isFile || /\.test\.tsx?$/.test(entry.name)) continue;
+    // The browser bundle has its own compiler. Keep its contract in the plan.
+    if (
+      IFRAME_GUEST_BASENAMES.has(entry.name) &&
+      await exists(join(dirname(entry.path), "guest.js"))
+    ) continue;
+    files.push(normalizePatternPath(relative(repoRoot, entry.path)));
   }
-  await walk(baselinesDir, "");
-  return keys.sort();
-}
-
-/**
- * The keys baselines are recorded under, grouped by the key each one's pattern
- * has now (`currentKey`, the runtime's table of moves by default). A baseline
- * directory is named for the key its pattern had when the baseline was
- * recorded and never moves, so a pattern that moved has baselines under each
- * key it had.
- */
-export async function baselineKeysByPattern(
-  baselinesDir: string,
-  currentKey: (key: string) => string = currentPatternKey,
-): Promise<Map<string, string[]>> {
-  const byPattern = new Map<string, string[]>();
-  for (const key of await collectBaselineKeys(baselinesDir)) {
-    const current = currentKey(key);
-    const keys = byPattern.get(current);
-    if (keys === undefined) byPattern.set(current, [key]);
-    else keys.push(key);
-  }
-  return byPattern;
-}
-
-/**
- * Every pattern the update compatibility gate judges, as repository-relative
- * paths: each of `files`, then the path of each pattern whose file is gone but
- * which still has baselines under `baselinesDir` or is one of the
- * `acceptedBreakPatterns`, the keys the accepted contract breaks name.
- *
- * A gone pattern is judged like any other, by whichever run is given its path,
- * so no run has to ask about the tree as a whole. The gate and the lanes that
- * divide it both build their lists here, so the two agree.
- *
- * A pattern that moved is judged once, under the key it has now
- * (`baselineKeysByPattern`), with the baselines recorded under every key it
- * had. An accepted break names the key a pattern has now, so one naming a key
- * the pattern moved from is reported as orphaned.
- */
-export async function collectCompatibilityPaths(
-  files: readonly string[],
-  baselinesDir: string,
-  acceptedBreakPatterns: readonly string[],
-  currentKey: (key: string) => string = currentPatternKey,
-): Promise<string[]> {
-  const present = new Set(files.map((file) => patternKey(file)));
-  const recorded = await baselineKeysByPattern(baselinesDir, currentKey);
-  const gone = new Set(
-    [...recorded.keys(), ...acceptedBreakPatterns].filter((key) =>
-      !present.has(key)
-    ),
-  );
-  return [...files, ...[...gone].map((key) => patternPath(key))];
+  return files.sort();
 }

@@ -1,0 +1,105 @@
+//! Reports execution sites without formatting application data or host errors.
+
+use super::{PlanHash, SubscribeMessage, ViewId};
+use commonfabric_core_exec::Refusal;
+use std::{error::Error, fmt};
+
+#[derive(Debug)]
+pub(super) struct Failure {
+    phase: Option<&'static str>,
+    step: &'static str,
+    view: Option<ViewId>,
+    variant: Refusal,
+}
+
+impl Failure {
+    pub fn new(step: &'static str, variant: Refusal) -> Self {
+        Self {
+            phase: None,
+            step,
+            view: None,
+            variant,
+        }
+    }
+
+    pub fn at(self, phase: &'static str, view: ViewId) -> Self {
+        Self {
+            phase: Some(phase),
+            view: Some(view),
+            ..self
+        }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} refused ({:?})", self.step, self.variant)
+    }
+}
+
+impl Error for Failure {}
+
+fn diagnostic(
+    plan: Option<PlanHash>,
+    view: Option<ViewId>,
+    phase: &'static str,
+    step: &'static str,
+    error: &(dyn Error + 'static),
+) -> String {
+    let failure = error.downcast_ref::<Failure>();
+    let phase = failure.and_then(|f| f.phase).unwrap_or(phase);
+    let step = failure.map_or(step, |f| f.step);
+    let variant = failure.map_or_else(|| "HostError".into(), |f| format!("{:?}", f.variant));
+    let view = failure
+        .and_then(|f| f.view)
+        .or(view)
+        .map_or_else(|| "none".into(), |v| v.0.to_string());
+    let hash = plan.map_or_else(|| "unknown".into(), |hash| crate::auth::hex(&hash.0[..6]));
+    format!("Execution refused phase={phase} step={step} plan={hash} view={view} error={variant}")
+}
+
+pub(super) fn report(
+    plan: Option<PlanHash>,
+    view: Option<ViewId>,
+    phase: &'static str,
+    step: &'static str,
+    error: &(dyn Error + 'static),
+) {
+    eprintln!("{}", diagnostic(plan, view, phase, step, error));
+}
+
+pub(crate) fn subscription(
+    request: &SubscribeMessage,
+    step: &'static str,
+    error: &(dyn Error + 'static),
+) {
+    report(None, Some(ViewId(request.view)), "delivery", step, error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_use_only_plan_metadata_and_fixed_variants() {
+        let describe = |error: &(dyn Error + 'static)| {
+            diagnostic(
+                Some(PlanHash([0xab; 32])),
+                Some(ViewId(99)),
+                "delivery",
+                "subscribe",
+                error,
+            )
+        };
+        let failure = Failure::new("pack", Refusal::Refused).at("projection", ViewId(1));
+        assert_eq!(
+            describe(&failure),
+            "Execution refused phase=projection step=pack plan=abababababab view=1 error=Refused"
+        );
+        let private = std::io::Error::other("private row value");
+        assert_eq!(
+            describe(&private),
+            "Execution refused phase=delivery step=subscribe plan=abababababab view=99 error=HostError"
+        );
+    }
+}

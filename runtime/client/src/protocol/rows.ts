@@ -1,0 +1,245 @@
+/** Decodes checked view edits without installing a plan or a browser core. */
+
+import { type Bytes, FrameReader } from "./binary.ts";
+import type { Described, InterfaceField, StructuralType } from "./describe.ts";
+import type { FirstMessage, FrameMessage } from "./messages.ts";
+import { readValue, type ResultValue } from "./outcome.ts";
+
+/** Labels are the canonical kernel evidence bytes in value traversal order. */
+export interface Column {
+  readonly field: InterfaceField;
+  readonly wrapped: boolean;
+  readonly value?: ResultValue;
+  readonly labels: readonly Bytes[];
+}
+
+/** Edits apply in order to the window identified by the subscription. */
+export type RowEdit =
+  | { readonly kind: "existence"; readonly label: Bytes }
+  | { readonly kind: "remove"; readonly id: string }
+  | { readonly kind: "place"; readonly id: string; readonly at: number }
+  | {
+    readonly kind: "update";
+    readonly id: string;
+    readonly label?: Bytes;
+    readonly fields: ReadonlyMap<number, Column | undefined>;
+  };
+
+/** One row delivery bound to the interface that supplies its field types. */
+export interface RowDelivery {
+  readonly instance: string;
+  readonly planHash: string;
+  readonly view: number;
+  readonly hasMore: boolean;
+  readonly edits: readonly RowEdit[];
+}
+
+/** Checks the stored value against the declared shape before exposing it. */
+function check(type: StructuralType, value: ResultValue): void {
+  switch (type.kind) {
+    case "optional":
+      return check(type.element, value);
+    case "array":
+      if (value.kind !== "array") break;
+      for (const item of value.items) if (item) check(type.element, item);
+      return;
+    case "instance":
+    case "reference":
+      if (value.kind === "ref") return;
+      break;
+    case "record":
+      if (value.kind !== "record") break;
+      for (const [id, item] of value.fields) {
+        const field = type.fields.find((f) => f.id === id);
+        if (!field) throw new TypeError("Unknown record field");
+        check(field.type, item);
+      }
+      return;
+    case "union":
+      if (value.kind === "union" || value.kind === "enum") {
+        const tag = value.kind === "union" ? value.tag : value.value;
+        const field = type.fields.find((f) => f.id === tag);
+        if (!field) break;
+        if (value.kind === "union" && value.value) {
+          check(field.type, value.value);
+        }
+        return;
+      }
+      break;
+    case "scalar": {
+      const name = type.name.split("(")[0];
+      if (
+        name === value.kind ||
+        // Stored principals carry the DID as an opaque index key.
+        (name === "principal" && value.kind === "opaque") ||
+        ((name === "string" || name === "principal") &&
+          value.kind === "text") ||
+        (["date", "time"].includes(type.name) && value.kind === "int")
+      ) return;
+    }
+  }
+  throw new TypeError("Row value disagrees with the declared type");
+}
+
+type ProjectedColumn = Omit<Column, "field">;
+type ProjectionEdit =
+  | Exclude<RowEdit, { kind: "update" }>
+  | {
+    kind: "update";
+    id: string;
+    support?: number;
+    label?: Bytes;
+    fields: Map<number, ProjectedColumn | undefined>;
+  };
+
+/** Resolves the packet-local label table shared by all delivered windows. */
+export function projectionEdits(bytes: Bytes, delta: boolean) {
+  const r = new FrameReader(bytes, "payload");
+  if (delta ? r.u32() !== 1 || r.u8() !== 3 : r.u32() !== 0) {
+    throw new TypeError("Expected a confirmed projection");
+  }
+  const classes: Bytes[] = [];
+  const label = () => {
+    const index = r.u32();
+    if (index === classes.length) classes.push(r.blob());
+    const bytes = classes[index];
+    if (!bytes) throw new TypeError("Invalid label index");
+    return bytes;
+  };
+  const windows = r.list(() => {
+    const view = r.u32();
+    const template = r.u32();
+    const edits = r.list((): ProjectionEdit => {
+      const tag = r.u8();
+      if (tag === 3) return { kind: "existence", label: label() };
+      const id = r.bytes(32).toHex();
+      if (tag === 0) return { kind: "remove", id };
+      if (tag === 1) return { kind: "place", id, at: r.u32() };
+      if (tag !== 2 && tag !== 4) throw new TypeError("Invalid row edit");
+      const support = tag === 4 ? r.u32() : undefined;
+      const existence = r.bool() ? { label: label() } : {};
+      const fields = new Map<number, ProjectedColumn | undefined>();
+      r.list(() => {
+        const id = r.u32();
+        if (fields.has(id)) throw new TypeError("Duplicate column");
+        if (!r.bool()) return fields.set(id, undefined);
+        const wrapped = r.bool();
+        const value = r.bool() ? readValue(r) : undefined;
+        const labels = r.list(label);
+        r.list(() => r.bytes(36));
+        return fields.set(id, { wrapped, ...(value ? { value } : {}), labels });
+      });
+      return { kind: "update", id, support, ...existence, fields };
+    });
+    return { view, template, edits };
+  });
+  if (delta) {
+    // A window change appends the optional row cursor and requested count.
+    const trailer = r.rest();
+    if (trailer.length) {
+      const window = new FrameReader(trailer, "payload");
+      if (window.bool()) window.bytes(32);
+      window.u32();
+      window.end();
+    }
+  }
+  r.end();
+  return windows;
+}
+
+function readEdits(
+  bytes: Bytes,
+  fields: readonly InterfaceField[],
+  delta: boolean,
+): RowEdit[] {
+  if (delta && !bytes.length) return [];
+  const windows = projectionEdits(bytes, delta);
+  if (windows.length !== 1 || windows[0].template !== 0) {
+    throw new TypeError("Expected a single row projection");
+  }
+  const declarations = new Map(fields.map((f) => [f.id, f]));
+  return windows[0].edits.map((edit): RowEdit => {
+    if (edit.kind !== "update") return edit;
+    if (edit.support !== undefined) {
+      throw new TypeError("Unexpected support row");
+    }
+    const values = new Map<number, Column | undefined>();
+    for (const [id, column] of edit.fields) {
+      const field = declarations.get(id);
+      if (!field) throw new TypeError("Invalid column identifier");
+      if (column?.value) check(field.type, column.value);
+      values.set(id, column && { field, ...column });
+    }
+    return {
+      kind: "update",
+      id: edit.id,
+      ...(edit.label && { label: edit.label }),
+      fields: values,
+    };
+  });
+}
+
+const rowBindingBytes = 4 + 32 + 32 + 4 + 1;
+const mixedFrame = 0xffff_ffff;
+
+/** Refuses a stale description before reading any values. */
+export function decodeRows(
+  message: FirstMessage | FrameMessage,
+  subId: number,
+  description: Described,
+): RowDelivery {
+  let bindings = message.identifiers;
+  const subs = message.kind === "first"
+    ? [message.subId]
+    : message.deltas.map((d) => d.subId);
+  let start = 0;
+  // Flat frames can use the marker as a subscription ID. In mixed frames
+  // the counted bindings precede browser policies, but row deltas come last.
+  const flatWithMarker = subs[0] === mixedFrame &&
+    bindings.length === subs.length * rowBindingBytes;
+  if (message.kind === "frame" && !flatWithMarker && bindings.length) {
+    const prefix = new FrameReader(bindings, "payload");
+    if (prefix.u32() === mixedFrame) {
+      const count = prefix.u32();
+      if (count === 0 || count > subs.length) {
+        throw new TypeError("Invalid row binding count");
+      }
+      bindings = prefix.bytes(count * rowBindingBytes);
+      start = subs.length - count;
+    }
+  }
+  const metadata = new FrameReader(bindings, "payload");
+  let selected;
+  for (let i = start; i < subs.length; i++) {
+    const sub = subs[i];
+    if (metadata.u32() !== sub) {
+      throw new TypeError("Invalid subscription order");
+    }
+    const item = {
+      instance: metadata.bytes(32).toHex(),
+      planHash: metadata.bytes(32).toHex(),
+      view: metadata.u32(),
+      hasMore: metadata.bool(),
+    };
+    if (subId === sub) selected = item;
+  }
+  metadata.end();
+  if (!selected || selected.planHash !== description.planHash) {
+    throw new TypeError("Missing interface for delivery");
+  }
+  const view = selected.view;
+  const declaration = description.exports.find((e) =>
+    e.kind !== "verb" && e.id === view
+  );
+  const bytes = message.kind === "first"
+    ? message.rows
+    : message.deltas.find((d) => d.subId === subId)?.delta;
+  if (
+    !bytes || !declaration || declaration.kind === "verb" ||
+    declaration.rows.kind !== "record"
+  ) throw new TypeError("Unknown row export");
+  return {
+    ...selected,
+    edits: readEdits(bytes, declaration.rows.fields, message.kind === "frame"),
+  };
+}

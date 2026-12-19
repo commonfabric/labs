@@ -87,7 +87,7 @@ describe("post-main-report", () => {
           });\n` +
           `const typecheck = suites.find((suite) => suite.id === "typecheck");\n` +
           `console.log(JSON.stringify(typecheck.unitsForChange(` +
-          `new Set(["runtime/runner/src/cell.ts"]))));\n`,
+          `new Set(["runtime/client/src/protocol/mod.ts"]))));\n`,
       );
       const run = await new Deno.Command(Deno.execPath(), {
         // The script sits outside the tree, so it names the tree's manifest

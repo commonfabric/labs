@@ -1,69 +1,168 @@
-/**
- * Instantiates Orbital Salvage Yard and reads back its name, the defaults
- * its `state` and `output` start from, and the one `cf-iframe` its view
- * renders: the guest's document and bundle, and the resources it hands the
- * guest with the kind each one is bridged as.
- */
+/** Exercises the projections and gestures of Orbital Salvage Yard. */
 
-import { assert, dataFile, NAME, pattern, TESTS, UI } from "commonfabric";
-import {
-  findElement,
-  propValue,
-} from "../../tools/test-support/vnode-helpers.ts";
-import {
-  canonicalJson,
-  contextResource,
-} from "../../tools/test-support/iframe-pattern.ts";
-import { DEFAULT_INPUT, DEFAULT_OUTPUT, DEFAULT_STATE } from "./contract.ts";
-import IframeOrbitalSalvageYard from "./main.tsx";
+import { test } from "@commonfabric/pattern-language/test";
 
-const GUEST_HTML = dataFile("./guest.html");
-const GUEST_SCRIPT = dataFile("./guest.js");
+import App from "./main.tsx";
 
-export default pattern(() => {
-  const yard = IframeOrbitalSalvageYard({});
+/** Two editors share a scene while each controls their own view. */
+export const scene =
+  test("Orbital Salvage Yard synchronizes edits across principals", (t) => {
+    const a = t.owner("Ada");
+    const b = t.writer("Ben");
+    const r = t.reader("Reader");
+    const p = App({});
+    return [
+      a.sends(p.start, undefined),
+      b.sends(p.start, undefined),
+      r.sends(p.start, undefined).refused("policy"),
+      a.sees(p.modules, (rows) => rows.length === 4),
+      a.sends(
+        p.transform,
+        ({ read }) => ({
+          part: read(p.modules)[0],
+          x: 4,
+          y: 2,
+          z: 3,
+          turns: 0,
+          rotate: false,
+        }),
+      ),
+      b.sees(p.modules, (rows) => rows[0].x === 4),
+      b.sends(p.bookmark, { moduleId: "module-junction-nine", enabled: true }),
+      a.sees(p.bookmarks, []),
+      b.sees(p.bookmarks, [{ moduleId: "module-junction-nine" }]),
 
-  const assert_name = assert(() => yard[NAME] === "Orbital Salvage Yard");
-  const assert_state_starts_at_default = assert(() =>
-    canonicalJson(yard.state) === canonicalJson(DEFAULT_STATE)
-  );
-  const assert_output_starts_at_default = assert(() =>
-    canonicalJson(yard.output) === canonicalJson(DEFAULT_OUTPUT)
-  );
-  const assert_frame_loads_guest_document = assert(() =>
-    propValue(findElement(yard[UI], "cf-iframe"), "src") === GUEST_HTML
-  );
-  const assert_frame_runs_guest_bundle = assert(() =>
-    propValue(findElement(yard[UI], "cf-iframe"), "script") === GUEST_SCRIPT
-  );
-  const assert_context_names_three_resources = assert(() =>
-    Object.keys(
-      propValue(findElement(yard[UI], "cf-iframe"), "$context") ?? {},
-    ).sort().join(",") === "input,output,state"
-  );
-  const assert_context_input_holds_default = assert(() =>
-    canonicalJson(contextResource(yard[UI], "input")) ===
-      canonicalJson(DEFAULT_INPUT)
-  );
-  // Only the input is read-only; `state` and `output` are bridged as the
-  // ordinary writable cells they are.
-  const assert_resource_kinds = assert(() =>
-    canonicalJson(
-      propValue(findElement(yard[UI], "cf-iframe"), "resourceKinds"),
-    ) === canonicalJson({ input: "readonly" })
-  );
+      b.sends(
+        p.snap,
+        ({ read }) => ({
+          part: read(p.modules)[1],
+          claim: "bad",
+          connector: "east-lock",
+          target: "module-junction-nine",
+          lock: "east-lock",
+          turns: 0,
+        }),
+      ).refused("handler"),
+      b.sends(
+        p.snap,
+        ({ read }) => ({
+          part: read(p.modules)[1],
+          claim: "bad",
+          connector: "port-lock",
+          target: "module-junction-nine",
+          lock: "base-lock",
+          turns: 0,
+        }),
+      ).refused("handler"),
+      b.sends(
+        p.snap,
+        ({ read }) => ({
+          part: read(p.modules)[1],
+          claim: "join",
+          connector: "port-lock",
+          target: "module-junction-nine",
+          lock: "east-lock",
+          turns: 0,
+        }),
+      ),
+      a.sees(p.modules, (rows) => rows[1].claim === "join"),
+      a.sends(
+        p.transform,
+        ({ read }) => ({
+          part: read(p.modules)[1],
+          x: 6,
+          y: 1,
+          z: 2,
+          turns: 1,
+          rotate: true,
+        }),
+      ),
+      b.sees(p.modules, (rows) => rows[1].claim === "" && rows[1].turns === 1),
+      a.sends(p.add, {
+        newId: "relay",
+        label: "Relay",
+        kind: "relay",
+        x: 1,
+        y: 1,
+        z: 2,
+        turns: 0,
+        red: 0.2,
+        green: 0.5,
+        blue: 0.6,
+        claim: "",
+        target: "",
+        connector: "",
+        lock: "",
+      }),
+      r.sees(p.modules, (rows) => rows.length === 5),
+      a.sends(p.setTool, { tool: "inspect" }),
+      b.sees(p.tool, "move"),
+      a.sends(p.setAccent, { accent: "#aabbcc" }),
+      b.sees(p.accent, "#f4b860"),
+    ];
+  });
 
-  return {
-    [TESTS]: [
-      { assertion: assert_name },
-      { assertion: assert_state_starts_at_default },
-      { assertion: assert_output_starts_at_default },
-      { assertion: assert_frame_loads_guest_document },
-      { assertion: assert_frame_runs_guest_bundle },
-      { assertion: assert_context_names_three_resources },
-      { assertion: assert_context_input_holds_default },
-      { assertion: assert_resource_kinds },
-    ],
-    yard,
-  };
-});
+/** Every path that places a module uses whole quarter turns. */
+export const placement =
+  test("rejects blank module IDs and fractional rotations", (t) => {
+    const a = t.owner("Ada");
+    const p = App({});
+    return [
+      a.sends(p.start, undefined),
+      a.sends(p.add, {
+        newId: "",
+        label: "Relay",
+        kind: "relay",
+        x: 1,
+        y: 1,
+        z: 2,
+        turns: 0,
+        red: 0.2,
+        green: 0.5,
+        blue: 0.6,
+        claim: "",
+        target: "",
+        connector: "",
+        lock: "",
+      }).refused("handler"),
+      a.sends(p.add, {
+        newId: "relay",
+        label: "Relay",
+        kind: "relay",
+        x: 1,
+        y: 1,
+        z: 2,
+        turns: 0.5,
+        red: 0.2,
+        green: 0.5,
+        blue: 0.6,
+        claim: "",
+        target: "",
+        connector: "",
+        lock: "",
+      }).refused("handler"),
+      a.sends(p.bookmark, { moduleId: " ", enabled: true }).refused("handler"),
+      a.sends(p.transform, ({ read }) => ({
+        part: read(p.modules)[1],
+        x: 5,
+        y: 1.2,
+        z: 0,
+        turns: -0.5,
+        rotate: true,
+      })).refused("handler"),
+      a.sends(p.snap, ({ read }) => ({
+        part: read(p.modules)[1],
+        claim: "join",
+        connector: "port-lock",
+        target: "module-junction-nine",
+        lock: "east-lock",
+        turns: 1.5,
+      })).refused("handler"),
+      a.sees(
+        p.modules,
+        (rows) =>
+          rows.length === 4 && rows[1].turns === 0 && rows[1].claim === "",
+      ),
+      a.sees(p.bookmarks, []),
+    ];
+  });

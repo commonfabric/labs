@@ -3,7 +3,7 @@
 This is a companion to
 [Skills and MCP servers in the fabric](skills-and-mcp-bridges.md), called _the
 bridge plan_ below. It uses the bridge plan's terms and those of
-[What patterns and agents are made of, in the spec's terms](spec-surface-alignment.md),
+[What patterns and agents are made of, in the spec's terms](../history/plans/spec-surface-alignment.md),
 called _primitives_. Question numbers refer to the primitives appendix. Spec
 citations are to `commonfabric/specs` `cfc/` at `aab6afa4`.
 
@@ -99,14 +99,9 @@ fresh influence evidence from their own runs" (§15 `PromptSlotInfluence`), and
 "slot authority must not extend to derivatives" (§15 `PromptSlotBound`). No
 rule lowers a child because of a prompt role.
 
-Today's harness has none of the three. `evaluateToolPolicy`
-(`runtime/cf-harness/src/prompt-loop.ts`) admits a call on the run's binding
-alone and ignores what the model observed (H9 / CT-2175). The harness puts prompt
-caveats only on browser output. The lowering stands in for all of it:
-text nobody vouched for, in an instruction position, costs the run its
-authority. The harness already skips the lowering where someone did vouch. A
-skill the operator configured from `--skills-root` binds as `context`, which
-carries no authority either, and lowers nothing.
+Check each of these requirements against the [skills provider](../../runtime/core/harness/skills/)
+and the [loop's label checks](../../runtime/core/harness/loop/src/labels.rs)
+before granting a child authority over a reviewed skill.
 
 ## 2. What a review is
 
@@ -137,12 +132,10 @@ code" (§15), and its name does not say "skill".
 A person accepts a set with a §4.8.3 verifier delegation to the organization
 that keeps it, and each later snapshot of the set is then accepted while it is
 unexpired and unrevoked (§18.3.2). This is the trust
-closure (§4.8.9) that also trusts a connector, and `runtime/runner/src/cfc/trust.ts`
-already implements it as deployment config. A reviewed set is a list of such
+closure (§4.8.9) to verify against the connector policy. A reviewed set is a list of such
 statements, kept wherever connectors live: a default set, plus organizations a
 person adds. Adding one is a potentially dangerous action, and the UI treats it
-as one (question 3). The runtime checks no signatures, so in practice the
-organization's branch protection is the signing key.
+as one (question 3). Verify the review signature before accepting a statement.
 
 Revocation and expiry belong to the set, not to new fields on the entry.
 Revoking an entry is a new commit of the set that drops it or lists it in the
@@ -418,10 +411,10 @@ same for the parent run.
 
 | Step | Piece                                                                                          | Exists?                                                                                                                                           |
 | ---- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1    | Reviewed-set entries as trust statements, and a delegation for each accepted set               | Yes, as an operator file: `--reviewed-skills`, read by `runtime/cf-harness/src/skills/reviewed-skills.ts`, evaluated through `trust.ts`'s closure. Per-person acceptance is question 3. |
+| 1 | Reviewed-set entries as trust statements and a delegation for each accepted set | Check operator and per-person acceptance separately. |
 | 2    | A digest of the served bytes to match against                                                  | Yes: `acquire_skill`'s `valueDigest`, the external-ingest stamp, `run_skill_script`'s digest check, and a bundle digest over all of them. |
 | 3    | The lowering predicate consults the closure; the manifest records the evidence; uncovered files refused | Yes. The `childPromptSlotBinding` computation in `prompt-loop.ts`; the manifest's `reviewedSkill`.                          |
-| 4    | Sealed `run_skill_script`, classed `read`                                                      | Yes, where the run's engine built its own runsc runtime: `runtime/cf-harness/src/skills/sealed-script-sandbox.ts` and the tool's `effectClassOf`. It lets a lowered child run scripts under `enforce-explicit` only: under the default `enforce-strict`, even a `read` needs `direct-command`. No measured image digest. |
+| 4 | Sealed `run_skill_script`, classed `read` | Verify the sandbox and measured image digest before granting read-only execution. |
 | 5    | Source entry assigns prompt caveats to fetched text and script output, and mints the content-digest atom; then the concept-guarded rule clears the skill's material risk, and the boundary mints a `CaveatAssessment` at each decision | No (cleanup 4, top/1892). |
 | 6    | Per-call authority: `PromptSlotInfluence` on invocation records, argument labels, `IntentOnce` | No (H9 / CT-2175). This deletes the lowering.                                                                                                     |
 | 7    | Script descriptors, registry snapshots, `ToolDescriptorBound`, the sink check                  | No (cleanups 5 and 6).                                                                                                                            |
@@ -494,7 +487,7 @@ These are provisional until Berni reviews the package, like the bridge plan's.
 
 ## For Berni
 
-These go with the [primitives appendix](spec-surface-alignment.md#appendix-provisional-answers-for-berni-to-confirm)
+These go with the [primitives appendix](../history/plans/spec-surface-alignment.md#appendix-provisional-answers-for-berni-to-confirm)
 as one package. Each has a provisional answer to confirm or correct.
 
 1. **Authority per invocation.** _Provisional, a reading:_ `direct-command`

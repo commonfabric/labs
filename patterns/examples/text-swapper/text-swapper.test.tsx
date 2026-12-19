@@ -1,105 +1,101 @@
-/**
- * Test Pattern: Text Swapper
- *
- * Drives the swap button and the rename modal through the rendered view:
- * swapping exchanges the two labels, clicking a label opens the modal with
- * that label's text, Save writes the edited text back to that side, and
- * Cancel leaves it alone.
- *
- * Run: deno task cf test patterns/examples/text-swapper/text-swapper.test.tsx
- */
-import { action, assert, pattern, TESTS, UI, Writable } from "commonfabric";
-import {
-  clickButton,
-  findElement,
-  hasText,
-  propValue,
-} from "../../tools/test-support/vnode-helpers.ts";
+/** A second writer can change a label while the first writer edits it. */
+
+import { button, field, test } from "@commonfabric/pattern-language/test";
+
 import TextSwapper from "./main.tsx";
 
-const modalOpen = (root: unknown): unknown =>
-  propValue(findElement(root, "cf-modal"), "$open");
+/** Save restores a snapshot and Cancel keeps the concurrent edit. */
+export const labels =
+  test("swaps labels and edits either side independently", (t) => {
+    const owner = t.owner("Ada");
+    const writer = t.writer("Bert");
+    const app = TextSwapper({});
+    return [
+      owner.sees(app.leftText, "Hello"),
+      owner.sees(app.rightText, "World"),
+      owner.sees(app.modalOpen, false),
+      owner.sees(app.editValue, ""),
+      owner.lacks(button("Save")),
+      owner.presses(button("⇄ Swap")),
+      owner.sees(app.leftText, "World"),
+      owner.sees(app.rightText, "Hello"),
+      owner.presses(button("World")),
+      owner.sees(app.modalOpen, true),
+      owner.sees(app.editValue, "World"),
+      writer.sees(app.modalOpen, false),
+      writer.sees(app.editValue, ""),
+      writer.presses(button("World")),
+      writer.fills(field("Edit Left Text"), "Changed"),
+      writer.presses(button("Save")),
+      owner.sees(app.leftText, "Changed"),
+      owner.sees(app.editValue, "World"),
+      owner.presses(button("Save")),
+      owner.sees(app.leftText, "World"),
+      owner.sees(app.rightText, "Hello"),
+      owner.sees(app.modalOpen, false),
+      owner.sees(app.editValue, ""),
+      owner.lacks(field("Edit Left Text")),
+      owner.presses(button("Hello")),
+      owner.sees(app.modalOpen, true),
+      owner.sees(app.editValue, "Hello"),
+      writer.presses(button("Hello")),
+      writer.fills(field("Edit Right Text"), "Changed"),
+      writer.presses(button("Save")),
+      owner.sees(app.rightText, "Changed"),
+      owner.presses(button("Save")),
+      owner.sees(app.rightText, "Hello"),
+      owner.sees(app.leftText, "World"),
+      owner.sees(app.modalOpen, false),
+      owner.sees(app.editValue, ""),
+      owner.presses(button("Hello")),
+      writer.presses(button("Hello")),
+      writer.fills(field("Edit Right Text"), "Changed"),
+      writer.presses(button("Save")),
+      owner.presses(button("Cancel")),
+      owner.sees(app.rightText, "Changed"),
+      owner.sees(app.modalOpen, false),
+      owner.sees(app.editValue, ""),
+      owner.lacks(field("Edit Right Text")),
+    ];
+  });
 
-const editField = (root: unknown): unknown =>
-  propValue(findElement(root, "cf-input"), "$value");
-
-export default pattern(() => {
-  const leftText = Writable.of("Hello");
-  const rightText = Writable.of("World");
-  const swapper = TextSwapper({ leftText, rightText });
-
-  const assert_initial_labels = assert(() =>
-    swapper.leftText === "Hello" && swapper.rightText === "World"
-  );
-  const assert_modal_closed = assert(() =>
-    modalOpen(swapper[UI]) === false && editField(swapper[UI]) === ""
-  );
-
-  const action_swap = action(() => clickButton(swapper[UI], "⇄ Swap"));
-  const assert_swapped = assert(() =>
-    swapper.leftText === "World" && swapper.rightText === "Hello"
-  );
-
-  // Clicking the left label, which now reads "World", opens the modal with
-  // that text in the field and the header naming the left side.
-  const action_open_left = action(() => clickButton(swapper[UI], "World"));
-  const assert_editing_left = assert(() =>
-    modalOpen(swapper[UI]) === true &&
-    editField(swapper[UI]) === "World" &&
-    hasText(swapper[UI], "Edit Left Text")
-  );
-
-  // The label changes underneath the open modal; Save writes the field's
-  // text, so the left side goes back to what the modal was opened with.
-  const action_change_left = action(() => leftText.set("Changed"));
-  const action_save = action(() => clickButton(swapper[UI], "Save"));
-  const assert_saved_left = assert(() =>
-    swapper.leftText === "World" && swapper.rightText === "Hello" &&
-    modalOpen(swapper[UI]) === false && editField(swapper[UI]) === ""
-  );
-
-  const action_open_right = action(() => clickButton(swapper[UI], "Hello"));
-  const assert_editing_right = assert(() =>
-    modalOpen(swapper[UI]) === true &&
-    editField(swapper[UI]) === "Hello" &&
-    hasText(swapper[UI], "Edit Right Text")
-  );
-
-  const action_change_right = action(() => rightText.set("Changed"));
-  const assert_saved_right = assert(() =>
-    swapper.rightText === "Hello" && swapper.leftText === "World" &&
-    modalOpen(swapper[UI]) === false
-  );
-
-  // Cancel closes the modal without writing, so a change made while it was
-  // open survives.
-  const action_cancel = action(() => clickButton(swapper[UI], "Cancel"));
-  const assert_cancel_kept_change = assert(() =>
-    swapper.rightText === "Changed" && modalOpen(swapper[UI]) === false &&
-    editField(swapper[UI]) === ""
-  );
-
-  return {
-    [TESTS]: [
-      { assertion: assert_initial_labels },
-      { assertion: assert_modal_closed },
-      { action: action_swap },
-      { assertion: assert_swapped },
-      { action: action_open_left },
-      { assertion: assert_editing_left },
-      { action: action_change_left },
-      { action: action_save },
-      { assertion: assert_saved_left },
-      { action: action_open_right },
-      { assertion: assert_editing_right },
-      { action: action_change_right },
-      { action: action_save },
-      { assertion: assert_saved_right },
-      { action: action_open_right },
-      { action: action_change_right },
-      { action: action_cancel },
-      { assertion: assert_cancel_kept_change },
-    ],
-    swapper,
-  };
-});
+/** Empty labels remain editable, and a reader cannot change either side. */
+export const access =
+  test("saves empty strings and refuses reader edits", (t) => {
+    const owner = t.owner("Ada");
+    const writer = t.writer("Bert");
+    const reader = t.reader("Cam");
+    const app = TextSwapper({ leftText: "A", rightText: "B" });
+    return [
+      owner.sends(app.swap, {}),
+      reader.sees(app.leftText, "B"),
+      writer.sends(app.open, { left: true }),
+      writer.sends(app.edit, { value: "" }),
+      writer.sends(app.close, { save: true }),
+      reader.sees(app.leftText, ""),
+      writer.sends(app.open, { left: true }),
+      writer.sends(app.edit, { value: "New" }),
+      writer.sends(app.close, { save: false }),
+      reader.sees(app.leftText, ""),
+      owner.presses(button("Edit left label")),
+      owner.sees(app.editValue, ""),
+      owner.fills(field("Edit Left Text"), "A"),
+      owner.presses(button("Save")),
+      owner.sees(app.leftText, "A"),
+      owner.presses(button("Edit left label")),
+      owner.fills(field("Edit Left Text"), ""),
+      owner.presses(button("Save")),
+      owner.sees(app.leftText, ""),
+      owner.presses(button("A")),
+      owner.fills(field("Edit Right Text"), "Discard"),
+      owner.presses(button("Dismiss")),
+      owner.sees(app.modalOpen, false),
+      owner.sees(app.editValue, ""),
+      reader.sends(app.swap, {}).refused("policy"),
+      reader.sends(app.open, { left: false }).refused("policy"),
+      reader.sends(app.edit, { value: "Changed" }).refused("policy"),
+      reader.sends(app.close, { save: true }).refused("policy"),
+      owner.sees(app.leftText, ""),
+      owner.sees(app.rightText, "A"),
+    ];
+  });

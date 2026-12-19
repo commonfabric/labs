@@ -37,6 +37,7 @@ const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
  * unlisted binary fails visibly and earns a reviewed exemption here.
  */
 const BINARY_EXTENSIONS: readonly string[] = [
+  ".bin",
   ".db",
   ".db-shm",
   ".db-wal",
@@ -66,8 +67,8 @@ const BINARY_EXTENSIONS: readonly string[] = [
 const EXEMPT_PATHS: readonly string[] = [
   // A hashing fixture whose CRLF endings are the whole point of the fixture.
   "base/content-hash/test/fixture-frank.txt",
-  // A drawing, stored as tab-separated data.
-  "runtime/memory/memory.tldr",
+  // Tab-separated compiler agreement fixture; a tab separates its five columns.
+  "runtime/core/compiler/tests/fixtures/unresolved.tsv",
 ];
 
 /**
@@ -81,6 +82,7 @@ const EXEMPT_PATHS: readonly string[] = [
  */
 const EXEMPT_PREFIXES: readonly string[] = [
   "docs/history/",
+  "patterns-legacy/",
   "base/static/assets/types/",
 ];
 

@@ -32,10 +32,12 @@ import { ALL_PACKAGES, integrationRerun } from "./integration.ts";
 import { repositoryFiles } from "./repository-files.ts";
 import { CI_WORKFLOW, LABS_RECORDS } from "./test-records-config.ts";
 import { loadTopology } from "./test-topology.ts";
+import { compiledRowTest } from "./test-topology/compiled-row.ts";
 import { DENO_TEST_FILE } from "./test-topology/deno-task.ts";
 import {
   coverageMembers,
   EXCLUDED_FROM_COVERAGE_GATE,
+  FROZEN_CELL_PACKAGES,
 } from "./test-topology/unit.ts";
 import {
   getPackageName,
@@ -153,18 +155,35 @@ export const LABS_DIALS: ChosenDials = {
  */
 export async function candidateSurfaces(root: string): Promise<string[]> {
   return (await repositoryFiles(root)).filter((file) =>
-    DENO_TEST_FILE.test(file) ||
-    (file.endsWith(".sh") && path.dirname(file).endsWith("/integration"))
+    !compiledRowTest(file) && (
+      DENO_TEST_FILE.test(file) ||
+      (file.endsWith(".sh") && path.dirname(file).endsWith("/integration"))
+    )
   );
 }
 
 /**
- * Paths that look like tests and are not: fixtures a test drives, and
- * programs that only share a test's name. Each says why, and an entry that
- * stops applying fails the drift guard, so the list cannot go stale
- * unnoticed.
+ * Test-shaped files outside the lanes. The drift guard rejects an entry
+ * that matches no candidate or covers a test a suite claims.
  */
 const NOT_A_TEST_SURFACE: ReadonlyArray<{ path: string; reason: string }> = [
+  ...Array.from(FROZEN_CELL_PACKAGES, (member) => ({
+    path: `${member}/`,
+    reason: "tests of frozen workspace members kept for porting",
+  })),
+  {
+    path: "patterns-legacy/",
+    reason:
+      "read-only Cell pattern porting reference kept outside the workspace",
+  },
+  {
+    path: "runtime/core/cf/tests/fixtures/",
+    reason: "pattern test modules run by the native CLI tests",
+  },
+  {
+    path: "runtime/core/compiler/tests/fixtures/",
+    reason: "authored modules compiled by the native compiler tests",
+  },
   {
     path: "runtime/deno-web-test/test/broken-config-project/pass.test.ts",
     reason: "a project the harness runs to prove it reports a bad config",
@@ -203,26 +222,6 @@ const NOT_A_TEST_SURFACE: ReadonlyArray<{ path: string; reason: string }> = [
   {
     path: "runtime/deno-web-test/test/timeout-project/hang.test.ts",
     reason: "a project the harness runs to prove it reports a wedged test",
-  },
-  {
-    path: "runtime/cli/test/fixtures/",
-    reason: "pattern tests the CLI's own tests hand to `cf test`, to check " +
-      "what it reports for each",
-  },
-  {
-    path: "runtime/cli/integration/bulk-ops-demo.sh",
-    reason: "a tour of the bulk commands, quoted by the documentation the " +
-      "verb-session gate holds to it rather than run as a test",
-  },
-  {
-    path: "runtime/cli/integration/read-write-demo.sh",
-    reason: "a tour of the read and write commands, quoted by the " +
-      "documentation the verb-session gate holds to it",
-  },
-  {
-    path: "runtime/cli/integration/verb-session-demo.sh",
-    reason: "the walkthrough the verb-session gate holds the documentation " +
-      "to, read rather than run",
   },
 ];
 

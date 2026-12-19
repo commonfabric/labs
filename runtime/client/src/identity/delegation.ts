@@ -1,0 +1,555 @@
+/** Canonical signed statements shared with the Rust row identity library. */
+
+import { utf8Compare } from "@commonfabric/text/utf8";
+
+import {
+  type Bytes,
+  FrameReader,
+  FrameWriter,
+  MAX_FRAME_BYTES,
+} from "../protocol/binary.ts";
+import {
+  parseDid,
+  PRINCIPAL_SIGNATURE_LENGTH,
+  SigningKey,
+  verifyPrincipalSignature,
+} from "./principal.ts";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const delegationDomain = encoder.encode("cf-row/delegation\0");
+const scopeDomain = encoder.encode("cf-row/scope\0");
+const revocationDomain = encoder.encode("cf-row/revocation\0");
+const kinds = ["represents", "acts-for", "reads-for"] as const;
+const roles = ["sender", "reader", "writer", "owner"] as const;
+
+/** SPACE-10 order, from least to greatest authority. */
+export type Role = typeof roles[number];
+
+/** Finite sets are strictly increasing in byte order. */
+export type Covered<T> = "all" | readonly T[];
+
+/** Lineage and exported verb name. */
+export type Verb = readonly [Bytes, string];
+
+/** Conjunction of user DIDs. An empty conjunction admits public data only. */
+export type LabelBound = readonly string[];
+
+/** RULING-PENDING(IDENT-6) Upper bounds on a session or delegation. */
+export interface Scope {
+  /** Canonical space DIDs. */
+  spaces: Covered<string>;
+
+  /** Maximum role in each space. */
+  role: Role;
+
+  /** Permitted exports. */
+  verbs: Covered<Verb>;
+
+  /** Confidentiality ceiling, if present. */
+  reads?: LabelBound;
+
+  /** Permission to issue a child delegation. */
+  further: boolean;
+}
+
+/** Full scope of a control statement. */
+export const fullScope: Scope = Object.freeze({
+  spaces: "all",
+  role: "owner",
+  verbs: "all",
+  further: true,
+});
+
+/** RULING-PENDING(IDENT-5) Times are Unix milliseconds. */
+export interface Delegation {
+  /** Random 16-byte identifier. */
+  id: Bytes;
+
+  /** Principal granting authority. */
+  issuer: string;
+
+  /** Key receiving authority. */
+  delegate: string;
+
+  /** Position in the chain or a separate `reads-for` grant. */
+  kind: typeof kinds[number];
+
+  /** Restrictions inherited by successors. */
+  scope: Scope;
+
+  /** Inclusive start time. */
+  notBefore: bigint;
+
+  /** Exclusive end time, absent only for control statements. */
+  expires?: bigint;
+
+  /** Issuer's principal proof. */
+  signature: Bytes;
+}
+
+/** RULING-PENDING(IDENT-18) Permanent denial in the issuer's home. */
+export interface Revocation {
+  /** Principal whose delegation ends. */
+  issuer: string;
+
+  /** One delegation ID or the DID of a delegate. */
+  target: Bytes | string;
+
+  /** Proof by the issuer. */
+  signature: Bytes;
+}
+
+function requireValid(ok: boolean): asserts ok {
+  if (!ok) throw new TypeError("Invalid delegation or revocation");
+}
+
+function fixed(bytes: Bytes, size: number) {
+  requireValid(bytes instanceof Uint8Array && bytes.length === size);
+  return bytes;
+}
+
+function did(value: string) {
+  requireValid(parseDid(value) !== undefined);
+  return value;
+}
+
+/** Checks the statement domain before interpreting any field. */
+function reader(bytes: Bytes, domain: Bytes) {
+  const r = new FrameReader(bytes, "payload");
+  requireValid(domain.every((b) => b === r.u8()));
+  return r;
+}
+
+/** Compares raw lineage bytes first and UTF-8 export names second. */
+function compareVerb(a: Verb, b: Verb) {
+  for (let i = 0; i < 32; i++) {
+    if (a[0][i] !== b[0][i]) return a[0][i] - b[0][i];
+  }
+  return utf8Compare(a[1], b[1]);
+}
+
+/** Refuses duplicate entries and alternate orderings of the same set. */
+function sorted<T>(items: Covered<T>, compare: (a: T, b: T) => number) {
+  if (items === "all") return;
+  requireValid(Array.isArray(items));
+  for (let i = 1; i < items.length; i++) {
+    requireValid(compare(items[i - 1], items[i]) < 0);
+  }
+}
+
+/** Encodes exactly the scope fields understood by this client. */
+export function encodeScope(scope: Scope) {
+  requireValid(
+    Object.keys(scope).every((k) =>
+      ["spaces", "role", "verbs", "reads", "further"].includes(k)
+    ),
+  );
+  const w = new FrameWriter("payload");
+  w.bytes(scopeDomain);
+  const writeDid = (id: string) => w.bytes(encoder.encode(did(id)));
+  sorted(scope.spaces, utf8Compare);
+  w.bool(scope.spaces !== "all");
+  if (scope.spaces !== "all") w.list(scope.spaces, writeDid);
+  w.u8(roles.indexOf(scope.role));
+  sorted(scope.verbs, compareVerb);
+  w.bool(scope.verbs !== "all");
+  if (scope.verbs !== "all") {
+    w.list(scope.verbs, (verb) => {
+      requireValid(verb.length === 2);
+      const [lineage, name] = verb;
+      w.bytes(fixed(lineage, 32));
+      const bytes = encoder.encode(name);
+      requireValid(
+        bytes.length > 0 && bytes.length <= 65536 &&
+          decoder.decode(bytes) === name,
+      );
+      w.blob(bytes);
+    });
+  }
+  w.bool(scope.reads !== undefined);
+  if (scope.reads !== undefined) {
+    sorted(scope.reads, utf8Compare);
+    w.list(scope.reads, writeDid);
+  }
+  w.bool(scope.further);
+  return w.finish();
+}
+
+/** Reads a complete canonical scope, rejecting unknown parts. */
+export function decodeScope(bytes: Bytes): Scope {
+  const r = reader(bytes, scopeDomain);
+  const readDid = () => did(decoder.decode(r.bytes(57)));
+  const spaces = r.bool() ? r.list(readDid) : "all";
+  const role = roles[r.u8()];
+  const verbs = r.bool()
+    ? r.list<Verb>(() => [r.bytes(32), decoder.decode(r.blob())])
+    : "all";
+  const reads = r.bool() ? r.list(readDid) : undefined;
+  const further = r.bool();
+  r.end();
+  const scope: Scope = { spaces, role, verbs, reads, further };
+  encodeScope(scope);
+  return scope;
+}
+
+/** Checks inclusion by merging sorted lists. */
+function within<T>(
+  child: Covered<T>,
+  parent: Covered<T>,
+  compare: (a: T, b: T) => number,
+) {
+  if (parent === "all") return true;
+  if (child === "all") return false;
+  let i = 0;
+  return child.every((item) => {
+    while (i < parent.length && compare(parent[i], item) < 0) i++;
+    return i < parent.length && compare(parent[i], item) === 0;
+  });
+}
+
+/** RULING-PENDING(IDENT-7) Checks every dimension of two canonical scopes. */
+export function scopeWithin(child: Scope, parent: Scope) {
+  return roles.indexOf(child.role) <= roles.indexOf(parent.role) &&
+    (!child.further || parent.further) &&
+    within(child.spaces, parent.spaces, utf8Compare) &&
+    within(child.verbs, parent.verbs, compareVerb) &&
+    within(child.reads ?? "all", parent.reads ?? "all", utf8Compare);
+}
+
+/** A statement before the proof is attached. */
+type Unsigned = Omit<Delegation, "signature">;
+
+/** RULING-PENDING(IDENT-11) Checks the sole perpetual form. */
+export function isControl(link: Unsigned) {
+  const s = link.scope;
+  return link.kind === "represents" && link.expires === undefined &&
+    s.role === "owner" && s.further && s.spaces === "all" &&
+    s.verbs === "all" && s.reads === undefined;
+}
+
+/** Checks the kind, role and lifetime on both signing and decoding. */
+function validateDelegation(link: Unsigned) {
+  requireValid(kinds.includes(link.kind));
+  requireValid(link.kind !== "reads-for" || link.scope.role === "reader");
+  requireValid(
+    link.expires === undefined
+      ? isControl(link)
+      : link.expires > link.notBefore,
+  );
+}
+
+/** Returns the bytes covered by the issuer's signature. */
+export function delegationBytes(link: Unsigned) {
+  requireValid(
+    Object.keys(link).every((k) =>
+      [
+        "id",
+        "issuer",
+        "delegate",
+        "kind",
+        "scope",
+        "notBefore",
+        "expires",
+        "signature",
+      ].includes(k)
+    ),
+  );
+  validateDelegation(link);
+  const w = new FrameWriter("payload");
+  w.bytes(delegationDomain);
+  w.bytes(fixed(link.id, 16));
+  w.bytes(encoder.encode(did(link.issuer)));
+  w.bytes(encoder.encode(did(link.delegate)));
+  w.u8(kinds.indexOf(link.kind));
+  w.blob(encodeScope(link.scope));
+  w.u64(link.notBefore);
+  w.bool(link.expires !== undefined);
+  if (link.expires !== undefined) w.u64(link.expires);
+  const bytes = w.finish();
+  requireValid(bytes.length + PRINCIPAL_SIGNATURE_LENGTH <= MAX_FRAME_BYTES);
+  return bytes;
+}
+
+function signed(bytes: Bytes, proof: Bytes) {
+  const w = new FrameWriter("payload");
+  w.bytes(bytes);
+  w.bytes(fixed(proof, PRINCIPAL_SIGNATURE_LENGTH));
+  return w.finish();
+}
+
+/** Appends the fixed-width issuer proof. */
+export function encodeDelegation(link: Delegation) {
+  return signed(delegationBytes(link), link.signature);
+}
+
+/** Reads one complete signed statement without granting authority. */
+export function decodeDelegation(bytes: Bytes): Delegation {
+  const r = reader(bytes, delegationDomain);
+  const link: Delegation = {
+    id: r.bytes(16),
+    issuer: did(decoder.decode(r.bytes(57))),
+    delegate: did(decoder.decode(r.bytes(57))),
+    kind: kinds[r.u8()],
+    scope: decodeScope(r.blob()),
+    notBefore: r.u64(),
+    expires: r.bool() ? r.u64() : undefined,
+    signature: fixed(r.rest(), PRINCIPAL_SIGNATURE_LENGTH),
+  };
+  validateDelegation(link);
+  return link;
+}
+
+/**
+ * Issues a delegation without retaining the issuer's key.
+ * RULING-PENDING(IDENT-10) RULING-PENDING(IDENT-22)
+ */
+export function issueDelegation(
+  key: SigningKey,
+  fields: Omit<Unsigned, "issuer" | "id">,
+): Delegation {
+  const link = {
+    ...fields,
+    issuer: key.did,
+    id: crypto.getRandomValues(new Uint8Array(16)),
+  };
+  return { ...link, signature: key.sign(delegationBytes(link)) };
+}
+
+/**
+ * Issues and records a statement through the issuer's private home verb.
+ * RULING-PENDING(IDENT-19) Only public statement bytes cross this boundary.
+ */
+export async function issueRecordedDelegation(
+  key: SigningKey,
+  fields: Omit<Unsigned, "issuer" | "id">,
+  record: (statement: Bytes) => Promise<void>,
+): Promise<Delegation> {
+  const bytes = encodeDelegation(issueDelegation(key, fields));
+  await record(bytes.slice());
+  return decodeDelegation(bytes);
+}
+
+/**
+ * RULING-PENDING(IDENT-11) Creates a profile and retains only its statement.
+ * The controller supplies the private recording destination.
+ */
+export function createProfile(
+  controller: string,
+  notBefore: bigint,
+  record: (statement: Bytes) => Promise<void>,
+) {
+  return issueRecordedDelegation(new SigningKey(), {
+    delegate: controller,
+    kind: "represents",
+    scope: fullScope,
+    notBefore,
+  }, record);
+}
+
+/** RULING-PENDING(IDENT-8) Checks the signature and validity at use time. */
+export function verifyDelegation(link: Delegation, time: bigint) {
+  return link.notBefore <= time &&
+    (link.expires === undefined || time < link.expires) &&
+    verifyPrincipalSignature(
+      link.issuer,
+      delegationBytes(link),
+      link.signature,
+    );
+}
+
+/** Checks the expected profile and proof as well as the form. */
+export function verifyControl(link: Delegation, profile: string, time: bigint) {
+  return link.issuer === profile && isControl(link) &&
+    verifyDelegation(link, time);
+}
+
+/** Returns the canonical revocation payload for signing. */
+export function revocationBytes(statement: Omit<Revocation, "signature">) {
+  requireValid(
+    Object.keys(statement).every((k) =>
+      ["issuer", "target", "signature"].includes(k)
+    ),
+  );
+  const w = new FrameWriter("payload");
+  w.bytes(revocationDomain);
+  w.bytes(encoder.encode(did(statement.issuer)));
+  const target = statement.target;
+  w.bool(typeof target === "string");
+  w.bytes(
+    typeof target === "string"
+      ? encoder.encode(did(target))
+      : fixed(target, 16),
+  );
+  return w.finish();
+}
+
+/** Signs a revocation as the issuer or its live representative (IDENT-7). */
+export function signRevocation(
+  key: SigningKey,
+  issuer: string,
+  target: Revocation["target"],
+  chain: readonly Delegation[] = [],
+  time = BigInt(Date.now()),
+): Revocation {
+  const authority = verifyChain(chain, key.did, undefined, time, () => false);
+  requireValid(!authority.actsFor && authority.principal === issuer);
+  return {
+    issuer,
+    target,
+    signature: key.sign(revocationBytes({ issuer, target })),
+  };
+}
+
+/** Appends the revoker's proof. */
+export function encodeRevocation(statement: Revocation) {
+  return signed(revocationBytes(statement), statement.signature);
+}
+
+/** Reads one revocation without applying it. */
+export function decodeRevocation(bytes: Bytes): Revocation {
+  const r = reader(bytes, revocationDomain);
+  return {
+    issuer: did(decoder.decode(r.bytes(57))),
+    target: r.bool() ? did(decoder.decode(r.bytes(57))) : r.bytes(16),
+    signature: fixed(r.rest(), PRINCIPAL_SIGNATURE_LENGTH),
+  };
+}
+
+/** Matches an already admitted home-space record against a link. */
+export function revokes(record: Revocation, link: Delegation) {
+  return record.issuer === link.issuer &&
+    (typeof record.target === "string"
+      ? record.target === link.delegate
+      : record.target.toHex() === link.id.toHex());
+}
+
+/**
+ * Returns the actor and source of access or throws on any invalid link.
+ * RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-7) RULING-PENDING(IDENT-20)
+ */
+export function verifyChain(
+  links: readonly Delegation[],
+  signer: string,
+  stated: Scope | undefined,
+  time: bigint,
+  revoked: (link: Delegation) => boolean,
+) {
+  requireValid(links.length <= 4);
+  // RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-12)
+  const issuer = links[0]?.issuer ?? did(signer);
+  let principal = issuer;
+  let expected = issuer;
+  let actsFor = false;
+  let scope = fullScope;
+  let expires: bigint | undefined;
+  for (const [index, link] of links.entries()) {
+    requireValid(
+      link.kind !== "reads-for" && (index === 0 || !isControl(link)),
+    );
+    requireValid(
+      link.issuer === expected && scope.further &&
+        (expires === undefined ||
+          (link.expires !== undefined && link.expires <= expires)) &&
+        verifyDelegation(link, time) && scopeWithin(link.scope, scope) &&
+        !revoked(link),
+    );
+    // RULING-PENDING(IDENT-13)
+    if (link.kind === "acts-for") {
+      principal = link.delegate;
+      actsFor = true;
+    }
+    // RULING-PENDING(IDENT-14)
+    scope = link.scope;
+    expected = link.delegate;
+    expires = link.expires;
+  }
+  requireValid(expected === signer);
+  // RULING-PENDING(IDENT-17)
+  if (stated !== undefined) {
+    encodeScope(stated);
+    requireValid(scopeWithin(stated, scope));
+    scope = stated;
+  }
+  return {
+    issuer,
+    principal,
+    actsFor,
+    scope: decodeScope(encodeScope(scope)),
+    expires,
+  };
+}
+
+/** Additional access for reads only. Rows keep the person's label (IDENT-24). */
+export interface ReadAuthority {
+  /** Person whose own access the caller must check. */
+  readsForPrincipal: string;
+
+  /** Read limits shared by the session and the grant. */
+  scope: Scope;
+
+  /** Exclusive end of the shorter lifetime, in Unix milliseconds. */
+  expires: bigint;
+}
+
+/** Intersects canonical DID lists into an independent, ordered copy. */
+function intersect(a: Covered<string>, b: Covered<string>): Covered<string> {
+  if (a === "all") return b === "all" ? "all" : b.slice();
+  if (b === "all") return a.slice();
+  const allowed = new Set(b);
+  return a.filter((id) => allowed.has(id));
+}
+
+/**
+ * Verifies the single grant presented beside a live `verifyChain()` result.
+ * Throws if the grant is invalid or names another session principal.
+ */
+export function verifyReadsFor(
+  session: ReturnType<typeof verifyChain>,
+  grant: Delegation,
+  time: bigint,
+  revoked: (link: Delegation) => boolean,
+): ReadAuthority {
+  requireValid(
+    grant.kind === "reads-for" && grant.delegate === session.principal &&
+      grant.expires !== undefined &&
+      (session.expires === undefined || time < session.expires) &&
+      verifyDelegation(grant, time),
+  );
+  const reads = intersect(
+    session.scope.reads ?? "all",
+    grant.scope.reads ?? "all",
+  );
+  const authority: ReadAuthority = {
+    readsForPrincipal: grant.issuer,
+    scope: {
+      spaces: intersect(session.scope.spaces, grant.scope.spaces),
+      role: session.scope.role === "sender" ? "sender" : "reader",
+      verbs: [],
+      reads: reads === "all" ? undefined : reads,
+      further: false,
+    },
+    expires: session.expires !== undefined && session.expires < grant.expires
+      ? session.expires
+      : grant.expires,
+  };
+  requireValid(!revoked(grant));
+  return authority;
+}
+
+/** RULING-PENDING(IDENT-15) Checks the session and the signer's proof. */
+export function verifyRevocation(
+  record: Revocation,
+  chain: readonly Delegation[],
+  time: bigint,
+  revoked: (link: Delegation) => boolean,
+) {
+  const signer = chain.at(-1)?.delegate ?? record.issuer;
+  const authority = verifyChain(chain, signer, undefined, time, revoked);
+  return !authority.actsFor && authority.principal === record.issuer &&
+    verifyPrincipalSignature(
+      signer,
+      revocationBytes(record),
+      record.signature,
+    );
+}

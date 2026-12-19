@@ -1,0 +1,110 @@
+{
+  "disposition": {
+    "state": "ok"
+  },
+  "view": {
+    "text": [
+      {
+        "text": "Today's breads: "
+      },
+      {
+        "referent": 0
+      },
+      {
+        "text": " and rye. Your open order is "
+      },
+      {
+        "referent": 1
+      },
+      {
+        "text": "."
+      }
+    ],
+    "fields": {
+      "count": 2,
+      "first": null
+    },
+    "field_referents": [
+      {
+        "pointer": "/first",
+        "referent": 0
+      }
+    ],
+    "attachments": [
+      {
+        "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "media_type": "image/png",
+        "bytes": 48213
+      }
+    ]
+  },
+  "raw": {
+    "inline": {
+      "flavors": [
+        "flavor:sourdough",
+        "flavor:rye"
+      ]
+    }
+  },
+  "label": {
+    "confidentiality": [
+      [
+        {
+          "user": "did:key:z6MkAda"
+        }
+      ]
+    ],
+    "integrity": [
+      {
+        "authored_by": {
+          "sender": "did:key:z6MkAda"
+        }
+      }
+    ]
+  },
+  "referents": [
+    {
+      "identity": "flavor:sourdough",
+      "kind": "flavor",
+      "shape": "A bread."
+    },
+    {
+      "identity": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+      "kind": "order",
+      "space": "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV",
+      "label": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": [
+          {
+            "authored_by": {
+              "sender": "did:key:z6MkAda"
+            }
+          }
+        ]
+      },
+      "shape": "An order with two lines."
+    }
+  ],
+  "usage": {
+    "model": "example-small",
+    "tokens": {
+      "input": 310,
+      "output": 44
+    },
+    "estimate_gap": "unsupported-pricing"
+  },
+  "resources": [
+    {
+      "kind": "report",
+      "locator": "The file `flavors-2026-12-18.csv` in the endpoint's store.",
+      "retention": "Kept for 30 days.",
+      "removal": "Removed by `DELETE /reports/flavors-2026-12-18.csv`."
+    }
+  ]
+}

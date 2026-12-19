@@ -119,9 +119,23 @@ export class CFKeybind extends BaseElement {
     this.allowRepeat = false;
   }
 
+  /** Whether the shortcut belongs only to its enclosing row view. */
+  protected get scoped(): boolean {
+    return false;
+  }
+
   override connectedCallback(): void {
     super.connectedCallback();
-    if (this._router) {
+    if (this.scoped) {
+      const scope = this.parentElement;
+      if (!scope) return;
+      scope.addEventListener("keydown", this.#onKeyDown);
+      scope.addEventListener("keyup", this.#onKeyUp);
+      this.#dispose = () => {
+        scope.removeEventListener("keydown", this.#onKeyDown);
+        scope.removeEventListener("keyup", this.#onKeyUp);
+      };
+    } else if (this._router) {
       const spec = this.#toSpec();
       this.#dispose = this._router.register(spec, (e) => this.#emitMatch(e));
     } else {
@@ -172,6 +186,11 @@ export class CFKeybind extends BaseElement {
   }
 
   #matchesContext(e: KeyboardEvent): boolean {
+    if (this.scoped) {
+      return !e.defaultPrevented && !e.isComposing && !targetsTextEntry(e) &&
+        !e.composedPath().some((node) => node instanceof HTMLDialogElement) &&
+        !this.ownerDocument.querySelector("dialog:modal");
+    }
     if (!this.ignoreEditable) return true;
     return !targetsTextEntry(e);
   }
@@ -237,5 +256,13 @@ export class CFKeybind extends BaseElement {
       preventDefault: this.preventDefault,
       stopPropagation: this.stopPropagation,
     };
+  }
+}
+
+/** Listens for bubbling shortcuts within the parent of a compiled binding. */
+export class RowCFKeybind extends CFKeybind {
+  /** @inheritDoc */
+  protected override get scoped(): boolean {
+    return true;
   }
 }

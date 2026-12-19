@@ -1,0 +1,520 @@
+//! Trusted text history and the positions attached to stored fields.
+//! The string travels through the usual row, label and integrity machinery.
+
+use super::*;
+use commonfabric_core_ir::collaborative::{Edit, Error};
+use commonfabric_core_kernel::{Clearance, LabelDictionary};
+use std::collections::BTreeMap;
+
+pub type Address = (RowKey, FieldId);
+
+/// History after compaction starts at `floor`. Its labels are those of
+/// the field read that supplied this snapshot.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct TextState {
+    pub floor: u64,
+    pub edits: Vec<Edit>,
+    pub anchors: BTreeMap<(u32, Address, u32), TimedLabel>,
+}
+
+impl TextState {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.edits.capacity() * size_of::<Edit>()
+            + self.edits.iter().map(Edit::heap_bytes).sum::<usize>()
+            + self.anchors.len() * size_of::<((u32, Address, u32), TimedLabel)>()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.floor + self.edits.len() as u64
+    }
+
+    pub fn position(&self, version: u64, mut offset: u32) -> Result<u32, Error> {
+        let start = version.checked_sub(self.floor).ok_or(Error::Stale)?;
+        if version > self.version() {
+            return Err(Error::Future);
+        }
+        for edit in &self.edits[start as usize..] {
+            offset = edit.position(offset, false)?;
+        }
+        Ok(offset)
+    }
+}
+
+/// Metadata on a staged ordinary write. The transaction adopts it only
+/// after admitting the corresponding field write.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TextWrite {
+    Edit(Edit),
+    Clear,
+    Position { source: Address, version: u64 },
+    Created(Vec<(FieldId, Address, u64)>),
+}
+
+/// RULING-PENDING(LABEL-95) Call on room admission and before every
+/// delivery, with the current session clearance and effective field label.
+/// An expired grant or an unresolved class closes the gate.
+pub fn may_read_text(
+    labels: &mut LabelDictionary,
+    clearance: &Clearance,
+    field: &TimedLabel,
+) -> bool {
+    labels.can_access_id(clearance, field).unwrap_or(false)
+}
+
+/// Joins the selection's writer with the authenticated source field.
+pub fn offset_label(
+    labels: &mut LabelDictionary,
+    writer: &TimedLabel,
+    field: &TimedLabel,
+) -> Result<TimedLabel, PolicyError> {
+    labels.join_ids(writer, field)
+}
+
+fn record(datum: &Datum) -> Option<&PlanTable<u32, Datum>> {
+    match &*datum.value {
+        Value::Some(inner) => record(inner),
+        Value::Record(fields) => Some(fields),
+        _ => None,
+    }
+}
+
+fn update(datum: &mut Datum, slot: u32, n: u32) {
+    match std::rc::Rc::make_mut(&mut datum.value) {
+        Value::Some(inner) => update(inner, slot, n),
+        Value::Record(fields) => {
+            if let Some(offset) = fields.get_mut(&slot) {
+                offset.value = std::rc::Rc::new(numeric::number(n as f64));
+            }
+        }
+        _ => {}
+    }
+}
+
+impl World {
+    /// RULING-PENDING(LABEL-95) The relay supplies a session-scoped world
+    /// and the editor's verified input. Missing rows and labels fail closed.
+    pub fn may_receive_presence(
+        &self,
+        labels: &mut LabelDictionary,
+        clearance: &Clearance,
+        input: InputId,
+    ) -> bool {
+        let Some((key, field)) = self.inputs.get(&input) else {
+            return false;
+        };
+        let Some(row) = self.rows.get(key) else {
+            return false;
+        };
+        let Some(value) = row.fields.get(field) else {
+            return false;
+        };
+        let Some(declared) = self.field_labels.get(&(key.relation, *field)) else {
+            return false;
+        };
+        let Ok(membership) = crate::cfc::membership(self, key.relation, labels) else {
+            return false;
+        };
+        matches!(&*value.value, Value::Text(_))
+            && [&membership, &row.existence, declared, &value.label]
+                .into_iter()
+                .all(|label| may_read_text(labels, clearance, label))
+    }
+
+    /// Projects a member text export under the provider's read policy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn project_text(
+        &self,
+        labels: &mut LabelDictionary,
+        clearance: &Clearance,
+        plan: &crate::VerifiedPlan,
+        (key, field): Address,
+    ) -> Result<Datum, crate::Refusal> {
+        use crate::{Refusal, cfc};
+        let row = self.rows.get(&key).ok_or(Refusal::Missing)?;
+        let def = plan
+            .relations
+            .get(&key.relation)
+            .and_then(|r| r.fields.get(&field))
+            .ok_or(Refusal::Missing)?;
+        let mut value = cfc::project_field(
+            self,
+            (key.relation, field),
+            &def.ty,
+            row.fields.get(&field),
+            labels,
+        )?;
+        let membership = cfc::membership(self, key.relation, labels)?;
+        value.label = cfc::join(labels, &value.label, &membership)?;
+        value.label = cfc::join(labels, &value.label, &row.existence)?;
+        if !matches!(*value.value, Value::Text(_))
+            || cfc::readable(&value, clearance, labels) != Ok(true)
+        {
+            return Err(Refusal::Refused);
+        }
+        Ok(value)
+    }
+
+    /// Reattaches a partition-local selection to the current text, including
+    /// edits made while another session held the writer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn restore_position(
+        &mut self,
+        holder: Address,
+        source: &Address,
+        version: u64,
+    ) -> Result<(), crate::Refusal> {
+        let value = self
+            .rows
+            .get(&holder.0)
+            .and_then(|r| r.fields.get(&holder.1))
+            .ok_or(crate::Refusal::Missing)?
+            .clone();
+        let text = self.text.get(source).ok_or(crate::Refusal::Missing)?;
+        if !(text.floor..=text.version()).contains(&version) {
+            return Err(crate::Refusal::Refused);
+        }
+        self.bind(holder, source, version, &value);
+        Ok(())
+    }
+
+    fn unbind(&mut self, holder: &Address) {
+        if let Some(source) = self.positions.remove(holder)
+            && let Some(state) = self.text.get_mut(&source)
+        {
+            state.anchors.retain(|(_, key, _), _| key != holder);
+        }
+    }
+
+    fn bind(&mut self, holder: Address, source: &Address, version: u64, datum: &Datum) {
+        if let Some(fields) = record(datum) {
+            let state = self.text.entry(source.clone()).or_default();
+            for (&slot, value) in fields {
+                if let Value::Number(n) = &*value.value {
+                    let original = f64::from_bits(n.bits()) as u32;
+                    let Ok(offset) = state.position(version, original) else {
+                        continue;
+                    };
+                    if offset != original
+                        && let Some(value) = self
+                            .rows
+                            .get_mut(&holder.0)
+                            .and_then(|r| r.fields.get_mut(&holder.1))
+                    {
+                        update(value, slot, offset);
+                    }
+                    state
+                        .anchors
+                        .insert((offset, holder.clone(), slot), datum.label.clone());
+                }
+            }
+            self.positions.insert(holder, source.clone());
+        }
+    }
+
+    pub(super) fn apply_text(&mut self, entry: &Staged) {
+        match &entry.change {
+            Change::Create(key, row) => {
+                if let Some(TextWrite::Created(created)) = &entry.text {
+                    for (field, source, version) in created {
+                        self.bind((key.clone(), *field), source, *version, &row.fields[field]);
+                    }
+                }
+            }
+            Change::Set(key, field, value) => {
+                let address = (key.clone(), *field);
+                self.unbind(&address);
+                match &entry.text {
+                    Some(TextWrite::Position { source, version }) => {
+                        self.bind(address, source, *version, value)
+                    }
+                    Some(TextWrite::Edit(edit)) => {
+                        let state = self.text.entry(address).or_default();
+                        state.edits.push(edit.clone());
+                        let Some(first) = edit.changes().first() else {
+                            return;
+                        };
+                        let start = (first.from, (RowKey::start(RelationId(0)), FieldId(0)), 0);
+                        for ((old, holder, slot), label) in state.anchors.split_off(&start) {
+                            let n = edit.position(old, false).expect("validated anchor");
+                            if let Some(datum) = self
+                                .rows
+                                .get_mut(&holder.0)
+                                .and_then(|r| r.fields.get_mut(&holder.1))
+                            {
+                                update(datum, slot, n);
+                                state.anchors.insert((n, holder, slot), label);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Change::Remove(key) => {
+                let entries = self
+                    .positions
+                    .iter()
+                    .filter(|(h, s)| h.0 == *key || s.0 == *key)
+                    .map(|(h, s)| (h.clone(), s.clone()))
+                    .collect::<Vec<_>>();
+                for (holder, source) in entries {
+                    self.unbind(&holder);
+                    if source.0 == *key
+                        && let Some(row) = self.rows.get_mut(&holder.0)
+                    {
+                        row.fields.remove(&holder.1);
+                    }
+                }
+                let removed = self
+                    .text
+                    .keys()
+                    .filter(|(k, _)| k == key)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for addr in removed {
+                    self.text.remove(&addr);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod durable {
+    //! Adapts admitted executor writes and trusted SQLite snapshots. The host
+    //! resolves addresses across provider lineages and owns the label dictionary.
+    use super::*;
+    use commonfabric_core_store::{
+        binding::{Error, Result, Snapshot},
+        sequencer::{
+            EventOverlay, OverlayView,
+            text::{self, Anchor, Field},
+        },
+    };
+
+    /// Stages an admitted edit in place of a plain string upsert. For positions
+    /// call after staging the holding row. Discard the overlay on any failure.
+    pub fn stage(
+        view: &OverlayView<'_>,
+        overlay: &mut EventOverlay,
+        entry: &Staged,
+        mut resolve: impl FnMut(&Address) -> Result<Field>,
+        mut class: impl FnMut(&TimedLabel) -> Result<u32>,
+    ) -> Result<()> {
+        let Some(write) = &entry.text else {
+            return Ok(());
+        };
+        let invalid = Error::Format("Inconsistent text write");
+        if let (TextWrite::Edit(edit), Change::Set(row, column, datum)) = (write, &entry.change) {
+            let target = resolve(&(row.clone(), *column))?;
+            let Value::Text(next) = &*datum.value else {
+                return Err(invalid);
+            };
+            view.edit_text(overlay, target, None, edit.changes().to_vec())?
+                .map_err(|_| Error::Format("Invalid handler edit"))?;
+            let (_, updated) = overlay
+                .upserts
+                .last_mut()
+                .ok_or(Error::Format("Missing text write"))?;
+            if updated.fields.get(&target.field)
+                != Some(&commonfabric_core_store::schema::Value::text(next))
+            {
+                return Err(invalid);
+            }
+            overlay.set_text_label(target, class(&datum.label)?)?;
+            return Ok(());
+        }
+        if let (TextWrite::Clear, Change::Set(row, field, _)) = (write, &entry.change) {
+            overlay.clear_anchors(resolve(&(row.clone(), *field))?);
+            return Ok(());
+        }
+        let mut position =
+            |holder: Address, datum: &Datum, source: &Address, version: u64| -> Result<()> {
+                let field = resolve(source)?;
+                let holder = resolve(&holder)?;
+                overlay.clear_anchors(holder);
+                let writer_label = class(&datum.label)?;
+                let fields = record(datum).ok_or(Error::Format("Expected a stored position"))?;
+                for (&slot, value) in fields {
+                    let Value::Number(n) = &*value.value else {
+                        return Err(Error::Format("Expected a text offset"));
+                    };
+                    let offset = f64::from_bits(n.bits()) as u32;
+                    view.anchor_text(
+                        overlay,
+                        field,
+                        Some(version),
+                        Anchor {
+                            holder,
+                            slot,
+                            offset,
+                            right: false,
+                            writer_label,
+                            field_label: 0,
+                        },
+                    )?
+                    .map_err(|_| Error::Format("Invalid selection version or offset"))?;
+                }
+                Ok(())
+            };
+        match (write, &entry.change) {
+            (TextWrite::Position { source, version }, Change::Set(row, field, datum)) => {
+                position((row.clone(), *field), datum, source, *version)
+            }
+            (TextWrite::Created(created), Change::Create(row, data)) => {
+                for (field, source, version) in created {
+                    position(
+                        (row.clone(), *field),
+                        data.fields
+                            .get(field)
+                            .ok_or(Error::Format("Missing anchor field"))?,
+                        source,
+                        *version,
+                    )?;
+                }
+                Ok(())
+            }
+            _ => Err(invalid),
+        }
+    }
+
+    /// Restores the indexed positions after their holding rows have loaded.
+    /// Resolve classes in the snapshot's dictionary with their expiry bindings.
+    pub fn restore(
+        world: &mut World,
+        snapshot: &Snapshot<'_>,
+        field: Field,
+        labels: &mut LabelDictionary,
+        resolve: impl FnMut(Field) -> Result<Address>,
+        mut label: impl FnMut(u32) -> Result<TimedLabel>,
+    ) -> Result<()> {
+        restore_bound(world, snapshot, field, labels, resolve, |_, id, _| {
+            label(id)
+        })
+    }
+
+    /// Restores positions with a class resolver scoped to each stored field.
+    /// Expiry bindings can differ between two holders of the same class.
+    pub fn restore_bound(
+        world: &mut World,
+        snapshot: &Snapshot<'_>,
+        field: Field,
+        labels: &mut LabelDictionary,
+        mut resolve: impl FnMut(Field) -> Result<Address>,
+        mut label: impl FnMut(Field, u32, &mut LabelDictionary) -> Result<TimedLabel>,
+    ) -> Result<()> {
+        let source = resolve(field)?;
+        let floor = text::floor(snapshot, field)?;
+        let edits = text::since(snapshot, field, floor)?
+            .map_err(|_| Error::Format("Missing text history"))?;
+        let mut state = TextState {
+            floor,
+            edits: edits.into_iter().map(|k| k.edit).collect(),
+            ..Default::default()
+        };
+        for a in text::anchors(snapshot, field)? {
+            let holder = resolve(a.holder)?;
+            if !world.rows.contains_key(&holder.0) {
+                continue;
+            }
+            let writer = label(a.holder, a.writer_label, labels)?;
+            let field_label = label(field, a.field_label, labels)?;
+            let joined = offset_label(labels, &writer, &field_label)
+                .map_err(|_| Error::Format("Unresolved text label"))?;
+            if let Some(value) = world
+                .rows
+                .get_mut(&holder.0)
+                .and_then(|row| row.fields.get_mut(&holder.1))
+            {
+                update(value, a.slot, a.offset);
+                value.label = labels
+                    .join_ids(&value.label, &joined)
+                    .map_err(|_| Error::Format("Unresolved holder label"))?;
+            }
+            world.positions.insert(holder.clone(), source.clone());
+            state.anchors.insert((a.offset, holder, a.slot), joined);
+        }
+        world.text.insert(source, state);
+        Ok(())
+    }
+
+    /// Advances text metadata over predecessors whose ordinary rows are
+    /// already visible in this projection. Rebinds each position's label in
+    /// the receiving world's dictionary.
+    pub fn replay(world: &mut World, entry: &Staged) {
+        let mut bind = |holder: Address, source: &Address, version, value: &Datum| {
+            if !world.rows.contains_key(&source.0) {
+                return;
+            }
+            world.unbind(&holder);
+            let Some(stored) = world
+                .rows
+                .get_mut(&holder.0)
+                .and_then(|row| row.fields.get_mut(&holder.1))
+            else {
+                return;
+            };
+            if let Some(fields) = record(value) {
+                for (&slot, field) in fields {
+                    if let Value::Number(n) = &*field.value {
+                        update(stored, slot, f64::from_bits(n.bits()) as u32);
+                    }
+                }
+            }
+            let local = stored.clone();
+            world.bind(holder, source, version, &local);
+        };
+        match (&entry.change, &entry.text) {
+            (Change::Create(row, data), Some(TextWrite::Created(fields))) => {
+                for (field, source, version) in fields {
+                    bind((row.clone(), *field), source, *version, &data.fields[field]);
+                }
+            }
+            (Change::Set(row, field, value), Some(TextWrite::Position { source, version })) => {
+                bind((row.clone(), *field), source, *version, value);
+            }
+            (Change::Set(row, ..), _) if world.rows.contains_key(row) => world.apply_text(entry),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_kernel::{Atom, Label, MemoPosition, make_principal};
+
+    #[test]
+    fn presence_requires_text_clearance_and_offsets_also_require_writer_clearance() {
+        let mut labels = LabelDictionary::new();
+        let user = |name: &str| Atom::User(name.into());
+        let restrict = |name| Label {
+            confidentiality: vec![vec![user(name)]],
+            integrity: vec![],
+        };
+        let field = labels.intern(restrict("reader")).unwrap();
+        let writer = labels.intern(restrict("author")).unwrap();
+        let offset = offset_label(&mut labels, &writer, &field).unwrap();
+        for (facts, can_read, can_see_offset) in [
+            (vec![], false, false),
+            (vec![user("author")], false, false),
+            (vec![user("reader")], true, false),
+            (vec![user("reader"), user("author")], true, true),
+        ] {
+            let clearance =
+                Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+            assert_eq!(may_read_text(&mut labels, &clearance, &field), can_read);
+            assert_eq!(
+                may_read_text(&mut labels, &clearance, &offset),
+                can_see_offset
+            );
+        }
+        let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+        assert!(!may_read_text(
+            &mut LabelDictionary::new(),
+            &clearance,
+            &field
+        ));
+    }
+}

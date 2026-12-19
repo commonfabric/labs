@@ -1,69 +1,61 @@
-/**
- * Instantiates Firebreak Commons and reads back its name, the defaults
- * its `state` and `output` start from, and the one `cf-iframe` its view
- * renders: the guest's document and bundle, and the resources it hands the
- * guest with the kind each one is bridged as.
- */
+/** Exercises the projections and gestures of Firebreak Commons. */
 
-import { assert, dataFile, NAME, pattern, TESTS, UI } from "commonfabric";
-import {
-  findElement,
-  propValue,
-} from "../../tools/test-support/vnode-helpers.ts";
-import {
-  canonicalJson,
-  contextResource,
-} from "../../tools/test-support/iframe-pattern.ts";
-import { DEFAULT_INPUT, DEFAULT_OUTPUT, DEFAULT_STATE } from "./contract.ts";
-import IframeFirebreakCommons from "./main.tsx";
+import { test } from "@commonfabric/pattern-language/test";
 
-const GUEST_HTML = dataFile("./guest.html");
-const GUEST_SCRIPT = dataFile("./guest.js");
+import App from "./main.tsx";
 
-export default pattern(() => {
-  const commons = IframeFirebreakCommons({});
+/** Two editors share a scene while each controls their own view. */
+export const scene =
+  test("Firebreak Commons synchronizes edits across principals", (t) => {
+    const a = t.owner("Ada");
+    const b = t.writer("Ben");
+    const r = t.reader("Reader");
+    const p = App({});
+    return [
+      a.sees(p.actions, []),
+      a.sends(p.crew, { name: "West", color: "blue", tool: "water" }),
+      b.sees(p.name, "Commons crew"),
+      b.sends(p.act, { id: "x", turn: 1, type: "water", tileId: "tile-1-2" }),
+      a.sends(p.act, { id: "x", turn: 1, type: "water", tileId: "tile-1-2" }),
+      a.sends(p.act, { id: "y", turn: 1, type: "advance-turn", tileId: "" }),
+      r.sees(p.actions, [{ type: "water" }, { type: "advance-turn" }]),
+      r.sends(p.act, { id: "z", turn: 2, type: "water", tileId: "tile-1-2" })
+        .refused("policy"),
 
-  const assert_name = assert(() => commons[NAME] === "Firebreak Commons");
-  const assert_state_starts_at_default = assert(() =>
-    canonicalJson(commons.state) === canonicalJson(DEFAULT_STATE)
-  );
-  const assert_output_starts_at_default = assert(() =>
-    canonicalJson(commons.output) === canonicalJson(DEFAULT_OUTPUT)
-  );
-  const assert_frame_loads_guest_document = assert(() =>
-    propValue(findElement(commons[UI], "cf-iframe"), "src") === GUEST_HTML
-  );
-  const assert_frame_runs_guest_bundle = assert(() =>
-    propValue(findElement(commons[UI], "cf-iframe"), "script") === GUEST_SCRIPT
-  );
-  const assert_context_names_three_resources = assert(() =>
-    Object.keys(
-      propValue(findElement(commons[UI], "cf-iframe"), "$context") ?? {},
-    ).sort().join(",") === "input,output,state"
-  );
-  const assert_context_input_holds_default = assert(() =>
-    canonicalJson(contextResource(commons[UI], "input")) ===
-      canonicalJson(DEFAULT_INPUT)
-  );
-  // Only the input is read-only; `state` and `output` are bridged as the
-  // ordinary writable cells they are.
-  const assert_resource_kinds = assert(() =>
-    canonicalJson(
-      propValue(findElement(commons[UI], "cf-iframe"), "resourceKinds"),
-    ) === canonicalJson({ input: "readonly" })
-  );
+      a.sends(p.crew, { name: "West", color: "blue", tool: "bogus" }).refused(
+        "handler",
+      ),
+      a.sees(p.tool, "water"),
+      a.sees(p.color, "blue"),
+    ];
+  });
 
-  return {
-    [TESTS]: [
-      { assertion: assert_name },
-      { assertion: assert_state_starts_at_default },
-      { assertion: assert_output_starts_at_default },
-      { assertion: assert_frame_loads_guest_document },
-      { assertion: assert_frame_runs_guest_bundle },
-      { assertion: assert_context_names_three_resources },
-      { assertion: assert_context_input_holds_default },
-      { assertion: assert_resource_kinds },
-    ],
-    commons,
-  };
+/** The shared log accepts only turns and cells on the simulated board. */
+export const bounds = test("rejects invalid turns and tiles", (t) => {
+  const a = t.owner("Ada");
+  const p = App({});
+  return [
+    a.sends(p.act, { id: "x", turn: 0, type: "water", tileId: "tile-1-2" })
+      .refused("handler"),
+    a.sends(p.act, { id: "x", turn: 1.5, type: "water", tileId: "tile-1-2" })
+      .refused("handler"),
+    a.sends(p.act, { id: "x", turn: 13, type: "advance-turn", tileId: "" })
+      .refused("handler"),
+    a.sends(p.act, {
+      id: "x",
+      turn: 1,
+      type: "advance-turn",
+      tileId: "tile-0-0",
+    }).refused("handler"),
+    a.sends(p.act, { id: "x", turn: 1, type: "firebreak", tileId: "tile-9-0" })
+      .refused("handler"),
+    a.sends(p.act, { id: "x", turn: 1, type: "evacuate", tileId: "tile-0-7" })
+      .refused("handler"),
+    a.sends(p.act, { id: "x", turn: 1, type: "water", tileId: "1,2" }).refused(
+      "handler",
+    ),
+    a.sees(p.actions, []),
+    a.sends(p.act, { id: "x", turn: 12, type: "water", tileId: "tile-8-6" }),
+    a.sees(p.actions, [{ turn: 12, tileId: "tile-8-6" }]),
+  ];
 });

@@ -1,15 +1,8 @@
-#!/usr/bin/env -S deno run --unstable-lazy-dynamic-imports --allow-read --allow-write --allow-run --allow-env --allow-net
+#!/usr/bin/env -S deno run --allow-read --allow-write --allow-run --allow-env --allow-net
 
-/**
- * Integration test runner for the entire monorepo, whose usage
- * `deno task integration --help` prints.
- */
-
-import { walk } from "@std/fs/walk";
+/** Runs row browser suites against their own servers and records the results. */
 import * as path from "@std/path";
 import { packageDirNamed } from "./package-layout.ts";
-import ports from "@commonfabric/ports" with { type: "json" };
-import { CF_PERMISSION_FLAGS } from "../runtime/cli/lib/cf-permissions.ts";
 import {
   type Environment,
   FragmentWriter,
@@ -17,21 +10,16 @@ import {
   RECORDS_DIR_VARIABLE,
   recordsDir,
   resultsFiles,
-  ROOT_VARIABLE,
 } from "@commonfabric/test-support/records";
 import {
   pinShuffleSeed,
-  shuffledPaths,
   shuffleFlag,
 } from "@commonfabric/test-support/shuffle";
 import {
   finishRunRecording,
-  recordingChildEnv,
   type RunRecording,
   startRunRecording,
 } from "@commonfabric/ci/records-local";
-import { LABS_LOCAL } from "./local-recording.ts";
-import { serverExecutionCiLane } from "./server-execution-ci.ts";
 import {
   type FailedCommand,
   passed,
@@ -40,55 +28,13 @@ import {
   type TestResult,
   testResults,
 } from "@commonfabric/ci/test-summary";
-import {
-  matchesPatternFilter,
-  normalizePatternPath,
-  PATTERN_TREES,
-  patternRoot,
-} from "./pattern-files.ts";
+import { LABS_LOCAL } from "./local-recording.ts";
 
-// Packages with integration tests that need a running server by default.
-const DEFAULT_PACKAGES_WITH_SERVER = [
-  "runner",
-  "runtime-client",
-  "shell",
-  "patterns",
-  "cli",
-];
-
-// Opt-in suites that mirror CI jobs but rely on more platform-specific setup.
-const OPTIONAL_PACKAGES_WITH_SERVER = ["cli-fuse", "patterns-reload"];
-
-// Packages with integration tests that DON'T need a running server
-const PACKAGES_WITHOUT_SERVER = ["generated-patterns", "pattern-tests"];
-
-// Default `deno task integration` coverage.
-const DEFAULT_PACKAGES = [
-  ...DEFAULT_PACKAGES_WITH_SERVER,
-  ...PACKAGES_WITHOUT_SERVER,
-];
-
-const ALL_PACKAGES_WITH_SERVER = [
-  ...DEFAULT_PACKAGES_WITH_SERVER,
-  ...OPTIONAL_PACKAGES_WITH_SERVER,
-];
-
-// All valid integration targets, including opt-in platform-specific suites.
 export const ALL_PACKAGES = [
-  ...DEFAULT_PACKAGES,
-  ...OPTIONAL_PACKAGES_WITH_SERVER,
-];
-
-// Targets that run a script of their own, which takes no name filter.
-const UNFILTERED_PACKAGES = ["cli", "cli-fuse", "patterns-reload"];
-
-// Packages that need HEADLESS=1 for browser tests
-const HEADLESS_PACKAGES = [
   "shell",
-  "patterns",
-  "patterns-reload",
+  "client",
+  "pattern-tests",
 ];
-
 /**
  * Runs `cmd` to completion with this process's environment and `env` on top
  * of it, capturing what it prints unless `inheritStdio` hands it this
@@ -136,17 +82,11 @@ export interface IntegrationHost {
 
   run: typeof runCommand;
 
-  /** A number in `[0, 1)`, which a generated port offset is drawn from. */
-  random: () => number;
-
   /** Settles the seed this process and its children shuffle by. */
   pinShuffleSeed: () => number;
 
   startRecording: (env: Environment) => Promise<RunRecording>;
   finishRecording: (recording: RunRecording) => Promise<void>;
-  addSignalListener: (signal: Deno.Signal, handler: () => void) => void;
-  removeSignalListener: (signal: Deno.Signal, handler: () => void) => void;
-  exit: (code: number) => void;
 }
 
 /** The {@link IntegrationHost} that is this Deno process. */
@@ -154,13 +94,9 @@ const DENO_HOST: IntegrationHost = {
   cwd: Deno.cwd,
   env: Deno.env,
   run: runCommand,
-  random: Math.random,
   pinShuffleSeed,
   startRecording: (env) => startRunRecording(LABS_LOCAL, env),
   finishRecording: finishRunRecording,
-  addSignalListener: Deno.addSignalListener,
-  removeSignalListener: Deno.removeSignalListener,
-  exit: Deno.exit,
 };
 
 /** `host`'s environment, as the readers that take one as a function want it. */
@@ -168,345 +104,10 @@ function hostEnvironment(host: IntegrationHost): Environment {
   return (name) => host.env.get(name);
 }
 
-async function stopServers(
-  portOffset: number,
-  rootDir: string,
-  run: typeof runCommand,
-): Promise<void> {
-  console.log(`Stopping servers with PORT_OFFSET=${portOffset}...`);
-  await run(
-    ["bash", "scripts/stop-local-dev.sh", `--port-offset=${portOffset}`],
-    { cwd: rootDir, inheritStdio: true },
-  );
-}
-
-// start-local-dev.sh exits with this code when a requested port is already in
-// use. Other failures use different codes and are not worth retrying.
-const PORT_IN_USE_EXIT = 3;
-
-/** The bounds a generated port offset is drawn between, both included. */
-export const GENERATED_PORT_OFFSET_RANGE = { first: 100, last: 1000 };
-
-/**
- * Every port a run puts a server on for `offset`. The offset shifts all of them
- * together, so one offset stands for the whole set.
- */
-export function offsetPorts(offset: number): number[] {
-  return [
-    ports.toolshed + offset,
-    ports.shell + offset,
-    ports.inspector + offset,
-  ];
-}
-
-/**
- * The offsets a generated choice draws from: the whole range, less every offset
- * that would put a server on a port clients refuse to connect to. Such a server
- * binds and reports itself healthy while every browser navigation and every
- * server-to-server hop to it fails, so an offset that reaches one is dropped
- * rather than tried. The inspector port counts here even though only an
- * `--inspect` run binds it, so one generated offset serves both.
- */
-const USABLE_PORT_OFFSETS: number[] = (() => {
-  const blocked = new Set<number>(ports.blockedPorts);
-  const { first, last } = GENERATED_PORT_OFFSET_RANGE;
-  const usable: number[] = [];
-  for (let offset = first; offset <= last; offset++) {
-    if (!offsetPorts(offset).some((port) => blocked.has(port))) {
-      usable.push(offset);
-    }
-  }
-  return usable;
-})();
-
-/**
- * Picks the offset for a run that did not name one. `random` returns a number
- * in `[0, 1)`; pass a stand-in to enumerate what the choice can produce.
- */
-export function chooseGeneratedPortOffset(
-  random: () => number = Math.random,
-): number {
-  return USABLE_PORT_OFFSETS[
-    Math.floor(random() * USABLE_PORT_OFFSETS.length)
-  ];
-}
-
-// Starts the dev servers for the given offset. Returns the start-local-dev.sh
-// exit code: 0 on success, PORT_IN_USE_EXIT on a port collision, or another
-// non-zero code for any other startup failure.
-export async function startServers(
-  portOffset: number,
-  rootDir: string,
-  run: typeof runCommand,
-): Promise<number> {
-  console.log(`Starting servers with PORT_OFFSET=${portOffset}...`);
-  const result = await run(
-    ["bash", "scripts/start-local-dev.sh", `--port-offset=${portOffset}`],
-    { cwd: rootDir, inheritStdio: true },
-  );
-
-  if (!result.success) {
-    console.error("Failed to start servers");
-    return result.code;
-  }
-
-  // Successful completion of start-local-dev.sh is the readiness event: both
-  // servers have bound, passed their probes, and served the shell through the
-  // toolshed.
-  return 0;
-}
-
-/**
- * Resolve the cf binary: CF_BINARY env var, or fall back to running
- * the CLI entrypoint via deno.
- */
-function getCfCommand(rootDir: string, env: Environment): string[] {
-  const cfBinary = env("CF_BINARY");
-  if (cfBinary) {
-    return [cfBinary];
-  }
-  return [
-    "deno",
-    "run",
-    ...CF_PERMISSION_FLAGS,
-    path.join(rootDir, "runtime/cli/mod.ts"),
-  ];
-}
-
-/**
- * Finds all `.test.tsx` pattern tests that match the given filter (if any).
- */
-async function findPatternTests(
-  rootDir: string,
-  filter?: string,
-  only?: readonly string[],
-): Promise<string[]> {
-  // An explicit list names the files outright, which is what the topology
-  // hands over when a lane was asked for part of this suite. A name
-  // filter cannot express a set of unrelated files, and a list of them is
-  // exactly what selection produces.
-  if (only !== undefined) return selectPatternTestFiles(only);
-  const testFiles: string[] = [];
-  for (const tree of PATTERN_TREES) {
-    for await (
-      const entry of walk(path.join(rootDir, tree.directory), {
-        includeDirs: false,
-        exts: [".test.tsx"],
-      })
-    ) {
-      const relative = normalizePatternPath(path.relative(rootDir, entry.path));
-      if (!filter || matchesPatternFilter(relative, filter)) {
-        testFiles.push(relative);
-      }
-    }
-  }
-  return selectPatternTestFiles(testFiles);
-}
-
-/** The pattern test paths `files` names, slash-separated and sorted. */
-export function selectPatternTestFiles(files: readonly string[]): string[] {
-  return files.map((file) => file.replaceAll("\\", "/")).toSorted();
-}
-
-/**
- * Runs `cf test` with `flags` over `files`, which share one program root,
- * from `rootDir`. The orchestrator records pattern tests itself, so the
- * child records nothing, and pattern tests run the OFF arm of the
- * server-execution posture in every lane, whatever the lane's own. A child
- * that cannot even spawn comes back as a failure, so whatever runs the
- * files after it still runs.
- */
-async function runCfTest(
-  cfCmd: string[],
-  rootDir: string,
-  flags: readonly string[],
-  files: readonly string[],
-  run: typeof runCommand,
-): Promise<Awaited<ReturnType<typeof runCommand>>> {
-  try {
-    return await run(
-      [
-        ...cfCmd,
-        "test",
-        ...flags,
-        "--root",
-        path.join(rootDir, patternRoot(files[0])),
-        ...files,
-      ],
-      {
-        cwd: rootDir,
-        env: {
-          CF_TEST_RECORDS_DIR: "",
-          EXPERIMENTAL_SERVER_EXECUTION: "false",
-        },
-      },
-    );
-  } catch (error) {
-    return { success: false, code: 127, stderr: String(error) };
-  }
-}
-
-/** How many `cf test --compile-only` processes the precompile runs at once. */
-const PRECOMPILE_PROCESSES = 5;
-
-/**
- * Compiles every file's program into the compile byte cache through
- * `cf test --compile-only`, ahead of the test runs. The files are sorted by
- * path and cut into runs of neighbors, one process each, `concurrency` of
- * them at a time: files that sit together share most of their modules, so
- * each such run compiles those once, and the runs overlap only where a
- * directory straddles a cut. A run is sized from the list as a whole, about
- * a `concurrency`th of it, so the count of processes stays near
- * `concurrency` however the files divide among program roots; a run never
- * straddles a root, since each process is handed one. A file that fails to
- * compile is reported by its own run, with the error; this pass says only
- * how many did, and how long it took.
- */
-export async function precompilePatternTests(
-  cfCmd: string[],
-  rootDir: string,
-  testFiles: readonly string[],
-  concurrency: number,
-  run: typeof runCommand,
-): Promise<void> {
-  const filesByRoot = Map.groupBy(testFiles, (file) => patternRoot(file));
-  const groups: string[][] = [];
-  const perGroup = Math.ceil(testFiles.length / concurrency);
-  for (const files of filesByRoot.values()) {
-    files.sort();
-    for (let start = 0; start < files.length; start += perGroup) {
-      groups.push(files.slice(start, start + perGroup));
-    }
-  }
-  console.log(
-    `Precompiling ${testFiles.length} pattern test(s) in ${groups.length} group(s), ${concurrency} at a time...`,
-  );
-  const startMs = performance.now();
-  let failed = 0;
-  let nextIndex = 0;
-  const compileNext = async (): Promise<void> => {
-    while (nextIndex < groups.length) {
-      const files = groups[nextIndex++];
-      // A group that fails has its files compiled by their own runs.
-      const result = await runCfTest(
-        cfCmd,
-        rootDir,
-        ["--compile-only"],
-        files,
-        run,
-      );
-      if (!result.success) {
-        failed++;
-        console.log(
-          `Precompile of ${files.length} file(s) from ${
-            files[0]
-          } exited ${result.code}:`,
-        );
-        for (const text of [result.stdout, result.stderr]) {
-          for (const line of (text ?? "").trimEnd().split("\n")) {
-            if (line) console.log(`   ${line}`);
-          }
-        }
-      }
-    }
-  };
-  await Promise.all(
-    Array.from({ length: concurrency }, () => compileNext()),
-  );
-  const seconds = ((performance.now() - startMs) / 1000).toFixed(1);
-  console.log(
-    failed === 0
-      ? `Precompiled ${testFiles.length} pattern test(s) in ${seconds}s`
-      : `Precompile finished in ${seconds}s; ${failed} group(s) had a failure, each reported by the file's own run`,
-  );
-}
-
-/**
- * Find and run all .test.tsx pattern tests via `cf test`, and return each
- * file's result. A failing file's output is printed, and is the message its
- * result carries.
- *
- * The files run one at a time, in the order the shuffle seed puts them
- * in, so the time each records is the time it takes with the runner to
- * itself, which is what test selection charges a lane that holds it.
- */
-async function runPatternTests(
-  { rootDir, filter, only, seed, host }: PackageRun,
-): Promise<TestResult[]> {
-  const env = hostEnvironment(host);
-  const cfCmd = getCfCommand(rootDir, env);
-  const testFiles = await findPatternTests(rootDir, filter, only);
-
-  if (testFiles.length === 0) {
-    console.log("No pattern test files found.");
-    return [];
-  }
-
-  console.log(`Found ${testFiles.length} pattern test(s)`);
-
-  // With a cache file to fill, every file's program is compiled before any
-  // test runs, several processes at a time, since compiling is all they do.
-  // Each `cf test` child then seeds from that file as it starts, so the time
-  // recorded for a file is its own steps' and not its compile's.
-  if (env("CF_COMPILE_CACHE_FILE")) {
-    await precompilePatternTests(
-      cfCmd,
-      rootDir,
-      testFiles,
-      PRECOMPILE_PROCESSES,
-      host.run,
-    );
-  }
-  const results: TestResult[] = [];
-
-  // The orchestrator is the one producer of pattern-kind records for this
-  // run: it appends a record per file from its own wall clock, and it
-  // clears the records variable in each cf child so the in-runner hook does
-  // not record the same files a second time.
-  const recordsFragment = FragmentWriter.openForRun(env);
-
-  for (const testFile of shuffledPaths(testFiles, seed)) {
-    const startMs = performance.now();
-    const result = await runCfTest(cfCmd, rootDir, [], [testFile], host.run);
-    const durationMs = performance.now() - startMs;
-    const record = {
-      line: "record" as const,
-      test: { k: "pattern", s: "patterns", n: testFile },
-      outcome: result.success ? "pass" as const : "fail" as const,
-      durationMs: Math.round(durationMs),
-    };
-    recordsFragment?.append(record);
-
-    const seconds = (durationMs / 1000).toFixed(1);
-    if (result.success) {
-      console.log(`✅ ${testFile} (${seconds}s)`);
-      results.push({ record });
-      continue;
-    }
-    console.log(`❌ ${testFile} (${seconds}s)`);
-    const output = [result.stdout, result.stderr].filter(Boolean)
-      .join("\n");
-    for (const line of output.trimEnd().split("\n")) {
-      console.log(`   ${line}`);
-    }
-    results.push({
-      record: { ...record, file: testFile },
-      message: output,
-      rerun: integrationRerun("pattern-tests", testFile),
-    });
-  }
-  recordsFragment?.close();
-  return results;
-}
-
-/**
- * The directory, relative to a package root, that holds its integration test
- * files. Most packages keep them directly in `integration/`. The
- * generated-patterns package keeps them in `integration/patterns/`, matching
- * the glob its own `integration` task runs.
- */
+/** Browser tests in the shell live alongside its other row tests. */
 export function integrationTestDir(pkg: string): string {
-  return pkg === "generated-patterns" ? "integration/patterns" : "integration";
+  if (pkg === "shell") return "test";
+  return "integration";
 }
 
 /**
@@ -563,20 +164,17 @@ export async function findIntegrationTestFiles(
  * The files run in the order `seed` shuffles them into.
  */
 export function filteredTestCommand(
-  pkg: string,
   relDir: string,
   testFiles: string[],
   seed: number,
 ): string[] {
   const args = ["deno", "test", "--no-check", "-A", shuffleFlag(seed)];
 
-  if (pkg === "patterns") {
-    args.push("--v8-flags=--max-old-space-size=4096", "--trace-leaks");
-  } else if (pkg === "generated-patterns") {
-    args.push("--trace-leaks", "--parallel");
+  for (const name of testFiles) {
+    args.push(`./${relDir}/${name}`);
   }
 
-  return [...args, ...testFiles.map((name) => `./${relDir}/${name}`)];
+  return args;
 }
 
 /**
@@ -611,7 +209,7 @@ export async function runFilteredIntegration(
     return { success: false, code: 1 };
   }
 
-  const command = filteredTestCommand(pkg, relDir, testFiles, seed);
+  const command = filteredTestCommand(relDir, testFiles, seed);
   return await run(command, {
     cwd: packageDir,
     env,
@@ -628,37 +226,21 @@ export interface PackageOutcome {
   tests: TestResult[];
 }
 
-/**
- * A command that runs an integration test of `pkg` again: the run of the
- * test file holding it, or of the whole package where the file is not
- * known or the package takes no name. A pattern test is its file, named by
- * its whole path. A test recorded under the variant of the server-execution
- * posture that is not the default is run again in that posture.
- */
+/** Reproduces a file or a package with the local runner. */
 export function integrationRerun(
   pkg: string,
   file?: string,
-  variant?: string,
+  _variant?: string,
 ): string {
-  const opposite = serverExecutionCiLane("opposite");
-  const command = variant === opposite.recordVariant
-    ? `EXPERIMENTAL_SERVER_EXECUTION=${opposite.experimentalValue} ` +
-      "deno task integration"
-    : "deno task integration";
-  if (file === undefined || UNFILTERED_PACKAGES.includes(pkg)) {
-    return `${command} ${pkg}`;
-  }
+  const command = `deno task integration ${pkg}`;
+  if (file === undefined) return command;
   const name = pkg === "pattern-tests"
     ? file
     : path.basename(file).replace(/\.test\.ts$/, "");
-  return `${command} ${pkg} ${shellQuote(name)}`;
+  return `${command} ${shellQuote(name)}`;
 }
-
 /** What a package's integration tests run against, and how they are chosen. */
 export interface PackageRun {
-  /** The toolshed a package that needs a server reaches. */
-  apiUrl: string;
-
   rootDir: string;
 
   /**
@@ -682,82 +264,46 @@ export interface PackageRun {
 
   /** The name filter the run was given, if any. */
   filter?: string;
-
-  /** The pattern tests named after `--`, in place of the name filter. */
-  only?: readonly string[];
 }
 
-/**
- * Runs one package's integration tests, and returns what they came to.
- */
+/** Runs one suite, collecting reports emitted by its command. */
 export async function runPackageIntegration(
   pkg: string,
   run: PackageRun,
 ): Promise<PackageOutcome> {
-  const { apiUrl, rootDir, host } = run;
-  console.log(`\n${"=".repeat(60)}`);
-  console.log(`Running integration tests for: ${pkg}`);
-  console.log(`${"=".repeat(60)}`);
+  const { rootDir, host } = run;
   if (pkg === "pattern-tests") {
-    // A selection that names no file ran nothing, which is not a pass.
-    const tests = await runPatternTests(run);
-    const success = tests.length > 0 &&
-      tests.every(({ record }) => record.outcome !== "fail");
-    return { success, code: success ? 0 : 1, tests };
+    const target = run.filter ?? "patterns/";
+    if (
+      !path.resolve(rootDir, target).startsWith(
+        path.join(rootDir, "patterns") + path.SEPARATOR,
+      ) &&
+      path.resolve(rootDir, target) !== path.join(rootDir, "patterns")
+    ) {
+      throw new Error("Expected a source under patterns/");
+    }
+    const { success, code } = await host.run([
+      "bin/cf",
+      "test",
+      target,
+      "--seed",
+      String(run.seed),
+    ], { cwd: rootDir, inheritStdio: true });
+    return { success, code, tests: [] };
   }
-
-  const packageDirName = pkg === "cli-fuse"
-    ? "cli"
-    : pkg === "patterns-reload"
-    ? "patterns"
-    : pkg;
-  const packageDir = path.join(
-    rootDir,
-    packageDirNamed(rootDir, packageDirName),
-  );
-
-  const env: Record<string, string> = {
-    LOG_LEVEL: "warn",
-    ...(PACKAGES_WITHOUT_SERVER.includes(pkg)
-      ? { EXPERIMENTAL_SERVER_EXECUTION: "false" }
-      : {}),
-  };
-
-  // The package's tests write their results into the run's spool, where the
-  // run's owner reads them, or where the run has none into its scratch
-  // directory, naming each test file relative to this checkout. The summary
-  // reads the results files that were not there before.
+  const packageDir = path.join(rootDir, packageDirNamed(rootDir, pkg));
+  const env: Record<string, string> = { LOG_LEVEL: "warn" };
   const spool = recordsDir(hostEnvironment(host)) ?? run.scratch;
   const earlier = new Set(await resultsFiles(spool));
   env[RECORDS_DIR_VARIABLE] = spool;
-  env[ROOT_VARIABLE] = Deno.realPathSync(rootDir);
-
-  // Add API_URL for packages that need it
-  if (ALL_PACKAGES_WITH_SERVER.includes(pkg)) {
-    env.API_URL = apiUrl;
-  }
-
-  // A package that runs against servers takes the server-execution posture
-  // from this environment, and its records in the posture that is not the
-  // default carry that posture's variant, which its tests and producers mark
-  // what they write with. The variable is empty where there is none.
-  const opposite = serverExecutionCiLane("opposite");
-  const variant = ALL_PACKAGES_WITH_SERVER.includes(pkg) &&
-      host.env.get("EXPERIMENTAL_SERVER_EXECUTION") ===
-        opposite.experimentalValue
-    ? opposite.recordVariant
-    : undefined;
-  env.CF_TEST_RECORDS_VARIANT = variant ?? "";
-
-  // A browser test package runs headless unless the environment says
-  // otherwise, and takes `PIPE_CONSOLE` where it is set.
-  if (HEADLESS_PACKAGES.includes(pkg)) {
-    env.HEADLESS = host.env.get("HEADLESS") ?? "1";
-    const pipeConsole = host.env.get("PIPE_CONSOLE");
-    if (pipeConsole) env.PIPE_CONSOLE = pipeConsole;
-  }
-
-  const result = await runPackageCommand(pkg, packageDir, env, run);
+  const result = await runFilteredIntegration(
+    pkg,
+    packageDir,
+    env,
+    run.filter ?? "",
+    run.seed,
+    host.run,
+  );
   if (result.success) {
     console.log(`✅ ${pkg} integration tests passed`);
   } else {
@@ -768,7 +314,7 @@ export async function runPackageIntegration(
   const report = await readResults(spool, {
     place: (_file, variant) => ({
       kind: "integration",
-      scope: packageDirName,
+      scope: pkg,
       ...(variant === undefined ? {} : { variant }),
     }),
     ignoring: earlier,
@@ -776,136 +322,20 @@ export async function runPackageIntegration(
   for (const warning of report.warnings) {
     console.warn(`test records: ${warning}`);
   }
-  const fragment = run.records === true
-    ? FragmentWriter.openForRun(hostEnvironment(host))
-    : undefined;
-  if (fragment !== undefined) {
-    for (const record of report.records) fragment.append(record);
-    fragment.close();
-    // Recorded here, under the scope only this run knows, the results are
-    // not the spool's to record again when it ships.
-    for (const name of await resultsFiles(spool)) {
-      if (!earlier.has(name)) await Deno.remove(path.join(spool, name));
-    }
+  if (run.records === true) {
+    const fragment = FragmentWriter.openForRun(hostEnvironment(host));
+    for (const record of report.records) fragment?.append(record);
+    fragment?.close();
   }
   const tests = testResults(
     report.records,
     report.failures,
-    (record) => integrationRerun(pkg, record.file, record.test.v),
+    (record) => integrationRerun(pkg, record.file),
   );
   return { success: result.success, code: result.code, tests };
 }
 
-/** Runs the command that runs `pkg`'s integration tests in `packageDir`. */
-async function runPackageCommand(
-  pkg: string,
-  packageDir: string,
-  env: Record<string, string>,
-  run: PackageRun,
-): Promise<{ success: boolean; code: number }> {
-  const { filter, host } = run;
-  if (pkg === "cli" || pkg === "cli-fuse") {
-    env.CF_CLI_INTEGRATION_USE_LOCAL = "1";
-  }
-  if (pkg === "cli-fuse") {
-    // Mirror the dedicated GitHub Actions FUSE suite, but keep it opt-in
-    // locally because it depends on platform-specific FUSE setup.
-    env.FUSE_DEEP_ENTITY_PROBE = host.env.get("FUSE_DEEP_ENTITY_PROBE") ?? "0";
-  }
-  if (filter && !UNFILTERED_PACKAGES.includes(pkg)) {
-    return await runFilteredIntegration(
-      pkg,
-      packageDir,
-      env,
-      filter,
-      run.seed,
-      host.run,
-    );
-  }
-  const command = pkg === "cli"
-    ? ["bash", "./integration/integration.sh"]
-    : pkg === "cli-fuse"
-    ? ["bash", "./integration/fuse-exec.sh"]
-    : [
-      "deno",
-      "task",
-      pkg === "patterns-reload" ? "integration:reload" : "integration",
-    ];
-  return await host.run(command, { cwd: packageDir, env, inheritStdio: true });
-}
-
-function printUsage(): void {
-  console.log(`
-Integration Test Runner
-=======================
-
-Usage:
-  deno task integration [options] [package] [filter]
-  deno task integration [options] pattern-tests -- <path>...
-
-Options:
-  --port-offset=N   Use port offset N (100-1000). Servers are left running
-                    after tests complete. If not set, picks a random offset
-                    and cleans up servers after tests.
-  --help, -h        Show this help message.
-
-Arguments:
-  package   Optional. Run tests for a specific package only.
-            Available: ${ALL_PACKAGES.join(", ")}
-  filter    Optional. Filter test files by name pattern.
-            Only works with deno test packages (not cli or cli-fuse).
-  path      The pattern tests to run, after --, in place of the name
-            filter. This is how a continuous-integration lane asks for
-            the part of the suite it was given.
-
-Examples:
-  deno task integration                       # Run all, auto-cleanup
-  deno task integration cli                   # Run only cli tests
-  deno task integration cli-fuse              # Run the opt-in CLI FUSE suite
-  deno task integration patterns counter      # Filter by test name
-  deno task integration patterns-reload       # Run opt-in pattern reload tests
-  deno task integration pattern-tests         # Run .test.tsx pattern unit tests
-  deno task integration --port-offset=500     # Use specific port offset
-  deno task integration --port-offset=500 cli # Combine options
-
-Notes:
-  The default run omits platform-specific suites such as cli-fuse.
-  Use them explicitly when your machine is set up similarly to CI.
-
-Environment:
-  PORT_OFFSET    - As --port-offset, which takes precedence over it.
-                   Either stops existing servers on that offset first.
-  CF_BINARY      - Path to the cf binary (for pattern-tests target).
-                   Falls back to running runtime/cli/mod.ts via deno.
-Server ports (with offset):
-  Toolshed:  ${ports.toolshed} + offset
-  Shell:     ${ports.shell} + offset
-
-Log files (after servers start):
-  runtime/shell/local-dev-shell.log
-  runtime/toolshed/local-dev-toolshed.log
-`);
-}
-
-/**
- * A port offset parsed from `value`, or `undefined`, with the error printed,
- * where it is not a non-negative integer. Shared by --port-offset and the
- * PORT_OFFSET env var so an invalid value fails fast instead of becoming NaN
- * in URLs and command arguments.
- */
-function parsePortOffset(value: string, source: string): number | undefined {
-  const offset = parseInt(value, 10);
-  if (Number.isNaN(offset) || offset < 0) {
-    console.error(`Invalid port offset from ${source}: "${value}"`);
-    return undefined;
-  }
-  return offset;
-}
-
-/**
- * Runs `deno task integration` with `args`, from the repository at `host`'s
- * working directory, and returns the status the process exits with.
- */
+/** Executes selected integration suites from the checkout root. */
 export async function runIntegration(
   args: readonly string[],
   host: IntegrationHost,
@@ -929,246 +359,90 @@ async function integrate(
 ): Promise<number> {
   // Handle --help
   if (args.includes("--help") || args.includes("-h")) {
-    printUsage();
+    console.log(
+      "deno task integration [" + ALL_PACKAGES.join("|") + "] [file filter]",
+    );
     return 0;
   }
-
+  const [pkg, filter] = args;
+  if (args.length > 2 || (pkg && !ALL_PACKAGES.includes(pkg))) {
+    console.error(
+      "Expected one of " + ALL_PACKAGES.join(", ") +
+        " and an optional file filter.",
+    );
+    return 1;
+  }
   // This entry point owns the run for test recording when a personal key
   // is present, joins the enclosing spool inside CI, and stays inert with
   // neither. Producers in this process and its children find the spool
   // through the environment.
   const env = hostEnvironment(host);
   const recording = await host.startRecording(env);
-  if (recordsDir(env) === undefined) {
-    for (const [name, value] of Object.entries(recordingChildEnv(recording))) {
-      host.env.set(name, value);
-    }
+  if (recording.mode === "own" && recordsDir(env) === undefined) {
+    host.env.set(RECORDS_DIR_VARIABLE, recording.spool.dir);
   }
-  // Shipped however the run returns or throws, a failing run's records being
-  // the interesting ones; a run that gets as far as its summary prints that
-  // first. A signal ends the process without shipping them.
-  try {
-    return await runRecorded(args, seed, host, env, recording.mode === "own");
-  } finally {
-    await host.finishRecording(recording);
-  }
-}
-
-/**
- * Helper for `integrate()`, which runs everything after recording starts.
- * `owns` says whether this run owns its spool, and so records its packages'
- * results itself rather than leaving them for the run that does.
- */
-async function runRecorded(
-  args: readonly string[],
-  seed: number,
-  host: IntegrationHost,
-  env: Environment,
-  owns: boolean,
-): Promise<number> {
-  // Relative paths on the command line name paths in the working directory.
-  const rootDir = host.cwd();
-
-  // Parse flags. What follows `--` is the pattern tests to run, each a path,
-  // which is how a lane asks for the part of the suite it was given.
-  let cliPortOffset: number | undefined;
-  const separator = args.indexOf("--");
-  const onlyList = separator === -1 ? undefined : args.slice(separator + 1);
-  const positionalArgs: string[] = [];
-
-  for (const arg of separator === -1 ? args : args.slice(0, separator)) {
-    if (arg.startsWith("--port-offset=")) {
-      cliPortOffset = parsePortOffset(arg.split("=")[1], "--port-offset");
-      if (cliPortOffset === undefined) return 1;
-    } else if (!arg.startsWith("-")) {
-      positionalArgs.push(arg);
-    }
-  }
-
-  const startedAt = Date.now();
-
-  const packageFilter = positionalArgs[0];
-  const nameFilter = positionalArgs[1];
-
-  // Validate package filter
-  if (packageFilter && !ALL_PACKAGES.includes(packageFilter)) {
-    console.error(`Unknown package: ${packageFilter}`);
-    console.error(`Available packages: ${ALL_PACKAGES.join(", ")}`);
-    return 1;
-  }
-
-  // Priority: CLI arg > env var > generated. An explicit offset is reused as-is
-  // and its servers are left running; a generated offset is tried at random,
-  // retried on a port collision, and stopped after the run.
-  // An empty or whitespace PORT_OFFSET is treated as unset (use a generated
-  // offset); a non-empty value is validated so a typo fails fast.
-  const envPortOffsetRaw = env("PORT_OFFSET");
-  let envPortOffset: number | undefined;
-  if (envPortOffsetRaw !== undefined && envPortOffsetRaw.trim() !== "") {
-    envPortOffset = parsePortOffset(envPortOffsetRaw, "PORT_OFFSET");
-    if (envPortOffset === undefined) return 1;
-  }
-  const portOffsetWasSet = cliPortOffset !== undefined ||
-    envPortOffset !== undefined;
-  const offsetSource = cliPortOffset !== undefined
-    ? " (from --port-offset)"
-    : envPortOffset !== undefined
-    ? " (from env)"
-    : " (generated)";
-
-  console.log("Integration Test Runner");
-  console.log("=======================");
-  if (packageFilter) {
-    console.log(`Package filter: ${packageFilter}`);
-  }
-  if (nameFilter) {
-    console.log(`Name filter: ${nameFilter}`);
-  }
-  console.log();
-
-  // Determine which packages to run
-  const packagesToRun = packageFilter ? [packageFilter] : DEFAULT_PACKAGES;
-
-  // Check if we need to start servers
-  const needsServer = packagesToRun.some((pkg) =>
-    ALL_PACKAGES_WITH_SERVER.includes(pkg)
-  );
-
-  // An explicit offset is used directly; a generated offset is replaced with a
-  // free one just before the servers start.
-  let portOffset = cliPortOffset ?? envPortOffset ?? 0;
-  let apiUrl = "";
-
-  // A generated-offset run owns the servers it starts and stops them on the way
-  // out, including after a failure. An explicit offset is left running.
-  let ownsServers = false;
-  let serverStarted = false;
-  let cleanedUp = false;
-  // The directory of the run's own that `PackageRun.scratch` names, which it
-  // removes when it ends.
-  let scratch: string | undefined;
-
-  const cleanup = async (): Promise<void> => {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    if (scratch !== undefined) {
-      await Deno.remove(scratch, { recursive: true });
-    }
-    if (ownsServers) {
-      console.log("\nCleaning up servers...");
-      await stopServers(portOffset, rootDir, host.run);
-    } else if (serverStarted) {
-      console.log("\nLeaving servers running (PORT_OFFSET was set).");
-    }
-  };
-
-  // Starts the servers the run needs, and returns whether they started.
-  const startNeededServers = async (): Promise<boolean> => {
-    if (portOffsetWasSet) {
-      // Reuse the requested offset, stopping anything already on its ports.
-      await stopServers(portOffset, rootDir, host.run);
-      apiUrl = `http://localhost:${ports.toolshed + portOffset}`;
-      console.log(`PORT_OFFSET: ${portOffset}${offsetSource}`);
-      console.log(`API_URL: ${apiUrl}`);
-      serverStarted = await startServers(portOffset, rootDir, host.run) === 0;
-      return serverStarted;
-    }
-    // Try a random offset and let the servers report a real port collision
-    // by failing to bind (PORT_IN_USE_EXIT); retry on a fresh offset only in
-    // that case. Any other failure is not port-related and would recur on
-    // every offset, so it stops the run.
-    const maxStartAttempts = 5;
-    for (let attempt = 1; attempt <= maxStartAttempts; attempt++) {
-      portOffset = chooseGeneratedPortOffset(host.random);
-      apiUrl = `http://localhost:${ports.toolshed + portOffset}`;
-      console.log(`PORT_OFFSET: ${portOffset}${offsetSource}`);
-      console.log(`API_URL: ${apiUrl}`);
-      // Once an offset is chosen, this run is responsible for stopping
-      // anything started on it, including after a failed attempt.
-      ownsServers = true;
-      const startCode = await startServers(portOffset, rootDir, host.run);
-      if (startCode === 0) {
-        serverStarted = true;
-        break;
-      }
-      if (startCode !== PORT_IN_USE_EXIT) {
-        break;
-      }
-      console.warn(
-        `Offset ${portOffset} hit a port collision; retrying...`,
-      );
-    }
-    return serverStarted;
-  };
-
-  // A signal terminates the process without running `finally`, so stop the
-  // servers from the handler before exiting.
-  const onSignal = () => {
-    console.log("\nInterrupted, cleaning up...");
-    cleanup().finally(() => host.exit(130));
-  };
-  host.addSignalListener("SIGINT", onSignal);
-  host.addSignalListener("SIGTERM", onSignal);
 
   const tests: TestResult[] = [];
   const commands: FailedCommand[] = [];
   const unreported: string[] = [];
-  const notes: string[] = [];
+  const startedAt = Date.now();
   try {
-    scratch = await Deno.makeTempDir({ prefix: "deno-task-integration-" });
-    if (needsServer && !await startNeededServers()) {
-      notes.push("The servers did not start, so no test ran.");
-    } else {
-      // Packages that need a server run first, then the ones that do not.
-      const ordered = [
-        ...packagesToRun.filter((p) => ALL_PACKAGES_WITH_SERVER.includes(p)),
-        ...packagesToRun.filter((p) => PACKAGES_WITHOUT_SERVER.includes(p)),
-      ];
-      for (const pkg of ordered) {
-        const outcome = await runPackageIntegration(pkg, {
-          apiUrl,
+    const scratch = await Deno.makeTempDir({ prefix: "row-integration-" });
+    try {
+      const rootDir = host.cwd();
+      const packages = pkg ? [pkg] : ALL_PACKAGES;
+      if (packages.some((name) => name === "shell" || name === "client")) {
+        const built = await host.run([
+          "cargo",
+          "build",
+          "--locked",
+          "--bin",
+          "commonfabric-row-server",
+          "--bin",
+          "cf",
+          "--bin",
+          "commonfabric-compiler",
+        ], { cwd: path.join(rootDir, "runtime/core"), inheritStdio: true });
+        if (!built.success) return built.code;
+        const assets = await host.run(["deno", "task", "row-assets"], {
+          cwd: rootDir,
+          inheritStdio: true,
+        });
+        if (!assets.success) return assets.code;
+      }
+      for (const name of packages) {
+        const outcome = await runPackageIntegration(name, {
           rootDir,
           scratch,
-          records: owns,
           seed,
           host,
-          filter: nameFilter,
-          only: onlyList,
+          filter,
+          records: recording.mode === "own",
         });
         for (const test of outcome.tests) tests.push(test);
-        if (outcome.tests.length === 0 && outcome.success) {
-          unreported.push(pkg);
-        }
+        if (!outcome.tests.length && outcome.success) unreported.push(name);
         if (
           !outcome.success &&
           outcome.tests.every(({ record }) => record.outcome !== "fail")
         ) {
-          commands.push({ label: `${pkg} (exit code ${outcome.code})` });
+          commands.push({ label: `${name} (exit code ${outcome.code})` });
         }
       }
+    } finally {
+      await Deno.remove(scratch, { recursive: true });
     }
-  } catch (error) {
-    console.error("Integration run failed:", error);
-    notes.push(`The run stopped: ${error}`);
   } finally {
-    host.removeSignalListener("SIGINT", onSignal);
-    host.removeSignalListener("SIGTERM", onSignal);
-    await cleanup();
+    await host.finishRecording(recording);
   }
   const summary = {
     tests,
     commands,
     unreported,
-    notes,
-    logs: "the output above" +
-      (serverStarted
-        ? ", runtime/toolshed/local-dev-toolshed.log, and " +
-          "runtime/shell/local-dev-shell.log"
-        : ""),
+    notes: [],
+    logs: "the output above",
     seconds: (Date.now() - startedAt) / 1000,
   };
   printSummary(summary);
   return passed(summary) ? 0 : 1;
 }
-
 if (import.meta.main) Deno.exit(await runIntegration(Deno.args, DENO_HOST));

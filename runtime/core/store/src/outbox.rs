@@ -1,0 +1,689 @@
+//! Durable effect attempts, create-only egress, and response inputs (EFFECT-11).
+
+use commonfabric_core_kernel::Label;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    LabelClassId,
+    binding::{Error, Result, Store, Writer},
+    events::{EventAdmission, EventTarget, PrincipalId, enqueue_internal},
+    labels::{GrantId, LabelStore},
+    log::LoggedArgument,
+    schema::install_outbox,
+};
+
+/// Reports unfinished deliveries or responses without installing a dispatcher.
+pub fn has_pending(store: &Store) -> Result<bool> {
+    let db = store.db();
+    if db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='outbox_ready'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    Ok(!db
+        .query(
+            "SELECT 1 FROM outbox WHERE binding IS NOT NULL AND state IN (0,1,2)
+        UNION ALL SELECT 1 FROM events WHERE outcome IS NULL AND retry_key IS NULL LIMIT 1",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
+// A queue can first appear during an epoch claim or a dispatcher upgrade.
+// Install its provenance trigger in that transaction, before the first effect.
+pub(crate) fn ensure_queue(db: &crate::binding::Database) -> Result<()> {
+    if db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        db.batch(QUEUE)?;
+        if !db
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox_origins'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            db.batch(crate::binding::EFFECT_ORIGINS)?;
+        }
+    }
+    Ok(())
+}
+
+const QUEUE: &str = "
+CREATE TABLE IF NOT EXISTS outbox (
+    idempotency_key BLOB PRIMARY KEY, batch INTEGER NOT NULL, sink BLOB NOT NULL,
+    payload BLOB NOT NULL, digest BLOB NOT NULL, label INTEGER NOT NULL,
+    principal BLOB NOT NULL, expires_at_ms INTEGER NOT NULL,
+    state INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;";
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS outbox_attempts (
+    request_id BLOB NOT NULL, attempt INTEGER NOT NULL, reservation BLOB NOT NULL,
+    PRIMARY KEY(request_id, attempt)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS outbox_egress (
+    request_id BLOB NOT NULL, attempt INTEGER NOT NULL, outcome BLOB NOT NULL,
+    PRIMARY KEY(request_id, attempt)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS outbox_responses (
+    request_id BLOB PRIMARY KEY, ingress INTEGER UNIQUE NOT NULL,
+    response BLOB NOT NULL, label INTEGER NOT NULL
+) WITHOUT ROWID;";
+
+// The mint identifies both the request and its deduplication key. The
+// sequencer writes its columns first and the batch hook binds the rest.
+pub(crate) const EXTEND_QUEUE: &str = "
+ALTER TABLE outbox ADD COLUMN request_id BLOB AS (idempotency_key);
+ALTER TABLE outbox ADD COLUMN sink_id BLOB AS (sink);
+ALTER TABLE outbox ADD COLUMN payload_bytes BLOB AS (payload);
+ALTER TABLE outbox ADD COLUMN request_label INTEGER AS (label);
+ALTER TABLE outbox ADD COLUMN enqueued_at_ms INTEGER;
+ALTER TABLE outbox ADD COLUMN repeatable INTEGER;
+ALTER TABLE outbox ADD COLUMN canceled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN binding BLOB;
+ALTER TABLE outbox ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX outbox_ready ON outbox(state, batch) WHERE binding IS NOT NULL;";
+
+pub type RequestId = [u8; 32];
+pub type SinkId = [u8; 32];
+
+/// State codes in the space file. Only the first three need dispatcher work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum State {
+    Pending,
+    Reserved,
+    Sent,
+    Completed,
+    Fenced,
+    Canceled,
+    Expired,
+}
+
+impl State {
+    fn decode(code: u8) -> Result<Self> {
+        [
+            Self::Pending,
+            Self::Reserved,
+            Self::Sent,
+            Self::Completed,
+            Self::Fenced,
+            Self::Canceled,
+            Self::Expired,
+        ]
+        .get(code as usize)
+        .copied()
+        .ok_or(Error::Format("Invalid outbox state"))
+    }
+}
+
+/// Fixed classes keep connector diagnostics and credentials out of durable results.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Failure {
+    Denied,
+    Canceled,
+    Expired,
+    Digest,
+    Destination,
+    Decode,
+    Timeout,
+    Closed,
+    Connector,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OutboxResponse {
+    Ok(#[serde(with = "serde_bytes")] Vec<u8>),
+    Error(Failure),
+    Unknown,
+}
+
+/// Authority and response destination captured from the accepted event.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Binding {
+    pub grant: GrantId,
+    pub idempotent: bool,
+    pub response_label: Label,
+    pub instance: [u8; 32],
+    pub handler: u32,
+    pub owning_row: Option<[u8; 32]>,
+}
+
+/// Completes a sequencer entry inside its own batch. Refused overlays have
+/// no matching row, including when another batch already used this key.
+pub fn bind(
+    writer: &Writer<'_>,
+    batch: u64,
+    key: RequestId,
+    time: i64,
+    repeatable: bool,
+    binding: &Binding,
+) -> Result<()> {
+    writer.write_op(|db| {
+        install_outbox(db)?;
+        let changed = db.execute(
+            "UPDATE outbox SET enqueued_at_ms=?,repeatable=?,binding=?
+                    WHERE batch=? AND idempotency_key=? AND binding IS NULL",
+            params![time, repeatable, encode(binding)?, batch, key],
+        )?;
+        if changed != 1 {
+            return Err(Error::Format("Missing committed outbox entry"));
+        }
+        Ok(())
+    })
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+    rmp_serde::to_vec_named(value).map_err(|_| Error::Format("Cannot encode outbox record"))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    rmp_serde::from_slice(bytes).map_err(|_| Error::Format("Invalid outbox record"))
+}
+
+/// One committed request and the latest attempt number, zero before reservation.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub request_id: RequestId,
+    pub sink_id: SinkId,
+    pub payload_bytes: Vec<u8>,
+    pub digest: [u8; 32],
+    pub request_label: LabelClassId,
+    pub principal: PrincipalId,
+    pub binding: Binding,
+    pub enqueued_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub repeatable: bool,
+    pub canceled: bool,
+    pub state: State,
+    pub attempt: u32,
+    pub batch: u64,
+}
+
+impl Request {
+    pub fn digest_matches(&self) -> bool {
+        self.digest == <[u8; 32]>::from(Sha256::digest(&self.payload_bytes))
+    }
+}
+
+/// The immutable authority and endpoint of one attempt.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Reservation {
+    pub idempotency_key: RequestId,
+    pub sink_id: SinkId,
+    pub digest: [u8; 32],
+    pub principal: [u8; 32],
+    pub binding: Binding,
+    pub reserved_at_ms: i64,
+}
+
+impl Request {
+    fn reservation(&self, reserved_at_ms: i64) -> Reservation {
+        Reservation {
+            idempotency_key: self.request_id,
+            sink_id: self.sink_id,
+            digest: self.digest,
+            principal: self.principal.0,
+            binding: self.binding.clone(),
+            reserved_at_ms,
+        }
+    }
+}
+
+/// A durable connector outcome. A retry always requires a fresh authorization.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Egress {
+    pub response: OutboxResponse,
+    pub recorded_at_ms: i64,
+    pub retry: bool,
+}
+
+/// A response is a labeled argument of exactly one internal event.
+#[derive(Clone, Debug)]
+pub struct ResponseEvent {
+    pub request_id: RequestId,
+    pub ingress: u64,
+    pub response: OutboxResponse,
+    pub label: LabelClassId,
+}
+
+impl ResponseEvent {
+    pub fn argument(&self) -> Result<LoggedArgument> {
+        Ok(LoggedArgument {
+            value: encode(&self.response)?,
+            label: self.label,
+        })
+    }
+}
+
+/// Reservation and optional egress for the directory's restore journal.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub number: u32,
+    pub reservation: Reservation,
+    pub egress: Option<Egress>,
+}
+
+/// Owns the space writer during dispatch.
+pub struct Outbox {
+    admission: EventAdmission<'static>,
+    needs_reopen: bool,
+}
+
+impl Outbox {
+    /// Installs the dispatch tables under the space writer lock.
+    pub fn open(mut admission: EventAdmission<'static>) -> Result<Self> {
+        let installed = admission.store().read(|s| {
+            s.db().query(
+                "SELECT 1 WHERE
+            (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
+                ('outbox','outbox_attempts','outbox_egress','outbox_responses')) = 4
+            AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index'
+                AND name='outbox_ready' AND tbl_name='outbox')
+            AND (SELECT count(*) FROM pragma_table_xinfo('outbox') WHERE name IN
+                ('request_id','sink_id','payload_bytes','request_label','enqueued_at_ms',
+                 'repeatable','canceled','binding','attempt')) = 9",
+                [],
+                |_| Ok(()),
+            )
+        })?;
+        if installed.is_empty() {
+            admission
+                .store_mut()
+                .write(|w| w.write_op(install_outbox))?;
+        }
+        Ok(Self {
+            admission,
+            needs_reopen: false,
+        })
+    }
+
+    /// Replaces the suspended writer and its stale ingress block before
+    /// any new admission. Recovering attempts here would fence live sends.
+    pub fn resume(&mut self, admission: EventAdmission<'static>) -> Store {
+        std::mem::replace(&mut self.admission, admission).into_store()
+    }
+
+    /// External events and connector responses must share one ingress allocator.
+    pub fn admission_mut(&mut self) -> &mut EventAdmission<'static> {
+        &mut self.admission
+    }
+
+    pub fn store(&self) -> &Store {
+        self.admission.store()
+    }
+
+    pub fn store_mut(&mut self) -> &mut Store {
+        self.admission.store_mut()
+    }
+
+    pub fn into_store(self) -> Store {
+        self.admission.into_store()
+    }
+
+    pub fn ready(&self) -> Result<Vec<RequestId>> {
+        if self.needs_reopen {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        self.store().db().query(
+            "SELECT idempotency_key FROM outbox
+            WHERE binding IS NOT NULL AND state IN (0,1,2) ORDER BY batch,idempotency_key",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn fenced(&self) -> Result<Vec<RequestId>> {
+        self.store().db().query(
+            "SELECT idempotency_key FROM outbox WHERE state=? ORDER BY batch,idempotency_key",
+            [State::Fenced as u8],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn request(&self, id: RequestId) -> Result<Option<Request>> {
+        Self::lookup(self.store(), id)
+    }
+
+    /// Reads a request during a writer turn without opening a second dispatcher.
+    pub fn lookup(store: &Store, id: RequestId) -> Result<Option<Request>> {
+        let mut result = None;
+        store.db().scan(
+            "SELECT sink_id,payload_bytes,digest,request_label,principal,binding,
+            enqueued_at_ms,expires_at_ms,repeatable,canceled,state,attempt,batch FROM outbox
+            WHERE idempotency_key=? AND binding IS NOT NULL",
+            [id],
+            |r| {
+                result = Some(Request {
+                    request_id: id,
+                    sink_id: r.get(0)?,
+                    payload_bytes: r.get(1)?,
+                    digest: r.get(2)?,
+                    request_label: r.get(3)?,
+                    principal: PrincipalId(r.get(4)?),
+                    binding: decode(&r.get::<_, Vec<u8>>(5)?)?,
+                    enqueued_at_ms: r.get(6)?,
+                    expires_at_ms: r.get(7)?,
+                    repeatable: r.get(8)?,
+                    canceled: r.get(9)?,
+                    state: State::decode(r.get(10)?)?,
+                    attempt: r.get(11)?,
+                    batch: r.get(12)?,
+                });
+                Ok(false)
+            },
+        )?;
+        Ok(result)
+    }
+
+    /// Resolves the input of a queued response without overloading the
+    /// handler's instance or owning row with the request identifier.
+    pub fn response_for_ingress(&self, ingress: u64) -> Result<Option<ResponseEvent>> {
+        let key = self
+            .store()
+            .db()
+            .query(
+                "SELECT request_id FROM outbox_responses WHERE ingress=?",
+                [ingress as i64],
+                |r| r.get(0),
+            )?
+            .pop();
+        match key {
+            Some(id) => self.response(id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn response(&self, id: RequestId) -> Result<Option<ResponseEvent>> {
+        let mut rows = self.store().db().query(
+            "SELECT ingress,response,label FROM outbox_responses WHERE request_id=?",
+            [id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)),
+        )?;
+        rows.pop()
+            .map(|(ingress, bytes, label)| {
+                Ok(ResponseEvent {
+                    request_id: id,
+                    ingress: ingress as u64,
+                    response: decode(&bytes)?,
+                    label,
+                })
+            })
+            .transpose()
+    }
+
+    pub fn cancel(&mut self, id: RequestId) -> Result<bool> {
+        self.store_mut().write(|w| {
+            w.write_op(|db| {
+                let updated = db.execute(
+                    "UPDATE outbox SET canceled=1
+                     WHERE idempotency_key=? AND state IN (0,1) AND canceled=0",
+                    [id],
+                )?;
+                Ok(updated == 1)
+            })
+        })
+    }
+
+    pub fn egress(&self, id: RequestId, attempt: u32) -> Result<Option<Egress>> {
+        self.store()
+            .db()
+            .query(
+                "SELECT outcome FROM outbox_egress WHERE request_id=? AND attempt=?",
+                params![id, attempt],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?
+            .pop()
+            .map(|bytes| decode(&bytes))
+            .transpose()
+    }
+
+    fn finish_write(&mut self, result: Result<()>) -> Result<()> {
+        if matches!(
+            result,
+            Err(Error::Sqlite(_)
+                | Error::Io(_)
+                | Error::WritePoisoned
+                | Error::CommitOutcomeIndeterminate)
+        ) {
+            self.needs_reopen = true;
+        }
+        result
+    }
+
+    /// Commits the reservation with the state transition to reserved.
+    pub fn reserve(&mut self, request: &Request, now: i64) -> Result<()> {
+        let bytes = encode(&request.reservation(now))?;
+        let attempt = request
+            .attempt
+            .checked_add(1)
+            .ok_or(Error::Format("Attempt limit reached"))?;
+        if self.needs_reopen {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        let result = self.apply_reservation(request, attempt, &bytes);
+        self.finish_write(result)
+    }
+
+    fn apply_reservation(&mut self, request: &Request, attempt: u32, bytes: &[u8]) -> Result<()> {
+        self.store_mut().write(|w| {
+            w.write_op(|db| {
+                if db.execute(
+                    "UPDATE outbox SET state=1, attempt=? WHERE idempotency_key=? AND state=0 AND attempt=?",
+                    params![attempt, request.request_id,request.attempt],
+                )? != 1 {
+                    return Err(Error::Format("Outbox request is no longer pending"));
+                }
+                db.execute("INSERT INTO outbox_attempts VALUES(?,?,?)",
+                    params![request.request_id,attempt,bytes])?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Commits the outcome once, even if the response event needs recovery.
+    pub fn record(&mut self, request: &Request, outcome: Egress) -> Result<()> {
+        let bytes = encode(&outcome)?;
+        if self.needs_reopen {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        let result = self.apply_egress(request, &bytes, outcome.retry);
+        self.finish_write(result)
+    }
+
+    fn apply_egress(&mut self, request: &Request, bytes: &[u8], retry: bool) -> Result<()> {
+        self.store_mut().write(|w| {
+            w.write_op(|db| {
+                if db.execute(
+                    "UPDATE outbox SET state=? WHERE idempotency_key=? AND state=1 AND attempt=?",
+                    params![
+                        if retry { State::Pending } else { State::Sent } as u8,
+                        request.request_id,
+                        request.attempt
+                    ],
+                )? != 1
+                {
+                    return Err(Error::Format("Outbox request has no open reservation"));
+                }
+                db.execute(
+                    "INSERT INTO outbox_egress VALUES(?,?,?)",
+                    params![request.request_id, request.attempt, bytes],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Reads the synced attempt and any outcome for directory replication.
+    pub fn attempt(&self, id: RequestId, number: u32) -> Result<Option<Attempt>> {
+        let bytes = self
+            .store()
+            .db()
+            .query(
+                "SELECT reservation FROM outbox_attempts WHERE request_id=? AND attempt=?",
+                params![id, number],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?
+            .pop();
+        bytes
+            .map(|bytes| {
+                Ok(Attempt {
+                    number,
+                    reservation: decode(&bytes)?,
+                    egress: self.egress(id, number)?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Reconciles one trusted directory record, in attempt order, before
+    /// dispatch resumes. A stop between writes leaves a reserved request.
+    pub fn restore_attempt(&mut self, record: &Attempt) -> Result<()> {
+        let id = record.reservation.idempotency_key;
+        let request = self.recover(id)?;
+        if request.reservation(record.reservation.reserved_at_ms) != record.reservation {
+            return Err(Error::Format("Outbox reservation mismatch"));
+        }
+        if let Some(existing) = self.attempt(id, record.number)? {
+            if existing.reservation != record.reservation
+                || (existing.egress.is_some()
+                    && record.egress.is_some()
+                    && existing.egress != record.egress)
+            {
+                return Err(Error::Format("Conflicting outbox history"));
+            }
+            if existing.egress.is_some() {
+                return Ok(());
+            }
+        } else {
+            if request.attempt.checked_add(1) != Some(record.number) {
+                return Err(Error::Format("Gap in outbox attempts"));
+            }
+            self.reserve(&request, record.reservation.reserved_at_ms)?;
+        }
+        if let Some(egress) = &record.egress {
+            let request = self.recover(id)?;
+            if request.attempt != record.number {
+                return Err(Error::Format("Stale outbox attempt"));
+            }
+            self.record(&request, egress.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Checks that the latest reservation belongs to this request before dispatch.
+    pub fn recover(&mut self, id: RequestId) -> Result<Request> {
+        if self.needs_reopen {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        let request = self.request(id)?.ok_or(Error::Format("Missing request"))?;
+        if request.attempt > 0 {
+            let attempt = self
+                .attempt(id, request.attempt)?
+                .ok_or(Error::Format("Missing reservation"))?;
+            if request.reservation(attempt.reservation.reserved_at_ms) != attempt.reservation {
+                return Err(Error::Format("Outbox reservation mismatch"));
+            }
+        }
+        Ok(request)
+    }
+
+    /// Binds the stable response key to the space's numeric ingress allocation.
+    /// The unique row, queue entry, and terminal transition share a transaction.
+    pub fn settle(&mut self, request: &Request, response: OutboxResponse) -> Result<()> {
+        if self.needs_reopen {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        let result = self.apply_response(request, response);
+        self.finish_write(result)
+    }
+
+    fn apply_response(&mut self, request: &Request, response: OutboxResponse) -> Result<()> {
+        let state = match (&response, request.state) {
+            (OutboxResponse::Unknown, State::Reserved) => State::Fenced,
+            (OutboxResponse::Error(Failure::Expired), State::Pending | State::Reserved) => {
+                State::Expired
+            }
+            (OutboxResponse::Error(_), State::Pending | State::Reserved) => State::Canceled,
+            (_, State::Sent) => State::Completed,
+            _ => return Err(Error::Format("Invalid outbox transition")),
+        };
+        let stamp = request.binding.response_label.clone();
+        let shape = commonfabric_core_kernel::FactoredLabel::try_from(stamp.clone())
+            .map_err(|_| Error::Format("Invalid sink label"))?;
+        let mut labels = LabelStore::load_for_writer(self.store())
+            .map_err(|_| Error::Format("Cannot resolve sink label"))?;
+        let label = match labels.find_class(&shape) {
+            Some(id) => id,
+            None => labels
+                .write(self.store_mut(), |tx| tx.intern_class(stamp))
+                .map_err(|error| match error {
+                    crate::labels::Error::Binding(error) => error,
+                    _ => Error::Format("Cannot store sink label"),
+                })?,
+        };
+        let event = self.admission.reserve_internal(
+            request.principal,
+            EventTarget {
+                instance: request.binding.instance,
+                handler: request.binding.handler,
+                owning_row: request.binding.owning_row,
+            },
+        )?;
+        self.store_mut().write(|w| {
+            w.write_op(|db| {
+                let changed = db.execute(
+                    "UPDATE outbox SET state=? WHERE idempotency_key=?
+                     AND state=? AND attempt=? AND state IN (0,1,2)",
+                    params![
+                        state as u8,
+                        request.request_id,
+                        request.state as u8,
+                        request.attempt
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(Error::Format("Stale outbox response"));
+                }
+                db.execute(
+                    "INSERT INTO outbox_responses VALUES(?,?,?,?)",
+                    params![
+                        request.request_id,
+                        event.ingress() as i64,
+                        encode(&response)?,
+                        label
+                    ],
+                )?;
+                Ok(())
+            })?;
+            enqueue_internal(w, &event, Some(request.batch))
+        })
+    }
+}
+
+#[test]
+fn reopening_an_installed_outbox_needs_no_writer_transaction() -> Result<()> {
+    let open = |store| EventAdmission::open(store, Default::default(), 0, |_| Ok(()));
+    let first = Outbox::open(open(Store::open_in_memory()?)?)?;
+    let admission = open(first.into_store())?;
+    admission.store().take_work();
+    let second = Outbox::open(admission)?;
+    let work = second.store().take_work();
+    assert_eq!((work.transactions, work.syncs), (0, 0));
+    Ok(())
+}

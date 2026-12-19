@@ -1,0 +1,93 @@
+{
+  "id": "t2-event-composer",
+  "tier": 2,
+  "title": "Festival stage schedule",
+  "spec": {
+    "idea": {
+      "name": "At the river stage",
+      "does": "Shows the day’s sets in time order and puts one set in the spotlight above the schedule.",
+      "people": [
+        "Mateo",
+        "Keiko"
+      ],
+      "why": "A band can play twice in one day. When the running order changes, the announcer needs the right set and the right time.",
+      "scenario": "Mateo coordinates the stage and Keiko introduces the performers. Keiko reads the spotlight while Mateo reschedules acts and fits in a late arrival."
+    },
+    "verbs": [
+      {
+        "name": "Feature a set",
+        "does": "Mateo can single out one appearance. Use the same short summary of act, time and sound cue in the running order and the spotlight."
+      },
+      {
+        "name": "Revise an appearance",
+        "does": "Mateo can change the act, time or sound cue. Keep the spotlight on that exact appearance even if it moves to a different position."
+      },
+      {
+        "name": "Fit in a new act",
+        "does": "Mateo can enter a new set. Take him straight to that set’s details so he can check the sound cue without leaving Keiko’s place on the board."
+      }
+    ],
+    "sections": [
+      {
+        "title": "River stage",
+        "entries": [
+          {
+            "title": "2:00 p.m.",
+            "body": "Reed Trio. Two microphones.",
+            "sources": []
+          },
+          {
+            "title": "3:00 p.m.",
+            "body": "Harbor Duo. One guitar stand.",
+            "sources": []
+          },
+          {
+            "title": "4:00 p.m.",
+            "body": "Reed Trio. Three microphones.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Running order, spotlight and set details",
+        "visibleTo": "Mateo and Keiko. Only Mateo can change the schedule or spotlight."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 2,
+    "primitives": [
+      "pattern",
+      "sub-pattern",
+      "row reference",
+      "open"
+    ],
+    "surface": "native",
+    "agent": "",
+    "goals": [
+      {
+        "who": "Mateo",
+        "role": "writer",
+        "tries": "draw attention to the later Reed Trio set, then move it to 1:00 p.m. with a four-microphone cue",
+        "succeedsWhen": "the featured appearance moves from third to first with its new time and cue in both summaries, and the 2:00 p.m. appearance still needs two microphones"
+      },
+      {
+        "who": "Mateo",
+        "role": "writer",
+        "tries": "give Pine Quartet a 2:30 p.m. set with a four-microphone sound cue",
+        "succeedsWhen": "he lands on the new quartet’s details with the correct cue and the schedule contains that set exactly once"
+      },
+      {
+        "who": "Keiko",
+        "role": "reader",
+        "tries": "check the announcement while Mateo fits the quartet in",
+        "succeedsWhen": "she stays on the board with four appearances in chronological order, the quartet third and the 1:00 p.m. trio still featured"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [],
+    "notes": "Inspect the module graph for an imported slot summary sub-pattern reused by the board and spotlight. Use cf test for schedule mutations, selection and row identity across edits and reordering. Its .returns(...) assertion checks only unit results. Inspect the invocation protocol for the Opened<T> result of open(row) and match its reference to the new quartet row. Mount both browser sessions before insertion and verify that only Mateo’s session receives the navigation request. He opens that row while Keiko stays on the board."
+  }
+}

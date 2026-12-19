@@ -1,0 +1,573 @@
+//! TOOL-18 dispatch and recovery. A journal entry precedes any transmission.
+//! Only a busy response or a missing record within the retry window can
+//! cause the same verb request to be sent again.
+
+use std::time::Duration;
+
+use commonfabric_core_client::{Condition, LabeledOutcome, Save, SourceBundle};
+use commonfabric_core_protocol::describe::Type;
+use tokio::time::sleep;
+
+use super::*;
+use crate::views::{arguments, instance, refer};
+
+pub(super) fn plain(disposition: Disposition, label: &Label) -> ToolOutcome {
+    let mut out = ToolOutcome::of(disposition);
+    out.label = Some(label.clone());
+    out
+}
+
+pub(super) fn failed(class: Class, correctable: bool, label: &Label) -> ToolOutcome {
+    plain(Disposition::Failed { class, correctable }, label)
+}
+
+pub(super) fn pending(on: PendingOn, label: &Label) -> ToolOutcome {
+    plain(Disposition::Pending { on }, label)
+}
+
+fn resource(kind: &str, locator: String, removal: &str) -> Resource {
+    Resource {
+        kind: kind.into(),
+        locator,
+        retention: "Until removed".into(),
+        removal: removal.into(),
+    }
+}
+
+pub(super) fn outcome(
+    reply: LabeledOutcome,
+    bound: &Label,
+    save: bool,
+    ty: Option<&Type>,
+) -> Result<ToolOutcome> {
+    let raw = reply.json;
+    let label = reply
+        .result_label
+        .or(reply.detail_label)
+        .map(Label)
+        .unwrap_or_else(|| bound.clone());
+    let mut out = plain(Disposition::Ok, &label);
+    let mut view = ModelView::default();
+    match raw["status"].as_str() {
+        Some("committed") if save => {
+            view.fields = Some(
+                json!({"diagnostics":raw["diagnostics"],"lineage":raw["lineage"],"lock":raw["lock"],"revision":raw["revision"]}),
+            );
+            out.resources.push(resource(
+                "lineage",
+                raw["lineage"].as_str().ok_or("Missing lineage")?.into(),
+                "Forget the lineage in its space.",
+            ));
+        }
+        Some("committed") => {
+            if let Some(address) = raw["instance"].as_str() {
+                refer(
+                    &mut out,
+                    "/instance".into(),
+                    address.into(),
+                    "instance",
+                    &label,
+                )?;
+                out.resources.push(resource(
+                    "instance",
+                    address.into(),
+                    "Use fabric_remove with its handle.",
+                ));
+                view.fields = Some(json!({"instance":null}));
+            } else {
+                let minted = raw["minted"].as_array().ok_or("Missing minted list")?;
+                for (i, id) in minted.iter().enumerate() {
+                    refer(
+                        &mut out,
+                        format!("/minted/{i}"),
+                        id.as_str().ok_or("Invalid row")?.into(),
+                        "row",
+                        &label,
+                    )?;
+                }
+                let mut result = raw["result"].clone();
+                views::redact(
+                    &mut result,
+                    "/result",
+                    reply.result_references,
+                    ty,
+                    None,
+                    &label,
+                    &mut out,
+                )?;
+                view.fields =
+                    Some(json!({"result":result,"minted":vec![Value::Null;minted.len()]}));
+            }
+        }
+        Some("withheld") => view.text.push(Span::Text(
+            "The action was taken. Its result is unavailable.".into(),
+        )),
+        Some("undisclosed") => view
+            .text
+            .push(Span::Text("The action was received.".into())),
+        Some("refused" | "rejected") => {
+            let class = Class::new(raw["class"].as_str().ok_or("Missing refusal class")?)?;
+            out.disposition = if raw["status"] == "rejected" && !save {
+                Disposition::Failed {
+                    correctable: matches!(class.as_str(), "invalid" | "not-found"),
+                    class,
+                }
+            } else {
+                Disposition::Refused { class }
+            };
+            view.fields = if save {
+                raw.get("diagnostics")
+            } else {
+                raw.get("detail")
+            }
+            .cloned();
+        }
+        Some("fault") => out = failed(Class::fault(), false, bound),
+        Some("plan-changed") => out = failed(Class::plan_changed(), false, bound),
+        _ => return Err("Unrecognized server outcome".into()),
+    }
+    view.field_referents = out.view.take().unwrap_or_default().field_referents;
+    out.view = Some(view);
+    out.raw = Some(Content::Inline(raw));
+    Ok(out)
+}
+
+fn save(input: &Value, id: Id) -> Result<Save> {
+    let lock = input["lock"].as_str().map(|s| s.as_bytes().to_vec());
+    let condition = match (input["revision"].as_u64(), lock.is_some()) {
+        (Some(v), true) => Condition::Revision(v),
+        (None, false) => Condition::First,
+        _ => return Err(client::usage("Supply the lock and revision together").into()),
+    };
+    Ok(Save {
+        bundle: SourceBundle {
+            entry: input["entry"]
+                .as_str()
+                .ok_or_else(|| client::usage("Missing entry"))?
+                .into(),
+            modules: serde_json::from_value(input["modules"].clone())?,
+            lock,
+        },
+        condition,
+        check: false,
+        update_lock: input["lock"].is_string(),
+        edits: vec![],
+        event_id: id,
+    })
+}
+
+fn lost(error: &(dyn std::error::Error + 'static)) -> bool {
+    if authority_error(error) {
+        return false;
+    }
+    error.is::<std::io::Error>()
+        || error.is::<tokio::time::error::Elapsed>()
+        || matches!(
+            error.downcast_ref(),
+            Some(ClientError::Timeout | ClientError::Unreachable(_))
+        )
+}
+
+impl Engine {
+    pub async fn changed(&mut self, call: Call<'_>) -> Result<ToolOutcome> {
+        let mut out = failed(Class::plan_changed(), false, &self.ceiling);
+        self.invalidate(call, &mut out).await?;
+        Ok(out)
+    }
+
+    async fn invalidate(&mut self, call: Call<'_>, out: &mut ToolOutcome) -> Result<()> {
+        if call.tool.as_str() == "fabric_call" {
+            self.others.remove(&instance(call, "instance")?.to_string());
+        } else {
+            out.described = self
+                .catalog
+                .refresh(&mut self.client, &self.target, &self.scope, false)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn execute(&mut self, call: Call<'_>, phase: Phase) -> Result<Option<ToolOutcome>> {
+        let name = call.tool.as_str();
+        let id = Digest::of(call.context.call.as_str().as_bytes()).to_bytes();
+        let entry = self.client.journaled(id)?;
+        let created = entry.as_ref().map(|(created, _, _)| *created);
+        if created.is_none() && phase != Phase::Invoke {
+            return Ok(None);
+        }
+        if !self.catalog.tools.contains_key(name) {
+            return Err(client::usage("Unknown tool").into());
+        }
+        let mut proposal = None;
+        let result = if let Some((_, verb, args)) = entry {
+            if verb == "propose" && args["proposalId"] == hex::encode(id) {
+                proposal = Some(args);
+            }
+            None
+        } else if name == "fabric_save" {
+            let base = space(&self.target)?;
+            Some(
+                self.client
+                    .send_save(&base, save(call.input, id)?)
+                    .await
+                    .map(|json| LabeledOutcome {
+                        json,
+                        ..Default::default()
+                    }),
+            )
+        } else if name == "fabric_describe" {
+            let address = instance(call, "instance")?;
+            let d = self.client.describe_labeled(&address).await?;
+            let mut out = plain(Disposition::Ok, &catalog::description(&d)?);
+            let fields = json!({"exports":catalog::other_tools(&d,&self.scope)});
+            out.view = Some(ModelView {
+                fields: Some(fields.clone()),
+                ..Default::default()
+            });
+            out.raw = Some(Content::Inline(fields));
+            self.others.insert(address.to_string(), d);
+            return Ok(Some(out));
+        } else if name == "fabric_read" {
+            return self.generic_read(call).await.map(Some);
+        } else if matches!(
+            name,
+            "fabric_instantiate"
+                | "fabric_name"
+                | "fabric_bind"
+                | "fabric_remove"
+                | "fabric_instances"
+        ) {
+            let base = space(&self.target)?;
+            let verb = &name["fabric_".len()..];
+            let mut args = call.input.clone();
+            if verb == "instances" {
+                let d = self.client.describe_labeled(&base).await?;
+                let e = d
+                    .exports
+                    .iter()
+                    .find(|e| e.name == "instances")
+                    .ok_or("Missing instances")?;
+                return self.read(&base, e, args, true).await.map(Some);
+            }
+            if verb != "instantiate" {
+                let field = if verb == "name" { "entity" } else { "instance" };
+                let address = instance(call, field)?;
+                if address.authority() != base.authority() || address.space() != base.space() {
+                    return Err(client::usage("Instance outside the target space").into());
+                }
+                let Some(Entity::Row(row)) = address.entity() else {
+                    return Err("Missing instance".into());
+                };
+                args[field] = json!(hex::encode(row));
+            }
+            Some(
+                self.client
+                    .call_pinned(&export(&base, verb)?, args, id, self.catalog.space_plan)
+                    .await,
+            )
+        } else {
+            let generic = name == "fabric_call";
+            let (address, plan, e) = if generic {
+                let address = instance(call, "instance")?;
+                let previous = self
+                    .others
+                    .get(&address.to_string())
+                    .ok_or_else(|| client::usage("Describe the instance before calling a verb"))?;
+                let fresh = self.client.describe_labeled(&address).await?;
+                if previous.plan_hash != fresh.plan_hash {
+                    return self.changed(call).await.map(Some);
+                }
+                let e = fresh
+                    .exports
+                    .iter()
+                    .find(|e| {
+                        e.kind == ExportKind::Verb
+                            && e.name == call.input["verb"]
+                            && catalog::allowed(e, &fresh, &self.scope)
+                    })
+                    .ok_or_else(|| client::usage("Unknown verb"))?
+                    .clone();
+                (address, fresh.plan_hash.0, e)
+            } else {
+                let Some(e) = self.catalog.exports.get(name).cloned() else {
+                    return Ok(Some(failed(Class::plan_changed(), false, &self.ceiling)));
+                };
+                let resolved = self.client.resolve(&self.target).await?;
+                if resolved["address"] != self.catalog.address.to_string()
+                    || resolved["target"]["plan_hash"] != hex::encode(self.catalog.plan)
+                {
+                    return self.changed(call).await.map(Some);
+                }
+                (self.catalog.address.clone(), self.catalog.plan, e)
+            };
+            let args = arguments(
+                call,
+                &e,
+                generic || e.event.as_ref().is_some_and(catalog::indexed),
+            )?;
+            if e.kind != ExportKind::Verb {
+                return self.read(&address, &e, args, false).await.map(Some);
+            }
+            if e.needs_person {
+                let (inbox, plan) = self.inbox().await?;
+                let offer = json!({"target":address.to_string(),"verb":e.name,"args":args.to_string(),
+                    "delegate":self.signer,"summary":e.description.unwrap_or_else(||e.name.clone()),"proposalId":hex::encode(id)});
+                proposal = Some(offer.clone());
+                Some(
+                    self.client
+                        .call_pinned(&export(&inbox, "propose")?, offer, id, plan)
+                        .await,
+                )
+            } else {
+                Some(
+                    self.client
+                        .call_pinned(&export(&address, &e.name)?, args, id, plan)
+                        .await,
+                )
+            }
+        };
+        let until = if phase == Phase::Settle {
+            u64::MAX
+        } else {
+            call.context.deadline.0
+        };
+        let result_type = if name == "fabric_call" {
+            call.input["instance"]
+                .as_str()
+                .and_then(|address| self.others.get(address))
+                .and_then(|d| {
+                    d.exports
+                        .iter()
+                        .find(|e| e.kind == ExportKind::Verb && e.name == call.input["verb"])
+                })
+        } else {
+            self.catalog.exports.get(name)
+        }
+        .and_then(|e| e.result.clone());
+        let save = name == "fabric_save";
+        let mut out = if phase == Phase::Recover {
+            let Some(created) = created else {
+                return Ok(None);
+            };
+            let Some(out) = self
+                .recover(id, created, save, result_type.as_ref())
+                .await?
+            else {
+                return Ok(None);
+            };
+            out
+        } else {
+            self.finish(id, result, until, save, result_type.as_ref())
+                .await?
+        };
+        if out.disposition == Disposition::Ok
+            && let Some(offer) = proposal
+        {
+            if phase == Phase::Invoke {
+                return Ok(Some(pending(PendingOn::Person, &self.ceiling)));
+            }
+            out = self.decision(&offer, phase == Phase::Settle).await?;
+        }
+        if matches!(&out.disposition,Disposition::Failed{class,..} if *class==Class::plan_changed())
+            || (name == "fabric_save" && out.disposition == Disposition::Ok)
+        {
+            self.invalidate(call, &mut out).await?;
+        }
+        Ok(Some(out))
+    }
+
+    /// Cancellation and resume may inspect a call. Only the loop can
+    /// authorize another invocation after a missing record (AGENT-47).
+    async fn recover(
+        &mut self,
+        id: Id,
+        created: u64,
+        save: bool,
+        ty: Option<&Type>,
+    ) -> Result<Option<ToolOutcome>> {
+        let reply = self.client.probe_labeled(id).await?;
+        let trimmed = reply
+            .as_ref()
+            .and_then(|r| r.json["trimmed_before_ms"].as_u64())
+            .is_some_and(|t| created < t);
+        if let Some(reply) = reply {
+            match reply.json["status"].as_str() {
+                Some("admitted") => return Ok(Some(pending(PendingOn::Provider, &self.ceiling))),
+                Some("busy" | "not-recorded") => {}
+                _ => return outcome(reply, &self.ceiling, save, ty).map(Some),
+            }
+        }
+        Ok(
+            (trimmed || client::now() >= created.saturating_add(self.client.retry_window_ms))
+                .then(|| failed(Class::unknown_effect(), false, &self.ceiling)),
+        )
+    }
+
+    async fn finish(
+        &mut self,
+        id: Id,
+        mut response: Option<Result<LabeledOutcome>>,
+        until: u64,
+        save: bool,
+        ty: Option<&Type>,
+    ) -> Result<ToolOutcome> {
+        let mut replay = save;
+        loop {
+            if replay
+                && response.is_none()
+                && let Some((created, _, _)) = self.client.journaled(id)?
+                && client::now() >= created.saturating_add(self.client.retry_window_ms)
+            {
+                return Ok(failed(Class::unknown_effect(), false, &self.ceiling));
+            }
+            let reply = match response.take() {
+                Some(r) => r,
+                None if replay => self.client.replay_labeled(id).await,
+                None => self.client.outcome_labeled(id).await,
+            };
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(e) if matches!(e.downcast_ref(), Some(ClientError::JournalAlreadyUsed(_))) => {
+                    continue;
+                }
+                Err(e) if lost(&*e) && self.client.journaled(id)?.is_some() => {
+                    self.client.reconnect().await?;
+                    replay = save;
+                    if client::now() >= until {
+                        return Ok(pending(PendingOn::Provider, &self.ceiling));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let raw = &reply.json;
+            let delay = match raw["status"].as_str() {
+                Some("busy") => {
+                    replay = true;
+                    raw["retry_after_ms"]
+                        .as_u64()
+                        .ok_or("Missing retry delay")?
+                        .max(1)
+                }
+                Some("admitted") => {
+                    replay = false;
+                    50
+                }
+                Some("not-recorded") => {
+                    replay = true;
+                    0
+                }
+                _ => return outcome(reply, &self.ceiling, save, ty),
+            };
+            let next = client::now().saturating_add(delay);
+            if replay {
+                let (created, _, _) = self.client.journaled(id)?.ok_or("Missing request")?;
+                if next >= created.saturating_add(self.client.retry_window_ms)
+                    || raw["trimmed_before_ms"]
+                        .as_u64()
+                        .is_some_and(|t| created < t)
+                {
+                    return Ok(failed(Class::unknown_effect(), false, &self.ceiling));
+                }
+            }
+            if next >= until {
+                return Ok(pending(PendingOn::Provider, &self.ceiling));
+            }
+            if delay > 0 {
+                sleep(Duration::from_millis(delay)).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_protocol::outcome::Value as Data;
+
+    #[test]
+    fn t_tool_5_hidden_prices_have_identical_views_and_labels() {
+        let mut bound = Label::default();
+        bound
+            .0
+            .confidentiality
+            .push(vec![Atom::User("staff".into())]);
+        for status in ["withheld", "undisclosed"] {
+            let posted = |price| {
+                outcome(
+                    LabeledOutcome {
+                        json: json!({"status":status,"result":price,"minted":[]}),
+                        ..Default::default()
+                    },
+                    &bound,
+                    false,
+                    None,
+                )
+                .unwrap()
+            };
+            let a = posted(100);
+            let b = posted(200);
+            assert_eq!(a.disposition, Disposition::Ok);
+            assert_eq!(a.label, Some(bound.clone()));
+            assert_eq!(a.view, b.view);
+            assert!(a.view.unwrap().fields.is_none());
+        }
+    }
+
+    #[test]
+    fn instantiate_labels_the_handle_with_the_server_observation() {
+        let owner = SigningKey::from_seed(&[1; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        let address = client::at(&space, Entity::Row([3; 32]), vec![]).unwrap();
+        let mut label = Label::default();
+        label
+            .0
+            .confidentiality
+            .push(vec![Atom::User(owner.did().to_string())]);
+        let reply = LabeledOutcome {
+            json: json!({"status":"committed", "instance":address.to_string()}),
+            result_label: Some(label.0.clone()),
+            ..Default::default()
+        };
+        let out = outcome(reply, &Label::default(), false, None).unwrap();
+        assert_eq!(out.referents[0].label, Some(label));
+    }
+
+    #[test]
+    fn t_tool_16_the_server_labels_the_result_and_only_typed_references_mint_handles() {
+        let owner = SigningKey::from_seed(&[1; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        let row = client::at(&space, Entity::Row([3; 32]), vec![])
+            .unwrap()
+            .to_string();
+        let value = Data::Array(vec![
+            Some(Data::Ref([3; 32])),
+            Some(Data::text(&row.as_str().into())),
+        ]);
+        let mut ceiling = Label::default();
+        ceiling
+            .0
+            .confidentiality
+            .push(vec![Atom::User(owner.did().to_string())]);
+        let reply = LabeledOutcome {
+            json: json!({"status":"committed","result":[row,row],"minted":[]}),
+            result_references: client::reference_paths(&value),
+            result_label: Some(Default::default()),
+            ..Default::default()
+        };
+        let out = outcome(reply, &ceiling, false, None).unwrap();
+        assert_eq!(out.label, Some(Label::default()));
+        assert_eq!(out.referents.len(), 1);
+        assert_eq!(out.view.unwrap().field_referents[0].pointer, "/result/0");
+        let refused = LabeledOutcome {
+            json: json!({"status":"refused","class":"policy","detail":"denied"}),
+            detail_label: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            outcome(refused, &ceiling, false, None).unwrap().label,
+            Some(Label::default())
+        );
+        assert!(outcome(LabeledOutcome::default(), &ceiling, false, None).is_err());
+    }
+}

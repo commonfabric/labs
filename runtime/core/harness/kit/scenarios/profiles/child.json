@@ -1,0 +1,55 @@
+{
+  "model": {
+    "gateway": "kit",
+    "model": "gpt-kit"
+  },
+  "limits": {
+    "model_requests": 32,
+    "tool_calls": 40,
+    "elapsed_ms": 120000,
+    "output_bytes": 1048576,
+    "model_attempts": 4
+  },
+  "ceiling": {
+    "confidentiality": [],
+    "integrity": []
+  },
+  "enforcement": "enforce-strict",
+  "context_replacement": {
+    "when": "never"
+  },
+  "loop_tools": [],
+  "mounts": [
+    {
+      "source": "kit:workspace",
+      "target": "/workspace",
+      "writable": true
+    }
+  ],
+  "working_directory": "/workspace",
+  "network": {
+    "posture": "none"
+  },
+  "providers": [
+    {
+      "name": "sandbox",
+      "source": {
+        "built_in": {
+          "provider": "sandbox",
+          "settings": {
+            "runtime": "runsc"
+          }
+        }
+      },
+      "trust": "mediator",
+      "required": true,
+      "tools": [
+        "bash",
+        "read_file",
+        "view_image",
+        "edit_file",
+        "write_file"
+      ]
+    }
+  ]
+}

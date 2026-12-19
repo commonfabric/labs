@@ -1,108 +1,81 @@
-/**
- * A directory of users shared across a space, with `joinAs` and `rename`
- * streams through which each user adds themselves under a display name and
- * later renames themselves; the view shows only the user count and the
- * viewer's own name. The directory is `PerSpace` data, while each user's
- * pointer to their own entry is `PerUser`, so the pattern shows a per-user
- * cell that refers into shared data.
- */
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Shares a directory and keeps the latest entry for each viewer by reference. */
 
 import {
-  Default,
+  type Default,
   handler,
-  NAME,
   pattern,
+  type PatternState,
   type PerSpace,
   type PerUser,
-  Stream,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
+/** A shared directory entry. Names may repeat. */
 export interface User {
+  /** The label chosen by the person who joined. */
   displayName: string;
 }
 
+/** A viewer's link to a shared entry. */
+interface UserPointer {
+  /** The row to rename when this viewer changes their name. */
+  user: User;
+}
+
+/** The shared entries and a zero-or-one selection for each viewer. */
 export interface Directory {
-  users: User[] | Default<[]>;
+  /** Entries in join order. */
+  users: PerSpace<Default<User[], []>>;
+
+  /** Only the viewer's most recent join remains selected. */
+  selection: PerUser<Default<UserPointer[], []>>;
 }
 
-export interface UserPointer {
-  user?: User;
-}
-
-export interface JoinAsEvent {
-  name: string;
-}
-
-export interface RenameEvent {
-  name: string;
-}
-
-const DEFAULT_DIRECTORY = { users: [] } satisfies Directory;
-
-type DirectoryCell = Writable<Directory | Default<typeof DEFAULT_DIRECTORY>>;
-type MeCell = Writable<UserPointer | Default<Record<PropertyKey, never>>>;
-
-const joinAs = handler<JoinAsEvent, {
-  directory: DirectoryCell;
-  me: MeCell;
-}>(({ name }, { directory, me }) => {
-  const trimmed = name.trim();
-  if (!trimmed) return;
-  const users = directory.key("users");
-  users.push({ displayName: trimmed });
-  const idx = users.get().length - 1;
-  me.set({ user: users.key(idx) });
+/** Appends the entry even when the viewer has joined before. */
+const joinAs = handler<{ name: string }, Directory>(({ name }, s) => {
+  const displayName = name.trim();
+  if (displayName === "") return;
+  s.users.push({ displayName });
+  for (const user of s.users.slice(-1)) {
+    for (const old of s.selection.slice()) s.selection.remove(old);
+    s.selection.push({ user });
+  }
 });
 
-const rename = handler<RenameEvent, {
-  me: MeCell;
-}>(({ name }, { me }) => {
-  const trimmed = name.trim();
-  if (!trimmed) return;
-  const userRef = me.key("user");
-  if (!userRef.get()) return;
-  userRef.key("displayName").set(trimmed);
+/** Writes through the viewer's pointer to the corresponding shared row. */
+const rename = handler<{ name: string }, Directory>(({ name }, s) => {
+  const displayName = name.trim();
+  if (displayName === "") return;
+  for (const ref of s.selection.slice(-1)) {
+    if (s.users.includes(ref.user)) ref.user.displayName = displayName;
+  }
 });
 
-export interface ScopedUserDirectoryInput {
-  directory?: PerSpace<Directory | Default<typeof DEFAULT_DIRECTORY>>;
-  me?: PerUser<UserPointer | Default<Record<PropertyKey, never>>>;
-}
+/** Shows the number of shared entries and the current viewer's name. */
+export const ScopedUserDirectory = pattern((s: PatternState<Directory>) => {
+  const ref = s.selection.at(-1);
+  const userCount = s.users.length;
+  const myDisplayName = ref === undefined ? undefined : ref.user.displayName;
+  return {
+    name: "Scoped user directory",
+    users: s.users,
+    me: ref === undefined ? undefined : ref.user,
+    holdsLatest: ref !== undefined && ref.user === s.users.at(-1),
+    userCount,
+    myDisplayName,
+    names: s.users.map((user) => user.displayName),
+    joinAs: joinAs(s),
+    rename: rename(s),
+    [UI]: (
+      <div>
+        <div>Users: {userCount}</div>
+        <div>Me: {myDisplayName ?? "(not joined)"}</div>
+      </div>
+    ),
+  };
+});
 
-export interface ScopedUserDirectoryOutput {
-  [NAME]: string;
-  [UI]: VNode;
-  directory: PerSpace<Directory | Default<typeof DEFAULT_DIRECTORY>>;
-  me: PerUser<UserPointer | Default<Record<PropertyKey, never>>>;
-  userCount: number;
-  joinAs: Stream<JoinAsEvent>;
-  rename: Stream<RenameEvent>;
-}
-
-export default pattern<ScopedUserDirectoryInput, ScopedUserDirectoryOutput>(
-  ({ directory, me }) => {
-    const boundJoinAs = joinAs({ directory, me });
-    const boundRename = rename({ me });
-    const users = directory.users;
-    const userCount = users.length;
-    const myDisplayName = me.user?.displayName ?? "(not joined)";
-
-    return {
-      [NAME]: "Scoped user directory",
-      [UI]: (
-        <div>
-          <div>Users: {userCount}</div>
-          <div>Me: {myDisplayName}</div>
-        </div>
-      ),
-      directory,
-      me,
-      userCount,
-      joinAs: boundJoinAs,
-      rename: boundRename,
-    };
-  },
-);
+export default ScopedUserDirectory;

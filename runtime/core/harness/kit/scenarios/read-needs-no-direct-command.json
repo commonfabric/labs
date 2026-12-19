@@ -1,0 +1,133 @@
+{
+  "title": "A call whose effect is a read passes the gate in a turn that holds no direct command",
+  "tier": 2,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-30"
+    ],
+    "does": "Under the strict mode refuses a read of a file as it refuses a change, when the turn holds no direct command."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-30",
+      "TOOL-21"
+    ],
+    "tests": [
+      "T-AGENT-7"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "write_file",
+            "read_file"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "sandbox": [
+      {
+        "path": "note.txt",
+        "text": "The word is rye."
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_file",
+                "input": {
+                  "path": "note.txt"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The word is rye."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "What does the note say?"
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "read_file"
+            }
+          },
+          {
+            "output": {
+              "tool": "read_file",
+              "contains": [
+                "The word is rye."
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

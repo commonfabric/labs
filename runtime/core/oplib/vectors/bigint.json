@@ -1,0 +1,903 @@
+{
+  "format": 1,
+  "family": "bigint",
+  "cases": [
+    {
+      "operation": "+",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        },
+        {
+          "bigint": "-1"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": "-",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        },
+        {
+          "bigint": "-1"
+        }
+      ],
+      "output": {
+        "bigint": "-9223372036854775807"
+      }
+    },
+    {
+      "operation": "*",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        },
+        {
+          "bigint": "-1"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": "/",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        },
+        {
+          "bigint": "-1"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": "%",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        },
+        {
+          "bigint": "-1"
+        }
+      ],
+      "output": {
+        "bigint": "0"
+      }
+    },
+    {
+      "operation": "<",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        },
+        {
+          "bigint": "-1"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": ">",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        },
+        {
+          "bigint": "-1"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": "<=",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        },
+        {
+          "bigint": "-1"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": ">=",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        },
+        {
+          "bigint": "-1"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": "===",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        },
+        {
+          "bigint": "-1"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": "!==",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        },
+        {
+          "bigint": "-1"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "asIntN",
+      "inputs": [
+        {
+          "f64": "4050000000000000"
+        },
+        {
+          "bigint": "-9223372036854775808"
+        }
+      ],
+      "output": {
+        "bigint": "-9223372036854775808"
+      }
+    },
+    {
+      "operation": "String",
+      "inputs": [
+        {
+          "bigint": "-9223372036854775808"
+        }
+      ],
+      "output": "-9223372036854775808"
+    },
+    {
+      "operation": "+",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": "-",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": {
+        "bigint": "9223372036854775806"
+      }
+    },
+    {
+      "operation": "*",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": {
+        "bigint": "9223372036854775807"
+      }
+    },
+    {
+      "operation": "/",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": {
+        "bigint": "9223372036854775807"
+      }
+    },
+    {
+      "operation": "%",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": {
+        "bigint": "0"
+      }
+    },
+    {
+      "operation": "<",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": ">",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "<=",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": ">=",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "===",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": "!==",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "asIntN",
+      "inputs": [
+        {
+          "f64": "4050000000000000"
+        },
+        {
+          "bigint": "9223372036854775807"
+        }
+      ],
+      "output": {
+        "bigint": "9223372036854775807"
+      }
+    },
+    {
+      "operation": "String",
+      "inputs": [
+        {
+          "bigint": "9223372036854775807"
+        }
+      ],
+      "output": "9223372036854775807"
+    },
+    {
+      "operation": "+",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "3"
+        }
+      ],
+      "output": {
+        "bigint": "-4"
+      }
+    },
+    {
+      "operation": "-",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "3"
+        }
+      ],
+      "output": {
+        "bigint": "-10"
+      }
+    },
+    {
+      "operation": "*",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "3"
+        }
+      ],
+      "output": {
+        "bigint": "-21"
+      }
+    },
+    {
+      "operation": "/",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "3"
+        }
+      ],
+      "output": {
+        "bigint": "-2"
+      }
+    },
+    {
+      "operation": "%",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "3"
+        }
+      ],
+      "output": {
+        "bigint": "-1"
+      }
+    },
+    {
+      "operation": "<",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "3"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": ">",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "3"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": "<=",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "3"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": ">=",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "3"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": "===",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "3"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": "!==",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "3"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "asIntN",
+      "inputs": [
+        {
+          "f64": "4050000000000000"
+        },
+        {
+          "bigint": "-7"
+        }
+      ],
+      "output": {
+        "bigint": "-7"
+      }
+    },
+    {
+      "operation": "String",
+      "inputs": [
+        {
+          "bigint": "-7"
+        }
+      ],
+      "output": "-7"
+    },
+    {
+      "operation": "+",
+      "inputs": [
+        {
+          "bigint": "1"
+        },
+        {
+          "bigint": "0"
+        }
+      ],
+      "output": {
+        "bigint": "1"
+      }
+    },
+    {
+      "operation": "-",
+      "inputs": [
+        {
+          "bigint": "1"
+        },
+        {
+          "bigint": "0"
+        }
+      ],
+      "output": {
+        "bigint": "1"
+      }
+    },
+    {
+      "operation": "*",
+      "inputs": [
+        {
+          "bigint": "1"
+        },
+        {
+          "bigint": "0"
+        }
+      ],
+      "output": {
+        "bigint": "0"
+      }
+    },
+    {
+      "operation": "/",
+      "inputs": [
+        {
+          "bigint": "1"
+        },
+        {
+          "bigint": "0"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": "%",
+      "inputs": [
+        {
+          "bigint": "1"
+        },
+        {
+          "bigint": "0"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": "<",
+      "inputs": [
+        {
+          "bigint": "1"
+        },
+        {
+          "bigint": "0"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": ">",
+      "inputs": [
+        {
+          "bigint": "1"
+        },
+        {
+          "bigint": "0"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "<=",
+      "inputs": [
+        {
+          "bigint": "1"
+        },
+        {
+          "bigint": "0"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": ">=",
+      "inputs": [
+        {
+          "bigint": "1"
+        },
+        {
+          "bigint": "0"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "===",
+      "inputs": [
+        {
+          "bigint": "1"
+        },
+        {
+          "bigint": "0"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": "!==",
+      "inputs": [
+        {
+          "bigint": "1"
+        },
+        {
+          "bigint": "0"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "asIntN",
+      "inputs": [
+        {
+          "f64": "4050000000000000"
+        },
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": {
+        "bigint": "1"
+      }
+    },
+    {
+      "operation": "String",
+      "inputs": [
+        {
+          "bigint": "1"
+        }
+      ],
+      "output": "1"
+    },
+    {
+      "operation": "BigInt(x)",
+      "inputs": [
+        "-9223372036854775808"
+      ],
+      "output": {
+        "bigint": "-9223372036854775808"
+      }
+    },
+    {
+      "operation": "BigInt(x)",
+      "inputs": [
+        "9223372036854775808"
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": "BigInt(x)",
+      "inputs": [
+        "1.5"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "BigInt(number)",
+      "inputs": [
+        {
+          "f64": "8000000000000000"
+        }
+      ],
+      "output": {
+        "bigint": "0"
+      }
+    },
+    {
+      "operation": "BigInt(number)",
+      "inputs": [
+        {
+          "f64": "c3e0000000000000"
+        }
+      ],
+      "output": {
+        "bigint": "-9223372036854775808"
+      }
+    },
+    {
+      "operation": "BigInt(number)",
+      "inputs": [
+        {
+          "f64": "43e0000000000000"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": "BigInt(number)",
+      "inputs": [
+        {
+          "f64": "3ff8000000000000"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": "BigInt(number)",
+      "inputs": [
+        {
+          "f64": "7ff8000000000000"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": "**",
+      "inputs": [
+        {
+          "bigint": "2"
+        },
+        {
+          "bigint": "62"
+        }
+      ],
+      "output": {
+        "bigint": "4611686018427387904"
+      }
+    },
+    {
+      "operation": "<<",
+      "inputs": [
+        {
+          "bigint": "2"
+        },
+        {
+          "bigint": "62"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": ">>",
+      "inputs": [
+        {
+          "bigint": "2"
+        },
+        {
+          "bigint": "62"
+        }
+      ],
+      "output": {
+        "bigint": "0"
+      }
+    },
+    {
+      "operation": "**",
+      "inputs": [
+        {
+          "bigint": "-2"
+        },
+        {
+          "bigint": "63"
+        }
+      ],
+      "output": {
+        "bigint": "-9223372036854775808"
+      }
+    },
+    {
+      "operation": "<<",
+      "inputs": [
+        {
+          "bigint": "-2"
+        },
+        {
+          "bigint": "63"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": ">>",
+      "inputs": [
+        {
+          "bigint": "-2"
+        },
+        {
+          "bigint": "63"
+        }
+      ],
+      "output": {
+        "bigint": "-1"
+      }
+    },
+    {
+      "operation": "**",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "-2"
+        }
+      ],
+      "output": {
+        "fault": "RangeError"
+      }
+    },
+    {
+      "operation": "<<",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "-2"
+        }
+      ],
+      "output": {
+        "bigint": "-2"
+      }
+    },
+    {
+      "operation": ">>",
+      "inputs": [
+        {
+          "bigint": "-7"
+        },
+        {
+          "bigint": "-2"
+        }
+      ],
+      "output": {
+        "bigint": "-28"
+      }
+    },
+    {
+      "operation": "BigInt(scalar)",
+      "inputs": [
+        false
+      ],
+      "output": {
+        "bigint": "0"
+      }
+    },
+    {
+      "operation": "BigInt(scalar)",
+      "inputs": [
+        true
+      ],
+      "output": {
+        "bigint": "1"
+      }
+    },
+    {
+      "operation": "BigInt(scalar)",
+      "inputs": [
+        {
+          "bigint": "1152921504606846976"
+        }
+      ],
+      "output": {
+        "bigint": "1152921504606846976"
+      }
+    }
+  ]
+}

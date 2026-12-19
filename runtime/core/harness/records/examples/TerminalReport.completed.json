@@ -1,0 +1,146 @@
+{
+  "schema": {
+    "name": "TerminalReport",
+    "revision": 2
+  },
+  "session": "ses_7f3a",
+  "turn": "turn_1",
+  "run": "run_1",
+  "outcome": {
+    "state": "completed",
+    "result": {
+      "order": "Two sourdough loaves for Friday."
+    },
+    "message": "The order is placed and confirmed.",
+    "ending": "completed"
+  },
+  "started": 1797238801000,
+  "ended": 1797238837000,
+  "mode": "enforce-explicit",
+  "reduced_assurance": [
+    {
+      "reason": "unvouched-provider",
+      "provider": "bakery"
+    }
+  ],
+  "usage": {
+    "direct": {
+      "records": 3,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "responses"
+          },
+          "records": 3,
+          "tokens": {
+            "input": 6540,
+            "output": 422,
+            "cache_read": 1024,
+            "cache_write": 96,
+            "reasoning": 64
+          }
+        }
+      ],
+      "reported_cost": {
+        "total": {
+          "amount": 0.0343,
+          "currency": "USD"
+        }
+      },
+      "estimated_cost": {
+        "total": {
+          "amount": 0.0371,
+          "currency": "USD",
+          "price_table": "deployment-prices",
+          "price_table_version": "2026-12-01"
+        }
+      }
+    },
+    "tool_calls": {
+      "records": 1,
+      "tokens": [
+        {
+          "source": {
+            "provider": "bakery"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 310,
+            "output": 44
+          }
+        }
+      ],
+      "reported_cost": {
+        "absent": "incomplete-coverage"
+      },
+      "estimated_cost": {
+        "absent": "unsupported-pricing"
+      }
+    },
+    "with_children": {
+      "records": 5,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "responses"
+          },
+          "records": 3,
+          "tokens": {
+            "input": 6540,
+            "output": 422,
+            "cache_read": 1024,
+            "cache_write": 96,
+            "reasoning": 64
+          }
+        },
+        {
+          "source": {
+            "provider": "bakery"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 310,
+            "output": 44
+          }
+        },
+        {
+          "source": {
+            "adapter": "chat"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 900,
+            "output": 60
+          }
+        }
+      ],
+      "reported_cost": {
+        "absent": "incomplete-coverage"
+      },
+      "estimated_cost": {
+        "absent": "unsupported-pricing"
+      }
+    }
+  },
+  "children": [
+    {
+      "call": "run_1:resp_3:0",
+      "session": "ses_91c2",
+      "run": "run_c1",
+      "profile": "research",
+      "state": "completed",
+      "records": "ses_91c2"
+    }
+  ],
+  "resources": [
+    {
+      "call": "run_1:resp_1:0",
+      "resource": {
+        "kind": "report",
+        "locator": "The file `flavors-2026-12-18.csv` in the endpoint's store.",
+        "retention": "Kept for 30 days.",
+        "removal": "Removed by `DELETE /reports/flavors-2026-12-18.csv`."
+      }
+    }
+  ]
+}

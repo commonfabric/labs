@@ -1,21 +1,15 @@
 # Hosted pattern authoring implementation plan
 
-Implement the product contract in
-[`../specs/hosted-pattern-authoring.md`](../specs/hosted-pattern-authoring.md).
+For background, see the [archived authoring design](../history/specs/hosted-pattern-authoring.md).
 The smallest useful system has one hosted agent session, two authoring
 operations, and three thin entry points. It does not require a multi-phase
 authoring pipeline or server-primary pattern execution.
 
 ## Status
 
-Not started, and likely superseded: the
-[archived agent requests design](../history/plans/agent-requests-and-work-queue.md)
-records the design for hosting a
-`cf-harness` run for a person's request as a general capability, with the
-`pattern-author` profile doing the authoring. The live
-[agent capability](../common/capabilities/agent.md) describes the implemented
-request surface; the stages below stay as the inventory of what an authoring
-request additionally owes (target binding, verification, publication).
+This proposal covers target binding, verification and publication for a
+hosted `cf-harness` run with the `pattern-author` profile. The
+[architecture](../specs/agent-harness/README.md) defines the harness boundary.
 
 ## Working rules
 
@@ -122,10 +116,8 @@ and recovered after a service restart. No stage can publish source yet.
 - [ ] Add provider-independent fixtures for compile failure, test failure,
   repair followed by success, cancellation, and process recovery.
 
-The harness fabric session
-(`runtime/cf-harness/src/fabric-session.ts`) provides a host-side,
-authorization-verified runtime target with no fabric credential inside the
-sandbox; the adapter builds on it rather than constructing its own.
+Use the [Fabric provider](../../runtime/core/harness/fabric/) to authorize
+the target on the host. Keep the credential outside the sandbox.
 
 Success means a server-hosted session can produce a candidate and objective
 verification evidence. The target remains unchanged.
@@ -194,8 +186,8 @@ once and every failure leaves it unchanged.
 - [ ] Add one browser test and one CLI test that assert the same service request
   and final source revision.
 
-The harness handle table and diagnostic scrubber
-(`runtime/cf-harness/src/handle-table.ts`) redact fabric identifiers at the
+The harness [handle table](../../runtime/core/harness/loop/src/handles.rs)
+and diagnostic scrubber must redact fabric identifiers at the
 model boundary; the identifier-free progress events here are a separate
 person-facing projection, but they reuse that scrubber rather than
 reimplementing identifier detection.
@@ -295,9 +287,7 @@ It does not block this plan.
 
 ## Required documentation updates while implementing
 
-- Update
-  [`../specs/piece-source-lifecycle.md`](../specs/piece-source-lifecycle.md)
-  when the LLM-backed create and edit status changes.
+- Update this plan when the LLM-backed create and edit status changes.
 - Update the `cf-harness` implementation profile when the hosted adapter changes
   its claimed execution or CFC behavior.
 - Add operator documentation for provider configuration, session retention,

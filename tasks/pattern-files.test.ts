@@ -3,8 +3,8 @@ import { fromFileUrl } from "@std/path/from-file-url";
 import { join } from "@std/path/join";
 import {
   collectAllPatternFiles,
-  collectBaselineKeys,
   collectPatternFiles,
+  collectRowPatternFiles,
   isIframeGuestBundle,
   isPatternSource,
   matchesPatternFilter,
@@ -18,64 +18,66 @@ import {
 import { describe, it } from "@commonfabric/test-support/test";
 
 describe("isPatternSource", () => {
+  const fixtureSource = (path: string) =>
+    isPatternSource(path.replace("patterns/", "fixtures/"), "fixtures");
   it("accepts authored .ts and .tsx entries", () => {
-    expect(isPatternSource("patterns/system/notes/note.tsx")).toBe(true);
-    expect(isPatternSource("patterns/system/home/home.tsx")).toBe(true);
-    expect(isPatternSource("patterns/dev/factory-outputs/vehicles.ts")).toBe(
+    expect(fixtureSource("patterns/system/notes/note.tsx")).toBe(true);
+    expect(fixtureSource("patterns/system/home/home.tsx")).toBe(true);
+    expect(fixtureSource("patterns/dev/factory-outputs/vehicles.ts")).toBe(
       true,
     );
   });
 
   it("rejects test files, which are never update targets themselves", () => {
-    expect(isPatternSource("patterns/system/notes/note.test.tsx")).toBe(
+    expect(fixtureSource("patterns/system/notes/note.test.tsx")).toBe(
       false,
     );
-    expect(isPatternSource("patterns/dev/factory-outputs/vehicles.test.ts"))
+    expect(fixtureSource("patterns/dev/factory-outputs/vehicles.test.ts"))
       .toBe(false);
   });
 
   it("rejects non-source files, including the baselines this gate writes", () => {
-    expect(isPatternSource("patterns/README.md")).toBe(false);
+    expect(fixtureSource("patterns/README.md")).toBe(false);
     expect(
-      isPatternSource(
+      fixtureSource(
         "patterns/baselines/a.tsx/20260101T000000Z-x.json",
       ),
     ).toBe(false);
   });
 
   it("rejects the excluded trees and files", () => {
-    expect(isPatternSource("patterns/integration/foo.ts")).toBe(false);
-    expect(isPatternSource("patterns/tools/foo.ts")).toBe(false);
-    expect(isPatternSource("patterns/apps/topics/tools/topics.ts")).toBe(
+    expect(fixtureSource("patterns/integration/foo.ts")).toBe(false);
+    expect(fixtureSource("patterns/tools/foo.ts")).toBe(false);
+    expect(fixtureSource("patterns/apps/topics/tools/topics.ts")).toBe(
       false,
     );
-    expect(isPatternSource("patterns/apps/topics/tools.tsx")).toBe(true);
-    expect(isPatternSource("patterns/system/notes/tools/note.tsx")).toBe(
+    expect(fixtureSource("patterns/apps/topics/tools.tsx")).toBe(true);
+    expect(fixtureSource("patterns/system/notes/tools/note.tsx")).toBe(
       true,
     );
-    expect(isPatternSource("patterns/mod.ts")).toBe(false);
+    expect(fixtureSource("patterns/mod.ts")).toBe(false);
   });
 
   it("rejects authored iframe support modules", () => {
     expect(
-      isPatternSource("patterns/iframe-notes/contract.ts"),
+      fixtureSource("patterns/iframe-notes/contract.ts"),
     ).toBe(false);
-    expect(isPatternSource("patterns/iframe-notes/guest.ts")).toBe(
+    expect(fixtureSource("patterns/iframe-notes/guest.ts")).toBe(
       false,
     );
-    expect(isPatternSource("patterns/iframe-notes/guest.tsx")).toBe(
+    expect(fixtureSource("patterns/iframe-notes/guest.tsx")).toBe(
       false,
     );
-    expect(isPatternSource("patterns/iframe-notes/main.tsx")).toBe(
+    expect(fixtureSource("patterns/iframe-notes/main.tsx")).toBe(
       true,
     );
   });
 
   it("does not reserve iframe support basenames outside iframe patterns", () => {
-    expect(isPatternSource("patterns/notebook/contract.ts")).toBe(
+    expect(fixtureSource("patterns/notebook/contract.ts")).toBe(
       true,
     );
-    expect(isPatternSource("patterns/notebook/guest.ts")).toBe(true);
+    expect(fixtureSource("patterns/notebook/guest.ts")).toBe(true);
     expect(
       isPatternSource("connectors/example/pattern/guest.ts", "."),
     ).toBe(true);
@@ -113,7 +115,7 @@ describe("isIframeGuestBundle", () => {
 });
 
 describe("patternKey", () => {
-  it("strips the patterns root, leaving the toolshed route suffix", () => {
+  it("strips the patterns root, leaving the pattern key", () => {
     // The key is also the path the updater resolves `?identity` against, so it
     // has to be exactly the route suffix — not a basename, not an absolute path.
     expect(patternKey("patterns/system/home/home.tsx")).toBe(
@@ -126,19 +128,7 @@ describe("patternKey", () => {
     expect(patternKey("elsewhere/home.tsx")).toBe("elsewhere/home.tsx");
   });
 
-  it("preserves the deployed keys of connector-owned patterns", () => {
-    expect(
-      patternKey("connectors/agents/debug-view/main.tsx"),
-    ).toBe("agent-sessions-debug/main.tsx");
-    expect(
-      patternKey("connectors/github/activity-view/main.tsx"),
-    ).toBe("github-activity/main.tsx");
-  });
-
   it("normalizes Windows paths before deriving a deployed key", () => {
-    expect(
-      patternKey("connectors\\agents\\debug-view\\main.tsx"),
-    ).toBe("agent-sessions-debug/main.tsx");
     expect(
       patternKey(
         "C:\\repo\\patterns\\system\\home\\home.tsx",
@@ -157,29 +147,26 @@ describe("normalizePatternPath", () => {
 });
 
 describe("patternPath", () => {
-  it("returns the source path for central and connector-owned patterns", () => {
+  it("returns the source path for a pattern key", () => {
     expect(patternPath("system/home/home.tsx")).toBe(
       "patterns/system/home/home.tsx",
-    );
-    expect(patternPath("agent-sessions-debug/main.tsx")).toBe(
-      "connectors/agents/debug-view/main.tsx",
     );
   });
 });
 
 describe("matchesPatternFilter", () => {
   it("matches both source paths and preserved deployed keys", () => {
-    const path = "connectors/agents/debug-view/main.tsx";
-    expect(matchesPatternFilter(path, "debug-view")).toBe(true);
-    expect(matchesPatternFilter(path, "agent-sessions-debug")).toBe(true);
-    expect(matchesPatternFilter(path, "github-activity")).toBe(false);
+    const path = "patterns/system/home/main.tsx";
+    expect(matchesPatternFilter(path, "home")).toBe(true);
+    expect(matchesPatternFilter(path, "system/home")).toBe(true);
+    expect(matchesPatternFilter(path, "system/fabrichat")).toBe(false);
   });
 
   it("matches a preserved key for a Windows source path", () => {
     expect(
       matchesPatternFilter(
-        "connectors\\agents\\debug-view\\main.tsx",
-        "agent-sessions-debug",
+        "patterns\\system\\home\\main.tsx",
+        "system/home",
       ),
     ).toBe(true);
   });
@@ -187,8 +174,8 @@ describe("matchesPatternFilter", () => {
   it("normalizes a Windows path filter", () => {
     expect(
       matchesPatternFilter(
-        "connectors\\agents\\debug-view\\main.tsx",
-        "connectors\\agents\\debug-view",
+        "patterns\\system\\home\\main.tsx",
+        "patterns\\system\\home",
       ),
     ).toBe(true);
   });
@@ -199,32 +186,23 @@ describe("patternRoot", () => {
     expect(patternRoot("patterns/system/home/home.tsx")).toBe(
       "patterns",
     );
-    expect(patternRoot("connectors/agents/debug-view/main.tsx"))
-      .toBe(".");
-    expect(patternRoot("connectors\\agents\\debug-view\\main.tsx"))
-      .toBe(".");
   });
 });
 
 describe("collectPatternFiles", () => {
-  // `PATTERNS_DIR` is repo-root-relative, which is right for the task (always
-  // run via `deno task` from the root) but wrong for a test: the workspace
-  // runner invokes tests from the package directory. Resolve from this file
-  // instead so the test does not depend on the working directory.
-  const patternsDir = fromFileUrl(
-    new URL("../patterns", import.meta.url),
-  );
-
-  it("returns a sorted set of real pattern sources and no baselines", async () => {
-    const files = await collectPatternFiles(patternsDir);
-
-    expect(files.length).toBeGreaterThan(100);
-    expect([...files].sort()).toEqual(files);
-    expect(files.includes(`${patternsDir}/system/home/home.tsx`)).toBe(true);
-    expect(files.some((f) => f.includes("/baselines/"))).toBe(false);
-    expect(files.some((f) => f.endsWith(".test.tsx"))).toBe(false);
-    expect(files.some((f) => f.startsWith(`${patternsDir}/integration/`)))
-      .toBe(false);
+  it("keeps row modules out of the Cell collector and sorts the native inputs", async () => {
+    const root = fromFileUrl(new URL("..", import.meta.url));
+    expect(await collectPatternFiles(join(root, PATTERNS_DIR))).toEqual([]);
+    const files = await collectRowPatternFiles(root);
+    expect(files).toContain("patterns/system/home/main.tsx");
+    for (const example of ["guest-counter", "guest-list"]) {
+      const dir = `patterns/examples/${example}`;
+      expect(files).toContain(`${dir}/main.tsx`);
+      expect(files).toContain(`${dir}/contract.ts`);
+      expect(files).not.toContain(`${dir}/guest.ts`);
+    }
+    expect(files.toSorted()).toEqual(files);
+    expect(files.some((file) => /\.test\.tsx?$/.test(file))).toBe(false);
   });
 
   it("excludes by path relative to the root it was given, not the repo root", () => {
@@ -265,50 +243,16 @@ describe("collectAllPatternFiles", () => {
           "",
         );
       }
-      await Deno.mkdir(join(root, "patterns/a"));
+      await Deno.mkdir(join(root, "patterns/a"), { recursive: true });
       await Deno.writeTextFile(join(root, "patterns/a/a.tsx"), "");
 
       expect(await collectAllPatternFiles(root)).toEqual(
         [
-          "patterns/a/a.tsx",
           ...PATTERN_TREES.map((tree) => `${tree.directory}/z/z.tsx`),
         ].sort(),
       );
     } finally {
       await Deno.remove(root, { recursive: true });
-    }
-  });
-});
-
-describe("collectBaselineKeys", () => {
-  it("returns the sorted pattern directories at any depth, and no files", async () => {
-    const dir = await Deno.makeTempDir({ prefix: "pattern-files-" });
-    try {
-      await Deno.mkdir(`${dir}/system/home/home.tsx`, { recursive: true });
-      await Deno.writeTextFile(`${dir}/system/home/home.tsx/a.json`, "");
-      await Deno.mkdir(`${dir}/counter.ts`);
-      await Deno.writeTextFile(`${dir}/README.md`, "");
-      await Deno.writeTextFile(`${dir}/system/stray.tsx`, "");
-
-      expect(await collectBaselineKeys(dir)).toEqual([
-        "counter.ts",
-        "system/home/home.tsx",
-      ]);
-    } finally {
-      await Deno.remove(dir, { recursive: true });
-    }
-  });
-
-  it("returns no keys for an absent tree, and throws for one it cannot read", async () => {
-    const dir = await Deno.makeTempDir({ prefix: "pattern-files-" });
-    try {
-      await Deno.writeTextFile(`${dir}/file`, "");
-
-      expect(await collectBaselineKeys(`${dir}/absent`)).toEqual([]);
-      await expect(collectBaselineKeys(`${dir}/file`)).rejects
-        .toThrow(Deno.errors.NotADirectory);
-    } finally {
-      await Deno.remove(dir, { recursive: true });
     }
   });
 });

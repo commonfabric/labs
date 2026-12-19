@@ -1,0 +1,467 @@
+{
+  "prompt_from_request": true,
+  "schema": {
+    "name": "Snapshot",
+    "revision": 5
+  },
+  "session": "ses_7f3a",
+  "opened": 1797238800000,
+  "idempotency_key": "open-4412",
+  "profile": {
+    "prompt_confidentiality": [],
+    "instructions": "You help the bakery's customers place and track orders.",
+    "model": {
+      "gateway": "primary",
+      "model": "example-large",
+      "controls": {
+        "reasoning_effort": "medium"
+      },
+      "native_tools": [
+        "web_search"
+      ]
+    },
+    "limits": {
+      "model_requests": 40,
+      "tool_calls": 120,
+      "elapsed_ms": 900000,
+      "output_bytes": 4194304,
+      "model_attempts": 3,
+      "context_tokens": 200000,
+      "cost": {
+        "amount": 2.5,
+        "currency": "USD"
+      }
+    },
+    "ceiling": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          }
+        ]
+      ],
+      "integrity": []
+    },
+    "enforcement": "enforce-explicit",
+    "context_replacement": {
+      "when": "at-share",
+      "share": 0.8
+    },
+    "providers": [
+      {
+        "name": "sandbox",
+        "source": {
+          "built_in": {
+            "provider": "sandbox",
+            "settings": {
+              "image": "default"
+            }
+          }
+        },
+        "trust": "mediator",
+        "required": true,
+        "tools": [
+          "run_command",
+          "read_file"
+        ]
+      },
+      {
+        "name": "bakery",
+        "source": {
+          "tool_endpoint": {
+            "connect": {
+              "unix": "/run/bakery/tools.sock"
+            },
+            "secret": {
+              "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            },
+            "spaces": [
+              "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV"
+            ],
+            "caller": {
+              "shop": "north",
+              "ticket": 4412
+            }
+          }
+        },
+        "trust": "unvouched",
+        "required": false,
+        "tools": [
+          "save_note",
+          "list_flavors",
+          "confirm_order"
+        ],
+        "default_label": {
+          "confidentiality": [
+            [
+              {
+                "user": "did:key:z6MkAda"
+              }
+            ]
+          ],
+          "integrity": []
+        },
+        "mediator": "bakery-server",
+        "destination": {
+          "kind": "tool-endpoint"
+        }
+      }
+    ],
+    "loop_tools": [
+      "finish",
+      "submit_result",
+      "report_progress",
+      "delegate"
+    ],
+    "child_profiles": [
+      "research"
+    ],
+    "mounts": [
+      {
+        "source": "/srv/bakery/workspace",
+        "target": "/workspace",
+        "writable": true
+      },
+      {
+        "source": "/srv/bakery/prices",
+        "target": "/prices",
+        "writable": false,
+        "label": {
+          "confidentiality": [
+            [
+              {
+                "service": "bakery-staff"
+              }
+            ]
+          ],
+          "integrity": []
+        }
+      }
+    ],
+    "working_directory": "/workspace",
+    "network": {
+      "posture": "constrained",
+      "destinations": [
+        "api.example.com:443"
+      ]
+    },
+    "skills": [
+      "order-forms"
+    ],
+    "owes": [
+      {
+        "result": {
+          "schema": {
+            "type": "object",
+            "properties": {
+              "order": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "order"
+            ]
+          }
+        }
+      },
+      {
+        "receipt": {
+          "name": "order_receipt"
+        }
+      }
+    ],
+    "owed_reminders": 2,
+    "attachments": {
+      "media_types": [
+        "image/png",
+        "image/jpeg"
+      ],
+      "max_bytes": 5242880
+    },
+    "idle_ms": 600000,
+    "pending_ms": 86400000
+  },
+  "model": {
+    "gateway": "primary",
+    "adapter": "responses",
+    "format": "responses",
+    "model": "example-large",
+    "context_tokens": 200000,
+    "native_tools": [
+      "web_search"
+    ],
+    "controls": {
+      "reasoning_effort": "medium"
+    },
+    "compacts": true
+  },
+  "credential": {
+    "owner": "bakery-operations",
+    "source": "the harness's home",
+    "account": "acct-5d1c"
+  },
+  "workspace": "/srv/bakery/workspace",
+  "providers": [
+    {
+      "name": "sandbox",
+      "state": {
+        "state": "opened"
+      },
+      "tools": [
+        {
+          "name": "run_command",
+          "title": "Run a command",
+          "description": "Runs a shell command in the sandbox.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "command": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ]
+          },
+          "effect": "change",
+          "concurrent": false,
+          "runs_in": "sandbox"
+        },
+        {
+          "name": "read_file",
+          "title": "Read a file",
+          "description": "Reads a file under the mounts.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          },
+          "effect": "read",
+          "concurrent": true,
+          "runs_in": "sandbox"
+        }
+      ]
+    },
+    {
+      "name": "bakery",
+      "sinks": {
+        "save_note": {
+          "confidentiality": [[{ "user": "did:key:z6MkAda" }]],
+          "integrity": []
+        }
+      },
+      "state": {
+        "state": "opened"
+      },
+      "tools": [
+        {
+          "name": "list_flavors",
+          "title": "List flavors",
+          "description": "Lists the breads the bakery sells today.",
+          "input_schema": {
+            "type": "object",
+            "properties": {}
+          },
+          "effect": "read",
+          "concurrent": true,
+          "repeatable_for_ms": 60000,
+          "runs_in": "service"
+        },
+        {
+          "name": "confirm_order",
+          "title": "Confirm an order",
+          "description": "Asks the customer to confirm an order on their own device.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "order": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              },
+              "receipt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "order"
+            ]
+          },
+          "effect": "by-input",
+          "references": [
+            {
+              "pointer": "/order",
+              "kind": "order"
+            },
+            {
+              "pointer": "/receipt"
+            }
+          ],
+          "concurrent": false,
+          "runs_in": "service",
+          "owes": [
+            {
+              "receipt": {
+                "name": "order_receipt"
+              }
+            }
+          ],
+          "view_bytes": 16384
+        },
+        {
+          "name": "save_note",
+          "title": "Save note",
+          "description": "Saves a private note.",
+          "input_schema": {
+            "type": "object"
+          },
+          "effect": "change",
+          "concurrent": false,
+          "runs_in": "service"
+        }
+      ],
+      "authority": "Addresses in the space did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV."
+    }
+  ],
+  "tools": [
+    "run_command",
+    "read_file",
+    "save_note",
+    "list_flavors",
+    "confirm_order",
+    "finish",
+    "submit_result",
+    "report_progress",
+    "delegate"
+  ],
+  "reduced_assurance": [
+    {
+      "reason": "unvouched-provider",
+      "provider": "bakery"
+    }
+  ],
+  "attribution": {
+    "invoker": {
+      "value": "service",
+      "source": "caller"
+    },
+    "session": {
+      "value": "ses_7f3a",
+      "source": "harness"
+    },
+    "principal": {
+      "value": "host-3",
+      "source": "harness"
+    },
+    "command": {
+      "value": "serve",
+      "source": "harness"
+    },
+    "ci": {
+      "value": "actions:build:1182",
+      "source": "harness"
+    },
+    "dispatch": {
+      "value": "interactive",
+      "source": "caller"
+    },
+    "agent": {
+      "value": "none",
+      "source": "harness"
+    },
+    "service": {
+      "value": "bakery-web",
+      "source": "caller"
+    }
+  },
+  "caller": {
+    "ticket": 4412,
+    "shop": "north"
+  },
+  "child_profiles": {
+    "research": {
+      "model": {
+        "gateway": "primary",
+        "model": "example-small"
+      },
+      "limits": {
+        "model_requests": 3,
+        "tool_calls": 12,
+        "elapsed_ms": 120000,
+        "output_bytes": 65536,
+        "model_attempts": 2
+      },
+      "ceiling": {
+        "confidentiality": [],
+        "integrity": []
+      },
+      "enforcement": "enforce-explicit",
+      "context_replacement": {
+        "when": "never"
+      },
+      "providers": [
+        {
+          "name": "web",
+          "source": {
+            "built_in": {
+              "provider": "web"
+            }
+          },
+          "trust": "labeled-by-origin",
+          "required": true,
+          "tools": [
+            "fetch",
+            "submit_form"
+          ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
+          "destination": {
+            "kind": "open-internet"
+          }
+        },
+        {
+          "name": "browser",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:7801"
+              },
+              "secret": {
+                "digest": "f3789a8ce762e78bfc19412d2136bc007bf48a5cc7576412271d9d411f0a3b9f"
+              }
+            }
+          },
+          "trust": "unvouched",
+          "required": false,
+          "tools": [
+            "open_page"
+          ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
+          "destination": {
+            "kind": "site",
+            "site": "example.com"
+          }
+        }
+      ],
+      "loop_tools": [
+        "finish"
+      ],
+      "working_directory": "/",
+      "network": {
+        "posture": "general"
+      }
+    }
+  }
+}

@@ -1,6 +1,6 @@
 ---
 name: cf-review
-description: Review a changeset for the Common Fabric repo — the local branch diff vs main, or a GitHub PR. Flags correctness and regression bugs loudly, checks that runtime-semantics changes stay coherent across docs/comments/examples, catches duplicated core machinery (hashing, serialization, cloning, identity) and code fighting the transformer/reactive model, and scrutinizes whether the tests guard the right principles. Report-first; offers to post a self-signed PR review. Use when asked to review code, review a PR, review the current branch or diff, or self-review before pushing. Invoke as /cf-review or /cf-review <PR#>.
+description: Review a changeset for the Common Fabric repo — the local branch diff vs main, or a GitHub PR. Flags correctness and regression bugs loudly, checks that runtime-semantics changes stay coherent across docs/comments/examples, catches duplicated core machinery (hashing, serialization, cloning, identity) and code fighting the compiled execution model, and scrutinizes whether the tests guard the right principles. Report-first; offers to post a self-signed PR review. Use when asked to review code, review a PR, review the current branch or diff, or self-review before pushing. Invoke as /cf-review or /cf-review <PR#>.
 ---
 
 # Common Fabric Code Review
@@ -44,22 +44,16 @@ This repo holds both the **platform** (the runtime and packages that execute
 programs — ordinary, untransformed TypeScript) and **patterns** (the programs
 themselves, the semantic equivalent of apps). They review differently:
 
-- **Patterns** are authored in TypeScript, then **transformed** by an extensive
-  pipeline of custom transformers into a much more complex form that satisfies
-  the framework's structure, so the pattern can build a reactive graph evaluated
-  under live subscriptions. The source is far from what runs, so a change — to a
-  pattern _or to the runtime code that executes it_ — can span many abstraction
-  levels with implications that aren't obvious in isolation.
+- **Patterns** compile to verified plans. Review field scope and label
+  decisions, handler inputs, visible projections and lineage changes together.
 - **Platform code** (`base/`, `runtime/`, `dashboard/`) is plain TypeScript:
   review it as you would any TS codebase, plus this repo's conventions and the
   anti-duplication map below.
 
 Two failure modes recur when moving fast without the whole picture:
 
-1. **Fighting the framework** (patterns, and the runtime that serves them) —
-   when the idiom is hard to find, code reaches for try/catch, singletons,
-   manual subscriptions, `async/await` in handlers, or a transformer escape
-   hatch. (Dimension 4.)
+1. **Fighting the framework** — a host interpreting plan instructions or a
+   component attempting to enforce policy on its own. (Dimension 4.)
 2. **Re-forking core machinery** (platform and patterns alike) — re-deriving
    hashing, serialization, cloning, or identity instead of reusing the one
    canonical home. The subtle, expensive footguns. (Dimension 3.)
@@ -106,17 +100,9 @@ A confirmed bug or regression is Blocking. Watch especially for:
 - **Tests bent to fit a regression** — an existing test weakened or retrofitted
   so new (possibly wrong) behavior passes. A test edited to assert a bug is
   Blocking.
-- **Reactivity hazards _(patterns)_** — reactive self-feedback (a `cf-*` control
-  bound via `$value` / `$checked` whose handler writes the same cell back),
-  `.get()` on computed / lift results, `new Writable(reactiveValue)`. Defer to
-  `docs/common/ai/pattern-critique-guide.md` for the full ruleset; cite it.
-- **Determinism _(patterns)_** — `Date.now()` / `Math.random()` / authored
-  timers in a lift, computed, or pattern body. These built-ins are gated by the
-  sandbox: allowed only inside a handler (the clock coarsened to one-second
-  resolution) and throwing a `TimeCapabilityError` elsewhere. Reading the clock
-  reactively in a computed is the interval `#now/N` wish — flag bare `#now` used
-  as a clock: it durably freezes at the piece's first-ever load. A read that
-  survives into a re-running computation is a bug regardless.
+- **Pattern behavior** — check direct verb invocation as well as the control,
+  visibility across viewers, durability across sessions, and effect
+  destinations. See `docs/common/ai/pattern-critique-guide.md`.
 - **Time-based waits _(any code)_** — `sleep` / `setTimeout` used to "wait for"
   a result instead of awaiting the actual event or signal. Almost never
   justified (animations aside) and a prime source of CI flakiness: what takes X
@@ -125,7 +111,7 @@ A confirmed bug or regression is Blocking. Watch especially for:
 ### 2. Coherence ripple
 
 Apply the north-star test, bounded to what the diff touches. If the change moves
-**runtime semantics** — a primitive's behavior, a transformer rule, a public
+**runtime semantics** — a primitive's behavior, a compiler rule, a public
 signature, the meaning of a core concept — find what still describes the old
 behavior (docs under `docs/common/`, example patterns and the catalog, JSDoc on
 the changed symbols, package READMEs, normative specs) and flag it. A change
@@ -134,28 +120,19 @@ module-graph cleanliness, "make invalid states unrepresentable") is a loud,
 Blocking finding even if the code "works." Fix what the diff touches; propose
 wider sweeps as follow-ups — don't boil the ocean.
 
-For `cf-harness` runtime-semantics changes, include the system map, which reads
-as authoritative but is never a source of truth, in that coherence sweep and
-follow its update procedure in `runtime/cf-harness/docs/system-map/README.md`.
-
-For a change under `runtime/runner/src/cfc/` or `runtime/runner/src/cfc.ts`, the
-CFC tests under `runtime/runner/test/`, the render boundaries in
-`runtime/html/src/worker/reconciler.ts`, `display-fit.ts` and
-`display-fit-atoms.ts`, the host read gate in
-`runtime/runtime-client/src/backends/host-read-gate.ts`, the harness's CFC
-enforcement in `runtime/cf-harness/src/` (`cfc-*.ts`, `contracts/cfc-*.ts`,
-`sandbox/runsc-cfc-result.ts`), or a `docs/specs/cfc-*.md` document, classify it
-yourself by `docs/development/cfc-spec-correspondence.md` before reading the
-author's classification: host arrangement, conforming implementation, or
-semantic gap. A semantic gap with no linked specs pull request, a kernel
-function given an input the pseudocode lacks, or a rule stated with MUST force
-in a labs document is Blocking. Count the `SPEC-PENDING` markers the diff adds:
-each names a specs pull request, the tree holds at most forty, and marked code
-runs at the strict default only when it is fail-closed. Reviewing a specs ruling
-pull request instead, check that its body says whether the entry was already
-answered at specs `main`, states the runtime's conformance under the current and
-the applied text, carries its proof, and, where it defers one, says why and
-names the `FUTURE-SPEC-WORK.md` entry.
+For changes to the Rust kernel, its callers, the compiler, the client, the
+harness's CFC enforcement in `runtime/core/harness/`, or a `docs/specs/cfc-*.md`
+document, classify it yourself by `docs/development/cfc-spec-correspondence.md`
+before reading the author's classification: host arrangement, conforming
+implementation, or semantic gap. A semantic gap with no linked specs pull
+request, a kernel function given an input the pseudocode lacks, or a rule stated
+with MUST force in a labs document is Blocking. Count the `SPEC-PENDING` markers
+the diff adds: each names a specs pull request, the tree holds at most forty,
+and marked code runs at the strict default only when it is fail-closed.
+Reviewing a specs ruling pull request instead, check that its body says whether
+the entry was already answered at specs `main`, states the runtime's conformance
+under the current and the applied text, carries its proof, and, where it defers
+one, says why and names the `FUTURE-SPEC-WORK.md` entry.
 
 `docs/history/` is exempt from the coherence sweep: those are frozen
 point-in-time records and are supposed to describe old behavior. The reverse
@@ -183,17 +160,16 @@ names drift, so confirm against the package's actual exports when you rely on it
 | cloning a `FabricValue`                      | `@commonfabric/data-model`                                                                                    | `structuredClone()` or `JSON.parse(JSON.stringify(...))` on `FabricValue` / cell data — drops cell links, dies on circular `$UI` trees            |
 | cloning a schema (for modification)          | `@commonfabric/data-model-schema`, several useful functions available                                         | `structuredClone()` or `JSON.parse(JSON.stringify(...))`                                                                                          |
 | (de)serializing `FabricValue`s / wire format | `@commonfabric/data-model/codec-json`                                                                         | invent a parallel serializer / `toJSON` for `FabricValue`s                                                                                        |
-| cell ↔ link conversion                       | `convertCellsToLinks` (`runtime/runner/src/cell.ts`)                                                          | re-implement link conversion (don't copy the internal `traverse*` helpers in `llm-dialog.ts`)                                                     |
 | identity / DID / keypairs                    | `@commonfabric/identity`                                                                                      | mint DIDs or keys ad hoc                                                                                                                          |
 | variable-length integer encoding             | `@commonfabric/bytes/leb128` (LEB128 or similar)                                                              | hand-roll varint encode / decode                                                                                                                  |
 | Merkle-tree hashing                          | **N/A — we don't do Merkle-tree hashing** (we have content hashes in `data-model`, not a classic Merkle tree) | invent or import a Merkle-tree library unless specifically asked                                                                                  |
 
 `hash`, `serialize`, and `clone` are the three we re-fork most — the tree
-_already_ carries several SHA-256s (e.g. `content-hash` vs
-`runtime/toolshed/lib/sha2.ts` vs inline `crypto.subtle.digest`), so steer new
-code to the canonical home rather than cargo-culting a neighbor. A new such
-definition isn't automatically wrong, but the PR must justify why the canonical
-home doesn't fit; a _silent_ fork is Blocking.
+_already_ carries several SHA-256s (e.g. `content-hash` vs inline
+`crypto.subtle.digest`), so steer new code to the canonical home rather than
+cargo-culting a neighbor. A new such definition isn't automatically wrong, but
+the PR must justify why the canonical home doesn't fit; a _silent_ fork is
+Blocking.
 
 ### 4. Framework-fit
 
@@ -208,17 +184,11 @@ recurring). Tells (seeds, drawn from `docs/development/DEVELOPMENT.md`):
   tests);
 - ambiguous `any` (or abuse of `unknown`) away from a serialization boundary;
   types that admit invalid intermediate states;
-- working around the transformer (manual graph wiring the transformers would do,
-  imperative escapes from the target language);
-- async escapes in patterns (`async/await` in handlers; awaiting `generateText`
-  / `generateObject` instead of using `.result`; `new Stream()` /
-  `.subscribe()`).
+- letting host code reinterpret the plan or decide which rows a viewer may
+  receive outside the engine.
 
-When a transformer behavior is in doubt, read the **emitted output** before
-reasoning from source:
-`deno task cf check <file>.tsx --show-transformed [--no-run]`. If the
-transformer is the real culprit, the fix is to diagnose it and file a
-transformer bug with a repro — not to hand-build a workaround.
+For pattern behavior use `bin/cf test PATH` and `deno task check-row-patterns`.
+Compare any refusal with the language and policy contracts.
 
 ### 5. Changeset hygiene
 
@@ -294,7 +264,7 @@ rather than treat it as a gate. A test registered with `Deno.test` or through
 `cf-test/registration` lint rule reports it. Check the cases cover the actual
 semantic change and its edge / empty / error states, and that a removed test
 dropped dead coverage, not real coverage. Follow the repo's testing conventions
-(`docs/common/ai/pattern-testing-guide.md`); run targeted tests while reviewing.
+(`docs/development/pattern-tests.md`); run targeted tests while reviewing.
 
 ---
 
@@ -303,9 +273,9 @@ dropped dead coverage, not real coverage. Follow the repo's testing conventions
 Run only what confirms a finding (CI already keeps `main` green, so you're
 checking the delta): `deno task check` (types), `deno lint`, `deno test <file>`
 (targeted; whole suite is `deno task test`), `deno task integration <pkg>`, and
-`--show-transformed` for transformer questions. Tag each finding **verified**
-(you ran it / read the line) or **suspected** (needs author confirmation). Never
-present a guess as a bug.
+`deno task check-row-patterns` for compiler questions. Tag each finding
+**verified** (you ran it / read the line) or **suspected** (needs author
+confirmation). Never present a guess as a bug.
 
 ---
 
@@ -356,7 +326,8 @@ file.
   `skills/writing-code/SKILL.md`
 - Comment style, `//` and JSDoc alike, file headers included:
   `docs/development/code-comment-style.md`
-- Transformer semantics: `docs/specs/ts-transformer/README.md`
+- Compiler semantics: `docs/specs/compiled-row-runtime/03-compiler-and-plan.md`
 - CFC and its specification: `docs/development/cfc-spec-correspondence.md`
-- Reactivity model: `docs/common/concepts/reactivity.md`
+- Reactivity model:
+  `docs/specs/compiled-row-runtime/07-queries-views-and-rules.md`
 - Debugging & gotchas: `docs/development/debugging/README.md`

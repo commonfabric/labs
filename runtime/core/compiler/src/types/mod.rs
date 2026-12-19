@@ -1,0 +1,873 @@
+//! Stage 1b. Symbol IDs are local to one parsed module. A linked name keeps
+//! its defining module throughout substitution and body checking.
+use crate::{
+    AUTHORING_MODULE, Analysis, Diagnostic,
+    frontend::{Exports, Origin, literal},
+    limits::Budget,
+    table,
+};
+use oxc_ast::{AstKind, ast::*};
+use oxc_span::{GetSpan, Span};
+use oxc_syntax::symbol::SymbolId;
+use std::{
+    collections::{BTreeMap as Map, BTreeSet as Set},
+    rc::Rc,
+};
+#[cfg(not(feature = "oxc-0-158"))]
+use {
+    compat_oxc_ast as oxc_ast, compat_oxc_semantic as oxc_semantic, compat_oxc_span as oxc_span,
+    compat_oxc_syntax as oxc_syntax,
+};
+mod annotations;
+mod bodies;
+mod calls;
+pub(crate) mod exchange;
+mod expressions;
+pub(crate) mod jsx;
+type Result<T> = std::result::Result<T, Diagnostic>;
+pub(crate) type Key = (String, SymbolId);
+pub(crate) type Fields = Map<String, Field>;
+type Attributes = Vec<(String, Option<Ty>)>;
+type Path = (Key, Vec<String>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Field {
+    pub ty: Ty,
+    pub attributes: Attributes,
+    readonly: bool,
+    pub(crate) default: bool,
+}
+impl Field {
+    pub(crate) fn new(ty: Ty) -> Self {
+        Self {
+            ty,
+            attributes: vec![],
+            readonly: false,
+            default: false,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mode {
+    Mutable,
+    Readonly,
+    Collection,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ty {
+    Bool,
+    Number,
+    Int,
+    String,
+    Text,
+    Literal(commonfabric_core_ir::plan::Text),
+    Numeric(String),
+    Boolean(bool),
+    Undefined,
+    Null,
+    Void,
+    Opaque,
+    Principal,
+    CurrentPrincipal,
+    AnyOf(Rc<Vec<Ty>>),
+    Bytes,
+    Blob,
+    View,
+    Regex,
+    Record(Rc<Fields>),
+    Row(Key, Rc<Fields>),
+    Ref(Key),
+    Tuple(Rc<Vec<Ty>>),
+    Array(Rc<Ty>, Mode),
+    Union(Rc<Vec<Ty>>),
+    Optional(Rc<Ty>),
+    Nullable(Rc<Ty>),
+    Map(Rc<Ty>, Rc<Ty>),
+    Set(Rc<Ty>),
+    Writable(Rc<Ty>),
+    Available(Rc<Ty>),
+    Vector(Rc<Ty>),
+    Function(Rc<Vec<Ty>>, Rc<Ty>, bool),
+    Generic(Key),
+    Verb(Rc<Ty>),
+    // Alias expansion preserves admission until the handler consumes it.
+    AdmitsSender(Rc<Ty>),
+    RequiresOwner(Rc<Ty>),
+    Handler(Rc<Ty>, Rc<Ty>),
+    Writer(Key),
+    ReviewedWriter(Key),
+    Policy(Key),
+    Pattern(Rc<Ty>, Rc<Ty>),
+    Instance(Rc<Ty>),
+    Guest(Rc<crate::frontend::GuestDeclaration>, Rc<Ty>),
+    Author(String),
+    Namespace(String),
+    Builtin(String),
+    Method(Rc<Ty>, String),
+}
+use Ty as T;
+
+const COLLECTION_KEY_ERROR: &str =
+    "Map and Set require a scalar key. Use a string, number or row reference instead of an object.";
+
+pub(crate) fn literal_shape(text: &commonfabric_core_ir::plan::Text) -> String {
+    match std::str::from_utf8(text.index_key()) {
+        Ok(s) => serde_json::to_string(s).unwrap(),
+        Err(_) => {
+            let escaped: String = text
+                .to_utf16()
+                .iter()
+                .map(|unit| format!("\\u{unit:04x}"))
+                .collect();
+            format!("\"{escaped}\"")
+        }
+    }
+}
+
+impl Ty {
+    /// Finds the case selected by a literal on a discriminating field.
+    pub(crate) fn tagged_case(
+        cases: &[Ty],
+        key: &str,
+        value: &commonfabric_core_ir::plan::Text,
+    ) -> Option<usize> {
+        let mut seen = Set::new();
+        let mut found = None;
+        for (i, case) in cases.iter().enumerate() {
+            let T::Literal(tag) = &case.fields()?.get(key)?.ty else {
+                return None;
+            };
+            if !seen.insert(tag) {
+                return None;
+            }
+            if tag == value {
+                found = Some(i);
+            }
+        }
+        found
+    }
+
+    // Mutable collections require the same row shape in both directions.
+    // A narrower handler state may omit policies enforced by the stored row.
+    fn same_element_type(&self, other: &Self) -> bool {
+        if let (Self::Row(_, actual), Self::Row(_, expected)) = (self, other) {
+            return actual.len() == expected.len()
+                && expected.iter().all(|(name, want)| {
+                    actual.get(name).is_some_and(|field| {
+                        field.ty == want.ty
+                            && field.readonly == want.readonly
+                            && field.default == want.default
+                            && want
+                                .attributes
+                                .iter()
+                                .all(|attr| field.attributes.contains(attr))
+                    })
+                });
+        }
+        self == other
+    }
+
+    fn array(self) -> Self {
+        Self::Array(self.into(), Mode::Mutable)
+    }
+    fn optional(self) -> Self {
+        if matches!(self, Self::Optional(_) | Self::Undefined) {
+            self
+        } else {
+            Self::Optional(self.into())
+        }
+    }
+    fn present(&self) -> Self {
+        match self {
+            Self::Optional(x) | Self::Nullable(x) => x.present(),
+            _ => self.clone(),
+        }
+    }
+    fn string_enum(&self) -> bool {
+        matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
+    }
+    pub(crate) fn printable(&self) -> bool {
+        match self {
+            Self::Union(items) => items.iter().all(Self::printable),
+            _ => matches!(
+                self.wide(),
+                Self::String | Self::Number | Self::Int | Self::Bool
+            ),
+        }
+    }
+
+    /// Collection equality requires value keys. Only lowering knows which
+    /// interfaces resolve to a single row relation.
+    pub(crate) fn check_collection_key(
+        &self,
+        linked: impl FnOnce(&Key) -> bool,
+    ) -> std::result::Result<(), &'static str> {
+        let (Self::Map(key, _) | Self::Set(key)) = self else {
+            return Ok(());
+        };
+        let key = match key.as_ref() {
+            Self::Optional(inner) => inner.as_ref(),
+            key => key,
+        };
+        match key {
+            Self::Row(id, _) | Self::Ref(id) => linked(id),
+            Self::Principal | Self::Blob | Self::Instance(_) => true,
+            _ => key.printable(),
+        }
+        .then_some(())
+        .ok_or(COLLECTION_KEY_ERROR)
+    }
+
+    fn wide(&self) -> Self {
+        match self {
+            Self::Literal(_) | Self::Text => Self::String,
+            Self::Numeric(_) => Self::Number,
+            Self::Boolean(_) => Self::Bool,
+            _ => self.clone(),
+        }
+    }
+    pub(crate) fn text_change() -> Self {
+        Self::record([
+            ("from", T::Number),
+            ("insert", T::String),
+            ("to", T::Number),
+        ])
+    }
+    pub(crate) fn record<const N: usize>(pairs: [(&str, Self); N]) -> Self {
+        Self::Record(Rc::new(
+            pairs
+                .into_iter()
+                .map(|(k, t)| (k.into(), Field::new(t)))
+                .collect(),
+        ))
+    }
+    pub(crate) fn fields(&self) -> Option<&Fields> {
+        match self {
+            Self::Record(f) | Self::Row(_, f) => Some(f),
+            Self::Instance(t) => t.fields(),
+            _ => None,
+        }
+    }
+    fn item(&self) -> Option<Ty> {
+        match self {
+            Self::Array(t, _) | Self::Set(t) => Some((**t).clone()),
+            Self::Map(k, v) => Some(Self::Tuple(Rc::new(vec![(**k).clone(), (**v).clone()]))),
+            Self::String | Self::Text | Self::Literal(_) => Some(Self::String),
+            _ => None,
+        }
+    }
+    // Keep field names and element types in the analysis. A recursive row
+    // reference terminates the expansion at its nominal boundary.
+    pub(crate) fn shape(&self) -> String {
+        self.shape_in_union(false)
+    }
+    fn shape_in_union(&self, tagged: bool) -> String {
+        let kind = self.plan();
+        match self {
+            T::Record(fs) | T::Row(_, fs) => {
+                let fields = fs
+                    .iter()
+                    .map(|(name, field)| {
+                        let name = serde_json::Value::String(name.clone());
+                        let ty = match &field.ty {
+                            T::Literal(value) if tagged => literal_shape(value),
+                            t => t.shape(),
+                        };
+                        format!("{name}:{ty}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{kind}{{{fields}}}")
+            }
+            T::Tuple(ts) => {
+                let fields = ts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| format!("\"{i}\":{}", t.shape()))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("Record{{{fields}}}")
+            }
+            T::Union(xs) => {
+                let mut items = xs
+                    .iter()
+                    .map(|t| match t {
+                        T::Literal(s) => literal_shape(s),
+                        _ => t.shape_in_union(true),
+                    })
+                    .collect::<Vec<_>>();
+                items.sort();
+                items.dedup();
+                format!("{kind}<{}>", items.join(","))
+            }
+            T::AdmitsSender(t) | T::RequiresOwner(t) => t.shape_in_union(tagged),
+            T::Optional(t) | T::Nullable(t) | T::Array(t, _) | T::Writable(t) | T::Set(t) => {
+                format!("{kind}<{}>", t.shape())
+            }
+            T::Map(k, v) => format!("Map<{},{}>", k.shape(), v.shape()),
+            _ => kind.into(),
+        }
+    }
+    fn plan(&self) -> &'static str {
+        match self {
+            Self::Bool | Self::Boolean(_) => "Bool",
+            Self::Number | Self::Numeric(_) => "Number",
+            Self::Int => "Int",
+            Self::Literal(_) | Self::String => "String",
+            Self::Text => "Text",
+            Self::Union(_) if self.string_enum() => "Enum",
+            Self::Union(_) => "Union",
+            Self::Record(_) | Self::Tuple(_) => "Record",
+            Self::Row(..) | Self::Ref(_) => "Row",
+            Self::Array(_, Mode::Collection) => "Collection",
+            Self::Array(..) => "Array",
+            Self::Optional(_) => "Optional",
+            Self::Nullable(_) | Self::Null => "Nullable",
+            Self::Opaque => "Opaque",
+            Self::Undefined | Self::Void => "Unit",
+            Self::Writable(_) => "FieldRef",
+            Self::AnyOf(_) => "AnyOf",
+            Self::Policy(_) => "PolicyOf",
+            Self::CurrentPrincipal => "CurrentPrincipal",
+            Self::Principal => "Principal",
+            Self::Bytes => "Bytes",
+            Self::Blob => "Blob",
+            Self::Map(..) => "Map",
+            Self::Set(_) => "Set",
+            Self::Handler(..) | Self::Writer(_) | Self::ReviewedWriter(_) => "Handler",
+            Self::Pattern(..) => "PatternRef",
+            Self::Verb(_) => "Verb",
+            Self::AdmitsSender(t) | Self::RequiresOwner(t) => t.plan(),
+            Self::Instance(_) => "InstanceRef",
+            Self::Guest(..) => "Guest",
+            Self::View => "Template",
+            Self::Vector(_) => "Vector",
+            Self::Available(_) => "Available",
+            Self::Regex => "RegExp",
+            Self::Function(..) | Self::Generic(_) => "Function",
+            Self::Author(_) | Self::Namespace(_) | Self::Builtin(_) | Self::Method(..) => "Binding",
+        }
+    }
+}
+pub(crate) struct Source<'a> {
+    pub program: &'a Program<'a>,
+    pub refs: Map<u32, SymbolId>,
+    pub accesses: Map<u32, &'a StaticMemberExpression<'a>>,
+    pub decls: Map<SymbolId, AstKind<'a>>,
+    pub origins: Map<SymbolId, Origin>,
+    pub type_only: Set<SymbolId>,
+    pub value_exports: Map<SymbolId, Vec<String>>,
+    pub constant: Set<SymbolId>,
+    stable: Set<SymbolId>,
+    forbidden: Vec<(Span, &'static str)>,
+    calls: Map<u32, usize>,
+}
+impl<'a> Source<'a> {
+    pub fn new(program: &'a Program<'a>) -> Self {
+        Self {
+            program,
+            refs: Map::new(),
+            accesses: Map::new(),
+            decls: Map::new(),
+            origins: Map::new(),
+            type_only: Set::new(),
+            value_exports: Map::new(),
+            constant: Set::new(),
+            stable: Set::new(),
+            forbidden: vec![],
+            calls: Map::new(),
+        }
+    }
+    pub fn index(&mut self, node: AstKind<'a>, scopes: &oxc_semantic::Scoping) {
+        let name = match node {
+            AstKind::BindingIdentifier(id) => {
+                if let Some(symbol) = id.symbol_id.get()
+                    && !scopes.symbol_is_mutated(symbol)
+                {
+                    self.stable.insert(symbol);
+                }
+                None
+            }
+            AstKind::IdentifierReference(id) => {
+                if let Some(s) = id
+                    .reference_id
+                    .get()
+                    .and_then(|r| scopes.get_reference(r).symbol_id())
+                {
+                    self.refs.insert(id.span.start, s);
+                }
+                None
+            }
+            AstKind::StaticMemberExpression(m)
+                if matches!(m.object.get_inner_expression(), Expression::Identifier(_)) =>
+            {
+                self.accesses.insert(m.span.start, m);
+                None
+            }
+            AstKind::CallExpression(c) => {
+                self.calls.insert(
+                    c.callee.span().start,
+                    c.type_arguments.as_ref().map_or(0, |t| t.params.len()),
+                );
+                None
+            }
+            AstKind::TSInterfaceDeclaration(d) => Some(&d.id),
+            AstKind::TSTypeAliasDeclaration(d) => Some(&d.id),
+            AstKind::Function(f) => f.id.as_ref(),
+            AstKind::VariableDeclarator(v) => v.id.get_binding_identifier(),
+            AstKind::TSConditionalType(_) => {
+                self.forbidden
+                    .push((node.span(), "conditional type; write a concrete type"));
+                None
+            }
+            AstKind::TSAnyKeyword(_)
+            | AstKind::TSMappedType(_)
+            | AstKind::TSNonNullExpression(_)
+            | AstKind::TSIndexSignature(_)
+            | AstKind::TSTemplateLiteralType(_)
+            | AstKind::Decorator(_) => {
+                self.forbidden
+                    .push((node.span(), "write a concrete type or narrow the value"));
+                None
+            }
+            _ => None,
+        };
+        if let Some(s) = name.and_then(|n| n.symbol_id.get()) {
+            self.decls.insert(s, node);
+            if scopes.symbol_flags(s).is_const_variable() {
+                self.constant.insert(s);
+            }
+        }
+    }
+}
+#[derive(Default, Clone)]
+struct Flow {
+    facts: Map<Path, Ty>,
+    first_write: Option<Span>,
+}
+type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
+
+#[derive(Default)]
+pub(crate) struct Facts<'a> {
+    pub declarations: Map<(String, u32), Rc<crate::frontend::GuestDeclaration>>,
+    pub guests: Map<(String, u32), (Rc<crate::frontend::GuestDeclaration>, Rc<Ty>)>,
+    pub expressions: Map<(String, u32, u32), Ty>,
+    pub bindings: Map<Key, Ty>,
+    pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    pub utc: Map<(String, u32, u32), &'a Expression<'a>>,
+    pub public_boundary: bool,
+    pub regions: Map<(String, u32), usize>,
+    pub applications: Map<(String, u32), Key>,
+    pub slots: Map<(String, u32), (Key, Option<String>)>,
+    pub bound_contracts: Map<(String, u32), (Ty, Ty)>,
+    pub instance_args: Map<(String, u32), Ty>,
+    pub instance_sites: Map<(String, u32), String>,
+    pub listing_permissions: Set<(String, u32)>,
+    pub issue_attributes: Map<(String, u32), Attributes>,
+    pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
+    pub decorated_records: Set<(String, u32)>,
+    pub sender_handlers: Set<(String, u32)>,
+    pub handler_returns: Set<(String, u32, u32)>,
+    pub owner_handlers: Set<(String, u32)>,
+    pub writes: Set<(String, u32)>,
+}
+
+struct Checker<'a, 'b> {
+    facts: Facts<'a>,
+    attributes: Attributes,
+    alias_attributes: Map<Key, Attributes>,
+    file: String,
+    sources: &'b Map<&'a str, Source<'a>>,
+    exports: &'b Map<String, Exports>,
+    analysis: &'b mut Analysis,
+    budget: &'b mut Budget,
+    table: table::Table,
+    values: Map<Key, Ty>,
+    exchange: Map<Key, exchange::DeclarationKind>,
+    aliases: Map<Key, Ty>,
+    state_rows: Set<Key>,
+    key_rows: Map<Key, (String, Span)>,
+    active: Set<Key>,
+    params: Map<Key, Ty>,
+    flow: Flow,
+    // A request depends on the reads of its options and the branch that selects it.
+    session_reads: usize,
+    session_bindings: Set<Key>,
+    session_guard: bool,
+    depth: usize,
+    bodies: Vec<Span>,
+    for_each: Option<Span>,
+    inline_reducer: Option<&'a FunctionBody<'a>>,
+    functions: Vec<(Key, bool)>,
+    instantiations: Map<Key, Vec<(Vec<Ty>, Ty)>>,
+}
+pub(crate) fn check<'a>(
+    sources: &Map<&'a str, Source<'a>>,
+    exports: &Map<String, Exports>,
+    analysis: &mut Analysis,
+    budget: &mut Budget,
+) -> std::result::Result<Facts<'a>, Vec<Diagnostic>> {
+    let mut c = Checker {
+        facts: Facts::default(),
+        attributes: vec![],
+        alias_attributes: Map::new(),
+        file: String::new(),
+        sources,
+        exports,
+        analysis,
+        budget,
+        table: table::language(),
+        values: Map::new(),
+        exchange: Map::new(),
+        aliases: Map::new(),
+        state_rows: Set::new(),
+        key_rows: Map::new(),
+        active: Set::new(),
+        params: Map::new(),
+        flow: Flow::default(),
+        session_reads: 0,
+        session_bindings: Set::new(),
+        session_guard: false,
+        depth: 0,
+        bodies: vec![],
+        for_each: None,
+        inline_reducer: None,
+        functions: vec![],
+        instantiations: Map::new(),
+    };
+    let mut errors = vec![];
+    for (&file, s) in sources {
+        c.file = file.into();
+        if file.ends_with(".d.ts") {
+            return Err(vec![c.bad(s.program.span, "bundle a source module")]);
+        }
+        for &(span, msg) in &s.forbidden {
+            c.budget.charge(file, span.start as usize + 1)?;
+            errors.push(c.bad(span, msg));
+        }
+        for r in &c.analysis[file].references {
+            if r.called && r.export == "handler" && s.calls.get(&r.start).is_some_and(|n| *n == 0) {
+                c.budget.charge(file, r.start as usize + 1)?;
+                errors.push(c.bad(
+                    Span::new(r.start, r.end),
+                    &format!("write type arguments for {}", r.export),
+                ));
+            }
+        }
+        for o in s.origins.values().chain(exports[file].names.values()) {
+            if let Origin::Author(n) = o
+                && !c.table.exports.contains_key(n.as_str())
+            {
+                return Err(vec![
+                    c.bad(s.program.span, &format!("no authoring export {n}")),
+                ]);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        errors.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
+        return Err(errors);
+    }
+    for &file in sources.keys() {
+        c.file = file.into();
+        c.exchange_declarations()?;
+    }
+    for (&file, s) in sources {
+        c.file = file.into();
+        c.flow = Flow::default();
+        for st in &s.program.body {
+            c.statement(st, None, &mut vec![])?;
+        }
+    }
+    // A helper can precede the state declaration that gives its key a row identity.
+    for (key, (file, span)) in std::mem::take(&mut c.key_rows) {
+        if !c.state_rows.contains(&key) {
+            c.file = file;
+            return Err(vec![c.error(span, COLLECTION_KEY_ERROR)]);
+        }
+    }
+    Ok(c.facts)
+}
+impl<'a> Checker<'a, '_> {
+    fn source(&self) -> &Source<'a> {
+        &self.sources[self.file.as_str()]
+    }
+    fn bad(&self, s: Span, msg: &str) -> Diagnostic {
+        Diagnostic::at(
+            &self.file,
+            self.source().program.source_text,
+            s.start as usize,
+            "Unresolved type",
+            msg,
+        )
+    }
+    fn error(&self, s: Span, msg: &str) -> Diagnostic {
+        Diagnostic::at(
+            &self.file,
+            self.source().program.source_text,
+            s.start as usize,
+            "Type error",
+            msg,
+        )
+    }
+    fn step<V>(&mut self, f: impl FnOnce(&mut Self) -> Result<V>) -> Result<V> {
+        self.budget.charge(&self.file, 1)?;
+        if self.depth >= 128 {
+            return Err(Diagnostic::error(
+                &self.file,
+                "D16",
+                "Limit exceeded: type nesting",
+            ));
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
+    fn key(&self, id: &BindingIdentifier) -> Result<Key> {
+        id.symbol_id
+            .get()
+            .map(|s| (self.file.clone(), s))
+            .ok_or_else(|| self.bad(id.span, "missing declaration"))
+    }
+    fn symbol(&self, id: &IdentifierReference) -> Option<Key> {
+        self.source()
+            .refs
+            .get(&id.span.start)
+            .map(|s| (self.file.clone(), *s))
+    }
+    fn origin(&self, id: &IdentifierReference) -> Option<Origin> {
+        let (file, s) = self.symbol(id)?;
+        Some(
+            self.source()
+                .origins
+                .get(&s)
+                .filter(|o| !matches!(o, Origin::Other) && !self.source().decls.contains_key(&s))
+                .cloned()
+                .unwrap_or(Origin::Local(file, s)),
+        )
+    }
+    fn lookup(&self, file: &str, n: &str) -> Option<Origin> {
+        if file == AUTHORING_MODULE {
+            return self
+                .table
+                .exports
+                .contains_key(n)
+                .then(|| Origin::Author(n.into()));
+        }
+        let e = self.exports.get(file)?;
+        e.names.get(n).cloned().or_else(|| {
+            (e.author_star && self.table.exports.contains_key(n)).then(|| Origin::Author(n.into()))
+        })
+    }
+    fn at<V>(&mut self, file: &str, f: impl FnOnce(&mut Self) -> Result<V>) -> Result<V> {
+        let prior = std::mem::replace(&mut self.file, file.into());
+        let result = self.step(f);
+        self.file = prior;
+        result
+    }
+    fn recursive(&self, key: &Key, s: Span) -> Result<()> {
+        if let Some(i) = self.functions.iter().position(|(k, _)| k == key)
+            && self.functions[i..].iter().any(|(_, written)| !written)
+        {
+            return Err(self.bad(
+                s,
+                "write an explicit return type for each recursive function",
+            ));
+        }
+        Ok(())
+    }
+    // Bound structural comparisons even for a linear chain of aliases
+    // whose expanded records double in size at every step.
+    fn charge_type(&mut self, t: &Ty) -> Result<()> {
+        self.step(|c| {
+            match t {
+                T::Record(fs) | T::Row(_, fs) => {
+                    for (k, f) in fs.iter() {
+                        c.budget.charge(&c.file, k.len())?;
+                        c.charge_type(&f.ty)?;
+                    }
+                }
+                T::Tuple(xs) | T::Union(xs) => {
+                    for t in xs.iter() {
+                        c.charge_type(t)?;
+                    }
+                }
+                T::Function(ps, r, _) => {
+                    for t in ps.iter() {
+                        c.charge_type(t)?;
+                    }
+                    c.charge_type(r)?;
+                }
+                T::Handler(x, y) | T::Map(x, y) | T::Pattern(x, y) => {
+                    c.charge_type(x)?;
+                    c.charge_type(y)?;
+                }
+                T::Array(x, _)
+                | T::Optional(x)
+                | T::Nullable(x)
+                | T::Writable(x)
+                | T::Available(x)
+                | T::Vector(x)
+                | T::Instance(x)
+                | T::Verb(x)
+                | T::AdmitsSender(x)
+                | T::RequiresOwner(x)
+                | T::Set(x)
+                | T::Method(x, _) => c.charge_type(x)?,
+                T::Literal(s) => c.budget.charge(&c.file, s.index_key().len())?,
+                T::Numeric(s) => c.budget.charge(&c.file, s.len())?,
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+    fn save(&mut self, span: Span, t: &Ty) -> Result<()> {
+        self.charge_type(t)?;
+        if let Some(m) = self.analysis.get_mut(&self.file) {
+            let shape = t.shape();
+            self.budget.charge(&self.file, shape.len())?;
+            m.types.insert(span.start, shape);
+        }
+        Ok(())
+    }
+    fn require(&mut self, a: &Ty, b: &Ty, s: Span) -> Result<()> {
+        if self.assignable(a, b)? {
+            Ok(())
+        } else {
+            Err(self.error(
+                s,
+                &format!("{} is not assignable to {}", a.plan(), b.plan()),
+            ))
+        }
+    }
+    fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
+        self.step(|c| {
+            Ok(match (a, b) {
+                (_, T::Opaque)
+                | (T::Undefined, T::Void | T::Optional(_))
+                | (T::Null, T::Nullable(_))
+                | (T::Literal(_) | T::Text, T::String)
+                | (T::Numeric(_), T::Number)
+                | (T::Boolean(_), T::Bool) => true,
+                (T::Available(x), T::Available(y))
+                | (T::Optional(x), T::Optional(y))
+                | (T::Nullable(x), T::Nullable(y)) => c.assignable(x, y)?,
+                (_, T::Optional(y) | T::Nullable(y) | T::Available(y)) => c.assignable(a, y)?,
+                (T::Union(xs), _) => {
+                    for x in xs.iter() {
+                        if !c.assignable(x, b)? {
+                            return Ok(false);
+                        }
+                    }
+                    true
+                }
+                (T::Bool, T::Union(xs))
+                    if xs.contains(&T::Boolean(true)) && xs.contains(&T::Boolean(false)) =>
+                {
+                    true
+                }
+                (_, T::Union(xs)) => {
+                    for x in xs.iter() {
+                        if c.assignable(a, x)? {
+                            return Ok(true);
+                        }
+                    }
+                    false
+                }
+                (T::Array(x, m), T::Array(y, n)) => {
+                    if *n == Mode::Readonly {
+                        c.assignable(x, y)?
+                    } else {
+                        *m != Mode::Readonly
+                            && (*n != Mode::Collection || *m == Mode::Collection)
+                            && x.same_element_type(y)
+                    }
+                }
+                (T::Tuple(x), T::Tuple(y)) => {
+                    if x.len() != y.len() {
+                        return Ok(false);
+                    }
+                    for (x, y) in x.iter().zip(y.iter()) {
+                        if !c.assignable(x, y)? {
+                            return Ok(false);
+                        }
+                    }
+                    true
+                }
+                (T::Pattern(input, output), T::Pattern(expected, minimum)) => {
+                    let (Some(parameters), Some(arguments), Some(required)) =
+                        (input.fields(), expected.fields(), minimum.fields())
+                    else {
+                        return Ok(false);
+                    };
+                    // Calls through the minimum must supply every required parameter
+                    // and may never supply a parameter already removed by bind().
+                    if arguments.keys().any(|key| !parameters.contains_key(key)) {
+                        return Ok(false);
+                    }
+                    for (name, field) in parameters {
+                        if let Some(arg) = arguments.get(name) {
+                            if (arg.default
+                                && !field.default
+                                && !matches!(field.ty, T::Optional(_)))
+                                || !c.assignable(&arg.ty, &field.ty)?
+                            {
+                                return Ok(false);
+                            }
+                        } else if !field.default && !matches!(field.ty, T::Optional(_)) {
+                            return Ok(false);
+                        }
+                    }
+                    c.assignable(output, &T::Record(required.clone().into()))?
+                }
+                (T::Instance(actual), T::Instance(required)) => {
+                    let Some(fields) = required.fields() else {
+                        return Ok(false);
+                    };
+                    c.assignable(actual, &T::Record(fields.clone().into()))?
+                }
+                (T::Verb(actual), T::Verb(required)) => c.assignable(required, actual)?,
+                (T::Row(k, _), T::Ref(l)) | (T::Ref(k), T::Row(l, _)) => k == l,
+                (T::Handler(event, state), T::Function(params, result, _)) => {
+                    matches!(params.as_slice(), [input] if input.fields() == state.fields())
+                        && matches!(&**result, T::Verb(e) if e==event)
+                }
+                (_, T::Record(fs)) => {
+                    let Some(g) = a.fields() else {
+                        return Ok(false);
+                    };
+                    for (name, f) in fs.iter() {
+                        if let Some(v) = g.get(name) {
+                            if !c.assignable(&v.ty, &f.ty)? {
+                                return Ok(false);
+                            }
+                        } else if !matches!(f.ty, T::Optional(_)) {
+                            return Ok(false);
+                        }
+                    }
+                    true
+                }
+                (T::Function(p, r, _), T::Function(q, s, _)) => p == q && c.assignable(r, s)?,
+                _ => a == b,
+            })
+        })
+    }
+    fn join(&mut self, a: Ty, b: Ty, s: Span) -> Result<Ty> {
+        if self.assignable(&a, &b)? {
+            return Ok(b);
+        }
+        if self.assignable(&b, &a)? {
+            return Ok(a);
+        }
+        if a == T::Undefined {
+            return Ok(b.optional());
+        }
+        if b == T::Undefined {
+            return Ok(a.optional());
+        }
+        if a.wide() == b.wide() && !matches!(a, T::Literal(_)) {
+            return Ok(a.wide());
+        }
+        self.union(vec![a, b], s)
+    }
+}

@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "lineage": "96775e180fb5dec76c3871216d272bc025d7cd4247fefdb8a92c7fe7ed8af4ac",
+  "relations": {
+    "active": {
+      "entry#Home.offers": 3539454304,
+      "entry#Home.spaces": 2661104318,
+      "entry#Home/PerSpace": 2729783556
+    },
+    "retired": []
+  },
+  "fields": {
+    "2661104318": {
+      "active": {
+        "joinedAt": 1925860823,
+        "role": 3050872762,
+        "rootAddress": 4271930208,
+        "spaceId": 3550047942,
+        "title": 283005375
+      },
+      "retired": []
+    },
+    "2729783556": {
+      "active": {
+        "owner": 1289695830
+      },
+      "retired": []
+    },
+    "3539454304": {
+      "active": {
+        "fromPrincipal": 3782681475,
+        "invitationId": 145345061,
+        "note": 3972860950,
+        "status": 3243424563,
+        "targetSpace": 1032276142
+      },
+      "retired": []
+    }
+  },
+  "derivedSites": {
+    "active": {
+      "entry#Home.[UI]/apply": 913996784,
+      "entry#Home.activeOffers/apply": 2714732752,
+      "entry#Home.inboxSummary/apply": 607397976,
+      "entry#Home.spaces/apply": 2718151210,
+      "entry#Home.verbRoles/apply": 2115767716,
+      "entry#deliverOffer/row-create:offers": 1393826138,
+      "entry#recordSpace/row-create:spaces": 3362176357
+    },
+    "retired": []
+  },
+  "handlers": {
+    "active": {
+      "entry#acceptOffer": 396236549,
+      "entry#deliverOffer": 3981466653,
+      "entry#dismissOffer": 2085359058,
+      "entry#recordSpace": 15699518,
+      "entry#removeSpace": 740435622
+    },
+    "retired": []
+  },
+  "views": {
+    "active": {
+      "entry#Home.[UI]": 3645468462,
+      "entry#Home.[UI]/list/0": 1722661182,
+      "entry#Home.[UI]/list/1": 1833311489,
+      "entry#Home.activeOffers": 1510417584,
+      "entry#Home.inboxSummary": 3034607005,
+      "entry#Home.spaces": 1780424312,
+      "entry#Home.verbRoles": 779417748
+    },
+    "retired": []
+  },
+  "templates": {
+    "active": {
+      "entry#Home.[UI]": 3964197311,
+      "entry#Home.[UI]/list/0": 4048062030,
+      "entry#Home.[UI]/list/1": 593286263
+    },
+    "retired": []
+  },
+  "exports": {
+    "active": {
+      "input:entry#Home.offers": 4066492228,
+      "input:entry#Home.owner": 1223997101,
+      "input:entry#Home.spaces": 683255365,
+      "output:entry#Home.activeOffers": 1830702303,
+      "output:entry#Home.inboxSummary": 3907742391,
+      "output:entry#Home.spaces": 674433683,
+      "output:entry#Home.verbRoles": 2409485581,
+      "root-view:entry#Home.[UI]": 58032607,
+      "state:entry#Home.owner": 1018031334,
+      "verb:entry#Home.acceptOffer": 137020247,
+      "verb:entry#Home.deliverOffer": 1125492205,
+      "verb:entry#Home.dismissOffer": 1175233282,
+      "verb:entry#Home.recordSpace": 1068317477,
+      "verb:entry#Home.removeSpace": 2212707949
+    },
+    "retired": []
+  },
+  "policies": {
+    "active": {
+      "entry#Home.offers:MaxConfidentiality": 821678367
+    },
+    "retired": []
+  }
+}

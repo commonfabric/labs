@@ -1,0 +1,18 @@
+[package]
+name = "harness-kit"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "harness-kit"
+path = "src/main.rs"
+
+# The kit starts processes and serves sockets, and the records crate is empty
+# on WebAssembly, so the kit is empty there too. It links the records crate
+# and no other crate of the harness (HTEST-8).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+harness-records = { path = "../records" }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,657 @@
+/** Checks the session protocol against the native CRAB encoder. */
+
+import { describe, it } from "@commonfabric/test-support/test";
+import { expect } from "@std/expect";
+import {
+  type Bytes,
+  decodeClientMessage,
+  decodeMessage,
+  decodeServerMessage,
+  encodeMessage,
+  FrameReader,
+  MAX_FRAME_BYTES,
+  type RowMessage,
+} from "../src/mod.ts";
+
+import { FrameWriter } from "../src/protocol/binary.ts";
+import {
+  limits,
+  readResponse,
+  writeResponse,
+} from "../src/protocol/outcome.ts";
+import * as abi from "../../core/abi/browser-codec.ts";
+
+describe("protocol", () => {
+  const empty = new Uint8Array();
+  const bytes = Uint8Array.of(0, 0xff);
+  const text = "\uFEFF\ud800\uFFFD\udc00\uD83D\uDE00";
+  const window = { cursor: bytes, count: 50 };
+  const positions = { space: 9_007_199_254_740_999n, user: 12n };
+  const dictionaries = { plans: bytes, identifiers: bytes, labels: bytes };
+
+  const messages: readonly RowMessage[] = [
+    {
+      kind: "subscribe",
+      subId: 1,
+      requestId: 11,
+      space: "0100",
+      instance: "0080",
+      view: 2,
+      parameters: bytes,
+      window,
+      heldPlanHashes: ["a".repeat(64), "b".repeat(64)],
+      positions,
+      includeChanges: true,
+    },
+    { kind: "window", subId: 1, requestId: 12, window },
+    { kind: "unsubscribe", subId: 1 },
+    {
+      kind: "event",
+      clientEventId: "00d8",
+      space: "0100",
+      instance: "0080",
+      handler: 3,
+      createdAtMs: 12.5,
+      owningRow: bytes,
+      arguments: bytes,
+      sessionValues: empty,
+      dependencies: ["ff00"],
+      evidence: empty,
+    },
+    {
+      kind: "first",
+      seq: 1n,
+      subId: 1,
+      requestId: 11,
+      positions,
+      ...dictionaries,
+      rows: bytes,
+      supportRows: bytes,
+      changes: empty,
+    },
+    {
+      kind: "frame",
+      seq: 2n,
+      ...dictionaries,
+      deltas: [{ subId: 1, requestId: 12, positions, delta: bytes }],
+      outcomes: [
+        {
+          clientEventId: "61",
+          kind: "committed",
+          generation: 1n,
+          positions,
+          result: { kind: "value", value: { kind: "bytes", value: bytes } },
+          minted: [],
+        },
+        {
+          clientEventId: "62",
+          kind: "refused",
+          generation: 1n,
+          reason: { class: "handler", detail: text },
+        },
+        { clientEventId: "63", kind: "fault", generation: 1n },
+        { clientEventId: "64", kind: "busy", retryAfterMs: 120 },
+        { clientEventId: "65", kind: "plan-changed", generation: 1n },
+      ],
+    },
+    { kind: "refusal", seq: 3n, subId: 1, requestId: 12, reason: "refused" },
+    {
+      kind: "refusal",
+      seq: 4n,
+      subId: 1,
+      requestId: 12,
+      reason: "busy",
+      retryAfterMs: 0,
+    },
+    {
+      kind: "refusal",
+      seq: 6n,
+      subId: 1,
+      requestId: 12,
+      reason: "refused",
+      code: "budget",
+      bound: { limit: "elements", value: 4096n },
+    },
+    { kind: "stream", seq: 5n, subId: 1, hole: bytes, text },
+    {
+      kind: "designateRoot",
+      clientEventId: "00d8",
+      space: "0100",
+      instance: "0080",
+    },
+  ];
+
+  it("skips unknown CALL-14 classes and their details", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const encoded = encodeMessage({
+      ...frame,
+      outcomes: [{
+        clientEventId: "62",
+        kind: "refused",
+        generation: 1n,
+        reason: { class: "handler", detail: "x" },
+      }],
+    });
+    // The class precedes a six-byte text payload and two extension counts.
+    const offset = encoded.length - (1 + 4 + 6 + 4 + 4);
+    expect(encoded[offset]).toBe(4);
+    encoded[offset] = 255;
+    const result = decodeServerMessage(encoded);
+    if (result.kind !== "frame") throw new Error("Missing event frame");
+    expect(result.outcomes).toEqual([{
+      clientEventId: "62",
+      kind: "refused",
+      generation: 1n,
+      reason: { class: "unavailable" },
+    }]);
+  });
+
+  it("round-trips every CALL-29 bound with its value", () => {
+    expect([...limits]).toEqual([
+      "event-bytes",
+      "fuel",
+      "commit-pages",
+      "elements",
+      "value-bytes",
+      "rows",
+      "hops",
+      "call-depth",
+      "value-depth",
+    ]);
+    for (const limit of limits) {
+      const message = {
+        kind: "refusal" as const,
+        seq: 1n,
+        subId: 1,
+        requestId: 2,
+        reason: "refused" as const,
+        code: "budget" as const,
+        bound: { limit, value: 1n << 40n },
+      };
+      expect(decodeServerMessage(encodeMessage(message))).toEqual(message);
+    }
+  });
+
+  it("validates observations even when it skips a future bound", async () => {
+    const path = new URL("../../core/server/tests/limits.hex", import.meta.url);
+    const vectors = (await Deno.readTextFile(path)).trim().split("\n");
+    expect(vectors.length).toBe(13);
+    for (const [index, vector] of vectors.entries()) {
+      const w = new FrameWriter("payload");
+      w.blob(Uint8Array.fromHex(vector));
+      const bytes = w.finish();
+      const decode = () => readResponse(new FrameReader(bytes, "payload"));
+      if (index >= 11) {
+        expect(decode).toThrow();
+        continue;
+      }
+      const reply = decode();
+      const bare = {
+        kind: "refused",
+        generation: 1n,
+        reason: { class: "budget" },
+      };
+      if (index >= 9) {
+        expect(reply).toEqual(bare);
+        continue;
+      }
+      expect(reply).toEqual({
+        ...bare,
+        reason: {
+          class: "budget",
+          detail: { limit: limits[index], value: 1n << 40n },
+        },
+        detailLabel: { id: 1, label: "0000000000000000" },
+      });
+      const encoded = new FrameWriter("payload");
+      writeResponse(encoded, reply);
+      expect(encoded.finish()).toEqual(bytes);
+    }
+  });
+
+  it("matches the Rust server vectors byte for byte", async () => {
+    const path = new URL(
+      "../../core/server/tests/protocol-vectors.hex",
+      import.meta.url,
+    );
+    const vectors = (await Deno.readTextFile(path)).trim().split("\n");
+    expect(messages.map((message) => encodeMessage(message).toHex())).toEqual(
+      vectors,
+    );
+  });
+
+  for (const message of messages) {
+    const detail = message.kind === "refusal"
+      ? ` (${("code" in message && message.code) || message.reason})`
+      : "";
+    it(`round-trips \`${message.kind}\`${detail}`, () => {
+      const encoded = encodeMessage(message);
+      const decoded = "seq" in message
+        ? decodeServerMessage(encoded)
+        : decodeClientMessage(encoded);
+      expect(decoded).toEqual(message);
+      if (decoded.kind === "unknown") throw new Error("Expected a known kind");
+      expect(encodeMessage(decoded)).toEqual(encoded);
+    });
+  }
+
+  it("preserves individual UTF-16 code units on the wire", () => {
+    const message = {
+      kind: "stream",
+      seq: 1n,
+      subId: 1,
+      hole: empty,
+      text: "\uFEFF\ud800\uFFFD\udc00",
+    } as const;
+    const encoded = encodeMessage(message);
+    expect([...encoded.slice(-12, -4)]).toEqual([
+      0xff,
+      0xfe,
+      0,
+      0xd8,
+      0xfd,
+      0xff,
+      0,
+      0xdc,
+    ]);
+    expect(decodeMessage(encoded)).toEqual(message);
+  });
+
+  it("uses one encoding for the held plan set", () => {
+    const subscribe = messages.find((message) => message.kind === "subscribe")!;
+    const encoded = encodeMessage(subscribe);
+    expect(encodeMessage({
+      ...subscribe,
+      heldPlanHashes: [...subscribe.heldPlanHashes].reverse(),
+    })).toEqual(encoded);
+    expect(() =>
+      encodeMessage({
+        ...subscribe,
+        heldPlanHashes: [
+          subscribe.heldPlanHashes[0]!,
+          subscribe.heldPlanHashes[0]!,
+        ],
+      })
+    ).toThrow("Duplicate frame field");
+
+    const changed = encoded.slice();
+    const firstHash = changed.indexOf(0xaa);
+    changed.set(Uint8Array.fromHex("c".repeat(64)), firstHash);
+    expect(() => decodeMessage(changed)).toThrow("Unsorted plan hashes");
+  });
+
+  it("rejects every truncated prefix and a trailing byte for each message", () => {
+    for (const message of messages) {
+      const encoded = encodeMessage(message);
+      for (let length = 0; length < encoded.length; length++) {
+        expect(() => decodeMessage(encoded.subarray(0, length))).toThrow();
+      }
+      const padded = new Uint8Array(encoded.length + 1);
+      padded.set(encoded);
+      expect(() => decodeMessage(padded)).toThrow("Trailing frame bytes");
+    }
+  });
+
+  it("rejects unsupported headers, lengths, and directions", () => {
+    const stream = encodeMessage({
+      kind: "stream",
+      seq: 1n,
+      subId: 1,
+      hole: empty,
+      text: "x",
+    });
+    const corrupt = (offset: number, value: number): Bytes => {
+      const result = stream.slice();
+      result[offset] = value;
+      return result;
+    };
+    expect(() => decodeMessage(corrupt(0, 0))).toThrow("Invalid CRAB header");
+    expect(() => decodeMessage(corrupt(4, 2))).toThrow("Invalid CRAB header");
+    expect(decodeMessage(corrupt(5, 255))).toEqual({
+      kind: "unknown",
+      tag: 255,
+    });
+    expect(() => decodeMessage(corrupt(22, 255))).toThrow("Truncated frame");
+    expect(() => decodeMessage(corrupt(28, 255))).toThrow(
+      "Oversized text field",
+    );
+    expect(() => decodeClientMessage(stream)).toThrow("Expected a client");
+    expect(() =>
+      decodeServerMessage(encodeMessage({
+        kind: "unsubscribe",
+        subId: 1,
+      }))
+    ).toThrow("Expected a server");
+  });
+
+  describe("source messages", () => {
+    const planHash = "ab".repeat(32);
+    const otherHash = "cd".repeat(32);
+    const bundle = {
+      entry: "a.ts",
+      modules: new Map([
+        ["a.ts", Uint8Array.of(97, 13, 10)],
+        ["\uE000.ts", empty],
+        ["\u{10000}.ts", Uint8Array.of(0)],
+      ]),
+    };
+    const locked = { ...bundle, lock: bytes };
+    const save = { kind: "save", space: "0100" } as const;
+    const saved = { kind: "saved", requestId: 2 } as const;
+    const diagnostic = {
+      file: "a.ts",
+      line: 12,
+      column: 3,
+      rule: "D16",
+      message: "limit 🪶",
+    };
+    const reply = { kind: "bundle", requestId: 4 } as const;
+    const found = {
+      kind: "found",
+      planHash,
+      bundleHash: "ef".repeat(32),
+      compilerVersion: "v1",
+    } as const;
+    const vectors: readonly RowMessage[] = [
+      { ...save, requestId: 1, bundle, lockMode: "init" },
+      {
+        ...save,
+        requestId: 2,
+        bundle: locked,
+        lockMode: "update",
+        expectedPlanHash: planHash,
+      },
+      { ...save, requestId: 3, bundle: locked, lockMode: "check" },
+      { kind: "source", requestId: 4, space: "0100", planHash },
+      {
+        ...saved,
+        seq: 1n,
+        result: {
+          kind: "accepted",
+          outcome: {
+            kind: "committed",
+            requestId: 2,
+            generation: 1n,
+            positions: { space: 7n },
+            minted: [],
+            result: { kind: "value", value: { kind: "bytes", value: bytes } },
+          },
+          planHash,
+          subPlanHashes: [otherHash],
+          lock: bytes,
+          diagnostics: [{ ...diagnostic, severity: "notice" }],
+        },
+      },
+      {
+        ...saved,
+        seq: 2n,
+        result: {
+          kind: "rejected",
+          diagnostics: [{ ...diagnostic, severity: "error" }],
+        },
+      },
+      { ...saved, seq: 3n, result: { kind: "busy", retryAfterMs: 250 } },
+      {
+        ...saved,
+        seq: 4n,
+        result: {
+          kind: "mismatch",
+          expectedPlanHash: otherHash,
+          planHash,
+          compilerVersion: "v1",
+        },
+      },
+      { ...saved, seq: 5n, result: { kind: "refused" } },
+      { ...saved, seq: 6n, result: { kind: "fault" } },
+      {
+        ...reply,
+        seq: 7n,
+        result: {
+          ...found,
+          ...locked,
+          declaration: { module: "\uE000.ts", export: "part" },
+          debug: Uint8Array.of(7, 8),
+        },
+      },
+      { ...reply, seq: 8n, result: { ...found, ...bundle } },
+      { ...reply, seq: 9n, result: { kind: "no-source", planHash } },
+      {
+        ...reply,
+        seq: 10n,
+        result: { kind: "refused", planHash, reason: "refused" },
+      },
+    ];
+
+    it("matches the pinned bytes and Rust browser vectors in both directions", {
+      ignore:
+        Deno.permissions.querySync({ name: "run", command: "cargo" }).state !==
+          "granted",
+    }, async () => {
+      const cwd = new URL("../../core/", import.meta.url);
+      const pinned =
+        (await Deno.readTextFile(new URL("abi/tests/source.hex", cwd))).trim()
+          .split("\n");
+      const result = await new Deno.Command("cargo", {
+        cwd,
+        args: [
+          "run",
+          "--locked",
+          "--offline",
+          "-q",
+          "-p",
+          "commonfabric-core-abi",
+          "--example",
+          "browser_vectors",
+          "--",
+          "--source",
+        ],
+      }).output();
+      if (!result.success) {
+        throw new Error(new TextDecoder().decode(result.stderr));
+      }
+      const rust = new FrameReader(result.stdout, "payload");
+      expect(pinned.length).toBe(vectors.length);
+      for (const [index, message] of vectors.entries()) {
+        const frame = rust.blob();
+        expect(frame.toHex()).toBe(pinned[index]);
+        expect(encodeMessage(message)).toEqual(frame);
+        const decoded = "seq" in message
+          ? abi.decodeServerMessage(frame)
+          : abi.decodeClientMessage(frame);
+        expect(decoded).toEqual(message);
+        if (decoded.kind === "unknown") {
+          throw new Error("Expected a source message");
+        }
+        expect(abi.encodeMessage(decoded)).toEqual(frame);
+        const wrong = "seq" in message
+          ? decodeClientMessage
+          : decodeServerMessage;
+        expect(() => wrong(frame)).toThrow();
+        expect(() => abi.browserCoreCodec.encodeDelivery(frame, 1n, "live"))
+          .toThrow();
+        for (let n = 0; n < frame.length; n++) {
+          expect(() => decodeMessage(frame.subarray(0, n))).toThrow();
+        }
+        const padded = new Uint8Array(frame.length + 1);
+        padded.set(frame);
+        expect(() => decodeMessage(padded)).toThrow("Trailing frame bytes");
+      }
+      rust.end();
+    });
+
+    it("sorts modules in UTF-8 order and rejects duplicate or unsorted wire keys", () => {
+      const message = {
+        ...save,
+        requestId: 1,
+        bundle,
+        lockMode: "init",
+      } as const;
+      const frame = encodeMessage(message);
+      const reversed = new Map([...bundle.modules].reverse());
+      expect(
+        encodeMessage({ ...message, bundle: { ...bundle, modules: reversed } }),
+      ).toEqual(frame);
+      for (const byte of [97, 65]) {
+        const changed = frame.slice();
+        changed.set([byte, 0], 59);
+        expect(() => decodeMessage(changed)).toThrow(
+          "Unsorted or duplicate modules",
+        );
+      }
+      for (
+        const entry of [
+          "b.ts",
+          "../a.ts",
+          "/a.ts",
+          "a//b.ts",
+          "a\\b.ts",
+          "\ud800.ts",
+          "x".repeat(1025),
+        ]
+      ) {
+        const modules = entry === "b.ts"
+          ? bundle.modules
+          : new Map([[entry, bytes]]);
+        expect(() => encodeMessage({ ...message, bundle: { entry, modules } }))
+          .toThrow();
+      }
+    });
+
+    it("rejects invalid flags, tags, identifiers, locations and lengths", () => {
+      const corrupt = (index: number, offset: number, value: number) => {
+        const frame = encodeMessage(vectors[index]!);
+        frame[offset] = value;
+        expect(() => decodeMessage(frame)).toThrow();
+      };
+      corrupt(0, 24, 98);
+      corrupt(0, 35, 1);
+      corrupt(0, 40, 47);
+      corrupt(0, 51, 1);
+      corrupt(0, 52, 0xff);
+      corrupt(0, 60, 0xd8);
+      corrupt(0, 90, 2);
+      corrupt(0, 91, 3);
+      corrupt(0, 92, 2);
+      corrupt(3, 10, 0);
+      corrupt(4, 10, 0);
+      corrupt(5, 39, 0);
+      corrupt(5, 43, 0);
+      corrupt(5, 57, 1);
+      corrupt(5, 57, 2);
+      corrupt(6, 22, 6);
+      corrupt(13, 54, 3);
+      for (const hash of ["ab", planHash.toUpperCase(), planHash + "00"]) {
+        expect(() =>
+          encodeMessage({
+            kind: "source",
+            requestId: 1,
+            space: "01",
+            planHash: hash,
+          })
+        ).toThrow();
+      }
+      const modules = new Map(
+        Array.from({ length: 4097 }, (_, i) => [i + ".ts", empty] as const),
+      );
+      expect(() =>
+        encodeMessage({
+          ...save,
+          requestId: 1,
+          lockMode: "init",
+          bundle: { entry: "0.ts", modules },
+        })
+      ).toThrow("Too many modules");
+      const huge = new Uint8Array(MAX_FRAME_BYTES + 1);
+      huge.set(encodeMessage(vectors[0]!));
+      expect(() => decodeMessage(huge)).toThrow("Oversized frame");
+      expect(() =>
+        encodeMessage({
+          ...save,
+          requestId: 1,
+          lockMode: "check",
+          bundle: { ...bundle, lock: huge },
+        })
+      ).toThrow("Oversized frame");
+    });
+  });
+});
+
+describe("CLIENT-88", () => {
+  it("subscribes to a space without naming an instance", () => {
+    const message = {
+      kind: "subscribe" as const,
+      space: "0100",
+      subId: 1,
+      requestId: 1,
+      view: 0,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 10 },
+      positions: { space: 0n, user: 0n },
+      heldPlanHashes: [],
+      includeChanges: false,
+    };
+    expect(decodeClientMessage(encodeMessage(message))).toEqual(message);
+  });
+});
+
+describe("DATA-89", () => {
+  it("requests a designation or removal without supplying an owner", () => {
+    const message = {
+      kind: "designateRoot" as const,
+      clientEventId: "04",
+      space: "0200",
+    };
+    for (const event of [message, { ...message, instance: "0300" }]) {
+      expect(decodeClientMessage(encodeMessage(event))).toEqual(event);
+    }
+  });
+});
+
+describe("browserCoreCodec.encodeGesture", () => {
+  const gesture = (payload: Record<string, unknown>) =>
+    ({
+      instance: 1,
+      bindingIndex: 0,
+      eventType: "click",
+      handles: {},
+      payload,
+    }) as Parameters<typeof abi.browserCoreCodec.encodeGesture>[0];
+
+  it("rejects out-of-range integers, null, unsupported values, and non-u32 Map keys", () => {
+    for (
+      const bad of [
+        { n: 1n << 63n },
+        { n: -(1n << 63n) - 1n },
+        { a: null },
+        { obj: { a: 1 } },
+        { sym: Symbol("x") },
+        { map: new Map<unknown, unknown>([["field", 1]]) },
+        { map: new Map<unknown, unknown>([[-1, 1]]) },
+        { map: new Map<unknown, unknown>([[1.5, 1]]) },
+        { map: new Map<unknown, unknown>([[0x1_0000_0000, 1]]) },
+      ]
+    ) {
+      expect(() => abi.browserCoreCodec.encodeGesture(gesture(bad)))
+        .toThrow(RangeError);
+    }
+  });
+
+  it("sorts record Map entries in ascending field order", () => {
+    const encoded = abi.browserCoreCodec.encodeGesture(
+      gesture({ rec: new Map([[3, "b"], [1, "a"]]) }),
+    );
+    const reader = new FrameReader(encoded);
+    expect(reader.u8()).toBe(0);
+    expect(reader.u32()).toBe(1);
+    expect(reader.u32()).toBe(0);
+    expect(reader.text()).toBe("click");
+    expect(reader.u32()).toBe(0);
+    expect(reader.u32()).toBe(1);
+    expect(reader.text()).toBe("rec");
+    expect(reader.u8()).toBe(9);
+    expect(reader.u32()).toBe(2);
+    expect([reader.u32(), reader.u8(), reader.text()]).toEqual([1, 4, "a"]);
+    expect([reader.u32(), reader.u8(), reader.text()]).toEqual([3, 4, "b"]);
+    reader.end();
+  });
+});

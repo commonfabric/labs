@@ -102,8 +102,7 @@ about one aspect of the runtime, are indexed in
   the pair — a namespace imported only so its `typeof` names the whole module,
   against a list of names the file uses throughout — the two statements stay,
   with a `deno-lint-ignore` saying which case it is.
-  `runtime/runner/src/builder/types.ts` is the one file in that position
-  today. A bare `import "x";` counts toward the total.
+  A bare `import "x";` counts toward the total.
 
   The `cf-import-list/one-statement-per-kind` lint rule
   (`tasks/lint-import-list.ts`, registered in the root `deno.jsonc`) holds this
@@ -528,9 +527,7 @@ socket. Never use a timer to trigger work, and never trigger work on a periodic
 interval. Avoid all of them. When you work in code that has any, refactor it to
 remove it, unless [`waiting-in-tests.md`](waiting-in-tests.md) lists it as a
 wait the repo keeps. For tests, that document is the canonical guidance: read it
-before removing a wait, and its companion
-[`waiting-in-tests-rationale.md`](waiting-in-tests-rationale.md) before changing
-the wait machinery.
+before removing a wait or changing the wait machinery.
 
 ### Error Handling
 
@@ -790,8 +787,8 @@ using them is not optional in code that can reach a stored value:
 - `isFabricPlainContainer(value)` asks the same container question of a value
   the type system already says is a `FabricValue`, and is the one to reach for
   where a caller holds one, with two differences to know. It rejects the values
-  a `FabricValue` cannot be — a `Cell`, a `Date`, a query-result proxy over
-  one — which the `isKeyable*` and `isWalkable*` pairs admit. And it returns
+  a `FabricValue` cannot be — a `Date`, for example — which the `isKeyable*` and
+  `isWalkable*` pairs admit. It returns
   `false` for a `FabricInstance` rather than refusing one, so a walk that
   would lose an instance gets no tripwire from it: reach for
   `isWalkableObjectOrArray()` where that matters, even holding a
@@ -800,90 +797,12 @@ using them is not optional in code that can reach a stored value:
   `FabricValue` without being known to be one — a schema `const` against a
   stored value, a schema default against a materialized one, a write against
   the value it replaces, a request against the snapshot a policy was checked
-  over. Its operands are values, never query-result views, at any depth. A
-  caller whose operands may hold views compares them with the runner's
-  `fabricAwareEqualThroughViews()`, which walks the views and hands the value
-  model only the special objects they read, or compares stored values (a
-  cell's `getRaw()`). `snapshotQueryResult()` is no substitute: it
-  copies a `FabricInstance` read through a view as an empty record. It is a
-  structural walk that decides every `FabricSpecialObject` it
-  reaches by content rather than by properties: two of one class go to
-  `valueEqual()`, and a pair whose classes differ, or with a special object on
-  one side only, is unequal without either one's contents being read. Neither half serves alone: `valueEqual()` throws
-  on a `Cell` or any other non-fabric instance, and `deepEqual()` compares by
-  enumerable own properties, of which a special object has none. Where both
-  operands are known to be `FabricValue`s, `valueEqual()` is the cheaper
-  call — it decides a container by a content hash cached on identity, where the
-  walk pays for every level each time — but it is not a drop-in even there. It
-  decides a container by hashing it whole, so it throws on a value holding a
-  class whose codec is a stub, which this walk returns for.
-  `valueEqual({ v: aFabricMap }, { v: 5 })` throws where `fabricAwareEqual()`
-  returns `false`.
+  over. Its operands are values, never query-result views, at any depth.
 - `valueEqualByWalk(a, b)` returns what `valueEqual()` returns on acyclic
   values, and is the comparison for a value against a copy-on-write revision
   of itself: it walks the two in step and settles a subtree they share by
   identity, where `valueEqual()` hashes the whole of any operand whose hash it
   has not cached.
-
-Around a dozen walks in `runner` and `piece` take one of the two
-non-refusing answers, and what each says is decided by what it owes its
-caller. Five shapes cover the tree today:
-
-- **Report the error the signature already carries.** `attestation.ts`'s
-  `resolve()` returns its `TypeMismatchError`, and `cfc/structured-result.ts`
-  seals the value, which is the answer its unmodeled-key policy already gives
-  for anything it cannot measure against the schema.
-- **Answer the way a leaf is answered.** The stored path reads in
-  `storage/v2-path.ts` report the slot absent, and `traverse.ts`'s `getAtPath`
-  reports a path continuing past an instance absent as well. The first is the
-  measured case: `normalizeAndDiff()` reads the current value at every slot it
-  is about to write, so a write below a stored `FabricError` reaches it, and
-  refusing there replaces the storage layer's typed, in-band error with an
-  exception escaping `Cell.set()`. The second follows the decision `traverseDAG`
-  states earlier in its own file, that this file carries live instance traffic
-  and cannot fail loudly on one yet; no operation was found that reaches it.
-- **Stop the scan.** A walk that only collects — links to pre-sync in
-  `runner.ts` and `storage/v2.ts`, write redirects in `pattern-binding.ts` —
-  finds nothing inside an instance either way. Stopping is what its marker
-  already says happens, and throwing would turn a recorded gap into a crash.
-- **Treat it as the atomic value it is.** Three sites in `data-updating.ts`
-  hand it to the branch that emits it whole: two exclude it from array
-  anchoring, and one resets the slot before the per-key writes that follow.
-  `mergeSchemaDefaults()` in `runner-utils.ts` hands a present instance back
-  in place of merging into it, and asks `isFabricInstanceOrView()` rather
-  than `instanceof`, so an instance seen through a cell read -- whose
-  prototype the view erases -- gets the same answer instead of being rebuilt
-  as a record with defaults filled into it.
-- **Compare it by content.** `storage/v2-transaction.ts`'s
-  `shallowStructureChanged()` hands both operands to `valueEqual()` rather than
-  comparing key sets, which for two special objects would compare two empty
-  sets. The commit-time reactivity pass calls it with the value at every proper
-  ancestor prefix of a written path, so a write below a stored instance reaches
-  it.
-
-`reactive-dependencies.ts` is the one that fits none of those. It keeps
-descending an instance by property name through its own `isKeyable()`. A throw
-there costs the rest of the notification being delivered, and `false` would
-make an instance indistinguishable from a leaf, so a read below one would stop
-triggering when the instance is deleted or replaced by a scalar.
-
-Separately from those, a walk that ends its descent at a link tests for one
-before it asks the container question, and the order is load-bearing rather
-than tidy. `isPrimitiveCellLink()` recognizes whichever form the active regime
-uses. Under the legacy representation a link is a record, which either
-container question reads as keyable, so the link test is the only thing that
-stops the descent. Under
-[`modernCellRep`](EXPERIMENTAL_OPTIONS.md#moderncellrep) it is a `FabricLink`,
-which `isKeyableObjectOrArray()` stops at on its own and
-`isWalkableObjectOrArray()` refuses — so at a walk asking the second, putting
-the link test last means an ordinary link takes the refusal meant for a value
-nothing knows how to walk.
-
-A walk that must not silently pass a `FabricInstance` by — one whose contents
-are reachable only through its codec — refuses it outright rather than walking
-it. Those refusals are discovery instruments; see "Flag-gated tripwires" in
-[EXPERIMENTAL_OPTIONS.md](EXPERIMENTAL_OPTIONS.md), which states the obligation
-each new one carries.
 
 ### Validating a value that arrived through a decode
 
@@ -903,10 +822,7 @@ field having been read off it.
 
 So a validator reading a value that arrived through a codec decode asks
 `isPlainObject()`, or `isFabricPlainObject()` where the declared type is
-already a `FabricValue`. The memory wire parser is the worked example: every
-position where a message names fields asks that question, and the positions
-it covers are listed under "Record positions in an envelope" in
-[the memory protocol chapter](../specs/memory-v2/04-protocol.md).
+already a `FabricValue`.
 
 ### Avoid representing invalid state
 
@@ -1113,10 +1029,7 @@ exceeded`. A collection whose size the code does not fix can reach that. Append
 it in a loop, `for (const record of more) records.push(record);`, and take its
 largest or smallest value with `maxOf` or `minOf` from
 `@commonfabric/collections/math`, which walk the collection and otherwise return what
-`Math.max` and `Math.min` would. An array cell is the exception to the loop:
-each `push()` on a cell rebuilds the cell's local copy of the array and records
-an append of its own, so pass the list to `pushAll()` instead, which does that
-once for the whole list.
+`Math.max` and `Math.min` would.
 
 Replace a range with `spliceAll` from `@commonfabric/collections/splice`, which gives
 what `splice` would.
@@ -1205,10 +1118,7 @@ space and an emoji, which catches what the rule misses.
   [Running one test by name](TESTING.md#running-one-test-by-name) describes
   which name the pattern has to match. A bare
   `deno test --no-check path/to/test.ts` drops the `--preload` and
-  permissions that the package's `deno-test` task passes. In
-  `runtime/runner`, for example, the preload installs the fake clock, and
-  without it a test that calls `clock.settle()` fails with "clock is only
-  available inside a test running under the fake clock".
+  permissions that the package's `deno-test` task passes.
 - To test a specific package, `cd` into the package directory and run
   `deno task test`.
 
@@ -1257,50 +1167,6 @@ If the new package needs registry dependencies, follow
 
 ### Running Integration Tests
 
-Integration tests require running servers. Use the repo-level integration
-runner:
-
-```bash
-# Run all integration tests (auto-starts servers, cleans up after)
-deno task integration
-
-# Run integration tests for a specific package
-deno task integration cli
-deno task integration patterns
-deno task integration shell
-
-# Filter tests by name within a package
-deno task integration patterns counter
-```
-
-**How it works:**
-
-- Generates a random `PORT_OFFSET` (100-1000) to avoid port conflicts
-- Starts local dev servers on offset ports (Toolshed: 8000+offset, Shell:
-  5173+offset)
-- Runs integration tests with `API_URL` pointing to the local server
-- **Automatically stops servers after tests complete**
-
-**Available packages:** `runner`, `runtime-client`, `shell`, `patterns`, `cli`,
-`generated-patterns`
-
-**Log files:** After servers start, check these if something goes wrong:
-
-- `runtime/shell/local-dev-shell.log`
-- `runtime/toolshed/local-dev-toolshed.log`
-
-**Advanced usage with --port-offset:**
-
-Use `--port-offset=N` to specify a port offset. When set, servers are left
-running after tests complete:
-
-```bash
-# Use port offset 500 (Toolshed on 8500, Shell on 5673)
-deno task integration --port-offset=500
-
-# Combine with package filter
-deno task integration --port-offset=500 cli
-```
-
-This is useful when you want to inspect the servers or manually test after the
-integration tests finish.
+Run `deno task integration` or narrow the run to a package and file, for
+example `deno task integration shell row-shell-browser`. [Testing](TESTING.md)
+covers browser prerequisites, the Rust suites and pattern verification.

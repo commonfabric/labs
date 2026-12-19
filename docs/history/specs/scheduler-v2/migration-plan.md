@@ -7,7 +7,7 @@ reason: "Executed migration plan for the scheduler-v2 cutover (#4288); the shipp
 
 # Scheduler v2 — Migration Plan
 
-> **Status**: Proposal, companion to [`README.md`](../../../specs/scheduler-v2/README.md) and
+> **Status**: Proposal, companion to [`README.md`](README.md) and
 > [`current-system-inventory.md`](./current-system-inventory.md).
 
 Sequencing principle: each phase lands independently, keeps the full test

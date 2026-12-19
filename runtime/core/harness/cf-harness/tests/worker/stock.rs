@@ -1,0 +1,1442 @@
+//! T-EFFECT-21 runs the binary against the signed directory and its stock
+//! connector, with a scripted model to hold the run at its first milestone.
+use super::support::{LIMIT, World, calls, held, says};
+#[allow(dead_code)]
+#[path = "../../../../server/tests/support/installed.rs"]
+mod installed;
+
+use commonfabric_core_client::{Address, Client, Credentials, Entity, Journal, Read};
+use commonfabric_core_exec::outbox::SinkSpec;
+use commonfabric_core_exec::space_instance::{Session, SpaceInstance};
+use commonfabric_core_identity::SigningKey;
+use commonfabric_core_identity::{Delegation, Kind, Scope};
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::IntegrityAtom;
+use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_server::{
+    auth::Auth,
+    connectors::{Harness, Registry, SinkBinding},
+    directory::{
+        Directory,
+        system::{REQUESTS, REQUESTS_SOURCE},
+    },
+    http::serve,
+};
+use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
+use commonfabric_core_store::{
+    binding::Store,
+    events::PrincipalId,
+    labels::{Grant, LabelStore},
+};
+use serde_json::Value as Json;
+use serde_json::json;
+use std::sync::Arc;
+use std::{fs, net::SocketAddr, path::Path};
+use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+
+const SINK: [u8; 32] = [8; 32];
+const GRANT: [u8; 32] = [9; 32];
+const SITE: SiteId = SiteId([10; 32]);
+
+fn key(n: u8) -> SigningKey {
+    SigningKey::from_seed(&[n; 32])
+}
+
+fn principal() -> PrincipalId {
+    PrincipalId(key(1).did().to_bytes())
+}
+
+fn install_grant(store: &mut Store, grant: bool) {
+    LabelStore::open(store)
+        .unwrap()
+        .write(store, |tx| {
+            tx.intern_class(Label::default())?;
+            if grant {
+                tx.record_grant(Grant {
+                    id: GRANT,
+                    resource: SINK,
+                    kind: "send".into(),
+                    grantee: Atom::User(key(1).did().to_string()),
+                    deadline: None,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn spec() -> SinkSpec {
+    SinkSpec {
+        sink_id: SINK,
+        ceiling: vec![],
+        integrity: vec![],
+        response_confidentiality: vec![],
+        repeatable: true,
+        idempotent: true,
+        max_retries: 0,
+        max_response_bytes: 4096,
+    }
+}
+
+fn install_queue(dir: &Path) -> [u8; 32] {
+    let mut store = Store::open(installed::path(dir, 10)).unwrap();
+    install_grant(&mut store, true);
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), REQUESTS_SOURCE.as_bytes().to_vec())].into(),
+        lock: REQUESTS
+            .compiled
+            .updated_lock
+            .to_json()
+            .unwrap()
+            .into_bytes(),
+    };
+    store
+        .install_plans_with_source(
+            &[SourcePlan {
+                plan: &REQUESTS.plan,
+                entry: "main.tsx",
+                export: "HarnessRequests",
+                debug: Some(&REQUESTS.compiled.debug_frame),
+            }],
+            &files.record("test").unwrap(),
+            Some(&files),
+        )
+        .unwrap();
+    let mut core = SpaceInstance::open(store, false).unwrap();
+    let session = Session {
+        principal: principal(),
+        session_signing_key: principal().0,
+        acts_for: false,
+    };
+    let target = core
+        .instantiate(
+            session,
+            REQUESTS.plan.header.lineage,
+            &Default::default(),
+            false,
+            9,
+        )
+        .unwrap();
+    core.into_store().unwrap().park().unwrap();
+    // Both issuers can write. The workers have access only by delegation.
+    installed::writer(dir, 10, 4);
+    *target.instance_id.as_bytes()
+}
+
+fn address(addr: SocketAddr, instance: [u8; 32], name: &str) -> Address {
+    Address::new(
+        commonfabric_core_address::parse_strict(&format!("cf://{addr}"))
+            .unwrap()
+            .authority()
+            .clone(),
+        Some(key(10).did().to_string()),
+        Some(Entity::Row(instance)),
+        vec![name.into()],
+    )
+    .unwrap()
+}
+
+async fn connect(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8, readers: &[u8]) -> Client {
+    scoped(dir, addr, signer, issuer, readers, Scope::ALL).await
+}
+
+async fn scoped(
+    dir: &Path,
+    addr: SocketAddr,
+    signer: u8,
+    issuer: u8,
+    readers: &[u8],
+    grant: Scope,
+) -> Client {
+    let start = commonfabric_core_client::now() - 1000;
+    let (chain, scope) = if issuer == signer {
+        (vec![], None)
+    } else {
+        let link = Delegation::issue(
+            &key(issuer),
+            key(signer).did().clone(),
+            Kind::ActsFor,
+            grant.clone(),
+            start,
+            Some(start + 120_000),
+        )
+        .unwrap();
+        let mut reads = readers
+            .iter()
+            .map(|&n| key(n).did().clone())
+            .collect::<Vec<_>>();
+        reads.sort();
+        let scope = Scope {
+            reads: Some(reads),
+            ..grant
+        };
+        (vec![link], Some(scope))
+    };
+    Client::connect(
+        &format!("ws://{addr}"),
+        Arc::new(Credentials {
+            signer: key(signer),
+            chain,
+            scope,
+            deployment: Some(key(99).did().clone()),
+        }),
+        Journal(dir.join(format!("journal-{issuer}-{signer}-{readers:?}"))),
+        None,
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!("connecting signer {signer} for issuer {issuer} failed with {error:?}")
+    })
+}
+
+async fn call(client: &mut Client, addr: Address, args: Json, n: u8) -> Json {
+    client
+        .call(&addr, args, [n; 32], &mut |_| Ok(false))
+        .await
+        .unwrap()
+}
+
+fn fields(j: &Json) -> &serde_json::Map<String, Json> {
+    j["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|v| v["fields"].as_object())
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .as_object()
+        .unwrap()
+}
+
+fn home(dir: &Path) {
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+    let plan = &HOME_ROOT.plan;
+    installed::create(dir, 1, &key(1), plan);
+    let mut store = Store::open(installed::path(dir, 1)).unwrap();
+    for link in &HOME_ROOT.compiled.links {
+        store
+            .install_plan(&decode_executable(&link.plan_bytes).unwrap())
+            .unwrap();
+    }
+    let modules = HOME_ROOT
+        .request
+        .modules
+        .iter()
+        .map(|(name, text)| (name.clone(), text.as_bytes().to_vec()))
+        .collect();
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules,
+        lock: HOME_ROOT
+            .compiled
+            .updated_lock
+            .to_json()
+            .unwrap()
+            .into_bytes(),
+    };
+    store
+        .install_plans_with_source(
+            &[SourcePlan {
+                plan,
+                entry: "main.tsx",
+                export: "Home",
+                debug: Some(&HOME_ROOT.compiled.debug_frame),
+            }],
+            &files.record("test").unwrap(),
+            Some(&files),
+        )
+        .unwrap();
+    store.park().unwrap();
+}
+
+fn install_work(dir: &Path, source: &str) -> (ExecutablePlan, String) {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    let compilation = compile_in_process(&CompileRequest {
+        entry: "main.ts".into(),
+        modules: [("main.ts".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compilation
+    else {
+        panic!("{compilation:?}")
+    };
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    installed::create(dir, 10, &key(1), &plan);
+    let files = SourceFiles {
+        entry: "main.ts".into(),
+        modules: [("main.ts".into(), source.as_bytes().to_vec())].into(),
+        lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
+    };
+    let mut store = Store::open(installed::path(dir, 10)).unwrap();
+    store
+        .install_plans_with_source(
+            &[SourcePlan {
+                plan: &plan,
+                entry: "main.ts",
+                export: "Work",
+                debug: Some(&compiled.debug_frame),
+            }],
+            &files.record("test").unwrap(),
+            Some(&files),
+        )
+        .unwrap();
+    store.park().unwrap();
+    (plan, compiled.updated_lock.lineage)
+}
+
+#[tokio::test]
+async fn t_effect_21() {
+    run_stock(Scenario::Direct).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    AboveCeiling,
+    PrivateKey,
+    Inputs,
+    Direct,
+    Composed,
+    OtherAuthor,
+    MissingTool,
+    NoHome,
+    Private,
+    Unbounded,
+    PerUser,
+    Fired,
+    PassedOn,
+}
+
+#[tokio::test]
+async fn a_rule_gives_another_persons_text_no_command() {
+    run_stock(Scenario::Fired).await;
+}
+
+#[tokio::test]
+async fn a_rule_passes_on_the_requesters_own_command() {
+    run_stock(Scenario::PassedOn).await;
+}
+
+#[tokio::test]
+async fn composed_context_cannot_authorize_a_change() {
+    run_stock(Scenario::Composed).await;
+}
+
+#[tokio::test]
+async fn another_authors_task_is_only_context() {
+    run_stock(Scenario::OtherAuthor).await;
+}
+
+#[tokio::test]
+async fn missing_tool_settles_without_a_model_request() {
+    run_stock(Scenario::MissingTool).await;
+}
+
+#[tokio::test]
+async fn requester_without_home_waits() {
+    run_stock(Scenario::NoHome).await;
+}
+
+#[tokio::test]
+async fn above_ceiling_prompt_fails_before_dispatch() {
+    run_stock(Scenario::AboveCeiling).await;
+}
+
+#[tokio::test]
+async fn a_private_key_labels_every_prompt_part_without_changing_authorship() {
+    run_stock(Scenario::PrivateKey).await;
+}
+
+#[tokio::test]
+async fn private_read_raises_the_result() {
+    run_stock(Scenario::Private).await;
+}
+
+#[tokio::test]
+async fn omitted_ceiling_without_private_reads_stays_public() {
+    run_stock(Scenario::Unbounded).await;
+}
+
+#[tokio::test]
+async fn per_user_agent_issues_on_demand() {
+    run_stock(Scenario::PerUser).await;
+}
+
+#[tokio::test]
+async fn reads_collection_by_handle_and_refuses_unavailable_row() {
+    run_stock(Scenario::Inputs).await;
+}
+
+// The model learns both opaque handles only from this turn's prompt.
+async fn read_inputs(world: &World, mut command: std::process::Command) {
+    use harness_kit::{
+        http::{Bind, Reply, Request, Server},
+        wire::{Item, WireFormat, read_request, write_reply},
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let gateway = Server::start(
+        Bind::Loopback,
+        Arc::new(move |request: Request| {
+            let format = WireFormat::Responses;
+            let view = read_request(format, &request.body).unwrap();
+            let outputs = view
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Output { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let step = outputs.len();
+            let response = if step < 2 {
+                let name = if step == 0 { "list" } else { "task" };
+                let handle = view
+                    .items
+                    .iter()
+                    .find_map(|i| {
+                        let Item::Message { text, .. } = i else {
+                            return None;
+                        };
+                        let (_, rest) = text.split_once(&format!("\"{name}\":\""))?;
+                        Some(rest.split_once('"')?.0)
+                    })
+                    .unwrap();
+                calls("fabric_read", json!({"target":handle}))
+            } else if step == 2 {
+                tx.send(outputs).unwrap();
+                calls("submit_result", json!({"result":{"answer":"done"}}))
+            } else {
+                says("finished")
+            };
+            let reply = serde_json::from_value(response["respond"]["message"].clone()).unwrap();
+            Reply::Respond(write_reply(
+                format,
+                &reply,
+                step,
+                view.model.as_deref().unwrap(),
+                view.stream,
+            ))
+        }),
+    )
+    .unwrap();
+    world.configure(&json!({"gateways":{"kit":{"address":gateway.address().url().unwrap().trim_end_matches('/')}}}));
+    command.arg("--requests");
+    let _serving = world.serve_command(command);
+    let results = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
+    assert!(results[0].contains("first"), "{results:?}");
+    assert!(!results[1].contains("first"), "{results:?}");
+    assert!(
+        results[1].contains("refused")
+            || results[1].contains("failed")
+            || results[1].contains("error"),
+        "{results:?}"
+    );
+}
+
+async fn run_stock(scenario: Scenario) {
+    // LABEL-108 preserves the author's command on direct field copies.
+    // A lookup or a conditional prompt turns the selected text into context.
+    let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type WriteAuthorizedBy, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Note { text: Confidential<string,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]> }
+interface State {
+ notes:PerUser<Default<Note[],[]>>;
+ blocked:Default<string,"">; topic:Default<string,"">; saved:Default<string,"">;
+ tasks:Default<{text:AuthoredByCurrentUser<string>}[],[]>;
+ command:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof add>>;
+}
+const block=handler<{text:string},State>(({text},s)=>{s.blocked=text;});
+const add=handler<{text:string},State>(({text},s)=>{s.tasks.push({text});s.command=text;s.notes.push({text:"private pepper"});});
+const set=handler<{text:string},State>(({text},s)=>{s.topic=text;});
+const save=handler<{text:string},State>(({text},s)=>{s.saved=text;});
+export const Work=pattern((s:PatternState<State>)=>{
+ REQUEST
+ const send=save(s);
+ const saved=once(send,s.topic!==""?{text:s.topic}:undefined);
+ const blocked=block(s);
+ const refusal=once(blocked,s.topic!==""?{text:s.topic}:undefined);
+ FOLLOW
+ return {notes:s.notes.map(n=>({text:n.text})),tasks:s.tasks.map(t=>({text:t.text})),add:add(s),refusal,blocked,set:set(s),send,saved:s.saved,waiting:saved.pending,run,FOLLOW_OUTPUT};
+});"#;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("public")).unwrap();
+    // When another writer posts first, the owner's read issues a separate
+    // request. The other writer's request cannot occupy the owner's slot.
+    let per_user = matches!(
+        scenario,
+        Scenario::OtherAuthor
+            | Scenario::Fired
+            | Scenario::PerUser
+            | Scenario::AboveCeiling
+            | Scenario::PrivateKey
+    );
+    let request = match scenario {
+        Scenario::Inputs => r#"const run=s.tasks.map(task=>{
+ const answer=agent<{answer:string}>({prompt:["Summarize",task.text,task.text+"!"],inputs:{list:s.tasks,task:task},progress:true,ceiling:[]});
+ return {pending:answer.pending};});"#.to_owned(),
+        Scenario::AboveCeiling => r#"const task=s.notes.at(0);
+ const run=agent<PerUser<{answer:string}>>(task!==undefined?{prompt:["Summarize",task.text,task.text+"!"],inputs:{list:s.tasks},progress:true,ceiling:[]}:undefined);"#.to_owned(),
+        _ => {
+            let result = if per_user { "PerUser<{answer:string}>" } else { "{answer:string}" };
+            let command = if scenario == Scenario::Composed { r#"s.command+":""# } else { "s.command" };
+            let options = match scenario {
+                Scenario::MissingTool => r#",tools:["unavailable"],ceiling:[]"#,
+                Scenario::Private | Scenario::Unbounded => "",
+                Scenario::PrivateKey => r#",key:s.notes.at(0)?.text??"""#,
+                _ => ",ceiling:[]",
+            };
+            format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
+        }
+    };
+    let follow = !per_user && scenario != Scenario::Inputs;
+    let source = source
+        .replace("FOLLOW_OUTPUT", if follow { "follow" } else { "" })
+        .replace(
+            "FOLLOW",
+            if follow {
+                r#"const follow=once(send,run.result!==undefined?{text:"settled"}:undefined);"#
+            } else {
+                ""
+            },
+        );
+    let source = if matches!(scenario, Scenario::Fired | Scenario::PassedOn) {
+        // The first two request sites in Work put the copy before the agent
+        // in the rule scan. Check the actual prompt below as well as its label.
+        let message = if scenario == Scenario::Fired {
+            r#"message:Default<string,"">;"#
+        } else {
+            r#"message:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof post>>;"#
+        };
+        source.replace("interface State {", &format!("interface State {{ {message}"))
+            .replace("const set=handler", "const post=handler<{text:string},State>(({text},s)=>{s.message=text;});\nconst set=handler")
+            .replace(" REQUEST", " const addTask=add(s);\n const copied=once<PerUser<boolean>>(addTask,{text:s.message});\n REQUEST")
+            .replace("add:add(s)", "add:addTask,post:post(s),copied,copies:{count:s.tasks.length}")
+    } else {
+        source
+    };
+    let source = source.replace("REQUEST", &request);
+    let (plan, lineage) = install_work(dir, &source);
+    let instance = install_queue(dir);
+    home(dir);
+    // The other writer's delegation must pass the local revocation check
+    // before the harness can refuse its claim on the request.
+    installed::create(
+        dir,
+        4,
+        &key(4),
+        &commonfabric_core_server::directory::system::HOME_ROOT.plan,
+    );
+    let readers: &[u8] = if scenario == Scenario::PrivateKey {
+        &[1]
+    } else {
+        &[]
+    };
+    let stamp = IntegrityAtom::PolicyCertified {
+        policy_id: "harness".into(),
+        enforcer: None,
+    };
+    let spec = SinkSpec {
+        repeatable: false,
+        integrity: vec![stamp.clone()],
+        ceiling: readers
+            .iter()
+            .map(|&n| vec![Atom::User(key(n).did().to_string())])
+            .collect(),
+        ..spec()
+    };
+    let mut registry = Registry::default();
+    registry
+        .register_harness(
+            spec.clone(),
+            Harness {
+                instance,
+                workers: [installed::id(2), installed::id(3)].into(),
+                max_lease_ms: 45_000,
+            },
+            vec![SinkBinding {
+                plan: executable_hash(&plan).unwrap(),
+                effect: *plan.effects.keys().next().unwrap(),
+                name: "harness".into(),
+                site: SITE,
+                grant: GRANT,
+                lifetime: std::time::Duration::from_secs(120),
+                demand_installer: None,
+            }],
+        )
+        .unwrap();
+    let mut policy = commonfabric_core_server::directory::CreationPolicy::default();
+    let verb = plan
+        .interface
+        .verbs
+        .iter()
+        .find(|(_, v)| String::from_utf16(&v.name.current.to_utf16()).unwrap() == "blocked")
+        .unwrap()
+        .0;
+    policy
+        .reviewed_actions
+        .push(commonfabric_core_server::directory::Surface {
+            plan: hex::encode(executable_hash(&plan).unwrap().0),
+            kind: commonfabric_core_server::directory::SurfaceKind::Verb,
+            verb: verb.0,
+            template: hex::encode([7; 32]),
+            action: "confirm".into(),
+            purpose: "Publish".into(),
+            inputs: Default::default(),
+        });
+    let directory =
+        Directory::with_effects(&dir.join("spaces"), policy, Arc::new(registry)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, done) = oneshot::channel::<()>();
+    let task = tokio::spawn(serve(
+        listener,
+        dir.join("public"),
+        Auth::new(key(99), Default::default())
+            .unwrap()
+            .with_system_patterns(),
+        directory,
+        Default::default(),
+        async {
+            let _ = done.await;
+        },
+    ));
+
+    let mut owner = connect(dir, addr, 1, 1, readers).await;
+    let mut worker = connect(dir, addr, 2, 1, readers).await;
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+    let requests = address(addr, instance, "requests");
+    let base = owner.home_address().unwrap();
+    let slot = HOME_ROOT
+        .compiled
+        .updated_lock
+        .principal_input("owner")
+        .unwrap();
+    for (n, target, lineage, bindings) in [
+        (
+            28,
+            &base,
+            &HOME_ROOT.compiled.updated_lock.lineage,
+            json!({slot.to_string():key(1).did().as_str()}),
+        ),
+        (29, &requests, &lineage, json!({})),
+    ] {
+        if n == 28 && scenario == Scenario::NoHome {
+            continue;
+        }
+        let verb =
+            commonfabric_core_client::at(target, Entity::SpaceInstance, vec!["instantiate".into()])
+                .unwrap();
+        let reply = call(
+            &mut owner,
+            verb,
+            json!({"lineage":lineage,"bindings":bindings,"root":true}),
+            n,
+        )
+        .await;
+        assert_eq!(reply["status"], "committed", "{n} {reply}");
+    }
+    let view = |name: &str| {
+        commonfabric_core_client::at(&requests, Entity::Root, vec![name.into()]).unwrap()
+    };
+    let run = view("run");
+    if scenario == Scenario::OtherAuthor {
+        let mut other = connect(dir, addr, 4, 4, &[]).await;
+        let added = call(&mut other, view("add"), json!({"text":"first"}), 20).await;
+        assert_eq!(added["status"], "committed", "{added}");
+    } else if matches!(scenario, Scenario::Fired | Scenario::PassedOn) {
+        let author = if scenario == Scenario::Fired { 4 } else { 1 };
+        let mut sender = connect(dir, addr, author, author, &[]).await;
+        let posted = call(&mut sender, view("post"), json!({"text":"first"}), 20).await;
+        assert_eq!(posted["status"], "committed", "{posted}");
+        // When another user posted, this read fires the requester's own copy.
+        owner.read(&view("copied"), Read::default()).await.unwrap();
+        let copies = owner.read(&view("copies"), Read::default()).await.unwrap();
+        let expected = if scenario == Scenario::Fired {
+            2.0
+        } else {
+            1.0
+        };
+        assert_eq!(fields(&copies)["0"], expected, "{copies}");
+    } else {
+        let added = call(&mut owner, view("add"), json!({"text":"first"}), 20).await;
+        assert_eq!(added["status"], "committed", "{added}");
+    }
+    let accepted = call(&mut owner, view("set"), json!({"text":"first"}), 30).await;
+    assert_eq!(accepted["status"], "committed", "{accepted}");
+    let pending = owner.read(&run, Read::default()).await.unwrap();
+    if scenario == Scenario::AboveCeiling {
+        assert!(fields(&pending)["0"].is_string(), "{pending}");
+        assert_eq!(fields(&pending)["1"], false);
+        let queue = worker.read(&requests, Read::default()).await.unwrap();
+        assert_eq!(queue["rows"].as_array().unwrap().len(), 0);
+        drop((worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
+    if scenario != Scenario::Inputs {
+        assert_eq!(fields(&pending)["1"], true, "{pending}");
+    }
+    let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
+    assert!(saved.to_string().contains("first"), "{saved}");
+    let again = call(&mut owner, view("set"), json!({"text":"second"}), 31).await;
+    assert_eq!(again["status"], "committed", "{again}");
+    let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
+    assert!(saved.to_string().contains("first"), "{saved}");
+    let queue = worker.read(&requests, Read::default()).await.unwrap();
+    assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "{queue}");
+    let inputs: Json = serde_json::from_str(fields(&queue)["3"].as_str().unwrap()).unwrap();
+    assert!(inputs["list"]["collection"].is_number());
+    assert!(inputs["list"]["instance"].is_string());
+    assert_eq!(inputs["list"]["path"], "tasks");
+
+    let parts: Vec<(String, Label)> =
+        serde_json::from_str(fields(&queue)["9"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        parts[1].0,
+        if scenario == Scenario::Composed {
+            "first:"
+        } else {
+            "first"
+        },
+        "{parts:?}"
+    );
+    let authors = parts[1]
+        .1
+        .integrity
+        .iter()
+        .filter_map(|atom| match atom {
+            IntegrityAtom::AuthoredBy { sender, .. } => Some(sender.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    match scenario {
+        Scenario::Composed | Scenario::Fired | Scenario::Inputs => {
+            assert!(authors.is_empty(), "{parts:?}")
+        }
+        Scenario::OtherAuthor => assert_eq!(authors, [key(4).did().as_str()], "{parts:?}"),
+        _ => assert_eq!(authors, [key(1).did().as_str()], "{parts:?}"),
+    }
+    assert!(
+        !parts[2]
+            .1
+            .integrity
+            .iter()
+            .any(|a| matches!(a, IntegrityAtom::AuthoredBy { .. }))
+    );
+    if scenario == Scenario::PrivateKey {
+        let trigger = vec![vec![Atom::User(key(1).did().to_string())]];
+        assert!(
+            parts
+                .iter()
+                .all(|(_, label)| label.confidentiality == trigger)
+        );
+        drop((worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
+    let refused = owner.read(&view("refusal"), Read::default()).await.unwrap();
+    assert!(fields(&refused)["0"].is_string(), "{refused}");
+    assert_eq!(fields(&refused)["1"], false);
+    if scenario == Scenario::NoHome {
+        let pending = owner.read(&run, Read::default()).await.unwrap();
+        assert_eq!(fields(&pending)["1"], true);
+        drop((worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
+    let id = fields(&queue)
+        .values()
+        .filter_map(Json::as_str)
+        .find(|v| v.len() == 64)
+        .unwrap();
+    let notices = commonfabric_core_client::at(
+        &owner.home_address().unwrap(),
+        Entity::Root,
+        vec!["agentNotices".into()],
+    )
+    .unwrap();
+    let announcement = owner.read(&notices, Read::default()).await.unwrap();
+    assert!(announcement.to_string().contains(id), "{announcement}");
+    assert!(!announcement.to_string().contains("Summarize"));
+    // Both signing keys are configured workers. Neither a chain for
+    // another writer nor an unnecessarily broad read bound may claim it.
+    for (signer, issuer, reads) in [(3, 4, &[][..]), (2, 1, &[1][..])] {
+        let mut denied = connect(dir, addr, signer, issuer, reads).await;
+        let result = call(
+            &mut denied,
+            address(addr, instance, "claim"),
+            json!({"requestId":id,"leaseMs":30000}),
+            40 + signer,
+        )
+        .await;
+        assert!(
+            matches!(result["status"].as_str(), Some("refused" | "rejected")),
+            "{result}"
+        );
+        assert_eq!(
+            result["class"],
+            commonfabric_core_server::protocol::ReasonClass::Policy.name(),
+            "{result}"
+        );
+    }
+    let read_note = matches!(scenario, Scenario::Direct | Scenario::Private);
+    let mut steps = vec![
+        calls("report_progress", json!({"message":"started"})),
+        held(calls("report_progress", json!({"message":"reading"}))),
+        held(calls("report_progress", json!({"message":"working"}))),
+        held(calls("submit_result", json!({"result":{"answer":"done"}}))),
+        says("finished"),
+    ];
+    if read_note {
+        steps.insert(0, calls("notes", json!({})));
+    }
+    let change = matches!(
+        scenario,
+        Scenario::Direct
+            | Scenario::OtherAuthor
+            | Scenario::Composed
+            | Scenario::Fired
+            | Scenario::PassedOn
+    );
+    if change {
+        steps.insert(0, calls("send", json!({"text":"acted"})));
+    }
+    // The model service accepts private data, but a declared public
+    // ceiling must still prevent a private read.
+    let mut world = World::new(
+        steps,
+        json!({"ceiling":Label {
+            confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
+        }}),
+    );
+
+    let path = world.place.home();
+    let now = commonfabric_core_client::now();
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Kind::ActsFor,
+        Scope::ALL,
+        now - 1000,
+        Some(now + 600_000),
+    )
+    .unwrap();
+    fs::write(path.join("agent"), [2; 32]).unwrap();
+    fs::write(path.join("link"), link.encode().unwrap()).unwrap();
+    let app = commonfabric_core_client::at(
+        &requests,
+        Entity::Row(
+            commonfabric_core_client::fixed(inputs["list"]["instance"].as_str().unwrap()).unwrap(),
+        ),
+        vec![],
+    )
+    .unwrap();
+    world.profile.providers=serde_json::from_value(json!([{"name":"work","trust":"mediator","mediator":"server","required":true,"tools":["send","notes","fabric_read"],"source":{"built_in":{"provider":"fabric","settings":{
+        "target":app.to_string(),"identity":path.join("agent"),"delegation":[path.join("link")],"deployment":key(99).did().as_str(),"journal":path.join("tool-journal")
+    }}}}])).unwrap();
+    world.write_profiles();
+    // The configured target is the Home root. Only its notice can locate
+    // the request queue in the originating space.
+    let target = commonfabric_core_client::at(&base, Entity::Root, vec![]).unwrap();
+    world.configure(&json!({"surfaces":{"worker":[key(1).did().as_str()]},"requests":[{
+        "home":true,"profile":"main","surface":"worker","progress_ms":50,
+        "fabric":{"target":target.to_string(),"identity":path.join("agent"),
+            "delegation":[path.join("link")],"deployment":key(99).did().as_str(),"journal":path.join("journal")}
+    }]}));
+    if scenario == Scenario::Inputs {
+        assert_eq!(inputs["task"]["space"], requests.space().unwrap());
+        assert_eq!(inputs["task"]["relation"], inputs["list"]["collection"]);
+        read_inputs(&world, world.command("serve")).await;
+        drop((worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
+    let mut command = world.command("serve");
+    command.arg("--requests");
+    let mut stream = owner.follow_handle(&run, Read::default()).await.unwrap();
+    let serving = world.serve_command(command);
+    use commonfabric_core_client::{TypedEdit, TypedValue as V};
+    if scenario == Scenario::MissingTool {
+        timeout(LIMIT,async {
+            loop {
+                let delivery=stream.next().await.unwrap();
+                for edit in delivery.changes.into_values().flatten(){
+                    if let TypedEdit::Update(row)=edit && row.fields.iter().any(|f| matches!(&f.value,Some(V::Record(v)) if v.contains_key(&0)&&v.get(&1)==Some(&V::Bool(false)))) {return;}
+                }
+            }
+        }).await.unwrap();
+        assert!(world.gateway.recorded().is_empty());
+        drop((stream, serving, worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
+    let mut outsider = connect(dir, addr, 4, 4, &[]).await;
+    for (index, expected) in ["started", "reading", "working", "done"]
+        .into_iter()
+        .enumerate()
+    {
+        timeout(LIMIT, async {
+            loop {
+                let delivery = stream.next().await.unwrap();
+                for edit in delivery.changes.into_values().flatten() {
+                    let TypedEdit::Update(row) = edit else {
+                        continue;
+                    };
+                    for field in row.fields {
+                        let Some(V::Record(run)) = field.value else {
+                            continue;
+                        };
+                        assert!(!run.contains_key(&0), "{run:?}");
+                        let Some(V::Record(progress)) = run.get(&2) else {
+                            continue;
+                        };
+                        let sequence = (index + 1).min(3);
+                        if progress.get(&1) != Some(&V::Number(sequence as f64)) {
+                            continue;
+                        }
+                        assert_eq!(
+                            progress.get(&0),
+                            Some(&V::Text(
+                                if expected == "done" {
+                                    "working"
+                                } else {
+                                    expected
+                                }
+                                .into()
+                            ))
+                        );
+
+                        if expected != "done" {
+                            assert_eq!(run.get(&1), Some(&V::Bool(true)));
+                            return;
+                        }
+                        if let Some(V::Record(result)) = run.get(&3) {
+                            assert_eq!(run.get(&1), Some(&V::Bool(false)));
+                            assert_eq!(result.get(&0), Some(&V::Text("done".into())));
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Missing {expected}"));
+        if scenario == Scenario::Private {
+            let denied = outsider.read(&run, Read::default()).await.unwrap_err();
+            assert_eq!(
+                denied
+                    .downcast_ref::<commonfabric_core_client::Failure>()
+                    .unwrap()
+                    .0["class"],
+                "not-found",
+                "{denied:?}"
+            );
+        }
+        if expected != "done" {
+            if index == 0 {
+                let mut other = connect(dir, addr, 3, 1, &[]).await;
+                let late = call(
+                    &mut other,
+                    address(addr, instance, "recordProgress"),
+                    json!({"requestId":id,"message":"late"}),
+                    76,
+                )
+                .await;
+                assert_ne!(late["status"], "committed", "{late}");
+            }
+            if index == 0 && change {
+                let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
+                assert_eq!(
+                    saved.to_string().contains("acted"),
+                    matches!(scenario, Scenario::Direct | Scenario::PassedOn),
+                    "{saved}"
+                );
+            }
+            world
+                .gateway
+                .release(index + 1 + usize::from(change) + usize::from(read_note));
+        }
+    }
+    if read_note {
+        assert_eq!(
+            world
+                .gateway
+                .recorded()
+                .iter()
+                .any(|entry| String::from_utf8_lossy(&entry.body).contains("private pepper")),
+            scenario == Scenario::Private
+        );
+    }
+    if scenario != Scenario::Private {
+        let other = outsider.read(&run, Read::default()).await.unwrap();
+        let public = !per_user;
+        assert_eq!(other.to_string().contains("done"), public, "{other}");
+        assert_eq!(other.to_string().contains("working"), public, "{other}");
+        if !public {
+            assert_eq!(fields(&other)["1"], true, "{other}");
+        }
+    }
+    drop(outsider);
+    if follow && scenario != Scenario::Private {
+        let settled = owner.read(&view("saved"), Read::default()).await.unwrap();
+        assert!(settled.to_string().contains("settled"), "{settled}");
+    }
+    let mut remaining = owner
+        .follow_handle(&notices, Read::default())
+        .await
+        .unwrap();
+    timeout(LIMIT, async {
+        loop {
+            let delivery = remaining.next().await.unwrap();
+            for edit in delivery.changes.into_values().flatten() {
+                if let TypedEdit::Update(row) = edit
+                    && row.fields.iter().any(
+                        |field| matches!(&field.value, Some(V::Array(rows)) if rows.is_empty()),
+                    )
+                {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("completed request should leave Home");
+    drop(remaining);
+    drop(serving);
+    drop((worker, owner));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    if change {
+        let store = Store::open(installed::path(dir, 10)).unwrap();
+        let verb = plan
+            .interface
+            .verbs
+            .iter()
+            .find(|(_, v)| String::from_utf16(&v.name.current.to_utf16()).unwrap() == "send")
+            .unwrap()
+            .0
+            .0;
+        let target = commonfabric_core_store::events::EventTarget {
+            instance: commonfabric_core_client::fixed(inputs["list"]["instance"].as_str().unwrap())
+                .unwrap(),
+            handler: verb,
+            owning_row: None,
+        }
+        .encode();
+        let events = logged(&store);
+        let delegated = events
+            .iter()
+            .filter(|e| e.target == target)
+            .filter_map(|e| {
+                store
+                    .event_provenance(e.ingress)
+                    .unwrap()
+                    .map(|p| (e.principal, p.delegate))
+            })
+            .collect::<Vec<_>>();
+        if matches!(scenario, Scenario::Direct | Scenario::PassedOn) {
+            assert_eq!(
+                delegated,
+                [(installed::id(1), PrincipalId(installed::id(2)))]
+            );
+        } else {
+            assert!(delegated.is_empty());
+        }
+    }
+}
+
+fn logged(store: &Store) -> Vec<commonfabric_core_store::log::LoggedEvent> {
+    store
+        .reader()
+        .unwrap()
+        .read(|s| {
+            let head = s.image_positions()?;
+            let mut events = vec![];
+            for batch in 1..=head.batch {
+                if let Some(log) =
+                    commonfabric_core_store::log::read_batch(s, head.generation, batch)?
+                {
+                    events.extend(log.events);
+                }
+            }
+            Ok(events)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn t_lang_30_task_keys_and_user_demand() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (plan, lineage) = install_work(
+        dir,
+        r#"import { pattern, once, handler, type Default, type PerUser, type PatternState } from "@commonfabric/pattern-language";
+interface State {
+ tasks:Default<{text:string}[],[]>;
+ version:Default<number,0>;
+ recorded:Default<string,"">;
+ seen:PerUser<Default<string,"">>;
+}
+const edit=handler<{version:number},State>(({version},s)=>{
+ if(s.tasks.length<2) s.tasks.push({text:s.tasks.length===0?"a":"b"});
+ s.version=version;
+});
+const save=handler<{text:string},State>(({text},s)=>{s.recorded=s.recorded+text;});
+const remove=handler<{},State>((_,s)=>{const row=s.tasks.at(0);if(row!==undefined)s.tasks.remove(row);});
+const remember=handler<{text:string},State>(({text},s)=>{s.seen=s.seen+text;});
+export const Work=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ const rememberTask=remember(s);
+ return {
+   edit:edit(s),remove:remove(s),send,rememberTask,recorded:s.recorded,seen:s.seen,
+   tasks:s.tasks.map(task=>once(send,{text:task.text},s.version)),
+   mine:once<PerUser<boolean>>(rememberTask,s.version>0?{text:"x"}:undefined,s.version)
+ };
+});"#,
+    );
+    installed::writer(dir, 10, 4);
+    installed::writer(dir, 10, 5);
+    installed::writer(dir, 10, 6);
+    for issuer in [5, 6] {
+        installed::create(
+            dir,
+            issuer,
+            &key(issuer),
+            &commonfabric_core_server::directory::system::HOME_ROOT.plan,
+        );
+    }
+    let (addr, stop, task) = installed::serve(dir).await;
+    let mut ana = connect(dir, addr, 1, 1, &[]).await;
+    let mut ben = connect(dir, addr, 4, 4, &[]).await;
+    let base = address(addr, [0; 32], "tasks");
+    let view =
+        |name: &str| commonfabric_core_client::at(&base, Entity::Root, vec![name.into()]).unwrap();
+    let instantiate =
+        commonfabric_core_client::at(&base, Entity::SpaceInstance, vec!["instantiate".into()])
+            .unwrap();
+    let result = call(
+        &mut ana,
+        instantiate,
+        json!({"lineage":lineage,"bindings":{},"root":true}),
+        21,
+    )
+    .await;
+    assert_eq!(result["status"], "committed", "{result}");
+    for (n, version) in [(22, 1), (23, 1), (24, 1), (25, 2)] {
+        let result = call(&mut ana, view("edit"), json!({"version":version}), n).await;
+        assert_eq!(result["status"], "committed", "{result}");
+        let records = ana.read(&view("recorded"), Read::default()).await.unwrap();
+        let text = records["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|e| e["fields"].as_object())
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .as_str()
+            .unwrap();
+        for letter in ['a', 'b'] {
+            let expected = if n == 22 && letter == 'b' { 0 } else { version };
+            assert_eq!(text.matches(letter).count(), expected, "{records}");
+        }
+        let own = ana.read(&view("mine"), Read::default()).await.unwrap();
+        assert_eq!(fields(&own)["2"], true, "{own}");
+    }
+    let mut delegate = connect(dir, addr, 3, 5, &[5]).await;
+    delegate.read(&view("mine"), Read::default()).await.unwrap();
+    let mut cy = connect(dir, addr, 5, 5, &[]).await;
+    let bounded = cy.read(&view("seen"), Read::default()).await.unwrap();
+    assert!(
+        !bounded.to_string().contains("\"x\""),
+        "bounded issue wrote public data: {bounded}"
+    );
+    drop((delegate, cy));
+    let mut restricted = scoped(
+        dir,
+        addr,
+        2,
+        6,
+        &[],
+        Scope {
+            verbs: commonfabric_core_identity::Covered::Only(vec![(
+                plan.header.lineage.0,
+                "edit".into(),
+            )]),
+            ..Scope::ALL
+        },
+    )
+    .await;
+    restricted
+        .read(&view("mine"), Read::default())
+        .await
+        .unwrap();
+    let mut reader = connect(dir, addr, 6, 6, &[]).await;
+    for _ in 0..2 {
+        let refusal = reader.read(&view("mine"), Read::default()).await.unwrap();
+        assert!(fields(&refusal)["0"].is_string(), "{refusal}");
+        assert_eq!(fields(&refusal)["1"], false);
+        let seen = reader.read(&view("seen"), Read::default()).await.unwrap();
+        assert!(!seen.to_string().contains("\"x\""), "{seen}");
+    }
+    drop((reader, restricted));
+    let first = ben.read(&view("mine"), Read::default()).await.unwrap();
+    assert_eq!(fields(&first)["1"], true, "{first}");
+    let again = ben.read(&view("mine"), Read::default()).await.unwrap();
+    assert_eq!(fields(&again)["2"], true, "{again}");
+    for (user, want) in [(&mut ana, "xx"), (&mut ben, "x")] {
+        let seen = user.read(&view("seen"), Read::default()).await.unwrap();
+        assert!(
+            seen["edits"].as_array().unwrap().iter().any(|e| e["fields"]
+                .as_object()
+                .is_some_and(|f| f.values().any(|s| s == want))),
+            "{seen}"
+        );
+    }
+    let removed = call(&mut ana, view("remove"), json!({}), 32).await;
+    assert_eq!(removed["status"], "committed", "{removed}");
+    drop((ana, ben));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let mut store = Store::open(installed::path(dir, 10)).unwrap();
+    let events = logged(&store);
+    for (issuer, signer) in [(5, 3), (6, 2)] {
+        let writes = events
+            .iter()
+            .filter(|e| e.principal == installed::id(issuer))
+            .filter_map(|e| store.event_provenance(e.ingress).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(writes.len(), 1, "one marker event per reader");
+        assert_eq!(writes[0].delegate, PrincipalId(installed::id(signer)));
+    }
+    let marker = plan
+        .rules
+        .iter()
+        .find(|(_, r)| {
+            matches!(
+                r.principal,
+                RulePrincipal::Writer {
+                    scope: commonfabric_core_ir::plan::Scope::PerSpace,
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .0;
+    let relation = commonfabric_core_store::schema::RelationKey {
+        lineage: plan.header.lineage,
+        relation: RelationId(marker.0),
+    };
+    let removed = store
+        .reader()
+        .unwrap()
+        .read(|s| {
+            assert_eq!(
+                s.scan_relation(relation)?.len(),
+                2,
+                "removing one task removes both of its markers"
+            );
+            Ok(s.image_positions()?.batch)
+        })
+        .unwrap();
+    let mut admission =
+        commonfabric_core_store::events::EventAdmission::open(store, Default::default(), 0, |_| {
+            Ok(())
+        })
+        .unwrap();
+    let next = admission
+        .reserve_internal(
+            principal(),
+            commonfabric_core_store::events::EventTarget {
+                instance: [0; 32],
+                handler: 0,
+                owning_row: None,
+            },
+        )
+        .unwrap();
+    store = admission.into_store();
+    let restored = commonfabric_core_store::history::undo(
+        &mut store,
+        removed,
+        commonfabric_core_store::history::Input {
+            actor: principal(),
+            ingress: next.ingress(),
+            now_ms: commonfabric_core_client::now() as i64,
+            plan_hash: executable_hash(&plan).unwrap().0,
+            author: None,
+        },
+    )
+    .unwrap();
+    assert!(restored.skipped.is_empty());
+    store
+        .reader()
+        .unwrap()
+        .read(|s| {
+            let rows = s.scan_relation(relation)?;
+            assert_eq!(rows.len(), 4);
+            let owners = rows
+                .iter()
+                .map(|r| r.owner)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(owners.len(), 2, "one owner per task");
+            let head = s.image_positions()?;
+            let replay = commonfabric_core_store::log::rebuild_at_batch(
+                s,
+                head.generation,
+                head.batch,
+                &[relation],
+            )?;
+            assert_eq!(replay[&relation].len(), rows.len());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn t_view_27_restart_drains_pending_writer_before_first_read() {
+    use commonfabric_core_store::{
+        events::{EventAdmission, EventTarget, pending_internal},
+        log::EventOutcome,
+        sequencer::{EventOverlay, OverlayView, QueuedEvent, RuleFiring, Sequencer},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (plan, lineage) = install_work(
+        dir,
+        r#"import {pattern,once,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {saved:Default<string,"">}
+const save=handler<{text:string},State>(({text},s)=>{s.saved=s.saved+text;});
+export const Work=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {send,saved:s.saved,fired:once(send,{text:"x"})};
+});"#,
+    );
+    let (addr, stop, task) = installed::serve(dir).await;
+    let mut owner = connect(dir, addr, 1, 1, &[]).await;
+    let base = address(addr, [0; 32], "saved");
+    let instantiate =
+        commonfabric_core_client::at(&base, Entity::SpaceInstance, vec!["instantiate".into()])
+            .unwrap();
+    let creation = call(
+        &mut owner,
+        instantiate,
+        json!({"lineage":lineage,"bindings":{},"root":true}),
+        11,
+    )
+    .await;
+    assert_eq!(creation["status"], "committed", "{creation}");
+    drop(owner);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let store = Store::open(installed::path(dir, 10)).unwrap();
+    let actor = principal();
+    let instance = *store
+        .reader()
+        .unwrap()
+        .read(|s| s.root_instance())
+        .unwrap()
+        .unwrap()
+        .id
+        .as_bytes();
+    let hash = executable_hash(&plan).unwrap().0;
+    let mut admission = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
+    let target = EventTarget {
+        instance,
+        handler: u32::MAX - 4,
+        owning_row: Some(hash),
+    };
+    let cause = admission
+        .reserve_internal(
+            actor,
+            EventTarget {
+                instance,
+                handler: 0,
+                owning_row: None,
+            },
+        )
+        .unwrap();
+    let pending = admission.reserve_internal(actor, target).unwrap();
+    let mut store = admission.into_store();
+    let now = commonfabric_core_client::now() as i64;
+    let event = QueuedEvent {
+        ingress: cause.ingress(),
+        principal: actor.0,
+        target: cause.target().encode(),
+        retry_key: None,
+        plan_hash: hash,
+        arguments: vec![],
+        evidence: None,
+        admitted_at_ms: now,
+        random_seed: [0; 32],
+    };
+    Sequencer::open(&mut store, Default::default())
+        .unwrap()
+        .submit(
+            vec![event],
+            &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                overlay.rule_firings.push(RuleFiring {
+                    source_ingress: event.ingress,
+                    rule: target.handler,
+                    ingress: pending.ingress(),
+                    principal: actor.0,
+                    target: target.encode(),
+                });
+                Ok(overlay)
+            },
+            commonfabric_core_store::sequencer::BatchOptions {
+                coarse_time_ms: now,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .read(pending_internal)
+            .unwrap()
+            .len(),
+        1
+    );
+    store.park().unwrap();
+    for _ in 0..2 {
+        let (addr, stop, task) = installed::serve(dir).await;
+        let mut owner = connect(dir, addr, 1, 1, &[]).await;
+        let saved = owner
+            .read(&address(addr, instance, "saved"), Read::default())
+            .await
+            .unwrap();
+        assert!(saved.to_string().contains("\"x\""), "{saved}");
+        drop(owner);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let store = Store::open(installed::path(dir, 10)).unwrap();
+        assert!(
+            store
+                .reader()
+                .unwrap()
+                .read(pending_internal)
+                .unwrap()
+                .is_empty()
+        );
+        store.park().unwrap();
+    }
+}

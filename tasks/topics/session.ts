@@ -1,0 +1,166 @@
+/** Shares one signed cf session across independent requests and subscriptions. */
+
+import { z } from "zod";
+
+import { FrameWriter } from "@commonfabric/client/protocol";
+
+import { type Board, launcher } from "./board.ts";
+
+export type Parameter = string | number | { number: number; start: number };
+
+/** Encodes one positional query argument. The detail record uses lexical field IDs. */
+export function parameters(value: Parameter) {
+  const w = new FrameWriter("payload");
+  w.u32(1);
+  function number(n: number) {
+    w.u8(3);
+    w.f64(n);
+  }
+  if (typeof value === "string") {
+    w.u8(4);
+    w.text(value);
+  } else if (typeof value === "number") number(value);
+  else {
+    w.u8(9);
+    w.u32(2);
+    w.u32(0);
+    number(value.number);
+    w.u32(1);
+    number(value.start);
+  }
+  return w.finish().toHex();
+}
+
+const envelope = z.object({
+  id: z.int(),
+  reply: z.looseObject({ status: z.string() }),
+});
+type Reply = z.infer<typeof envelope>["reply"];
+
+// Ranked replies and links can repeat a Topic. Merge the runtime's entire
+// search window by parent before applying the 50-Topic display limit.
+function windowSize(view: string) {
+  return view === "replies" || view === "resources" ? 1000 : 50;
+}
+
+/** A request owns its queue until completion, cancellation or connection loss. */
+export class Session implements AsyncDisposable {
+  readonly board: Board;
+  readonly #child: Deno.ChildProcess;
+  readonly #input: WritableStreamDefaultWriter<Uint8Array>;
+  readonly #queues = new Map<number, ReadableStreamDefaultController<Reply>>();
+  readonly #done: Promise<void>;
+  #error?: Error;
+  #id = 0;
+  constructor(board: Board) {
+    this.board = board;
+    this.#child = new Deno.Command(launcher, {
+      args: ["session"],
+      env: board.env,
+      stdin: "piped",
+      stdout: "piped",
+    }).spawn();
+    this.#input = this.#child.stdin.getWriter();
+    this.#done = this.#receive().catch((error) => this.#fail(error));
+  }
+
+  #fail(error: Error) {
+    this.#error = error;
+    for (const queue of this.#queues.values()) queue.error(error);
+    this.#queues.clear();
+  }
+
+  async #receive() {
+    let pending = "";
+    for await (
+      const chunk of this.#child.stdout.pipeThrough(new TextDecoderStream())
+    ) {
+      const lines = (pending + chunk).split("\n");
+      pending = lines.pop()!;
+      for (const line of lines) {
+        const value = JSON.parse(line);
+        if (!value.id) throw new Error("cf session failed. " + line);
+        const { id, reply } = envelope.parse(value);
+        const queue = this.#queues.get(id);
+        if (!queue) continue;
+        if (!["first", "delta", "committed"].includes(reply.status)) {
+          queue.error(new Error("cf request failed. " + JSON.stringify(reply)));
+          this.#queues.delete(id);
+        } else queue.enqueue(reply);
+      }
+    }
+    throw new Error("The cf session ended. Reopen Topics to reconnect.");
+  }
+
+  #send(value: unknown) {
+    return this.#input.write(
+      new TextEncoder().encode(JSON.stringify(value) + "\n"),
+    );
+  }
+
+  #stream(request: Record<string, unknown>, signal?: AbortSignal) {
+    const id = ++this.#id;
+    const cancel = () => {
+      signal?.removeEventListener("abort", abort);
+      if (this.#queues.delete(id) && request.op === "follow") {
+        this.#send({ op: "cancel", id }).catch((error) => this.#fail(error));
+      }
+    };
+    const abort = () => {
+      this.#queues.get(id)?.close();
+      cancel();
+    };
+    return new ReadableStream<Reply>({
+      start: (controller) => {
+        if (this.#error) throw this.#error;
+        if (signal?.aborted) return controller.close();
+        this.#queues.set(id, controller);
+        signal?.addEventListener("abort", abort, { once: true });
+        this.#send({ ...request, id }).catch((error) => this.#fail(error));
+      },
+      cancel,
+    });
+  }
+
+  async request(request: Record<string, unknown>) {
+    for await (const reply of this.#stream(request)) return reply;
+    throw new Error("Missing cf reply.");
+  }
+
+  read(view: string, value?: Parameter) {
+    return this.request({
+      op: "read",
+      count: windowSize(view),
+      address: this.board.address + "/" + view,
+      parameters: value === undefined ? undefined : parameters(value),
+    });
+  }
+
+  follow(
+    view: string,
+    value?: Parameter,
+    signal?: AbortSignal,
+    after?: string,
+  ) {
+    return this.#stream({
+      op: "follow",
+      count: windowSize(view),
+      after,
+      address: this.board.address + "/" + view,
+      parameters: value === undefined ? undefined : parameters(value),
+    }, signal);
+  }
+
+  async [Symbol.asyncDispose]() {
+    try {
+      await this.#input.close();
+    } catch (error) {
+      if (!(error instanceof Deno.errors.BrokenPipe) && !this.#error) {
+        throw error;
+      }
+    } finally {
+      await this.#done;
+      await this.#child.status;
+    }
+  }
+}

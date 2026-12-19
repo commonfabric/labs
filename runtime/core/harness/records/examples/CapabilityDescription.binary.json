@@ -1,0 +1,269 @@
+{
+  "schema": {
+    "name": "CapabilityDescription",
+    "revision": 2
+  },
+  "features": [
+    "events.ceiling",
+    "profile.inline"
+  ],
+  "methods": [
+    "connect",
+    "describe",
+    "session.open",
+    "session.get",
+    "session.list",
+    "session.close",
+    "turn.start",
+    "turn.message",
+    "turn.cancel",
+    "events.read",
+    "events.follow",
+    "events.stop",
+    "export"
+  ],
+  "loop_tools": [
+    "finish",
+    "submit_result",
+    "report_progress",
+    "delegate"
+  ],
+  "providers": [
+    "fabric",
+    "sandbox",
+    "web",
+    "skills",
+    "knowledge",
+    "browsing",
+    "external-tools"
+  ],
+  "adapters": [
+    "responses",
+    "chat",
+    "codex-responses"
+  ],
+  "enforcement_modes": [
+    "disabled",
+    "observe",
+    "enforce-explicit",
+    "enforce-strict"
+  ],
+  "repeatable_profile_fields": [
+    "providers",
+    "loop_tools",
+    "child_profiles",
+    "mounts",
+    "skills",
+    "owes"
+  ],
+  "schemas": [
+    {
+      "name": "Message",
+      "revision": 6
+    },
+    {
+      "name": "Request",
+      "revision": 6
+    },
+    {
+      "name": "Response",
+      "revision": 2
+    },
+    {
+      "name": "EventFrame",
+      "revision": 4
+    },
+    {
+      "name": "NoticeFrame",
+      "revision": 1
+    },
+    {
+      "name": "ConnectParams",
+      "revision": 1
+    },
+    {
+      "name": "ConnectResult",
+      "revision": 1
+    },
+    {
+      "name": "DescribeParams",
+      "revision": 5
+    },
+    {
+      "name": "CapabilityDescription",
+      "revision": 2
+    },
+    {
+      "name": "SessionOpenParams",
+      "revision": 5
+    },
+    {
+      "name": "SessionParams",
+      "revision": 3
+    },
+    {
+      "name": "SessionListParams",
+      "revision": 1
+    },
+    {
+      "name": "SessionResult",
+      "revision": 2
+    },
+    {
+      "name": "SessionListResult",
+      "revision": 1
+    },
+    {
+      "name": "TurnStartParams",
+      "revision": 5
+    },
+    {
+      "name": "TurnMessageParams",
+      "revision": 5
+    },
+    {
+      "name": "TurnResult",
+      "revision": 1
+    },
+    {
+      "name": "EventsReadParams",
+      "revision": 1
+    },
+    {
+      "name": "EventsReadResult",
+      "revision": 4
+    },
+    {
+      "name": "EventsFollowParams",
+      "revision": 1
+    },
+    {
+      "name": "EventsFollowResult",
+      "revision": 1
+    },
+    {
+      "name": "EventsStopParams",
+      "revision": 1
+    },
+    {
+      "name": "EventsStopResult",
+      "revision": 1
+    },
+    {
+      "name": "ExportParams",
+      "revision": 1
+    },
+    {
+      "name": "ExportResult",
+      "revision": 1
+    },
+    {
+      "name": "Event",
+      "revision": 5
+    },
+    {
+      "name": "SentEvent",
+      "revision": 4
+    },
+    {
+      "name": "Notice",
+      "revision": 1
+    },
+    {
+      "name": "Snapshot",
+      "revision": 5
+    },
+    {
+      "name": "TerminalReport",
+      "revision": 2
+    },
+    {
+      "name": "Failure",
+      "revision": 2
+    },
+    {
+      "name": "HandleTable",
+      "revision": 2
+    },
+    {
+      "name": "UsageLedger",
+      "revision": 2
+    },
+    {
+      "name": "TranscriptEntry",
+      "revision": 2
+    },
+    {
+      "name": "SessionRemoval",
+      "revision": 1
+    },
+    {
+      "name": "ExportSeal",
+      "revision": 1
+    },
+    {
+      "name": "Profile",
+      "revision": 4
+    },
+    {
+      "name": "ProfileSet",
+      "revision": 4
+    },
+    {
+      "name": "ToolDescriptor",
+      "revision": 1
+    },
+    {
+      "name": "CallContext",
+      "revision": 1
+    },
+    {
+      "name": "ToolOutcome",
+      "revision": 4
+    },
+    {
+      "name": "Health",
+      "revision": 1
+    },
+    {
+      "name": "ToolList",
+      "revision": 3
+    },
+    {
+      "name": "CallRequest",
+      "revision": 3
+    },
+    {
+      "name": "EndpointError",
+      "revision": 1
+    },
+    {
+      "name": "FinishInput",
+      "revision": 1
+    },
+    {
+      "name": "SubmitResultInput",
+      "revision": 1
+    },
+    {
+      "name": "ReportProgressInput",
+      "revision": 1
+    },
+    {
+      "name": "DelegateInput",
+      "revision": 1
+    },
+    {
+      "name": "LoopClass",
+      "revision": 1
+    },
+    {
+      "name": "WorkerClaim",
+      "revision": 1
+    },
+    {
+      "name": "WorkerResult",
+      "revision": 1
+    }
+  ]
+}
