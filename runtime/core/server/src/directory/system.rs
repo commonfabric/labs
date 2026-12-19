@@ -15,6 +15,7 @@ use crate::auth::hex;
 
 pub const PROPOSALS_SOURCE: &str =
     include_str!("../../../../../patterns/system/proposals/main.tsx");
+pub const PROFILE_SOURCE: &str = include_str!("../../../../../patterns/system/profile/main.tsx");
 pub const REQUESTS_SOURCE: &str =
     include_str!("../../../../../patterns/system/harness-requests/main.tsx");
 
@@ -148,6 +149,13 @@ pub static PROPOSALS: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::compile(
         &[("main.tsx", PROPOSALS_SOURCE)],
         Some(content_hash(br#"["Proposals"]"#)),
+        BTreeMap::new(),
+    )
+});
+pub static PROFILE_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
+    Pattern::compile(
+        &[("main.tsx", PROFILE_SOURCE)],
+        Some(content_hash(br#"["Profile"]"#)),
         BTreeMap::new(),
     )
 });

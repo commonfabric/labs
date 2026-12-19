@@ -531,6 +531,68 @@ impl crate::exec_core::DirectoryLinks for Destinations {
     fn outside(&self, url: &str) -> bool {
         super::application::outside_url(url)
     }
+
+    fn project_external(
+        &self,
+        external: &dyn Fn(
+            commonfabric_core_ir::identity::Id,
+        ) -> HostResult<
+            Option<commonfabric_core_store::instances::ExternalInstance>,
+        >,
+        homes: &crate::exec_core::roots::Homes,
+        reader: &commonfabric_core_exec::VerifiedPlan,
+        world: &mut commonfabric_core_exec::World,
+        session: &commonfabric_core_exec::cfc::Session,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+        handle: commonfabric_core_ir::identity::Id,
+        interface: commonfabric_core_ir::plan::InterfaceId,
+        mark: &mut commonfabric_core_kernel::TimedLabel,
+    ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
+        let Some(peer) = self.peer.upgrade() else {
+            return Ok(None);
+        };
+        if !peer.active() || !peer.verified.covers(&self.space) {
+            return Ok(None);
+        }
+        if peer.verified.live(crate::lifecycle::now()).is_err() {
+            return Ok(None);
+        }
+        let Some(target) = external(handle)?
+            .or_else(|| homes.external(peer.session.principal, Some(&peer.verified), handle))
+        else {
+            return Ok(None);
+        };
+        if target.space == self.space || !peer.verified.covers(&target.space) {
+            return Ok(None);
+        }
+        let Some(directory) = self.directory.upgrade() else {
+            return Ok(None);
+        };
+        let Some(turn) = ({
+            let mut reads = self.reads.lock().unwrap();
+            reads.target(&directory, target.space)
+        }) else {
+            return Ok(None);
+        };
+        let Some(remote) = turn.slot.live.as_ref() else {
+            return Ok(None);
+        };
+        if remote
+            .project_external_handle(
+                &peer,
+                reader,
+                world,
+                session,
+                (handle, interface, mark),
+                target,
+                labels,
+            )
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(target))
+    }
 }
 
 pub(super) enum Invocation {

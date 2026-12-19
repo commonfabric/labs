@@ -28,6 +28,7 @@ import {
   type RepresentsCurrentUser,
   type RequiresOwner,
   UI,
+  type Wish,
 } from "@commonfabric/pattern-language";
 
 import { Note } from "./note.tsx";
@@ -72,6 +73,7 @@ export interface LoomState {
   style: Default<string, "plain">;
   panels: Default<Panel[], []>;
   people: Default<Member[], []>;
+  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
   hidden: PerUser<Private<Default<Hidden[], []>>>;
   draft: PerSession<Default<string, "">>;
   invitee?: PerSession<Principal>;
@@ -177,21 +179,36 @@ const removePanel = handler<{ panel: Panel }, Panels>(
  * names the sender, so nobody shows another principal's profile here.
  */
 const join = handler<
-  AdmitsSender<{ displayName: string; profile?: InstanceRef<ProfileView> }>,
-  Pick<LoomState, "people">
+  AdmitsSender<{ displayName?: string; profile?: InstanceRef<ProfileView> }>,
+  Pick<LoomState, "people" | "profile">
 >(({ displayName, profile }, state, { issuer }) => {
-  const name = displayName.trim();
-  if (name === "") throw new Error("Enter a name.");
-  if (profile !== undefined) {
-    const record = profile.profile;
+  const ref = profile ?? state.profile;
+  let fallback = (displayName ?? "").trim();
+  if (ref !== undefined) {
+    const record = ref.profile;
     if (
       record === undefined ||
       principalOf(record.principal, "represents-principal") !== issuer
-    ) throw new Error("That profile does not name you.");
+    ) {
+      if (profile !== undefined) {
+        throw new Error("That profile does not name you.");
+      }
+    } else if (fallback === "") {
+      fallback = record.displayName.trim();
+    }
   }
+  if (fallback === "") throw new Error("Enter a name.");
+  const verified = ref !== undefined && ref.profile !== undefined &&
+      principalOf(ref.profile.principal, "represents-principal") === issuer
+    ? ref
+    : undefined;
   const mine = state.people.find((m) => m.principal === issuer);
   if (mine !== undefined) state.people.remove(mine);
-  state.people.push({ principal: issuer, displayName: name, profile });
+  state.people.push({
+    principal: issuer,
+    displayName: fallback,
+    profile: verified,
+  });
 });
 
 /** Removes the row of a principal the member relation no longer lists. */

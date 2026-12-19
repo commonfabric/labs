@@ -2,6 +2,7 @@
 
 import { button, test } from "@commonfabric/pattern-language/test";
 
+import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { LunchPoll } from "./main.tsx";
 
 /** A missing name leaves the poll open to a later join. */
@@ -21,9 +22,11 @@ export const join =
   test("uses the authenticated profile to join and host", (t) => {
     const owner = t.owner("Owner");
     const guest = t.writer("Guest");
-    const poll = LunchPoll({ profile: { principal: owner, name: "  Ada  " } });
+    const card = Profile({});
+    const poll = LunchPoll({ profile: card });
     return [
-      owner.presses(button("Join poll")),
+      owner.sends(card.rename, { displayName: "  Ada  " }),
+      owner.presses(button("Join poll", poll)),
       owner.sees(poll.joined, true),
       owner.sees(poll.isHost, true),
       owner.sends(poll.join, { name: "Ada" }),
@@ -33,7 +36,7 @@ export const join =
       guest.sends(poll.join, { name: "Ada" }),
       guest.sees(poll.joined, true),
       guest.sees(poll.isHost, false),
-      guest.presses(button("Claim host")),
+      guest.presses(button("Claim host", poll)),
       owner.sees(poll.isHost, false),
       guest.sees(poll.isHost, true),
       guest.sends(poll.addOption, { detail: { value: "Ramen" } }),

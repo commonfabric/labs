@@ -1,16 +1,17 @@
 /** Owner-checked actions and the private rows shared across Home panels. */
 
 import {
+  type BlobRef,
   type Confidential,
   type CurrentPrincipal,
   type Default,
   handler,
+  type InstanceRef,
   type MaxConfidentiality,
   type PerSession,
   type PerSpace,
   type PerUser,
   type Principal,
-  type RepresentsCurrentUser,
   type RequiresOwner,
 } from "@commonfabric/pattern-language";
 
@@ -47,19 +48,26 @@ interface Space {
   did: string;
 }
 
-/** The public identity the Home owner has chosen for conversations. */
-interface ChatProfile {
-  /** The core attests the identity on creation (LANG-123). */
-  principal: RepresentsCurrentUser<Principal>;
-
-  /** Display name entered for sharing with chat participants. */
-  name: string;
+/** What a profile space exports (`patterns/system/profile`). */
+export interface ProfileView {
+  profile?: { principal: Principal; displayName: string; picture?: BlobRef };
 }
 
-interface Profile {
-  name: string;
+/** One profile space registered in Home. */
+export interface ProfileEntry {
+  target: InstanceRef<ProfileView>;
+  address: string;
   retired: boolean;
   lastUsed: number;
+}
+
+/** Private delegation credentials for an `IDENT-11` persona controlled by the owner. */
+export interface Persona {
+  principal: Principal;
+  control: string;
+  readsFor: string;
+  profileAddress: string;
+  label: string;
 }
 
 interface AgentNotice {
@@ -84,8 +92,21 @@ interface HomeInput extends InboxState {
   directory: PerSpace<Private<Default<{ label: string }[], []>>>;
 
   shared: PerSpace<Private<Default<SharedSpace[], []>>>;
-  profiles: PerSpace<Private<Default<Profile[], []>>>;
-  defaultProfile: Preference;
+
+  /** System lineage used to create new default-public Profile spaces from Home. */
+  profileRoot: Default<string, "">;
+
+  /** Profile spaces owned by this Home's principal, readable across spaces via Wish. */
+  profiles: PerSpace<
+    MaxConfidentiality<Default<ProfileEntry[], []>, readonly []>
+  >;
+
+  /** Selected default profile amongst `profiles`. */
+  defaultProfile?: PerSpace<MaxConfidentiality<ProfileEntry, readonly []>>;
+
+  /** Private `IDENT-11` / `IDENT-24` persona credentials controlled by this owner. */
+  personas: PerSpace<Private<Default<Persona[], []>>>;
+
   journal: PerSpace<Private<Default<Journal[], []>>>;
   agentNotices: PerSpace<Private<Default<AgentNotice[], []>>>;
   runs: PerSpace<Private<Default<Run[], []>>>;
@@ -93,11 +114,6 @@ interface HomeInput extends InboxState {
   membership: PerSession<Private<Default<string, "saved">>>;
   kind: Draft;
   query: Draft;
-  profileName: Draft;
-  chatName: PerSession<Default<string, "">>;
-
-  /** At most one explicitly published profile. Private names stay in profiles. */
-  chatProfiles: MaxConfidentiality<Default<ChatProfile[], []>, readonly []>;
 
   thought: Draft;
   tag: Draft;
@@ -557,53 +573,114 @@ const filterKind = handler<{ kind: string }, Pick<HomeInput, "owner" | "kind">>(
   },
 );
 type Picker = Pick<HomeInput, "owner" | "profiles" | "defaultProfile">;
-const createProfile = handler<
-  { name: string },
-  Picker & Pick<HomeInput, "profileName">
->(
-  ({ name }, state, { issuer, time }) => {
-    requireOwner(state.owner, issuer);
-    const label = name.trim();
-    if (label === "" || state.profiles.some((row) => row.name === label)) {
-      return;
-    }
-    if (state.profiles.length === 0) state.defaultProfile = label;
-    state.profiles.push({ name: label, lastUsed: time, retired: false });
-    state.profileName = "";
-  },
-);
 
-const renameProfile = handler<{ profile: Profile; name: string }, Picker>(
-  ({ profile, name }, state, { issuer }) => {
-    requireOwner(state.owner, issuer);
-    const label = name.trim();
-    if (
-      !state.profiles.includes(profile) || profile.retired || label === "" ||
-      state.profiles.some((row) => row.name === label)
-    ) return;
-    if (state.defaultProfile === profile.name) state.defaultProfile = label;
-    profile.name = label;
-  },
-);
+/** Registers a created or existing Profile space and defaults to the first active one. */
+const addProfile = handler<
+  RequiresOwner<{
+    root: string;
+    target?: InstanceRef<ProfileView>;
+    subjects?: { role: string; subject: string }[];
+  }>,
+  Picker
+>(({ root, target }, state, { issuer, time }) => {
+  requireOwner(state.owner, issuer);
+  if (target === undefined) return;
+  const existing = state.profiles.find((row) =>
+    row.target === target || (root !== "" && row.address === root)
+  );
+  if (existing !== undefined) {
+    existing.retired = false;
+    existing.lastUsed = time;
+    if (state.defaultProfile === undefined) state.defaultProfile = existing;
+    return;
+  }
+  state.profiles.push({
+    target,
+    address: root,
+    retired: false,
+    lastUsed: time,
+  });
+  if (state.defaultProfile === undefined) {
+    state.defaultProfile = state.profiles.at(-1);
+  }
+});
 
-const chooseProfile = handler<{ profile: Profile }, Picker>(
+const chooseProfile = handler<RequiresOwner<{ profile: ProfileEntry }>, Picker>(
   ({ profile }, state, { issuer, time }) => {
     requireOwner(state.owner, issuer);
     const row = state.profiles.find((p) => p === profile);
     if (row === undefined || row.retired) return;
     row.lastUsed = time;
-    state.defaultProfile = row.name;
+    state.defaultProfile = row;
   },
 );
 
-const setRetired = handler<{ profile: Profile; retired: boolean }, Picker>(
+const setRetired = handler<
+  RequiresOwner<{ profile: ProfileEntry; retired: boolean }>,
+  Picker
+>(
   ({ profile, retired }, state, { issuer }) => {
     requireOwner(state.owner, issuer);
     const row = state.profiles.find((p) => p === profile);
-    if (row === undefined || row.name === state.defaultProfile) return;
+    if (row === undefined || row === state.defaultProfile) return;
     row.retired = retired;
   },
 );
+
+type Personas = Pick<HomeInput, "owner" | "personas">;
+
+const recordPersona = handler<
+  RequiresOwner<{
+    principal: Principal;
+    control: string;
+    readsFor: string;
+    profileAddress: string;
+    label: string;
+  }>,
+  Personas
+>(
+  (
+    { principal, control, readsFor, profileAddress, label },
+    state,
+    { issuer },
+  ) => {
+    requireOwner(state.owner, issuer);
+    if (control === "") throw new Error("Missing control statement.");
+    const existing = state.personas.find((row) => row.principal === principal);
+    if (existing !== undefined) {
+      existing.control = control;
+      existing.readsFor = readsFor;
+      existing.profileAddress = profileAddress;
+      existing.label = label.trim();
+      return;
+    }
+    state.personas.push({
+      principal,
+      control,
+      readsFor,
+      profileAddress,
+      label: label.trim(),
+    });
+  },
+);
+
+const updatePersonaReadsFor = handler<
+  RequiresOwner<{ principal: Principal; readsFor: string }>,
+  Personas
+>(({ principal, readsFor }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  const existing = state.personas.find((row) => row.principal === principal);
+  if (existing !== undefined) existing.readsFor = readsFor;
+});
+
+const removePersona = handler<
+  RequiresOwner<{ principal: Principal }>,
+  Personas
+>(({ principal }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  const existing = state.personas.find((row) => row.principal === principal);
+  if (existing !== undefined) state.personas.remove(existing);
+});
 
 const addJournalEntry = handler<
   { narrative: string },
@@ -629,41 +706,6 @@ const editTagDraft = handler<Edit, Pick<HomeInput, "owner" | "tag">>(
   },
 );
 
-const editChatName = handler<Edit, Pick<HomeInput, "owner" | "chatName">>(
-  ({ detail }, state, { issuer }) => {
-    requireOwner(state.owner, issuer);
-    state.chatName = detail.value;
-  },
-);
-
-/** Publishes only the name supplied for chat, independently of the private picker. */
-const publishChatProfile = handler<
-  RequiresOwner<{ name: string }>,
-  Pick<HomeInput, "owner" | "chatProfiles" | "chatName">
->(({ name }, state, { issuer }) => {
-  requireOwner(state.owner, issuer);
-  const label = name.trim();
-  if (label === "") throw new Error("Enter a chat display name.");
-  for (const profile of state.chatProfiles) state.chatProfiles.remove(profile);
-  state.chatProfiles.push({ principal: issuer, name: label });
-  state.chatName = "";
-});
-
-const withdrawChatProfile = handler<
-  RequiresOwner<void>,
-  Pick<HomeInput, "owner" | "chatProfiles">
->((_, state, { issuer }) => {
-  requireOwner(state.owner, issuer);
-  for (const profile of state.chatProfiles) state.chatProfiles.remove(profile);
-});
-
-const editProfileName = handler<Edit, Pick<HomeInput, "owner" | "profileName">>(
-  ({ detail }, state, { issuer }) => {
-    requireOwner(state.owner, issuer);
-    state.profileName = detail.value;
-  },
-);
-
 const editThought = handler<Edit, Pick<HomeInput, "owner" | "thought">>(
   ({ detail }, state, { issuer }) => {
     requireOwner(state.owner, issuer);
@@ -677,15 +719,13 @@ export {
   acknowledgeSpaceAct,
   addFavorite,
   addJournalEntry,
+  addProfile,
   addSpace,
   adoptSpace,
   announceAgent,
   changeMembership,
   chooseProfile,
   createPiece,
-  createProfile,
-  editChatName,
-  editProfileName,
   editQuery,
   editSpaceLabel,
   editTag,
@@ -698,14 +738,14 @@ export {
   leave,
   openSpace,
   pin,
-  publishChatProfile,
+  recordPersona,
   recordSpace,
   registerSharedSpace,
   removeFavorite,
   removeMembership,
+  removePersona,
   removeSharedSpace,
   removeSpace,
-  renameProfile,
   renameSpace,
   retitleSharedSpace,
   selectTab,
@@ -713,5 +753,5 @@ export {
   setUrl,
   startSpaceAct,
   toggleTask,
-  withdrawChatProfile,
+  updatePersonaReadsFor,
 };

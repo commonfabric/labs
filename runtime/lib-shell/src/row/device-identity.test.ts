@@ -310,6 +310,87 @@ describe("DeviceIdentity", () => {
       expect(decodeDelegation((await savedDevice(port)).chain[0]).expires)
         .toBe(start + 3n * hour);
     });
+
+    it("opens sessions as an IDENT-11 persona with IDENT-24 reads-for", async () => {
+      const person = new SigningKey();
+      const persona = new SigningKey();
+      const server = new SigningKey();
+      const port = storage();
+      const start = BigInt(Date.now());
+      const request = DeviceIdentity.request(port);
+      const device = await request.accept(
+        statement(person, request.did, start),
+        person.did,
+        { now: () => start },
+      );
+      const control = encodeDelegation(issueDelegation(persona, {
+        kind: "represents",
+        delegate: person.did,
+        scope: fullScope,
+        notBefore: start,
+      }));
+      const readsFor = await device.issueReadsFor(
+        persona.did,
+        () => Promise.resolve(person),
+      );
+      expect(readsFor.byteLength).toBeGreaterThan(0);
+      const acting = device.asPersona({
+        principal: persona.did,
+        control,
+        readsFor,
+      });
+      expect(acting.principal).toBe(persona.did);
+      expect(acting.rootPrincipal).toBe(person.did);
+      const handshake = acting.open(
+        new URL("https://example.org"),
+        server.did,
+        {
+          kind: "challenge",
+          nonce: new Uint8Array(16),
+          identity: server.did,
+          time: start,
+          offers: ["base"],
+          requires: [],
+        },
+      );
+      expect(handshake.message.chain).toHaveLength(2);
+      expect(handshake.message.chain?.[0]).toEqual(control);
+      expect(handshake.message.readsFor).toEqual(readsFor);
+      expect(acting.expires).toBe(device.expires);
+
+      // Source renewals propagate to the persona and trigger its renewal hooks.
+      let renewed = 0;
+      acting.onRenewed(() => {
+        renewed++;
+      });
+      const longer = statement(person, device.did, start, {
+        expires: start + 60n * 86_400_000n,
+      });
+      await device.accept(longer);
+      expect(renewed).toBe(1);
+      const reopened = acting.open(
+        new URL("https://example.org"),
+        server.did,
+        {
+          kind: "challenge",
+          nonce: new Uint8Array(16),
+          identity: server.did,
+          time: start,
+          offers: ["base"],
+          requires: [],
+        },
+      );
+      expect(reopened.message.chain?.[1]).toEqual(longer);
+      expect(acting.expires).toBe(start + 86_400_000n);
+
+      // Refuses an expiring statement as a persona control statement.
+      expect(() =>
+        device.asPersona({
+          principal: persona.did,
+          control: statement(persona, person.did, start),
+        })
+      ).toThrow("Invalid persona control statement");
+    });
   });
 });
 

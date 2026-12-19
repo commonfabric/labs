@@ -166,6 +166,8 @@ pub struct EventOverlay {
     pub plane_records: Vec<PlaneRecord>,
     /// Provisional class IDs referenced by this event's writes.
     pub classes: Vec<(LabelClassId, commonfabric_core_kernel::FactoredLabel)>,
+    /// External instance handles read from Home wishes and persisted by this event.
+    pub externals: Vec<crate::instances::ExternalInstance>,
     pub commit_decision: EventOutcome,
 }
 
@@ -185,6 +187,7 @@ impl EventOverlay {
             rule_firings: Vec::new(),
             plane_records: Vec::new(),
             classes: Vec::new(),
+            externals: Vec::new(),
             commit_decision,
         }
     }
@@ -682,11 +685,23 @@ impl<'a> Sequencer<'a> {
                     .expect("one log entry per replay event");
                 if let Some(mut overlay) = recorded.take() {
                     for op in &record.plane_records {
-                        if let PlaneRecord::Text { record } = op {
-                            overlay.text.push(
-                                rmp_serde::from_slice(record)
-                                    .map_err(|_| Error::Format("Invalid space text operation"))?,
-                            );
+                        match op {
+                            PlaneRecord::Text { record } => {
+                                overlay.text.push(
+                                    rmp_serde::from_slice(record).map_err(|_| {
+                                        Error::Format("Invalid space text operation")
+                                    })?,
+                                );
+                            }
+                            PlaneRecord::ExternalInstance { space, instance } => {
+                                overlay.externals.push(crate::instances::ExternalInstance {
+                                    space: *space,
+                                    instance: commonfabric_core_ir::identity::Id::from_bytes(
+                                        *instance,
+                                    ),
+                                });
+                            }
+                            _ => {}
                         }
                     }
                     return Ok(overlay);
@@ -797,15 +812,28 @@ impl<'a> Sequencer<'a> {
                     "Replay handlers cannot submit new plane records",
                 ));
             }
-            let (text, plane) = record
-                .plane_records
-                .iter()
-                .cloned()
-                .partition::<Vec<_>, _>(|r| matches!(r, PlaneRecord::Text { .. }));
+            let mut text = Vec::new();
+            let mut logged_externals = Vec::new();
+            let mut plane = Vec::new();
+            for op in &record.plane_records {
+                match op {
+                    PlaneRecord::Text { .. } => text.push(op.clone()),
+                    PlaneRecord::ExternalInstance { space, instance } => {
+                        logged_externals.push(crate::instances::ExternalInstance {
+                            space: *space,
+                            instance: commonfabric_core_ir::identity::Id::from_bytes(*instance),
+                        });
+                    }
+                    _ => plane.push(op.clone()),
+                }
+            }
             if text != prepared.text_records()? {
                 return Err(Error::Format(
                     "Replay text operations differ from the batch log",
                 ));
+            }
+            if prepared.externals.is_empty() {
+                prepared.externals = logged_externals;
             }
             for change in &record.prior_rows {
                 if let Some(sender) = change.sender {
@@ -1118,6 +1146,7 @@ impl<'a> Sequencer<'a> {
             }
             if overlay.commit_decision.applied() {
                 pending.classes.extend(overlay.classes);
+                pending.externals.extend(overlay.externals);
                 pending.remove_owned.extend(overlay.remove_owned);
                 pending.owned.extend(
                     overlay
@@ -1147,11 +1176,14 @@ impl<'a> Sequencer<'a> {
                 }
                 pending.outbox.extend(overlay.outbox);
                 pending.rule_firings.extend(overlay.rule_firings);
-                if overlay
-                    .plane_records
-                    .iter()
-                    .any(|op| matches!(op, PlaneRecord::Text { .. } | PlaneRecord::Space { .. }))
-                {
+                if overlay.plane_records.iter().any(|op| {
+                    matches!(
+                        op,
+                        PlaneRecord::Text { .. }
+                            | PlaneRecord::Space { .. }
+                            | PlaneRecord::ExternalInstance { .. }
+                    )
+                }) {
                     return Err(Error::Format("Reserved plane record in event overlay"));
                 }
                 for mut op in overlay.text {

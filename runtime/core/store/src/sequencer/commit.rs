@@ -25,6 +25,7 @@ pub(super) struct PreparedBatch {
     pub(super) text: Vec<super::text::Operation>,
     pub(super) rows: BatchRows,
     pub(super) classes: Vec<(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)>,
+    pub(super) externals: Vec<crate::instances::ExternalInstance>,
     pub(super) owned: Vec<([u8; 32], super::OwnedWrite)>,
     pub(super) remove_owned: Vec<commonfabric_core_ir::identity::Id>,
     pub(super) handler_row_writes: usize,
@@ -226,6 +227,19 @@ impl PreparedBatch {
             crate::labels::LabelStore::commit_classes(writer, &self.classes)
                 .map_err(|_| Error::Format("Cannot commit event label classes"))?;
         }
+        let mut external_records = Vec::new();
+        let mut seen_externals = std::collections::BTreeSet::new();
+        for &target in &self.externals {
+            let key = (target.space, *target.instance.as_bytes());
+            if seen_externals.insert(key) {
+                writer.bind_external_instance(target)?;
+                external_records.push(PlaneRecord::ExternalInstance {
+                    space: target.space,
+                    instance: *target.instance.as_bytes(),
+                });
+            }
+        }
+        self.plane_records.extend(external_records);
         self.plane_records.extend(text_records);
         let (events, retry_keys): (Vec<_>, Vec<_>) = self.events.drain(..).unzip();
         let mut record = BatchRecord {

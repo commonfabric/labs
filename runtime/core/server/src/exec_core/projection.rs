@@ -320,6 +320,24 @@ impl Read<'_> {
                 dictionary,
                 Some(&demand.wishes),
             )?;
+            let before_handles = demand.targets_read.len();
+            let externals = provider::resolve_external_handles(
+                verified,
+                world,
+                &session,
+                self.identity,
+                dictionary,
+                &self.roots.homes,
+                self.host
+                    .directory_links
+                    .get(&self.actor.id)
+                    .map(Arc::as_ref),
+                &|id| Ok(self.store.read(|s| s.external_instance(id))?),
+                Some(&mut demand.targets_read),
+            )?;
+            if !externals.is_empty() || demand.targets_read.len() > before_handles {
+                demand.cache.park();
+            }
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
             let request = &demand.subscription.clone();

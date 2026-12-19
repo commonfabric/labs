@@ -1,5 +1,6 @@
 import { test } from "@commonfabric/pattern-language/test";
 
+import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { Loom } from "./main.tsx";
 import { Named } from "./named.fixture.tsx";
 import { Note } from "./note.tsx";
@@ -104,5 +105,39 @@ export const namedPanel =
       cy.sees(loom.panels, [{ label: "Tasks", open: true }]),
       ada.sends(loom.newPanel, { label: "Ideas" }),
       ada.sees(loom.panels, (rows) => rows[0].piece !== rows[1].piece),
+    ];
+  });
+
+export const joinWithProfile =
+  test("join checks profile ownership for both supplied and wished profiles", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const adaProfile = Profile({});
+    const loom = Loom({ profile: adaProfile });
+    return [
+      ada.sends(adaProfile.rename, { displayName: "Ada Lovelace" }),
+      // Join without displayName takes the name from a profile naming the sender.
+      ada.sends(loom.join, { profile: adaProfile }),
+      ben.sees(loom.people, [{ displayName: "Ada Lovelace" }]),
+      // Explicitly supplying someone else's profile is refused.
+      ben.sends(loom.join, { profile: adaProfile }).refused("handler"),
+      // When state.profile names someone else, join uses the supplied name without linking the profile.
+      ben.sends(loom.join, { displayName: "Ben" }),
+      ada.sees(
+        loom.people,
+        (rows) =>
+          rows.some((r) => r.displayName === "Ben") &&
+          rows.some((r) => r.displayName === "Ada Lovelace"),
+      ),
+      ada.sees(
+        loom.peopleRows,
+        (rows) =>
+          rows.some((r) =>
+            r.displayName === "Ben" && r.profile === undefined
+          ) &&
+          rows.some((r) =>
+            r.displayName === "Ada Lovelace" && r.profile !== undefined
+          ),
+      ),
     ];
   });

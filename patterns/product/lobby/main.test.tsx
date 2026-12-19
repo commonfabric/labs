@@ -2,6 +2,7 @@
 
 import { button, field, test } from "@commonfabric/pattern-language/test";
 
+import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import Lobby from "./main.tsx";
 
 /** A matching Home profile and a typed fallback can share a label. */
@@ -10,30 +11,32 @@ export const arrivals =
     const a = t.owner("Ada");
     const b = t.writer("Ben");
     const r = t.reader("Reader");
-    const l = Lobby({ profile: { principal: a, name: " Alex " } });
+    const card = Profile({});
+    const l = Lobby({ profile: card });
     return [
+      a.sends(card.rename, { displayName: " Alex " }),
       a.sees(l.everyoneIsAdmin, true),
       a.sees(l.currentUserIsAdmin, false),
-      b.lacks(button("Join lobby")),
+      b.lacks(button("Join lobby", l)),
       b.sends(l.join, { name: "  " }).refused("handler"),
-      a.presses(button("Join lobby")),
-      a.lacks(button("Join lobby")),
+      a.presses(button("Join lobby", l)),
+      a.lacks(button("Join lobby", l)),
       a.sends(l.join, { name: "Other" }),
       a.sees(l.participantCount, 1),
-      b.fills(field("Display name"), "Alex"),
-      b.presses(button("Join lobby")),
+      b.fills(field("Display name", l), "Alex"),
+      b.presses(button("Join lobby", l)),
       r.sees(l.participants, [{ name: "Alex", isAdmin: true }, {
         name: "Alex",
         isAdmin: true,
       }]),
-      r.lacks(button("Join lobby")),
+      r.lacks(button("Join lobby", l)),
       r.sends(l.join, { name: "Reader" }).refused("policy"),
-      b.presses(button("Leave lobby")),
+      b.presses(button("Leave lobby", l)),
       a.sees(l.joined, true),
       b.sees(l.joined, false),
       b.sends(l.join, { name: "Ben" }),
       a.sees(l.allParticipants, [{ name: "Alex" }, { name: "Ben" }]),
-      b.presses(button("Remove Alex")),
+      b.presses(button("Remove Alex", l)),
       a.sees(l.joined, false),
     ];
   });

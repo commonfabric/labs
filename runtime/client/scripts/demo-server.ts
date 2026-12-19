@@ -35,6 +35,11 @@ try {
     bin,
     join(system, "home/main.tsx"),
   );
+  const profile = await compile(
+    join(temp, "profile"),
+    bin,
+    join(system, "profile/main.tsx"),
+  );
   const demo = await install(
     join(temp, "demo"),
     join(bin, "commonfabric-row-server"),
@@ -44,6 +49,7 @@ try {
     roomRows(true),
     2,
     home,
+    profile,
   );
   await demo.seed((url) =>
     chrome(

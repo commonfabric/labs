@@ -1630,12 +1630,16 @@ impl SpaceInstance {
         let mut members = Vec::new();
         for (&id, slot) in &plan.inputs {
             let ty = &plan.types[slot.ty.0 as usize];
+            let inner = match ty {
+                TypeDef::Optional { value } => &plan.types[value.0 as usize],
+                _ => ty,
+            };
             match bindings.get(&id) {
                 Some(value) if compatible(&plan, slot, value) => {}
                 Some(Binding {
                     source: Source::Instance(edge),
                     ..
-                }) if matches!(ty, TypeDef::Reference { kind: RefKind::Instance { interface } }
+                }) if matches!(inner, TypeDef::Reference { kind: RefKind::Instance { interface } }
                         if edge.interface == interface.0 && edge.consumer == saved.plan_hash.0 && edge.input == id.0) =>
                     {}
                 Some(Binding {

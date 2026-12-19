@@ -97,6 +97,13 @@ describe("large-relations", () => {
           resolve(core, "../../patterns/system/home/main.tsx"),
         )
         : undefined,
+      name === "chat"
+        ? await compile(
+          join(temp, "profile-plan-" + size),
+          release,
+          resolve(core, "../../patterns/system/profile/main.tsx"),
+        )
+        : undefined,
     );
     const term = "Destination";
     let root!: Demo["root"];

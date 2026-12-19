@@ -2,6 +2,7 @@
 
 import { control, test } from "@commonfabric/pattern-language/test";
 
+import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { FabriChat } from "./main.tsx";
 
 /** A room shows joined participants, including those who have never posted. */
@@ -33,16 +34,21 @@ export const join =
     const bea = t.writer("Bea");
     const reader = t.reader("Reader");
     const empty = FabriChat({ attachments: [] });
-    const forged = FabriChat({
+    const adaProfile = Profile({});
+    const room = FabriChat({
       attachments: [],
-      profile: { principal: bea, name: "Forged" },
+      profile: adaProfile,
     });
     return [
+      ada.sends(adaProfile.rename, { displayName: "Ada" }),
       ada.sends(empty.joinAsViewer, undefined),
       ada.sees(empty.participants, []),
-      bea.sends(forged.joinAsViewer, undefined),
-      bea.sends(forged.joinAsViewer, undefined),
-      reader.sends(forged.joinAsViewer, undefined).refused("policy"),
-      ada.sees(forged.participants, []),
+      bea.sends(room.joinAsViewer, undefined),
+      reader.sends(room.joinAsViewer, undefined).refused("policy"),
+      ada.sees(room.participants, []),
+      ada.sends(room.joinAsViewer, undefined),
+      ada.sees(room.participants, [{ name: "Ada" }]),
+      ada.sends(adaProfile.rename, { displayName: "Ada L." }),
+      bea.sees(room.participants, [{ name: "Ada L." }]),
     ];
   });

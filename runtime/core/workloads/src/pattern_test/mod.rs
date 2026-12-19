@@ -260,9 +260,11 @@ struct Runner<'a> {
 impl Runner<'_> {
     fn eval(&mut self, actor: usize, e: &Expr, slots: &mut Vec<Json>) -> Result<Json> {
         let space = self.space_id;
+        let ids: Vec<[u8; 32]> = self.instances.iter().map(|i| i.id).collect();
         value::evaluate(
             e,
             &space,
+            &ids,
             &mut |export, params| self.read(actor, export, params),
             slots,
         )

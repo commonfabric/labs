@@ -234,7 +234,7 @@ pub(super) fn instantiate(
         },
     )?;
     for (&input, binding) in &bindings {
-        if matches!(binding.source, Source::Reference(_)) {
+        if matches!(binding.source, Source::Reference(_) | Source::Instance(_)) {
             continue;
         }
         let Source::Value(prior) = &binding.source else {

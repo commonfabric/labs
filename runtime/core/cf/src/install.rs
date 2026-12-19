@@ -436,8 +436,22 @@ async fn home_root(
     if let Some(path) = path {
         write_lock(path, &text)?;
     }
+    let mut initial = serde_json::Map::new();
+    let profile_lineage = commonfabric_core_server::directory::system::PROFILE_ROOT
+        .plan
+        .header
+        .lineage
+        .0;
+    if client
+        .system_source("profile_root", profile_lineage)
+        .is_some()
+        && let Some(&input_id) = lock.exports.active.get("input:entry#Home.profileRoot")
+    {
+        initial.insert(input_id.to_string(), json!(hex::encode(profile_lineage)));
+    }
     let bindings =
-        crate::source::instance_bindings(client, &base, lineage, json!({}), true).await?;
+        crate::source::instance_bindings(client, &base, lineage, Value::Object(initial), true)
+            .await?;
     // An explicit empty seed asks the server to materialize the authenticated
     // principal bindings. The pattern supplies its own collection defaults.
     let args = json!({

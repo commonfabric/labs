@@ -1,12 +1,8 @@
 /** Checks Home's owner-only directory and membership views. */
 
-import {
-  button,
-  control,
-  field,
-  test,
-} from "@commonfabric/pattern-language/test";
+import { button, control, test } from "@commonfabric/pattern-language/test";
 
+import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { Home } from "./main.tsx";
 
 export const agentRequests =
@@ -213,59 +209,75 @@ export const empty =
     ];
   });
 
-/** An existing profile belongs to the same owner in both sessions. */
+/** Profile spaces stay synced across Home sessions and default to the first active one. */
 export const profile =
-  test("shares profile changes across private Home tabs", (t) => {
+  test("shares profile space changes across Home sessions", (t) => {
     const owner = t.owner("Owner");
     const second = owner.session("Other tab");
     const visitor = t.writer("Visitor");
-    const home = Home({
-      owner,
-      directory: [{ label: "Home" }],
-      profiles: [{ name: "Ada", lastUsed: 0, retired: false }],
-    });
+    const ada = Profile({});
+    const bea = Profile({});
+    const home = Home({ owner, directory: [{ label: "Home" }] });
     return [
+      owner.sends(ada.rename, { displayName: "Ada" }),
+      owner.sends(bea.rename, { displayName: "Bea" }),
       owner.presses(control("tab", "Agent runs", home)),
       owner.presses(control("tab", "Chats", home)),
       owner.lacks(button("Retire", home)),
       owner.presses(control("tab", "Profile", home)),
       visitor.lacks(button("Retire", home)),
-      owner.sees(home.profile, { name: "Ada" }),
-      owner.presses(button("Retire", home)),
       owner.sees(home.profile, undefined),
-      second.lacks(button("Restore", home)),
+      visitor.sends(home.addProfile, {
+        root: "cf://localhost/ada/~root",
+        target: ada,
+      }).refused("policy"),
+      owner.sends(home.addProfile, {
+        root: "cf://localhost/ada/~root",
+        target: ada,
+      }),
+      owner.sees(home.profile, ada),
+      owner.sends(home.addProfile, {
+        root: "cf://localhost/bea/~root",
+        target: bea,
+      }),
+      owner.sees(home.profile, ada),
+      owner.presses(button("Retire", home)),
       second.presses(control("tab", "Profile", home)),
       second.presses(button("Restore", home)),
       owner.presses(button("Set default", home)),
-      second.lacks(button("Retire", home)),
-      second.lacks(button("Set default", home)),
-      second.sees(home.profile, { name: "Ada" }),
+      second.sees(home.profile, bea),
       visitor.sees(home.profile, undefined),
     ];
   });
 
 /** The first profile becomes the default until the owner selects another. */
 export const selection =
-  test("exports only the owner's active profile", (t) => {
+  test("exports the owner's chosen default profile amongst several", (t) => {
     const owner = t.owner("Owner");
     const visitor = t.writer("Visitor");
+    const first = Profile({});
+    const second = Profile({});
     const home = Home({ owner, directory: [{ label: "Home" }] });
     return [
+      owner.sends(first.rename, { displayName: "Ada" }),
+      owner.sends(second.rename, { displayName: "Bea" }),
       owner.sees(home.profile, undefined),
       owner.presses(control("tab", "Profile", home)),
-      owner.fills(field("Profile name", home), "Ada"),
-      owner.presses(button("Create profile", home)),
-      owner.sees(home.profile, { name: "Ada" }),
-      owner.lacks(button("Rename Ada", home)),
-      owner.fills(field("Profile name", home), "Bea"),
-      owner.presses(button("Create profile", home)),
-      owner.lacks(button("Rename Bea", home)),
-      owner.sees(home.profile, { name: "Ada" }),
+      owner.sends(home.addProfile, {
+        root: "cf://localhost/first/~root",
+        target: first,
+      }),
+      owner.sees(home.profile, first),
+      owner.sends(home.addProfile, {
+        root: "cf://localhost/second/~root",
+        target: second,
+      }),
+      owner.sees(home.profile, first),
       owner.presses(button("Set default", home)),
-      owner.sees(home.profile, { name: "Bea" }),
-      owner.fills(field("Profile name", home), "Bess"),
-      owner.presses(button("Rename Bea", home)),
-      owner.sees(home.profile, { name: "Bess" }),
+      owner.sees(home.profile, second),
+      owner.sends(second.rename, { displayName: "Bess" }),
+      owner.sees(second.profile, { displayName: "Bess" }),
+      owner.sees(home.profile, second),
       visitor.sees(home.profile, undefined),
     ];
   });
@@ -308,29 +320,54 @@ export const roomCreation =
     ];
   });
 
-/** The public name is independent of private profiles and requires the owner. */
-export const chatProfile =
-  test("shares only the name explicitly entered for FabriChat", (t) => {
+/** Persona credentials stay private to the Home owner across sessions. */
+export const personas =
+  test("stores persona delegations privately for the owner alone", (t) => {
     const owner = t.owner("Ada");
     const second = owner.session("Laptop");
     const visitor = t.writer("Bea");
+    const personaProfile = Profile({});
     const home = Home({ owner });
     return [
-      owner.presses(control("tab", "Profile", home)),
-      owner.fills(field("Profile name", home), "Private"),
-      owner.presses(button("Create profile", home)),
-      owner.sees(home.chatProfile, undefined),
-      visitor.sends(home.publishChatProfile, { name: "Ada" }).refused("policy"),
-      owner.sends(home.publishChatProfile, { name: " " }).refused("handler"),
-      owner.fills(field("Chat display name", home), " Ada "),
-      owner.presses(button("Share name in chats", home)),
-      second.sees(home.chatProfile, { name: "Ada" }),
-      visitor.sees(home.chatProfile, undefined),
-      visitor.sends(home.withdrawChatProfile, undefined).refused("policy"),
-      owner.sends(home.publishChatProfile, { name: "Ada L." }),
-      second.sees(home.chatProfile, { name: "Ada L." }),
-      owner.presses(button("Stop sharing in new messages", home)),
-      second.sees(home.chatProfile, undefined),
-      owner.sees(home.profile, { name: "Private" }),
+      owner.sends(personaProfile.rename, { displayName: "Work" }),
+      visitor.sends(home.recordPersona, ({ read }) => ({
+        principal: read(personaProfile.records)[0].principal,
+        control: "ctrl",
+        readsFor: "rf",
+        profileAddress: "cf://localhost/work/~root",
+        label: "Work",
+      })).refused("policy"),
+      owner.sends(home.recordPersona, ({ read }) => ({
+        principal: read(personaProfile.records)[0].principal,
+        control: "",
+        readsFor: "rf",
+        profileAddress: "cf://localhost/work/~root",
+        label: "Work",
+      })).refused("handler"),
+      owner.sends(home.recordPersona, ({ read }) => ({
+        principal: read(personaProfile.records)[0].principal,
+        control: "ctrl-1",
+        readsFor: "rf-1",
+        profileAddress: "cf://localhost/work/~root",
+        label: " Work ",
+      })),
+      second.sees(home.personas, [{
+        control: "ctrl-1",
+        readsFor: "rf-1",
+        profileAddress: "cf://localhost/work/~root",
+        label: "Work",
+      }]),
+      owner.sends(home.updatePersonaReadsFor, ({ read }) => ({
+        principal: read(personaProfile.records)[0].principal,
+        readsFor: "rf-2",
+      })),
+      second.sees(home.personas, [{ readsFor: "rf-2" }]),
+      visitor.sends(home.removePersona, ({ read }) => ({
+        principal: read(personaProfile.records)[0].principal,
+      })).refused("policy"),
+      owner.sends(home.removePersona, ({ read }) => ({
+        principal: read(personaProfile.records)[0].principal,
+      })),
+      second.sees(home.personas, []),
     ];
   });

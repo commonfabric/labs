@@ -9,6 +9,7 @@ import {
   newSpace,
   spaceDigest,
   spaceRun,
+  stagedFollowRelease,
 } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
@@ -368,19 +369,55 @@ async function publishedRoot(
   return release;
 }
 
+/** Waits for a follow row in view 17 to stage a release number. */
+async function stagedReleaseNumber(
+  driver: DeviceConnection["driver"],
+  lineage: string,
+  source: string,
+  publisher: string,
+): Promise<string> {
+  const instance = await driver.spaceInstance();
+  const number = await stagedFollowRelease(
+    driver,
+    instance,
+    { kind: "match", lineage, source, publisher },
+  );
+  return number.value.toHex();
+}
+
 async function roomProposal(
   connect: Connect,
   principal: string,
   origin: Origin,
   input: Readonly<Record<string, unknown>>,
+  deploymentIdentity?: string,
 ): Promise<Room> {
   if (typeof input.root !== "string") throw new Error("Choose a root pattern");
-  const source = input.root;
   const { grants, inputs } = roomArguments(
     principal,
     input.subjects,
     input.bindings,
   );
+  if (/^[0-9a-f]{64}$/.test(input.root)) {
+    if (!deploymentIdentity) {
+      throw new Error("Deployment identity required for system lineage root.");
+    }
+    return {
+      act: "create",
+      origin,
+      source: `cf://${location.host}/${deploymentIdentity}/~space`,
+      planHash: "",
+      lineage: input.root,
+      release: {
+        publisher: spaceDigest(deploymentIdentity),
+        number: "",
+      },
+      subjects: grants,
+      bindings: inputs,
+      genesis: newSpace(principal, input.root),
+    };
+  }
+  const source = input.root;
   const { driver, api: { lineage, planHash } } = await resolve(connect, source);
   const release = await publishedRoot(
     driver,
@@ -419,7 +456,7 @@ async function install(
   let installed = false;
   for await (const field of catalog(connection, 8)) {
     if (field(1) !== lineage) continue;
-    if (field(2) !== planHash) throw new Error("Room plan changed");
+    if (planHash && field(2) !== planHash) throw new Error("Room plan changed");
     installed = true;
   }
   if (!installed && release) {
@@ -445,10 +482,16 @@ async function install(
         id("follow"),
       );
     }
+    const number = release.number || await stagedReleaseNumber(
+      driver,
+      lineage,
+      spaceDigest(source),
+      release.publisher,
+    );
     await admin(
       connection,
       27,
-      fields([1, bytes(lineage)], [2, bytes(release.number)]),
+      fields([1, bytes(lineage)], [2, bytes(number)]),
       id("apply"),
     );
   } else if (!installed) {
@@ -494,7 +537,9 @@ async function install(
     );
   }
   const root = await resolve(connect, address);
-  if (root.api.lineage !== lineage || root.api.planHash !== planHash) {
+  if (
+    root.api.lineage !== lineage || (planHash && root.api.planHash !== planHash)
+  ) {
     throw new Error("Room root changed");
   }
   return address;
@@ -825,13 +870,14 @@ export async function proposeSpaceAct(
   instance: string,
   planHash: string,
   input: Readonly<Record<string, unknown>>,
+  deploymentIdentity?: string,
 ) {
   if (self !== top || typeof input.verb !== "string") return;
   const origin = { address, instance, planHash, verb: input.verb };
   const runId = crypto.getRandomValues(new Uint8Array(32)).toHex();
   const principal = device.principal;
   const proposal = input.act === "create"
-    ? await roomProposal(connect, principal, origin, input)
+    ? await roomProposal(connect, principal, origin, input, deploymentIdentity)
     : await changeProposal(device, connect, origin, input);
   if (!proposal) return;
   await callback(connect, proposal);

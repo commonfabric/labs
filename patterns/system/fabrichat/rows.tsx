@@ -13,7 +13,6 @@ import {
   type PerSession,
   type PerUser,
   type Principal,
-  principalOf,
   type RequiresOwner,
   type TrustedActionWrite,
   UI,
@@ -25,6 +24,13 @@ import {
 import type { Entry } from "../fabrifile/main.tsx";
 import { isSingleEmoji } from "./logic.ts";
 import type { Attachment } from "./pieces.tsx";
+import {
+  displayName,
+  type ProfileView,
+  viewDisplayName,
+} from "./profile-view.ts";
+
+export { displayName, type ProfileView, viewDisplayName };
 
 /** Stamps the issuer and restricts a field to the declared handlers. */
 type Reviewed<T, Writer> = AuthoredByCurrentUser<TrustedActionWrite<T, Writer>>;
@@ -73,6 +79,7 @@ export interface Member {
   room: string;
   actor: Principal;
   name: AuthoredByCurrentUser<string>;
+  profile?: InstanceRef<ProfileView>;
 }
 
 interface Reaction {
@@ -86,24 +93,10 @@ interface SharedFile extends Entry {}
 
 export interface PendingFile extends Entry {}
 
-/** Public identity resolved in the viewer's home. */
-export interface SelectedProfile {
-  /** Owner of the name. */
-  principal: Principal;
-
-  /** Display name shown on new messages. */
-  name: string;
-}
-
-/** Returns a name only for the authenticated actor. */
-export function displayName(
-  profile: SelectedProfile | undefined,
-  actor: Principal,
-) {
-  return profile !== undefined && profile.principal === actor &&
-      principalOf(profile.principal, "represents-principal") === actor
-    ? profile.name.trim()
-    : "";
+/** Live display name for a room member, falling back to the joined snapshot. */
+export function memberName(member: Member): string {
+  const live = viewDisplayName(member.profile, member.actor);
+  return live === "" ? member.name : live;
 }
 
 /** Shared rows, personal selections and session editors. */
@@ -121,7 +114,7 @@ export interface Chat {
     TrustedActionWrite<unknown, typeof obliterate>,
   ]>;
   members: Default<Member[], []>;
-  profile?: Wish<SelectedProfile, "home", "chatProfile">;
+  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
   current: Default<string, "studio">;
   count: PerSession<Default<number, 30>>;
   thread?: PerUser<Message>;
@@ -141,11 +134,15 @@ export const joinAsViewer = handler<
 >((_, s, { issuer }) => {
   const name = displayName(s.profile, issuer);
   const room = s.current;
-  if (
-    name === "" ||
-    s.members.some((p) => p.room === room && p.actor === issuer)
-  ) return;
-  s.members.push({ room, actor: issuer, name });
+  if (name === "") return;
+  const existing = s.members.find((p) => p.room === room && p.actor === issuer);
+  if (existing !== undefined) {
+    if (existing.profile === undefined && s.profile !== undefined) {
+      existing.profile = s.profile;
+    }
+    return;
+  }
+  s.members.push({ room, actor: issuer, name, profile: s.profile });
 });
 
 /** A text control supplies its new value under detail. */

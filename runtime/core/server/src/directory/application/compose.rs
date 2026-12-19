@@ -564,6 +564,98 @@ impl Live {
         }
     }
 
+    /// Projects one external instance from this space into a SpaceEngine world.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::directory) fn project_external_handle(
+        &self,
+        peer: &Peer,
+        reader: &commonfabric_core_exec::VerifiedPlan,
+        world: &mut commonfabric_core_exec::World,
+        session: &commonfabric_core_exec::cfc::Session,
+        edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
+        address: commonfabric_core_store::instances::ExternalInstance,
+        labels: &mut LabelDictionary,
+    ) -> Option<()> {
+        let (handle, interface, label) = edge;
+        let role = peer.access(self)?;
+        if !role.can_read() {
+            if peer.verified.live(now()).is_ok() {
+                world
+                    .project_sender(handle, &did(&peer.session.principal.0), labels)
+                    .ok()?;
+            }
+            return None;
+        }
+        let readers = super::super::views::members_label(self);
+        if readers.confidentiality.iter().any(Vec::is_empty) {
+            return None;
+        }
+        let audience = labels.intern(readers).ok()?;
+        *label = labels.observe(label, &audience).ok()?;
+        let target = self.instance_plan(peer, *address.instance.as_bytes(), None)?;
+        if target.existence != Default::default() {
+            return None;
+        }
+        let provider = Program::load(self, &target)?;
+        let pd = provider.declaration();
+        if !reader.accepts_slot(interface, &pd.plan) {
+            return None;
+        }
+        let mut execution = self.execution();
+        execution.capture = Some(Capture::Provider);
+        let current = execution.project_with(
+            peer.session.principal,
+            Some(peer),
+            *address.instance.as_bytes(),
+            &target,
+            true,
+            LabelDictionary::new(),
+            None,
+        )?;
+        let previous = self.application.observed.take();
+        let busy = self.application.busy_sources.take();
+        let projection = self.compose_projection(peer, &target, true, current, 0);
+        let _ = self.application.observed.replace(previous);
+        let nested_busy = self.application.busy_sources.replace(busy);
+        if !nested_busy.is_empty() {
+            return None;
+        }
+        let mut nested = projection?;
+        let frame = nested.frame(target.hash)?;
+        let site = crate::exec_core::composition::ReferenceSite {
+            handle,
+            interface,
+            label: label.clone(),
+            audience: audience.clone(),
+            role,
+        };
+        frame
+            .project_reference(
+                reader,
+                site,
+                &pd,
+                &self.application.identity,
+                labels,
+                Some((&mut nested.labels, audience.clone())),
+                world,
+                session,
+            )
+            .ok()?;
+        if reader.reads_space_members() {
+            let members = commonfabric_core_exec::runtime::MemberSnapshot::project(
+                self.core.store(),
+                &did(&peer.session.principal.0),
+                labels,
+            )
+            .ok()?;
+            world.instance_members.insert(
+                handle,
+                (did(&peer.session.principal.0).as_str().into(), members),
+            );
+        }
+        Some(())
+    }
+
     fn project_provider(
         &self,
         peer: &Peer,
@@ -874,12 +966,99 @@ impl Live {
                 .ok()?;
             }
         }
-        if targets.is_empty() {
+        let mut wish_targets: BTreeMap<
+            Id,
+            Vec<(InterfaceId, commonfabric_core_kernel::TimedLabel)>,
+        > = BTreeMap::new();
+        let has_wishes = !installed.plan.interface.requires.is_empty()
+            && installed.plan.inputs.iter().any(|(id, slot)| {
+                slot.wish.is_some()
+                    && !current.world.inputs.contains_key(id)
+                    && commonfabric_core_exec::instances::contains_instance_handle(
+                        &installed.plan,
+                        slot.ty,
+                    )
+            });
+        if targets.is_empty() && !has_wishes {
             return Some(current);
         }
         let program = Program::load(self, installed)?;
         let d = program.declaration();
         let mut host = current.frame(installed.hash)?;
+        if has_wishes {
+            let bindings = BTreeMap::new();
+            let authority = BTreeMap::new();
+            let eval = commonfabric_core_exec::eval::Evaluator::new(
+                &d.plan,
+                &host.world,
+                &host.session,
+                &self.application.identity,
+                &bindings,
+                &authority,
+            );
+            for (&input, slot) in &installed.plan.inputs {
+                if slot.wish.is_none()
+                    || host.world.inputs.contains_key(&input)
+                    || !commonfabric_core_exec::instances::contains_instance_handle(
+                        &installed.plan,
+                        slot.ty,
+                    )
+                {
+                    continue;
+                }
+                let Ok(datum) = eval.wish(input, &mut current.labels) else {
+                    continue;
+                };
+                let public = current.labels.public();
+                commonfabric_core_exec::instances::visit_handles(
+                    &installed.plan,
+                    slot.ty,
+                    &datum,
+                    &public,
+                    &mut current.labels,
+                    &mut |id, interface, mark| {
+                        wish_targets.entry(id).or_default().push((interface, mark));
+                    },
+                )
+                .ok()?;
+            }
+        }
+        if targets.is_empty() && wish_targets.is_empty() {
+            current.world = host.world;
+            return Some(current);
+        }
+        for (id, edges) in wish_targets {
+            current.dependencies.insert(*id.as_bytes());
+            let external = self
+                .reader
+                .borrow_mut()
+                .read(|s| s.external_instance(id))
+                .ok()?
+                .or_else(|| {
+                    self.application.homes.external(
+                        peer.session.principal,
+                        Some(&peer.verified),
+                        id,
+                    )
+                });
+            if let Some(address) = external {
+                current.dependencies.insert(address.space);
+            }
+            for (interface, mut mark) in edges {
+                if let Some(expiry) = self.project_handle(
+                    peer,
+                    &mut host,
+                    &d.plan,
+                    (id, interface, &mut mark),
+                    external,
+                    &mut current.labels,
+                ) {
+                    current.provider_expiry.include(expiry);
+                } else {
+                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
+                }
+            }
+        }
         let mut counters = Default::default();
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
