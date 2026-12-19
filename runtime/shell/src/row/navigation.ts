@@ -116,19 +116,20 @@ export const shellStyles = `
   }
   > main:not(.row-panel) {
     & :where(cf-iframe) { min-height:min(28rem, 65dvh) }
-    & > cf-theme > :where(cf-vstack, div:only-child):has(> cf-iframe),
-    & > cf-theme > cf-theme > :where(cf-vstack, div:only-child):has(> cf-iframe) {
+    & > cf-theme > :where(cf-vstack, div:only-child):not([data-cf-sized]):has(> cf-iframe),
+    & > cf-theme > cf-theme > :where(cf-vstack, div:only-child):not([data-cf-sized]):has(> cf-iframe) {
       flex:1 0 auto; display:flex; flex-direction:column; min-height:0
     }
     & > cf-theme > cf-iframe,
     & > cf-theme > cf-theme > cf-iframe,
-    & > cf-theme > :where(cf-vstack, div:only-child) > cf-iframe,
-    & > cf-theme > cf-theme > :where(cf-vstack, div:only-child) > cf-iframe {
+    & > cf-theme > :where(cf-vstack, div:only-child):not([data-cf-sized]) > cf-iframe,
+    & > cf-theme > cf-theme > :where(cf-vstack, div:only-child):not([data-cf-sized]) > cf-iframe {
       flex:1 0 0; min-height:max(min(28rem, 65dvh), calc(100dvh - 11rem))
     }
-    & :is([style^="height"], [style*=";height"], [style*="; height"], [style*="aspect-ratio"]) > cf-iframe {
-      flex:1 1 0; min-height:0
+    & [data-cf-sized]:has(> cf-iframe) {
+      display:flex; flex-direction:column; min-height:0
     }
+    & [data-cf-sized] > cf-iframe { flex:1 1 0; min-height:0 }
   }
   > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))) {
     & > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,

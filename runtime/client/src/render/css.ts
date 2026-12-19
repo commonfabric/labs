@@ -94,7 +94,7 @@ function styleProperty(name: string) {
 const custom = /^--[a-zA-Z0-9_-]+$/;
 const number = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
 const length =
-  /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|em|rem|ch|ex|v[wh]|vmin|vmax|dvh|dvw|pt)?$/i;
+  /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|em|rem|ch|ex|v[wh]|vmin|vmax|[sdl]v[wh]|[sdl]vmin|[sdl]vmax|pt)?$/i;
 const family = /^-?[a-z_][a-z0-9_-]*(?: +-?[a-z_][a-z0-9_-]*)*$/i;
 
 /** Accepts plain family names, optionally enclosed by matching quotes. */
@@ -214,6 +214,65 @@ function propertyName(name: string) {
   return name.startsWith("--") ? name : name.toLowerCase();
 }
 
+const definiteHeightLength =
+  /^(?:0|(?:\d+(?:\.\d+)?|\.\d+)(?:px|em|rem|ch|ex|cm|mm|in|pt|pc|v[wh]|vmin|vmax|[sdl]v[wh]|[sdl]vmin|[sdl]vmax))$/i;
+const heightKeywordOrPercent =
+  /^(?:auto|initial|unset|inherit|revert|revert-layer|min-content|max-content|fit-content|stretch|(?:\d+(?:\.\d+)?|\.\d+)%)$/i;
+const positiveAspectRatio =
+  /^(?:0*[1-9]\d*(?:\.\d+)?|0?\.\d*[1-9]\d*)(?: *\/ *(?:0*[1-9]\d*(?:\.\d+)?|0?\.\d*[1-9]\d*))?$/;
+
+function isCalcFactorLength(term: string): boolean {
+  const factors = term.trim().split(/\s*[*\/]\s*/);
+  let hasLength = false;
+  for (const raw of factors) {
+    const token = raw.replace(/^[(\s]+|[)\s]+$/g, "");
+    if (!token) return false;
+    if (definiteHeightLength.test(token) && token !== "0") {
+      if (hasLength) return false;
+      hasLength = true;
+    } else if (!number.test(token)) {
+      return false;
+    }
+  }
+  return hasLength;
+}
+
+function isExplicitHeight(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  if (!normalized || normalized.includes("%")) return false;
+  if (definiteHeightLength.test(normalized)) return true;
+  if (!normalized.startsWith("calc(") || !normalized.endsWith(")")) {
+    return false;
+  }
+  const body = normalized.slice(5, -1).trim();
+  if (!body) return false;
+  return body.split(/\s+[+-]\s+/).every(isCalcFactorLength);
+}
+
+function isKnownHeightValue(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  if (
+    isExplicitHeight(normalized) || heightKeywordOrPercent.test(normalized)
+  ) return true;
+  return normalized.startsWith("calc(") && normalized.endsWith(")") &&
+    normalized.includes("%");
+}
+
+function isExplicitAspectRatio(value: string): boolean {
+  return positiveAspectRatio.test(value.trim());
+}
+
+function isKnownAspectRatio(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  return isExplicitAspectRatio(normalized) ||
+    /^(?:auto|initial|unset|inherit|revert|revert-layer)$/.test(normalized);
+}
+
+function syncSized(element: DomElement, sized: boolean) {
+  if (sized) element.setAttribute("data-cf-sized", "");
+  else element.removeAttribute("data-cf-sized");
+}
+
 /** Checks all declarations before committing the style attribute atomically. */
 export function writeStyle(
   element: DomElement,
@@ -254,17 +313,46 @@ export function writeStyle(
         parts.every(({ key, text, colon }) => colon > 0 && allowed(key, text))
       ) {
         element.setAttribute("style", value);
+        const appliedHeight = element.style.getPropertyValue?.("height") ?? "";
+        const appliedAspect =
+          element.style.getPropertyValue?.("aspect-ratio") ?? "";
+        let height = appliedHeight;
+        let aspectRatio = appliedAspect;
+        if (!height && !aspectRatio) {
+          for (const { key, text } of parts) {
+            if (key === "height" && isKnownHeightValue(text)) height = text;
+            else if (key === "aspect-ratio" && isKnownAspectRatio(text)) {
+              aspectRatio = text;
+            }
+          }
+        }
+        syncSized(
+          element,
+          isExplicitHeight(height) || isExplicitAspectRatio(aspectRatio),
+        );
         return true;
       }
     }
     element.removeAttribute("style");
+    syncSized(element, false);
   } else {
     if (!styleProperty(property) && !custom.test(property)) return false;
-    if (typeof value === "string" && safeValue(property, value, defined)) {
+    const ok = typeof value === "string" && safeValue(property, value, defined);
+    if (ok) {
       element.style.setProperty(property, value);
-      return true;
+    } else {
+      element.style.removeProperty(property);
     }
-    element.style.removeProperty(property);
+    if (property === "height" || property === "aspect-ratio") {
+      const height = element.style.getPropertyValue?.("height") ?? "";
+      const aspectRatio = element.style.getPropertyValue?.("aspect-ratio") ??
+        "";
+      syncSized(
+        element,
+        isExplicitHeight(height) || isExplicitAspectRatio(aspectRatio),
+      );
+    }
+    if (ok) return true;
   }
   return value === undefined;
 }
