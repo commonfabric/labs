@@ -243,6 +243,8 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
                 if !next_continues {
                     chain = 0;
                 }
+                i = look;
+                continue;
             }
             i += 1;
             continue;

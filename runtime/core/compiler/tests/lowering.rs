@@ -6172,8 +6172,11 @@ fn guest_script_must_be_a_classic_browser_script() {
 
     let asi_statements = "globalThis.answer = 1\n".repeat(160);
     let asi_in_block = format!("function init() {{\n{asi_statements}}}\ninit()\n");
-    let asi_postfix_inc = format!("let x = 0\n{}", "x++\n".repeat(160));
-    let asi_prefix_inc = format!("let x = 0\n{}", "++x\n".repeat(160));
+    let asi_postfix_inc = format!("let x = 0\n{}", "x++\n".repeat(300));
+    let asi_prefix_inc = format!("let x = 0\n{}", "++x\n".repeat(300));
+    let asi_postfix_dec = format!("let x = 0\n{}", "x--\n".repeat(300));
+    let asi_prefix_dec = format!("let x = 0\n{}", "--x\n".repeat(300));
+    let many_blank_lines = format!("let x = 1{}let y = 2", "\n".repeat(20_000));
     for (_case, script) in [
         (
             "bundled classic iife",
@@ -6197,6 +6200,12 @@ fn guest_script_must_be_a_classic_browser_script() {
             asi_postfix_inc.as_str(),
         ),
         ("semicolon-free prefix increments", asi_prefix_inc.as_str()),
+        (
+            "semicolon-free postfix decrements",
+            asi_postfix_dec.as_str(),
+        ),
+        ("semicolon-free prefix decrements", asi_prefix_dec.as_str()),
+        ("long run of blank lines", many_blank_lines.as_str()),
         (
             "real guest-counter bundle",
             include_str!("../../../../patterns/examples/guest-counter/guest.js"),
