@@ -299,7 +299,7 @@ jobs:
       - name: 🧪 Run the harness console browser test
         if: *browser
         working-directory: runtime/harness-console
-        run: deno task browser-test
+        run: deno task console-browser-test
 
   inspection-and-scale:
     timeout-minutes: 60

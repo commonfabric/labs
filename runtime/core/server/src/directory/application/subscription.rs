@@ -248,14 +248,13 @@ impl Subscription {
                 .template
                 .is_some()
         {
-            if options.once
-                || options.projection.is_some()
+            if options.projection.is_some()
                 || !peer.verified.unrestricted()
                 || peer.session.acts_for
             {
                 return None;
             }
-            Some(super::bindings::Browser::new(request))
+            Some(super::bindings::Browser::new(request, options.once))
         } else {
             None
         };
@@ -280,6 +279,7 @@ impl Subscription {
             hash: plan.hash,
             destinations: Default::default(),
             presence: (browser.is_some()
+                && !options.once
                 && peer.presence.get().is_some()
                 && plan.branch.is_none()
                 && plan.plan.queries.values().any(|q| q.reads_presence()))

@@ -8,7 +8,7 @@
     "build": "deno run --allow-read --allow-run --allow-write=generated build.ts",
     "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",
     "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --allow-env --allow-read --allow-run --ignore='**/*.browser.test.ts'",
-    "browser-test": "deno run --allow-run --allow-env test/browser.ts test/console.browser.test.ts",
+    "console-browser-test": "deno run --allow-run --allow-env test/browser.ts test/console.browser.test.ts",
     "test-page": "deno test --shuffle=$(deno task -q test-seed) --no-check -A"
   }
 }

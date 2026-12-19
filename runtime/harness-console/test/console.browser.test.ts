@@ -68,7 +68,7 @@ function services() {
 async function harness(home: string, address: string) {
   const binary = Deno.env.get("CF_HARNESS_BINARY");
   if (!binary) {
-    throw new Error("Run deno task browser-test to build the harness.");
+    throw new Error("Run deno task console-browser-test to build the harness.");
   }
   const ceiling = {
     confidentiality: [[{ user: "did:key:ada" }]],
