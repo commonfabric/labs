@@ -180,6 +180,8 @@ pub struct Datum {
     // Put the discriminant niche first on Wasm so Option and Result
     // can copy the remaining fields together.
     nested_aliases: bool,
+    // Selection follows a reference when a later read supplies fresh evidence.
+    pub(super) selected: bool,
     pub value: Rc<Value>,
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
@@ -228,6 +230,7 @@ impl Datum {
             query_cursor: None,
             height,
             nested_aliases,
+            selected: false,
             alias: None,
         }
     }

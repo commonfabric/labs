@@ -108,10 +108,19 @@ impl FieldProvenance {
     }
 }
 
+impl Operation {
+    /// A structured exit can choose a value from different control paths.
+    pub fn merges_values(&self) -> bool {
+        matches!(
+            self,
+            Self::If { .. } | Self::Switch { .. } | Self::Loop { .. } | Self::Block { .. }
+        )
+    }
+}
+
 impl Block {
-    /// Traces the field written at `pc` to a parameter through fixed projections.
-    /// A branch or loop matters only when its result supplies the value or
-    /// selects a reference along the path. Callers charge for the prefix.
+    /// A fixed copy needs both the destination and the source to follow
+    /// unchanged projections from parameters (LABEL-108).
     pub fn copies_field(
         &self,
         pc: usize,
@@ -120,15 +129,35 @@ impl Block {
         provenance: &FieldProvenance,
     ) -> bool {
         use Operation::*;
-        let mut path = Vec::new();
-        let mut source = match self.instructions[pc].operation {
-            RowSet { value, .. } | FieldSet { value, .. } => value,
-            RowCreate { record, .. } => {
-                path.push(field.0);
-                record
+        match self.instructions[pc].operation {
+            RowSet {
+                row: reference,
+                value,
+                ..
             }
-            _ => return false,
-        };
+            | FieldSet { reference, value } => {
+                self.direct_source(pc, slots, provenance, reference, vec![])
+                    && self.direct_source(pc, slots, provenance, value, vec![])
+            }
+            RowCreate { record, .. } => {
+                self.direct_source(pc, slots, provenance, record, vec![field.0])
+            }
+            _ => false,
+        }
+    }
+
+    fn direct_source(
+        &self,
+        pc: usize,
+        slots: usize,
+        provenance: &FieldProvenance,
+        mut source: ValueId,
+        mut path: Vec<u32>,
+    ) -> bool {
+        use Operation::*;
+        if (source.0 as usize) < self.parameters.len() {
+            return true;
+        }
         let results = self.instructions[..pc]
             .iter()
             .rev()

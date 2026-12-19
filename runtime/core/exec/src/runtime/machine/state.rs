@@ -274,7 +274,12 @@ impl Machine<'_, '_, '_> {
             self.provenance
                 .read(key.relation, key.id, field, frame.slots.len());
         }
-        self.read_field(key, field, link)
+        let value = self.read_field(key, field, link)?;
+        if link.selected {
+            self.without_authorship(value)
+        } else {
+            Ok(value)
+        }
     }
 
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
@@ -829,25 +834,25 @@ impl Machine<'_, '_, '_> {
         key: &RowKey,
         field: FieldId,
         value: &mut Datum,
+        selected_destination: bool,
     ) -> Step<()> {
-        if self.environment.origin == EventOrigin::Session {
-            return Ok(());
-        }
         let relevant =
             !matches!(*value.value, Value::Undefined) && self.can_supply_author(value)?;
-        let copied = if relevant && self.in_entry_block(frame) {
-            let pc = frame.next - 1;
-            self.charge(pc as u64)?;
-            frame
-                .block
-                .copies_field(pc, field, frame.slots.len(), &self.provenance)
-        } else {
-            false
-        };
+        let copied =
+            if relevant && !selected_destination && !value.selected && self.in_entry_block(frame) {
+                let pc = frame.next - 1;
+                self.charge(pc as u64)?;
+                frame
+                    .block
+                    .copies_field(pc, field, frame.slots.len(), &self.provenance)
+            } else {
+                false
+            };
         self.provenance.write(key.relation, key.id, field, copied);
         if relevant && !copied {
             *value = self.without_authorship(value.clone())?;
         } else if copied
+            && self.environment.origin == EventOrigin::Engine
             && self.plan.relations[&key.relation].fields[&field]
                 .floor
                 .is_some_and(|id| self.plan.policies[&id].authorship.is_some())
@@ -1495,7 +1500,7 @@ impl Machine<'_, '_, '_> {
         if *value.value == Value::Undefined && !field_info.ty.optional {
             return Err(Failure::invalid_value());
         }
-        self.stage_input(frame, key, field, &mut value)?;
+        self.stage_input(frame, key, field, &mut value, link.selected)?;
         value.label = self.operation_label()?;
         if let Some(marker) = marker {
             self.add_evidence(&mut value, vec![marker])?;
@@ -1589,7 +1594,7 @@ impl Machine<'_, '_, '_> {
             Self::storable(&value)?;
             let marker = self.direct_author(frame, *field, &value, branched)?;
             if initial.is_some() && issuer != Some(*field) {
-                self.stage_input(frame, &key, *field, &mut value)?;
+                self.stage_input(frame, &key, *field, &mut value, false)?;
             }
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
             if let Some(marker) = marker {

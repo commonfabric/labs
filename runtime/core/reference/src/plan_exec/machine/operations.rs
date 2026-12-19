@@ -736,6 +736,9 @@ impl Machine<'_, '_, '_> {
                 let mut slot = frame.slot(*value)?;
                 let datum = self.datum(&slot)?;
                 slot.datum.label = self.with_branch(datum)?.label;
+                if !frame.path.is_empty() {
+                    slot.datum = self.without_authorship(slot.datum)?;
+                }
                 let mut locals = frame.locals.borrow_mut();
                 *locals
                     .get_mut(local.0 as usize)
@@ -843,7 +846,8 @@ impl Machine<'_, '_, '_> {
                 self.charge(datum.value.allocation_bytes() as u64)?;
                 self.allocate_value(&datum.value)?;
                 let datum = self.with_branch(datum)?;
-                let copy = Datum::new((*datum.value).clone(), datum.label);
+                let mut copy = Datum::new((*datum.value).clone(), datum.label);
+                copy.selected = datum.selected;
                 let mutable = matches!(
                     &*copy.value,
                     Value::Array(_) | Value::Map(_) | Value::Set(_)

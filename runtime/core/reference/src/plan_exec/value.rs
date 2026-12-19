@@ -152,6 +152,8 @@ pub struct Datum {
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
     nested_aliases: bool,
+    // Selection follows a reference when a later read supplies fresh evidence.
+    pub(super) selected: bool,
     pub(super) alias: Option<Weak<RefCell<LocalCollection>>>,
 }
 
@@ -201,6 +203,7 @@ impl Datum {
             query_cursor: None,
             height,
             nested_aliases,
+            selected: false,
             alias: None,
         }
     }

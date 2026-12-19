@@ -121,7 +121,12 @@ impl Machine<'_, '_, '_> {
             self.provenance
                 .read(key.relation, key.id, field, frame.slots.len());
         }
-        self.read_field(key, field, link)
+        let value = self.read_field(key, field, link)?;
+        if link.selected {
+            self.without_authorship(value)
+        } else {
+            Ok(value)
+        }
     }
 
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
@@ -395,21 +400,20 @@ impl Machine<'_, '_, '_> {
         key: &RowKey,
         field: FieldId,
         value: &mut Datum,
+        selected_destination: bool,
     ) -> Step<bool> {
-        if self.environment.origin == EventOrigin::Session {
-            return Ok(false);
-        }
         let relevant =
             !matches!(*value.value, Value::Undefined) && self.can_supply_author(value)?;
-        let copied = if relevant && self.in_entry_block(frame) {
-            let pc = frame.next - 1;
-            self.charge(pc as u64)?;
-            frame
-                .block
-                .copies_field(pc, field, frame.slots.len(), &self.provenance)
-        } else {
-            false
-        };
+        let copied =
+            if relevant && !selected_destination && !value.selected && self.in_entry_block(frame) {
+                let pc = frame.next - 1;
+                self.charge(pc as u64)?;
+                frame
+                    .block
+                    .copies_field(pc, field, frame.slots.len(), &self.provenance)
+            } else {
+                false
+            };
         self.provenance.write(key.relation, key.id, field, copied);
         if relevant && !copied {
             *value = self.without_authorship(value.clone())?;
@@ -861,11 +865,13 @@ impl Machine<'_, '_, '_> {
         };
         let previous = self.labels.resolve(previous)?.integrity();
         let replacement = self.labels.resolve(replacement)?.integrity();
-        // Authorship belongs to the previous value. Only a declared floor
-        // can require the replacement to carry it (LABEL-108).
+        // Authorship and transformations belong to the previous value.
+        // A declared floor can require evidence for its replacement.
         Ok(previous.iter().all(|atom| {
-            matches!(atom, IntegrityAtom::AuthoredBy { .. })
-                || replacement.binary_search(atom).is_ok()
+            matches!(
+                atom,
+                IntegrityAtom::AuthoredBy { .. } | IntegrityAtom::TransformedBy(_)
+            ) || replacement.binary_search(atom).is_ok()
         }))
     }
 
@@ -906,7 +912,7 @@ impl Machine<'_, '_, '_> {
             return Err(RunFault::InvalidValue.into());
         }
         let attempted = self.operation_label()?;
-        let copied = self.stage_input(frame, key, field, &mut value)?;
+        let copied = self.stage_input(frame, key, field, &mut value, link.selected)?;
         value.label = self.attest(key, field, &value, attempted, false, copied)?;
         row.fields.insert(field, value.clone());
         self.stage(
@@ -976,7 +982,7 @@ impl Machine<'_, '_, '_> {
             let attempted = self.labels.join_ids(&existence, &value.label)?;
             let copied = initial.is_some()
                 && owner != Some(*field)
-                && self.stage_input(frame, &key, *field, &mut value)?;
+                && self.stage_input(frame, &key, *field, &mut value, false)?;
             value.label = self.attest(&key, *field, &value, attempted, true, copied)?;
             values.insert(*field, value);
         }

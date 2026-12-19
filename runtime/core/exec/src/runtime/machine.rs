@@ -156,8 +156,10 @@ impl Slot {
     }
 
     fn alias(datum: Datum, cell: Rc<RefCell<LocalCollection>>) -> Self {
+        let mut handle = Datum::new(Value::Undefined, datum.label);
+        handle.selected = datum.selected;
         Self {
-            datum: Datum::new(Value::Undefined, datum.label),
+            datum: handle,
             mutable: Some(cell),
             scan_item: false,
         }
@@ -556,6 +558,10 @@ impl<'p> Machine<'p, '_, '_> {
             datum.replace_data(current);
             datum.alias = Some(Rc::downgrade(cell));
             datum.label = Self::join(self.labels, &datum.label, &current.label)?;
+            if datum.selected {
+                datum.selected = false;
+                datum = self.without_authorship(datum)?;
+            }
         }
         self.operand(&datum.label)?;
         Ok(datum)
@@ -586,7 +592,12 @@ impl<'p> Machine<'p, '_, '_> {
 
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         let value = self.arg(frame, id)?;
-        self.freeze(value, 0)
+        let snapshot = self.freeze(value, 0)?;
+        if frame.path.is_empty() {
+            Ok(snapshot)
+        } else {
+            self.without_authorship(snapshot)
+        }
     }
 
     fn frozen_args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
@@ -724,14 +735,20 @@ impl<'p> Machine<'p, '_, '_> {
         self.map_children(value, |vm, child| vm.freeze(child, depth + 1))
     }
 
-    /// A selected container exposes each of its components independently.
-    /// The storage walk has already checked depth and resolved aliases.
+    /// A selected container exposes each component independently. Keep
+    /// aliases live so subsequent mutations are visible through the selection.
     fn without_authorship(&mut self, mut value: Datum) -> Step<Datum> {
         value.label = self.labels.without_authorship(&value.label)?;
-        if value.children().next().is_none() {
-            return Ok(value);
+        if !value.selected && value.children().next().is_some() {
+            if value.value.exceeds_depth() {
+                return Err(Failure::value_depth());
+            }
+            let alias = value.alias.take();
+            value = self.map_children(value, Self::without_authorship)?;
+            value.alias = alias;
         }
-        self.map_children(value, Self::without_authorship)
+        value.selected = true;
+        Ok(value)
     }
 
     fn map_children(
@@ -1008,6 +1025,12 @@ impl<'p> Machine<'p, '_, '_> {
                     }
                     Exit::Return { value } | Exit::Yield { value } => {
                         let mut args = self.branch_arguments(top, value.as_slice())?;
+                        if matches!(exit, Exit::Return { .. })
+                            && !top.path.is_empty()
+                            && let Some(slot) = args.first_mut()
+                        {
+                            slot.datum = self.without_authorship(slot.datum.clone())?;
+                        }
                         (
                             if matches!(exit, Exit::Return { .. }) {
                                 0
@@ -1040,12 +1063,21 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
+    /// Strip selection-dependent evidence before any consumer can use the
+    /// result. A mutable slot holds a handle until its contents are read.
     fn publish(&mut self, frame: &mut Frame<'_>, output: Option<Slot>) -> Step<()> {
-        if frame.block.instructions[frame.next - 1].result.is_some() {
-            frame.slots.push(match output {
+        let instruction = &frame.block.instructions[frame.next - 1];
+        if instruction.result.is_some() {
+            let mut slot = match output {
                 Some(slot) => slot,
                 None => self.result(Value::Undefined, false)?,
-            });
+            };
+            if instruction.operation.merges_values()
+                || (!frame.path.is_empty() && slot.mutable.is_none())
+            {
+                slot.datum = self.without_authorship(slot.datum)?;
+            }
+            frame.slots.push(slot);
         }
         Ok(())
     }

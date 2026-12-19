@@ -694,6 +694,93 @@ enum Source {
     SelectedRecord,
     LoopResult,
     SelectedRow,
+    SelectedDestination,
+    ConditionalWrite,
+    Forward(Projection),
+    MixedOverwrite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Projection {
+    Direct,
+    LoopRecord,
+    SelectedRow,
+    SelectedRecord,
+    SelectedField,
+    SelectedFieldDestination,
+}
+
+impl Source {
+    fn field_references(self) -> bool {
+        matches!(
+            self,
+            Self::Forward(Projection::SelectedField | Projection::SelectedFieldDestination)
+        )
+    }
+}
+
+const INTERFACE: InterfaceId = InterfaceId(1);
+const RECEIVE: VerbId = VerbId(1);
+const ALICE: PolicyId = PolicyId(1);
+
+fn message_type(plan: &mut ExecutablePlan) -> TypeId {
+    let string = plan_type(plan, TypeDef::String);
+    let boolean = plan_type(plan, TypeDef::Bool);
+    plan_type(
+        plan,
+        TypeDef::Row {
+            fields: [(KEY, field(string)), (COUNT, field(boolean))].into(),
+        },
+    )
+}
+
+fn receive_contract(message: TypeId) -> MinimumInterface {
+    MinimumInterface {
+        inputs: Default::default(),
+        outputs: Default::default(),
+        queries: Default::default(),
+        verbs: [(
+            RECEIVE,
+            ContractVerb {
+                name: ExportName {
+                    current: "receive".into(),
+                    former: Default::default(),
+                },
+                argument_row_type: message,
+                result: UNIT,
+                caller_requirements: None,
+            },
+        )]
+        .into(),
+        allow_skip: false,
+    }
+}
+
+fn receiver_plan() -> ExecutablePlan {
+    let mut plan = attested_plan();
+    let message = message_type(&mut plan);
+    let edit = plan.handlers[&EDIT].function.0 as usize;
+    let parameters = vec![message, plan.functions[edit].body.parameters[1]];
+    plan.functions[edit].signature = plan_type(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: parameters.clone(),
+            result: UNIT,
+        },
+    );
+    plan.functions[edit].body.parameters = parameters;
+    let handler = plan.handlers.get_mut(&EDIT).unwrap();
+    handler.argument_row_type = message;
+    handler.exported_verb = Some(RECEIVE);
+    let contract = receive_contract(message);
+    let mut verb = plan.interface.verbs[&VerbId(0)].clone();
+    verb.name = contract.verbs[&RECEIVE].name.clone();
+    verb.argument_row_type = message;
+    verb.handler = EDIT;
+    verb.effects = handler.effects.clone();
+    plan.interface.verbs.insert(RECEIVE, verb);
+    plan.interface.provides.insert(INTERFACE, contract);
+    plan
 }
 
 const TMP: FieldId = FieldId(2);
@@ -732,8 +819,62 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
         .unwrap()
         .fields
         .insert(TMP, tmp);
-    let reference = plan.functions[edit].body.parameters[1];
-    let parameters = vec![event, reference, reference];
+    let reference = if source.field_references() {
+        plan_type(
+            &mut plan,
+            TypeDef::Reference {
+                kind: RefKind::Writable {
+                    row_type: row,
+                    field: TMP,
+                },
+            },
+        )
+    } else {
+        plan.functions[edit].body.parameters[1]
+    };
+    let mut parameters = vec![event, reference, reference];
+    if matches!(source, Source::Forward(_)) {
+        let member = plan_type(
+            &mut plan,
+            TypeDef::Reference {
+                kind: RefKind::Instance {
+                    interface: INTERFACE,
+                },
+            },
+        );
+        parameters.push(member);
+        plan.inputs.insert(
+            InputId(2),
+            InputDef {
+                ty: member,
+                kind: InputKind::Reference {
+                    reads: Default::default(),
+                    writes: Default::default(),
+                },
+                ..plan.inputs[&InputId(0)].clone()
+            },
+        );
+        plan.handlers
+            .get_mut(&EDIT)
+            .unwrap()
+            .state
+            .insert(ParameterId(3), InputId(2));
+        let mut policy = plan.policies[&POLICY].clone();
+        let mut atom = policy.authorship.take().unwrap();
+        atom.parameters = vec![AtomParameter::Principal {
+            value: "alice".into(),
+        }];
+        policy.integrity = IntegrityExpr::Atom { atom };
+        policy.authorized_writers = None;
+        plan.policies.insert(ALICE, policy);
+        plan.functions[edit]
+            .effects
+            .sends
+            .insert(EventTarget::Member {
+                interface: INTERFACE,
+                verb: RECEIVE,
+            });
+    }
     let signature = plan_type(
         &mut plan,
         TypeDef::Signature {
@@ -750,11 +891,11 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
             },
         )
     };
-    let set = |field, value| {
+    let set = |row, field, value| {
         instruction(
             None,
             Operation::RowSet {
-                row: ValueId(1),
+                row: ValueId(row),
                 field,
                 value: ValueId(value),
             },
@@ -777,18 +918,199 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
         instruction(
             Some(ty),
             Operation::If {
-                condition: ValueId(3),
+                condition: ValueId(parameters.len() as u32),
                 yes: arm(left),
                 no: arm(right),
             },
         )
     };
+    let text = |record| {
+        instruction(
+            Some(string),
+            Operation::RecordGet {
+                record: ValueId(record),
+                field: KEY.0,
+            },
+        )
+    };
+    let loop_result = |ty, input| {
+        instruction(
+            Some(ty),
+            Operation::Loop {
+                initial: vec![ValueId(input)],
+                body: Box::new(Block {
+                    parameters: vec![ty],
+                    result: Some(ty),
+                    instructions: vec![],
+                    exit: Exit::Yield {
+                        value: Some(ValueId(0)),
+                    },
+                }),
+            },
+        )
+    };
     let mut instructions = match source {
+        Source::SelectedDestination => vec![
+            get(boolean, 0, FLAG),
+            get(nested, 0, A),
+            get(nested, 0, B),
+            select(reference, 1, 2),
+            set(6, TMP, 4),
+            select(reference, 2, 1),
+            set(7, TMP, 5),
+            get(nested, 1, TMP),
+            text(8),
+            set(1, KEY, 9),
+        ],
+        Source::ConditionalWrite => {
+            let arm = |instructions| {
+                Box::new(Arm {
+                    arguments: vec![ValueId(1), ValueId(0)],
+                    body: Block {
+                        parameters: vec![reference, event],
+                        result: None,
+                        instructions,
+                        exit: Exit::Yield { value: None },
+                    },
+                })
+            };
+            vec![
+                get(boolean, 0, FLAG),
+                instruction(
+                    None,
+                    Operation::If {
+                        condition: ValueId(3),
+                        yes: arm(vec![get(nested, 1, A), set(0, TMP, 2)]),
+                        no: arm(vec![]),
+                    },
+                ),
+                get(nested, 1, TMP),
+                text(4),
+                set(1, KEY, 5),
+            ]
+        }
+        Source::Forward(projection) => {
+            let message = message_type(&mut plan);
+            plan.interface
+                .requires
+                .insert(INTERFACE, receive_contract(message));
+            let mut body = vec![get(boolean, 0, FLAG), get(nested, 0, A), get(nested, 0, B)];
+            match projection {
+                Projection::LoopRecord => {
+                    body.extend([set(1, TMP, 5), get(nested, 1, TMP), loop_result(nested, 7)])
+                }
+                Projection::SelectedRecord => body.extend([
+                    select(nested, 5, 6),
+                    instruction(Some(nested), Operation::Copy { value: ValueId(7) }),
+                ]),
+                Projection::SelectedField | Projection::SelectedFieldDestination => {
+                    let (destination, source) = if projection == Projection::SelectedField {
+                        (1, 7)
+                    } else {
+                        (7, 1)
+                    };
+                    body.extend([
+                        select(reference, 1, 2),
+                        instruction(
+                            None,
+                            Operation::FieldSet {
+                                reference: ValueId(destination),
+                                value: ValueId(5),
+                            },
+                        ),
+                        instruction(
+                            None,
+                            Operation::FieldSet {
+                                reference: ValueId(2),
+                                value: ValueId(6),
+                            },
+                        ),
+                        instruction(
+                            Some(nested),
+                            Operation::FieldGet {
+                                reference: ValueId(source),
+                            },
+                        ),
+                    ]);
+                }
+                Projection::Direct | Projection::SelectedRow => body.extend([
+                    set(1, TMP, 5),
+                    set(2, TMP, 6),
+                    select(reference, 1, 2),
+                    get(
+                        nested,
+                        if projection == Projection::SelectedRow {
+                            7
+                        } else {
+                            1
+                        },
+                        TMP,
+                    ),
+                ]),
+            }
+            body.extend([
+                text(8),
+                instruction(
+                    Some(boolean),
+                    Operation::LabelMeets {
+                        value: ValueId(9),
+                        requirement: ALICE,
+                    },
+                ),
+                instruction(
+                    Some(message),
+                    Operation::RecordNew {
+                        fields: vec![
+                            RecordEntry {
+                                field: KEY.0,
+                                value: ValueId(9),
+                            },
+                            RecordEntry {
+                                field: COUNT.0,
+                                value: ValueId(10),
+                            },
+                        ],
+                    },
+                ),
+                instruction(
+                    None,
+                    Operation::SendMember {
+                        member: ValueId(3),
+                        interface: INTERFACE,
+                        verb: RECEIVE,
+                        event: ValueId(11),
+                    },
+                ),
+            ]);
+            body
+        }
+        Source::MixedOverwrite => {
+            let column = plan
+                .relations
+                .get_mut(&RECORDS)
+                .unwrap()
+                .fields
+                .get_mut(&KEY)
+                .unwrap();
+            column.floor = None;
+            column.write_ceiling = None;
+            let constant = plan_constant(
+                &mut plan,
+                string,
+                Literal::String {
+                    value: "replacement".into(),
+                },
+            );
+            vec![
+                instruction(Some(string), Operation::Constant { constant }),
+                set(1, KEY, 3),
+            ]
+        }
         Source::SelectedRow => vec![
             get(boolean, 0, FLAG),
             select(reference, 1, 2),
             get(string, 4, KEY),
-            set(KEY, 5),
+            set(1, KEY, 5),
         ],
         Source::Record => vec![get(nested, 0, A)],
         Source::SelectedRecord => vec![
@@ -797,65 +1119,62 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
             get(nested, 0, B),
             select(nested, 4, 5),
         ],
-        Source::LoopResult => vec![
-            get(nested, 0, B),
-            instruction(
-                Some(nested),
-                Operation::Loop {
-                    initial: vec![ValueId(3)],
-                    body: Box::new(Block {
-                        parameters: vec![nested],
-                        result: Some(nested),
-                        instructions: vec![],
-                        exit: Exit::Yield {
-                            value: Some(ValueId(0)),
-                        },
-                    }),
-                },
-            ),
-        ],
+        Source::LoopResult => vec![get(nested, 0, B), loop_result(nested, 3)],
     };
-    if !matches!(source, Source::SelectedRow) {
+    if matches!(
+        source,
+        Source::Record | Source::SelectedRecord | Source::LoopResult
+    ) {
         let record = (parameters.len() + instructions.len() - 1) as u32;
         instructions.extend([
-            set(TMP, record),
+            set(1, TMP, record),
             get(nested, 1, TMP),
-            instruction(
-                Some(string),
-                Operation::RecordGet {
-                    record: ValueId(record + 1),
-                    field: KEY.0,
-                },
-            ),
-            set(KEY, record + 2),
+            text(record + 1),
+            set(1, KEY, record + 2),
         ]);
     }
     let function = &mut plan.functions[edit];
     function.signature = signature;
     function.body.parameters = parameters;
     function.body.instructions = instructions;
+    let fields = if source.field_references() {
+        BTreeSet::from([TMP])
+    } else {
+        [KEY, TMP].into()
+    };
     function
         .effects
         .writes_through_parameters
-        .insert(ParameterId(1), [KEY, TMP].into());
+        .insert(ParameterId(1), fields.clone());
+    if matches!(source, Source::SelectedDestination | Source::Forward(_)) {
+        function
+            .effects
+            .writes_through_parameters
+            .insert(ParameterId(2), [TMP].into());
+    }
+    let handler = plan.handlers.get_mut(&EDIT).unwrap();
+    handler.argument_row_type = event;
     for i in [1, 2] {
         function
             .effects
             .reads
             .through_parameters
-            .insert(ParameterId(i), [KEY, TMP].into());
+            .insert(ParameterId(i), fields.clone());
+        let input = InputId(i + 2);
+        handler.state.insert(ParameterId(i), input);
+        plan.inputs.insert(
+            input,
+            InputDef {
+                ty: reference,
+                kind: InputKind::Reference {
+                    reads: fields.clone(),
+                    writes: fields.clone(),
+                },
+                ..plan.inputs[&InputId(0)].clone()
+            },
+        );
     }
-    let handler = plan.handlers.get_mut(&EDIT).unwrap();
-    handler.argument_row_type = event;
     handler.effects = function.effects.clone();
-    handler.state.insert(ParameterId(2), InputId(1));
-    let input = plan.inputs.get_mut(&InputId(0)).unwrap();
-    input.kind = InputKind::Reference {
-        reads: [KEY, TMP].into(),
-        writes: [KEY, TMP, COUNT].into(),
-    };
-    let second = input.clone();
-    plan.inputs.insert(InputId(1), second);
 
     plan
 }
@@ -866,16 +1185,37 @@ fn check_intermediate(source: Source) {
     let mut labels = LabelDictionary::new();
     let policy = BrowserPolicy {
         bindings: [(POLICY, 0)].into(),
+        floors: [(
+            ALICE,
+            vec![IntegrityPattern::AuthoredBy {
+                sender: Some("alice".into()),
+                message_id: None,
+            }],
+        )]
+        .into(),
         ..Default::default()
     };
     let mut world = materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
     let public = labels.public();
     let mut args = Vec::new();
-    let mut fields = BTreeMap::from([(FLAG.0, Datum::new(Value::Bool(false), public.clone()))]);
-    for (id, name) in [(A, "first"), (B, "second")] {
+    let flag = matches!(source, Source::ConditionalWrite | Source::Forward(_));
+    let mut fields = BTreeMap::from([(FLAG.0, Datum::new(Value::Bool(flag), public.clone()))]);
+    for (id, name) in [(A, "alice"), (B, "second")] {
+        let mut integrity = vec![author(name)];
+        if matches!(source, Source::MixedOverwrite) {
+            let stamp = labels
+                .stamp(
+                    &public,
+                    &[],
+                    &commonfabric_core_kernel::Operation::CustodySeal,
+                )
+                .unwrap();
+            integrity.extend_from_slice(labels.resolve(&stamp).unwrap().integrity());
+            assert!(matches!(integrity[1], IntegrityAtom::TransformedBy(_)));
+        }
         let label = labels
             .intern(Label {
-                integrity: vec![author(name)],
+                integrity,
                 ..Default::default()
             })
             .unwrap();
@@ -904,6 +1244,36 @@ fn check_intermediate(source: Source) {
         ));
     }
     args.insert(0, Datum::new(Value::Record(fields), public.clone()));
+    let target = args[1].clone();
+    if source.field_references() {
+        for arg in &mut args[1..] {
+            let Value::Reference(Reference::Row(row)) = &*arg.value else {
+                unreachable!()
+            };
+            *arg = Datum::new(
+                Value::Reference(Reference::Field {
+                    row: row.clone(),
+                    field: TMP,
+                    writable: true,
+                }),
+                public.clone(),
+            );
+        }
+    }
+    let instance = commonfabric_core_ir::identity::Id::from_bytes([3; 32]);
+    if matches!(source, Source::Forward(_)) {
+        args.push(Datum::new(
+            Value::Reference(Reference::Handle(instance)),
+            public.clone(),
+        ));
+        world.destinations.insert(
+            Destination::Member(INTERFACE, RECEIVE),
+            WritePolicy {
+                ceiling: public.clone(),
+                integrity: None,
+            },
+        );
+    }
     let viewer = session(&labels, "requester", 0);
     let identity = SpaceIdentity::new(&[1; 32]);
     let (bindings, authority) = (Default::default(), Default::default());
@@ -924,6 +1294,13 @@ fn check_intermediate(source: Source) {
             },
         );
     }
+    oracle.destinations.insert(
+        oracle::Destination::Member(INTERFACE, RECEIVE),
+        oracle::WritePolicy {
+            ceiling: public.clone(),
+            integrity: None,
+        },
+    );
     let inputs = args
         .iter()
         .map(|arg| match &*arg.value {
@@ -932,6 +1309,25 @@ fn check_intermediate(source: Source) {
                     relation: key.relation,
                     id: key.id,
                 })),
+                public.clone(),
+            ),
+            Value::Reference(Reference::Field {
+                row,
+                field,
+                writable,
+            }) => oracle::Datum::new(
+                oracle::Value::Reference(oracle::Reference::Field {
+                    row: oracle::RowKey {
+                        relation: row.relation,
+                        id: row.id,
+                    },
+                    field: *field,
+                    writable: *writable,
+                }),
+                public.clone(),
+            ),
+            Value::Reference(Reference::Handle(id)) => oracle::Datum::new(
+                oracle::Value::Reference(oracle::Reference::Handle(*id)),
                 public.clone(),
             ),
             _ => oracle_value(arg),
@@ -960,6 +1356,12 @@ fn check_intermediate(source: Source) {
         .unwrap();
     assert_eq!(edits.len(), run.changes.len());
     for (edit, reference) in edits.iter().zip(&run.changes) {
+        if let (Change::SendMember(_, _, _, event), oracle::Change::SendMember(_, _, _, other)) =
+            (&edit.change, &reference.change)
+        {
+            assert_eq!(&oracle_value(event), other);
+            continue;
+        }
         let (Change::Set(_, field, value), oracle::Change::Set(_, other_field, other)) =
             (&edit.change, &reference.change)
         else {
@@ -968,8 +1370,53 @@ fn check_intermediate(source: Source) {
         assert_eq!(field, other_field);
         assert_eq!(&oracle_value(value), other);
     }
+    if let Source::Forward(projection) = source {
+        let selected = projection != Projection::Direct;
+        let receiver_plan = receiver_plan();
+        let provider = verify_plan(&receiver_plan).unwrap();
+        let binding = commonfabric_core_exec::members::Member {
+            instance,
+            plan: provider.hash(),
+        };
+        let (handler, event) = binding
+            .resolve_send(&verified, &provider, edits.last().unwrap(), &mut labels)
+            .unwrap();
+        assert_eq!(handler, EDIT);
+        let Value::Record(fields) = &*event.value else {
+            panic!("expected message")
+        };
+        assert_eq!(
+            *fields[&COUNT.0].value,
+            Value::Bool(!selected),
+            "LabelMeets for {projection:?}"
+        );
+        let expected = if selected {
+            vec![]
+        } else {
+            vec![author("alice")]
+        };
+        assert_eq!(
+            labels.resolve(&fields[&KEY.0].label).unwrap().integrity(),
+            expected,
+            "delivered text for {projection:?}"
+        );
+        let mut receiver =
+            Evaluator::new(&provider, &world, &viewer, &identity, &bindings, &authority);
+        receiver.origin = EventOrigin::Engine;
+        let received = receiver
+            .handler(handler, vec![event, target], 2, &mut labels, 65536)
+            .unwrap();
+        let Change::Set(_, KEY, out) = &received[0].change else {
+            panic!("expected text")
+        };
+        assert_eq!(*out.value, Value::Text("alice".into()));
+        assert_eq!(labels.resolve(&out.label).unwrap().integrity(), expected);
+        return;
+    }
     let (text, expected) = match source {
-        Source::Record => ("first", vec![author("first")]),
+        Source::ConditionalWrite => ("alice", vec![]),
+        Source::MixedOverwrite => ("replacement", vec![]),
+        Source::Record => ("alice", vec![author("alice")]),
         _ => ("second", vec![]),
     };
     let Change::Set(_, KEY, out) = &edits.last().unwrap().change else {
@@ -977,8 +1424,8 @@ fn check_intermediate(source: Source) {
     };
     assert_eq!(*out.value, Value::Text(text.into()));
     assert_eq!(labels.resolve(&out.label).unwrap().integrity(), expected);
-    if !matches!(source, Source::SelectedRow) {
-        let Change::Set(_, TMP, tmp) = &edits[0].change else {
+    for edit in &edits[..edits.len() - 1] {
+        let Change::Set(_, TMP, tmp) = &edit.change else {
             panic!("expected intermediate record")
         };
         let Value::Record(fields) = &*tmp.value else {
@@ -989,6 +1436,35 @@ fn check_intermediate(source: Source) {
             expected
         );
     }
+}
+
+#[test]
+fn a_selected_destination_drops_nested_authorship_on_both_writes() {
+    check_intermediate(Source::SelectedDestination);
+}
+
+#[test]
+fn a_conditional_write_drops_nested_authorship() {
+    check_intermediate(Source::ConditionalWrite);
+}
+
+#[test]
+fn only_direct_projections_supply_authorship_to_label_meets_and_member_handlers() {
+    for projection in [
+        Projection::Direct,
+        Projection::LoopRecord,
+        Projection::SelectedRow,
+        Projection::SelectedRecord,
+        Projection::SelectedField,
+        Projection::SelectedFieldDestination,
+    ] {
+        check_intermediate(Source::Forward(projection));
+    }
+}
+
+#[test]
+fn a_literal_can_replace_authorship_and_transformation_evidence_without_a_floor() {
+    check_intermediate(Source::MixedOverwrite);
 }
 
 #[test]
