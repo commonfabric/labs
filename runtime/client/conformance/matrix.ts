@@ -23,6 +23,8 @@ import {
 } from "../src/identity/mod.ts";
 import {
   type Bytes,
+  coseSign1,
+  coseToBeSigned,
   decodeControl,
   decodeDescription,
   decodeResolution,
@@ -666,7 +668,9 @@ export const List=pattern((s:PatternState<State>)=>({add:append(s),items:s.items
         genesis: {
           ...genesis,
           spaceKey: signer.publicKey.toHex(),
-          signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
+          signature: coseSign1(
+            signer.sign(coseToBeSigned(genesisSigningBytes(genesis))),
+          ).toHex(),
         },
       }));
       const reply = decodeSpaceMessage(await receive(owner));

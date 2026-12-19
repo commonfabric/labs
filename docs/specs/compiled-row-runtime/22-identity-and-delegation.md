@@ -39,8 +39,8 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   statement, an upgrade record, a succession statement, an endorsement of
   a plan and its revocation, the evidence of a reviewed space verb, and the
   evidence of a gesture each carry their statement as the payload. The
-  evidence of a reviewed installation leaves the payload out, as `open`
-  does. The signature covers the `Sig_structure` of the header and the
+  evidence of a reviewed installation and the genesis of a space leave the
+  payload out, as `open` does. The signature covers the `Sig_structure` of the header and the
   payload with no external data. The signer's key is never inside the
   `COSE_Sign1`. Where the record supplies it, the key follows as a byte
   string of its own, and no byte string holds a key followed by its

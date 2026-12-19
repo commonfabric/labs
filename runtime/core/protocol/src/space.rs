@@ -27,7 +27,9 @@ pub struct Genesis {
     /// The space's public key, which `space_id` is the digest of. The
     /// signature does not cover it.
     pub space_key: Vec<u8>,
-    /// The signature alone, made with that key.
+    /// A `COSE_Sign1` that [`crate::cose::sign1`] wrote, whose signature
+    /// that key made. Its payload is detached: it is
+    /// [`Genesis::signing_bytes`].
     pub signature: Vec<u8>,
 }
 
@@ -52,7 +54,8 @@ impl Genesis {
         &mut self,
         key: &commonfabric_core_identity::SigningKey,
     ) -> Result<(), commonfabric_core_identity::IdentityError> {
-        self.signature = key.try_sign(&self.signing_bytes())?.to_vec();
+        let signature = key.try_sign(&crate::cose::to_be_signed(&self.signing_bytes()))?;
+        self.signature = crate::cose::sign1(&signature);
         self.space_key = key.public_key().to_vec();
         Ok(())
     }
@@ -70,10 +73,12 @@ impl Genesis {
             .as_slice()
             .try_into()
             .map_err(|_| IdentityError::InvalidLength)?;
+        let signature =
+            crate::cose::read_sign1(&self.signature).ok_or(IdentityError::InvalidSignature)?;
         let signer = commonfabric_core_identity::verify_signature(
             &key,
-            &self.signing_bytes(),
-            &self.signature,
+            &crate::cose::to_be_signed(&self.signing_bytes()),
+            signature,
         )?;
         if signer.digest() != self.space_id {
             return Err(IdentityError::KeyMismatch);
@@ -141,7 +146,7 @@ impl Create {
     pub fn encode(&self) -> Option<Vec<u8>> {
         let g = &self.genesis;
         if self.request_id == 0
-            || g.signature.len() != SIGNATURE_BYTES
+            || crate::cose::read_sign1(&g.signature).is_none()
             || g.space_key.len() != PUBLIC_KEY_BYTES
         {
             return None;
@@ -162,7 +167,7 @@ impl Create {
             return None;
         };
         let [id, space, owner, root, time, signature, key] = r.fields().ok()?;
-        if signature.len() != SIGNATURE_BYTES || key.len() != PUBLIC_KEY_BYTES {
+        if crate::cose::read_sign1(signature).is_none() || key.len() != PUBLIC_KEY_BYTES {
             return None;
         }
         Some(Self {

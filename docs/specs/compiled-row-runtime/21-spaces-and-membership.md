@@ -50,7 +50,7 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   | Root | The lineage of the pattern whose instance the space opens to, or none |
   | Created | The time the client made the statement |
   | Space key | The public key that names the space: the space's identifier is derived from it. The signature does not cover it |
-  | Signature | By that key, alone, over the purpose `cf-space-genesis/v2` and the parts above the key |
+  | Signature | A `COSE_Sign1` with a detached payload, as the proof of an `open` is ([CONN-8](17-connection-and-compatibility.md#opening-a-session)). The payload is the purpose `cf-space-genesis/v2` and the parts above the key, and that key signs it |
 
   In a home space the first owner is the person the space is named for.
   The root is fixed for the life of the space. The plan that runs for it

@@ -76,7 +76,8 @@ async fn t_space_1_signed_creation_is_serialized_and_survives_restart() {
     let me = subscribe(&mut a, (id(10), space_instance), 1).await;
     assert!(me.rows.windows(5).any(|w| w == [7, 3, 0, 0, 0]));
     let mut wrong = genesis(11, 1, 8);
-    wrong.genesis.signature[8] ^= 1;
+    // The last byte of the signature, which ends the `COSE_Sign1`.
+    *wrong.genesis.signature.last_mut().unwrap() ^= 1;
     let mut other = server.connect(2).await;
     let no_role = exchange(&mut other, g.encode().unwrap()).await;
     let mut retry = server.connect(1).await;

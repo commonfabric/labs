@@ -10,7 +10,7 @@ import {
   type Session,
 } from "./binary.ts";
 import { queryFields, readQueryFields } from "./codec.ts";
-import { coseRecord } from "./cose.ts";
+import { coseRecord, readCoseSign1 } from "./cose.ts";
 import { readValue, type ResultValue, writeValue } from "./outcome.ts";
 import { writeHash } from "./source.ts";
 
@@ -27,7 +27,11 @@ export type Genesis = {
    */
   readonly spaceKey: string;
 
-  /** The signature alone, made with that key, in lowercase hex. */
+  /**
+   * A `COSE_Sign1` that `coseSign1()` wrote, whose signature that key made,
+   * in lowercase hex. Its payload is detached: it is what
+   * `genesisSigningBytes()` returns.
+   */
   readonly signature: string;
 };
 
@@ -113,6 +117,20 @@ function verb(id: number): ReviewedVerb {
   throw new TypeError("Expected a reviewed verb");
 }
 
+/**
+ * Returns `bytes` where they are the `COSE_Sign1` of a genesis.
+ *
+ * @throws {TypeError} For any other bytes.
+ */
+function genesisSignature(bytes: Bytes) {
+  try {
+    readCoseSign1(bytes);
+  } catch {
+    throw new TypeError("Invalid genesis signature");
+  }
+  return bytes;
+}
+
 /** Covers exactly the genesis facts, including the presence of a root. */
 export function genesisSigningBytes(
   g: Omit<Genesis, "signature" | "spaceKey">,
@@ -193,12 +211,11 @@ export function encodeSpaceMessage(m: SpaceRequest | SpaceReply): Bytes {
   switch (m.kind) {
     case "create": {
       const g = m.genesis;
-      if (
-        g.signature.length !== signatureLength * 2 ||
-        !/^[0-9a-f]+$/.test(g.signature)
-      ) {
+      if (!/^[0-9a-f]*$/.test(g.signature)) {
         throw new TypeError("Invalid genesis signature");
       }
+      const signature = Uint8Array.fromHex(g.signature);
+      genesisSignature(signature);
       if (
         g.spaceKey.length !== keyLength * 2 || !/^[0-9a-f]+$/.test(g.spaceKey)
       ) {
@@ -209,7 +226,7 @@ export function encodeSpaceMessage(m: SpaceRequest | SpaceReply): Bytes {
         hash(g.firstOwner),
         g.root === undefined ? new Uint8Array() : hash(g.root),
         field((v) => v.u64(g.createdAtMs)),
-        Uint8Array.fromHex(g.signature),
+        signature,
         Uint8Array.fromHex(g.spaceKey),
       ]);
     }
@@ -308,7 +325,7 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
         ...(fields.get(4)!.length ? { root: fixed(4).toHex() } : {}),
         createdAtMs: time(5),
         spaceKey: fixed(7, keyLength).toHex(),
-        signature: fixed(6, signatureLength).toHex(),
+        signature: genesisSignature(fields.get(6)!).toHex(),
       },
     };
   }

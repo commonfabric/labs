@@ -6,6 +6,8 @@ import {
   type Bytes,
   type Challenge,
   type CoreSupport,
+  coseSign1,
+  coseToBeSigned,
   encodeControl,
   genesisSigningBytes,
   type Open,
@@ -73,7 +75,9 @@ export function signGenesis(key: SigningKey, principal: string, root?: string) {
   return {
     ...genesis,
     spaceKey: key.publicKey.toHex(),
-    signature: key.sign(genesisSigningBytes(genesis)).toHex(),
+    signature: coseSign1(
+      key.sign(coseToBeSigned(genesisSigningBytes(genesis))),
+    ).toHex(),
   };
 }
 
