@@ -22,6 +22,7 @@ import {
 import { RowDriver } from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
+  detachDelegation,
   didFromDigest,
   encodeDelegation,
   encodeRevocation,
@@ -29,12 +30,15 @@ import {
   fullScope,
   issueDelegation,
   parseDid,
+  proveOpen,
+  proveRenewal,
   type Scope,
   SigningKey,
   signRevocation,
   verifyChain,
   verifyDelegation,
-  verifyPrincipalSignature,
+  verifySignature,
+  verifyWelcome,
 } from "../../../client/src/identity/mod.ts";
 import {
   confirmAction,
@@ -67,6 +71,7 @@ export function signGenesis(key: SigningKey, principal: string, root?: string) {
   };
   return {
     ...genesis,
+    spaceKey: key.publicKey.toHex(),
     signature: key.sign(genesisSigningBytes(genesis)).toHex(),
   };
 }
@@ -86,6 +91,9 @@ const actions = {
   6: "Recover",
 } as const;
 const utf8 = new TextEncoder();
+
+/** The deployment's key that each socket's first `welcome` carried. */
+const serverKeys = new WeakMap<WebSocket, Welcome["serverSignature"]>();
 type StoragePort = Pick<Storage, "getItem" | "removeItem">;
 
 /** Authenticator prompt scoped to a single issuance or revocation. */
@@ -97,20 +105,6 @@ export type RecordStatement = (
   bytes: Bytes,
 ) => Promise<void>;
 
-/** Encodes the fixed-width nonce and the domain of a deployment handshake. */
-function challengeBytes(
-  kind: "open" | "welcome" | "renew",
-  nonce: Bytes,
-  suffix = "",
-) {
-  if (nonce.length !== 16) throw new Error("Invalid session nonce");
-  return Uint8Array.of(
-    ...utf8.encode("cf-row/" + kind + "\0"),
-    ...nonce,
-    ...utf8.encode(suffix),
-  );
-}
-
 /** Returns a host's proof payload bound to one shell, origin and space. */
 export function hostProofBytes(
   challenge: string,
@@ -118,7 +112,7 @@ export function hostProofBytes(
   space: string,
 ) {
   return utf8.encode(
-    "cf-row/host\0" + JSON.stringify([challenge, origin, space]),
+    "cf-row/host-v2\0" + JSON.stringify([challenge, origin, space]),
   );
 }
 
@@ -322,6 +316,8 @@ export class DeviceIdentity {
     const started = performance.now();
     const serverTime = challenge.time;
     const clientNonce = crypto.getRandomValues(new Uint8Array(16));
+    const link = detachDelegation(this.#statement);
+    const proof = proveOpen(this.#key, challenge, server.host);
     const message: Open = {
       kind: "open",
       ...(core
@@ -329,11 +325,10 @@ export class DeviceIdentity {
         : { clientKind: "row" as const }),
       ...interactionFeatures(understands),
       clientNonce: clientNonce.slice(),
-      signingKey: this.#key.did,
-      signature: this.#key.sign(
-        challengeBytes("open", challenge.nonce, identity + server.host),
-      ),
-      chain: [this.#statement.slice()],
+      signingKey: this.#key.publicKey,
+      signature: proof,
+      chain: [link.statement],
+      keys: [link.issuerKey],
     };
     let used = false;
     return {
@@ -341,13 +336,18 @@ export class DeviceIdentity {
       accept: (welcome: Welcome, socket?: WebSocket) => {
         if (
           used || welcome.principal !== this.#principal ||
-          !verifyPrincipalSignature(
+          !verifyWelcome(
             identity,
-            challengeBytes("welcome", clientNonce, this.#principal),
+            clientNonce,
+            this.#principal,
+            welcome.serverKey ?? (socket && serverKeys.get(socket)),
             welcome.serverSignature,
           )
         ) {
           throw new Error("Invalid device session");
+        }
+        if (socket && welcome.serverKey) {
+          serverKeys.set(socket, welcome.serverKey);
         }
         const anchor = sessionAnchor(
           identity,
@@ -382,7 +382,7 @@ export class DeviceIdentity {
   renew(nonce: Bytes) {
     return {
       kind: "renew" as const,
-      signature: this.#key.sign(challengeBytes("renew", nonce)),
+      signature: proveRenewal(this.#key, nonce),
     };
   }
 
@@ -410,23 +410,27 @@ export class DeviceIdentity {
     request: {
       origin: string;
       challenge: string;
-      delegate: string;
       space: string;
-      proof: Bytes;
+
+      /** The public key of the device that asks, which the grant names. */
+      key: Bytes;
+
+      /** That key's signature over `hostProofBytes()`, alone. */
+      signature: Bytes;
       lifetimeMs: bigint;
     },
     prompt: RootPrompt,
     record: RecordStatement,
   ) {
-    const { origin, challenge, delegate, space, proof, lifetimeMs } = request;
+    const { origin, challenge, space, key, signature, lifetimeMs } = request;
+    const delegate = verifySignature(
+      key,
+      hostProofBytes(challenge, origin, space),
+      signature,
+    );
     if (
-      !parseDid(space) || delegate === this.#key.did ||
-      delegate === this.#principal ||
-      !verifyPrincipalSignature(
-        delegate,
-        hostProofBytes(challenge, origin, space),
-        proof,
-      ) ||
+      delegate === undefined || !parseDid(space) ||
+      delegate === this.#key.did || delegate === this.#principal ||
       lifetimeMs <= 0n || lifetimeMs > 3_600_000n
     ) throw new Error("Invalid delegation request");
     await confirmInShell(

@@ -384,12 +384,16 @@ async function reopen(
   );
 }
 
-/** Exercises both names of a bound person with only their earlier signing key. */
+/**
+ * Presents a bound person's earlier signing key, once under the identifier of
+ * that key and once under the person's ML-DSA-65 key.
+ */
 async function refuseEarlierKey(url: string, server: string) {
   const person = await Identity.fromRaw(
     Uint8Array.fromHex(vectors.seeds[1].ed25519Seed),
   );
-  for (const signingKey of [person.did(), member.did]) {
+  const earlier = new TextEncoder().encode(person.did());
+  for (const signingKey of [earlier, member.publicKey]) {
     const socket = await sessionSocket(url, server);
     socket.binaryType = "arraybuffer";
     const closed = Promise.withResolvers<void>();
@@ -404,7 +408,7 @@ async function refuseEarlierKey(url: string, server: string) {
       const utf8 = new TextEncoder();
       const proof = await person.sign(
         Uint8Array.of(
-          ...utf8.encode("cf-row/open\0"),
+          ...utf8.encode("cf-row/open-v2\0"),
           ...hello.nonce,
           ...utf8.encode(server + new URL(url).host),
         ),
@@ -424,7 +428,7 @@ async function refuseEarlierKey(url: string, server: string) {
         [2, base],
         [3, base],
         [4, crypto.getRandomValues(new Uint8Array(16))],
-        [5, utf8.encode(signingKey)],
+        [5, signingKey],
         [6, Uint8Array.from(proof.ok)],
         [7, chain.finish()],
       ]));

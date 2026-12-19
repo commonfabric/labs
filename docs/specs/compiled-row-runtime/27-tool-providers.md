@@ -302,7 +302,10 @@ tools. It is a mediator for what a process in the container read.
   the configuration names, search the pattern index, read an indexed
   pattern's source, and record feedback on one. None of them runs a model.
 - **TOOL-34.** A request to the pattern index is signed with the agent's
-  key. The provider compiles nothing and has no tool that publishes. A
+  key, in the ML-DSA context of the agent's identifier and with the public
+  key ahead of the signature, which is the form the index verifies
+  ([IDENT-1](22-identity-and-delegation.md#principals)). The provider
+  compiles nothing and has no tool that publishes. A
   pattern is saved with the Fabric provider's tool (TOOL-20), where the
   server checks it, and how the index learns of a saved pattern is the
   index's concern.

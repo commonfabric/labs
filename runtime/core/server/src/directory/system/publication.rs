@@ -43,9 +43,10 @@ fn publish_patterns(
         first_owner: id,
         root: None,
         created_at_ms: 0,
+        space_key: vec![],
         signature: vec![],
     };
-    genesis.signature = key.try_sign(&genesis.signing_bytes())?.to_vec();
+    genesis.sign(key)?;
     if !matches!(
         directory.create(session.principal, &genesis)?,
         CreateResult::Created { .. }

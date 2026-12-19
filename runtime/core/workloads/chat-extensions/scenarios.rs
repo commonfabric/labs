@@ -978,6 +978,7 @@ fn review_draft(space: &mut Space, d: &Declaration, lunch: &State, reaction: &Ro
     let bytes = [b"cf-gesture\n".as_slice(), payload.as_bytes()].concat();
     let signed = SignedGesture {
         signature: key.try_sign_deterministic(&bytes).unwrap().to_vec(),
+        key: key.public_key().to_vec(),
         payload,
     };
     let signed = SignedGesture::decode_evidence(&signed.encode_evidence()).unwrap();

@@ -22,7 +22,7 @@ use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
     auth::{PROTOCOL, did},
-    lifecycle::open_bytes,
+    lifecycle::open_proof,
     protocol::*,
 };
 use commonfabric_core_store::{
@@ -106,11 +106,9 @@ impl Server {
             understands: requires,
             requires: vec!["base".into()],
             client_nonce: [1; 16],
-            signing_key: key(signer).did().to_string(),
-            signature: key(signer)
-                .try_sign(&open_bytes(&nonce, &identity, &self.addr.to_string()))
-                .unwrap()
-                .to_vec(),
+            keys: vec![],
+            signing_key: key(signer).public_key().to_vec(),
+            signature: open_proof(&key(signer), &nonce, &identity, &self.addr.to_string()).unwrap(),
             chain: vec![],
             scope: None,
             client: None,

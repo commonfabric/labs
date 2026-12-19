@@ -199,7 +199,7 @@ pub struct SessionRemoval {
     pub exported_to: Option<String>,
 }
 
-/// A proof over the complete export, written last. The signer identifies
+/// A signature over the complete export, written last. The signer identifies
 /// the session key so a reader can compare it with a previously pinned key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExportSeal {
@@ -211,8 +211,11 @@ pub struct ExportSeal {
     pub digest: Digest,
     /// The signing key's DID.
     pub signer: String,
-    /// The principal signature in hexadecimal.
-    pub proof: String,
+    /// The signing key in hexadecimal. The signer's DID is derived from it,
+    /// and the signature does not cover it.
+    pub key: String,
+    /// The signature alone, in hexadecimal.
+    pub signature: String,
 }
 
 impl ExportSeal {
@@ -237,7 +240,7 @@ impl ExportSeal {
     /// The domain-separated bytes signed by the exporter.
     pub fn statement(&self) -> Vec<u8> {
         format!(
-            "commonfabric/harness/export/{}/{}",
+            "commonfabric/harness/export/v2/{}/{}",
             self.session, self.digest
         )
         .into_bytes()

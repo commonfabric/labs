@@ -4,8 +4,8 @@
 use commonfabric_core_identity::{
     DID_LEN, IdentityError, MAX_DELEGATION_CHAIN_LEN, MIN_FOUR_DELEGATION_OPEN_BYTES, MlDsaDid,
     PRINCIPAL_SIGNATURE_LEN, PUBLIC_KEY_LEN, SIGNATURE_LEN, SigningKey, derive_child_seed,
-    derive_secret, did_from_public_key, did_peer2, parse_mldsa65_did,
-    sign_as_principal_deterministic, verify_principal_signature,
+    derive_secret, did_from_public_key, did_peer2, parse_mldsa65_did, verify_hybrid_signature,
+    verify_signature,
 };
 
 #[test]
@@ -36,44 +36,59 @@ fn names_and_labels_keep_their_exact_utf8_bytes_and_separate_domains() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn default_signatures_use_fresh_randomness_and_verify() {
-    use commonfabric_core_identity::sign_as_principal;
-
     let key = SigningKey::generate().unwrap();
     let payload = b"open\0\xff";
-    let first = sign_as_principal(&key, payload);
+    let first = key.try_sign(payload).unwrap();
     let second = key.try_sign(payload).unwrap();
     assert_ne!(first, second);
-    for proof in [first, second] {
-        let verified = verify_principal_signature(key.did().as_str(), payload, &proof).unwrap();
-        assert_eq!(&verified, key.principal_key().public_key());
+    for signature in [first, second] {
+        assert_eq!(
+            verify_signature(key.public_key(), payload, &signature).as_ref(),
+            Ok(key.did())
+        );
     }
 }
 
 #[test]
-fn deterministic_proofs_bind_the_key_payload_and_exact_length() {
+fn deterministic_signatures_bind_the_key_payload_and_exact_length() {
     let key = SigningKey::from_seed(&[1; 32]);
-    let did = key.did().as_str();
-    let proof = sign_as_principal_deterministic(&key, b"");
-    assert_eq!(proof, sign_as_principal_deterministic(&key, b""));
+    let public = key.public_key();
+    let signature = key.try_sign_deterministic(b"").unwrap();
+    assert_eq!(signature, key.try_sign_deterministic(b"").unwrap());
     assert_eq!(
-        verify_principal_signature(did, b"", &proof),
-        Ok(*key.public_key())
+        verify_signature(public, b"", &signature).as_ref(),
+        Ok(key.did())
     );
     assert_eq!(
-        verify_principal_signature(did, b"x", &proof),
+        verify_signature(public, b"x", &signature),
         Err(IdentityError::InvalidSignature)
     );
-    let mut changed = proof;
+    let mut changed = signature;
     changed[0] ^= 1;
     assert_eq!(
-        verify_principal_signature(did, b"", &changed),
-        Err(IdentityError::KeyMismatch)
+        verify_signature(public, b"", &changed),
+        Err(IdentityError::InvalidSignature)
     );
-    for len in [0, 64, PUBLIC_KEY_LEN, SIGNATURE_LEN, 5260, 5262, 5325] {
-        let mut resized = proof.to_vec();
+    // The signature verifies with the key that made it and no other.
+    let other = SigningKey::from_seed(&[2; 32]);
+    assert_eq!(
+        verify_signature(other.public_key(), b"", &signature),
+        Err(IdentityError::InvalidSignature)
+    );
+    // A key ahead of the signature is not a signature.
+    for len in [
+        0,
+        64,
+        PUBLIC_KEY_LEN,
+        SIGNATURE_LEN - 1,
+        SIGNATURE_LEN + 1,
+        PRINCIPAL_SIGNATURE_LEN,
+        5325,
+    ] {
+        let mut resized = signature.to_vec();
         resized.resize(len, 0);
         assert_eq!(
-            verify_principal_signature(did, b"", &resized),
+            verify_signature(public, b"", &resized),
             Err(IdentityError::InvalidLength)
         );
     }
@@ -162,13 +177,18 @@ fn same_key_signing_as_another_peer_is_refused() {
     let signature = private
         .try_sign_with_seed(&[0; 32], b"open", other.did().as_str().as_bytes())
         .unwrap();
+    assert_eq!(
+        verify_signature(key.public_key(), b"open", &signature),
+        Err(IdentityError::InvalidSignature)
+    );
+    // The old style signs in the context of the signer's own identifier.
     let proof = [key.public_key().as_slice(), &signature].concat();
     assert_eq!(
-        verify_principal_signature(key.did().as_str(), b"open", &proof),
+        verify_hybrid_signature(key.did().as_str(), b"open", &proof),
         Err(IdentityError::InvalidSignature)
     );
     assert_eq!(
-        verify_principal_signature(other.did().as_str(), b"open", &proof),
+        verify_hybrid_signature(other.did().as_str(), b"open", &proof),
         Err(IdentityError::KeyMismatch)
     );
 }
@@ -204,11 +224,11 @@ fn host_randomness_is_used_and_failure_never_falls_back_to_deterministic() {
 
     let mut rng = OneDraw(false);
     let key = SigningKey::from_seed(&[13; 32]);
-    let proof = key.try_sign_with_rng(b"open", &mut rng).unwrap();
-    assert_ne!(proof, key.try_sign_deterministic(b"open").unwrap());
+    let signature = key.try_sign_with_rng(b"open", &mut rng).unwrap();
+    assert_ne!(signature, key.try_sign_deterministic(b"open").unwrap());
     assert_eq!(
-        verify_principal_signature(key.did().as_str(), b"open", &proof),
-        Ok(*key.public_key())
+        verify_signature(key.public_key(), b"open", &signature).as_ref(),
+        Ok(key.did())
     );
     assert_eq!(
         key.try_sign_with_rng(b"open", &mut rng),

@@ -1,7 +1,7 @@
 //! Signed sessions on the production directory listener.
 use super::*;
 use commonfabric_core_abi::session::{Closing, Further, Routing};
-use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Revocation};
+use commonfabric_core_identity::{Covered, PUBLIC_KEY_LEN, ReadDelegation, ReadsFor, Revocation};
 use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::lifecycle::renew_bytes;
 use serde_json::json;
@@ -42,16 +42,20 @@ pub(super) async fn further_at(
     else {
         panic!("Missing challenge")
     };
+    let socket::Detached {
+        chain,
+        grant: reads_for,
+        keys,
+    } = socket::detach(&chain, reads_for);
+    let reads_for = reads_for.as_deref();
     let open = Control::Open(Open {
         kind: ClientKind::Row,
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [7; 16],
-        signing_key: did(&id(1)),
-        signature: key(1)
-            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()
-            .to_vec(),
+        keys,
+        signing_key: key(1).public_key().to_vec(),
+        signature: open_proof(&key(1), &nonce, &identity, &addr.to_string()).unwrap(),
         chain,
         scope: None,
         client: None,
@@ -108,8 +112,10 @@ async fn compare_world(dir: &Path, app: &Inbox, shared: bool) -> Vec<Vec<u8>> {
         assert!(
             matches!(further(&mut person,&server,vec![control()],None).await,(1,Control::Welcome{principal,..}) if principal==did(&id(2)))
         );
+        // The last byte of the signature, which the issuer's key follows.
         let mut invalid = control();
-        *invalid.last_mut().unwrap() ^= 1;
+        let at = invalid.len() - PUBLIC_KEY_LEN - 1;
+        invalid[at] ^= 1;
         assert!(matches!(
             further(&mut person, &server, vec![invalid], None).await,
             (_, Control::Refused { .. })
@@ -347,7 +353,8 @@ async fn t_ident_14() {
     .unwrap();
     let bytes = grant.encode().unwrap();
     let mut bad = bytes.clone();
-    *bad.last_mut().unwrap() ^= 1;
+    let at = bad.len() - PUBLIC_KEY_LEN - 1;
+    bad[at] ^= 1;
     assert!(matches!(
         further(&mut owner, &server, vec![control()], Some(&bad)).await,
         (_, Control::Refused { .. })
@@ -684,10 +691,7 @@ async fn t_ident_14_private_home() {
     g.genesis.root = Some(commonfabric_core_ir::plan::LineageId(
         hex::decode(known.lineage).unwrap().try_into().unwrap(),
     ));
-    g.genesis.signature = key(2)
-        .try_sign(&g.genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    g.genesis.sign(&key(2)).unwrap();
     let target = (id(2), create(&mut profile, &g).await);
     install_pattern(&mut profile, target, &source, Some(lock)).await;
     drop(profile);
@@ -709,10 +713,7 @@ async fn t_ident_14_private_home() {
     g.genesis.root = Some(commonfabric_core_ir::plan::LineageId(
         hex::decode(known.lineage).unwrap().try_into().unwrap(),
     ));
-    g.genesis.signature = key(1)
-        .try_sign(&g.genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    g.genesis.sign(&key(1)).unwrap();
     let target = (id(1), create(&mut owner, &g).await);
     let home = install_pattern(&mut owner, target, HOME, Some(lock)).await;
     assert_eq!(

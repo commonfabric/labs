@@ -176,16 +176,15 @@ async fn open_with_anchor(
         panic!()
     };
     assert!(requires.iter().all(|name| offers.contains(name)));
+    let socket::Detached { chain, keys, .. } = socket::detach(&chain, None);
     let open = Control::Open(Open {
         kind: ClientKind::Row,
         understands,
         requires,
         client_nonce: [8; 16],
-        signing_key: did(&id(n)),
-        signature: key(n)
-            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()
-            .to_vec(),
+        keys,
+        signing_key: key(n).public_key().to_vec(),
+        signature: open_proof(&key(n), &nonce, &identity, &addr.to_string()).unwrap(),
         chain,
         scope,
         client: None,
@@ -220,9 +219,10 @@ fn genesis(n: u8, owner: u8, time: u64) -> Create {
         first_owner: id(owner),
         created_at_ms: time,
         root: None,
+        space_key: vec![],
         signature: vec![],
     };
-    g.signature = key(n).try_sign(&g.signing_bytes()).unwrap().to_vec();
+    g.sign(&key(n)).unwrap();
     Create {
         request_id: 1,
         genesis: g,
@@ -327,7 +327,9 @@ fn evidence_on(
         gesture_time_ms: now() as i64,
         surface,
     });
-    bytes.extend(key(signer).try_sign(&bytes).unwrap());
+    let signature = key(signer).try_sign(&bytes).unwrap();
+    bytes.extend(signature);
+    bytes.extend(key(signer).public_key());
     bytes
 }
 

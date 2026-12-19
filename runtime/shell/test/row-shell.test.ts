@@ -22,7 +22,7 @@ import {
   parseDid,
   SigningKey,
   verifyChain,
-  verifyPrincipalSignature,
+  verifySignature,
 } from "../../client/src/identity/mod.ts";
 import { sendRowAction } from "../src/row/entry.ts";
 import { openExternalUrl } from "../src/row/location.ts";
@@ -365,8 +365,10 @@ describe("Row shell browser", () => {
     const request = {
       kind: "delegate",
       space,
-      delegate: external.did,
-      proof: external.sign(hostProofBytes(host.challenge, origin, space)),
+      key: external.publicKey,
+      signature: external.sign(
+        hostProofBytes(host.challenge, origin, space),
+      ),
     };
     for (
       const message of [
@@ -576,15 +578,15 @@ describe("Row shell browser", () => {
     approve.onclick!({ isTrusted: false });
     expect(modal.open).toBe(true);
     approve.onclick!({ isTrusted: true });
-    const { payload, signature } = await pending;
+    const { payload, key: signer, signature } = await pending;
     expect(JSON.parse(payload).nonce).toBe("single-use");
     expect(
-      verifyPrincipalSignature(
-        decodeDelegation(records[0]).delegate,
+      verifySignature(
+        signer,
         new TextEncoder().encode("cf-gesture\n" + payload),
         signature,
       ),
-    ).toBe(true);
+    ).toBe(decodeDelegation(records[0]).delegate);
   });
 
   it("scrubs the fragment before startup and sends nothing until a trusted click (T-SHARE-5)", async () => {

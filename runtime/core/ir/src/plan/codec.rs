@@ -1131,8 +1131,12 @@ impl Wire for Component {
 }
 
 // RULING-PENDING(LABEL-97). The wire frame is the signed payload followed
-// by the ML-DSA-65 principal signature. The prefix separates it from gestures.
-const SUCCESSION_DOMAIN: &[u8] = b"cf-succession\n";
+// by the ML-DSA-65 signature and then the signer's key. The prefix separates
+// it from gestures.
+const SUCCESSION_DOMAIN: &[u8] = b"cf-succession-v2\n";
+// The purpose of the earlier version, whose frame held the key ahead of
+// the signature.
+const EARLIER_SUCCESSION_DOMAIN: &[u8] = b"cf-succession\n";
 
 impl super::Succession {
     /// Returns the domain-separated payload for principal signing and verification.
@@ -1148,12 +1152,13 @@ impl super::Succession {
     /// Signs with the host's key for `signer`.
     pub fn sign(
         self,
-        sign: impl FnOnce(&[u8]) -> super::SuccessionSignature,
+        sign: impl FnOnce(&[u8]) -> (super::SuccessionSignature, super::SuccessionKey),
     ) -> Result<super::SuccessionStatement> {
-        let signature = sign(&self.signing_bytes()?);
+        let (signature, key) = sign(&self.signing_bytes()?);
         Ok(super::SuccessionStatement {
             claim: self,
             signature,
+            key,
         })
     }
 }
@@ -1164,7 +1169,15 @@ impl super::SuccessionStatement {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut bytes = self.claim.signing_bytes()?;
         bytes.extend_from_slice(&self.signature);
+        bytes.extend_from_slice(&self.key);
         Ok(bytes)
+    }
+
+    /// Whether `bytes` open as the earlier version of a statement does.
+    /// `decode` refuses one, and a host that reads stored statements uses
+    /// this to say why.
+    pub fn is_earlier_version(bytes: &[u8]) -> bool {
+        bytes.starts_with(EARLIER_SUCCESSION_DOMAIN)
     }
 
     /// Reads exactly one canonical statement, leaving authentication to the kernel.

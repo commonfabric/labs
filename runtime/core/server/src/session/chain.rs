@@ -6,11 +6,12 @@ use std::sync::Arc;
 use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_identity::{
-    Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, ReadAuthority,
-    ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target, verify_chain,
-    verify_principal_signature,
+    Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, PublicKey,
+    ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
+    verify_chain, verify_signature,
 };
 use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
+use commonfabric_core_protocol::cose;
 use commonfabric_core_store::events::PrincipalId;
 
 use crate::{HostResult, protocol::ReasonClass};
@@ -109,7 +110,10 @@ pub struct Provenance {
 /// The reviewed payload comes from the host's resolution of the action.
 pub struct Gesture<'a> {
     pub payload: &'a [u8],
-    pub proof: &'a [u8],
+    /// The signer's public key. The signature does not cover it.
+    pub key: &'a [u8],
+    /// The signature alone.
+    pub signature: &'a [u8],
 }
 
 /// The resolved verb and its requirements, supplied by the host at each use.
@@ -142,6 +146,40 @@ pub struct Verified {
     policy: Option<Policy>,
 }
 
+/// The public keys one connection has presented, by the identifier of each
+/// (CONN-8). A later `open` on the connection names one of them by its
+/// identifier and does not send it again. The server's own key goes the
+/// other way once, in the connection's first `welcome` (CONN-9).
+#[derive(Clone, Default)]
+pub struct Keys {
+    presented: std::collections::BTreeMap<MlDsa65Did, PublicKey>,
+    welcomed: bool,
+}
+
+impl Keys {
+    /// Bounds what one connection makes the server hold.
+    const LIMIT: usize = 64;
+
+    fn present(&mut self, key: PublicKey) -> Result<(), Refused> {
+        self.presented
+            .insert(commonfabric_core_identity::did_from_public_key(&key), key);
+        if self.presented.len() > Self::LIMIT {
+            return Err(Refused::Authentication);
+        }
+        Ok(())
+    }
+
+    fn get(&self, id: &MlDsa65Did) -> Option<PublicKey> {
+        self.presented.get(id).copied()
+    }
+
+    /// Returns whether the connection has yet to receive a `welcome`, and
+    /// records that it now has one.
+    pub(super) fn first_welcome(&mut self) -> bool {
+        !std::mem::replace(&mut self.welcomed, true)
+    }
+}
+
 /// Verifies the challenge before doing any work on the presented chain.
 /// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17) RULING-PENDING(IDENT-23)
 pub fn verify_open(
@@ -151,21 +189,61 @@ pub fn verify_open(
     policy: Option<&Policy>,
     time: u64,
 ) -> Result<Verified, Refused> {
-    verify_session(open, None, challenge, policy, time, *host.redaction_key())
+    verify_further_open(host, open, &mut Keys::default(), challenge, policy, time)
 }
 
+/// Verifies an `open` on a connection that has presented `keys`. On success
+/// `keys` also holds the keys this `open` presented.
+pub fn verify_further_open(
+    host: &commonfabric_core_identity::SigningKey,
+    open: &Open,
+    keys: &mut Keys,
+    challenge: &[u8],
+    policy: Option<&Policy>,
+    time: u64,
+) -> Result<Verified, Refused> {
+    verify_session(
+        open,
+        None,
+        keys,
+        challenge,
+        policy,
+        time,
+        *host.redaction_key(),
+    )
+}
+
+/// On success, `keys` also holds the keys this `open` presented. A refused
+/// `open` leaves it as it was.
 pub(super) fn verify_session(
     open: &Open,
     reads_for: Option<&[u8]>,
+    keys: &mut Keys,
     challenge: &[u8],
     policy: Option<&Policy>,
     time: u64,
     redaction: [u8; 32],
 ) -> Result<Verified, Refused> {
     let invalid = Refused::Authentication;
-    let signer = open.signing_key.parse().map_err(|_| invalid)?;
-    let public_key = verify_principal_signature(&open.signing_key, challenge, &open.signature)
+    let mut presented = keys.clone();
+    let public_key: PublicKey = match open.signing_key.as_slice().try_into() {
+        Ok(key) => key,
+        Err(_) => {
+            let id = str::from_utf8(&open.signing_key)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .ok_or(invalid)?;
+            presented.get(&id).ok_or(invalid)?
+        }
+    };
+    let signature = cose::read_sign1(&open.signature).ok_or(invalid)?;
+    let signer = verify_signature(&public_key, &cose::to_be_signed(challenge), signature)
         .map_err(|_| invalid)?;
+    presented.present(public_key)?;
+    for key in &open.keys {
+        presented.present(key.as_slice().try_into().map_err(|_| invalid)?)?;
+    }
+    let key_of = |id: &MlDsa65Did| presented.get(id);
     let stated = open
         .scope
         .as_deref()
@@ -179,7 +257,7 @@ pub(super) fn verify_session(
         .chain
         .iter()
         .map(|bytes| {
-            let link = Delegation::decode(bytes).map_err(|_| invalid)?;
+            let link = Delegation::decode_detached(bytes, &key_of).map_err(|_| invalid)?;
             policy
                 .filter(|p| p.accepts(&link))
                 .map(|_| link)
@@ -193,7 +271,7 @@ pub(super) fn verify_session(
     let read = reads_for
         .map(|bytes| {
             let p = policy.ok_or(invalid)?;
-            let grant = ReadDelegation::decode(bytes).map_err(|_| invalid)?;
+            let grant = ReadDelegation::decode_detached(bytes, &key_of).map_err(|_| invalid)?;
             if grant
                 .expires
                 .ok_or(invalid)?
@@ -212,6 +290,7 @@ pub(super) fn verify_session(
             Ok((grant, access))
         })
         .transpose()?;
+    *keys = presented;
     Ok(Verified {
         invocation: Default::default(),
         renders: Default::default(),
@@ -560,10 +639,11 @@ impl Verified {
                 .links
                 .last()
                 .map_or(self.principal(), |link| &link.delegate);
-            if self.authority.acts_for
-                || verify_principal_signature(signer.as_str(), gesture.payload, gesture.proof)
-                    .is_err()
-            {
+            let verified = gesture.key.try_into().is_ok_and(|key| {
+                verify_signature(key, gesture.payload, gesture.signature)
+                    .is_ok_and(|key| key == *signer)
+            });
+            if self.authority.acts_for || !verified {
                 return Err(ReasonClass::Evidence);
             }
         } else if event.reviewed {

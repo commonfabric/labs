@@ -3294,7 +3294,8 @@ for (
 it("T-CLIENT-24 asks on focus and sends one confirmed event with the displayed title", async () => {
   const signed = {
     payload: "approval",
-    signature: new Uint8Array(5261).fill(42),
+    key: new Uint8Array(1952).fill(41),
+    signature: new Uint8Array(3309).fill(42),
   };
   const confirmReview = spy(() => Promise.resolve(signed));
   const f = fixture(undefined, { confirmReview });

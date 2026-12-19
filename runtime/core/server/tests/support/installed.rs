@@ -34,9 +34,10 @@ pub fn create(dir: &Path, n: u8, owner: &SigningKey, p: &ExecutablePlan) {
             first_owner: principal.0,
             root: Some(lineage),
             created_at_ms: 7,
+            space_key: vec![],
             signature: vec![],
         };
-        genesis.signature = signing.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        genesis.sign(&signing).unwrap();
         let settings = CreationPolicy {
             creators: [(owner.did().to_string(), 256)].into(),
             ..Default::default()

@@ -14,15 +14,14 @@ mod socket;
 
 use commonfabric_core_abi::{Core, session::*};
 use commonfabric_core_exec::{Datum, Value};
-use commonfabric_core_identity::verify_principal_signature;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
     auth::{Auth, PROTOCOL},
     http::serve_directory,
     lifecycle::{
-        Features, SessionConfig, Sessions, description_bytes, open_bytes, renew_bytes,
-        welcome_bytes,
+        Features, SessionConfig, Sessions, open_proof, renew_bytes, verify_description,
+        verify_welcome,
     },
     protocol::{ClientMessage, ServerMessage, SubscribeMessage, ViewWindow, with_generation},
     queue::Limits as QueueLimits,
@@ -165,10 +164,7 @@ impl Server {
         assert!(offers.contains(&"base".to_string()));
         let mut client_nonce = [0; 16];
         getrandom::fill(&mut client_nonce).unwrap();
-        let signature = key(1)
-            .try_sign(&open_bytes(&nonce, server, authority))
-            .unwrap()
-            .to_vec();
+        let signature = open_proof(&key(1), &nonce, server, authority).unwrap();
         (
             socket,
             Open {
@@ -176,7 +172,8 @@ impl Server {
                 understands: requires,
                 requires: vec!["base".into()],
                 client_nonce,
-                signing_key: key(1).did().to_string(),
+                keys: vec![],
+                signing_key: key(1).public_key().to_vec(),
                 signature,
                 chain: vec![],
                 scope: None,
@@ -238,14 +235,17 @@ async fn exchange(s: &mut Socket, m: Open) -> Control {
     let reply = control(s).await;
     if let Control::Welcome {
         principal,
+        server_key,
         server_signature,
         ..
     } = &reply
     {
         assert_eq!(principal, key(1).did().as_str());
-        verify_principal_signature(
+        verify_welcome(
             key(99).did().as_str(),
-            &welcome_bytes(&nonce, principal),
+            &nonce,
+            principal,
+            server_key.as_deref().unwrap(),
             server_signature,
         )
         .unwrap();
@@ -469,8 +469,8 @@ async fn t_conn_4_nonce_is_single_use_and_bound_to_identity_authority_and_deadli
     for i in 0..4 {
         let (mut s, mut m) = server.challenge().await;
         match i {
-            0 => m.signature[0] ^= 1,
-            1 => m.signing_key = key(2).did().to_string(),
+            0 => *m.signature.last_mut().unwrap() ^= 1,
+            1 => m.signing_key = key(2).public_key().to_vec(),
             2 => m.chain.push(vec![1]),
             _ => m.scope = Some(vec![]),
         }
@@ -745,27 +745,14 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
         let (status, body) = get(server.addr, "/.well-known/cf-server").await;
         assert_eq!(status, 200);
         let mut description: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(description.as_object().unwrap().len(), 10);
-        let signature = description
-            .as_object_mut()
-            .unwrap()
-            .remove("signature")
-            .unwrap();
-        let proof = hex::decode(signature.as_str().unwrap()).unwrap();
-        verify_principal_signature(
-            key(99).did().as_str(),
-            &description_bytes(&server.addr.to_string(), &description),
-            &proof,
-        )
-        .unwrap();
-        assert!(
-            verify_principal_signature(
-                key(99).did().as_str(),
-                &description_bytes("wrong", &description),
-                &proof
-            )
-            .is_err()
-        );
+        assert_eq!(description.as_object().unwrap().len(), 11);
+        assert_eq!(description["key"], hex(key(99).public_key()));
+        assert!(verify_description("wrong", &mut description.clone()).is_err());
+        let mut other = description.clone();
+        other["key"] = json!(hex(key(1).public_key()));
+        assert!(verify_description(&server.addr.to_string(), &mut other).is_err());
+        verify_description(&server.addr.to_string(), &mut description).unwrap();
+        assert_eq!(description["identity"], key(99).did().as_str());
         assert_eq!(
             description["offers"],
             json!(["base", "acts-for-write-bound", "lock-edits", "d52-compact"])
@@ -790,7 +777,7 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
             match reason {
                 Refused::Features => m.requires.push("unsupported".into()),
                 Refused::UpdateRequired => m.understands.clear(),
-                Refused::Authentication => m.signature[0] ^= 1,
+                Refused::Authentication => *m.signature.last_mut().unwrap() ^= 1,
                 Refused::Unavailable => unreachable!(),
             }
             let refusal = exchange(&mut denied, m).await;

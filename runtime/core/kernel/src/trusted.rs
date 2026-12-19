@@ -26,21 +26,28 @@ pub type Positions = BTreeMap<String, u64>;
 #[cfg_attr(any(feature = "serde", test), serde(deny_unknown_fields))]
 pub struct SignedGesture {
     pub payload: String,
+    /// The signer's ML-DSA-65 public key. The signature does not cover it.
+    pub key: Vec<u8>,
+    /// The ML-DSA-65 signature alone.
     pub signature: Vec<u8>,
 }
 
 impl SignedGesture {
-    // The ML-DSA-65 principal proof contains the public key and the signature.
-    const PROOF_BYTES: usize = 1952 + 3309;
-    const TAG: u8 = 1;
+    const SIGNATURE_BYTES: usize = 3309;
+    const KEY_BYTES: usize = 1952;
+    // The signature and then the key end the binary form.
+    const PROOF_BYTES: usize = Self::SIGNATURE_BYTES + Self::KEY_BYTES;
+    const TAG: u8 = 2;
     const HEADER_BYTES: usize = 5;
     // Bound allocation by the row protocol's frame limit.
     const MAX_BYTES: usize = 16 * 1024 * 1024 + 64;
 
-    /// Encodes the tag, big-endian UTF-8 byte count, exact signed payload and
-    /// fixed-width principal proof. Invalid or oversized inputs yield no frame.
+    /// Encodes the tag, big-endian UTF-8 byte count, exact signed payload,
+    /// fixed-width signature and fixed-width key. Invalid or oversized inputs
+    /// yield no frame.
     pub fn encode_evidence(&self) -> Vec<u8> {
-        if self.signature.len() != Self::PROOF_BYTES
+        if self.signature.len() != Self::SIGNATURE_BYTES
+            || self.key.len() != Self::KEY_BYTES
             || self.payload.is_empty()
             || self.payload.len() > Self::MAX_BYTES - Self::HEADER_BYTES - Self::PROOF_BYTES
         {
@@ -52,18 +59,23 @@ impl SignedGesture {
         bytes.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
         bytes.extend_from_slice(self.payload.as_bytes());
         bytes.extend_from_slice(&self.signature);
+        bytes.extend_from_slice(&self.key);
         bytes
     }
 
-    fn binary_parts(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    /// Returns the payload, the signature and the key.
+    fn binary_parts(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
         if bytes.len() > Self::MAX_BYTES || bytes.first() != Some(&Self::TAG) {
             return None;
         }
         let (header, body) = bytes.split_at_checked(Self::HEADER_BYTES)?;
         let len = u32::from_be_bytes(header[1..].try_into().ok()?) as usize;
-        let (payload, signature) = body.split_at_checked(len)?;
-        (!payload.is_empty() && signature.len() == Self::PROOF_BYTES)
-            .then_some((payload, signature))
+        let (payload, proof) = body.split_at_checked(len)?;
+        if payload.is_empty() || proof.len() != Self::PROOF_BYTES {
+            return None;
+        }
+        let (signature, key) = proof.split_at(Self::SIGNATURE_BYTES);
+        Some((payload, signature, key))
     }
 
     /// Borrows the binary payload for challenge lookup. A caller must verify
@@ -81,12 +93,15 @@ impl SignedGesture {
         #[cfg(any(feature = "serde", test))]
         if bytes.first() == Some(&b'{') && bytes.len() <= Self::MAX_BYTES {
             let signed: Self = serde_json::from_slice(bytes).ok()?;
-            return (!signed.payload.is_empty() && signed.signature.len() == Self::PROOF_BYTES)
+            return (!signed.payload.is_empty()
+                && signed.signature.len() == Self::SIGNATURE_BYTES
+                && signed.key.len() == Self::KEY_BYTES)
                 .then_some(signed);
         }
-        let (payload, signature) = Self::binary_parts(bytes)?;
+        let (payload, signature, key) = Self::binary_parts(bytes)?;
         Some(Self {
             payload: std::str::from_utf8(payload).ok()?.to_owned(),
+            key: key.to_vec(),
             signature: signature.to_vec(),
         })
     }
@@ -184,7 +199,16 @@ pub enum Refusal {
 /// The native host implements this with ML-DSA-65 principal verification and SHA-256.
 /// The signed bytes are the sole input to the evidence decoder.
 pub trait SessionCrypto {
-    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool;
+    /// Verifies `signature` over `bytes` with `public_key`, which has to be
+    /// the key that `key` is the digest of. The evidence or the statement
+    /// carries the public key beside its signature.
+    fn verify_principal(
+        &self,
+        key: &[u8; 32],
+        public_key: &[u8],
+        bytes: &[u8],
+        signature: &[u8],
+    ) -> bool;
     fn decode(&self, payload: &str) -> Option<Evidence>;
     fn disclosure_digest(&self, values: &Values) -> String;
 }
@@ -227,7 +251,7 @@ pub fn commit(
 ) -> Result<(), Refusal> {
     let signed = request.gesture.ok_or(Refusal::Missing)?;
     let bytes = [b"cf-gesture\n".as_slice(), signed.payload.as_bytes()].concat();
-    if !crypto.verify_principal(request.key, &bytes, &signed.signature) {
+    if !crypto.verify_principal(request.key, &signed.key, &bytes, &signed.signature) {
         return Err(Refusal::Signature);
     }
     let e = crypto.decode(&signed.payload).ok_or(Refusal::Missing)?;
@@ -369,22 +393,25 @@ mod tests {
             "../../identity/tests/vectors/hybrid-identity.json"
         ))
         .unwrap();
-        let signature =
-            hex::decode(vectors["signatures"][0]["signature"].as_str().unwrap()).unwrap();
-        assert_eq!(signature.len(), 5261);
+        let proof = hex::decode(vectors["signatures"][0]["signature"].as_str().unwrap()).unwrap();
+        assert_eq!(proof.len(), 5261);
+        // The vector holds a key and then a signature. Their bytes serve
+        // here as the two fields, whatever they verify.
         let gesture = SignedGesture {
             payload: r#"{"é":1}"#.into(),
-            signature,
+            key: proof[..1952].to_vec(),
+            signature: proof[1952..].to_vec(),
         };
         let binary = gesture.encode_evidence();
         let json = serde_json::to_vec(&serde_json::json!({
-            "payload": gesture.payload, "signature": gesture.signature,
+            "payload": gesture.payload, "key": gesture.key, "signature": gesture.signature,
         }))
         .unwrap();
         assert!(json.len() > 18_000);
         assert!(binary.len() < 6_000);
-        assert_eq!(&binary[..13], b"\x01\0\0\0\x08{\"\xc3\xa9\":1}");
-        assert_eq!(binary[13..], gesture.signature);
+        assert_eq!(&binary[..13], b"\x02\0\0\0\x08{\"\xc3\xa9\":1}");
+        assert_eq!(binary[13..13 + 3309], gesture.signature);
+        assert_eq!(binary[13 + 3309..], gesture.key);
         assert!(matches!(
             SignedGesture::evidence_payload(&binary),
             Some(std::borrow::Cow::Borrowed(_))
@@ -397,6 +424,7 @@ mod tests {
             let decoded = SignedGesture::decode_evidence(&bytes).unwrap();
             assert_eq!(decoded.payload, gesture.payload);
             assert_eq!(decoded.signature, gesture.signature);
+            assert_eq!(decoded.key, gesture.key);
         }
     }
 
@@ -404,13 +432,14 @@ mod tests {
     fn rejects_malformed_gesture_evidence() {
         let mut bytes = SignedGesture {
             payload: "{}".into(),
-            signature: vec![0; 5261],
+            key: vec![0; 1952],
+            signature: vec![0; 3309],
         }
         .encode_evidence();
         for end in 0..bytes.len() {
             assert!(SignedGesture::decode_evidence(&bytes[..end]).is_none());
         }
-        for (index, value) in [(0, 2), (4, 1), (4, 3), (5, 0xff)] {
+        for (index, value) in [(0, 1), (4, 1), (4, 3), (5, 0xff)] {
             let mut wrong = bytes.clone();
             wrong[index] = value;
             assert!(SignedGesture::decode_evidence(&wrong).is_none());
@@ -419,14 +448,17 @@ mod tests {
         assert!(SignedGesture::decode_evidence(&bytes).is_none());
         bytes[1..5].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(SignedGesture::decode_evidence(&bytes).is_none());
-        assert!(SignedGesture::decode_evidence(br#"{"payload":"{}","signature":[]}"#).is_none());
+        assert!(
+            SignedGesture::decode_evidence(br#"{"payload":"{}","key":[],"signature":[]}"#)
+                .is_none()
+        );
     }
 
     #[test]
     fn rejects_oversized_gestures_even_when_the_declared_length_matches() {
         let mut bytes = vec![0; SignedGesture::MAX_BYTES + 1];
         let len = (bytes.len() - 5 - 5261) as u32;
-        bytes[0] = 1;
+        bytes[0] = 2;
         bytes[1..5].copy_from_slice(&len.to_be_bytes());
         assert!(SignedGesture::decode_evidence(&bytes).is_none());
         assert!(SignedGesture::evidence_payload(&bytes).is_none());

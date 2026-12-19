@@ -21,10 +21,11 @@ import {
   encodeScope,
   fullScope,
   issueDelegation,
-  PRINCIPAL_SIGNATURE_LENGTH,
+  PUBLIC_KEY_LENGTH,
   revokes,
   type Role,
   scopeWithin,
+  SIGNATURE_LENGTH,
   SigningKey,
   signRevocation,
   verifyChain,
@@ -33,6 +34,9 @@ import {
   verifyReadsFor,
   verifyRevocation,
 } from "./mod.ts";
+
+// A stored record ends with its signature and then the signer's key.
+const SIGNED_LENGTH = SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH;
 
 const links = {
   ...vectors.links,
@@ -52,7 +56,8 @@ function bytes(table: Record<string, string>, name: string, change?: string) {
     case undefined:
       return data;
     case "tampered":
-      data[data.length - 1] ^= 1;
+      // The last byte of the signature, which the key follows.
+      data[data.length - PUBLIC_KEY_LENGTH - 1] ^= 1;
       return data;
     case "trailing":
       return Uint8Array.fromHex(original + "00");
@@ -64,7 +69,7 @@ function bytes(table: Record<string, string>, name: string, change?: string) {
         return Uint8Array.fromHex(proof[change.slice(6)]);
       }
       return Uint8Array.fromHex(
-        original.slice(0, -2 * PRINCIPAL_SIGNATURE_LENGTH) + proof[change],
+        original.slice(0, -2 * SIGNED_LENGTH) + proof[change],
       );
     }
   }
@@ -154,6 +159,7 @@ describe("delegation", () => {
         new Uint8Array(32).fill(vectors.keys.indexOf(link.issuer) + 1),
       );
       expect(encodeDelegation(link).toHex()).toBe(hex);
+      expect(link.issuerKey).toEqual(key.publicKey);
       expect(key.sign(delegationBytes(link), true)).toEqual(link.signature);
     }
     for (const hex of Object.values(records)) {
@@ -173,8 +179,9 @@ describe("delegation", () => {
       const key = new SigningKey(new Uint8Array(32).fill(signedBy + 1));
       expect(encodeDelegation(link)).toEqual(wire);
       expect(delegationBytes(link)).toEqual(
-        wire.slice(0, -PRINCIPAL_SIGNATURE_LENGTH),
+        wire.slice(0, -SIGNED_LENGTH),
       );
+      expect(link.issuerKey).toEqual(key.publicKey);
       expect(key.sign(delegationBytes(link), true)).toEqual(link.signature);
     }
   });
@@ -200,7 +207,7 @@ describe("delegation", () => {
     expect(read.readsForPrincipal).toBe(key.did);
 
     const wire = encodeDelegation(grant);
-    const kind = "cf-row/delegation\0".length + grant.id.length +
+    const kind = "cf-row/delegation-v2\0".length + grant.id.length +
       grant.issuer.length + grant.delegate.length;
     expect(wire[kind]).toBe(2);
     wire[kind] = 3;

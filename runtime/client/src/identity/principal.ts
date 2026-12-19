@@ -15,11 +15,15 @@ export { didFromDigest, parseDid };
 const utf8 = new TextEncoder();
 const domain = "commonfabric/identity/";
 const reserved = utf8.encode(domain);
-const keyLength = 1952;
 const peer2 = "did:peer:2";
 
-/** Byte length of a public key followed by a pure ML-DSA-65 signature. */
-export const PRINCIPAL_SIGNATURE_LENGTH = keyLength + 3309;
+/** Byte length of an ML-DSA-65 public key. */
+export const PUBLIC_KEY_LENGTH = 1952;
+
+/** Byte length of a pure ML-DSA-65 signature alone. */
+export const SIGNATURE_LENGTH = 3309;
+
+const keyLength = PUBLIC_KEY_LENGTH;
 
 function derive(seed: Uint8Array, purpose: string) {
   if (seed.length !== 32) {
@@ -93,7 +97,12 @@ function isStatement(payload: Uint8Array) {
   return reserved.every((byte, index) => payload[index] === byte);
 }
 
-/** Holds a session signer with its DID fixed as the FIPS 204 context. */
+/**
+ * Holds a signing key and the identifier derived from its public key. Every
+ * statement of the row protocol is signed under the empty FIPS 204 context:
+ * the algorithm binds a signature to the key that made it, and a verifier
+ * derives the signer's identifier from that key.
+ */
 export class SigningKey {
   readonly #secret: Uint8Array;
   readonly #public: Uint8Array;
@@ -117,33 +126,32 @@ export class SigningKey {
     return this.#did;
   }
 
-  /** Signs a payload with fresh randomness unless reproducible bytes are required. */
+  /**
+   * Signs a payload with fresh randomness unless reproducible bytes are
+   * required. Returns the signature alone: a message carries the key apart
+   * from it.
+   */
   sign(payload: Uint8Array, deterministic = false) {
     if (isStatement(payload)) throw new Error("Unsupported identity statement");
-    const signature = ml_dsa65.sign(payload, this.#secret, {
-      context: utf8.encode(this.#did),
+    return ml_dsa65.sign(payload, this.#secret, {
       extraEntropy: deterministic ? false : undefined,
     });
-    const proof = new Uint8Array(PRINCIPAL_SIGNATURE_LENGTH);
-    proof.set(this.#public);
-    proof.set(signature, keyLength);
-    return proof;
   }
 }
 
-/** Checks the exact proof form, key identifier, payload and principal context. */
-export function verifyPrincipalSignature(
-  did: string,
+/**
+ * Checks a raw signature against a public key that travels apart from it.
+ *
+ * @returns The key's identifier, or `undefined` when the check fails.
+ */
+export function verifySignature(
+  key: Uint8Array,
   payload: Uint8Array,
-  proof: Uint8Array,
+  signature: Uint8Array,
 ) {
   if (
-    proof.length !== PRINCIPAL_SIGNATURE_LENGTH || !parseDid(did) ||
+    key.length !== keyLength || signature.length !== SIGNATURE_LENGTH ||
     isStatement(payload)
-  ) return false;
-  const key = proof.subarray(0, keyLength);
-  return didFromPublicKey(key) === did &&
-    ml_dsa65.verify(proof.subarray(keyLength), payload, key, {
-      context: utf8.encode(did),
-    });
+  ) return;
+  if (ml_dsa65.verify(signature, payload, key)) return didFromPublicKey(key);
 }

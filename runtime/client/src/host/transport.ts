@@ -2,11 +2,15 @@
 
 import { parseAddressStrict } from "../address/mod.ts";
 import {
+  detachDelegation,
   didFromDigest,
   didFromPublicKey,
   parseDid,
+  proveOpen,
+  proveRenewal,
   type SigningKey,
-  verifyPrincipalSignature,
+  verifyDescription,
+  verifyWelcome,
 } from "../identity/mod.ts";
 import {
   checkedWelcome,
@@ -34,6 +38,7 @@ import {
   encodeResolution,
   type EndSession,
   type EventMessage,
+  openKeys,
   outcomeQuery,
   type Positions,
   type SavePattern,
@@ -475,7 +480,6 @@ export function interactionSession(socket: WebSocket) {
 }
 
 const welcomes = new WeakMap<WebSocket, Welcome>();
-const utf8 = new TextEncoder();
 
 /** Fetches a fresh description without credentials and verifies the pinned
  * deployment before following its same-authority socket location. */
@@ -487,14 +491,12 @@ export async function directorySocket(base: string, identity: string) {
     cache: "no-store",
   });
   if (!response.ok) throw new Error("Server description unavailable");
-  const { signature, ...description } = await response.json();
-  const bytes = utf8.encode(
-    "cf-row/description\0" + origin.host + "\0" + JSON.stringify(description),
+  // deno-lint-ignore no-explicit-any
+  const description: any = verifyDescription(
+    origin.host,
+    await response.json(),
   );
-  if (
-    description.identity !== identity || typeof signature !== "string" ||
-    !verifyPrincipalSignature(identity, bytes, Uint8Array.fromHex(signature))
-  ) {
+  if (description === undefined || description.identity !== identity) {
     throw new Error("Invalid server description signature");
   }
   const socket = new URL(description.socket, origin);
@@ -518,14 +520,6 @@ export async function directorySocket(base: string, identity: string) {
 /** Opens the session endpoint from a verified deployment description. */
 export async function sessionSocket(base: string, identity: string) {
   return (await directorySocket(base, identity)).socket;
-}
-
-function signed(domain: string, nonce: Bytes, suffix = "") {
-  return Uint8Array.of(
-    ...utf8.encode("cf-row/" + domain + "\0"),
-    ...nonce,
-    ...utf8.encode(suffix),
-  );
 }
 
 /** Authenticates a socket before exposing any row deliveries. Control messages
@@ -558,7 +552,7 @@ export function authenticateSocket(
       socket.send(
         encodeControl({
           kind: "renew",
-          signature: key.sign(signed("renew", renewalNonce)),
+          signature: proveRenewal(key, renewalNonce),
         }),
       );
     }, Math.floor(remaining / 2));
@@ -590,20 +584,15 @@ export function authenticateSocket(
         started = performance.now();
         serverTime = message.time;
         nonce = crypto.getRandomValues(new Uint8Array(16));
-        const signature = key.sign(
-          signed("open", message.nonce, identity + authority),
-        );
-        anchor = sessionAnchor(
-          identity,
-          message.nonce,
-          nonce,
-          signature.subarray(0, 1952),
-        );
+        const proof = proveOpen(key, message, authority);
+        const signingKey = key.publicKey;
+        anchor = sessionAnchor(identity, message.nonce, nonce, signingKey);
+        const links = (options.chain ?? []).map(detachDelegation);
         socket.send(encodeControl({
           kind: "open",
           clientNonce: nonce,
-          signingKey: key.did,
-          signature,
+          signingKey,
+          signature: proof,
           ...interactionFeatures(
             [
               ...(options.understands ?? ["base", "presence"]),
@@ -612,7 +601,9 @@ export function authenticateSocket(
             options.requires,
           ),
           scope: options.scope,
-          chain: options.chain ? [...options.chain] : [],
+          chain: links.map((link) => link.statement),
+          ...(links.length > 0 &&
+            { keys: openKeys(links.map((link) => link.issuerKey)) }),
           client: options.client,
           ...(options.core
             ? { clientKind: "engine" as const, core: options.core }
@@ -623,9 +614,11 @@ export function authenticateSocket(
       if (nonce && anchor && !active && message.kind === "welcome") {
         if (
           message.principal !== key.did ||
-          !verifyPrincipalSignature(
+          !verifyWelcome(
             identity,
-            signed("welcome", nonce, message.principal),
+            nonce,
+            message.principal,
+            message.serverKey,
             message.serverSignature,
           )
         ) {

@@ -48,7 +48,7 @@ export function boundWelcome(
         identity,
         nonce,
         open.clientNonce,
-        open.signature.subarray(0, 1952),
+        open.signingKey,
       ),
       welcome: {
         microMacKey: new Uint8Array(32),

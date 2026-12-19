@@ -168,7 +168,7 @@ describe("codec", () => {
       surface: "terminal",
     } as const;
     const signed = spaceReviewSigningBytes(review);
-    const offset = new TextEncoder().encode("cf-space-review/v1\0").length +
+    const offset = new TextEncoder().encode("cf-space-review/v2\0").length +
       32 + 4;
     expect(signed.subarray(offset, offset + 32).toHex()).toBe(v.inviteDigest);
     const signedNames = spaceReviewSigningBytes({
@@ -236,15 +236,31 @@ describe("codec", () => {
           corpus.spaces.nativeGrant,
         );
       expect(new Uint8Array(sha256(signed)).toHex()).toBe(
-        "28d2b4fa1a80d0ece1014705d3e2589b58e29137b409772e3e386869f29697de",
+        "3c08ac2dba076150a31f008e7679d44752933d93750365e7f3f8f14500217e28",
       );
-      expect(
-        spaceReviewEvidence(signed, new Uint8Array(5261)).slice(
-          0,
-          signed.length,
-        ),
-      ).toEqual(signed);
-      expect(() => spaceReviewEvidence(signed, new Uint8Array(5260))).toThrow();
+      const evidence = spaceReviewEvidence(
+        signed,
+        new Uint8Array(3309).fill(1),
+        new Uint8Array(1952).fill(2),
+      );
+      expect(evidence.slice(0, signed.length)).toEqual(signed);
+      expect(evidence.length).toBe(signed.length + 3309 + 1952);
+      expect(evidence.at(signed.length)).toBe(1);
+      expect(evidence.at(-1)).toBe(2);
+      expect(() =>
+        spaceReviewEvidence(
+          signed,
+          new Uint8Array(3308),
+          new Uint8Array(1952),
+        )
+      ).toThrow();
+      expect(() =>
+        spaceReviewEvidence(
+          signed,
+          new Uint8Array(3309),
+          new Uint8Array(1951),
+        )
+      ).toThrow();
     });
     it("retains ended subscriptions alongside surviving deltas", () => {
       for (const [count, hex] of corpus.spaces.batches.entries()) {

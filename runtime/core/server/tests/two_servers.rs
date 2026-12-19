@@ -1154,8 +1154,10 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
                     understands: vec![],
                     requires: vec![],
                     client_nonce: [0; 16],
-                    signing_key: signer.did().to_string(),
-                    signature: signer.try_sign(&challenge).unwrap().to_vec(),
+                    keys: vec![],
+                    signing_key: signer.public_key().to_vec(),
+                    signature: commonfabric_core_server::lifecycle::sign_open(signer, &challenge)
+                        .unwrap(),
                     chain: vec![],
                     scope: None,
                     client: None,
@@ -1172,7 +1174,8 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
                         )
                         .unwrap()
                     });
-                    open.chain.push(delegation.encode().unwrap());
+                    open.chain.push(delegation.encode_detached().unwrap());
+                    open.present(delegation.issuer_key.as_slice());
                 }
                 if let Ok(verified) =
                     chain::verify_open(&key, &open, &challenge, Some(&policy), client.now())

@@ -102,6 +102,7 @@ async function creator(origin: string, identity: string, key: SigningKey) {
         requestId: ++requestId,
         genesis: {
           ...genesis,
+          spaceKey: signer.publicKey.toHex(),
           signature: signer.sign(statement).toHex(),
         },
       });

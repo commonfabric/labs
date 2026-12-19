@@ -16,6 +16,7 @@ pub fn record(
     VerifiedSigner::verify(
         crypto,
         claim.signer,
+        &statement.key,
         &claim.signing_bytes()?,
         &statement.signature,
     )

@@ -1,12 +1,21 @@
 //! Canonical little-endian payloads. Each domain fixes the field order,
-//! DIDs are fixed ASCII, lengths count bytes or elements, and proofs are
-//! fixed-width suffixes. RULING-PENDING(IDENT-5) RULING-PENDING(IDENT-23)
+//! DIDs are fixed ASCII, lengths count bytes or elements, and a signature
+//! and the key that made it are fixed-width suffixes. RULING-PENDING(IDENT-5)
+//! RULING-PENDING(IDENT-23)
 
 use super::*;
-use crate::{DID_LEN, PRINCIPAL_SIGNATURE_LEN};
+use crate::{DID_LEN, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 
-const DELEGATION: &[u8] = b"cf-row/delegation\0";
-const REVOCATION: &[u8] = b"cf-row/revocation\0";
+/// The purpose of the signed bytes of a delegation.
+const DELEGATION: &[u8] = b"cf-row/delegation-v2\0";
+const REVOCATION: &[u8] = b"cf-row/revocation-v2\0";
+/// The purposes an earlier build wrote, with the record each opens. A
+/// record that opens with one is refused, and the reader logs why.
+const PREVIOUS: [(&[u8], &str); 3] = [
+    (b"cf-row/delegation\0", "a delegation"),
+    (b"cf-row/revocation\0", "a revocation"),
+    (b"cf-row/follow\0", "a release statement"),
+];
 const SCOPE: &[u8] = b"cf-row/scope\0";
 pub(crate) const MAX_ITEMS: usize = 65_536;
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024 + 64;
@@ -98,11 +107,14 @@ impl Scope {
     }
 }
 
-pub(crate) fn signed(mut bytes: Vec<u8>, proof: &[u8]) -> Result<Vec<u8>> {
-    if proof.len() != PRINCIPAL_SIGNATURE_LEN || bytes.len() + proof.len() > MAX_BYTES {
+/// Appends the signature, alone, and then the key that made it.
+pub(crate) fn signed(mut bytes: Vec<u8>, signature: &[u8], key: &PublicKey) -> Result<Vec<u8>> {
+    if signature.len() != SIGNATURE_LEN || bytes.len() + SIGNATURE_LEN + PUBLIC_KEY_LEN > MAX_BYTES
+    {
         return Err(Invalid);
     }
-    bytes.extend(proof);
+    bytes.extend(signature);
+    bytes.extend(key);
     Ok(bytes)
 }
 
@@ -161,34 +173,71 @@ impl<K: WireKind> SignedDelegation<K> {
         if let Some(end) = self.expires {
             out.extend(end.to_le_bytes());
         }
-        if out.len() + PRINCIPAL_SIGNATURE_LEN > MAX_BYTES {
+        if out.len() + SIGNATURE_LEN + PUBLIC_KEY_LEN > MAX_BYTES {
             return Err(Invalid);
         }
         Ok(out)
     }
 
+    /// Appends the signature and then the issuer's key to the signed bytes.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        signed(self.signing_bytes()?, &self.signature)
+        signed(self.signing_bytes()?, &self.signature, &self.issuer_key)
+    }
+
+    /// Encodes for a reader that already holds the issuer's key: the signed
+    /// bytes and then the signature, with no key after it.
+    pub fn encode_detached(&self) -> Result<Vec<u8>> {
+        let mut bytes = self.signing_bytes()?;
+        if self.signature.len() != SIGNATURE_LEN {
+            return Err(Invalid);
+        }
+        bytes.extend(&self.signature);
+        Ok(bytes)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::read(bytes, None)
+    }
+
+    /// Reads what [`Self::encode_detached`] wrote. `key_of` returns the key
+    /// the reader holds for an issuer. An issuer it holds no key for is
+    /// refused.
+    pub fn decode_detached(bytes: &[u8], key_of: KeyOf<'_>) -> Result<Self> {
+        Self::read(bytes, Some(key_of))
+    }
+
+    fn read(bytes: &[u8], key_of: Option<KeyOf<'_>>) -> Result<Self> {
         let mut r = Reader::new(bytes, DELEGATION)?;
+        let id = r.fixed()?;
+        let issuer = r.did()?;
+        let delegate = r.did()?;
+        let kind = K::decode_tag(r.byte()?)?;
+        let scope = {
+            let n = u32::from_le_bytes(r.fixed()?) as usize;
+            Scope::decode(r.take(n)?)?
+        };
+        let not_before = u64::from_le_bytes(r.fixed()?);
+        let expires = if r.flag()? {
+            Some(u64::from_le_bytes(r.fixed()?))
+        } else {
+            None
+        };
+        let signature = r.take(SIGNATURE_LEN)?.to_vec();
+        let issuer_key = Box::new(match key_of {
+            Some(key_of) => key_of(&issuer).ok_or(Invalid)?,
+            None => r.fixed()?,
+        });
+        r.end()?;
         let link = Self {
-            id: r.fixed()?,
-            issuer: r.did()?,
-            delegate: r.did()?,
-            kind: K::decode_tag(r.byte()?)?,
-            scope: {
-                let n = u32::from_le_bytes(r.fixed()?) as usize;
-                Scope::decode(r.take(n)?)?
-            },
-            not_before: u64::from_le_bytes(r.fixed()?),
-            expires: if r.flag()? {
-                Some(u64::from_le_bytes(r.fixed()?))
-            } else {
-                None
-            },
-            signature: r.proof()?,
+            id,
+            issuer,
+            delegate,
+            kind,
+            scope,
+            not_before,
+            expires,
+            issuer_key,
+            signature,
         };
         link.validate()?;
         Ok(link)
@@ -213,19 +262,23 @@ impl Revocation {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        signed(self.signing_bytes(), &self.signature)
+        signed(self.signing_bytes(), &self.signature, &self.key)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes, REVOCATION)?;
+        let issuer = r.did()?;
+        let target = if r.flag()? {
+            Target::Delegate(r.did()?)
+        } else {
+            Target::Id(r.fixed()?)
+        };
+        let (signature, key) = r.signed()?;
         Ok(Self {
-            issuer: r.did()?,
-            target: if r.flag()? {
-                Target::Delegate(r.did()?)
-            } else {
-                Target::Id(r.fixed()?)
-            },
-            signature: r.proof()?,
+            issuer,
+            target,
+            key,
+            signature,
         })
     }
 }
@@ -237,7 +290,16 @@ impl<'a> Reader<'a> {
         if bytes.len() > MAX_BYTES {
             return Err(Invalid);
         }
-        Ok(Self(bytes.strip_prefix(domain).ok_or(Invalid)?))
+        let Some(rest) = bytes.strip_prefix(domain) else {
+            if let Some((_, record)) = PREVIOUS
+                .iter()
+                .find(|(purpose, _)| bytes.starts_with(purpose))
+            {
+                crate::warn_old_style(record);
+            }
+            return Err(Invalid);
+        };
+        Ok(Self(rest))
     }
 
     pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -288,10 +350,20 @@ impl<'a> Reader<'a> {
             .map(Some)
     }
 
-    pub(crate) fn proof(self) -> Result<Vec<u8>> {
-        if self.0.len() != PRINCIPAL_SIGNATURE_LEN {
-            return Err(Invalid);
+    /// Reads the signature and then the key that made it, which end the
+    /// record.
+    pub(crate) fn signed(mut self) -> Result<(Vec<u8>, Box<PublicKey>)> {
+        let signature = self.take(SIGNATURE_LEN)?.to_vec();
+        let key = Box::new(self.fixed()?);
+        self.end()?;
+        Ok((signature, key))
+    }
+
+    fn end(self) -> Result<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(Invalid)
         }
-        Ok(self.0.to_vec())
     }
 }

@@ -3,9 +3,7 @@
 
 mod wire;
 
-use crate::{
-    Delegation, IdentityError, LineageId, MlDsa65Did, verify_chain, verify_principal_signature,
-};
+use crate::{Delegation, IdentityError, LineageId, MlDsa65Did, verify_chain};
 use IdentityError::InvalidStatement as Invalid;
 use sha2::{Digest, Sha256};
 
@@ -15,6 +13,9 @@ pub type Hash = [u8; 32];
 #[derive(Clone, Eq, PartialEq)]
 pub struct SignedStatement {
     pub statement: Statement,
+    /// The signer's public key. The signature does not cover it.
+    pub key: Box<crate::PublicKey>,
+    /// The signature alone.
     pub signature: Vec<u8>,
 }
 
@@ -130,13 +131,14 @@ impl Statement {
         let signature = key.try_sign(&self.signing_bytes()?)?.to_vec();
         Ok(SignedStatement {
             statement: self,
+            key: Box::new(*key.public_key()),
             signature,
         })
     }
 }
 
 impl SignedStatement {
-    /// Commits to the proof as well as the signed payload.
+    /// Commits to the signature and the key as well as the signed payload.
     pub fn digest(&self) -> Result<Hash> {
         Ok(Sha256::digest(self.encode()?).into())
     }
@@ -204,6 +206,9 @@ pub fn verify_statement(
             key
         }
     };
-    verify_principal_signature(signer.as_str(), &bytes, &signed.signature)?;
+    if crate::did_from_public_key(&signed.key) != *signer {
+        return Err(IdentityError::KeyMismatch);
+    }
+    crate::verify_signature(&signed.key, &bytes, &signed.signature)?;
     Ok(())
 }

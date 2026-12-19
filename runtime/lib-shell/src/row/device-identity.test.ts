@@ -8,11 +8,14 @@ import type { Bytes } from "@commonfabric/client/protocol";
 import { RowDriver } from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
+  detachDelegation,
+  didFromPublicKey,
   encodeDelegation,
   fullScope,
   issueDelegation,
   type Scope,
   SigningKey,
+  welcomeStatement,
 } from "../../../client/src/identity/mod.ts";
 import { boundWelcome, savedDevice } from "../../test/device.fixture.ts";
 import { reviewedAction } from "./confirmation.ts";
@@ -69,7 +72,6 @@ describe("DeviceIdentity", () => {
       offers: ["base"],
       requires: [],
     });
-    const encode = new TextEncoder();
     const welcome = {
       kind: "welcome" as const,
       principal: root.did,
@@ -78,11 +80,10 @@ describe("DeviceIdentity", () => {
       retryWindowMs: 1n,
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
-      serverSignature: server.sign(Uint8Array.of(
-        ...encode.encode("cf-row/welcome\0"),
-        ...handshake.message.clientNonce,
-        ...encode.encode(root.did),
-      )),
+      serverKey: server.publicKey,
+      serverSignature: server.sign(
+        welcomeStatement(handshake.message.clientNonce, root.did),
+      ),
     };
     expect(() => handshake.accept({ ...welcome, principal: server.did }))
       .toThrow();
@@ -137,8 +138,10 @@ describe("DeviceIdentity", () => {
           requires: [],
         },
       );
-      expect(handshake.message.chain).toEqual([signed]);
-      expect(handshake.message.signingKey).toBe(request.did);
+      expect(handshake.message.chain)
+        .toEqual([detachDelegation(signed).statement]);
+      expect(handshake.message.keys).toEqual([person.publicKey]);
+      expect(didFromPublicKey(handshake.message.signingKey)).toBe(request.did);
       // The request's only data is the key's identifier, and the device
       // has none.
       expect([JSON.stringify(request), JSON.stringify(device)])
@@ -251,7 +254,7 @@ describe("DeviceIdentity", () => {
           offers: ["base"],
           requires: [],
         }).message.chain,
-      ).toEqual([newer]);
+      ).toEqual([detachDelegation(newer).statement]);
 
       // Neither an earlier statement, another principal's, nor another
       // scope replaces it.

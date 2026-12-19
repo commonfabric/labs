@@ -109,12 +109,17 @@ describe("manifest", () => {
       identity: key.did,
     };
     const signature = key.sign(encoder.encode(
-      "cf-row/description\0" + origin.host + "\0" + JSON.stringify(description),
+      "cf-row/description-v2\0" + origin.host + "\0" +
+        JSON.stringify(description),
     )).toHex();
     const publish = () =>
       data.set(
         "/.well-known/cf-server",
-        encoder.encode(JSON.stringify({ ...description, signature })),
+        encoder.encode(JSON.stringify({
+          ...description,
+          key: key.publicKey.toHex(),
+          signature,
+        })),
       );
     publish();
     // Startup must succeed without requesting any lazy module.

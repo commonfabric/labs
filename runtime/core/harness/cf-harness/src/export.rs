@@ -279,10 +279,11 @@ pub(crate) fn write_below(
         schema: Stamp::current(),
         session: session.clone(),
         signer: key.did().to_string(),
-        proof: String::new(),
+        key: hex::encode(key.public_key()),
+        signature: String::new(),
         digest: ExportSeal::chain(&files),
     };
-    seal.proof = hex::encode(
+    seal.signature = hex::encode(
         key.try_sign(&seal.statement())
             .map_err(|error| error.to_string())?,
     );
