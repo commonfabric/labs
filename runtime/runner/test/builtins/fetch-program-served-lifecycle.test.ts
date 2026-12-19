@@ -38,6 +38,7 @@ import { isRawBuiltinResult, type raw } from "../../src/module.ts";
 import { Runtime } from "../../src/runtime.ts";
 import type { IExtendedStorageTransaction } from "../../src/storage/interface.ts";
 import { EmulatedStorageManager } from "../../src/storage/v2-emulate.ts";
+import { holdTransaction } from "../../src/transaction-hold.ts";
 import { newSharedServer } from "../memory-v2-test-utils.ts";
 
 const service = await Identity.fromPassphrase("program-lifecycle-service");
@@ -267,6 +268,11 @@ describe("fetch-program-served-lifecycle", () => {
           enqueue({ ...effect, flush: () => {} });
         };
       }
+      // The cells the builtin binds to `tx` share a hold on it, which waits
+      // for the commit with a callback of its own (`transaction-hold.ts`).
+      // Made here, ahead of the stub below, the hold leaves that stub
+      // collecting only the builtin's callbacks.
+      holdTransaction(tx);
       const register = tx.addCommitCallback.bind(tx);
       using _acceptance = deferAcceptance
         ? stub(tx, "addCommitCallback", (callback) =>

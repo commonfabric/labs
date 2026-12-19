@@ -1,7 +1,7 @@
 import type { CellScope, JSONSchema } from "@commonfabric/api";
 import type { Cell, IExtendedStorageTransaction } from "@commonfabric/runner";
 import {
-  cellTx,
+  cellBinding,
   DEFAULT_CELL_SCOPE,
   entityIdFrom,
   isPieceDocument,
@@ -186,7 +186,7 @@ function targetKindOf(
 ): string {
   try {
     const target = documentOnly(
-      pieces.runtime.getCellFromLink(held, undefined, cellTx(base))
+      pieces.runtime.getCellFromLink(held, undefined, cellBinding(base))
         .resolveAsCell(),
     );
     return isPieceDocument(pieces.runtime, target) ? "piece" : "not-piece";

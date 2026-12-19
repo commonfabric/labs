@@ -1069,18 +1069,23 @@ The rules that keep this true:
 
 - A cell keeps its runtime, its transaction, the frame it was built under, and
   the label view it carries in ECMAScript-private fields that no member hands
-  out. Host code reaches them through functions of the runner that pattern code
-  cannot import: `cellRuntime()`, `cellTx()`, `exportCell()`, and
-  `getCarriedCfcLabelView()`. Host code that passes a settle callback, which
-  receives the transaction, or stream-send options, which name the durable
-  event id, does so through `setCell()` and `sendEvent()`; a cell's own `set()`
-  and `send()` take only the value.
+  out. Once its transaction has committed, the cell keeps only the scope
+  identity and the local-read restriction the transaction read with, and the
+  frame keeps no transaction (`transaction-hold.ts`). Host code reaches them
+  through functions of the runner that pattern code cannot import:
+  `cellRuntime()`, `cellTx()`, `cellScopeKeyIdentity()`,
+  `cellUsesLocalReads()`, `exportCell()`, and `getCarriedCfcLabelView()`. Host
+  code that passes a settle callback, which receives the transaction, or
+  stream-send options, which name the durable event id, does so through
+  `setCell()` and `sendEvent()`; a cell's own `set()` and `send()` take only the
+  value.
 - Those functions and `isCell()` recognize a cell by a private brand. An object
   built on the cell prototype, or shaped like a cell, does not carry it, so the
   host never takes such an object's word for its runtime, its transaction, or
   its labels. A `Reactive` proxy over a whole cell stands for that cell.
 - A cell's constructor, which pattern code reaches through any cell it holds,
-  throws unless it is given a runtime and a transaction the runtime created.
+  throws unless it is given a runtime and a transaction the runtime created, or
+  another cell's hold on one, which pattern code never holds.
   `withTx()` and `getAsQueryResult()` refuse any other transaction as well.
 - The cell class, its prototype, and each cell are frozen, so pattern code
   cannot change what a cell's members do for the host code that later reads

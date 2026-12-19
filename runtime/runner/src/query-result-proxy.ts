@@ -19,6 +19,12 @@ import type {
 import { isSingleReadTx } from "./storage/extended-storage-transaction.ts";
 import { ignoreReadForScheduling } from "./storage/reactivity-log.ts";
 import {
+  type CellTransaction,
+  holdTransaction,
+  TransactionHold,
+  transactionOf,
+} from "./transaction-hold.ts";
+import {
   cfcAcquisitionViewForDereferenceTraces,
   type CfcLabelView,
   cloneCfcLabelView,
@@ -47,7 +53,7 @@ type ProxyCache = {
 };
 
 const proxyCacheByTx = new WeakMap<
-  IExtendedStorageTransaction,
+  IExtendedStorageTransaction | TransactionHold,
   ProxyCache
 >();
 // The index a read with no transaction of its own is cached under, one per
@@ -71,9 +77,13 @@ const defaultTxFor = (runtime: Runtime): IExtendedStorageTransaction => {
 };
 
 const getProxyCache = (
-  tx: IExtendedStorageTransaction | undefined,
+  tx: CellTransaction | undefined,
   runtime: Runtime,
 ): ProxyCache => {
+  // `createQueryResultProxy()` hands its views the hold on a transaction in
+  // place of the transaction where there is one, so a view asked for through
+  // a cell after the commit is indexed as the one asked for before it, and as
+  // the one asked for through the transaction itself.
   const cacheIndex = tx ?? defaultTxFor(runtime);
   let txCache = proxyCacheByTx.get(cacheIndex);
   if (!txCache) {
@@ -258,7 +268,7 @@ const arrayMethods: { [key: string]: ArrayMethodType } = {
  */
 export function createQueryResultProxy<T>(
   runtime: Runtime,
-  tx: IExtendedStorageTransaction | undefined,
+  tx: CellTransaction | undefined,
   link: NormalizedFullLink,
   depth: number = 0,
   cfcLabelView?: CfcLabelView,
@@ -279,11 +289,19 @@ export function createQueryResultProxy<T>(
   // An unmarked caller who supplies no transaction gets a genuinely fresh one
   // per access rather than whatever `readTx()` would hand back, so the handle
   // cannot be pinned to an ambient transaction that has since gone stale.
-  const pinned = tx?.isLazyMaterialize() === true;
+  //
+  // The handle holds the transaction through the hold on it
+  // (`transaction-hold.ts`) where there is one, whether the caller supplied
+  // the transaction or a cell's hold on it. It then reads through the
+  // transaction while it is open, and afresh once it has committed, as a
+  // handle holding the transaction does, without keeping the transaction.
+  const binding = viewBinding(tx);
+  const open = transactionOf(binding);
+  const pinned = open?.isLazyMaterialize() === true;
   return createViewProxy(
     runtime,
-    pinned ? tx : tx === undefined ? runtime.edit() : runtime.readTx(tx),
-    tx,
+    pinned ? open! : tx === undefined ? runtime.edit() : runtime.readTx(open),
+    binding,
     link,
     depth,
     cfcLabelView,
@@ -292,15 +310,33 @@ export function createQueryResultProxy<T>(
 }
 
 /**
+ * Returns what a view asked for through `tx` holds: the hold on `tx` where it
+ * has one, and otherwise `tx` itself. A read that opened its transaction for
+ * itself keeps that transaction, so that the cells it mints still bind to none
+ * (`txForMintedCell()`).
+ */
+function viewBinding(
+  tx: CellTransaction | undefined,
+): CellTransaction | undefined {
+  if (
+    tx === undefined || tx instanceof TransactionHold || isSingleReadTx(tx)
+  ) return tx;
+  return holdTransaction(tx) ?? tx;
+}
+
+/**
  * The transaction a cell minted from a view binds to: the one the view was made
- * against, unless a read opened that one for itself, as `Cell.get()` does for a
- * caller with no open transaction. Such a cell outlives the read and binds to
- * none (see `markSingleReadTx()`).
+ * against, or the hold it was made against, unless a read opened that one for
+ * itself, as `Cell.get()` does for a caller with no open transaction. Such a
+ * cell outlives the read and binds to none (see `markSingleReadTx()`).
  */
 function txForMintedCell(
-  tx: IExtendedStorageTransaction | undefined,
-): IExtendedStorageTransaction | undefined {
-  return tx !== undefined && isSingleReadTx(tx) ? undefined : tx;
+  tx: CellTransaction | undefined,
+): CellTransaction | undefined {
+  return tx !== undefined && !(tx instanceof TransactionHold) &&
+      isSingleReadTx(tx)
+    ? undefined
+    : tx;
 }
 
 /**
@@ -332,7 +368,7 @@ function isGenericObjectMember(prop: string, member: unknown): boolean {
 function createViewProxy<T>(
   runtime: Runtime,
   viewTx: IExtendedStorageTransaction,
-  tx: IExtendedStorageTransaction | undefined,
+  tx: CellTransaction | undefined,
   link: NormalizedFullLink,
   depth: number,
   cfcLabelView: CfcLabelView | undefined,
@@ -343,10 +379,18 @@ function createViewProxy<T>(
   // unpinned one resolves afresh, so it tracks current state once its original
   // has finished. A child of an unpinned tx-less view inherits that view's own
   // transaction rather than minting one per child.
+  //
+  // So the closures below keep `viewTx` only as `pinnedTx` and `ownTx`. A view
+  // asked for with a transaction, or with a cell's hold on one, keeps neither,
+  // so that a view taken before that transaction commits does not keep it
+  // after (`transaction-hold.ts`). The construction below reads through
+  // `viewTx` itself.
+  const pinnedTx = pinned ? viewTx : undefined;
+  const ownTx = tx === undefined ? viewTx : undefined;
   const readTx = (): IExtendedStorageTransaction =>
-    pinned ? viewTx : runtime.readTx(tx);
+    pinnedTx ?? runtime.readTx(transactionOf(tx));
   const childViewTx = (): IExtendedStorageTransaction =>
-    pinned ? viewTx : runtime.readTx(tx ?? viewTx);
+    pinnedTx ?? runtime.readTx(ownTx ?? transactionOf(tx));
   // The instant a pinned view describes. A child built inside a parent's trap
   // inherits that parent's instant rather than taking a later one, which is
   // what `issueReadEpoch` hands back while a read is already walking. An
@@ -362,12 +406,12 @@ function createViewProxy<T>(
   // written; this is the schema-LESS path, which a lift's argument does not
   // take, and the shape of these traps makes the by-hand form a worse trade.
   const atEpoch = <T>(body: () => T): T => {
-    if (epoch === undefined || !viewTx.hasWrites()) return body();
-    const previous = viewTx.enterReadEpoch(epoch);
+    if (epoch === undefined || !pinnedTx?.hasWrites()) return body();
+    const previous = pinnedTx.enterReadEpoch(epoch);
     try {
       return body();
     } finally {
-      viewTx.exitReadEpoch(previous);
+      pinnedTx.exitReadEpoch(previous);
     }
   };
   // Check recursion depth
@@ -645,7 +689,9 @@ function createViewProxy<T>(
         // lift's result crosses one by construction. A finished view returns
         // `undefined` for it, which is what a live one returns for a value
         // with no `then`; every other property still refuses.
-        if (prop === "then" && pinned && !isReadable(viewTx)) return undefined;
+        if (
+          prop === "then" && pinnedTx !== undefined && !isReadable(pinnedTx)
+        ) return undefined;
 
         // The back-pointer to the cell is not an answer from the document, and
         // reads nothing: it comes ahead of the kind check, so a view whose
@@ -1132,8 +1178,11 @@ export type ViewReadOut = {
   /** The runtime the view reads through. */
   readonly runtime: Runtime;
 
-  /** The transaction the view was asked for, which a minted cell is bound to. */
-  readonly tx: IExtendedStorageTransaction | undefined;
+  /**
+   * The transaction the view was asked for, or a cell's hold on it, which a
+   * minted cell is bound to.
+   */
+  readonly tx: CellTransaction | undefined;
 
   /** The transaction a read made now goes through. */
   readonly readTx: () => IExtendedStorageTransaction;
