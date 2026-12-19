@@ -331,7 +331,8 @@ impl Shared {
             return Ok(true);
         }
         let open = |space| -> HostResult<_> {
-            let path = crate::directory::layout::locate(&self.root.join("data"), space)?;
+            let path =
+                crate::directory::layout::locate(&self.space_root(space).join("data"), space)?;
             Ok(ParkedRead::open(path.join("space.sqlite"))?)
         };
         for (source, key) in self.catalog.mounted_exports(id)? {
@@ -486,10 +487,11 @@ impl Directory {
         }
         let exports = inputs.iter().map(|i| i.source).collect::<Vec<_>>();
         let path = |space| -> HostResult<PathBuf> {
-            Ok(
-                crate::directory::layout::locate(&self.shared.root.join("data"), space)?
-                    .join("space.sqlite"),
-            )
+            Ok(crate::directory::layout::locate(
+                &self.shared.space_root(space).join("data"),
+                space,
+            )?
+            .join("space.sqlite"))
         };
         let mut nodes = Vec::new();
         for &source in &sources {

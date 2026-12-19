@@ -1248,7 +1248,7 @@ pub(super) fn remember_genesis(
 
 impl super::Directory {
     pub(crate) fn public_key(&self, id: super::SpaceId) -> HostResult<Option<Vec<u8>>> {
-        public_key(&self.shared.root, id)
+        public_key(&self.shared.space_root(id), id)
     }
 
     /// A refused predecessor also satisfies CLIENT-116 ordering. The query
@@ -1290,8 +1290,8 @@ impl super::Directory {
             if shared.fenced(space) {
                 return Ok(false);
             }
-            let file =
-                super::layout::locate(&shared.root.join("data"), space)?.join("space.sqlite");
+            let file = super::layout::locate(&shared.space_root(space).join("data"), space)?
+                .join("space.sqlite");
             if !file.try_exists()? {
                 return Ok(false);
             }

@@ -797,7 +797,15 @@ pub(crate) struct Shared {
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    /// Host-level files: the catalog, the writer lock, parking and follow
+    /// settings, file jobs. A space's own files (its record, data
+    /// directory and restore journal) live here too unless it has a root
+    /// of its own: see [`Shared::space_root`].
     pub(super) root: PathBuf,
+    /// Spaces whose files the host keeps under a root of their own (each
+    /// with its own `records`, `data` and `restore` trees), such as the
+    /// mountpoint of the space's own dataset.
+    space_roots: std::sync::RwLock<BTreeMap<SpaceId, PathBuf>>,
     pub(crate) policy: CreationPolicy,
     pub(super) preview_bytes: Arc<tokio::sync::Semaphore>,
     pub(super) previews: Mutex<space_instance::SenderQueueQuota>,
@@ -1051,6 +1059,7 @@ impl Directory {
             preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
+            space_roots: Default::default(),
             policy,
             registry: Default::default(),
             pending: Default::default(),
@@ -1192,11 +1201,12 @@ fn reconcile(
     active: super::catalog::Active,
     deadlines: &mut Vec<(SpaceId, u64, u64)>,
 ) -> HostResult<bool> {
-    let root = &shared.root;
+    let id = active.id;
+    let root = shared.space_root(id);
+    let root = root.as_path();
     let policy = &shared.policy;
     let effects = &shared.effects;
     let catalog = &shared.catalog;
-    let id = active.id;
     let recovered = SpaceSlot::new(read_registration(root, id)?);
     match recovered.record {
         Registration::Active { owner, .. } if owner == active.owner => {
@@ -1388,13 +1398,23 @@ impl SpaceSlot {
     fn discover(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
         directory.recover_deferred(id)?;
         if matches!(self.record, Registration::Unknown) {
-            self.record = read_registration(&directory.root, id)?;
+            self.record = read_registration(&directory.space_root(id), id)?;
         }
         Ok(())
     }
 
+    /// Whether the space has its database open, to write or to read.
+    fn holds_files(&self) -> bool {
+        self.live.is_some() || self.readers.lock().unwrap().is_some()
+    }
+
     pub(super) fn reopen(&self, directory: &Shared, id: SpaceId) -> HostResult<Option<Live>> {
-        self.open(&directory.root, &directory.policy, id, &directory.effects)
+        self.open(
+            &directory.space_root(id),
+            &directory.policy,
+            id,
+            &directory.effects,
+        )
     }
 
     pub(super) fn wake(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
@@ -1774,12 +1794,13 @@ impl Shared {
     pub(super) fn delete(&self, id: SpaceId, slot: &mut SpaceSlot) -> HostResult<()> {
         slot.fence();
         self.ingress.lock().unwrap().remove(&id);
-        publish(&self.root, id, &Registration::Deleted)?.sync_all()?;
+        let root = self.space_root(id);
+        publish(&root, id, &Registration::Deleted)?.sync_all()?;
         slot.record = Registration::Deleted;
         self.following.deleted(id);
         self.columns.remove_space(id);
         self.file_deadlines.lock().unwrap().remove(&id);
-        remove_data(&self.root, id)?;
+        remove_data(&root, id)?;
         self.catalog.release(id)
     }
 
@@ -1809,7 +1830,7 @@ impl Shared {
             self.create_new(actor, g, digest, slot, reviews)?
         };
         if matches!(result, Created { .. }) {
-            super::restore::remember_genesis(&self.root, g)?;
+            super::restore::remember_genesis(&self.space_root(id), g)?;
         }
         Ok(result)
     }
@@ -1832,8 +1853,9 @@ impl Shared {
         else {
             return Ok(Refused);
         };
-        if layout::locate(&self.root.join("data"), id)?.try_exists()?
-            || layout::locate(&self.root.join("restore"), id)?.try_exists()?
+        let root = self.space_root(id);
+        if layout::locate(&root.join("data"), id)?.try_exists()?
+            || layout::locate(&root.join("restore"), id)?.try_exists()?
         {
             return Err("Unregistered space data".into());
         }
@@ -1843,13 +1865,13 @@ impl Shared {
         slot.fence();
         let initialize = || {
             let (record, live) = self.initialize(actor, g, digest, reviews)?;
-            let directory = publish(&self.root, id, &record)?;
+            let directory = publish(&root, id, &record)?;
             HostResult::Ok((record, live, directory))
         };
         let (record, live, directory) = match initialize() {
             Ok(result) => result,
             Err(error) => {
-                remove_unpublished(&self.root, id)?;
+                remove_unpublished(&root, id)?;
                 self.catalog.release(id)?;
                 slot.record = Registration::Unknown;
                 return Err(error);
@@ -1874,9 +1896,10 @@ impl Shared {
     ) -> HostResult<(Registration, Live)> {
         let id = g.space_id;
         let created_at_ms = i64::try_from(g.created_at_ms)?;
-        layout::prepare(&self.root.join("records"), id)?;
-        layout::prepare(&self.root.join("restore"), id)?;
-        let path = layout::prepare(&self.root.join("data"), id)?;
+        let root = self.space_root(id);
+        layout::prepare(&root.join("records"), id)?;
+        layout::prepare(&root.join("restore"), id)?;
+        let path = layout::prepare(&root.join("data"), id)?;
         fs::create_dir(&path)?;
         let mut store = Store::open(path.join("space.sqlite"))?;
         let instance = *space_instance(&store)?.as_bytes();
@@ -1900,7 +1923,7 @@ impl Shared {
             core.reviews().register_creation_grant(review, now)?;
         }
         self.policy.configure(&mut core);
-        checkpoint(&self.root, id, core.store())?;
+        checkpoint(&root, id, core.store())?;
         let generation = core
             .space(actor)
             .map_err(|_| "Genesis owner unavailable")?
@@ -2023,6 +2046,86 @@ impl Shared {
         tokio::task::spawn_blocking(move || shared.close(turn)).await?
     }
 
+    /// Where `id`'s own files live (its record, data directory and restore
+    /// journal, each in its tree): the root it was mounted at, or the
+    /// host's.
+    pub(crate) fn space_root(&self, id: SpaceId) -> PathBuf {
+        self.space_roots
+            .read()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| self.root.clone())
+    }
+
+    /// Keeps `id`'s files under `root`, an existing directory and not a
+    /// symlink, from now on, creating its `records`, `data` and `restore`
+    /// trees if they are missing. Mounting a space at the root it has is a
+    /// no-op; at another, an error, as is mounting a space that is open.
+    pub(crate) async fn mount(self: &Arc<Self>, id: SpaceId, root: &Path) -> HostResult<()> {
+        if !root.symlink_metadata()?.is_dir() {
+            return Err("A space root must be a directory, not a symlink".into());
+        }
+        let root = root.canonicalize()?;
+        if root == self.root.canonicalize()? {
+            return Err("A space root cannot be the host's root".into());
+        }
+        for name in ["records", "data", "restore"] {
+            let dir = root.join(name);
+            match fs::create_dir(&dir) {
+                Ok(()) => File::open(&root)?.sync_all()?,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err("Invalid space root layout".into());
+            }
+        }
+        let mut turn = self.stoppable_turn(id).await?;
+        if let Some(current) = self.space_roots.read().unwrap().get(&id) {
+            return if *current == root {
+                Ok(())
+            } else {
+                Err("The space has another root: unmount it first".into())
+            };
+        }
+        if turn.slot.holds_files() {
+            return Err("The space is open: evict it first".into());
+        }
+        // Read again from the new root.
+        turn.slot.record = Registration::Unknown;
+        self.space_roots.write().unwrap().insert(id, root);
+        Ok(())
+    }
+
+    /// Keeps `id`'s files under the host's root again. Only for a space the
+    /// gate refuses and that is not open (evicted, or never opened since
+    /// it was mounted): the host holds none of its files, and opens none
+    /// until it is mounted again.
+    pub(crate) async fn unmount(self: &Arc<Self>, id: SpaceId) -> HostResult<()> {
+        let refused = || match self.admit_local(id) {
+            Ok(Some(_)) => Err("Only a space the gate refuses can be unmounted"),
+            _ => Ok(()),
+        };
+        refused()?;
+        let mut turn = self.stoppable_turn(id).await?;
+        refused()?;
+        if turn.slot.holds_files() {
+            return Err("The space is open: evict it first".into());
+        }
+        turn.slot.record = Registration::Unknown;
+        self.space_roots.write().unwrap().remove(&id);
+        Ok(())
+    }
+
+    /// `id`'s turn, unless the directory stops first.
+    async fn stoppable_turn(&self, id: SpaceId) -> HostResult<Turn> {
+        tokio::select! {
+            _ = self.stop.cancelled() => Err("The directory has stopped".into()),
+            turn = self.turn_holding(id, None) => Ok(turn),
+        }
+    }
+
     /// Ends and joins the background catch-up jobs that write or read `id`,
     /// off the async runtime: a job finishes its slice first.
     async fn end_jobs(self: &Arc<Self>, id: SpaceId) -> HostResult<()> {
@@ -2051,7 +2154,7 @@ impl Shared {
             }
         } else {
             // A space not woken since an unclean exit can still have a WAL.
-            let file = layout::locate(&self.root.join("data"), id)?.join("space.sqlite");
+            let file = layout::locate(&self.space_root(id).join("data"), id)?.join("space.sqlite");
             let mut wal = file.clone().into_os_string();
             wal.push("-wal");
             let unclean = match fs::metadata(&wal) {
@@ -2097,7 +2200,7 @@ impl Shared {
         let mut body = serde_json::json!({"spaceId":hex(&turn.id),"instances":[{
             "instanceId":hex(root.id.as_bytes()),"planHash":hex(&installed.hash.0),"rootViewId":view.0
         }]});
-        if let Ok(Some(key)) = super::restore::public_key(&self.root, turn.id) {
+        if let Ok(Some(key)) = super::restore::public_key(&self.space_root(turn.id), turn.id) {
             body["spaceKey"] = serde_json::Value::String(hex(&key));
         }
         Some(body)

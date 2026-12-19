@@ -668,7 +668,7 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
             match result {
                 Ok(Some(out)) if matches!(out.disposition, Disposition::Committed { .. }) => {
                     installed = true;
-                    checkpoint(&dir.root, id, live.core.store())?;
+                    checkpoint(&dir.space_root(id), id, live.core.store())?;
                     live.position = live
                         .core
                         .store()

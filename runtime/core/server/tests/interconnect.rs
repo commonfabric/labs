@@ -1320,6 +1320,227 @@ async fn only_a_space_the_gate_refuses_is_evicted() {
     assert!(error.to_string().contains("stopped"), "{error}");
 }
 
+/// Whether `root`'s `records`, `data` and `restore` trees hold nothing.
+fn trees_empty(root: &Path) -> bool {
+    ["records", "data", "restore"]
+        .iter()
+        .all(|tree| fs::read_dir(root.join(tree)).unwrap().next().is_none())
+}
+
+/// Space `n`'s own files under `root`, a root it is mounted at.
+fn mounted_files(root: &Path, n: u8) -> [PathBuf; 3] {
+    ["records", "data", "restore"].map(|tree| sharded_path(&root.join(tree), id(n)))
+}
+
+/// Replaces `to`'s contents with a copy of `from`'s.
+fn replace_with(from: &Path, to: &Path) {
+    fs::remove_dir_all(to).unwrap();
+    copy(from, to);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mounted_space_keeps_its_files_under_its_own_root_wherever_it_moves() {
+    let host = Host::start().await;
+    let mounts = tempfile::tempdir().unwrap();
+    let (first, second) = (mounts.path().join("first"), mounts.path().join("second"));
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    // A control no server has attached to waits; one a server has
+    // attached to resolves, and acts on its spaces.
+    let unserved = SpaceControl::default();
+    assert!(poll!(std::pin::pin!(unserved.attached())).is_pending());
+    timeout(socket::LIMIT, host.spaces.attached())
+        .await
+        .unwrap();
+    let space = space(10);
+    assert!(
+        host.spaces
+            .mount_space("did:example:10", first.clone())
+            .await
+            .is_err()
+    );
+    let link = mounts.path().join("link");
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    assert!(host.spaces.mount_space(space.as_str(), link).await.is_err());
+    host.spaces
+        .mount_space(space.as_str(), first.clone())
+        .await
+        .unwrap();
+    // Again at the same root is a no-op; at another, refused.
+    host.spaces
+        .mount_space(space.as_str(), first.clone())
+        .await
+        .unwrap();
+    let error = host
+        .spaces
+        .mount_space(space.as_str(), second.clone())
+        .await;
+    assert!(error.unwrap_err().to_string().contains("another root"));
+
+    host.gate.open(space.as_str(), 1);
+    host.gate.open(self::space(11).as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut route, 10).await);
+    let mut writes = vec![];
+    for n in 2..5 {
+        writes.push(commit(&mut route, target, n, grant(n + 10)).await);
+    }
+    // Another space, at the host's root, is open: it cannot be mounted.
+    let mut other = Route::open(&connection, 1, 11, 1).await;
+    let elsewhere = (id(11), created(&mut other, 11).await);
+    let other_root = mounts.path().join("other");
+    fs::create_dir_all(&other_root).unwrap();
+    let error = host
+        .spaces
+        .mount_space(self::space(11).as_str(), other_root)
+        .await;
+    assert!(error.unwrap_err().to_string().contains("open"));
+
+    let own = mounted_files(&first, 10);
+    assert!(own.iter().all(|path| path.exists()), "{own:?}");
+    assert!(host.own_files(10).iter().all(|path| !path.exists()));
+    #[cfg(target_os = "linux")]
+    assert!(!open_files(&first).is_empty());
+    // Only a space the gate refuses and that is not open is unmounted.
+    let error = host.spaces.unmount_space(space.as_str()).await.unwrap_err();
+    assert!(error.to_string().contains("refuses"), "{error}");
+    host.gate.seal(space.as_str());
+    let error = host.spaces.unmount_space(space.as_str()).await.unwrap_err();
+    assert!(error.to_string().contains("evict"), "{error}");
+    host.spaces.evict_space(space.as_str()).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(open_files(&first), Vec::<PathBuf>::new());
+    host.spaces.unmount_space(space.as_str()).await.unwrap();
+    host.spaces.unmount_space(space.as_str()).await.unwrap();
+
+    // Another host mounts a copy of the root, serves the space from it and
+    // lets it go.
+    replace_with(&first, &second);
+    let next = Host::start().await;
+    next.spaces.attached().await;
+    next.spaces
+        .mount_space(space.as_str(), second.clone())
+        .await
+        .unwrap();
+    next.gate.open(space.as_str(), 2);
+    let (_next_endpoint, next_connection) = next.router().await;
+    let mut moved = Route::open(&next_connection, 1, 10, 2).await;
+    for write in &writes {
+        assert!(matches!(
+            settled(&mut moved, target, write).await,
+            SettledState::Found(call::Outcome {
+                disposition: Disposition::Committed { .. },
+                ..
+            })
+        ));
+    }
+    let there = commit(&mut moved, target, 5, grant(15)).await;
+    next.gate.seal(space.as_str());
+    next.spaces.evict_space(space.as_str()).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(open_files(&second), Vec::<PathBuf>::new());
+    next.spaces.unmount_space(space.as_str()).await.unwrap();
+    assert!(trees_empty(&next.dir.path().join("directory")));
+    next.stop().await;
+
+    // Back on the first host, at its old root, with what the other wrote.
+    replace_with(&second, &first);
+    host.spaces
+        .mount_space(space.as_str(), first.clone())
+        .await
+        .unwrap();
+    host.gate.open(space.as_str(), 3);
+    let mut back = Route::open(&connection, 1, 10, 3).await;
+    for write in writes.iter().chain([&there]) {
+        assert!(matches!(
+            settled(&mut back, target, write).await,
+            SettledState::Found(_)
+        ));
+    }
+    let later = commit(&mut back, target, 6, grant(16)).await;
+    assert!(matches!(
+        settled(&mut back, target, &later).await,
+        SettledState::Found(_)
+    ));
+    commit(&mut other, elsewhere, 7, grant(17)).await;
+    // Nothing of the mounted space ever reached the host's own trees.
+    for path in host.own_files(10) {
+        assert!(!path.exists(), "{path:?}");
+    }
+    host.gate.seal(self::space(11).as_str());
+    host.spaces
+        .evict_space(self::space(11).as_str())
+        .await
+        .unwrap();
+    for path in host.own_files(11) {
+        assert!(path.exists(), "{path:?}");
+    }
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_copy_of_a_mounted_space_opens_with_every_committed_write() {
+    let host = Host::start().await;
+    let mounts = tempfile::tempdir().unwrap();
+    let (live, copied) = (mounts.path().join("live"), mounts.path().join("copied"));
+    fs::create_dir_all(&live).unwrap();
+    host.spaces.attached().await;
+    let space = space(10);
+    host.spaces
+        .mount_space(space.as_str(), live.clone())
+        .await
+        .unwrap();
+    host.gate.open(space.as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut route, 10).await);
+    let mut writes = vec![];
+    for n in 2..6 {
+        writes.push(commit(&mut route, target, n, grant(n + 10)).await);
+    }
+    // Committed, open and never evicted: the rows are still in the WAL, as
+    // a snapshot of a live dataset (or one a crashed host left) has them.
+    let data = &mounted_files(&live, 10)[1];
+    let wal = data.join("space.sqlite-wal");
+    assert!(fs::metadata(&wal).unwrap().len() > 0);
+    assert!(data.join("space.sqlite-shm").exists());
+    copy(&live, &copied);
+    assert!(
+        fs::metadata(mounted_files(&copied, 10)[1].join("space.sqlite-wal"))
+            .unwrap()
+            .len()
+            > 0
+    );
+
+    let next = Host::start().await;
+    next.spaces.attached().await;
+    next.spaces
+        .mount_space(space.as_str(), copied.clone())
+        .await
+        .unwrap();
+    next.gate.open(space.as_str(), 2);
+    let (_next_endpoint, next_connection) = next.router().await;
+    let mut moved = Route::open(&next_connection, 1, 10, 2).await;
+    for write in &writes {
+        assert!(matches!(
+            settled(&mut moved, target, write).await,
+            SettledState::Found(call::Outcome {
+                disposition: Disposition::Committed { .. },
+                ..
+            })
+        ));
+    }
+    let later = commit(&mut moved, target, 6, grant(16)).await;
+    assert!(matches!(
+        settled(&mut moved, target, &later).await,
+        SettledState::Found(_)
+    ));
+    assert!(trees_empty(&next.dir.path().join("directory")));
+    next.stop().await;
+    host.stop().await;
+}
+
 /// Every file under `paths`, with its bytes and when it last changed.
 fn snapshot(paths: &[PathBuf]) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
     let mut files = BTreeMap::new();
