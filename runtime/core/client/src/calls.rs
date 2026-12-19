@@ -41,9 +41,10 @@ impl Client {
             first_owner: self.principal.digest(),
             root: root.map(LineageId),
             created_at_ms: now(),
+            space_key: vec![],
             signature: vec![],
         };
-        genesis.signature = signer.try_sign(&genesis.signing_bytes())?.to_vec();
+        genesis.sign(signer)?;
         self.remember_space_key(signer.public_key())?;
         let request = Create {
             request_id: self.request_id()?,

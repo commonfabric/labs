@@ -170,9 +170,10 @@ impl Setup<'_> {
             first_owner: principal.0,
             created_at_ms: now(),
             root: Some(lineage),
+            space_key: vec![],
             signature: vec![],
         };
-        g.signature = signer.try_sign(&g.signing_bytes())?.to_vec();
+        g.sign(&signer)?;
         let CreateResult::Created { space_instance, .. } = directory.create(principal, &g)? else {
             return Err("Space creation refused".into());
         };

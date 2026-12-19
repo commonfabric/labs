@@ -665,7 +665,8 @@ export const List=pattern((s:PatternState<State>)=>({add:append(s),items:s.items
         requestId: 1,
         genesis: {
           ...genesis,
-          signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
+          spaceKey: signer.publicKey.toHex(),
+          signature: signer.signBare(genesisSigningBytes(genesis)).toHex(),
         },
       }));
       const reply = decodeSpaceMessage(await receive(owner));

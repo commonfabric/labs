@@ -219,9 +219,10 @@ fn genesis(n: u8, owner: u8, time: u64) -> Create {
         first_owner: id(owner),
         created_at_ms: time,
         root: None,
+        space_key: vec![],
         signature: vec![],
     };
-    g.signature = key(n).try_sign(&g.signing_bytes()).unwrap().to_vec();
+    g.sign(&key(n)).unwrap();
     Create {
         request_id: 1,
         genesis: g,
