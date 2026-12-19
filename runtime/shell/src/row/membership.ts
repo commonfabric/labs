@@ -50,7 +50,38 @@ export async function directoryFor(
   return openDirectory(driver, principal, result.entity);
 }
 
-/** Reads the one row of a reserved singleton, rejecting incomplete responses. */
+/** Reads only the released title of the space's designated root. */
+export async function rootTitle(driver: RowDriver, did: string) {
+  const space = spaceDigest(did);
+  const root = await driver.resolve(`cf://${location.host}/${did}/~root`);
+  if (
+    root.kind !== "found" || root.target.kind !== "instance" ||
+    root.space !== space
+  ) return;
+  const instance = root.entity;
+  const api = await driver.describe(instance, { space });
+  // Some roots publish their name as an ordinary output. A refused or
+  // empty title still takes precedence over that output.
+  const title = api.exports.find((e) => e.kind === "title") ??
+    api.exports.find((e) => e.kind === "output" && e.name === "name");
+  if (
+    !title || title.kind === "verb" || title.parameters.length ||
+    title.rows.kind !== "record" ||
+    title.rows.fields.length !== 1
+  ) return;
+  const { id: field, type } = title.rows.fields[0];
+  const scalar = type.kind === "optional" ? type.element : type;
+  if (scalar.kind !== "scalar" || scalar.name !== "string") return;
+  const rows = await driver.read(title.id, {
+    space,
+    instance,
+    projection: [field],
+  }, api);
+  const value = singleton(rows).get(field)?.value;
+  if (value?.kind === "text") return value.value;
+}
+
+/** Reads the one row of a singleton, rejecting incomplete responses. */
 export function singleton(rows: RowDelivery) {
   const updates = rows.edits.filter((e) => e.kind === "update");
   const placed = rows.edits.filter((e) => e.kind === "place");

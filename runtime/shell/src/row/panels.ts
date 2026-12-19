@@ -36,6 +36,7 @@ import {
   directoryFor,
   localSpace,
   membershipTarget,
+  rootTitle,
 } from "./membership.ts";
 import { shellStyles, spaceNavigation } from "./navigation.ts";
 import { proposalsPanel } from "./proposals.ts";
@@ -135,7 +136,7 @@ export async function displayPanels(
   mount?: (
     root: HTMLElement,
     sub: ViewSubscription,
-    title: HTMLElement,
+    showTitle: (value: string | undefined) => void,
   ) => Promise<void>,
 ) {
   const principal = device.principal;
@@ -181,6 +182,31 @@ export async function displayPanels(
 
   const connection = await connecting;
   const { driver } = connection;
+  let liveRootTitle = false;
+  let currentLink: HTMLAnchorElement | undefined;
+
+  function labelSpace(link: HTMLAnchorElement, value?: string) {
+    // A menu read can finish after the root starts publishing titles.
+    const label = liveRootTitle && link === currentLink
+      ? title.textContent
+      : value;
+    link.textContent = label?.trim() || "Space · " + link.title.slice(-6);
+  }
+
+  // A closed picker and rows below its scroll window need no reads. The
+  // directory socket can serve these snapshots without opening more sessions.
+  const reading = new WeakSet<Element>();
+  const titles = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting || reading.has(entry.target)) continue;
+      const link = entry.target as HTMLAnchorElement;
+      reading.add(link);
+      rootTitle(driver, link.title).then(
+        (value) => labelSpace(link, value),
+        () => labelSpace(link),
+      ).finally(() => reading.delete(link));
+    }
+  }, { root: menu });
 
   async function create() {
     const creator = await connecting;
@@ -247,9 +273,15 @@ export async function displayPanels(
       const spaces = await personal.spaces();
       const showSpace = (space: typeof spaces[number]) => {
         const line = element("p");
-        const destination = link(space.name || space.did, url(root(space.did)));
+        const destination = link("", url(root(space.did)));
         destination.title = space.did;
-        if (!space.name) destination.dataset.address = "";
+        destination.dir = "auto";
+        const saved = space.name.trim();
+        if (!saved && space.did === did) currentLink = destination;
+        labelSpace(destination, saved);
+        if (!saved && !(liveRootTitle && destination === currentLink)) {
+          titles.observe(destination);
+        }
         if (space.did === did) {
           destination.setAttribute("aria-current", "location");
         }
@@ -348,7 +380,13 @@ export async function displayPanels(
     const designation = result.target;
     const ui = interfaceView(result, description);
     if (!state.panel && ui && mount) {
-      await mount(app, ui, title);
+      liveRootTitle = address === root(did) &&
+        description.exports.some((e) => e.kind === "title");
+      if (liveRootTitle && currentLink) titles.unobserve(currentLink);
+      await mount(app, ui, (value) => {
+        title.textContent = value || "";
+        if (liveRootTitle && currentLink) labelSpace(currentLink);
+      });
       return;
     }
     const history = state.panel === "history";

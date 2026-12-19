@@ -10,6 +10,12 @@ Use the Common Fabric logo to open My Spaces, switch spaces, or create a space.
 Select the title to return to the current space's root. Members, History and
 Inspector stay in the header.
 
+My Spaces shows the name you saved in Home. For unnamed spaces, the menu shows
+the root pattern's title, or its text `name` output if it declares no title.
+Visible entries without a readable label show `Space ·` followed by the last six
+characters of the space ID. Hover over a link to see the full ID. The shell
+reads these labels when you open the menu and keeps them out of Home.
+
 In My Spaces, choose System, Light or Dark under Appearance. System follows the
 device. The shell remembers a light or dark choice in this browser. Changing
 appearance updates the open pattern without reloading it. Native HTML controls

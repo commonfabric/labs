@@ -322,18 +322,30 @@ export class RowDriver {
     return result;
   }
 
-  /** Requests the structural interface at the selected branch. */
+  /** Coordinates from the connected root are local to its space. */
+  #rootFor(space = this.#space) {
+    if (space !== this.#space) {
+      throw new Error("Cannot use root defaults in another space");
+    }
+    return this.root;
+  }
+
+  /** Requests the structural interface in a space on this deployment. */
   async describe(
-    instance = this.root.instanceId,
-    { branch }: { branch?: bigint } = {},
+    instance?: string,
+    { branch, space = this.#space }: { branch?: bigint; space?: string } = {},
   ) {
+    instance ??= this.#rootFor(space).instanceId;
     const requestId = ++this.#request;
     const description = await this.#exchange(
-      { kind: "describe", requestId, instance, space: this.#space, branch },
+      { kind: "describe", requestId, instance, space, branch },
       (m) =>
         m.kind === "described" && m.requestId === requestId ? m : undefined,
     );
-    if (description.spaceKey) this.bindSpaceKey(description.spaceKey);
+    // A read in another space leaves this driver's signing target unchanged.
+    if (space === this.#space && description.spaceKey) {
+      this.bindSpaceKey(description.spaceKey);
+    }
     return description;
   }
 
@@ -343,12 +355,13 @@ export class RowDriver {
     options: Partial<
       Pick<
         SubscribeMessage,
-        "instance" | "branch" | "window" | "parameters" | "projection"
+        "space" | "instance" | "branch" | "window" | "parameters" | "projection"
       >
     > = {},
     description?: Described,
   ) {
-    const instance = options.instance ?? this.root.instanceId;
+    const instance = options.instance ??
+      this.#rootFor(options.space).instanceId;
     const subId = 0xffff_ffff - this.#request;
     const first = await this.subscribe(subId, undefined, {
       ...options,
@@ -467,6 +480,7 @@ export class RowDriver {
   async subscribe(subId: number, positions?: Positions, options: Partial<
     Pick<
       SubscribeMessage,
+      | "space"
       | "instance"
       | "branch"
       | "once"
@@ -478,19 +492,22 @@ export class RowDriver {
       | "heldPlanHashes"
     >
   > = {}) {
+    const space = options.space ?? this.#space;
     const request: SubscribeMessage = {
       kind: "subscribe",
       subId,
       requestId: ++this.#request,
-      space: this.#space,
-      instance: options.instance ?? this.root.instanceId,
-      view: options.view ?? this.root.rootViewId,
       parameters: new Uint8Array(),
       window: { cursor: new Uint8Array(), count: 50 },
-      heldPlanHashes: positions && this.#root ? [this.#root.planHash] : [],
+      heldPlanHashes: positions && this.#root && space === this.#space
+        ? [this.#root.planHash]
+        : [],
       includeChanges: false,
       positions,
       ...options,
+      space,
+      instance: options.instance ?? this.#rootFor(space).instanceId,
+      view: options.view ?? this.#rootFor(space).rootViewId,
     };
     const reply = await this.#view(request);
     const next = reply.kind === "first"
