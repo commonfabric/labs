@@ -106,18 +106,22 @@ async function browserRuntime(
   let primary: DeviceConnection;
   let title: string | undefined;
   let pattern: Awaited<ReturnType<typeof mountPattern>>;
+  let branch: bigint | undefined;
   let unmount: (() => Promise<void>) | undefined;
   function release() {
     // An untouched preview needs its discard sent before the socket closes.
     const panel = unmount;
     unmount = undefined;
     panel?.().catch(report);
+    closePattern()?.catch(report);
+  }
+  function closePattern() {
     const active = pattern;
     pattern = undefined;
     if (active) {
       const api = page.commonfabric;
       if (api?.viewSettled === active.whenSettled) delete api.viewSettled;
-      active.close().catch(report);
+      return active.close();
     }
   }
   let stopped = false;
@@ -311,7 +315,11 @@ async function browserRuntime(
           device,
           session,
           connect,
-          async (root, sub, showTitle) => {
+          async (root, sub, showTitle, history) => {
+            if (branch !== sub.branch) {
+              session.releaseBaseline(sub.space, sub.subId);
+              branch = sub.branch;
+            }
             const active = await mountPattern(
               root,
               sub,
@@ -321,7 +329,8 @@ async function browserRuntime(
               session,
               end,
               report,
-              current.embed || self !== top || !sub.instance
+              current.embed || self !== top || !sub.instance ||
+                sub.branch !== undefined
                 ? undefined
                 : async (input, planHash) => {
                   try {
@@ -338,6 +347,8 @@ async function browserRuntime(
                   }
                 },
               {
+                onSubmit: history.preserve,
+                onCommit: history.changed,
                 onTitleChange(value) {
                   showTitle(value);
                   title = value;
@@ -376,6 +387,12 @@ async function browserRuntime(
                 primary.socket.close();
               }
             }, { once: true });
+            return {
+              whenSettled: active.whenSettled,
+              async close() {
+                if (pattern === active) await closePattern();
+              },
+            };
           },
         );
         if (pending) {
