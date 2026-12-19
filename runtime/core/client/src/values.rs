@@ -72,11 +72,12 @@ pub(crate) fn output(value: &Value, base: &Address) -> Result<Json> {
         Value::Bool(v) => json!(v),
         Value::Number(n) => json!(f64::from_bits(*n)),
         Value::Int(n) => json!(n),
-        Value::Text(bytes) => json!(String::from_utf16(
+        // CORE-79 permits lone surrogates. Only the JSON string requires Unicode scalars.
+        Value::Text(bytes) => json!(String::from_utf16_lossy(
             &Text::from_index_key(bytes)
                 .map_err(|_| "Invalid text")?
                 .to_utf16()
-        )?),
+        )),
         Value::Bytes(bytes) | Value::Opaque(bytes) => json!(hex::encode(bytes)),
         Value::Ref(id) => json!(at(base, Entity::Row(*id), vec![])?.to_string()),
         Value::Enum(n) => json!(n),
@@ -507,6 +508,18 @@ pub fn preview(id: [u8; 16], secret: Option<Vec<u8>>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_replaces_only_unpaired_surrogates_in_a_read() {
+        let base = crate::parse_lenient("cf://example.com", None).unwrap();
+        let text = Text::from_utf16(&[0xd800, 0x61, 0xdc00, 0xd83d, 0xde00]);
+        let value = Value::Array(vec![
+            Some(Value::Text(text.index_key().to_vec())),
+            Some(Value::Bool(true)),
+        ]);
+        assert_eq!(output(&value, &base).unwrap(), json!(["�a�😀", true]));
+        assert!(output(&Value::Text(vec![0xff]), &base).is_err());
+    }
 
     #[test]
     fn bindings_preserve_nested_arrays_and_reject_unknown_objects() {
