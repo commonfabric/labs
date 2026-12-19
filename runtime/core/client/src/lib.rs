@@ -9,6 +9,15 @@
 //! and ordered deltas. Consume it promptly. A full queue ends only that
 //! subscription and requires opening a fresh baseline.
 //!
+//! A deployment answers `busy` while a space moves, wakes or is over its
+//! quota. The client waits as it asks and retries, within the budget of
+//! its [`BusyRetry`] policy (30 s by default; set with
+//! [`Client::set_busy_retry`], and watch with [`Client::on_busy`]): a
+//! write is resent with its journaled event ID, a read asked again, and a
+//! subscription the deployment ends as busy opened again from a fresh
+//! baseline. A `busy` returned after the budget is spent is
+//! [`ClientError::Busy`], or a reply whose status is `busy`.
+//!
 //! The JSON and labeled APIs retain [`Failure`] details for command-line
 //! consumers. Use [`ClientError::classify`] to convert those errors, or use
 //! the service handle for [`ClientResult`] directly.
@@ -24,6 +33,7 @@ mod handle;
 mod journal;
 mod read;
 pub mod releases;
+mod retry;
 mod session;
 mod source;
 mod typed;
@@ -46,6 +56,7 @@ pub use error::{ClientError, ClientResult};
 pub use handle::ClientHandle;
 pub use journal::{Journal, LabeledOutcome};
 pub use read::{Delivery, FollowHandle, Read};
+pub use retry::{BusyKind, BusyNotice, BusyRetry};
 pub use session::{Client, ClientConfig, Credentials};
 pub use source::{Condition, Save, invalid_bundle};
 pub use typed::{TypedDelivery, TypedEdit, TypedField, TypedRow, TypedValue};
