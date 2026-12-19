@@ -781,6 +781,27 @@ which the owner has ruled.
   search again at each commit that changes a readable class. Whether
   statistics may be taken at a coarser position, such as once per time
   bucket, changes what the search means, and LANG-2 would have to say so.
+  A second candidate is a rule one production backend uses
+  ([Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md#5-wake-a-text-search-only-for-a-write-that-holds-one-of-its-terms)):
+  a held search is computed again only at a commit that writes a row
+  whose indexed text, as it was before the commit or as it is after,
+  holds one of the search's terms, or under `prefix` a token that begins
+  with its last term, in a part the view reads. Both versions are tested,
+  so a write that removes the last matching word from a row wakes the
+  search, and so does the removal of the row. SEARCH-16 already reads the
+  text as it was in order to remove the row's entries. The store would
+  keep the terms of held searches and look the tokens of both versions up
+  in them. Between such commits the held scores use statistics from an
+  earlier position, so the order of the held rows can differ from a fresh
+  search's, and the rows themselves cannot, because a row enters or leaves
+  the matches only by a write that holds a term before or after. A row
+  that holds a term and is edited one character at a time wakes the search
+  at every commit of the edit, whatever word is edited, because the row
+  holds the term in both versions. A narrower rule wakes a search only
+  when the number of times a row holds one of its terms changes. It leaves
+  out the change of the row's length, which is also in the score, and so
+  lets one row's score, and not only the statistics, lag. Either rule
+  changes what a search means and needs the same statement in LANG-2.
 - **The label of a score.** SEARCH-13 gives a score the join of every
   counted row. Whether a pattern may show the order without the score, at a
   lower label, would need a ruling.

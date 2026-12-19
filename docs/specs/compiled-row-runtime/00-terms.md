@@ -282,7 +282,13 @@ defined once, here or in the module that owns it, and the module is named.
   WebAssembly for the browser.
 - **Host.** What surrounds the core and gives it bytes: the server host
   ([11](11-server-host.md)) or the browser host
-  ([09](09-client-and-rendering.md)).
+  ([09](09-client-and-rendering.md)). In a native application that draws
+  in web views, the _native host_ surrounds the core in the application's
+  process, and a _render host_ in each web view applies change lists and
+  holds no core.
+- **Snapshot.** The file of public values an application writes for its
+  widget, which is not a client
+  ([09](09-client-and-rendering.md#widgets-and-extensions)).
 - **Plan verifier.** The part of the core that checks a plan before it is
   installed.
 - **Reference interpreter.** The small interpreter whose behavior is the
@@ -304,6 +310,17 @@ defined once, here or in the module that owns it, and the module is named.
 - **Confirmed rows.** The rows the server sent a client for its
   subscriptions. The _visible state_ is the confirmed rows with the writes
   of each pending event applied in order.
+- **Replica.** The SQLite file an engine client keeps on its device for
+  one deployment and one reader: rows, positions, label entries, plans,
+  and unsettled events ([30](30-client-replica.md)). Every _client
+  instance_ of the reader on the device, which is one running core with
+  its host, uses the same file.
+- **Hold.** A subscription whose rows a client keeps in its replica. An
+  _output hold_ keeps a view's rows as the server computed them. An _input
+  hold_ keeps the rows the view reads, and the client evaluates the view.
+  A hold is _live_ while its subscription is open and _dormant_ otherwise.
+- **Extent.** The rows around a window that the server keeps a client
+  current on, of which the client mounts the window.
 - **Trusted action.** An action whose surface a trusted party reviewed, with
   a disclosure set the person must have seen.
 - **Guest frame.** A `cf-iframe` guest: unrestricted browser code in a

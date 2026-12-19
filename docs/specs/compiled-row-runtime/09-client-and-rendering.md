@@ -5,8 +5,10 @@ browser: the browser host and the core beside it, the messages between a
 client and a server, how a template becomes elements and how deltas change
 them, how a person's own gesture shows before the server answers, how a first
 screen arrives in one response, and how a trusted action and a guest frame
-work. Review it with knowledge of the shell, the renderer, and the `cf-*`
-component library.
+work. It also says how a native application draws the same views in web
+views with the core in its own process, and what a widget of such an
+application is given. Review it with knowledge of the shell, the renderer,
+and the `cf-*` component library.
 
 ## Scope
 
@@ -59,13 +61,18 @@ dedicated worker.
   rows_, which are the rows the server sent for its subscriptions with the
   positions they are current at; its pending events; the state of each
   mounted view; the session-scope partitions; and the plans it has
-  installed, by hash.
+  installed, by hash. A client that keeps a replica holds the confirmed
+  rows, the plans, the pending events, and the session-scope partitions in
+  it as well, across sessions ([Client replica](30-client-replica.md)).
 - **CLIENT-8.** The browser build is the one CORE-16 defines: the function
   representation, the operation library, the kernel, the plan verifier, the
   executor, the memory image, and the entry points, from the same source as
-  the server's build. It has no SQLite binding and no server host. Confirmed
-  rows are held in the memory image. The core verifies a plan before it
-  installs it, as the server does.
+  the server's build. It has no server host and no sequencer. It has the
+  SQLite binding, which it uses for the client's replica and for nothing
+  else (REPLICA-2). Confirmed rows are held in the memory image, and in the
+  replica where the client keeps one. The core verifies a plan before it
+  installs it, as the server does, when it receives the plan and again when
+  it loads the plan from a replica.
 - **CLIENT-9.** Templates bind to the components that `runtime/ui` registers.
   There is no second set of elements under the `cf-*` names, and no mapping
   from a component's name to a plain HTML element.
@@ -100,6 +107,106 @@ dedicated worker.
 Behavior is claimed for this module only where a browser test exercises it
 against the registered components (T-CLIENT-1).
 
+### A native host with web views
+
+A native application that draws a pattern's views is an engine client
+(CONN-1). Where it draws them with the `cf-*` components it draws them in
+web views, and the parts of the client are placed differently from a
+browser's.
+
+- **CLIENT-117.** Such an application has a _native host_ and, in each web
+  view, a _render host_. The native host runs in the application's process.
+  It holds the core's native build, the session, the signing key, and the
+  replica, and it does what CLIENT-3 to CLIENT-5 and CLIENT-7 state of the
+  browser host and its worker. No web view holds a core, a socket, or a
+  replica.
+- **CLIENT-118.** A render host does four of the five things of CLIENT-1.
+  It applies change lists to elements, binds the `cf-*` components to holes
+  through handles, turns DOM events into gestures, and hosts guest frames.
+  It carries no bytes between a socket and a core, because it has neither.
+  CLIENT-2, CLIENT-9, and CLIENT-11 hold for a render host as they are
+  written for the browser host. A render host is the browser host's
+  rendering code, bound to the native host where the browser host is bound
+  to its worker.
+- **CLIENT-119.** A render host's files are files of the application, from
+  the same build as the core the application links. A web view loads them
+  with no request to a network. A view therefore opens with no connection
+  (REPLICA-13), and a render host never draws for a core of another build.
+- **CLIENT-120.** A render host sends the native host one message per
+  gesture. The native host enters the core with it and answers with the
+  change list of the prediction, which the render host applies when it
+  arrives (CLIENT-10). The native host sends a render host the changes that
+  come from the server as one message, at most once per frame. Each message
+  is one buffer. No message is sent per row, per hole, or per element. The
+  native host counts the messages in each direction beside the count of
+  entries that CLIENT-3 requires.
+- **CLIENT-121.** The native host sends a render host a message of server
+  changes only after the render host has reported the one before it
+  applied. It takes the render host's changes from the core when it sends,
+  so everything that changed in the meantime is in that one message. A web
+  view that is not painting reports nothing and is sent nothing. When it
+  paints again it is sent one message that brings it current.
+- **CLIENT-122.** One core serves every web view of a reader in the
+  application, and the application is one client instance (REPLICA-53). It
+  has one session, one memory image, and one queue of pending events for
+  the reader. The core records which render host holds each mounted root
+  and gives the native host the changes of each render host apart. A
+  template is registered with each render host that draws it. A profile is
+  a reader of its own (IDENT-12), with a core and a replica of its own.
+- **CLIENT-123.** A view that the application draws with its own controls,
+  and not in a web view, is given its values by the same core in the
+  process. It crosses no bridge and opens no session of its own.
+- **CLIENT-124.** No web view holds a private key, a delegation, or a
+  session's token. The native host signs every event, burst, and seal. It
+  makes the requests that go outside the socket: a render host asks it for
+  a guest's file by plan hash and specifier (CLIENT-105) and gives it the
+  bytes of an upload, and the native host sends the request with the
+  session's token.
+- **CLIENT-125.** The native host keeps each guest frame's label
+  (CLIENT-75), from what it sent the render host for that frame. A render
+  host states the frame an event or a presence value came from, and the
+  native host applies that frame's label before it predicts the event or
+  sends it.
+- **CLIENT-126.** The surface of CLIENT-73 is drawn by the render host,
+  outside any pattern's box. When a person confirms in it, the render host
+  reports the action node, its target path, and the facts of the gesture.
+  The native host takes every other field of the evidence of CLIENT-65 from
+  what the core gave that render host: the template hash, the disclosed
+  values, the rendered positions, and `render_seq`. It then signs the
+  evidence. A render host's report cannot change what the evidence says
+  was shown.
+
+### Widgets and extensions
+
+An operating system starts an application's widget, or an extension such
+as a share sheet, in a process of its own, for a short time, and in some
+places while the device is locked.
+
+- **CLIENT-127.** A widget or an extension is not a client. It links no
+  core, opens no session, holds no key and no delegation, and does not
+  open the replica.
+- **CLIENT-128.** The application gives a widget a _snapshot_: a file, in
+  storage the application shares with the widget, that holds the values
+  the widget draws and the time they were written. The application writes
+  a snapshot whole, in place of the one before it, when the values change,
+  and then asks the operating system to draw the widget again.
+- **CLIENT-129.** A snapshot holds public values only. A value is public
+  where its label has no confidentiality and the `everyone` entry of its
+  space gives a role that reads it (SPACE-11). A label with no
+  confidentiality is not enough, because a value with none is governed by
+  the roles of its space. The native host checks every value before it
+  writes, the label with the kernel and the entry from the member relation
+  it holds, and a value it cannot decide is not public. Where any value is
+  not public it writes no snapshot and removes the one before it. The
+  reason is that a widget is drawn where no session decides who is
+  looking.
+- **CLIENT-130.** A widget sends no event. A gesture on a widget opens the
+  application at an address (ADDR-21), and the application acts there as
+  the client it is.
+- **CLIENT-131.** The application removes a snapshot when REPLICA-40
+  removes the rows it was written from. When a person signs out, it removes
+  every snapshot of that reader with the replica.
+
 ### The protocol
 
 The transport and the session are [Server host](11-server-host.md)'s. This
@@ -118,6 +225,7 @@ that a reader can skip
 | `seal` | Client to server | The 32-byte `space_digest` (SPACE-1), `session_slot`, `burst_slot`, `burst_id`, optional `after_burst_id`, `plan_hash`, opening `created_at_ms`, `to_seq`, the burst's chain head digest $H_{\text{to\_seq}}$, `sealed_at_ms`, and one ML-DSA-65 batch signature (CLIENT-115) |
 | `first` | Server to client | The response to a `subscribe` (and a slow-session resync, CONN-18): the plans the client lacks, the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
 | `frame` | Server to client | A session sequence number, positions, the confirmed deltas of every subscription that changed, any provisional live deltas, byte-equivalent seal promotions, provisional reverts, or `burst_expired(burst_id)` writer notices (VIEW-93, CLIENT-114 to CLIENT-116), the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
+| `released` | Server to client | A subscription number and the positions the client holds for it. The server no longer keeps the subscription current, and the client keeps its rows ([REPLICA-28](30-client-replica.md#holding-more-than-is-shown)) |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
 | `present` | Client to server | A room, named by a subscription that reads it, the field, and the owning row. The label of the value. The session's value for the room, or none to clear it (CLIENT-95) |
@@ -134,7 +242,11 @@ that a reader can skip
 
 A `subscribe` may also carry the flag `once`
 ([READ-10](19-interface-and-reads.md#reading)), a projection (READ-11),
-and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)). A
+and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)).
+Under the feature `replica`, a `subscribe` may carry the hold's kind, the
+plan hash and the generation and positions the client holds, an extent, and
+the flag `held`, and a `window` may carry an extent
+([REPLICA-16, REPLICA-23, REPLICA-24](30-client-replica.md)). A
 `save` may also carry a client event identifier, a condition, the flag
 `check`, and a branch (LIFE-64 to LIFE-70), and `saved` and `bundle` state
 the lineage's revision (LIFE-63). An `event` may name a branch.
@@ -321,9 +433,13 @@ enum Change {
 - **CLIENT-34.** A list subscribes to a window of its view. The client mounts
   the rows of the window and a fixed number beyond each end. The number of
   mounted items and the number of rows the client holds do not depend on the
-  size of the collection.
+  size of the collection. A client that asks for an extent or an input hold
+  holds more, within the bounds the server states
+  ([REPLICA-23, REPLICA-26](30-client-replica.md#holding-more-than-is-shown)).
 - **CLIENT-35.** Scrolling sends a `window` message. The client holds no copy
-  of the whole collection and builds no index over it.
+  of the whole collection and builds no index over it, except under an
+  input hold, where it holds the view's input set in its replica with the
+  plan's indexes and evaluates the window itself (REPLICA-8, REPLICA-9).
 - **CLIENT-36.** A list's key is the row's identifier, the occurrence's
   identifier where a collection may hold a row twice, or the derived
   element's identity of DATA-41.
@@ -481,7 +597,8 @@ a [guest frame](#guest-frames) reads and writes the same rooms.
   view reads the field or its entries, for that instance or for a row in the
   subscription's window, and while it may read the field (LABEL-106). The
   server derives this from the subscription and the plan, and no message joins
-  or leaves a room. A session in a room has at most one _entry_ there, however
+  or leaves a room. A subscription with the flag `held` puts its session in
+  no room (REPLICA-24). A session in a room has at most one _entry_ there, however
   many of its views read the room. It has one while its value of the field is
   not `undefined`, which a default makes true from the start. The server host
   gives an entry a number when it is first published, unique in the room for
@@ -1392,11 +1509,16 @@ presence.
 | Evidence of a gesture on one item of a list authorizes the same action on another item that shows the same values | CLIENT-65, CLIENT-80 | T-CLIENT-20 | D-023 |
 | The kept components import the Cell runtime, so bundling one brings it all to the client, and a text field submits during composition or keeps stale text after a reset | CLIENT-11, CLIENT-12 | T-CLIENT-15, T-CLIENT-20 | D-024 |
 | A first screen over HTTP races a frame on the socket and moves the client back, and every move between spaces carries a filled change list the running client does not need | CLIENT-59, CLIENT-79 | T-CLIENT-20 | D-029 |
+| A page in a web view holds the session's signing key and signs whatever script in it asks for | CLIENT-124 | T-CLIENT-34 | |
+| Each web view of an application runs a core and a session of its own, so rows are held once per view and a gesture in one view is not predicted in another | CLIENT-122 | T-CLIENT-34 | |
+| A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
+| A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
 
 ## Tests
 
 Every test in this section runs in a browser against a server in another
-process, with the registered `cf-*` components.
+process, with the registered `cf-*` components. T-CLIENT-33 to T-CLIENT-35
+run in a native application in place of a browser.
 
 - **T-CLIENT-1. Real components.** A template with a button, a text input,
   and a list mounts the registered custom elements. A value typed in the
@@ -1756,6 +1878,37 @@ process, with the registered `cf-*` components.
   admission and after commit of a piggybacked burst recover cleanly under
   `burst_id` and `client_event_id` without duplicating text or re-signing
   old gesture evidence.
+- **T-CLIENT-33. The bridge of a native host.** In an application with a
+  web view and a native handler that returns what it is sent, a page
+  measures the time from sending a message to receiving its answer, for
+  buffers of 64 bytes to 1 MiB, at 60 and 120 messages a second, with the
+  application's main thread idle and with it busy, and with 1, 4, and 16
+  web views open. It measures a message from the native side to the page
+  the same way. The run reports the median and the 95th percentile of each
+  on a Mac, on a phone with a 120 Hz display, and on a tablet. This test
+  runs before a native host is built, and its result decides the open
+  question on the bridge.
+- **T-CLIENT-34. A native host.** A recorded sequence of server messages
+  and gestures is given to the native build through the native host and to
+  the WebAssembly build through the browser host, and the two produce the
+  same change lists. With two web views on one reader, a gesture in one is
+  drawn in both before the server answers, the process holds each row
+  once, and each web view is sent only the changes of its own mounts. A
+  web view that is hidden for ten seconds of deliveries receives one
+  message when it is shown. A search of each web view's storage and script
+  state finds no private key, no delegation, and no session token. With
+  the network off, a view opens and draws from the replica with no
+  request. A render host changed to draw other values in a reviewed
+  surface than the core sent produces evidence that states the values
+  the core sent. T-CLIENT-18 is met with the gesture measured in the web view.
+- **T-CLIENT-35. A widget's snapshot.** A view whose values are all public
+  yields a snapshot that holds them and the time, and a change to one
+  writes a new snapshot. A view with one value that has a confidentiality
+  yields none, and so does a view with one value that has none in a space
+  with no `everyone` entry. A snapshot that existed before such a value
+  arrived is removed, and one is removed when the `everyone` entry is.
+  The widget's process opens no socket and does not open the replica.
+  Signing out removes every snapshot of the reader.
 
 ## Interfaces to other modules
 
@@ -1764,8 +1917,8 @@ process, with the registered `cf-*` components.
 - [Compiler and plan](03-compiler-and-plan.md) encodes templates, lists each
   event binding's lookups and session-scope reads, and reports which handlers
   can be predicted.
-- [Core execution](04-core-execution.md) provides the WebAssembly build and
-  its entry points.
+- [Core execution](04-core-execution.md) provides the WebAssembly build,
+  the native build a native host links, and their entry points.
 - [Data model](05-data-model.md) defines identity, scopes, and state owned by
   a row.
 - [Store and commit](06-store-and-commit.md) records client event
@@ -1779,6 +1932,9 @@ process, with the registered `cf-*` components.
   message's content.
 - [Server host](11-server-host.md) owns the transport, the session, and the
   per-session table of sent identifiers.
+- [Client replica](30-client-replica.md) specifies what a client keeps
+  between sessions, how it starts from that and catches up, and how it
+  holds more than it shows.
 
 ## Rulings needed
 
@@ -1813,14 +1969,10 @@ Three items remain open in that table.
   handler from the rows a client holds. How many handlers in the pattern
   corpus that covers, and how large their support rows are, is counted by the
   language survey.
-- **Whether confirmed rows are kept across page loads.** The browser build
-  has no SQLite binding, and the cold-open target assumes a client that
-  holds nothing about the content it opens. Keeping rows in the browser's
-  storage would help a reopen and would add a copy that a revocation has to
-  reach (CLIENT-21).
-- **Whether session-scope rows survive a reload.** Keeping them in the tab's
-  session storage would keep a draft across a reload. What authors expect is
-  for the survey.
+- **Session-scope rows in another tab.** A client that keeps a replica keeps
+  session-scope rows across a reload of the same client instance
+  ([REPLICA-36](30-client-replica.md#with-no-connection)). Whether a second
+  tab or a second device should see a draft is for the survey.
 - **Worker hop and the one-frame target.** A gesture crosses to the worker
   and back before the screen changes. T-CLIENT-18 measures whether that fits
   one frame at the 95th percentile on the reference client.
@@ -1836,5 +1988,34 @@ Three items remain open in that table.
   the bridge has no message by which it asks its host to. A pattern that wants
   one draws the link beside the frame.
 - **The reference client hardware** for CLIENT-61 is not named.
+- **The cost of the bridge to a web view.** A gesture in a web view crosses
+  to the application's process and back before the screen changes
+  (CLIENT-120), where a browser's gesture crosses to a worker. No
+  measurement of that crossing exists for current devices at 60 to 120
+  messages a second, for its 95th percentile, or under a busy main thread.
+  T-CLIENT-33 measures it. If it does not fit one frame, the alternatives
+  are a second core in the web view that only predicts, or the browser's
+  arrangement with the replica alone held natively.
+- **How a web view is sent bytes.** Web views differ by platform in what
+  crosses without a copy and without encoding as text. Which mechanism
+  carries a gesture, a frame's changes, and a file on each platform is
+  chosen from T-CLIENT-33's result and is not part of this module.
+- **Changes per render host.** CLIENT-122 has the core give the changes of
+  each render host apart. The entry points return one change list for
+  everything mounted. Either the entries name a render host, or the native
+  host splits a change list by the mount each command addresses. The first
+  also serves one core for the tabs of a browser
+  ([Client replica](30-client-replica.md#open-questions)).
+- **A reviewed surface apart from pattern content.** CLIENT-126 draws the
+  surface in the web view that draws the pattern. A web view of its own
+  for it, or a control the application draws itself, would take the page
+  out of what the evidence depends on. The second is decision Q22.
+- **A widget that acts.** CLIENT-130 lets a widget open the application
+  and nothing else. Some platforms let a widget run an action in the
+  application's process without showing it. Whether that action may send
+  an event, and what gesture evidence it has, is not specified.
+- **A widget for values that are not public.** CLIENT-129 writes public
+  values only. A platform that states whether the device is unlocked, and
+  storage that is unreadable while it is locked, would allow more.
 - **Which component attributes take typed object values**, such as a style
   object, is settled with the component library's owners.

@@ -33,9 +33,11 @@ named features.
   ([Client and rendering](09-client-and-rendering.md#the-browser-host)). A
   _row client_ holds no core: it decodes the rows, labels, and outcomes it
   is sent and predicts nothing. The `cf` command, the file-system mount,
-  the agent harness, a background service, and a native application that
-  shows rows are row clients. The server accepts the same messages from
-  both and runs them the same way.
+  the agent harness, and a background service are row clients. A native
+  application that draws views is an engine client: it links the core's
+  native build in its process, as the shell loads the WebAssembly build.
+  The server accepts the same messages from both kinds and runs them the
+  same way.
 - **CONN-2.** Everything a row client is sent is in the one byte encoding of
   [SERVER-9](11-server-host.md#transport), which is published with a file of
   vectors. A decoder in each language a shipped client is written in (Rust,
@@ -116,7 +118,12 @@ named features.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
-  including on replay.
+  including on replay. The optional `replica` feature covers the fields
+  and the message that [Client replica](30-client-replica.md) adds: a
+  hold's kind, an extent, the flag `held`, and `released`. A deployment
+  that does not offer it serves every subscription as
+  [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a
+  client still keeps and catches up what CONN-22 lists.
 - **CONN-6.** Every message is preceded by its kind and its length, and
   ends with a list of fields that each carry a tag and a length. A
   decoder skips a kind and a field it does not know. A sender does not
@@ -179,7 +186,10 @@ reads them only after it has sent `welcome`.
   largest window, the rates of
   [SERVER-24](11-server-host.md#the-sequencers-queue), and the bounds on
   presence of [SERVER-59](11-server-host.md#presence) and on unsealed
-  micro-frame chains of [CLIENT-115 and CLIENT-116](09-client-and-rendering.md)),
+  micro-frame chains of [CLIENT-115 and CLIENT-116](09-client-and-rendering.md),
+  and, to a session that listed `replica`, the bounds on holding, on the
+  queue of unsent events, and the lifetime of an unconfirmed hold of
+  [REPLICA-26, REPLICA-34, and REPLICA-40](30-client-replica.md)),
   the session's key slot and transport key material for zero-round-trip
   signed interactions (CONN-26), a keyed token for
   requests outside the socket (CONN-13), and a signature by the
@@ -390,10 +400,15 @@ struct Welcome {
   | A plan, a bundle, an interface, by plan hash | Always. A hash names one content |
   | A file of a build, by digest | Always |
   | The server description | The lifetime it states |
-  | Rows and positions of a subscription | The space's generation changes, or the principal changes |
+  | Rows and positions of a subscription | The space's generation changes, the reader changes ([REPLICA-1](30-client-replica.md#one-file-per-principal-and-deployment)), or one of the causes of [REPLICA-40](30-client-replica.md#what-may-be-kept) removes them |
+| Label entries, as the server sent them to the reader | A row that is kept refers to them (REPLICA-5) |
+| Session-scope rows of a client instance | The instance's person discards them (REPLICA-36) |
   | A resolved identifier | Always, as a designation ([ADDR-14](18-addresses.md#resolution)). What a name resolved to is not kept |
   | The principal's role, and what a refusal said | Never. Each is asked again |
   | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
+
+  An engine client keeps these in its replica, which
+  [Client replica](30-client-replica.md) specifies.
 
 ## Failure modes this design rules out
 
@@ -550,6 +565,8 @@ struct Welcome {
   retry window `welcome` states.
 - [Identity and delegation](22-identity-and-delegation.md) defines the
   chain and the scope `open` carries.
+- [Client replica](30-client-replica.md) specifies the store in which an
+  engine client keeps what CONN-22 lists.
 
 ## Open questions
 
@@ -560,5 +577,6 @@ struct Welcome {
 - **The lifetime of a session, of a build, and of the description** are
   configuration with no default.
 - **A client with no network at start.** An engine client that starts
-  from stored assets and rows shows them without a session. What it may
-  show before the server confirms the generation is not specified.
+  from stored assets and rows shows them without a session
+  ([REPLICA-13, REPLICA-14](30-client-replica.md#starting-from-the-replica)).
+  How long it may go on doing so has no default (REPLICA-40).

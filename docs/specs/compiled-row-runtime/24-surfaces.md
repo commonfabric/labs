@@ -278,9 +278,10 @@ engine holds no relation, verb, or route for it (SHARE-2).
 ## Weaver
 
 The native Weaver reaches the engine in two ways. It calls CFS, which is
-the row client of the section above. It also shows instances in a web view
-that runs the shell's engine client, from a build that CFS serves
-(CONN-20). Its native views decode rows with the Swift decoder of CONN-2.
+the row client of the section above. It is also an engine client itself
+(CONN-1): it links the core's native build, and it shows instances in web
+views that only draw (CLIENT-117). Its native views decode rows with the
+Swift decoder of CONN-2.
 
 | Need | Served by | How |
 | --- | --- | --- |
@@ -288,6 +289,11 @@ that runs the shell's engine client, from a build that CFS serves
 | Keep the person's root key out of the web view | IDENT-10, IDENT-22 | The web view's client makes a key and receives a delegation to it, and no private key is passed to a page or a host. |
 | Draw an instance in an element of a page CFS serves | CONN-20, SERVER-42 | The page imports the build's main module from CFS's origin and mounts an address in an element of its own document, without changing the page's location or history. It opens sessions with the server directly, from an origin the deployment lists in `host_origins`, and signs the server's authority in `open`. |
 | Keep a web view open past the delegation's expiry | IDENT-8, IDENT-20, CONN-14 | CFS has a newer `represents` statement signed for the same key before the current one expires, and the page opens a session under it beside each mount's session and moves the view onto it, which subscribes again from its positions without drawing the view again (CONN-15). A session still on the old statement closes with `authority` at its expiry, as it does after a revocation, and the page reports that end to its host. |
+| Draw an instance in a web view | CLIENT-117 to CLIENT-121, CONN-19 | The core runs in the application's process, each web view loads a render host from the application's own files and is sent change lists, and the client lists the plan formats its core runs. |
+| Show several panes and windows of one reader | CLIENT-122, REPLICA-53 | One core serves every web view of the reader, with one session and one copy of each row. |
+| Open a pane with no connection | CLIENT-119, REPLICA-13 | The render host's files are the application's, and the first screen is drawn from the replica. |
+| Keep every private key out of the web view | IDENT-10, CLIENT-124 | The device's key and its delegation stay in the application's process, which signs every event, and no key, delegation, or token is passed to a page. |
+| Show a widget | CLIENT-127 to CLIENT-131 | The application writes a snapshot of public values to storage it shares with the widget, and the widget opens no session. |
 | Pair a device | IDENT-10, IDENT-19 | The device makes a key, the person's client issues a `represents` delegation to it and records it, and the one-time code that carries the device's key identifier is the product's exchange. |
 | List devices and stop a lost one | IDENT-18, IDENT-19, IDENT-20 | The person reads `delegations` in the home space and revokes one, and the device's next use is refused. |
 | Act as a chosen profile | IDENT-11, IDENT-12 | The client presents the profile's control statement, and a session open as a profile reads nothing of its person's. |
@@ -400,7 +406,8 @@ is undecided.
 This matrix reads these modules and adds nothing to them.
 
 - [Client and rendering](09-client-and-rendering.md) defines the messages
-  of a session, the first screen, trusted actions, and guest frames.
+  of a session, the first screen, trusted actions, guest frames, a native
+  host with web views, and a widget's snapshot.
 - [Effects and agents](10-effects-and-agents.md) defines sinks, the outbox,
   tools, and the agent harness's session.
 - [Server host](11-server-host.md) defines authentication, faults,
