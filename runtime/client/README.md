@@ -254,14 +254,20 @@ incremental catch-up. A live replacement keeps the session mapping and rebuilds
 the review labels from the complete baseline without completing an outstanding
 request.
 
+When a new authenticated session opens, the host queues a
+[reconnect control](../core/abi/browser-wire.md#requests-and-replies) before
+delivering any views to the retained core. A catch-up resumes only its own
+subscription. A sequence gap or a position reset on the same connection keeps
+the session binding.
+
 After a sequence gap, the host delivers a space's frame deltas and outcomes
 together once all its recovering subscriptions install replacement baselines.
 Each baseline covers earlier deltas for its view. Frames for spaces with
 installed baselines continue to reach the core during recovery. The host checks
 transport sequence numbers before splitting frames, and deferred fragments
-retain their original frame numbers in the queue. The host numbers each delivery
-to the core separately and checks the applied number in its reply. Paint and
-event replay resume after all recovering subscriptions are resolved and deferred
+retain their original frame numbers in the queue. The host numbers each view
+delivery separately and checks the applied number in its reply. Paint and event
+replay resume after all recovering subscriptions are resolved and deferred
 frames are drained. If the connection drops during the drain, replacement
 baselines and replay supersede the remaining deltas and committed outcomes
 together. A plan reload pauses event sends and retries for the affected space

@@ -3143,6 +3143,7 @@ fn catch_up(sequence: u64, subscription: u32, request_id: u32) -> Frame {
 #[test]
 fn mixed_reconnect_keeps_the_replacement_session_after_unmount() {
     let (mut core, mut first, mut sibling) = mounted_siblings();
+    core.reconnect();
     first.sequence = 3;
     first.request_id = 2;
     first.session.id = vec![2];
@@ -3161,6 +3162,7 @@ fn mixed_reconnect_keeps_the_replacement_session_after_unmount() {
 #[test]
 fn mixed_reconnect_live_first_binds_the_session_while_a_sibling_is_waiting() {
     let (mut core, mut first, mut sibling) = mounted_siblings();
+    core.reconnect();
     core.frame(catch_up(3, 1, 2)).unwrap();
     first.sequence = 4;
     first.request_id = 2;
@@ -3183,6 +3185,7 @@ fn mixed_reconnect_live_first_binds_the_session_while_a_sibling_is_waiting() {
 
 fn incremental_reconnect() -> (BrowserCore, First) {
     let (mut core, mut first, _) = mounted_siblings();
+    core.reconnect();
     for sub in [1, 2] {
         let resume = catch_up(2 + u64::from(sub), sub, 2);
         core.frame_with_labels(resume, vec![(1, Label::default())])
@@ -3235,6 +3238,7 @@ fn incremental_reconnect_accepts_a_new_sibling_on_the_resumed_session() {
 #[test]
 fn a_new_subscription_request_can_replace_the_incremental_reconnect_dictionary() {
     let (mut core, mut first) = incremental_reconnect();
+    core.reconnect();
     first.request_id += 1;
     first.session.id = vec![3];
     let replacement = Label {
@@ -3250,6 +3254,7 @@ fn a_new_subscription_request_can_replace_the_incremental_reconnect_dictionary()
 fn consecutive_reconnects_keep_both_requests_bound_to_the_replacement_session() {
     for incremental in [true, false] {
         let (mut core, mut first, mut sibling) = mounted_siblings();
+        core.reconnect();
         for (sequence, sub) in [(3, &mut first), (4, &mut sibling)] {
             sub.sequence = sequence;
             sub.space_position = sequence;
@@ -3263,6 +3268,7 @@ fn consecutive_reconnects_keep_both_requests_bound_to_the_replacement_session() 
             }
         }
 
+        core.reconnect();
         first.sequence = 5;
         first.space_position = 5;
         first.request_id = 3;
@@ -3288,6 +3294,7 @@ fn consecutive_reconnects_keep_both_requests_bound_to_the_replacement_session() 
 #[test]
 fn consecutive_incremental_reconnects_retire_the_previous_live_request() {
     let (mut core, mut first) = incremental_reconnect();
+    core.reconnect();
     core.frame(catch_up(5, 2, 3)).unwrap();
     first.sequence = 6;
     assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
@@ -3299,6 +3306,7 @@ fn consecutive_incremental_reconnects_retire_the_previous_live_request() {
 #[test]
 fn a_replacement_after_repeated_catch_up_keeps_the_resumed_request_live() {
     let (mut core, mut first) = incremental_reconnect();
+    core.reconnect();
     core.frame(catch_up(5, 1, 3)).unwrap();
     let mut sibling = first.clone();
     sibling.subscription.id = 2;
@@ -3317,7 +3325,9 @@ fn a_replacement_after_repeated_catch_up_keeps_the_resumed_request_live() {
 #[test]
 fn interrupted_incremental_reconnect_accepts_the_sibling_that_resumed_first() {
     let (mut core, mut first, mut sibling) = mounted_siblings();
+    core.reconnect();
     core.frame(catch_up(3, 1, 2)).unwrap(); // S2 resumes A only.
+    core.reconnect();
     core.frame(catch_up(4, 2, 3)).unwrap(); // S3 resumes B before A.
     core.frame(catch_up(5, 1, 4)).unwrap();
 
@@ -3350,6 +3360,60 @@ fn interrupted_incremental_reconnect_accepts_the_sibling_that_resumed_first() {
 }
 
 #[test]
+fn binding_the_last_resumed_subscription_keeps_its_sibling_live() {
+    let (mut core, mut a, mut b) = mounted_siblings();
+    core.reconnect();
+    core.frame(catch_up(3, 1, 2)).unwrap();
+    core.reconnect();
+    core.frame(catch_up(4, 2, 3)).unwrap();
+    core.frame(catch_up(5, 1, 4)).unwrap();
+
+    for (sequence, request, sub) in [(6, 4, &mut a), (7, 3, &mut b)] {
+        sub.sequence = sequence;
+        sub.space_position = sequence;
+        sub.request_id = request;
+        sub.session.id = vec![3];
+        core.first(sub.clone()).unwrap();
+    }
+    core.unsubscribe_session(&[3]).unwrap();
+}
+
+#[test]
+fn a_sibling_resumed_before_the_last_reconnect_cannot_bind_the_session() {
+    let (mut core, mut a, mut b) = mounted_siblings();
+    core.reconnect();
+    core.frame(catch_up(3, 1, 2)).unwrap();
+    core.frame(catch_up(4, 2, 3)).unwrap();
+    core.reconnect();
+    core.frame(catch_up(5, 1, 4)).unwrap();
+
+    b.sequence = 6;
+    b.space_position = 6;
+    b.request_id = 3;
+    b.session.id = vec![2];
+    assert_eq!(core.first(b), Err(Refusal::InvalidInput));
+
+    a.sequence = 6;
+    a.space_position = 6;
+    a.request_id = 4;
+    a.session.id = vec![3];
+    core.first(a).unwrap();
+}
+
+#[test]
+fn a_new_subscription_cannot_change_sessions_after_the_last_unmount() {
+    let (mut core, mut first, _) = mounted_siblings();
+    core.unsubscribe(1);
+    core.unsubscribe(2);
+    first.subscription.id = 3;
+    first.sequence = 3;
+    first.session.id = vec![2];
+    assert_eq!(core.first(first.clone()), Err(Refusal::Refused));
+    core.reconnect();
+    core.first(first).unwrap();
+}
+
+#[test]
 fn incremental_reconnect_rejects_the_retired_session_for_every_first() {
     let (mut core, mut first) = incremental_reconnect();
     first.session.id = vec![1];
@@ -3367,11 +3431,13 @@ fn incremental_reconnect_rejects_the_retired_session_for_every_first() {
 #[test]
 fn a_waiting_sibling_can_start_a_new_session_before_recovery_finishes() {
     let (mut core, mut first, mut sibling) = mounted_siblings();
+    core.reconnect();
     first.sequence = 3;
     first.request_id = 2;
     first.session.id = vec![2];
     core.first(first.clone()).unwrap();
 
+    core.reconnect();
     sibling.sequence = 4;
     sibling.request_id = 3;
     sibling.session.id = vec![3];
@@ -3402,6 +3468,7 @@ fn reconnect_keeps_the_resumed_siblings_class_and_deadline_in_either_order() {
         core.first(sibling).unwrap();
         core.tick(1000.).unwrap();
 
+        core.reconnect();
         first.session.id = vec![2];
         first.request_id = 2;
         first.sequence = if first_before_frame { 3 } else { 4 };

@@ -53,6 +53,7 @@ import {
 import {
   baselineMode,
   FrameReader,
+  FrameWriter,
   MAX_FRAME_BYTES,
   readCoreReply,
 } from "../protocol/binary.ts";
@@ -366,7 +367,8 @@ export class RowClientHost {
         }),
     });
     this.#removeTransportListener = options.transport.listen({
-      connected: (connected) => this.#connectionChanged(connected),
+      connected: (connected, reason) =>
+        this.#connectionChanged(connected, reason),
       receive: (bytes) => this.#receive(bytes),
       fail: (error) => this.#fail(error),
     });
@@ -982,7 +984,7 @@ export class RowClientHost {
     };
   }
 
-  #connectionChanged(connected: boolean): void {
+  #connectionChanged(connected: boolean, reason?: "positionReset"): void {
     if (this.#closing || connected === this.#connected) return;
     this.#connected = connected;
     const { transport, core } = this.#options;
@@ -1032,7 +1034,24 @@ export class RowClientHost {
       return;
     }
     // The initial subscription belongs to the journal's boot sequence.
-    if (this.#recoveryEpoch > 1) this.#recoverJournal();
+    if (this.#recoveryEpoch > 1) {
+      // A sequence gap or a position reset keeps the socket session. Only
+      // a new socket retires the session ID before any catch-up can arrive.
+      if (reason !== "positionReset") {
+        this.#enqueue(() => {
+          // An in-flight First can establish the session after disconnect.
+          if (!this.#subscriptions.size && !this.#sessionId) return;
+          const control = new FrameWriter();
+          control.messageKind(0x47);
+          return this.#enter(
+            "deliver",
+            () => core.deliver(control.finish()),
+            () => {},
+          );
+        });
+      }
+      this.#recoverJournal();
+    }
     this.#enqueue(() => {
       for (const sub of this.#subscriptions.values()) {
         this.#request(sub, "subscribe");

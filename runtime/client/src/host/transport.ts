@@ -678,7 +678,9 @@ export function discontinuity(held: Positions | undefined, next: Positions) {
 
 /** Connection and message notifications in transport order. */
 export interface RowTransportListener {
-  connected(connected: boolean): void;
+  /** A position reset reopens subscriptions on the same authenticated socket. */
+  connected(connected: boolean, reason?: "positionReset"): void;
+
   receive(bytes: Bytes): void;
   fail(error: Error): void;
 }
@@ -1019,7 +1021,7 @@ export class WebSocketRowTransport implements RowTransport {
       // view has a new baseline. The socket and its lease stay live.
       this.#offset = m.seq;
       this.#setConnected(false);
-      this.#setConnected(true);
+      this.#setConnected(true, "positionReset");
       return;
     }
     if (m.kind === "first") {
@@ -1063,9 +1065,9 @@ export class WebSocketRowTransport implements RowTransport {
     this.#setConnected(false);
   }
 
-  #setConnected(connected: boolean): void {
+  #setConnected(connected: boolean, reason?: "positionReset"): void {
     if (this.#connected === connected) return;
     this.#connected = connected;
-    this.#listener?.connected(connected);
+    this.#listener?.connected(connected, reason);
   }
 }

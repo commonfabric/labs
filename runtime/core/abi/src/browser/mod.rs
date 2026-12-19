@@ -158,6 +158,11 @@ impl Core {
         if fragment == 0x46 {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
         }
+        if fragment == 0x47 {
+            read.finish()?;
+            self.browser.reconnect();
+            return Ok(Writer::success());
+        }
         let tag = match fragment {
             4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 => fragment & 15,
             0..=3 | 8..=12 => return Err(Error::Encoding),
@@ -1543,6 +1548,10 @@ mod tests {
         assert_eq!(core.deliver(&unknown), b"CRAB\x01\0");
         unknown[6..10].fill(255);
         assert_eq!(core.deliver(&unknown)[5], 1);
+
+        // A reconnect has an empty body and consumes no delivery ordinal.
+        assert_eq!(core.deliver(b"CRAB\x01\x47\x01\0\0\0\0")[5], 1);
+        assert_eq!(core.deliver(b"CRAB\x01\x47\0\0\0\0"), b"CRAB\x01\0");
 
         // A valid refusal with an extension, delivered at ordinal one.
         let mut request = *b"CRAB\x01\x06\x1c\0\0\0\x01\0\0\0\0\0\0\0\x07\0\0\0\x01\0\0\0\0\x01\0\0\0\x99\x02\0\0\0ab";

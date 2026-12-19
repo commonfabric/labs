@@ -85,6 +85,12 @@ canonical envelopes.
   identifiers follows the hashes. A gap or repeat fails the call. The host
   advances confirmed positions, settles events, and stops retries for canceled
   events on this acknowledgment, before the next paint.
+- Before delivering views from a new authenticated session to a retained core,
+  the host calls `deliver` with a local reconnect control. Its CRAB header is
+  followed by kind `0x47` and a zero u32 body length. It consumes no delivery
+  number and returns an empty success payload. Each subscription must resume
+  through a catch-up or a fresh baseline before a live resync can reuse its
+  confirmed request. The first accepted baseline names the new session.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, and a
   list of named payload fields. Each entry is text then a value. Payload values

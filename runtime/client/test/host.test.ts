@@ -35,7 +35,7 @@ import {
   type UnsubscribeTarget,
 } from "../src/mod.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
-import { baselineMode } from "../src/protocol/binary.ts";
+import { baselineMode, readEnvelope } from "../src/protocol/binary.ts";
 import { editorCodec } from "../src/boot/editors.ts";
 import {
   decodeSpaceMessage,
@@ -343,6 +343,7 @@ function fixture(
 
   const core: CoreBridge = {
     deliver(bytes) {
+      if (readEnvelope(bytes).kind === 0x47) return success();
       const message = decodeServerMessage(bytes);
       if (message.kind === "unknown") throw new Error("Unexpected delivery");
       deliveries.push(message);
@@ -1756,6 +1757,19 @@ describe("host", () => {
   });
 
   describe("outcomes and recovery", () => {
+    it("keeps the session on a position reset and skips reconnects before subscribing", () => {
+      const f = fixture();
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+      f.show();
+      f.transport.listener!.connected(false);
+      f.transport.listener!.connected(true, "positionReset");
+      f.transport.receive(first(f.transport.subscriptions().at(-1)!));
+      f.scheduler.paint();
+      expect(f.entries.filter((entry) => entry === "deliver")).toHaveLength(2);
+      expect(f.errors).toEqual([]);
+    });
+
     it("correlates subscribe catch-up deltas on reconnect and gap recovery", () => {
       const f = fixture();
       f.show();
@@ -2755,6 +2769,84 @@ describe("host", () => {
       expect(inputs().map((input) => input.textContent)).toEqual(["", ""]);
       expect(scheduler.timers.size).toBe(0);
       expect(errors).toEqual([]);
+      await host.close();
+    });
+
+    it("marks a new socket before a catch-up and keeps that sibling live after a replacement", async () => {
+      const { instance, scan } = await releaseCore();
+      const { document, root } = testDom();
+      const scheduler = new TestScheduler();
+      const transport = new MemoryTransport();
+      const errors: unknown[] = [];
+      const core = bindWasmCore(instance.exports);
+      const deliveries = spy(core, "deliver");
+      const host = new RowClientHost({
+        document,
+        root,
+        scheduler,
+        clock: scheduler,
+        transport,
+        sessionId: "01",
+        core,
+        codec: browserCoreCodec,
+        entryCounter: { count() {} },
+        onError: (error) => errors.push(error),
+      });
+      for (const subId of [1, 2]) {
+        host.subscribe({
+          subId,
+          space: "01",
+          instance: "02",
+          view: 0,
+          parameters: empty,
+          window: { cursor: empty, count: 5 },
+          includeChanges: true,
+        });
+        transport.receive({
+          ...scan,
+          subId,
+          requestId: subId,
+          seq: BigInt(subId),
+        });
+      }
+      scheduler.paint();
+      const before = root.textContent;
+      transport.setConnected(false);
+      transport.setConnected(true);
+      const [a, b] = transport.subscriptions().slice(2);
+      if (!a || !b) throw new Error("Expected both subscriptions");
+      transport.receive(frame(1n, [], [{
+        subId: a.subId,
+        requestId: a.requestId,
+        positions: scan.positions,
+        delta: empty,
+      }]));
+      const identifiers = scan.identifiers.slice();
+      identifiers[4] = 2;
+      transport.receive({
+        ...scan,
+        identifiers,
+        seq: 2n,
+        subId: b.subId,
+        requestId: b.requestId,
+      });
+      const live = encodeMessage({
+        ...scan,
+        identifiers,
+        seq: 3n,
+        subId: a.subId,
+        requestId: a.requestId,
+      });
+      baselineMode.set(live, "live");
+      transport.listener!.receive(live);
+      scheduler.paint();
+      const fragments = deliveries.calls.map(({ args }) =>
+        readEnvelope(args[0])
+      );
+      expect(fragments.map(({ kind }) => kind)).toEqual([4, 4, 0x47, 5, 4, 4]);
+      expect(fragments[2]!.body).toEqual(empty);
+      expect(errors).toEqual([]);
+      expect(root.textContent).toBe(before);
       await host.close();
     });
 
