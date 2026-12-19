@@ -105,10 +105,15 @@ pub type Audit<'a> = dyn Fn(&RowKey) -> Result<(), Refusal> + 'a;
 #[derive(Default)]
 pub struct EventAllocations(pub(crate) std::cell::Cell<(PlanTable<SiteId, u64>, u64)>);
 
+pub use commonfabric_core_ir::plan::EventOrigin;
+
 /// Snapshot inputs resolved by the authenticated execution host.
 pub struct Evaluator<'a> {
     /// A firing inherits the entire trigger even if the verb ignores its argument.
     pub trigger: Option<&'a TimedLabel>,
+    /// A host that runs a session's own event states so. The default attests
+    /// no authorship.
+    pub origin: EventOrigin,
     pub(crate) plan: &'a VerifiedPlan<'a>,
     pub world: &'a World,
     pub session: &'a Session,
@@ -176,6 +181,7 @@ impl<'a> Evaluator<'a> {
         Self {
             plan,
             trigger: None,
+            origin: EventOrigin::default(),
             world,
             session,
             identity,
@@ -488,6 +494,21 @@ impl<'a> Evaluator<'a> {
             }
         }
         self.check_arguments(definition.function, &args)?;
+        // Every dispatch path observes the event floor on the unchanged field.
+        let mut args = args;
+        if let Some(floors) = self.plan().interface.event_floors.get(&handler) {
+            let event = args.first_mut().ok_or(Refusal::InvalidInput)?;
+            let Value::Record(fields) = std::rc::Rc::make_mut(&mut event.value) else {
+                return Err(Refusal::InvalidInput);
+            };
+            for (field, policy) in floors {
+                let value = fields.get_mut(&field.0).ok_or(Refusal::InvalidInput)?;
+                let floor = self.world.policies.get(policy).ok_or(Refusal::Refused)?;
+                value.label = labels
+                    .observe(&value.label, floor)
+                    .map_err(|_| Refusal::Refused)?;
+            }
+        }
         let mut world = self.world.clone();
         if let Some(inputs) = self.session_inputs {
             for ((key, field), value) in inputs {

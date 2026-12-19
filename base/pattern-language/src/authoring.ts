@@ -587,7 +587,12 @@ interface DemandResult<T> {
 type IssuePart = string | number | boolean | Principal | RowRef;
 type IssueKey = IssuePart | Readonly<Record<string, IssuePart>>;
 
-/** Sends a defined event once per site, owning row, scope and key. */
+/**
+ * Sends a defined event once per site, owning row, scope and key. The event
+ * runs as the person whose act caused it, but it is not their own writing: an
+ * `AuthoredByCurrentUser` field keeps the author that a value already has when
+ * the handler stores the value unchanged, and otherwise has none.
+ */
 export declare function once<Event>(
   target: ((event: Event) => void) & { readonly [verb]: true },
   event: NoInfer<Event> | undefined,

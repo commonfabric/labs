@@ -72,7 +72,7 @@ use commonfabric_core_exec::{
         self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
         release::{CheckedFirst, CheckedFrame, Recipient, Release},
     },
-    eval::Evaluator,
+    eval::{Evaluator, EventOrigin},
     roles::{Role, SpaceRoles, role},
     runtime::{Change, apply_rows},
     subs::ViewWindow,
@@ -1320,6 +1320,9 @@ impl BrowserBindings {
         );
         if owner.is_some_and(|id| !evaluator.may_name_owner(id, dictionary)) {
             return decline(ReasonClass::NotFound);
+        }
+        if rule.is_none() {
+            evaluator.origin = EventOrigin::Session;
         }
         evaluator.allocations = Some(&allocations);
         evaluator.session_inputs = Some(&values);

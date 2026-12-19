@@ -9,7 +9,7 @@ use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, T
 use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
     cfc::Session,
-    eval::{EvalCounters, Evaluator},
+    eval::{EvalCounters, Evaluator, EventOrigin},
     render::{self, Change, InstanceRef, RenderBatch},
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
@@ -262,6 +262,8 @@ struct Snapshot {
     classes: PlanTable<u32, TimedLabel>,
     // A reconnect has started since the last known resume.
     awaiting_resume: bool,
+    // A replacement keeps the previous mounts until publication succeeds.
+    needs_paint: bool,
     // A refused window consumes its ID but leaves the confirmed window in place.
     confirmed_request_id: u32,
     latest_request_id: u32,
@@ -579,6 +581,7 @@ impl BrowserCore {
             policy: first.policy,
             classes,
             awaiting_resume: false,
+            needs_paint: old.is_some(),
             confirmed_request_id: first.request_id,
             latest_request_id,
             request,
@@ -1065,6 +1068,9 @@ impl BrowserCore {
         let mut gesture = gesture;
         let (id, plan, template, row, child) =
             if let Some((id, mount)) = self.subscriptions.mounted(&gesture.instance) {
+                if self.snapshots[&id].needs_paint {
+                    return Err(Refusal::Refused);
+                }
                 (id, mount.plan, mount.template, mount.row.clone(), None)
             } else {
                 let instance = gesture.instance.clone();
@@ -1177,9 +1183,10 @@ impl BrowserCore {
             )
             .map_err(|_| Refusal::Refused)?;
         }
-        let evaluator = Evaluator::new(
+        let mut evaluator = Evaluator::new(
             &verified, &world, &session, &identity, &bindings, &authority,
         );
+        evaluator.origin = EventOrigin::Session;
         // A deadline may pass between the last paint and this gesture.
         if row.as_ref().is_some_and(|row| {
             self.snapshots[&id]
@@ -1575,6 +1582,7 @@ impl BrowserCore {
         let (subscriptions, trees, batch) = self.prepare_tick(time, None)?;
         let result = publish(batch)?;
         for snapshot in self.snapshots.values_mut() {
+            snapshot.needs_paint = false;
             snapshot.deadlines.painted_at = Some(time);
         }
         self.painted = Some((self.last_sequence, time));
@@ -1754,6 +1762,7 @@ impl BrowserCore {
             Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
         evaluator.session_inputs = Some(&event.session_values);
         evaluator.committed_session = true;
+        evaluator.origin = EventOrigin::Session;
         let mut args = event.args.clone();
         if event.handler.is_none() {
             for &input in verified.handlers[&handler].state.values() {

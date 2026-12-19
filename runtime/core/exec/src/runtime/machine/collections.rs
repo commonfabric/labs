@@ -49,6 +49,7 @@ impl Machine<'_, '_, '_> {
                         self.operand(label)?;
                         let mut slot = self
                             .result(Value::Reference(crate::Reference::Row(key.clone())), false)?;
+                        slot.datum = self.without_authorship(slot.datum)?;
                         slot.scan_item = true;
                         Ok(Some(slot))
                     }
@@ -634,7 +635,7 @@ impl Machine<'_, '_, '_> {
 
     fn index_key(&mut self, index: &mut CollectionIndex, key: &Datum, position: usize) -> Step<()> {
         // Covers a B-tree slot at minimum occupancy and variable-length keys.
-        self.allocate(192 + key.value.key_payload().allocation_bytes())?;
+        self.allocate(192 + key.value.key_allocation_bytes())?;
         let key = ScalarKey::new(&key.value).ok_or_else(Failure::invalid_value)?;
         remember_first(index, key, position);
         Ok(())

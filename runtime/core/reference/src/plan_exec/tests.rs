@@ -416,6 +416,7 @@ impl Fixture {
             (LibraryOpId(5), LibraryOp::Collection(Family::Json, "parse")),
         ]);
         let environment = Environment {
+            origin: Default::default(),
             world,
             clearance: &self.reader,
             reader: Some(&TestReader),
@@ -1109,6 +1110,7 @@ fn unknown_label_handles_fail_closed() {
         fixture.public(Value::Number(Number::new(0.0))),
     ];
     let environment = Environment {
+        origin: Default::default(),
         world: &fixture.world,
         clearance: &fixture.reader,
         reader: None,
@@ -1197,6 +1199,7 @@ fn pure_function_pairs_have_the_same_caller_visible_result_and_fuel() {
     ));
     let args = [false, true].map(|secret| fixture.hidden(Value::Bool(secret)));
     let environment = Environment {
+        origin: Default::default(),
         world: &fixture.world,
         clearance: &fixture.reader,
         reader: None,

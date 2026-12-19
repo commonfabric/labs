@@ -16,7 +16,7 @@ use crate::{
 use commonfabric_core_exec::{
     Datum, Value,
     client::{self, BrowserSession},
-    eval::Evaluator,
+    eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
     runtime::{Change, Destination, WritePolicy, apply_rows, setter_field},
     space_instance::{PrincipalId, Role, SpaceInstance},
@@ -2441,6 +2441,9 @@ impl Execution<'_> {
             &query_bindings,
             &authority,
         );
+        if matches!(input, Input::Verb(..)) {
+            evaluator.origin = EventOrigin::Session;
+        }
         if recompute || !seeks.is_empty() {
             evaluator.seek = Some(&seek);
         }
@@ -2602,18 +2605,6 @@ impl Execution<'_> {
                 )
             }
         };
-        let mut argument = argument;
-        if let Some(floors) = plan.interface.event_floors.get(&handler) {
-            let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
-                return Err(ReasonClass::Invalid);
-            };
-            for (id, policy) in floors {
-                let v = fields.get_mut(&id.0).ok_or(ReasonClass::Invalid)?;
-                v.label = labels
-                    .join_ids(&v.label, &world.policies[policy])
-                    .map_err(|_| ReasonClass::Policy)?;
-            }
-        }
         let mut args = vec![argument];
         for &input in definition.state.values() {
             args.push(match home_inputs.get(&input) {
@@ -2776,6 +2767,7 @@ impl Execution<'_> {
             frame
                 .session
                 .bind_session_key(peer.verified.signer().as_str().into());
+            frame.origin = EventOrigin::Engine;
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;

@@ -156,8 +156,10 @@ impl Slot {
     }
 
     fn alias(datum: Datum, cell: Rc<RefCell<LocalCollection>>) -> Self {
+        let mut handle = Datum::new(Value::Undefined, datum.label);
+        handle.selected = datum.selected;
         Self {
-            datum: Datum::new(Value::Undefined, datum.label),
+            datum: handle,
             mutable: Some(cell),
             scan_item: false,
         }
@@ -173,6 +175,7 @@ struct Frame<'a> {
     path: Vec<u32>,
     slots: Vec<Slot>,
     next: usize,
+    control_dependent: bool,
 }
 
 impl<'a> Frame<'a> {
@@ -193,7 +196,12 @@ impl<'a> Frame<'a> {
             path,
             slots: arguments,
             next: 0,
+            control_dependent: false,
         })
+    }
+
+    fn unconditional(&self) -> bool {
+        self.path.is_empty() && !self.control_dependent
     }
 
     fn slot(&self, value: ValueId) -> Step<&Slot> {
@@ -271,7 +279,11 @@ struct Machine<'p, 'e, 'k> {
     branch: Option<TimedLabel>,
     operands: Option<TimedLabel>,
     overlay: super::Overlay,
+    provenance: FieldProvenance,
     represented_rows: super::RowTable<String>,
+    // A staged field keeps the label of its verified event input across
+    // admission. Two writes may share a value but have different authors.
+    passed_on: PlanTable<(usize, FieldId), TimedLabel>,
     handler: Option<HandlerId>,
     handler_inputs: Option<Vec<TimedLabel>>,
     ingress: u64,
@@ -368,7 +380,9 @@ pub(crate) fn execute(
         overlay: Default::default(),
         handler,
         handler_inputs: None,
+        provenance: FieldProvenance::default(),
         represented_rows: Default::default(),
+        passed_on: PlanTable::new(),
         ingress,
         ordinals: PlanTable::new(),
         occurrence_ordinal: 0,
@@ -550,6 +564,10 @@ impl<'p> Machine<'p, '_, '_> {
             datum.replace_data(current);
             datum.alias = Some(Rc::downgrade(cell));
             datum.label = Self::join(self.labels, &datum.label, &current.label)?;
+            if datum.selected {
+                datum.selected = false;
+                datum = self.without_authorship(datum)?;
+            }
         }
         self.operand(&datum.label)?;
         Ok(datum)
@@ -580,7 +598,12 @@ impl<'p> Machine<'p, '_, '_> {
 
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         let value = self.arg(frame, id)?;
-        self.freeze(value, 0)
+        let snapshot = self.freeze(value, 0)?;
+        if frame.unconditional() {
+            Ok(snapshot)
+        } else {
+            self.without_authorship(snapshot)
+        }
     }
 
     fn frozen_args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
@@ -696,10 +719,12 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(Some(slot))
     }
 
+    /// A lookup selects the entire value, including fields projected later.
     fn select(&mut self, value: Datum) -> Step<Option<Slot>> {
         let mut slot = Slot::selected(value);
         self.datum(&slot)?;
         slot.datum.label = self.operation_label()?;
+        slot.datum = self.without_authorship(slot.datum)?;
         Ok(Some(slot))
     }
 
@@ -715,40 +740,60 @@ impl<'p> Machine<'p, '_, '_> {
         if depth >= MAX_DEPTH {
             return Err(Failure::value_depth());
         }
+        self.map_children(value, |vm, child| vm.freeze(child, depth + 1))
+    }
+
+    /// A selected container exposes each component independently. Keep
+    /// aliases live so subsequent mutations are visible through the selection.
+    fn without_authorship(&mut self, mut value: Datum) -> Step<Datum> {
+        value.label = self.labels.without_authorship(&value.label)?;
+        if !value.selected && value.children().next().is_some() {
+            if value.value.exceeds_depth() {
+                return Err(Failure::value_depth());
+            }
+            let alias = value.alias.take();
+            value = self.map_children(value, Self::without_authorship)?;
+            value.alias = alias;
+        }
+        value.selected = true;
+        Ok(value)
+    }
+
+    fn map_children(
+        &mut self,
+        value: Datum,
+        mut visit: impl FnMut(&mut Self, Datum) -> Step<Datum>,
+    ) -> Step<Datum> {
         self.charge(value.children().count() as u64)?;
         let mut data = (*value.value).clone();
-        let mut freeze = |child: &mut Datum| -> Step<()> {
-            if child.has_aliases() {
-                *child = self.freeze(child.clone(), depth + 1)?;
-            }
-            Ok(())
-        };
         match &mut data {
             Value::Record(fields) => {
                 for child in fields.values_mut() {
-                    freeze(child)?;
+                    *child = visit(self, child.clone())?;
                 }
             }
             Value::Object(fields) => {
                 for (_, child) in fields {
-                    freeze(child)?;
+                    *child = visit(self, child.clone())?;
                 }
             }
             Value::Array(values) | Value::Set(values) => {
                 for child in values {
-                    freeze(child)?;
+                    *child = visit(self, child.clone())?;
                 }
             }
             Value::Map(entries) => {
                 for (key, value) in entries {
-                    freeze(key)?;
-                    freeze(value)?;
+                    *key = visit(self, key.clone())?;
+                    *value = visit(self, value.clone())?;
                 }
             }
-            Value::Some(child) | Value::Union { payload: child, .. } => freeze(child)?,
+            Value::Some(child) | Value::Union { payload: child, .. } => {
+                *child = visit(self, child.clone())?
+            }
             Value::Reference(super::Reference::Pattern { bindings, .. }) => {
                 for child in bindings.values_mut() {
-                    freeze(child)?;
+                    *child = visit(self, child.clone())?;
                 }
             }
             _ => return Err(Failure::invalid_value()),
@@ -756,6 +801,9 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocate_value(&data)?;
         let mut snapshot = Datum::new(data, value.label);
         snapshot.query_cursor = value.query_cursor;
+        if matches!(*value.value, Value::Record(_)) {
+            self.copy_position(&value.value, &snapshot.value);
+        }
         Ok(snapshot)
     }
 
@@ -988,6 +1036,12 @@ impl<'p> Machine<'p, '_, '_> {
                     }
                     Exit::Return { value } | Exit::Yield { value } => {
                         let mut args = self.branch_arguments(top, value.as_slice())?;
+                        if matches!(exit, Exit::Return { .. })
+                            && !top.unconditional()
+                            && let Some(slot) = args.first_mut()
+                        {
+                            slot.datum = self.without_authorship(slot.datum.clone())?;
+                        }
                         (
                             if matches!(exit, Exit::Return { .. }) {
                                 0
@@ -1004,8 +1058,9 @@ impl<'p> Machine<'p, '_, '_> {
             if let Some(parent) = stack.last_mut() {
                 self.publish(parent, output)?;
                 #[cfg(not(target_arch = "wasm32"))]
+                // Resuming a saved prefix starts with an unconditional frame.
                 if parent.next == 4
-                    && parent.path.is_empty()
+                    && parent.unconditional()
                     && let Some((project, entry, fuel)) = prefix.take()
                 {
                     project.save(self, parent, entry, fuel);
@@ -1020,12 +1075,24 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
+    /// Strip selection-dependent evidence before any consumer can use the
+    /// result. A mutable slot holds a handle until its contents are read.
     fn publish(&mut self, frame: &mut Frame<'_>, output: Option<Slot>) -> Step<()> {
-        if frame.block.instructions[frame.next - 1].result.is_some() {
-            frame.slots.push(match output {
+        let instruction = &frame.block.instructions[frame.next - 1];
+        if instruction.operation.merges_values() && frame.unconditional() {
+            frame.control_dependent = instruction.operation.may_exit_function();
+        }
+        if instruction.result.is_some() {
+            let mut slot = match output {
                 Some(slot) => slot,
                 None => self.result(Value::Undefined, false)?,
-            });
+            };
+            if instruction.operation.merges_values()
+                || (!frame.unconditional() && slot.mutable.is_none())
+            {
+                slot.datum = self.without_authorship(slot.datum)?;
+            }
+            frame.slots.push(slot);
         }
         Ok(())
     }

@@ -53,6 +53,7 @@ pub struct World {
     pub cursors: BTreeMap<Bytes, QueryCursor>,
     /// Authenticated non-caller parameters for queries in this snapshot.
     pub query_parameters: BTreeMap<(QueryId, ParameterId), Datum>,
+    pub policies: BTreeMap<PolicyId, TimedLabel>,
     pub field_labels: BTreeMap<(RelationId, FieldId), TimedLabel>,
     pub context: BTreeMap<ContextValue, Datum>,
     pub reasons: BTreeMap<ParameterId, Datum>,

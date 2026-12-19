@@ -5,7 +5,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
     cfc::Session,
-    eval::{EvalCounters, QueryOutput},
+    eval::{EvalCounters, EventOrigin, QueryOutput},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
 use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
@@ -437,6 +437,7 @@ impl State {
         Frame::prepare(plan, &mut world, labels)?;
         Ok(Frame {
             read_only: false,
+            origin: EventOrigin::default(),
             world,
             hidden,
             session,
@@ -533,6 +534,8 @@ impl State {
 /// An instance-local snapshot used by the space writer before publishing a transaction.
 pub struct Frame {
     read_only: bool,
+    /// Who sent the event that `run()` executes, as in `Evaluator`.
+    pub origin: EventOrigin,
     pub world: World,
     pub session: Session,
     arguments: BTreeMap<InputId, Datum>,
@@ -606,6 +609,7 @@ impl Frame {
     ) -> Self {
         Self {
             read_only: false,
+            origin: EventOrigin::default(),
             world,
             session,
             arguments: Default::default(),
@@ -623,7 +627,7 @@ impl Frame {
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
         handler: HandlerId,
-        mut event: Datum,
+        event: Datum,
         ingress: u64,
     ) -> HostResult<Run> {
         if self.read_only || self.hash != decl.plan.hash() {
@@ -631,18 +635,9 @@ impl Frame {
         }
         let plan = decl.plan.executable();
         let def = plan.handlers.get(&handler).ok_or("Missing handler")?;
-        if let Some(floors) = plan.interface.event_floors.get(&handler) {
-            let Value::Record(fields) = std::rc::Rc::make_mut(&mut event.value) else {
-                return Err("Invalid event".into());
-            };
-            for (field, policy) in floors {
-                let value = fields.get_mut(&field.0).ok_or("Missing event field")?;
-                value.label = labels.join_ids(&value.label, &self.world.policies[policy])?;
-            }
-        }
         let bindings = Default::default();
         let authority = Default::default();
-        let eval = Evaluator::new(
+        let mut eval = Evaluator::new(
             &decl.plan,
             &self.world,
             &self.session,
@@ -650,6 +645,7 @@ impl Frame {
             &bindings,
             &authority,
         );
+        eval.origin = self.origin;
         let mut args = vec![event];
         for &input in def.state.values() {
             args.push(if let Some(v) = self.arguments.get(&input) {
