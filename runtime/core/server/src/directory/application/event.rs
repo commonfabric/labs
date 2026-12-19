@@ -4883,7 +4883,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             let sig = key
                 .try_sign(&crate::lifecycle::renew_bytes(&renewal_nonce))
                 .unwrap();
-            lease.renew(&sig[1952..], 0).unwrap();
+            lease.renew(&sig, 0).unwrap();
             assert!(!peer.active());
         }
         let report = commit_batch(

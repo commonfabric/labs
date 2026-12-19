@@ -845,7 +845,7 @@ async fn a_reviewed_role_grant_changes_the_open_peers_view() {
         gesture_time_ms: time,
         surface: ReviewSurface::Terminal,
     });
-    let signature = socket::key(1).try_sign_bare(&proof).unwrap();
+    let signature = socket::key(1).try_sign(&proof).unwrap();
     proof.extend(signature);
     proof.extend(socket::key(1).public_key());
     let message = ClientMessage::Event(EventMessage {

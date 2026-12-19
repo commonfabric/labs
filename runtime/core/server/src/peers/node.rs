@@ -85,10 +85,7 @@ impl Query {
             viewer_key: Some(Box::new(*viewer.public_key())),
             signature: vec![],
         };
-        q.signature = viewer
-            .try_sign_bare(&q.statement()?)
-            .map_err(invalid)?
-            .to_vec();
+        q.signature = viewer.try_sign(&q.statement()?).map_err(invalid)?.to_vec();
         Ok(q)
     }
     pub fn visited_path(&self) -> &[Key] {
@@ -333,7 +330,7 @@ pub(super) fn sign_lease(peer: &Peer, lease: &Lease, header: &[u8]) -> Outcome<V
     }
     Ok(peer
         .key()
-        .try_sign_bare(&lease_statement(lease, header)?)
+        .try_sign(&lease_statement(lease, header)?)
         .map_err(invalid)?
         .to_vec())
 }

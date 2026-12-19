@@ -330,10 +330,7 @@ pub fn authenticate(
         };
         let mut bytes = Vec::new();
         frame.encode(&mut bytes, trailing)?;
-        bytes.extend(
-            key.try_sign_bare(&statement(session, &bytes))
-                .map_err(invalid)?,
-        );
+        bytes.extend(key.try_sign(&statement(session, &bytes)).map_err(invalid)?);
         if presents {
             bytes.extend(key.public_key());
         }

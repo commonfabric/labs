@@ -284,7 +284,7 @@ pub(crate) fn write_below(
         digest: ExportSeal::chain(&files),
     };
     seal.signature = hex::encode(
-        key.try_sign_bare(&seal.statement())
+        key.try_sign(&seal.statement())
             .map_err(|error| error.to_string())?,
     );
     files.insert(

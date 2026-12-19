@@ -40,7 +40,7 @@ describe("reload", { ignore: unitOnly }, () => {
             builds: [{ ...info, manifest: path }],
             identity: key.did,
           };
-          const signature = key.signBare(new TextEncoder().encode(
+          const signature = key.sign(new TextEncoder().encode(
             "cf-row/description-v2\0" + authority + "\0" +
               JSON.stringify(description),
           )).toHex();

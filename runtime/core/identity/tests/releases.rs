@@ -77,7 +77,7 @@ fn t_follow_1_shared_statements() {
         let key = SigningKey::from_seed(&[record.seed; 32]);
         assert_eq!(
             [
-                &key.try_sign_bare_deterministic(payload).unwrap()[..],
+                &key.try_sign_deterministic(payload).unwrap()[..],
                 key.public_key()
             ]
             .concat(),

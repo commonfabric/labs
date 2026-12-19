@@ -73,7 +73,7 @@ export function signGenesis(key: SigningKey, principal: string, root?: string) {
   return {
     ...genesis,
     spaceKey: key.publicKey.toHex(),
-    signature: key.signBare(genesisSigningBytes(genesis)).toHex(),
+    signature: key.sign(genesisSigningBytes(genesis)).toHex(),
   };
 }
 

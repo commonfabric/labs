@@ -46,7 +46,7 @@ fn pairs(out: &mut Vec<u8>, items: &[(u32, u32)]) -> Result<()> {
 }
 
 impl Statement {
-    /// Returns exactly the domain and fields covered by the principal proof.
+    /// Returns exactly the domain and fields covered by the signature.
     pub fn signing_bytes(&self) -> Result<Vec<u8>> {
         let (tag, authority, space, lineage, number) = match self {
             Self::Publication(p) => (
@@ -140,7 +140,7 @@ impl Statement {
                 out.extend(u.position.to_le_bytes());
             }
         }
-        if out.len() + crate::PRINCIPAL_SIGNATURE_LEN > MAX_BYTES {
+        if out.len() + crate::SIGNATURE_LEN + crate::PUBLIC_KEY_LEN > MAX_BYTES {
             return Err(Invalid);
         }
         Ok(out)

@@ -186,7 +186,7 @@ fn t_conn_4_open_carries_the_key_and_the_signature_in_separate_fields() {
 
     let valid = open(&v["valid"]);
     let signature = signer
-        .try_sign_bare_deterministic(&cose::to_be_signed(&challenge))
+        .try_sign_deterministic(&cose::to_be_signed(&challenge))
         .unwrap();
     assert_eq!(valid.signing_key, signer.public_key());
     assert_eq!(valid.signature, cose::sign1(&signature));
@@ -288,7 +288,7 @@ fn t_ident_3_and_13_gesture_is_bound_to_the_authenticated_device() {
             },
         )
     };
-    let signed = |n: u8| key(n).try_sign_bare(b"review").unwrap();
+    let signed = |n: u8| key(n).try_sign(b"review").unwrap();
     assert_eq!(review(key(2).public_key(), &signed(2)), Ok(None));
     assert_eq!(
         review(key(1).public_key(), &signed(1)),
@@ -400,7 +400,7 @@ fn t_ident_5_no_reviewed_action_even_for_an_owner() {
     .unwrap();
     let members = home(id(1));
     let copier = key(1);
-    let copied = copier.try_sign_bare(b"review").unwrap();
+    let copied = copier.try_sign(b"review").unwrap();
     let action = |e| session.event(1, &did(8), &members, &e);
     assert_eq!(
         action(Event {
@@ -826,7 +826,10 @@ async fn t_ident_6_and_11_four_links_renewal_revocation_and_restore() {
     send(
         &mut s,
         Control::Renew {
-            signature: key(5).try_sign(&renew_bytes(&renewal_nonce)).unwrap()[1952..].to_vec(),
+            signature: key(5)
+                .try_sign(&renew_bytes(&renewal_nonce))
+                .unwrap()
+                .to_vec(),
         },
     )
     .await;

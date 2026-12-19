@@ -81,7 +81,7 @@ describe("DeviceIdentity", () => {
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
       serverKey: server.publicKey,
-      serverSignature: server.signBare(
+      serverSignature: server.sign(
         welcomeStatement(handshake.message.clientNonce, root.did),
       ),
     };

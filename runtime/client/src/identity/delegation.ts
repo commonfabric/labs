@@ -10,7 +10,6 @@ import {
 } from "../protocol/binary.ts";
 import {
   parseDid,
-  PRINCIPAL_SIGNATURE_LENGTH,
   PUBLIC_KEY_LENGTH,
   SIGNATURE_LENGTH,
   SigningKey,
@@ -280,7 +279,9 @@ export function delegationBytes(link: Unsigned) {
   w.bool(link.expires !== undefined);
   if (link.expires !== undefined) w.u64(link.expires);
   const bytes = w.finish();
-  requireValid(bytes.length + PRINCIPAL_SIGNATURE_LENGTH <= MAX_FRAME_BYTES);
+  requireValid(
+    bytes.length + SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH <= MAX_FRAME_BYTES,
+  );
   return bytes;
 }
 
@@ -378,7 +379,7 @@ export function issueDelegation(
   return {
     ...link,
     issuerKey: key.publicKey,
-    signature: key.signBare(delegationBytes(link)),
+    signature: key.sign(delegationBytes(link)),
   };
 }
 
@@ -465,7 +466,7 @@ export function signRevocation(
     issuer,
     target,
     key: key.publicKey,
-    signature: key.signBare(revocationBytes({ issuer, target })),
+    signature: key.sign(revocationBytes({ issuer, target })),
   };
 }
 

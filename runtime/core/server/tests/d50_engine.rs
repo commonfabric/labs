@@ -1738,7 +1738,8 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         retry_key: None,
         plan_hash: executable_hash(&plan).unwrap().0,
         arguments: vec![],
-        evidence: Some(signer.try_sign(&reviewed)?.to_vec()),
+        // The signature and then the signer's key.
+        evidence: Some([&signer.try_sign(&reviewed)?[..], signer.public_key()].concat()),
         admitted_at_ms: 0,
         random_seed: [0; 32],
     };
@@ -1753,13 +1754,19 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         use commonfabric_core_store::log::RefusalReason;
         let (_, written) = &overlay.upserts[0];
         let payload = rmp_serde::to_vec(&(written.owner, written.id, &written.fields)).unwrap();
-        commonfabric_core_identity::verify_principal_signature(
-            &did(&event.principal),
-            &payload,
-            event.evidence.as_deref().ok_or(RefusalReason::Fault)?,
-        )
-        .map(|_| ())
-        .map_err(|_| RefusalReason::Fault)
+        let (signature, key) = event
+            .evidence
+            .as_deref()
+            .and_then(|evidence| {
+                evidence.split_at_checked(commonfabric_core_identity::SIGNATURE_LEN)
+            })
+            .ok_or(RefusalReason::Fault)?;
+        let key = key.try_into().map_err(|_| RefusalReason::Fault)?;
+        commonfabric_core_identity::verify_signature(key, &payload, signature)
+            .ok()
+            .filter(|signer| signer.digest() == event.principal)
+            .map(|_| ())
+            .ok_or(RefusalReason::Fault)
     };
     let mut altered = event.clone();
     altered.evidence.as_mut().unwrap()[0] ^= 1;

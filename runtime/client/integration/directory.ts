@@ -71,7 +71,7 @@ export async function createSpace(
         genesis: {
           ...genesis,
           spaceKey: signer.publicKey.toHex(),
-          signature: signer.signBare(genesisSigningBytes(genesis)).toHex(),
+          signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
         },
       }),
     );

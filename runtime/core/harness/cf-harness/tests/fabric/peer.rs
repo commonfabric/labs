@@ -193,7 +193,7 @@ impl Peer {
         let principal = self.agent.did().to_string();
         let signature = self
             .server
-            .try_sign_bare(&welcome_bytes(&open.client_nonce, &principal))
+            .try_sign(&welcome_bytes(&open.client_nonce, &principal))
             .unwrap();
         let welcome = Control::Welcome {
             offers,

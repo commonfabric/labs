@@ -41,7 +41,7 @@ export function proveOpen(
     challenge.identity,
     authority,
   );
-  return coseSign1(key.signBare(coseToBeSigned(statement)));
+  return coseSign1(key.sign(coseToBeSigned(statement)));
 }
 
 /**
@@ -58,7 +58,7 @@ export function renewStatement(nonce: Bytes): Bytes {
  * @returns The signature alone, which the `renew` carries.
  */
 export function proveRenewal(key: SigningKey, nonce: Bytes): Bytes {
-  return key.signBare(renewStatement(nonce));
+  return key.sign(renewStatement(nonce));
 }
 
 /**

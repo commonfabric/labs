@@ -327,7 +327,7 @@ fn evidence_on(
         gesture_time_ms: now() as i64,
         surface,
     });
-    let signature = key(signer).try_sign_bare(&bytes).unwrap();
+    let signature = key(signer).try_sign(&bytes).unwrap();
     bytes.extend(signature);
     bytes.extend(key(signer).public_key());
     bytes

@@ -403,7 +403,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
         const forged = {
           payload,
           key: forger.publicKey,
-          signature: forger.signBare(
+          signature: forger.sign(
             new TextEncoder().encode("cf-gesture\n" + payload),
           ),
         };

@@ -144,7 +144,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     };
     let payload = signed.payload(a.session_anchor, None, sha256).unwrap();
     assert!(payload.starts_with(b"cf-space-gesture-v2\0"));
-    signed.signature = key(1).try_sign(&payload).unwrap()[1952..].to_vec();
+    signed.signature = key(1).try_sign(&payload).unwrap().to_vec();
     for _ in 0..2 {
         let bytes = exchange(&mut s, signed.encode().unwrap()).await;
         let (reply, _) = FrameMessage::decode_batch(&bytes).unwrap();
@@ -166,7 +166,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     action.arguments = SpaceVerb::Grant(person(3), Role::Reader).arguments();
     stale.signature = key(1)
         .try_sign(&stale.payload(a.session_anchor, None, sha256).unwrap())
-        .unwrap()[1952..]
+        .unwrap()
         .to_vec();
     let reply = exchange(&mut s, stale.encode().unwrap()).await;
     assert_eq!(
@@ -198,7 +198,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     ));
     unseen.signature = key(1)
         .try_sign(&unseen.payload(a.session_anchor, None, sha256).unwrap())
-        .unwrap()[1952..]
+        .unwrap()
         .to_vec();
     let reply = exchange(&mut s, unseen.encode().unwrap()).await;
     assert_eq!(
@@ -226,7 +226,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     .unwrap();
     let payload = ordinary.payload(a.session_anchor, None, sha256).unwrap();
     assert!(payload.starts_with(b"cf-event-v2\0"));
-    ordinary.signature = key(1).try_sign(&payload).unwrap()[1952..].to_vec();
+    ordinary.signature = key(1).try_sign(&payload).unwrap().to_vec();
     let mut busy = ordinary.clone();
     let wire::Body::Invoke(call) = &mut busy.body else {
         unreachable!()
@@ -238,7 +238,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     action.after_burst_id = Some([98; 16]);
     busy.signature = key(1)
         .try_sign(&busy.payload(a.session_anchor, None, sha256).unwrap())
-        .unwrap()[1952..]
+        .unwrap()
         .to_vec();
     let response = exchange(&mut s, busy.encode().unwrap()).await;
     assert!(matches!(
@@ -422,7 +422,7 @@ async fn t_client_32_chain_is_authenticated_and_only_exact_projections_promote()
     let wrong_space = other
         .payload(context.session_anchor, Some(&target), sha256)
         .unwrap();
-    other.signature = signer.try_sign(&wrong_space).unwrap()[1952..].to_vec();
+    other.signature = signer.try_sign(&wrong_space).unwrap().to_vec();
     assert_eq!(
         server.seal(
             &context,
@@ -728,7 +728,7 @@ fn signed_install(
                 .payload(binding.session_anchor, None, sha256)
                 .unwrap(),
         )
-        .unwrap()[1952..]
+        .unwrap()
         .to_vec();
     (raw, signed)
 }
@@ -752,7 +752,7 @@ async fn installing_saves_require_a_signed_invocation() {
     invocation.client_event_id = vec![8; 32];
     newer.signature = key(1)
         .try_sign(&newer.payload(binding.session_anchor, None, sha256).unwrap())
-        .unwrap()[1952..]
+        .unwrap()
         .to_vec();
     for request in [&signed, &newer, &signed] {
         let bytes = exchange(&mut s, request.encode().unwrap()).await;
@@ -967,7 +967,7 @@ async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_windo
                     .payload(binding.session_anchor, None, sha256)
                     .unwrap(),
             )
-            .unwrap()[1952..]
+            .unwrap()
             .to_vec();
         signed.encode().unwrap()
     };
@@ -1936,7 +1936,7 @@ async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
                 .payload(session.session_anchor, None, sha256)
                 .unwrap(),
         )
-        .unwrap()[1952..]
+        .unwrap()
         .to_vec();
     let (waiting, resume, maintenance) = pause_reads(path).await;
     browser
@@ -2238,7 +2238,7 @@ export default pattern((s: PatternState<State>) => ({
                 .payload(session.session_anchor, None, sha256)
                 .unwrap(),
         )
-        .unwrap()[1952..]
+        .unwrap()
         .to_vec();
     let reply = exchange(&mut browser, signed.encode().unwrap()).await;
     let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
@@ -2354,7 +2354,7 @@ async fn damaged_space_refuses_a_signed_event_without_interrupting_the_same_sess
     let payload = signed
         .payload(binding.session_anchor, None, sha256)
         .unwrap();
-    signed.signature = key(1).try_sign(&payload).unwrap()[1952..].to_vec();
+    signed.signature = key(1).try_sign(&payload).unwrap().to_vec();
     let bytes = exchange(&mut socket, signed.encode().unwrap()).await;
     let (reply, _) = FrameMessage::decode_batch(&bytes).expect("expected a refusal frame");
     assert!(

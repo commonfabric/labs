@@ -72,11 +72,7 @@ mod tests {
     fn verifies_only_the_reviewed_payload_and_pinned_signer() {
         let key = SigningKey::from_seed(&[7; 32]);
         let verifier = ReviewedSurface(key.did().clone());
-        let evidence = [
-            &key.try_sign_bare(b"reviewed").unwrap()[..],
-            key.public_key(),
-        ]
-        .concat();
+        let evidence = [&key.try_sign(b"reviewed").unwrap()[..], key.public_key()].concat();
         assert!(verifier.verify(b"reviewed", &evidence));
         assert!(!verifier.verify(b"other", &evidence));
         assert!(!verifier.verify(b"reviewed", &[]));

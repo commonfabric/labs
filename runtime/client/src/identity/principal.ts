@@ -25,9 +25,6 @@ export const SIGNATURE_LENGTH = 3309;
 
 const keyLength = PUBLIC_KEY_LENGTH;
 
-/** Byte length of a public key followed by a pure ML-DSA-65 signature. */
-export const PRINCIPAL_SIGNATURE_LENGTH = keyLength + SIGNATURE_LENGTH;
-
 function derive(seed: Uint8Array, purpose: string) {
   if (seed.length !== 32) {
     throw new RangeError("Expected a 32-byte identity seed");
@@ -129,28 +126,16 @@ export class SigningKey {
     return this.#did;
   }
 
-  /** Signs a payload with fresh randomness unless reproducible bytes are required. */
-  sign(payload: Uint8Array, deterministic = false) {
-    if (isStatement(payload)) throw new Error("Unsupported identity statement");
-    return this.#proof(this.signBare(payload, deterministic));
-  }
-
   /**
-   * Signs as `sign()` does and returns the signature alone, for a message that
-   * carries the key elsewhere.
+   * Signs a payload with fresh randomness unless reproducible bytes are
+   * required. Returns the signature alone: a message carries the key apart
+   * from it.
    */
-  signBare(payload: Uint8Array, deterministic = false) {
+  sign(payload: Uint8Array, deterministic = false) {
     if (isStatement(payload)) throw new Error("Unsupported identity statement");
     return ml_dsa65.sign(payload, this.#secret, {
       extraEntropy: deterministic ? false : undefined,
     });
-  }
-
-  #proof(signature: Uint8Array) {
-    const proof = new Uint8Array(PRINCIPAL_SIGNATURE_LENGTH);
-    proof.set(this.#public);
-    proof.set(signature, keyLength);
-    return proof;
   }
 }
 
@@ -169,19 +154,4 @@ export function verifySignature(
     isStatement(payload)
   ) return;
   if (ml_dsa65.verify(signature, payload, key)) return didFromPublicKey(key);
-}
-
-/** Checks the exact proof form, key identifier and payload. */
-export function verifyPrincipalSignature(
-  did: string,
-  payload: Uint8Array,
-  proof: Uint8Array,
-) {
-  if (
-    proof.length !== PRINCIPAL_SIGNATURE_LENGTH || !parseDid(did) ||
-    isStatement(payload)
-  ) return false;
-  const key = proof.subarray(0, keyLength);
-  return didFromPublicKey(key) === did &&
-    ml_dsa65.verify(proof.subarray(keyLength), payload, key);
 }

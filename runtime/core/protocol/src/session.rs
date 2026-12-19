@@ -65,7 +65,8 @@ pub const PUBLIC_KEY_BYTES: usize = 1952;
 /// Size of an ML-DSA-65 signature in FIPS 204 `sigEncode` form.
 pub const SIGNATURE_BYTES: usize = 3309;
 
-/// Public key and signature size in the ML-DSA-65 principal wire form.
+/// Size of an ML-DSA-65 signature and the public key that follows it, where
+/// one byte string holds both.
 pub const PROOF_BYTES: usize = PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
 
 /// Most keys one `open` presents beside its signing key: one for each of

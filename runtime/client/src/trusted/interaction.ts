@@ -7,7 +7,7 @@ import {
   didFromDigest,
   didFromPublicKey,
   type SigningKey,
-  verifyPrincipalSignature,
+  verifySignature,
 } from "../identity/mod.ts";
 import {
   type Bytes,
@@ -762,7 +762,7 @@ export function sign(
 ): Signed {
   return {
     ...i,
-    signature: key.sign(signingPayload(i, anchor, sealTarget)).slice(1952),
+    signature: key.sign(signingPayload(i, anchor, sealTarget)),
   };
 }
 export function verify(
@@ -788,11 +788,11 @@ export function verify(
   }
   return session.sessionSlot === i.sessionSlot && key.length === 1952 &&
     i.signature.length === 3309 &&
-    verifyPrincipalSignature(
-      didFromPublicKey(key),
-      signingPayload(i, session.sessionAnchor, sealTarget),
-      cat(key, i.signature),
-    );
+    verifySignature(
+        key,
+        signingPayload(i, session.sessionAnchor, sealTarget),
+        i.signature,
+      ) !== undefined;
 }
 
 export type Failure =

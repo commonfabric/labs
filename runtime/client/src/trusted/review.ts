@@ -171,7 +171,7 @@ export function confirmAction(
           payload,
           key: key.publicKey,
           get signature() {
-            return signature ??= key.signBare(
+            return signature ??= key.sign(
               new TextEncoder().encode("cf-gesture\n" + payload),
             );
           },

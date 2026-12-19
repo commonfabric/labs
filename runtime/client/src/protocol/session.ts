@@ -26,7 +26,7 @@ export interface Challenge extends Session {
   requires: readonly string[];
 }
 
-/** A principal proof and the capabilities of the connecting client. */
+/** The connecting client's key, its signature and its capabilities. */
 export type Open = Session & {
   kind: "open";
   understands: readonly string[];

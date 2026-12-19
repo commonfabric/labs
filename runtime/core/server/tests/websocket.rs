@@ -73,7 +73,7 @@ fn t_ident_13_succession_signer_requires_its_own_key_and_signature() {
         signer,
     };
     let bytes = claim.signing_bytes().unwrap();
-    let signature = key.try_sign_bare(&bytes).unwrap();
+    let signature = key.try_sign(&bytes).unwrap();
     let verify = |public: &[u8], signature: &[u8]| {
         VerifiedSigner::verify(&ReviewCrypto, signer, public, &bytes, signature)
     };
@@ -81,7 +81,7 @@ fn t_ident_13_succession_signer_requires_its_own_key_and_signature() {
     assert!(verify(key.public_key(), &signature[..64]).is_none());
     assert!(verify(&[], &signature).is_none());
     let other = SigningKey::from_seed(&[23; 32]);
-    let foreign = other.try_sign_bare(&bytes).unwrap();
+    let foreign = other.try_sign(&bytes).unwrap();
     assert!(verify(other.public_key(), &foreign).is_none());
     assert!(verify(key.public_key(), &foreign).is_none());
     assert!(verify(other.public_key(), &signature).is_none());

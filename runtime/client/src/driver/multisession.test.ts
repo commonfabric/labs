@@ -146,7 +146,7 @@ describe("RowDriver", () => {
               token: new Uint8Array(32),
               limits: { message: 65536, window: 50, eventsPerSecond: 1 },
               serverKey: server.publicKey,
-              serverSignature: server.signBare(
+              serverSignature: server.sign(
                 welcomeStatement(clientNonce, principal),
               ),
             }),

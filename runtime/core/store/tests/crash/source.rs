@@ -691,7 +691,7 @@ fn succession_is_ordered_by_install_and_adds_no_cold_wake_reads() {
         }
         .sign(|bytes| {
             (
-                key.try_sign_bare_deterministic(bytes).unwrap(),
+                key.try_sign_deterministic(bytes).unwrap(),
                 *key.public_key(),
             )
         })
@@ -824,7 +824,7 @@ fn statements(versions: &[(ExecutablePlan, SourceBundleRecord); 4]) -> [Successi
         // The child and the recovery check must produce byte-identical proofs.
         .sign(|bytes| {
             (
-                key.try_sign_bare_deterministic(bytes).unwrap(),
+                key.try_sign_deterministic(bytes).unwrap(),
                 *key.public_key(),
             )
         })

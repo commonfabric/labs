@@ -52,7 +52,7 @@ describe("session", () => {
     it("returns the signer's public key and a `COSE_Sign1` as two fields of an `open`, which verify as the signer", () => {
       const open = decodeOpen(vectors.valid);
       const key = new SigningKey(Uint8Array.fromHex(vectors.seed));
-      const signature = key.signBare(coseToBeSigned(challenge), true);
+      const signature = key.sign(coseToBeSigned(challenge), true);
 
       expect(open.signingKey).toEqual(key.publicKey);
       expect(open.signature).toEqual(coseSign1(signature));

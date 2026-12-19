@@ -134,7 +134,7 @@ async function challenge(
   ).toBe(key.did);
   const renewalNonce = crypto.getRandomValues(new Uint8Array(16));
   const serverSignature =
-    (fault === "signature" ? new SigningKey() : deployment).signBare(
+    (fault === "signature" ? new SigningKey() : deployment).sign(
       welcomeStatement(open.clientNonce, key.did),
     );
   const welcome = encodeControl({

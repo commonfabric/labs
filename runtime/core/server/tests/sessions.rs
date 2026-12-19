@@ -645,7 +645,10 @@ async fn t_conn_7_renewal_keeps_sequence_and_expires_the_header_token() {
     );
     other.close(None).await.unwrap();
     let renewal = Control::Renew {
-        signature: key(1).try_sign(&renew_bytes(&renewal_nonce)).unwrap()[1952..].to_vec(),
+        signature: key(1)
+            .try_sign(&renew_bytes(&renewal_nonce))
+            .unwrap()
+            .to_vec(),
     }
     .encode()
     .unwrap();
