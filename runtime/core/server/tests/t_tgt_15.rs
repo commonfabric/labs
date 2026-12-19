@@ -552,7 +552,7 @@ async fn scale(
     // The engine mount already acquired the queue's writer epoch.
     assert_eq!(
         (initial.syncs, initial.journal, initial.other_syncs),
-        (3, if history == 0 { 8 } else { 6 }, 4),
+        (1, if history == 0 { 5 } else { 2 }, 2),
         "{initial:?}"
     );
     // The first receipt installs the repair index. Check the first warm
@@ -2188,7 +2188,8 @@ async fn sustained_reviewed_commits_keep_one_sync_per_wal() -> HostResult<()> {
         commonfabric_core_server::directory::sharded_path(&dir.join("spaces/restore"), id(7));
     use std::sync::atomic::Ordering::Relaxed;
     commonfabric_core_server::directory::measurement::INGRESS_BLOCK
-        .set(24.try_into()?)
+        // The queue replenishes exhausted blocks. Cross two boundaries in 42 events.
+        .set(16.try_into()?)
         .unwrap();
     let server = Server::start(dir, 99).await;
     let wal = journal.with_extension("entries-wal");

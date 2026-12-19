@@ -2762,10 +2762,24 @@ impl Shared {
                     .ok()
                     .and_then(|instance| live.instance_plan(peer, instance, None))
                     .is_none_or(|installed| {
-                        matches!(
-                            live.application.delivery_kind(&installed, m),
-                            crate::exec_core::window::DeliveryKind::Session
-                        )
+                        use crate::exec_core::{install, window::DeliveryKind};
+                        let lineage = installed.plan.header.lineage;
+                        install::primary(&live.core, lineage, installed.hash)
+                            && match live.application.delivery_kind(&installed, m) {
+                                DeliveryKind::Session => true,
+                                // A configured root gets its member inputs and
+                                // editor state from the installed descriptor.
+                                DeliveryKind::Directory => {
+                                    install::configured(live.core.store(), lineage).is_ok_and(
+                                        |owner| {
+                                            owner.is_some_and(|row| {
+                                                row.id.as_bytes().as_slice() == m.instance
+                                            })
+                                        },
+                                    )
+                                }
+                                DeliveryKind::Indexed | DeliveryKind::Rows => false,
+                            }
                     }),
                 ClientMessage::Window(m) => peer.engine && queued(m.sub_id),
                 ClientMessage::Unsubscribe(m) => peer.engine && queued(m.sub_id),
@@ -2901,9 +2915,6 @@ impl Shared {
             }
             Request::Source(m) if access.is_owner() => {
                 let (reply, changed) = live.source_request(peer, m, &extensions, compiled.save)?;
-                if changed && branch.is_none() && live.engine.is_some() {
-                    live.retire_engine()?;
-                }
                 if let Some(bytes) = reply {
                     peer.send(bytes);
                 } else {

@@ -30,6 +30,7 @@ use commonfabric_core_abi::{
     session::{ClientKind, CoreSupport},
     source::{SaveResult, SourceMessage, SourceResult},
 };
+use commonfabric_core_ir::identity::Id;
 use commonfabric_core_ir::plan::{
     ExecutablePlan, PlanHash, SubPlanTarget, TemplateNode, ViewId, decode_executable, decode_plan,
     encode_executable, executable_hash,
@@ -340,18 +341,23 @@ impl PlanAssets {
         root: Option<commonfabric_core_store::instances::Instance>,
     ) -> HostResult<Arc<Self>> {
         let store = space.store();
-        let mut plans = BTreeSet::new();
-        plans.extend(root.map(|r| r.plan));
+        let root =
+            root.filter(|row| crate::exec_core::install::primary(space, row.lineage, row.plan));
+        let mut plans = BTreeMap::<PlanHash, BTreeSet<Id>>::new();
+        if let Some(row) = root {
+            plans.entry(row.plan).or_default().insert(row.id);
+        }
         store.read(|snapshot| {
             for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
-                if let Some(row) = snapshot.instance(view.instance_id)? {
-                    plans.insert(row.plan);
+                if let Some(row) = snapshot.instance(view.instance_id)?
+                    && crate::exec_core::install::primary(space, row.lineage, row.plan)
+                {
+                    plans.entry(row.plan).or_default().insert(row.id);
                 }
             }
             Ok(())
         })?;
-        let first = *plans.first().ok_or("Missing directory plan")?;
-        Self::load_plans(store, first, &mut None, Some(&plans))
+        Self::load_plans(store, root.map(|r| r.plan), &mut None, Some(plans))
     }
 
     pub(crate) fn from_store(store: &Store, root: PlanHash) -> HostResult<Arc<Self>> {
@@ -363,19 +369,24 @@ impl PlanAssets {
         root: PlanHash,
         cache: &mut Option<RetainedPlans>,
     ) -> HostResult<Arc<Self>> {
-        Self::load_plans(store, root, cache, None)
+        Self::load_plans(store, Some(root), cache, None)
     }
 
     fn load_plans(
         store: &Store,
-        root: PlanHash,
+        root: Option<PlanHash>,
         cache: &mut Option<RetainedPlans>,
-        directory: Option<&BTreeSet<PlanHash>>,
+        mut directory: Option<BTreeMap<PlanHash, BTreeSet<Id>>>,
     ) -> HostResult<Arc<Self>> {
         let mut next = Self::default();
-        let mut stack =
-            directory.map_or_else(|| vec![root], |plans| plans.iter().copied().collect());
-        let previous = cache.as_ref().filter(|entry| entry.root == root);
+        let mut stack: Vec<_> = match &directory {
+            Some(plans) => plans.keys().copied().collect(),
+            None => root.into_iter().collect(),
+        };
+        if stack.is_empty() {
+            return Err("Missing directory plan".into());
+        }
+        let previous = cache.as_ref().filter(|entry| Some(entry.root) == root);
         let mut matched = 0;
         for (hash, bytes) in store.retained_plan_bytes()? {
             let lineage = if let Some(asset) = previous.and_then(|p| p.assets.entries.get(&hash))
@@ -387,10 +398,15 @@ impl PlanAssets {
                 decode_executable(&bytes)?.header.lineage
             };
             if let Some(row) = crate::exec_core::install::configured(store, lineage)?
-                && row.plan != root
+                && Some(row.plan) != root
             {
                 stack.push(row.plan);
                 next.registered.insert(row.plan);
+                // A configured library receives its arguments from its parent.
+                // Only an independent instance of that plan also needs a root.
+                if let Some(ids) = directory.as_mut().and_then(|d| d.get_mut(&row.plan)) {
+                    ids.remove(&row.id);
+                }
             }
         }
         // The root and registered providers determine the import closure. Require
@@ -409,11 +425,11 @@ impl PlanAssets {
             Arc::get_mut(&mut assets)
                 .expect("fresh assets")
                 .libraries
-                .retain(|id| !plans.contains(id));
+                .retain(|id| plans.get(id).is_none_or(BTreeSet::is_empty));
             return Ok(assets);
         }
         *cache = Some(RetainedPlans {
-            root,
+            root: root.ok_or("Missing retained plan")?,
             providers,
             assets: assets.clone(),
         });

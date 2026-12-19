@@ -70,11 +70,16 @@ async function bundle(entry: string, mapPath?: string): Promise<Bytes> {
   ));
 }
 
+/** Bundles a page with the immutable URL of its lazy map module. */
+export function buildPage(entry: string, map: Bytes) {
+  return bundle(entry, assetPath("map.js", sha256(map).toHex()));
+}
+
 /** Builds the page and worker as independent module graphs. */
 export async function buildShell(entry = "src/boot/main.ts") {
   // Run sequentially so cold Deno caches do not race populating the esbuild binary.
   const map = await bundle("../ui/src/v2/components/cf-map/map-layer.ts");
-  const js = await bundle(entry, assetPath("map.js", sha256(map).toHex()));
+  const js = await buildPage(entry, map);
   const worker = await bundle("src/worker/core-worker.ts");
   return { js, worker, map };
 }

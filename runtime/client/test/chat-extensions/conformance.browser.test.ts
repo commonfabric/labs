@@ -67,6 +67,10 @@ async function open(
   await page.goto(person.origin + "/.well-known/cf-server");
   await load();
   let reloads = 0;
+  let renewals = 0;
+  const close = async () => {
+    renewals += await page.evaluate(() => document.chatProbe.close());
+  };
   const did = await page.evaluate(
     ({ seed, identity, space }) =>
       document.chatProbe.connect(seed, identity, space),
@@ -159,7 +163,7 @@ async function open(
         { instance, name, arg },
       ),
     async reload() {
-      await page.evaluate(() => document.chatProbe.close());
+      await close();
       await page.reload();
       await load();
       reloads++;
@@ -176,10 +180,10 @@ async function open(
       ).toBe(did);
     },
     async finish() {
-      await page.evaluate(() => document.chatProbe.close());
+      await close();
       expect(errors).toEqual([]);
       expect(navigations).toBe(1 + reloads);
-      expect(connections).toBe(2 + 2 * reloads);
+      expect(connections).toBe(2 + 2 * reloads + renewals);
       let plans = 0;
       let firstRowBytes = 0;
       let deltaBytes = 0;
@@ -974,6 +978,10 @@ async function profile(enabled: boolean) {
           ui: await ada.read(ids.chat, "[UI]"),
         });
         const planner = plans.find((p) => p.name === "planner")!;
+        // Later installations can retire the original browser session.
+        // Observe the row on the session that will submit it.
+        const current = await ada.read(ids.planner, "[UI]");
+        expect(current.ui?.rows).toContain(ids.private);
         const personalPost = await ada.invoke(ids.planner, "post", {
           row: ids.private,
           relation: planner.lock.relations.active["entry#Planner.polls"],

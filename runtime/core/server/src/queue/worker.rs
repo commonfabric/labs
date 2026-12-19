@@ -377,7 +377,7 @@ fn open_queue_writer(
             max_bytes: limits.batch_bytes(),
         },
     )?;
-    let admission_config = AdmissionConfig::default();
+    let admission_config = crate::directory::application::admission_config();
     let mut ingress = open_ingress(store, admission_config)?;
     let block = ingress.take_block(store)?;
     let admission = ReadAdmission::open(store, admission_config, block)?;
@@ -419,7 +419,8 @@ impl Paused {
             {
                 // The directory may have replenished the suffix. Start the
                 // queue's next reservation at the current durable bound.
-                self.ingress = open_ingress(store, AdmissionConfig::default())?;
+                self.ingress =
+                    open_ingress(store, crate::directory::application::admission_config())?;
                 admission.events.forget_retries();
                 admission.events.supply_ingress(block);
             } else {
@@ -691,6 +692,10 @@ impl Running {
                 Writer::Direct { store, ingress } => ingress.take_block(store)?,
                 Writer::Bound(effects) => effects.reserve()?,
             };
+            #[cfg(feature = "measure")]
+            crate::directory::measurement::record(
+                crate::directory::measurement::Observation::IngressReplenished,
+            );
             queue
                 .state
                 .lock()

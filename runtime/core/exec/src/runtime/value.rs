@@ -7,7 +7,9 @@ use std::{
 };
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, TimedLabel};
+use commonfabric_core_kernel::{
+    ExternalIngest, IntegrityAtom, KernelFault, LabelDictionary, TimedLabel,
+};
 
 use super::QueryCursor;
 
@@ -268,6 +270,16 @@ impl Datum {
         self.height = self.height.max(child.height + 1);
         self.nested_aliases |= child.has_aliases();
         self.pending_selection |= child.pending_selection;
+    }
+
+    /// Selection drops authorship on this path and on later projections of its fields.
+    pub(crate) fn strip_authorship(
+        &mut self,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), KernelFault> {
+        self.label = labels.without_authorship(&self.label)?;
+        self.mark_selected();
+        Ok(())
     }
 
     pub(super) fn mark_selected(&mut self) {

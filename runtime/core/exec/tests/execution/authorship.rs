@@ -1693,8 +1693,8 @@ fn guarded_copies_keep_the_original_position_with_linear_fuel() {
             },
         );
         world
-            .restore_position((holder.clone(), TMP), &source, 7)
-            .unwrap();
+            .positions
+            .insert((holder.clone(), TMP), source.clone());
         let event = datum(Value::Record(
             [
                 (FLAG.0, datum(Value::Bool(true))),

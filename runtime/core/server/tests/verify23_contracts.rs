@@ -96,13 +96,21 @@ fn cli() -> &'static Path {
 
 impl Deployment {
     fn launch(root: &Path, serve: bool) -> Self {
+        Self::launch_with_issuers(root, serve, &[])
+    }
+
+    fn launch_with_issuers(root: &Path, serve: bool, issuers: &[u8]) -> Self {
         let file = root.join("server.json");
         if !file.exists() {
             fs::create_dir(root.join("public")).unwrap();
             fs::write(root.join("seed"), [99; 32]).unwrap();
+            let mut creators = json!({(did(&id(1))):4});
+            for &issuer in issuers {
+                creators[did(&id(issuer))] = json!(1);
+            }
             fs::write(
                 root.join("creation.json"),
-                json!({"creators":{(did(&id(1))):4},"invitation_lifetime_ms":60000}).to_string(),
+                json!({"creators":creators,"invitation_lifetime_ms":60000}).to_string(),
             )
             .unwrap();
             fs::write(
@@ -627,7 +635,7 @@ async fn search_view(server: &Deployment, app: Space, desc: &Described) -> (Sock
     .await
 }
 
-fn check_indexes(path: &Path, expected: &[usize]) {
+fn check_indexes(path: &Path, roots: &[usize], directory: &[usize]) {
     let db =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
@@ -650,20 +658,31 @@ fn check_indexes(path: &Path, expected: &[usize]) {
     }
     let mut sites = db
         .prepare(
-            "SELECT count(m.n) FROM search_formats JOIN text_sites USING(idx)
+            "SELECT idx, count(m.n) FROM search_formats JOIN text_sites USING(idx)
              LEFT JOIN search_members m USING(idx) WHERE ready=1 GROUP BY idx ORDER BY idx",
         )
         .unwrap();
-    let counts = sites
-        .query_map([], |r| r.get::<_, usize>(0))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
+    // Directory ordinals start at the high bit. Verify each layout so
+    // an extra index cannot mask a missing one in the other layout.
+    let rows = sites
+        .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, usize>(1)?)))
         .unwrap();
-    assert_eq!(counts, expected);
+    let mut root_counts = Vec::new();
+    let mut directory_counts = Vec::new();
+    for row in rows {
+        let (idx, count) = row.unwrap();
+        if idx < 1 << 31 {
+            root_counts.push(count);
+        } else {
+            directory_counts.push(count);
+        }
+    }
+    assert_eq!(root_counts, roots);
+    assert_eq!(directory_counts, directory);
     let members: usize = db
         .query_row("SELECT count(*) FROM search_members", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(members, expected.iter().sum::<usize>());
+    assert_eq!(members, roots.iter().chain(directory).sum::<usize>());
 }
 
 fn shows_result(rows: &[u8]) -> bool {
@@ -680,7 +699,9 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     let db = sharded_path(&dir.path().join("spaces/data"), app.0).join("space.sqlite");
     let (_browser, empty) = search_view(&server, app, &desc).await;
     assert!(!shows_result(&empty.rows));
-    check_indexes(&db, &[0]);
+    // Opening the empty collection publishes both root search sites
+    // before the first insert, even before a client subscribes to hits.
+    check_indexes(&db, &[0, 0], &[]);
 
     let mut viewer = server.connect(1).await;
     let hits = export(&desc, "hits");
@@ -693,7 +714,7 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     let (frame, _) = FrameMessage::decode_batch(&receive(&mut viewer).await).unwrap();
     assert_eq!(frame.deltas.len(), 1);
     assert!(shows_result(&frame.deltas[0].delta));
-    check_indexes(&db, &[1, 1]);
+    check_indexes(&db, &[1, 1], &[1, 1]);
     // Directory mutations retire the browser engine. Reopen it while
     // the same process still owns the space.
     assert!(shows_result(&search_view(&server, app, &desc).await.1.rows));
@@ -701,7 +722,7 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
 
     let server = Deployment::launch(dir.path(), true);
     let mut owner = server.connect(1).await;
-    check_indexes(&db, &[1, 1, 1]);
+    check_indexes(&db, &[1, 1], &[1, 1]);
     check_list(&mut owner, app, &desc).await;
     assert!(shows_result(&search_view(&server, app, &desc).await.1.rows));
     server.shutdown();
@@ -713,14 +734,14 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     let mut remove = add(app, &desc, 5);
     remove.handler = export(&desc, "remove");
     receipt(&invoke(&mut owner, remove).await);
-    check_indexes(&db, &[0, 0]);
+    check_indexes(&db, &[0, 0], &[0, 0]);
     assert!(!shows_result(
         &search_view(&server, app, &desc).await.1.rows
     ));
     receipt(&invoke(&mut owner, add(app, &desc, 6)).await);
     server.crash();
 
-    check_indexes(&db, &[1, 1]);
+    check_indexes(&db, &[1, 1], &[1, 1]);
     let server = Deployment::launch(dir.path(), false);
     let mut owner = server.connect(1).await;
     check_list(&mut owner, app, &desc).await;
@@ -739,11 +760,11 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     let (_, first) = search_view(&server, app, &upgraded).await;
     assert!(!shows_result(&first.rows));
     assert!(first.rows.windows(8).any(|s| s == b"b\0e\0t\0a\0"));
-    check_indexes(&db, &[1, 1, 1, 1, 1]);
+    check_indexes(&db, &[1, 1], &[1, 1, 1]);
     let mut remove = add(app, &upgraded, 7);
     remove.handler = export(&upgraded, "remove");
     receipt(&invoke(&mut owner, remove).await);
-    check_indexes(&db, &[0, 0, 0]);
+    check_indexes(&db, &[0, 0], &[0, 0, 0]);
 }
 
 #[tokio::test]
@@ -777,7 +798,7 @@ async fn t_call_1_23_sigkill_preserves_receipt_grant_save_and_postings() {
         // The first kill follows the commit acknowledgement immediately.
         // The second leaves a live engine subscription and a populated index.
         if restart == 1 {
-            check_indexes(&db, &[1, 1, 1]);
+            check_indexes(&db, &[1], &[1, 1]);
         }
         let server = Deployment::launch(dir.path(), true);
         let mut owner = server.connect(1).await;
@@ -867,7 +888,13 @@ async fn profile(
 #[tokio::test]
 async fn t_conn_14_ident_14_profile_grant_and_revocation_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Deployment::launch(dir.path(), false);
+    // The profile and controller each need a home for revocation checks.
+    let issuers = [2, 4];
+    let server = Deployment::launch_with_issuers(dir.path(), false, &issuers);
+    for issuer in issuers {
+        let mut socket = server.connect(issuer).await;
+        create(&mut socket, &genesis(issuer, issuer, 7)).await;
+    }
     let mut owner = server.connect(1).await;
     let (home, app, desc, _) = list(&mut owner, 1).await;
     receipt(&invoke(&mut owner, add(app, &desc, 5)).await);

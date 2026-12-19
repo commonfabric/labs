@@ -1428,27 +1428,26 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         (instance, read.scalar().unwrap())
     };
     use commonfabric_core_ir::function::Value as Scalar;
-    let cleared = if resync {
-        // The entire original mount disappears. The replacement root has no
-        // list inserts or scalar values.
+    let cleared = if dropped {
+        // A same-view baseline keeps the original root. It must remove
+        // both items even when the transport lost the first removal.
         let mut read = commonfabric_core_protocol::wire::Reader::new(&render).unwrap();
         assert_eq!(read.byte().unwrap(), 0);
         assert_eq!(read.u32().unwrap(), 0);
         assert_eq!(read.u32().unwrap(), 2);
-        assert_eq!(read.byte().unwrap(), 1); // Unmount
-        assert_eq!(read.byte().unwrap(), 0);
-        let root = read.u32().unwrap();
-        assert_eq!(root, 1);
-        assert_eq!(read.byte().unwrap(), 0); // Mount
-        let replacement = read.u32().unwrap();
-        assert_ne!(replacement, root);
-        assert_eq!(
-            read.fixed::<32>().unwrap(),
-            executable_hash(&plan).unwrap().0
-        );
-        assert_eq!(read.u32().unwrap(), if dropped { 2 } else { 0 });
-        assert_eq!(read.byte().unwrap(), 0); // Root
-        replacement
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(read.byte().unwrap(), 6); // ListRemove
+            assert_eq!(read.byte().unwrap(), 0); // Explicit instance
+            assert_eq!(read.u32().unwrap(), 1);
+            assert_eq!(read.u32().unwrap(), 0);
+            keys.push(read.fixed::<32>().unwrap());
+        }
+        keys.sort();
+        let mut expected = [row.id, removed.id];
+        expected.sort();
+        assert_eq!(keys, expected);
+        1
     } else {
         let (cleared, value) = hole_update(&render);
         assert_eq!(value, Scalar::Unit);

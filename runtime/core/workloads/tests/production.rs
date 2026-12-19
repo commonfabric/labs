@@ -551,16 +551,21 @@ async fn deliveries_skip_an_unaffected_view_on_the_same_connection() {
     let module = Module::compile("lunch-poll/main.tsx");
     let service = module.start().await;
     let mut actor = service.socket(1).await;
+    let mut sibling = service.socket(1).await;
     let mut observer = service.socket(2).await;
-    observer.subscribe(1).await;
-    observer.subscribe_view(2, 2, module.output("joined")).await;
+    for socket in [&mut sibling, &mut observer] {
+        socket.subscribe(1).await;
+        socket.subscribe_view(2, 2, module.output("joined")).await;
+    }
     actor.commit(module.event(1, "join", [])).await;
     let ids = |f: FrameMessage| f.deltas.into_iter().map(|d| d.sub_id).collect::<Vec<_>>();
-    assert_eq!(ids(observer.frame().await), [1, 2]);
+    // Both viewers see the new member. Only the actor's own joined flag changes.
+    assert_eq!(ids(sibling.frame().await), [1, 2]);
+    assert_eq!(ids(observer.frame().await), [1]);
     let option = created(&actor.commit(module.add(2, "A")).await);
     observer.frame().await;
     actor.commit(module.cast(3, option, 0)).await;
     assert_eq!(ids(observer.frame().await), [1]);
-    drop((actor, observer));
+    drop((actor, sibling, observer));
     service.stop().await;
 }
