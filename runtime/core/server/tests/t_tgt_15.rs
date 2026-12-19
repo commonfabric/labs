@@ -549,9 +549,10 @@ async fn scale(
         "initial reviewed action {} space, {} journal and {} other syncs",
         initial.syncs, initial.journal, initial.other_syncs
     );
+    // The engine mount already acquired the queue's writer epoch.
     assert_eq!(
         (initial.syncs, initial.journal, initial.other_syncs),
-        (4, if history == 0 { 8 } else { 6 }, 4),
+        (3, if history == 0 { 8 } else { 6 }, 4),
         "{initial:?}"
     );
     // The first receipt installs the repair index. Check the first warm

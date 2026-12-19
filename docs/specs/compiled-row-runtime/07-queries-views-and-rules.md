@@ -324,11 +324,14 @@ declares one only where the author asks.
   where each group's rows are few and no two first rows compare equal, and
   more where one group holds many of the rows the order puts first. It
   therefore has the budget of VIEW-30, a stated multiple of the window. A
-  walk that spends it stops, and the engine then keeps a grouped derived
-  relation with each group's first row and an index in the window's order,
-  maintained at each commit that changes a group's first row, held by
-  demand, and dropped when no viewer reads it. VIEW-11 names the query in
-  the plan's interface as one whose first read may build that relation.
+  walk that spends it stops, and the engine builds a grouped derived
+  relation with each group's first row and an index in the window's order.
+  A demand retains at most four windows' worth of groups, up to 1,024 groups
+  and one MiB of key and class buffers. The engine maintains the index as
+  group winners change. If a build or update exceeds either limit, the
+  engine serves the window and drops the index. The next read starts with
+  the bounded walk. VIEW-11 names the query in the plan's interface as one
+  whose first read may build that relation.
 
 ### A view's inputs
 

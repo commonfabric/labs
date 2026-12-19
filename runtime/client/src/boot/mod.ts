@@ -231,8 +231,8 @@ export function firstTransport(
       listener = target;
       listener.connected(true);
       return live.listen({
-        connected(value) {
-          if (!pending) listener.connected(value);
+        connected(value, reason) {
+          if (!pending) listener.connected(value, reason);
         },
         receive(bytes) {
           if (!pending) return listener.receive(bytes);

@@ -46,6 +46,7 @@ impl projection::Read<'_> {
             .ok_or("Unknown text provider")?;
         let provider = asset.installed.verified();
         let policy = self.host.policy(
+            *member.instance.as_bytes(),
             provider.executable(),
             self.labels,
             self.actor,
@@ -63,7 +64,11 @@ impl projection::Read<'_> {
         }
         let projection = &mut *worlds.project(
             &provider,
-            self.actor.principal,
+            self.host.viewer(
+                self.actor,
+                policy.instance,
+                columns::Source::Store(self.store),
+            ),
             &policy,
             self.labels,
             self.root,
@@ -452,7 +457,10 @@ impl<'a> Provider<'a> {
             })
             .collect::<BTreeSet<_>>();
         for input in inputs {
-            if let Some(binding) = read.host.seed.members.get(&input.0) {
+            if let Some(binding) = read.host.installations[&read.policy.instance]
+                .members
+                .get(&input.0)
+            {
                 provider.load_members(
                     evaluator,
                     labels,
@@ -502,8 +510,29 @@ impl<'a> Provider<'a> {
                 )?;
             } else if matches!(
                 plan.types[plan.inputs[&input].ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Members { .. }
+                }
+            ) && read.host.installations[&read.policy.instance]
+                .selection
+                .directory
+                .is_some()
+            {
+                provider.inputs.insert(
+                    input,
+                    QueryOutput {
+                        rows: vec![],
+                        existence: labels.public(),
+                        cursors: Default::default(),
+                    },
+                );
+            } else if matches!(
+                plan.types[plan.inputs[&input].ty.0 as usize],
                 TypeDef::Array { .. }
-            ) {
+            ) && plan.inputs[&input].wish.is_none()
+            {
+                // The evaluator resolves a collection wish when its branch
+                // opens. Reading it here would bypass an isReady guard.
                 let collection =
                     Id::from_bytes(demand.subscription.instance.as_slice().try_into()?);
                 provider.array(evaluator, labels, input, collection)?;
@@ -531,7 +560,16 @@ impl<'a> Provider<'a> {
             else {
                 continue;
             };
-            if self.assets.provider(interface).is_some() {
+            // An inside link can name a different space. The recipient's
+            // link resolver checks it and replaces the handle with an
+            // address or withholds the destination before delivery.
+            if self.assets.provider(interface).is_some()
+                || plan.templates.values().filter(|t| t.view == view).any(|t| {
+                    t.holes
+                        .values()
+                        .any(|h| h.field == *id && h.sink == SinkClass::InsideLink)
+                })
+            {
                 continue;
             }
             for row in &mut output.rows {
@@ -674,6 +712,258 @@ impl QueryBindings for Provider<'_> {
             existence: self.public.clone(),
             cursors: Default::default(),
         })
+    }
+}
+
+impl BrowserBindings {
+    fn instance_inputs(
+        &self,
+        instance: [u8; 32],
+    ) -> impl Iterator<Item = &commonfabric_core_store::instances::InstanceSource> {
+        self.installations
+            .get(&instance)
+            .and_then(|state| state.selection.directory.as_ref())
+            .into_iter()
+            .flat_map(install::DirectoryInputs::instances)
+    }
+
+    pub(super) fn has_instances(&self, instance: [u8; 32]) -> bool {
+        self.instance_inputs(instance).next().is_some()
+    }
+
+    /// Collection rows can carry instance handles without a declared input
+    /// edge. Bind the local role only for live instances visible to this reader.
+    pub(super) fn bind_local_roles(
+        &self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        reader: &BrowserSession,
+        projection: &mut world::Projection,
+        visible: impl Fn(Id) -> bool,
+    ) -> HostResult<()> {
+        let Some(live) = &self.directory_instances else {
+            return Ok(());
+        };
+        let Some(role) = policy.viewer_role.filter(|r| r.can_read()) else {
+            return Ok(());
+        };
+        if !plan.reads_membership() || plan.interface.requires.is_empty() {
+            return Ok(());
+        }
+        let mut handles = BTreeSet::new();
+        let labels = &mut projection.dictionary;
+        let world = &mut projection.world;
+        for (key, row) in &world.rows {
+            let Some(relation) = plan.relations.get(&key.relation) else {
+                continue;
+            };
+            for (field, value) in &row.fields {
+                checked(commonfabric_core_exec::instances::visit_handles(
+                    plan,
+                    relation.fields[field].ty.ty,
+                    value,
+                    &row.existence,
+                    labels,
+                    &mut |id, _, _| {
+                        if live.contains(&id) && !world.instance_roles.contains_key(&id) {
+                            handles.insert(id);
+                        }
+                    },
+                ))?;
+            }
+        }
+        for id in handles.into_iter().filter(|&id| visible(id)) {
+            world.instance_roles.insert(
+                id,
+                (reader.principal.as_str().into(), role, labels.public()),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn promote_instances(
+        &self,
+        image: &mut MemoryImage,
+        store: &Store,
+        instance: [u8; 32],
+    ) -> HostResult<()> {
+        let mut pending = vec![instance];
+        let mut visited = BTreeSet::new();
+        while let Some(owner) = pending.pop() {
+            for edge in self.instance_inputs(owner) {
+                if !visited.insert(edge.instance) {
+                    continue;
+                }
+                if self.installations.contains_key(&edge.instance)
+                    && let Some(provider) = self.programs.get(&PlanHash(edge.provider))
+                {
+                    self.promote_exports(
+                        store,
+                        image,
+                        &provider.declaration().plan,
+                        edge.instance,
+                    )?;
+                    pending.push(edge.instance);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Follows authenticated input edges in the reader's image. The provider
+    /// gets its own policies and dictionary, including the accepted event prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compose_inputs(
+        &self,
+        projection: &mut world::Projected,
+        actor: ActingSession,
+        browser: &BrowserSession,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        source: columns::Source,
+        visible: &dyn Fn(Id) -> bool,
+        mut demand: Option<&mut Demand>,
+        depth: usize,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let mut arguments = BTreeMap::new();
+        if !self.has_instances(policy.instance) {
+            return Ok(arguments);
+        }
+        if depth >= 12 {
+            return Err("Instance reference depth exceeded".into());
+        }
+        let (parent, worlds) = projection.split();
+        let root = self.root.as_ref().ok_or("Missing image")?;
+        let identity = self.identity.as_ref().ok_or("Missing identity")?;
+        let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
+        for edge in self.instance_inputs(policy.instance) {
+            let reader = self
+                .programs
+                .get(&PlanHash(edge.consumer))
+                .ok_or("Missing consumer declaration")?;
+            let input = InputId(edge.input);
+            let name = reader.input_name(input).ok_or("Missing instance input")?;
+            let (row, field) = parent.world.inputs.get(&input).ok_or("Unbound instance")?;
+            let row = parent.world.rows.get(row).ok_or("Missing input row")?;
+            let datum = row.fields.get(field).ok_or("Missing handle")?;
+            let id = Id::from_bytes(edge.instance);
+            let interface = InterfaceId(edge.interface);
+            let consumer = reader.declaration().plan;
+            let ty = consumer
+                .inputs
+                .get(&input)
+                .ok_or("Missing instance input")?
+                .ty;
+            if !matches!(consumer.types[ty.0 as usize], TypeDef::Reference{kind:RefKind::Instance{interface:i}} if i==interface)
+            {
+                return Err("Mismatched instance interface".into());
+            }
+            if *datum.value != Value::Reference(Reference::Handle(id)) {
+                return Err("Mismatched instance binding".into());
+            }
+            let mark = parent.dictionary.join_ids(&row.existence, &datum.label)?;
+            let unavailable = |parent: &mut world::Projection| {
+                crate::directory::application::unavailable_instance(
+                    &mut parent.world,
+                    &reader.declaration().plan,
+                    id,
+                    interface,
+                    mark.clone(),
+                )
+            };
+            let Some(provider) = self.programs.get(&PlanHash(edge.provider)).filter(|_| {
+                self.directory_instances
+                    .as_ref()
+                    .is_some_and(|live| live.contains(&id))
+                    && self.installations.contains_key(&edge.instance)
+                    && visible(id)
+            }) else {
+                unavailable(parent);
+                continue;
+            };
+            let plan = provider.declaration().plan;
+            let Some(nested) = self.reader_policy(
+                edge.instance,
+                &plan,
+                labels,
+                actor,
+                policy.time.saturating_mul(1000).try_into()?,
+            )?
+            else {
+                unavailable(parent);
+                continue;
+            };
+            let mut guard = worlds.project(
+                &plan,
+                self.viewer(actor, edge.instance, source),
+                &nested,
+                labels,
+                root,
+                source.overlay(),
+            )?;
+            self.compose_inputs(
+                &mut guard,
+                actor,
+                browser,
+                &nested,
+                labels,
+                source,
+                visible,
+                demand.as_deref_mut(),
+                depth + 1,
+            )?;
+            let source = &mut *guard;
+            self.roots
+                .check_local(actor, labels, source.classes.keys().copied())?;
+            let (session, _) = checked(nested.session(browser, 0, &source.dictionary))?;
+            let mut world = source.world.clone();
+            let homes = self.roots.attach(actor, &plan, &mut world);
+            if let Some(demand) = demand.as_deref_mut() {
+                homes.track(&self.roots, actor, &plan, &nested, demand, true);
+            }
+            if let Err(error) = homes.bind(
+                &plan,
+                &mut world,
+                &session,
+                identity,
+                &mut source.dictionary,
+            ) {
+                // A refused wish withdraws this provider. Continue tracking
+                // siblings so the consumer can recover in any order.
+                if demand.is_some() && error.is::<roots::WishRefused>() {
+                    unavailable(parent);
+                    continue;
+                }
+                return Err(error);
+            }
+            let frame = composition::Frame::directory(
+                plan.hash(),
+                id,
+                browser.clone(),
+                session,
+                world,
+                root.positions().space_position,
+            );
+            let site = composition::ReferenceSite {
+                handle: id,
+                interface,
+                label: mark,
+                audience: parent.dictionary.public(),
+                role: nested.viewer_role.ok_or("Missing reader role")?,
+            };
+            arguments.extend(reader.project_input(
+                name,
+                site,
+                provider,
+                &frame,
+                identity,
+                &mut parent.dictionary,
+                Some(&mut source.dictionary),
+                &mut parent.world,
+                &caller,
+            )?);
+        }
+        Ok(arguments)
     }
 }
 

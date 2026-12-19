@@ -113,6 +113,32 @@ pub(crate) struct Node {
     slots: Vec<Slot>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Scene {
+    /// Visit the owners in a fresh mount's command order. Lists mount from
+    /// the end so each item can name its already mounted successor.
+    pub(crate) fn visit_owners(self, mut visit: impl FnMut(TemplateId, OutputRow)) {
+        fn walk(node: Node, visit: &mut impl FnMut(TemplateId, OutputRow)) {
+            if let Some(row) = node.row {
+                visit(node.template, row);
+            }
+            for (_, child) in node.regions {
+                if let Some(child) = child {
+                    walk(child, visit);
+                }
+            }
+            for list in node.lists {
+                for (_, child) in list.into_iter().rev() {
+                    walk(child, visit);
+                }
+            }
+        }
+        if let Some(root) = self.root {
+            walk(root, &mut visit);
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Slot {
     Application(SubPlanUseId, Rc<PlanTable<InputId, Binding>>),

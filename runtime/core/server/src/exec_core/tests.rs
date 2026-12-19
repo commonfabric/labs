@@ -223,6 +223,7 @@ fn catalog_follows_mounted_hashes_and_child_interfaces_without_extra_roots() {
             window: Default::default(),
         },
         &BrowserPolicy::default(),
+        false,
     )
     .unwrap();
     assert_eq!(demand.children, BTreeSet::from([library, grandchild]));
@@ -449,7 +450,9 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
             core.prepare_view(&mut store, &labels, actor, &scan_request(instance))?;
         }
         let verified = core.assets.root(hash).unwrap().installed.verified();
-        let policy = core.bindings.policy(&plan, &labels, actor, 0)?;
+        let policy = core
+            .bindings
+            .policy(*instance.as_bytes(), &plan, &labels, actor, 0)?;
         let mut worlds = Worlds::default();
         let image = core.image.as_ref().unwrap();
         let projection = worlds.project(

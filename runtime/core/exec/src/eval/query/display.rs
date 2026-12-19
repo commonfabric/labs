@@ -18,7 +18,10 @@ impl Evaluator<'_> {
     ) -> Result<QueryOutput, Refusal> {
         let query = self.plan.views.get(&view).ok_or(Refusal::Missing)?.query;
         evaluate(
-            self,
+            &Evaluator {
+                slice_view: Some(query),
+                ..*self
+            },
             (query, args, Some((view, display))),
             labels.public(),
             labels,

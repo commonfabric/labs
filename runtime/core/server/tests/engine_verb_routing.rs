@@ -156,12 +156,44 @@ fn compile_board(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> 
 }
 
 fn seed_board() -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
-    let compiled = compile_board(BOARD);
+    seed_export(false)
+}
+
+fn board_export(source: &str, collide: bool) -> Box<commonfabric_core_compiler::CompiledPlan> {
+    let mut compiled = compile_board(source);
+    // Source locks reserve IDs across namespaces. A wire plan can use the
+    // same number for two distinct operations.
+    if collide {
+        let (mut plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+        let lock = &compiled.updated_lock;
+        let old = VerbId(lock.exports.active["verb:entry#Topics.file"]);
+        let new = VerbId(lock.handlers.active["entry#close"]);
+        let export = plan.interface.verbs.remove(&old).unwrap();
+        plan.handlers
+            .get_mut(&export.handler)
+            .unwrap()
+            .exported_verb = Some(new);
+        plan.interface.verbs.insert(new, export);
+        compiled.plan_bytes = commonfabric_core_ir::plan::encode_executable(&plan).unwrap();
+    }
+    compiled
+}
+
+fn seed_export(collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
+    seed_source(BOARD, collide)
+}
+
+fn seed_source(source: &str, collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
+    let compiled = board_export(source, collide);
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let lock = compiled.updated_lock;
-    let verb = lock.exports.active["verb:entry#Topics.file"];
+    let verb = if collide {
+        lock.handlers.active["entry#close"]
+    } else {
+        lock.exports.active["verb:entry#Topics.file"]
+    };
     let file_handler = plan.interface.verbs[&VerbId(verb)].handler;
-    assert!(!plan.handlers.contains_key(&HandlerId(verb)));
+    assert_eq!(plan.handlers.contains_key(&HandlerId(verb)), collide);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(format!("{}.plan", socket::hex(&hash.0)));
     fs::write(&path, compiled.plan_bytes).unwrap();
@@ -177,6 +209,210 @@ fn seed_board() -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
         },
     );
     (dir, hash, lock, file_handler)
+}
+
+async fn board_caller(addr: std::net::SocketAddr) -> socket::Socket {
+    let (mut caller, token) = socket::open_engine(format!("ws://{addr}/ws"), 2).await;
+    let (status, body) = socket::get_with_bearer(
+        addr,
+        &format!("{}/api/bootstrap", installed::prefix(7)),
+        Some(&socket::hex(&token)),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let metadata: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    caller.instance = hex::decode(metadata["instances"][0]["instanceId"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    caller
+}
+
+#[tokio::test]
+async fn review_of_file_does_not_block_the_close_export_with_a_colliding_handler() {
+    let source = BOARD
+        .replace("file: file(s),", "file: file(s), close: close(s),")
+        .replace(
+            "<span>{s.title}",
+            "<button onClick={file(s)}>File</button><span>{s.title}",
+        );
+    let (dir, hash, lock, file_handler) = seed_source(&source, true);
+    let file = lock.handlers.active["entry#close"];
+    let close = lock.exports.active["verb:entry#Topics.close"];
+    let policy = serde_json::from_value(serde_json::json!({"reviewed_actions":[{
+        "plan": socket::hex(&hash.0), "verb": file, "template": socket::hex(&[1;32]),
+        "action":"confirm", "purpose":"file", "inputs":{}
+    }]}))
+    .unwrap();
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
+    let mut caller = board_caller(addr).await;
+    for (id, verb) in [(1, file), (2, close)] {
+        let mut event = socket::browser_event(&caller, 7, hash, &[id; 32]);
+        event.handler = HandlerId(verb);
+        event.arguments.clear();
+        send(&mut caller, &event).await;
+        let outcome = receipt(&mut caller, &event).await;
+        if verb == file {
+            assert!(
+                matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+    }
+    let (mut browser, _) = socket::connect_view(
+        addr,
+        7,
+        hash,
+        1,
+        false,
+        lock.views.active["entry#Topics.[UI]"],
+    )
+    .await;
+    let mut click = socket::browser_event(&browser, 7, hash, &[3; 32]);
+    click.handler = file_handler;
+    click.arguments.clear();
+    send(&mut browser, &click).await;
+    let outcome = receipt(&mut browser, &click).await;
+    assert!(
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
+        "{outcome:?}"
+    );
+    drop((caller, browser));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_template_endorsement_does_not_review_a_colliding_export() {
+    let source = BOARD
+        .replace("type BlobRef", "type TrustedActionWrite, type BlobRef")
+        .replace(
+            "type Board = {",
+            r#"type Board = { closed: TrustedActionWrite<Default<string, "">, typeof close>;"#,
+        )
+        .replace(
+            r#"Pick<Board, "title">>((_, s) => {
+  s.title = "Closed";"#,
+            r#"Pick<Board, "closed">>((_, s) => {
+  s.closed = "Closed";"#,
+        )
+        .replace("<button onClick", "<button discloses={[s.title]} onClick");
+    let (dir, hash, lock, _) = seed_source(&source, true);
+    let bytes = fs::read(dir.path().join(format!("{}.plan", socket::hex(&hash.0)))).unwrap();
+    let (plan, _) = decode_hashed_executable(&bytes).unwrap();
+    let file = lock.handlers.active["entry#close"];
+    assert!(plan.interface.reviewed_writers.contains(&HandlerId(file)));
+    let template = plan
+        .templates
+        .values()
+        .find(|t| t.reviewed(0).is_some())
+        .unwrap();
+    let policy = serde_json::from_value(serde_json::json!({"reviewed_actions":[{
+        "plan": socket::hex(&hash.0), "kind":"template", "verb": file,
+        "template": socket::hex(&commonfabric_core_ir::plan::template_hash(template).unwrap()),
+        "action":"0", "purpose":"close", "inputs":{}
+    }]}))
+    .unwrap();
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
+    let mut caller = board_caller(addr).await;
+    let mut call = socket::browser_event(&caller, 7, hash, &[1; 32]);
+    call.handler = HandlerId(file);
+    call.arguments.clear();
+    send(&mut caller, &call).await;
+    let outcome = receipt(&mut caller, &call).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    drop(caller);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_directory_export_and_mounted_handler_can_share_a_number() {
+    let (dir, hash, lock, _) = seed_export(true);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let (mut browser, _) = socket::connect_view(
+        addr,
+        7,
+        hash,
+        1,
+        false,
+        lock.views.active["entry#Topics.[UI]"],
+    )
+    .await;
+    let (mut caller, token) = socket::open_engine(format!("ws://{addr}/ws"), 2).await;
+    let (status, _) = socket::get_with_bearer(
+        addr,
+        &format!("{}/api/bootstrap", installed::prefix(7)),
+        Some(&socket::hex(&token)),
+    )
+    .await;
+    assert_eq!(status, 200);
+    caller.instance = browser.instance;
+    let event = |tab: &socket::Socket, n| {
+        let mut e = socket::browser_event(tab, 7, hash, &[n; 32]);
+        e.arguments.clear();
+        e.handler = HandlerId(lock.handlers.active["entry#close"]);
+        e
+    };
+    let call = event(&caller, 1);
+    send(&mut caller, &call).await;
+    assert!(matches!(
+        receipt(&mut caller, &call).await,
+        Outcome::Committed { .. }
+    ));
+    expect_update(&mut browser, None, "Filed").await;
+    let click = event(&browser, 2);
+    send(&mut browser, &click).await;
+    expect_update(&mut browser, Some(2), "Closed").await;
+    drop((caller, browser));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn private_editor_releases_only_its_bound_field_on_mount_and_update() {
+    let source = r#"
+import { handler, pattern, UI, type Confidential, type CurrentPrincipal,
+  type Default, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+type Preference<T> = PerUser<Confidential<T,readonly [{
+  type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal
+}]>>;
+type Settings = {
+  name: Preference<Default<string,"Initial">>;
+  other: Preference<Default<string,"Unrelated">>;
+};
+const edit = handler<{detail:{value:string}}, Pick<Settings,"name">>(({detail},s)=>{
+  s.name = detail.value;
+});
+const file = handler<void, Pick<Settings,"name">>((_,s)=>{ s.name = "Updated"; });
+export const Topics = pattern((s:PatternState<Settings>)=>({
+  file:file(s),
+  [UI]:<div><cf-input value={s.name} oncf-input={edit(s)}/>
+    <button onClick={file(s)}>Update</button></div>
+}));
+"#;
+    let (dir, hash, lock, file) = seed_source(source, false);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut tab, first) = socket::connect_view(addr, 7, hash, 1, true, view).await;
+    let contains = |bytes: &[u8], text: &str| {
+        let encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        bytes.windows(encoded.len()).any(|w| w == encoded)
+    };
+    assert!(contains(&first.rows, "Initial"));
+    assert!(!contains(&first.rows, "Unrelated"));
+    let mut update = socket::browser_event(&tab, 7, hash, &[1; 32]);
+    update.handler = file;
+    update.arguments.clear();
+    send(&mut tab, &update).await;
+    let frame = expect_subscription_update(&mut tab, &[1], Some(1), "Updated").await;
+    assert!(!contains(&frame.deltas[0].delta, "Unrelated"));
+    deliver(first, frame);
+    drop(tab);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -225,6 +461,35 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
         socket::hex(&browser.instance)
     );
     importer.instance = browser.instance;
+
+    // Reusing a one-shot ID must leave only the live subscription in
+    // each of the subsequent write deliveries.
+    for request_id in [80, 81] {
+        let once = SubscribeMessage {
+            sub_id: 2,
+            request_id,
+            space: installed::id(7).to_vec(),
+            instance: browser.instance.to_vec(),
+            view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        }
+        .encode_read(&commonfabric_core_server::protocol::ReadOptions {
+            once: true,
+            ..Default::default()
+        })
+        .unwrap();
+        browser.send(Message::Binary(once.into())).await.unwrap();
+        assert!(
+            matches!(socket::receive(&mut browser).await, ServerMessage::First(m) if m.sub_id == 2 && m.request_id == request_id)
+        );
+    }
 
     let file = event(&importer, 2, HandlerId(verb));
     send(&mut importer, &file).await;
@@ -569,4 +834,113 @@ async fn observer_receives_a_mixed_frame_when_a_later_browser_window_is_unchange
     drop((author, observer));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn mounted_child_prefers_its_ui_handler_over_a_colliding_verb() {
+    use commonfabric_core_abi::describe::{Describe, Described};
+    use commonfabric_core_store::schema::{RelationKey, Value as Stored};
+    use futures_util::StreamExt;
+    let compiled = board_export(
+        r#"
+import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Board = {title:Default<string,"">};
+const file = handler<void,Board>((_,s)=>{s.title="Filed";});
+const close = handler<void,Board>((_,s)=>{s.title="Closed";});
+export const Topics = pattern((s:PatternState<Board>)=>({
+  file:file(s), [UI]: <button onClick={close(s)}>{s.title}</button>
+}));
+"#,
+        true,
+    );
+    let (child_plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let lineage = child_plan.header.lineage;
+    let lock = compiled.updated_lock;
+    let dir = tempfile::tempdir().unwrap();
+    let child_path = dir.path().join("child.plan");
+    fs::write(&child_path, compiled.plan_bytes).unwrap();
+    use commonfabric_core_ir::plan::*;
+    let mut parent = fixture::fixture();
+    fixture::scan_template(&mut parent, fixture::REL, fixture::ROW);
+    parent.sub_plans.insert(
+        SubPlanUseId(1),
+        SubPlanUse {
+            site: SiteId([27; 32]),
+            target: SubPlanTarget::Plan { hash },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+        },
+    );
+    let template = parent.templates.get_mut(&TemplateId(0)).unwrap();
+    template.root = TemplateNode::Fragment {
+        children: vec![
+            template.root.clone(),
+            TemplateNode::Application {
+                sub_plan: SubPlanUseId(1),
+                bindings: Default::default(),
+            },
+        ],
+    };
+    let path = dir.path().join("parent.plan");
+    fs::write(&path, encode_executable(&parent).unwrap()).unwrap();
+    installed::seed(
+        dir.path(),
+        7,
+        &parent,
+        PlanAssets::with_libraries(&[path], &[child_path]).unwrap(),
+        &[1],
+        Bootstrap {
+            inputs: bundle::singleton_inputs(&lock),
+            ..Default::default()
+        },
+    );
+    let db = installed::path(dir.path(), 7);
+    let child = *Store::open(&db)
+        .unwrap()
+        .configured_instance(lineage)
+        .unwrap()
+        .as_bytes();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let (mut browser, _) =
+        socket::connect(addr, 7, executable_hash(&parent).unwrap(), 1, false).await;
+    browser.instance = child;
+    // Directory resolution makes the child ID known on this socket.
+    let describe = Describe {
+        space: installed::id(7),
+        instance: child,
+        request_id: 9,
+    }
+    .encode()
+    .unwrap();
+    browser
+        .send(Message::Binary(describe.into()))
+        .await
+        .unwrap();
+    let reply = browser.next().await.unwrap().unwrap().into_data();
+    assert_eq!(Described::decode(&reply).unwrap().plan_hash.0, hash.0);
+    let mut click = socket::browser_event(&browser, 7, hash, &[3; 32]);
+    click.arguments.clear();
+    click.handler = HandlerId(lock.handlers.active["entry#close"]);
+    send(&mut browser, &click).await;
+    assert!(matches!(
+        receipt(&mut browser, &click).await,
+        Outcome::Committed { .. }
+    ));
+    drop(browser);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let store = Store::open(db).unwrap();
+    let relation = lock.relations.active["entry#Topics/PerSpace"];
+    let rows = store
+        .read(|s| {
+            s.scan_relation(RelationKey {
+                lineage,
+                relation: RelationId(relation),
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        rows[0].fields[&lock.fields[&relation].active["title"]],
+        Stored::text(&"Closed".into())
+    );
 }

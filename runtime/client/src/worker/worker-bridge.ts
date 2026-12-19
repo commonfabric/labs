@@ -38,6 +38,8 @@ export function openWorkerCore(
       type: "module",
     });
   const calls = new Map<number, PendingCall>();
+  // A worker that ignores an unfamiliar submit mode would commit a preview.
+  let canPrepare = false;
   let nextId = 0;
   let transferred = 0;
   let failure: Error | undefined;
@@ -59,6 +61,7 @@ export function openWorkerCore(
       return;
     }
     if ("ready" in data) {
+      canPrepare = data.canPrepare === true;
       onReady?.();
       return;
     }
@@ -95,17 +98,24 @@ export function openWorkerCore(
     throw failure;
   }
 
-  async function call(request: WorkerCall): Promise<Bytes> {
-    return (await exchange(request)).bytes;
+  async function call(
+    request: WorkerCall,
+    dispatched?: () => void,
+  ): Promise<Bytes> {
+    return (await exchange(request, dispatched)).bytes;
   }
 
-  function exchange(request: WorkerCall): Promise<WorkerResult> {
+  function exchange(
+    request: WorkerCall,
+    dispatched?: () => void,
+  ): Promise<WorkerResult> {
     if (failure) return Promise.reject(failure);
     return new Promise((resolve, reject) => {
       calls.set(request.id, { resolve, reject });
       try {
         const transfer = "bytes" in request ? [request.bytes.buffer] : [];
         send(request, transfer);
+        dispatched?.();
       } catch (error) {
         stop(
           new Error("Browser core request could not be sent", { cause: error }),
@@ -119,6 +129,9 @@ export function openWorkerCore(
       return transferred;
     },
     core: {
+      canPrepare() {
+        return !failure && canPrepare;
+      },
       deliver: (bytes) =>
         call({ id: ++nextId, entry: "deliver", bytes: bytes.slice() }),
       async deliverAndTick(bytes, nowMs) {
@@ -131,14 +144,14 @@ export function openWorkerCore(
         if (!result.tick) throw new Error("Missing worker tick");
         return [result.bytes, result.tick];
       },
-      submit: (bytes, nowMs, mode) =>
+      submit: (bytes, nowMs, mode, dispatched) =>
         call({
           id: ++nextId,
           entry: "submit",
           bytes: bytes.slice(),
           nowMs,
           ...(mode && { mode }),
-        }),
+        }, dispatched),
       tick: (nowMs) => call({ id: ++nextId, entry: "tick", nowMs }),
       unsubscribe: (target) =>
         call({ id: ++nextId, entry: "unsubscribe", target }),

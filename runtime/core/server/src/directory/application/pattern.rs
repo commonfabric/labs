@@ -233,7 +233,7 @@ impl Loaded {
                 return None;
             }
             let label = labels
-                .intern(ui::portable(classes.class_shape(edge.label)?)?)
+                .intern(bindings::portable(classes.class_shape(edge.label)?)?)
                 .ok()?;
             bindings.insert(
                 InputId(i),

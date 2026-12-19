@@ -138,6 +138,15 @@ pub struct RuleFiring {
     pub target: Vec<u8>,
 }
 
+/// A write to a shared occurrence's state in the acting principal's partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedWrite {
+    pub site: commonfabric_core_ir::identity::SiteId,
+    pub lineage: commonfabric_core_ir::plan::LineageId,
+    pub owner: commonfabric_core_ir::identity::Id,
+    pub value: crate::instances::Labeled,
+}
+
 /// An event's uncommitted writes and effects. All are discarded on refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventOverlay {
@@ -150,9 +159,13 @@ pub struct EventOverlay {
     /// Asserts a client-observed pre-batch durable version or absence (`None`).
     /// A preceding mutation of the row in this batch invalidates the guard.
     pub version_guards: Vec<(RelationKey, RowId, Option<i64>)>,
+    pub owned: Vec<OwnedWrite>,
+    pub remove_owned: Vec<commonfabric_core_ir::identity::Id>,
     pub outbox: Vec<OutboxEntry>,
     pub rule_firings: Vec<RuleFiring>,
     pub plane_records: Vec<PlaneRecord>,
+    /// Provisional class IDs referenced by this event's writes.
+    pub classes: Vec<(LabelClassId, commonfabric_core_kernel::FactoredLabel)>,
     pub commit_decision: EventOutcome,
 }
 
@@ -166,9 +179,12 @@ impl EventOverlay {
             upserts: Vec::new(),
             deletes: Vec::new(),
             version_guards: Vec::new(),
+            owned: Vec::new(),
+            remove_owned: Vec::new(),
             outbox: Vec::new(),
             rule_firings: Vec::new(),
             plane_records: Vec::new(),
+            classes: Vec::new(),
             commit_decision,
         }
     }
@@ -324,6 +340,8 @@ pub struct BatchReport {
     pub handler_row_writes: usize,
     /// Net row keys published by this turn.
     pub changed: Vec<RowKey>,
+    /// Owners removed at this cut, including creations deleted in the batch.
+    pub removed: BTreeSet<RowId>,
     /// Durable relation writes attributable to accepted handlers.
     pub physical_row_writes: usize,
     /// Additional durable relation writes attributable only to derivation.
@@ -388,6 +406,19 @@ pub(crate) fn check_positions(db: &crate::binding::Database) -> Result<SpacePosi
 }
 
 impl SequencerState {
+    /// A destination for a writer handoff. It cannot submit until it acquires
+    /// a live epoch, and returns to the paused writer after publication.
+    pub fn unclaimed(limits: BatchLimits) -> Self {
+        Self {
+            limits,
+            epoch: 0,
+            sequenced: SpacePositions::default(),
+            durable: SpacePositions::default(),
+            coarse_time_ms: 0,
+            needs_reopen: true,
+        }
+    }
+
     /// Claims a writer epoch and loads the last durable positions.
     pub fn open(store: &mut Store, limits: BatchLimits) -> Result<Self> {
         let (epoch, durable, coarse_time_ms) = claim_epoch(store)?;
@@ -403,6 +434,18 @@ impl SequencerState {
 
     pub(crate) fn durable(&self) -> &SpacePositions {
         &self.durable
+    }
+
+    /// Moves the newer claim between two turns of the same space writer.
+    /// Keep each turn's input limits. The next commit still checks the
+    /// epoch and durable head against the store (STORE-27).
+    pub fn take_newer_epoch(&mut self, paused: &mut Self) -> bool {
+        if paused.epoch <= self.epoch {
+            return false;
+        }
+        std::mem::swap(self, paused);
+        std::mem::swap(&mut self.limits, &mut paused.limits);
+        true
     }
 
     /// Reports whether `store` still holds the epoch this state claimed and
@@ -1024,12 +1067,14 @@ impl<'a> Sequencer<'a> {
         let count = events.len();
         for mut event in events {
             let mut view = OverlayView {
+                classes: &pending.classes,
                 current: &event,
                 replay_text: match mode {
                     BatchMode::Live => None,
                     BatchMode::Replay(record, _) => Some(&record.plane_records),
                 },
                 text: &pending.text,
+                owned: &pending.owned,
                 predecessors: &pending.events,
                 base: BatchView {
                     snapshot,
@@ -1072,6 +1117,14 @@ impl<'a> Sequencer<'a> {
                 });
             }
             if overlay.commit_decision.applied() {
+                pending.classes.extend(overlay.classes);
+                pending.remove_owned.extend(overlay.remove_owned);
+                pending.owned.extend(
+                    overlay
+                        .owned
+                        .into_iter()
+                        .map(|write| (event.principal, write)),
+                );
                 pending.rows.sender_origins.extend(overlay.sender_origins);
                 pending.handler_row_writes += overlay.upserts.len() + overlay.deletes.len();
                 pending.rows.merge(

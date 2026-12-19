@@ -22,6 +22,7 @@ import {
 import { CollaborativeEditor } from "../bindings/collaborative.ts";
 import {
   type Bytes,
+  decodeMessage,
   encodeMessage,
   encodeOutcomeQuery,
   encodeTextEdit,
@@ -50,7 +51,9 @@ import {
   type WindowMessage,
 } from "../protocol/mod.ts";
 import {
+  baselineMode,
   FrameReader,
+  FrameWriter,
   MAX_FRAME_BYTES,
   readCoreReply,
 } from "../protocol/binary.ts";
@@ -186,6 +189,7 @@ type SubscriptionReply = Extract<
 >;
 
 interface Subscription {
+  policyEpoch?: number;
   readonly view: ViewSubscription;
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
@@ -196,6 +200,22 @@ interface Subscription {
   retryAt?: number;
   loading: boolean;
   includeChanges: boolean;
+}
+
+function compareBytes(a: object, b: object) {
+  if (!(a instanceof Uint8Array && b instanceof Uint8Array)) return undefined;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+interface PreparedReview {
+  readonly sub: Subscription;
+  readonly positions: Positions;
+  readonly turn: number;
+  readonly time: number;
+  readonly bytes: Bytes;
+  readonly event: EventMessage;
 }
 
 interface Job {
@@ -213,11 +233,13 @@ interface RecoveryFrame {
 
 /** The part of a server frame still waiting for replacement baselines. */
 interface DeferredFrame extends RecoveryFrame {
+  readonly mountReuse: boolean;
   readonly deliveryBytes: number;
   readonly outcomeSpaces: ReadonlyMap<string, string>;
 }
 
 const maxQueuedDeliveries = 256;
+const previewTimeoutMs = 5000;
 
 function copyWindow(window: ViewWindow): ViewWindow {
   return { cursor: window.cursor.slice(), count: window.count };
@@ -258,6 +280,9 @@ export class RowClientHost {
   readonly #shutdownTimeoutMs: number;
   #removeTransportListener = () => {};
   #queue: Job[] = [];
+  #turn = 0;
+  #prepareWhenIdle?: () => void;
+  #cancelPreview?: () => void;
   #applied = 0n;
   #queuedDeliveryBytes = 0;
   #deferredDeliveryBytes = 0;
@@ -342,7 +367,8 @@ export class RowClientHost {
         }),
     });
     this.#removeTransportListener = options.transport.listen({
-      connected: (connected) => this.#connectionChanged(connected),
+      connected: (connected, reason) =>
+        this.#connectionChanged(connected, reason),
       receive: (bytes) => this.#receive(bytes),
       fail: (error) => this.#fail(error),
     });
@@ -569,7 +595,7 @@ export class RowClientHost {
         const values = Object.fromEntries(
           Object.entries(event.payload ?? {}).map(([k, v]) => [k, String(v)]),
         );
-        const proof = await confirm({
+        const confirmation = confirm({
           plan_hash: target.planHash,
           template_hash: target.templateHash,
           action_node: String(target.node),
@@ -586,21 +612,42 @@ export class RowClientHost {
           decision: { values, proposal: { instance, row: owningRow } },
           nonce: challenge,
         });
+        // A draft refresh can still be delivering when the review opens.
+        // Resolve against its published cut while keeping the original
+        // challenge, disclosed bindings and positions in the proof.
+        let prepared: PreparedReview | undefined;
+        const prepare = () => {
+          if (
+            sub.positions && this.#subscriptions.get(sub.view.subId) === sub
+          ) {
+            this.#prepareReview(
+              event,
+              sub,
+              sub.positions,
+              (preview) => prepared = preview,
+            );
+          }
+        };
+        if (this.#options.core.canPrepare?.()) {
+          this.#prepareWhenIdle = prepare;
+          this.#prepareIfIdle();
+        }
+        let proof: SignedGesture;
+        try {
+          proof = await confirmation;
+        } finally {
+          if (this.#prepareWhenIdle === prepare) {
+            this.#prepareWhenIdle = undefined;
+          }
+        }
         if (
           epoch === this.#recoveryEpoch &&
           this.#subscriptions.get(sub.view.subId) === sub
         ) {
-          this.submit(
-            event,
-            render
-              ? templateEvidence(
-                render,
-                sub.view,
-                positions,
-                proof.payload,
-              )
-              : encodeSignedGestureEvidence(proof),
-          );
+          const evidence = render
+            ? templateEvidence(render, sub.view, positions, proof.payload)
+            : encodeSignedGestureEvidence(proof);
+          this.#submit(event, evidence, undefined, undefined, prepared);
         }
       }).catch(() =>
         this.#options.renderer?.onRefused?.({
@@ -610,6 +657,67 @@ export class RowClientHost {
         })
       );
     };
+  }
+
+  /** Only start a preview when all earlier gestures and paints have settled. */
+  #prepareIfIdle() {
+    if (
+      !this.#prepareWhenIdle || this.#running || this.#queue.length ||
+      this.#pending.pending || this.#dirty || this.#tickQueued
+    ) return;
+    const prepare = this.#prepareWhenIdle;
+    this.#prepareWhenIdle = undefined;
+    prepare();
+  }
+
+  /**
+   * Resolve the invocation while the trusted dialog is open. A later core
+   * turn can consume its ordinal even without advancing server positions.
+   */
+  #prepareReview(
+    event: RenderEvent,
+    sub: Subscription,
+    positions: Positions,
+    ready: (preview: PreparedReview) => void,
+  ) {
+    const { core, codec } = this.#options;
+    this.#enqueue(() => {
+      const turn = this.#turn;
+      const time = this.#clock.now();
+      let bytes: Bytes;
+      try {
+        bytes = codec.encodeGesture(event);
+      } catch (error) {
+        if (error instanceof RangeError) return;
+        throw error;
+      }
+      return this.#enter(
+        "submit",
+        () => this.#preview(core.submit(bytes, time, "prepare")),
+        (payload) => {
+          const result = codec.decodeSubmit(payload);
+          if (result.event && result.subId === sub.view.subId) {
+            ready({ sub, positions, turn, time, bytes, event: result.event });
+          }
+        },
+        "preview",
+      );
+    });
+  }
+
+  /** Bounds the serialized turn when a worker stops answering previews. */
+  #preview(reply: CoreReply): CoreReply {
+    if (!(reply instanceof Promise)) return reply;
+    const deadline = Promise.withResolvers<Bytes>();
+    const cancel = this.#scheduler.delay(
+      () => deadline.reject(new Error("Browser core preview timed out")),
+      previewTimeoutMs,
+    );
+    this.#cancelPreview = cancel;
+    return Promise.race([reply, deadline.promise]).finally(() => {
+      cancel();
+      this.#cancelPreview = undefined;
+    });
   }
 
   /** Enters the core once for a gesture and applies its result on return. */
@@ -622,6 +730,7 @@ export class RowClientHost {
     evidence?: Bytes,
     submitted?: (result?: ReturnType<HostCoreCodec["decodeSubmit"]>) => void,
     signal?: AbortSignal,
+    prepared?: PreparedReview,
   ): void {
     if (this.#closing) return;
     const mounted = activation(event);
@@ -645,28 +754,63 @@ export class RowClientHost {
         return;
       }
       const now = this.#clock.now();
-      return this.#enter("submit", () => core.submit(bytes, now), (payload) => {
-        const result = codec.decodeSubmit(payload);
-        if (result.event) {
-          if (!this.#subscriptions.has(result.subId)) return submitted?.();
-          if (mounted && epoch === this.#recoveryEpoch && mounted()) {
-            this.#activations.set(result.event.clientEventId, {
-              subId: result.subId,
-              mounted,
-            });
-          }
-          this.#pending.add(
-            result.subId,
-            evidence ? { ...result.event, evidence } : result.event,
-            undefined,
-            this.#subscriptions.get(result.subId)?.positions?.generation ?? 0n,
-          );
+      const register = (subId: number, invocation: EventMessage) => {
+        const sub = this.#subscriptions.get(subId);
+        if (!sub) return;
+        if (mounted && epoch === this.#recoveryEpoch && mounted()) {
+          this.#activations.set(invocation.clientEventId, { subId, mounted });
         }
-        submitted?.(result);
-        trackEditReply(event, result.changes);
-        this.#apply(result);
+        this.#pending.add(
+          subId,
+          evidence ? { ...invocation, evidence } : invocation,
+          undefined,
+          sub.positions?.generation ?? 0n,
+        );
+      };
+      // The same published cut, clock second and gesture yield the same
+      // invocation. The host supplies the exact creation time on commit.
+      const preview = prepared && evidence && this.#connected &&
+          this.#turn === prepared.turn + 1 && epoch === this.#recoveryEpoch &&
+          this.#subscriptions.get(prepared.sub.view.subId) === prepared.sub &&
+          prepared.sub.positions === prepared.positions &&
+          Math.floor(now / 1000) === Math.floor(prepared.time / 1000) &&
+          compareBytes(bytes, prepared.bytes)
+        ? {
+          subId: prepared.sub.view.subId,
+          event: { ...prepared.event, createdAtMs: now },
+        }
+        : undefined;
+      let dispatched = false;
+      const onDispatch = preview ? () => dispatched = true : undefined;
+      const reply = this.#enter(
+        "submit",
+        () => core.submit(bytes, now, undefined, onDispatch),
+        (payload) => {
+          const result = codec.decodeSubmit(payload);
+          if (preview && dispatched) {
+            if (
+              !result.event || result.subId !== preview.subId ||
+              !deepEqual(result.event, preview.event, compareBytes)
+            ) {
+              throw new Error("Reviewed invocation changed during commit");
+            }
+          } else if (result.event) {
+            if (!this.#subscriptions.has(result.subId)) return submitted?.();
+            register(result.subId, result.event);
+          }
+          submitted?.(result);
+          trackEditReply(event, result.changes);
+          this.#apply(result);
+          if (!dispatched) this.#flushEvents();
+        },
+      );
+      // Only a confirmed review reaches this point. The commit is already
+      // queued in the worker, ahead of any receipt for this invocation.
+      if (preview && dispatched) {
+        register(preview.subId, preview.event);
         this.#flushEvents();
-      });
+      }
+      return reply;
     });
   }
 
@@ -705,6 +849,7 @@ export class RowClientHost {
     if (this.#closing) return this.#closing;
     // Cleanup can dispose the renderer once a synchronous callback returns.
     this.#closing = Promise.resolve().then(() => this.#releaseSession());
+    this.#cancelPreview?.();
     this.#cancelSettlement?.();
     this.#settlement?.reject(new Error("Row session closed"));
     this.#settlement = undefined;
@@ -839,7 +984,7 @@ export class RowClientHost {
     };
   }
 
-  #connectionChanged(connected: boolean): void {
+  #connectionChanged(connected: boolean, reason?: "positionReset"): void {
     if (this.#closing || connected === this.#connected) return;
     this.#connected = connected;
     const { transport, core } = this.#options;
@@ -889,7 +1034,24 @@ export class RowClientHost {
       return;
     }
     // The initial subscription belongs to the journal's boot sequence.
-    if (this.#recoveryEpoch > 1) this.#recoverJournal();
+    if (this.#recoveryEpoch > 1) {
+      // A sequence gap or a position reset keeps the socket session. Only
+      // a new socket retires the session ID before any catch-up can arrive.
+      if (reason !== "positionReset") {
+        this.#enqueue(() => {
+          // An in-flight First can establish the session after disconnect.
+          if (!this.#subscriptions.size && !this.#sessionId) return;
+          const control = new FrameWriter();
+          control.messageKind(0x47);
+          return this.#enter(
+            "deliver",
+            () => core.deliver(control.finish()),
+            () => {},
+          );
+        });
+      }
+      this.#recoverJournal();
+    }
     this.#enqueue(() => {
       for (const sub of this.#subscriptions.values()) {
         this.#request(sub, "subscribe");
@@ -995,8 +1157,13 @@ export class RowClientHost {
       | Settled
       | Extract<SpaceReply, { kind: "nonce" }>;
     try {
-      const decoded = decodeRowDelivery(bytes);
+      // Keep a live baseline intact for the review projection. Its request
+      // number identifies the held window and cannot settle a new request.
+      const decoded = baselineMode.get(bytes) === "live"
+        ? decodeMessage(bytes)
+        : decodeRowDelivery(bytes);
       if (decoded.kind === "unknown") return;
+      if (!("seq" in decoded)) throw new TypeError("Expected a server message");
       message = decoded;
       if (bytes[5] === 43 && decoded.kind === "frame") {
         bytes = encodeMessage(decoded);
@@ -1144,9 +1311,11 @@ export class RowClientHost {
     deliveryBytes: number,
     journaled = false,
   ): void {
-    const response = message.kind === "first" || message.kind === "refusal"
-      ? message
-      : undefined;
+    const live = message.kind === "first" && baselineMode.get(bytes) === "live";
+    const response =
+      !live && (message.kind === "first" || message.kind === "refusal")
+        ? message
+        : undefined;
     if (response) {
       if (
         !this.#matchesRequest(response) ||
@@ -1189,6 +1358,11 @@ export class RowClientHost {
       return;
     }
     const epoch = this.#recoveryEpoch;
+    // Partitioning can make a multi-subscription frame look eligible.
+    // Only the complete frame on the negotiated connection can opt in.
+    const mountReuse = message.kind === "frame" && bytes[5] === 5 &&
+      message.deltas.length === 1 &&
+      this.#options.transport.welcome?.offers?.includes("mount-reuse") === true;
     const isolated = message.kind === "frame" &&
       this.#options.core.deliverAndTick !== undefined &&
       !this.#running && !this.#queue.length && !this.#recoveringSubs.size &&
@@ -1198,6 +1372,10 @@ export class RowClientHost {
       () => {
         if (response && !this.#matchesRequest(response)) return;
         if (
+          live && (!this.#subscriptions.has(message.subId) ||
+            this.#recoveringSubs.has(message.subId))
+        ) return;
+        if (
           message.kind === "stream" && this.#recoveringSubs.has(message.subId)
         ) {
           return;
@@ -1206,7 +1384,9 @@ export class RowClientHost {
         if (message.kind === "frame") {
           const { ready, deferred } = this.#partitionFrame(message);
           delivery = ready;
-          if (deferred) this.#deferFrame(deferred, deliveryBytes, journaled);
+          if (deferred) {
+            this.#deferFrame(deferred, deliveryBytes, journaled, mountReuse);
+          }
         }
         return this.#deliver(
           delivery,
@@ -1222,6 +1402,7 @@ export class RowClientHost {
           },
           delivery === message ? bytes : undefined,
           isolated && !this.#queue.length && !this.#dirty ? "paint" : "live",
+          mountReuse,
         );
       },
       true,
@@ -1303,6 +1484,7 @@ export class RowClientHost {
     message: FrameMessage,
     deliveryBytes: number,
     journaled = false,
+    mountReuse = false,
   ): void {
     const outcomeSpaces = new Map<string, string>();
     const outcomes = message.outcomes.filter(({ clientEventId }) => {
@@ -1313,6 +1495,7 @@ export class RowClientHost {
     });
     if (!message.deltas.length && !outcomes.length) return;
     this.#deferredFrames.add({
+      mountReuse,
       message: { ...message, outcomes },
       journaled,
       deliveryBytes,
@@ -1328,16 +1511,33 @@ export class RowClientHost {
     done?: () => void | Promise<void>,
     input = encodeMessage(delivery),
     action: "live" | "paint" | "replay" = "live",
+    mountReuse = false,
   ): void | Promise<void> {
     const { core, codec } = this.#options;
     if (delivery.kind === "frame") this.#deliveringOutcomes = delivery.outcomes;
     const ordinal = this.#applied + 1n;
-    const mode = action === "replay" ? "replay" : delivery.kind === "refusal" &&
-        this.#subscriptions.get(delivery.subId)?.request?.kind === "window"
-      ? "windowRefusal"
-      : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
-      ? "replacement"
-      : "live";
+    const mode =
+      mountReuse && delivery.kind === "frame" && delivery.deltas.length === 1 &&
+        epoch === this.#recoveryEpoch &&
+        this.#subscriptions.get(delivery.deltas[0]!.subId)?.policyEpoch ===
+          epoch
+        ? "mountReuse"
+        : action === "replay"
+        ? "replay"
+        : delivery.kind === "refusal" &&
+            this.#subscriptions.get(delivery.subId)?.request?.kind === "window"
+        ? "windowRefusal"
+        : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
+        ? "replacement"
+        : "live";
+    // Receipts can survive a replacement baseline. Their discarded deltas
+    // may refer to child windows that no longer exist in this core.
+    if (
+      delivery.kind === "frame" && !delivery.deltas.length &&
+      delivery.identifiers.length
+    ) {
+      input = encodeMessage({ ...delivery, identifiers: new Uint8Array() });
+    }
     const fragment = codec.encodeDelivery(input, ordinal, mode);
     if (ordinal === 1n && delivery.kind === "first" && delivery.changes) {
       this.#apply(codec.decodeChanges(delivery.changes));
@@ -1351,7 +1551,7 @@ export class RowClientHost {
         ),
       ];
       this.#applied = ordinal;
-      this.#applyDelivery(delivery, epoch);
+      this.#applyDelivery(delivery, epoch, baselineMode.get(input) === "live");
     };
     if (action === "paint" && core.deliverAndTick) {
       const now = this.#clock.now();
@@ -1389,6 +1589,7 @@ export class RowClientHost {
         undefined,
         undefined,
         "replay",
+        frame.mountReuse,
       );
       if (delivery instanceof Promise) {
         return delivery.then(() => {
@@ -1407,6 +1608,21 @@ export class RowClientHost {
   #removeDeferredFrame(frame: DeferredFrame): void {
     this.#deferredFrames.delete(frame);
     this.#deferredDeliveryBytes -= frame.deliveryBytes;
+  }
+
+  /** Discards older deltas covered by a live baseline during sibling recovery. */
+  #discardDeferredDeltas(subId: number): void {
+    for (const frame of this.#deferredFrames) {
+      const { message } = frame;
+      const deltas = message.deltas.filter((delta) => delta.subId !== subId);
+      if (deltas.length === message.deltas.length) continue;
+      // Any surviving fragment still retains the original delivery buffer.
+      if (deltas.length || message.outcomes.length) {
+        frame.message = { ...message, deltas };
+      } else {
+        this.#removeDeferredFrame(frame);
+      }
+    }
   }
 
   /** Closes the session if queued and deferred frames exceed the backlog limit. */
@@ -1492,7 +1708,7 @@ export class RowClientHost {
     this.#cancelEventRetry = undefined;
   }
 
-  #applyDelivery(message: ViewMessage, epoch: number): void {
+  #applyDelivery(message: ViewMessage, epoch: number, live: boolean): void {
     const transport = this.#options.transport;
     if (
       this.#options.confirmReview && transport.welcome?.interaction &&
@@ -1524,17 +1740,21 @@ export class RowClientHost {
     };
     switch (message.kind) {
       case "first": {
+        if (live && epoch === this.#recoveryEpoch) {
+          this.#discardDeferredDeltas(message.subId);
+        }
         if (message.identifiers.length) {
           this.#sessionId = new FrameReader(message.identifiers, "payload")
             .identifier();
         }
         const sub = this.#subscriptions.get(message.subId);
         if (sub) {
+          sub.policyEpoch = epoch;
           sub.render = render(message.rows);
           sub.positions = message.positions;
           sub.includeChanges = false;
           if (
-            epoch === this.#recoveryEpoch &&
+            !live && epoch === this.#recoveryEpoch &&
             sub.request?.requestId === message.requestId
           ) {
             this.#completeRequest(sub);
@@ -1547,6 +1767,14 @@ export class RowClientHost {
         for (const delta of message.deltas) {
           const sub = this.#subscriptions.get(delta.subId);
           if (!sub) continue;
+          // A catch-up may carry no policy. Only a successfully decoded
+          // single-policy table can establish its own compact window base.
+          if (message.identifiers.length >= 8 && message.deltas.length === 1) {
+            const table = new FrameReader(message.identifiers, "payload");
+            if (table.u32() === 1 && table.u32() === delta.subId) {
+              sub.policyEpoch = epoch;
+            }
+          }
           sub.render = render(delta.delta, sub.render?.labels);
           sub.positions = delta.positions;
           if (
@@ -1952,11 +2180,22 @@ export class RowClientHost {
     entry: CoreEntry,
     call: () => CoreReply,
     accept: (payload: Bytes) => void | Promise<void>,
+    mode?: "preview",
   ): void | Promise<void> {
     this.#options.entryCounter.count(entry);
     const result = call();
     const receive = (bytes: Bytes) => {
-      if (!this.#closing) return accept(readCoreReply(bytes));
+      if (this.#closing) return;
+      let payload: Bytes;
+      try {
+        payload = readCoreReply(bytes);
+      } catch (error) {
+        // A preview is optional. Only the confirmed submission can fail
+        // the session when the core cannot encode the invocation.
+        if (mode === "preview") return;
+        throw error;
+      }
+      return accept(payload);
     };
     if (result instanceof Promise) return result.then(receive);
     return receive(result);
@@ -1995,6 +2234,7 @@ export class RowClientHost {
     while ((job = this.#queue.shift()) !== undefined) {
       this.#queuedDeliveryBytes -= job.deliveryBytes;
       try {
+        this.#turn++;
         const result = job.run();
         if (result instanceof Promise) {
           this.#inFlight = result;
@@ -2009,6 +2249,7 @@ export class RowClientHost {
       }
     }
     this.#running = false;
+    this.#prepareIfIdle();
     this.#checkSettlement();
   }
 

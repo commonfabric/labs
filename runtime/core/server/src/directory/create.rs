@@ -113,7 +113,6 @@ pub(super) struct Live {
     pub stages: BTreeMap<SpaceId, space_instance::following::Stage>,
     pub consumers: Vec<super::follow::Subscription>,
     pub engine: Option<super::engine::Engine>,
-    pub editors: crate::queue::editors::Relay<super::Peer>,
     pub core: SpaceInstance,
     pub application: super::application::Worker,
 
@@ -169,7 +168,6 @@ impl Live {
             stages: Default::default(),
             consumers: vec![],
             engine: None,
-            editors: Default::default(),
             position: 1,
             subscribers: BTreeMap::new(),
         }
@@ -730,6 +728,7 @@ impl Registries {
 }
 
 pub(crate) struct Shared {
+    pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
     weak: std::sync::Weak<Self>,
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
@@ -793,6 +792,48 @@ fn persist(path: &Path, bytes: &[u8]) -> HostResult<File> {
     Ok(directory)
 }
 
+#[test]
+fn reviewed_actions_are_unique_by_export_or_complete_template_binding() -> HostResult<()> {
+    use super::SurfaceKind::{Template, Verb};
+
+    let surface = |kind, template, action: &str| super::Surface {
+        plan: hex(&[1; 32]),
+        kind,
+        verb: 7,
+        template: hex(&[template; 32]),
+        action: action.into(),
+        purpose: "save".into(),
+        inputs: Default::default(),
+    };
+    let dir = tempfile::tempdir()?;
+    let open = |reviewed_actions| {
+        Directory::open(
+            dir.path(),
+            CreationPolicy {
+                reviewed_actions,
+                ..Default::default()
+            },
+        )
+    };
+    for entries in [
+        vec![surface(Verb, 2, "0"), surface(Verb, 3, "0")],
+        vec![surface(Verb, 2, "0"), surface(Verb, 2, "1")],
+        vec![surface(Template, 2, "0"), surface(Template, 2, "0")],
+    ] {
+        assert_eq!(
+            open(entries).err().unwrap().to_string(),
+            "Invalid reviewed action"
+        );
+    }
+    open(vec![
+        surface(Verb, 2, "0"),
+        surface(Template, 2, "0"),
+        surface(Template, 2, "1"),
+        surface(Template, 3, "0"),
+    ])?;
+    Ok(())
+}
+
 impl Directory {
     /// Finishes interrupted deletions before admitting any session. A missing
     /// published database is a storage error and must never be initialized.
@@ -847,16 +888,15 @@ impl Directory {
         }
         let mut actions = BTreeSet::new();
         for surface in &policy.reviewed_actions {
+            let binding = match surface.kind {
+                super::SurfaceKind::Verb => None,
+                super::SurfaceKind::Template => Some((&surface.template, &surface.action)),
+            };
             if !canonical_hash(&surface.plan)
                 || !canonical_hash(&surface.template)
                 || surface.action.is_empty()
                 || surface.purpose.is_empty()
-                || !actions.insert((
-                    &surface.plan,
-                    surface.verb,
-                    &surface.template,
-                    &surface.action,
-                ))
+                || !actions.insert((&surface.plan, surface.verb, binding))
                 || surface.inputs.values().any(String::is_empty)
                 || surface
                     .inputs
@@ -922,6 +962,7 @@ impl Directory {
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
+            columns: Default::default(),
             authority: Default::default(),
             effects,
             stop: Default::default(),
@@ -1422,6 +1463,13 @@ impl Shared {
             .await
     }
 
+    #[cfg(test)]
+    pub(super) fn blocking_turn(&self, id: SpaceId) -> Turn {
+        let lease = self.lease(id);
+        let guard = lease.slot.clone().blocking_lock_owned();
+        lease.turn(guard)
+    }
+
     pub(super) fn available(&self, id: SpaceId) -> Option<Turn> {
         self.lease(id).try_turn()
     }
@@ -1469,6 +1517,7 @@ impl Shared {
                 (r.open && r.callers == 0 && r.activity.elapsed() >= idle).then_some(id)
             })
             .collect();
+        self.columns.sweep();
         let mut parked = 0;
         let mut failure = None;
         for id in ids {
@@ -1535,6 +1584,7 @@ impl Shared {
 
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
         live.application.directory = self.weak.clone();
+        live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
         live.attach_head(self)?;
@@ -1560,6 +1610,7 @@ impl Shared {
         publish(&self.root, id, &Registration::Deleted)?.sync_all()?;
         slot.record = Registration::Deleted;
         self.following.deleted(id);
+        self.columns.remove_space(id);
         self.file_deadlines.lock().unwrap().remove(&id);
         remove_data(&self.root, id)?;
         self.catalog.release(id)

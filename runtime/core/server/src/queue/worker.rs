@@ -161,6 +161,15 @@ pub trait SpaceCore {
         Ok(())
     }
 
+    /// The checked empty window for a live subscription awaiting restoration.
+    fn resync_withdrawn(
+        &mut self,
+        _actor: ActingSession,
+        _request: &SubscribeMessage,
+    ) -> Option<FirstMessage> {
+        None
+    }
+
     /// Prepares demanded storage before borrowing the writer for a read.
     fn prepare_view(
         &mut self,
@@ -377,21 +386,66 @@ fn open_queue_writer(
 }
 
 impl Paused {
+    pub(crate) fn is_subscribed(&self, session: SessionId, sub: u32) -> bool {
+        self.subscribed.is_subscribed(session, sub)
+    }
+
+    /// The directory joins these sessions' next event batch with row exports
+    /// before encoding the frame, including any browser-only instructions.
+    pub(crate) fn directory_frames(&mut self) -> &mut BTreeMap<SessionId, Option<FrameMessage>> {
+        &mut self.subscribed.directory_frames
+    }
+
+    pub(crate) fn sequencing(&mut self) -> &mut SequencerState {
+        &mut self.sequencing
+    }
+
     /// A connector can advance both ingress and the writer epoch without
     /// changing rows. Refresh the drained queue before it admits another
     /// event from an older block (STORE-13).
-    pub(crate) fn refresh_admission(&mut self, store: &mut Store, queue: &Queue) -> HostResult<()> {
+    pub(crate) fn refresh_admission(
+        &mut self,
+        store: &mut Store,
+        queue: &Queue,
+        take: impl FnOnce(u64) -> Option<commonfabric_core_store::events::IngressBlock>,
+    ) -> HostResult<()> {
         let mut state = queue.state.lock().expect("queue lock");
         let admission = state.admission.as_mut().expect("active admission");
-        if admission.events.ingress_bound() != reserved_bound(store)? {
-            (self.sequencing, self.ingress, admission.events) =
-                open_queue_writer(store, &queue.limits)?;
+        let bound = reserved_bound(store)?;
+        if admission.events.ingress_bound() != bound {
+            if admission.events.ingress_bound() == 0
+                && self.sequencing.holds(store)?
+                && let Some(block) = take(bound)
+            {
+                // The directory may have replenished the suffix. Start the
+                // queue's next reservation at the current durable bound.
+                self.ingress = open_ingress(store, AdmissionConfig::default())?;
+                admission.events.forget_retries();
+                admission.events.supply_ingress(block);
+            } else {
+                (self.sequencing, self.ingress, admission.events) =
+                    open_queue_writer(store, &queue.limits)?;
+            }
             admission.last_time = Sequencer::resume(store, &mut self.sequencing).coarse_time_ms();
             admission.lookups = 0;
             drop(state);
             self.labels = LabelStore::open(store)?;
         }
         Ok(())
+    }
+
+    /// Hands the remaining reservation to the directory while the queue is
+    /// paused. A subsequent queue write must refresh its admission first.
+    pub(crate) fn take_ingress(
+        &self,
+        queue: &Queue,
+        bound: u64,
+        count: u64,
+    ) -> Option<commonfabric_core_store::events::IngressBlock> {
+        let mut state = queue.state.lock().expect("queue lock");
+        let events = &mut state.admission.as_mut()?.events;
+        (events.ingress_bound() == bound && events.remaining_ingress() >= count)
+            .then(|| events.take_ingress())
     }
 
     /// The dictionary the writer resumes with after the directory turn.
@@ -659,19 +713,12 @@ impl Running {
                 .sessions
                 .get(id)
                 .cloned();
-            session.and_then(|session| {
-                let message = ClientMessage::Subscribe(session.resync_request()?);
-                Some(Request {
-                    session,
-                    message,
-                    size: 0,
-                })
-            })
+            session.and_then(|session| resync_request(core, session))
         } else {
             None
         };
         let view = match &turn {
-            Turn::View(request) => Some(request),
+            Turn::View(request, _) => Some(request),
             _ => replacement.as_ref(),
         };
         if let Some(request) = view
@@ -704,16 +751,19 @@ impl Running {
             ));
             return Ok(true);
         }
-        if let Turn::View(Request {
-            session,
-            message:
-                ClientMessage::DesignateRoot {
-                    client_event_id,
-                    space,
-                    instance,
-                },
-            ..
-        }) = &turn
+        if let Turn::View(
+            Request {
+                session,
+                message:
+                    ClientMessage::DesignateRoot {
+                        client_event_id,
+                        space,
+                        instance,
+                    },
+                ..
+            },
+            _,
+        ) = &turn
         {
             if !session.closed.is_cancelled() {
                 let committed = *space == queue.id
@@ -760,7 +810,7 @@ impl Running {
             Turn::ReserveIngress => {}
             Turn::SourceChanged(id) => {
                 if let Some(request) = replacement {
-                    worker.view(queue, request, true)?;
+                    worker.view(queue, request, super::ViewMode::Replace)?;
                 }
                 if worker.subscribed.sessions.contains_key(&id) {
                     let delivery = worker.core.source_changed(
@@ -784,7 +834,7 @@ impl Running {
                 return Ok(true);
             }
 
-            Turn::View(request) => worker.view(queue, request, false)?,
+            Turn::View(request, mode) => worker.view(queue, request, mode)?,
         }
         worker.refresh_editors(&[], &[]);
         if pattern {
@@ -820,6 +870,24 @@ impl Running {
     }
 }
 
+// A withdrawn projection already has a checked empty image. Reopening it
+// as a new subscription would discard its demand on refusal.
+fn resync_request(
+    core: &mut impl SpaceCore,
+    session: Arc<Session>,
+) -> Option<Request<ClientMessage>> {
+    let request = session.resync_request()?;
+    if let Some(first) = core.resync_withdrawn(session.acting, &request) {
+        session.send(ServerMessage::First(first));
+        return None;
+    }
+    Some(Request {
+        session,
+        message: ClientMessage::Subscribe(request),
+        size: 0,
+    })
+}
+
 struct Worker<'a, 'store, C> {
     core: &'a mut C,
     worlds: &'a mut crate::exec_core::Worlds,
@@ -833,8 +901,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         &mut self,
         queue: &Queue,
         request: Request<ClientMessage>,
-        replacement: bool,
+        mode: super::ViewMode,
     ) -> HostResult<()> {
+        let replacement = mode == super::ViewMode::Replace;
         let session = request.session;
         if session.closed.is_cancelled() {
             return Ok(());
@@ -853,7 +922,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                     .sessions
                     .entry(acting.id)
                     .or_insert_with(|| (acting, HashSet::new()));
-                if message.space != queue.id {
+                if message.space != queue.id
+                    || mode == super::ViewMode::Once && active.contains(&sub_id)
+                {
                     refusal(sub_id, request_id, Refusal::Refused)
                 } else if !active.contains(&sub_id)
                     && active.len() + session.clearing()
@@ -869,6 +940,20 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 } else {
                     let reply = self.core.subscribe(read, acting, message.clone())?;
                     match reply {
+                        ViewReply::Delivery(mut first) if mode == super::ViewMode::Once => {
+                            self.core.unsubscribe(
+                                CoreRead {
+                                    worlds: self.worlds,
+                                    sequencer: self.sequencer,
+                                    labels: self.labels,
+                                },
+                                acting,
+                                sub_id,
+                            );
+                            first.sub_id = sub_id;
+                            first.request_id = request_id;
+                            ServerMessage::First(first)
+                        }
                         ViewReply::Delivery(mut first) => {
                             active.insert(sub_id);
                             self.subscribed.demand_changed = true;
@@ -882,10 +967,15 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                                 ServerMessage::First(first)
                             } else {
                                 session.subscribed(message);
-                                frame.map_or_else(
-                                    || ServerMessage::First(first),
-                                    ServerMessage::Frame,
-                                )
+                                if let Some(frame) = frame {
+                                    session.enqueue(
+                                        ServerMessage::Frame(frame),
+                                        &[],
+                                        Some(Box::new(crate::resolve::MountIdentity::new(&first))),
+                                    );
+                                    return Ok(());
+                                }
+                                ServerMessage::First(first)
                             }
                         }
                         ViewReply::Refusal(reason) => {
@@ -977,7 +1067,11 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
             return None;
         }
         let mut frame = if last == head {
-            if replacement {
+            // Durable counters cannot identify the browser's checked policy,
+            // session columns or mounted child windows across connections.
+            if replacement
+                || (self.core as &dyn std::any::Any).is::<crate::exec_core::ExecSpaceCore>()
+            {
                 return None;
             }
             FrameMessage {
@@ -993,7 +1087,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
             // Only the browser adapter owns the checked projection history.
             let core = (self.core as &dyn std::any::Any)
                 .downcast_ref::<crate::exec_core::ExecSpaceCore>()?;
-            core.resume(
+            core.resume_window(
                 CoreRead {
                     worlds: self.worlds,
                     sequencer: self.sequencer,
@@ -1002,6 +1096,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 actor,
                 request.sub_id,
                 last,
+                replacement,
             )
             .ok()?
         };
@@ -1081,6 +1176,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
 
 #[derive(Default)]
 struct Subscriptions {
+    directory_frames: BTreeMap<SessionId, Option<FrameMessage>>,
     editors: editors::Relay,
     sessions: HashMap<SessionId, (ActingSession, HashSet<u32>)>,
     demand_changed: bool,
@@ -1163,10 +1259,17 @@ impl Subscriptions {
             ended.entry(*id).or_default().push(first);
         }
         for (id, frame) in frames {
-            if let Some(session) = active.get(&id) {
+            if !events.is_empty()
+                && let Some(pending) = self.directory_frames.get_mut(&id)
+            {
+                if pending.replace(frame).is_some() {
+                    return Err("Multiple batches in one directory event".into());
+                }
+            } else if let Some(session) = active.get(&id) {
                 session.enqueue(
                     ServerMessage::Frame(frame),
                     ended.get(&id).map_or(&[], Vec::as_slice),
+                    None,
                 );
             }
         }
@@ -1278,10 +1381,10 @@ impl SpaceConfig {
             active.insert(request.sub_id);
             session.subscribed(request);
             session.send(ServerMessage::First(first));
-            let bytes = session
+            let packet = session
                 .next_write(Some(output.try_recv()?))
                 .ok_or("Missing first")?;
-            messages.push(ServerMessage::decode(&bytes)?);
+            messages.push(ServerMessage::decode(&packet.bytes)?);
         }
         subscribed.sessions.insert(actor.id, (actor, active));
         for batch in batches {
@@ -1296,8 +1399,8 @@ impl SpaceConfig {
         };
         loop {
             while let Ok(wake) = output.try_recv() {
-                if let Some(bytes) = session.next_write(Some(wake)) {
-                    messages.push(ServerMessage::decode(&bytes)?);
+                if let Some(packet) = session.next_write(Some(wake)) {
+                    messages.push(ServerMessage::decode(&packet.bytes)?);
                 }
             }
             if session.closed.is_cancelled() {
@@ -1311,16 +1414,9 @@ impl SpaceConfig {
                 );
                 return Ok(messages);
             }
-            let request = session.resync_request().ok_or("Missing replacement")?;
-            worker.view(
-                &queue,
-                Request {
-                    session: session.clone(),
-                    message: ClientMessage::Subscribe(request),
-                    size: 0,
-                },
-                true,
-            )?;
+            if let Some(request) = resync_request(worker.core, session.clone()) {
+                worker.view(&queue, request, super::ViewMode::Replace)?;
+            }
         }
     }
 }
@@ -1370,7 +1466,7 @@ fn supplier_refusal_ends_only_its_subscription_on_the_connection() -> HostResult
             &[],
         )?;
         let packet = session.next_write(Some(output.try_recv()?)).unwrap();
-        let (frame, _) = FrameMessage::decode_batch(&packet)?;
+        let (frame, _) = FrameMessage::decode_batch(&packet.bytes)?;
         assert_eq!(frame.seq, u64::from(sub_id));
         assert_eq!(frame.deltas, [delta]);
         assert!(session.next_write(None).is_none());
@@ -1435,5 +1531,146 @@ fn resumed_writer_interns_after_directory_labels() -> HostResult<()> {
             Some(owner)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn exhausted_directory_reservation_resumes_after_the_durable_bound() -> HostResult<()> {
+    use commonfabric_core_store::events::{Admission, EventTarget, PrincipalId};
+    let dir = tempfile::tempdir()?;
+    let config = SpaceConfig {
+        id: vec![1; 32],
+        database: dir.path().join("space.sqlite"),
+        limits: Default::default(),
+    };
+    let queue = config.queue(true)?;
+    let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
+    let (mut store, mut paused) = Running::open(&config, &mut core, &queue, None)?.pause()?;
+    let bound = reserved_bound(&store)?;
+    assert!(paused.take_ingress(&queue, bound, bound + 1).is_none());
+    let suffix = paused.take_ingress(&queue, bound, bound).unwrap();
+    assert!(paused.take_ingress(&queue, bound, 1).is_none());
+    let mut directory = ReadAdmission::open(&store, AdmissionConfig::default(), suffix)?;
+    let admit = |events: &mut ReadAdmission| {
+        events.admit(
+            PrincipalId([2; 32]),
+            EventTarget {
+                instance: [3; 32],
+                handler: 1,
+                owning_row: None,
+            },
+            None,
+            1,
+            1,
+        )
+    };
+    for expected in 1..=bound {
+        let Some(Admission::New(event)) = admit(&mut directory)? else {
+            panic!()
+        };
+        assert_eq!(event.ingress(), expected);
+        directory.release(&event);
+    }
+    assert!(admit(&mut directory)?.is_none());
+    let mut reservations = open_ingress(&mut store, AdmissionConfig::default())?;
+    directory.supply_ingress(reservations.take_block(&mut store)?);
+    let Some(Admission::New(event)) = admit(&mut directory)? else {
+        panic!()
+    };
+    assert_eq!(event.ingress(), bound + 1);
+    let next = reserved_bound(&store)?;
+    paused.refresh_admission(&mut store, &queue, |head| {
+        assert_eq!(head, next);
+        Some(directory.take_ingress())
+    })?;
+    let mut state = queue.state.lock().unwrap();
+    let Some(Admission::New(event)) = admit(&mut state.admission.as_mut().unwrap().events)? else {
+        panic!()
+    };
+    assert_eq!(event.ingress(), bound + 2);
+    assert_eq!(reserved_bound(&store)?, next);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn failed_directory_write_rolls_back_and_restart_skips_the_transferred_suffix() -> HostResult<()> {
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_store::labels::Error;
+    let dir = tempfile::tempdir()?;
+    let config = SpaceConfig {
+        id: vec![1; 32],
+        database: dir.path().join("space.sqlite"),
+        limits: Default::default(),
+    };
+    let open = || -> HostResult<_> {
+        let queue = config.queue(true)?;
+        let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
+        let (store, paused) = Running::open(&config, &mut core, &queue, None)?.pause()?;
+        Ok((queue, store, paused))
+    };
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("reader".into())]],
+        ..Default::default()
+    };
+    use commonfabric_core_store::binding::{FullSyncFailure, with_failed_fullfsync};
+    use commonfabric_core_store::events::{Admission, EventTarget, PrincipalId};
+    let admit = |events: &mut ReadAdmission| {
+        events.admit(
+            PrincipalId([2; 32]),
+            EventTarget {
+                instance: [3; 32],
+                handler: 1,
+                owning_row: None,
+            },
+            None,
+            1,
+            1,
+        )
+    };
+    let bound = {
+        let (queue, mut store, mut paused) = open()?;
+        let bound = reserved_bound(&store)?;
+        let suffix = paused.take_ingress(&queue, bound, 1).unwrap();
+        let mut events = ReadAdmission::open(&store, AdmissionConfig::default(), suffix)?;
+        let Some(Admission::New(first)) = admit(&mut events)? else {
+            panic!()
+        };
+        let mut directory = LabelStore::open(&store)?;
+        let mut attempted = false;
+        let failed = with_failed_fullfsync(FullSyncFailure::Commit, || {
+            directory.write(&mut store, |tx| {
+                tx.intern_class(private.clone())?;
+                attempted = true;
+                Ok(())
+            })
+        });
+        assert!(attempted);
+        assert!(matches!(failed, Err(Error::Binding(_))));
+        assert!(directory.find_class(&private.clone().try_into()?).is_none());
+        assert!(paused.sequencing.holds(&store)?);
+        events.release(&first);
+        paused.refresh_admission(&mut store, &queue, |head| {
+            assert_eq!(head, bound);
+            Some(events.take_ingress())
+        })?;
+        let mut state = queue.state.lock().unwrap();
+        let Some(Admission::New(next)) = admit(&mut state.admission.as_mut().unwrap().events)?
+        else {
+            panic!()
+        };
+        assert_eq!(next.ingress(), first.ingress() + 1);
+        bound
+    };
+    let (queue, store, paused) = open()?;
+    assert!(
+        LabelStore::open(&store)?
+            .find_class(&private.try_into()?)
+            .is_none()
+    );
+    let next = reserved_bound(&store)?;
+    assert!(next > bound);
+    assert!(paused.take_ingress(&queue, bound, 1).is_none());
+    assert!(paused.take_ingress(&queue, next, next - bound).is_some());
     Ok(())
 }

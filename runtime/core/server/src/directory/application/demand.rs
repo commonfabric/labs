@@ -1,7 +1,7 @@
 //! Compiled demand uses the subscriber's query context and the installer's
 //! durable send authority. The request row owns coalescing across restarts.
 
-use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Read};
+use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Subscription};
 use crate::{
     HostResult, auth::did, connectors::Registry, directory::CreationPolicy, lifecycle::now,
     protocol::ReasonClass, queue::journal,
@@ -79,7 +79,7 @@ pub(super) fn resolve(
     ))
 }
 
-impl Read {
+impl Subscription {
     /// An internal request view is available only at a configured demand
     /// site. The compiler projects the caller tuple without reading state.
     pub(super) fn sponsor(
@@ -89,7 +89,7 @@ impl Read {
         time: i64,
     ) -> Option<(RuleId, Site, PrincipalId, Binding)> {
         let (&id, _) = installed.plan.rules.iter().find(|(_, r)| {
-            matches!(r.trigger, RuleTrigger::Demand { view } if view == self.slot)
+            matches!(r.trigger, RuleTrigger::Demand { view } if view == self.window.slot)
                 && installed.plan.queries[&r.query].inputs.is_empty()
         })?;
         let (site, installer, binding) = resolve(
@@ -119,9 +119,10 @@ impl Read {
             let RuleTrigger::Demand { view } = rule.trigger else {
                 continue;
             };
-            let direct = view == self.slot && installed.plan.queries[&rule.query].inputs.is_empty();
+            let direct =
+                view == self.window.slot && installed.plan.queries[&rule.query].inputs.is_empty();
             let dependent = native::input(&installed.plan, id).is_some_and(|input| {
-                installed.plan.views[&self.slot]
+                installed.plan.views[&self.window.slot]
                     .inputs
                     .contains(&ViewInput::Binding { input })
             });
@@ -214,7 +215,7 @@ fn request_class(
     let shape = labels.resolve(label).ok()?;
     if !viewer.clearance().allows(shape)
         || !crate::describe::clearance_at(installer, classes, time).allows(shape)
-        || !sink.fits(&super::ui::portable(shape)?)
+        || !sink.fits(&super::bindings::portable(shape)?)
     {
         return None;
     }

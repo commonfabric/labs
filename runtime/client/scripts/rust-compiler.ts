@@ -43,6 +43,7 @@ interface Analysis {
   localEditors: number[][];
   /** Exact template endorsements for disposable deployments. */
   reviewedActions: {
+    kind: "template";
     plan: string;
     verb: number;
     template: string;

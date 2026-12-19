@@ -24,9 +24,9 @@ pub(crate) mod library;
 pub(crate) mod order;
 mod query;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use query::LookupCache;
-#[cfg(not(target_arch = "wasm32"))]
 pub use query::postings;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use query::{LookupCache, Slices};
 pub(crate) mod types;
 
 pub use query::{OutputRow, QueryOutput};
@@ -60,6 +60,10 @@ pub struct EvalCounters {
     /// It depends on everything the evaluation read.
     pub limit: Option<(Limit, u64)>,
     pub(crate) observations: Option<crate::runtime::Observations>,
+    /// An unguarded wish that prevented the query from producing a result.
+    pub refused_wish: Option<InputId>,
+    /// The query stopped because the viewer could not observe a label or value.
+    pub clearance_denied: bool,
     pub(crate) unavailable: Option<crate::availability::Unavailable>,
     pub(crate) query_fault_label: Option<TimedLabel>,
 }
@@ -128,6 +132,8 @@ pub struct Evaluator<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     pub postings: Option<&'a postings::Postings<'a>>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) slice_view: Option<QueryId>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) mounted: Option<(QueryId, indexed::Access<'a>)>,
     #[cfg(not(target_arch = "wasm32"))]
     pub prepared_search: Option<&'a postings::Prepared>,
@@ -188,6 +194,8 @@ impl<'a> Evaluator<'a> {
             query_bindings: None,
             #[cfg(not(target_arch = "wasm32"))]
             postings: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            slice_view: None,
             #[cfg(not(target_arch = "wasm32"))]
             mounted: None,
             #[cfg(not(target_arch = "wasm32"))]

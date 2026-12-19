@@ -681,7 +681,13 @@ export const browserCoreCodec: HostCoreCodec = {
   encodeDelivery(bytes, ordinal, mode) {
     return deliveryFragment(
       bytes,
-      ({ live: 0, replacement: 0x10, replay: 0x20, windowRefusal: 0x30 })[mode],
+      ({
+        live: 0,
+        mountReuse: 0x50,
+        replacement: 0x10,
+        replay: 0x20,
+        windowRefusal: 0x30,
+      })[mode],
       ordinal,
     );
   },

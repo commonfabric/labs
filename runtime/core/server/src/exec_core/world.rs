@@ -38,6 +38,8 @@ type Viewer = (LineageId, [u8; 32], [u8; 32]);
 
 #[derive(Default)]
 pub struct Worlds {
+    pub(super) windows: std::collections::VecDeque<super::window::Page>,
+    pub(super) uploads: BTreeMap<u64, (commonfabric_core_exec::Datum, LabelDictionary)>,
     pub(super) batch: collaborative::Batch,
     pub(super) active: BTreeMap<(SessionId, u32), Viewer>,
     entries: BTreeMap<Viewer, Box<Projection>>,
@@ -47,6 +49,8 @@ pub struct Worlds {
 
 #[derive(Default)]
 pub(super) struct Projection {
+    pub instance: [u8; 32],
+    session: Option<SessionId>,
     last_use: u64,
     retained_bytes: usize,
     pub history: collaborative::History,
@@ -63,8 +67,9 @@ pub(super) struct Projection {
     pub expired: BTreeSet<RelationId>,
     pub head: (u64, u64),
     position: Option<commonfabric_core_kernel::MemoPosition>,
-    plan: Option<PlanHash>,
-    integrity_facts: Vec<Atom>,
+    pub(super) plan: Option<PlanHash>,
+    inputs: BrowserPolicy,
+    grants: (usize, usize),
     time: u64,
 }
 
@@ -103,7 +108,11 @@ pub(super) fn promote_counted(
     Ok(work)
 }
 
-pub(super) type Output = (views::Image, BTreeMap<Id, PlanHash>);
+pub(super) type Output = (
+    views::Image,
+    BTreeMap<Id, PlanHash>,
+    Option<Vec<views::Mount>>,
+);
 
 pub(super) struct Hydration<'a, 'plan> {
     pub worlds: &'a mut Worlds,
@@ -261,7 +270,9 @@ pub(super) fn promote_with(
         let prepared = match (scan, hydration.as_mut()) {
             (Some(scan), Some(h)) => {
                 let mut projection = scan.finish()?;
-                let output = h.query.evaluate(h.verified, h.demand, &mut projection)?;
+                let output = h
+                    .query
+                    .evaluate(h.verified, h.demand, &mut projection, h.worlds)?;
                 Some((projection, output))
             }
             _ => None,
@@ -350,6 +361,7 @@ impl<'a> Hydration<'a, '_> {
     ) -> HostResult<ProjectionScan<'a>> {
         let loaded = loaded_relations(plan, root);
         let mut projection = Projection {
+            session: columns::session_local(plan).then_some(self.query.actor.id),
             loaded,
             head: (root.positions().generation, root.positions().batch),
             ..Default::default()
@@ -362,10 +374,10 @@ impl<'a> Hydration<'a, '_> {
             self.query.policy,
             self.query.labels,
             root,
-            self.query.actor.principal,
+            self.query.actor.principal.into(),
             vec![],
         )?;
-        projection.mark_current(self.verified.hash(), self.query.policy);
+        projection.mark_current(self.verified.hash(), self.query.policy, self.query.labels);
         Ok(ProjectionScan {
             plan,
             query: self.query,
@@ -452,9 +464,10 @@ fn loaded_relations(plan: &ExecutablePlan, root: &image::Root) -> BTreeSet<Relat
 pub(super) fn rows(
     root: &image::Root,
     plan: &ExecutablePlan,
-    p: PrincipalId,
+    reader: impl Into<Reader>,
     relations: impl IntoIterator<Item = RelationId>,
 ) -> HostResult<Vec<ConfirmedRow>> {
+    let reader = reader.into();
     let mut rows = Vec::new();
     for relation in relations {
         let source = root
@@ -462,7 +475,7 @@ pub(super) fn rows(
             .ok_or("Unloaded relation")?;
         for slot in source.slots() {
             if let Some(row) = source.unindexed_row(slot)
-                && visible(plan, relation, &row, p)
+                && reader.visible(plan, relation, &row)
             {
                 rows.push(ConfirmedRow { relation, row });
             }
@@ -494,13 +507,27 @@ impl std::ops::DerefMut for Projected<'_> {
     }
 }
 
+impl Projected<'_> {
+    /// A mounted member needs its own label dictionary throughout recursion.
+    pub(super) fn into_parts(mut self) -> (World, LabelDictionary) {
+        let projection = self.projection.take().expect("live projection");
+        (projection.world, projection.dictionary)
+    }
+
+    pub(super) fn split(&mut self) -> (&mut Projection, &mut Worlds) {
+        (
+            self.projection.as_deref_mut().expect("live projection"),
+            self.cache,
+        )
+    }
+}
+
 impl Drop for Projected<'_> {
     fn drop(&mut self) {
-        self.cache.retain_projection(
-            self.plan,
-            self.key,
-            self.projection.take().expect("live projection"),
-        );
+        if let Some(projection) = self.projection.take() {
+            self.cache
+                .retain_projection(self.plan, self.key, projection);
+        }
     }
 }
 
@@ -511,6 +538,11 @@ impl Worlds {
         key: Viewer,
         mut projection: Box<Projection>,
     ) {
+        // Composed arguments and refusal flags belong to this reader and cut.
+        if !projection.world.member_unavailable.is_empty() {
+            return;
+        }
+        projection.world.instance_roles = Default::default();
         roots::Roots::detach(plan, &mut projection.world);
         self.entries.remove(&key);
         let mut rows = projection.world.rows.len();
@@ -545,6 +577,16 @@ impl Worlds {
         self.clock += 1;
         projection.last_use = self.clock;
         self.entries.insert(key, projection);
+    }
+
+    /// A binding change can replace seeded rows without a row edit.
+    pub(crate) fn invalidate_bindings(&mut self) {
+        self.windows.clear();
+        self.entries.clear();
+    }
+
+    pub(super) fn invalidate_instance(&mut self, instance: [u8; 32]) {
+        self.entries.retain(|(_, owner, _), _| *owner != instance);
     }
 
     pub(super) fn observe(&mut self, result: &EventOverlay) {
@@ -597,10 +639,10 @@ impl Worlds {
         self.touched.clear();
     }
 
-    pub(super) fn project<'a>(
+    pub(super) fn project<'a, 'r, 'store: 'r>(
         &'a mut self,
         verified: &commonfabric_core_exec::VerifiedPlan<'a>,
-        p: PrincipalId,
+        viewer: impl Into<columns::Viewer<'r, 'store>>,
         policy: &BrowserPolicy,
         labels: &LabelStore,
         root: &image::Root,
@@ -608,21 +650,39 @@ impl Worlds {
     ) -> HostResult<Projected<'a>> {
         let plan = verified.executable();
         let loaded = loaded_relations(plan, root);
-        let viewer = (plan.header.lineage, policy.instance, p.0);
-        // A failed update drops the incomplete projection.
-        let mut projection = self.entries.remove(&viewer).unwrap_or_default();
+        let viewer = viewer.into();
+        let reader = &viewer.reader;
+        let cache_key = (plan.header.lineage, policy.instance, reader.principal.0);
+        let session = if columns::session_local(plan) {
+            viewer.session()
+        } else {
+            None
+        };
+        // Discard a different connection's scoped world before consulting
+        // even its dirty keys. All sessions share the cache allowance.
+        let mut projection = self
+            .entries
+            .remove(&cache_key)
+            .filter(|entry| entry.session == session)
+            .unwrap_or_default();
         let entry = &mut *projection;
         let head = (root.positions().generation, root.positions().batch);
         let position = entry.position;
+        let mut changed_input = false;
+        // The clock and consumed-claim cursor feed clearance checks. All
+        // other authenticated inputs must still describe this exact image.
+        entry.inputs.time = policy.time;
+        entry.inputs.position.grants = policy.position.grants;
         let mut rebuild = entry.head != head
             || entry.loaded != loaded
             || entry.plan != Some(verified.hash())
             || entry.time > policy.time
-            // Resolved integrity floors capture both the clock and the facts
-            // of a session. Two sessions can share a principal and position.
-            || (!entry.world.integrity.is_empty()
-                && (entry.time != policy.time || entry.integrity_facts != policy.access.facts))
-            || position != Some(policy.position)
+            || entry.inputs != *policy
+            || entry.grants != labels.grant_revision()
+            || position.is_none_or(|p| {
+                p.grants > policy.position.grants
+                    || (p != policy.position && policy.position != labels.position())
+            })
             || entry.expiry.is_some_and(|t| t < policy.time as i64);
         if rebuild {
             entry.dirty.clear();
@@ -658,7 +718,7 @@ impl Worlds {
                 let source = root.relation(k).ok_or("Missing loaded relation")?;
                 source.slot(&id).and_then(|slot| source.row(slot))
             };
-            let current = current.filter(|row| visible(plan, k.relation, row, p));
+            let current = current.filter(|row| reader.visible(plan, k.relation, row));
             // Other rows can still refer to a disappearing target. A replaced
             // row can also be the last user of a class checked by check_local.
             // Rehydrate when a row-level update cannot retire that state.
@@ -675,23 +735,72 @@ impl Worlds {
                 rebuild = true;
             }
             if let Some(row) = current {
+                if reader.selection.directory.is_some()
+                    && policy.inputs.values().any(|f| f.relation == k.relation)
+                {
+                    // Only an in-place replacement preserves the singleton
+                    // lookup, including its uniqueness and reference targets.
+                    if !was_visible
+                        || row
+                            .expiry
+                            .is_some_and(|end| end < 0 || (end as u64) < policy.time)
+                        || !entry.world.inputs.values().any(|(key, _)| *key == row_key)
+                    {
+                        rebuild = true;
+                    }
+                    changed_input = true;
+                }
                 changed.push(confirmed_row(k.relation, row));
             }
         }
         if rebuild {
             *entry = Projection {
+                plan: Some(verified.hash()),
+                session,
                 loaded,
                 head,
                 dirty: std::mem::take(&mut entry.dirty),
                 ..Default::default()
             };
-            entry.dictionary.advance_positions(policy.position)?;
-            entry.load(plan, policy, labels, root, p, changed)?;
+        }
+        entry.dictionary.advance_positions(policy.position)?;
+        if rebuild {
+            entry.load(plan, policy, labels, root, viewer, changed)?;
         } else {
+            if !entry.world.integrity.is_empty()
+                && (entry.time != policy.time || position != Some(policy.position))
+            {
+                // Write destinations also hold a copy of each resolved floor.
+                checked(commonfabric_core_exec::cfc::resolve(
+                    plan,
+                    policy,
+                    &entry.classes,
+                    &mut entry.dictionary,
+                    &mut entry.world,
+                ))?;
+            }
+            let directory = reader
+                .selection
+                .directory
+                .as_ref()
+                .filter(|_| changed_input);
+            if let Some(directory) = directory {
+                // Binding fills missing fields and appends synthetic defaults
+                // for absent singletons. Keep only the actual replacements.
+                let count = changed.len();
+                directory.bind(plan, policy, &mut changed)?;
+                changed.truncate(count);
+            }
+            viewer.restore(plan, Some(verified.hash()), policy.instance, &mut changed)?;
             entry.register(&changed)?;
             entry.update(plan, policy, labels, changed, true)?;
+            if let Some(directory) = directory {
+                directory.apply_references(plan, &mut entry.world, &mut entry.dictionary)?;
+                crate::directory::application::inputs::attach(plan, policy, &mut entry.world)
+                    .ok_or("Invalid collection binding")?;
+            }
         }
-        entry.mark_current(verified.hash(), policy);
+        entry.mark_current(verified.hash(), policy, labels);
         if let Some(overlay) = overlay
             && collaborative::enabled(plan)
         {
@@ -701,20 +810,20 @@ impl Worlds {
         Ok(Projected {
             cache: self,
             plan,
-            key: viewer,
+            key: cache_key,
             projection: Some(projection),
         })
     }
 }
 
 impl Projection {
-    fn mark_current(&mut self, hash: PlanHash, policy: &BrowserPolicy) {
+    fn mark_current(&mut self, hash: PlanHash, policy: &BrowserPolicy, labels: &LabelStore) {
+        self.instance = policy.instance;
         self.dirty.clear();
         self.position = Some(policy.position);
         self.plan = Some(hash);
-        if !self.world.integrity.is_empty() {
-            self.integrity_facts.clone_from(&policy.access.facts);
-        }
+        self.inputs.clone_from(policy);
+        self.grants = labels.grant_revision();
         self.time = policy.time;
     }
 
@@ -736,9 +845,13 @@ impl Projection {
         policy: &BrowserPolicy,
         labels: &LabelStore,
         root: &image::Root,
-        principal: PrincipalId,
-        changed: Vec<ConfirmedRow>,
+        viewer: columns::Viewer,
+        mut changed: Vec<ConfirmedRow>,
     ) -> HostResult<()> {
+        let reader = &viewer.reader;
+        let hash = self.plan;
+        let restore = |rows: &mut [ConfirmedRow]| viewer.restore(plan, hash, policy.instance, rows);
+        restore(&mut changed)?;
         const BATCH: usize = 256;
         let inputs = policy
             .inputs
@@ -754,14 +867,20 @@ impl Projection {
             let input = inputs.contains(&relation);
             for slot in source.slots() {
                 let row = source.row_header(slot).ok_or("Missing live row")?;
-                if !visible(plan, relation, &row, principal) || self.dirty.contains(&(key, row.id))
-                {
+                if !reader.visible(plan, relation, &row) || self.dirty.contains(&(key, row.id)) {
                     continue;
                 }
                 if self.references.insert(row.id, relation).is_some() {
                     return Err("Duplicate row identity".into());
                 }
                 if input {
+                    if reader.selection.directory.is_some() {
+                        headers.push(ConfirmedRow {
+                            relation,
+                            row: source.unindexed_row(slot).ok_or("Missing input")?,
+                        });
+                        continue;
+                    }
                     headers.push(ConfirmedRow { relation, row });
                 }
                 slots.push(slot);
@@ -769,20 +888,39 @@ impl Projection {
             ranges.push((relation, source, slots));
         }
         self.register(&changed)?;
-        for r in &changed {
-            if inputs.contains(&r.relation) {
-                headers.push(ConfirmedRow {
-                    relation: r.relation,
-                    row: image::Row {
-                        id: r.row.id,
-                        labels: r.row.labels,
-                        expiry: r.row.expiry,
-                        ..Default::default()
-                    },
-                });
-            }
+        let header = |r: &ConfirmedRow| ConfirmedRow {
+            relation: r.relation,
+            row: image::Row {
+                id: r.row.id,
+                labels: r.row.labels,
+                expiry: r.row.expiry,
+                ..Default::default()
+            },
+        };
+        let singletons = changed.iter().filter(|r| inputs.contains(&r.relation));
+        if let Some(directory) = &reader.selection.directory {
+            headers.extend(singletons.cloned());
+            directory.bind(plan, policy, &mut headers)?;
+            headers.retain(|r| plan.relations[&r.relation].scope != Scope::PerSession);
+            restore(&mut headers)?;
+            // Bind the singleton keys first. Their fields can refer to rows
+            // in later batches, so decode them with the full visible index.
+            self.update(
+                plan,
+                policy,
+                labels,
+                headers.iter().map(header).collect(),
+                false,
+            )?;
+            self.update(plan, policy, labels, headers, true)?;
+            directory.apply_references(plan, &mut self.world, &mut self.dictionary)?;
+            crate::directory::application::inputs::attach(plan, policy, &mut self.world)
+                .ok_or("Invalid collection binding")?;
+        } else {
+            headers.extend(singletons.map(header));
+            restore(&mut headers)?;
+            self.update(plan, policy, labels, headers, false)?;
         }
-        self.update(plan, policy, labels, headers, false)?;
         for (relation, source, slots) in ranges {
             for chunk in slots.chunks(BATCH) {
                 let mut rows = Vec::with_capacity(chunk.len());
@@ -790,11 +928,21 @@ impl Projection {
                     let row = source.unindexed_row(slot).ok_or("Missing live row")?;
                     rows.push(ConfirmedRow { relation, row });
                 }
+                restore(&mut rows)?;
                 self.update(plan, policy, labels, rows, true)?;
             }
         }
+        let mut changed = changed;
+        if reader.selection.directory.is_some() {
+            changed.retain(|r| !inputs.contains(&r.relation));
+        }
         if !changed.is_empty() {
             self.update(plan, policy, labels, changed, true)?;
+        }
+        if viewer.session().is_some() && !plan.interface.field_scopes.is_empty() {
+            // The VM requires evidence of an authenticated override lookup
+            // even when a collection is empty or every value is the default.
+            composition::Frame::prepare(plan, &mut self.world, &mut self.dictionary)?;
         }
         Ok(())
     }
@@ -1128,6 +1276,59 @@ mod tests {
     }
 
     #[test]
+    fn only_claim_consumption_preserves_the_viewers_dictionary() -> HostResult<()> {
+        use commonfabric_core_store::labels::{ConsumedClaim, Grant};
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let image = MemoryImage::new(Default::default());
+        let mut worlds = Worlds::default();
+        let mut project = |viewer, labels: &LabelStore, policy_revision| -> HostResult<_> {
+            let mut policy = BrowserPolicy {
+                position: labels.position(),
+                ..Default::default()
+            };
+            policy.position.policy += policy_revision;
+            let projection = worlds.project(
+                &plan,
+                PrincipalId([viewer; 32]),
+                &policy,
+                labels,
+                image.sequenced(),
+                None,
+            )?;
+            Ok(projection.dictionary.public())
+        };
+        let original = project(1, &labels, 0)?;
+        assert_ne!(original, project(2, &labels, 0)?);
+        labels.write(&mut store, |tx| {
+            tx.record_consumed_claim(ConsumedClaim {
+                class: 0,
+                id: [9; 32],
+            })
+        })?;
+        assert_eq!(original, project(1, &labels, 0)?);
+        labels.write(&mut store, |tx| {
+            tx.record_grant(Grant {
+                id: [1; 32],
+                kind: "read".into(),
+                resource: [8; 32],
+                grantee: Atom::User("reader".into()),
+                deadline: None,
+            })
+        })?;
+        let granted = project(1, &labels, 0)?;
+        assert_ne!(original, granted);
+        labels.write(&mut store, |tx| tx.record_revocation([1; 32]))?;
+        let revoked = project(1, &labels, 0)?;
+        assert_ne!(granted, revoked);
+        assert_ne!(revoked, project(1, &labels, 1)?);
+        Ok(())
+    }
+
+    #[test]
     fn a_contiguous_relabel_drops_old_classes_and_a_grant_change_rebuilds() -> HostResult<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().join("db"))?;
@@ -1323,7 +1524,7 @@ mod tests {
                 &policy,
                 &labels,
                 image.sequenced(),
-                principal,
+                principal.into(),
                 vec![],
             );
             if partition != 0 {

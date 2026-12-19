@@ -2,7 +2,7 @@
 
 mod admission;
 mod worker;
-pub(crate) use worker::{Paused, Running, editors, journal};
+pub(crate) use worker::{Paused, Running, journal};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -229,18 +229,25 @@ struct Request<T> {
     size: usize,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ViewMode {
+    Live,
+    Once,
+    Replace,
+}
+
 enum Pending {
     Pattern(PatternCommand, usize),
 
     Event(Request<Box<AdmittedRequest>>),
-    View(Request<ClientMessage>),
+    View(Request<ClientMessage>, ViewMode),
 }
 
 enum Turn {
     Pattern(PatternCommand),
 
     Events(Arc<EventBatch>, Work),
-    View(Request<ClientMessage>),
+    View(Request<ClientMessage>, ViewMode),
     Closed(Vec<Arc<Session>>),
     SourceChanged(SessionId),
     ReserveIngress,
@@ -371,6 +378,16 @@ impl Queue {
         message: ClientMessage,
         size: usize,
     ) -> HostResult<()> {
+        self.request_with_mode(session, message, size, ViewMode::Live)
+    }
+
+    pub(crate) fn request_with_mode(
+        &self,
+        session: Arc<Session>,
+        message: ClientMessage,
+        size: usize,
+        mode: ViewMode,
+    ) -> HostResult<()> {
         let mut state = self.state.lock().expect("queue lock");
         if state.done
             || state.stopping
@@ -427,11 +444,14 @@ impl Queue {
             return Ok(());
         }
         state.queued_bytes += size;
-        state.pending.push_back(Pending::View(Request {
-            session,
-            message,
-            size,
-        }));
+        state.pending.push_back(Pending::View(
+            Request {
+                session,
+                message,
+                size,
+            },
+            mode,
+        ));
         self.wake.notify_one();
         Ok(())
     }
@@ -610,13 +630,10 @@ impl Queue {
     }
 
     fn take(&self, state: &mut State) -> Option<(Turn, bool)> {
-        let reserve = !state.stopping
-            && state
-                .admission
-                .as_ref()
-                .expect("active admission")
-                .events
-                .needs_ingress();
+        // A zero bound marks a block transferred to the directory. Reads
+        // can drain the queue before the next writer refreshes admission.
+        let events = &state.admission.as_ref().expect("active admission").events;
+        let reserve = !state.stopping && events.ingress_bound() != 0 && events.needs_ingress();
         let turn = match state.pending.front() {
             _ if !state.closed.is_empty() => Turn::Closed(std::mem::take(&mut state.closed)),
             Some(Pending::Event(_)) => self.next_batch(state),
@@ -627,12 +644,12 @@ impl Queue {
                 state.queued_bytes -= size;
                 Turn::Pattern(command)
             }
-            Some(Pending::View(_)) => {
-                let Some(Pending::View(request)) = state.pending.pop_front() else {
+            Some(Pending::View(..)) => {
+                let Some(Pending::View(request, mode)) = state.pending.pop_front() else {
                     unreachable!()
                 };
                 state.queued_bytes -= request.size;
-                Turn::View(request)
+                Turn::View(request, mode)
             }
             None if state.stopping => Turn::Stop,
             None if !state.refresh.is_empty() => {

@@ -70,7 +70,7 @@ fn main() {
     let instance = store.configured_instance(plan.header.lineage).unwrap();
     store.park().unwrap();
     let settings=serde_json::from_value(json!({"reviewed_actions":[{
-        "plan":hex(&output.plan_hash),"verb":plan.interface.reviewed_writers.first().unwrap().0,
+        "plan":hex(&output.plan_hash),"kind":"template","verb":plan.interface.reviewed_writers.first().unwrap().0,
         "template":hex(&template_hash(template).unwrap()),"action":"0","purpose":"add note","inputs":{"0":"text"}
     }]})).unwrap();
     let key = SigningKey::from_seed(&[99; 32]);

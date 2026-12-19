@@ -206,7 +206,7 @@ pub(super) fn resolve(
                     }
                     if rule.integrity != IntegrityExpr::None && row.fields.contains_key(&field.0) {
                         let mut floor = vec![];
-                        ui::integrity(&rule.integrity, &did(&actor.0), &mut floor)?;
+                        bindings::integrity(&rule.integrity, &did(&actor.0), &mut floor)?;
                         let evidence = store
                             .class_shape(*row.field_labels.get(&field.0).unwrap_or(&l.derived))?
                             .integrity();

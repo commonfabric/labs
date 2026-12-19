@@ -606,6 +606,7 @@ impl Live {
                         instance,
                         content_hash(&target),
                         &mut receipt,
+                        None,
                     )?;
                 }
                 return Ok(SettledState::Found(receipt));
@@ -813,7 +814,8 @@ impl Live {
                     )?);
                 }
                 let writer = if verb.id() == SpaceVerbId::Leave {
-                    self.application.writer_turn(self.core.store())?
+                    self.application
+                        .writer_turn(self.core.store(), self.engine.as_mut())?
                 } else {
                     None
                 };

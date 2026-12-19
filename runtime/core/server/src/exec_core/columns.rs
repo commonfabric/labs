@@ -1,0 +1,352 @@
+//! Resolves occurrence fields under the authenticated reader's partition.
+
+use super::*;
+use commonfabric_core_ir::identity::SiteId;
+use commonfabric_core_store::instances::{Labeled, StateKey};
+use std::sync::Mutex;
+
+type Key = ([u8; 32], [u8; 32], PlanHash, [u8; 32], FieldUse);
+pub(crate) type SessionColumns = BTreeMap<Key, Labeled>;
+type Connection = Arc<Mutex<SessionColumns>>;
+
+/// Charge keys, class IDs and decoded values across all spaces on a socket.
+const SESSION_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn fits<'a>(
+    columns: &Connection,
+    writes: impl IntoIterator<Item = &'a SessionColumns>,
+) -> bool {
+    let changes = writes.into_iter().flatten().collect::<BTreeMap<_, _>>();
+    if changes.is_empty() {
+        return true;
+    }
+    let current = columns.lock().expect("session columns");
+    let values = current
+        .iter()
+        .filter(|(key, _)| !changes.contains_key(key))
+        .map(|(_, v)| v)
+        .chain(changes.values().copied());
+    values.fold(0usize, |bytes, value| {
+        bytes.saturating_add(size_of::<Key>() + size_of::<u32>() + value.value.decoded_bytes())
+    }) <= SESSION_BYTES
+}
+
+type Connections = Vec<std::sync::Weak<Mutex<SessionColumns>>>;
+
+/// An exported call can retain values without a subscription. Keep a weak
+/// index per space so owner deletion reaches those sessions after parking.
+#[derive(Default)]
+pub(crate) struct Sessions(Mutex<BTreeMap<[u8; 32], Connections>>);
+
+impl Sessions {
+    pub(crate) fn install(&self, connection: &Connection, values: SessionColumns) {
+        let Some((key, _)) = values.first_key_value() else {
+            return;
+        };
+        let space = key.0;
+        let mut sessions = self.0.lock().expect("column sessions");
+        let entries = sessions.entry(space).or_default();
+        let handle = Arc::downgrade(connection);
+        if !entries.iter().any(|entry| entry.ptr_eq(&handle)) {
+            entries.push(handle);
+        }
+        connection.lock().expect("session columns").extend(values);
+    }
+
+    pub(crate) fn tracks(&self, space: [u8; 32]) -> bool {
+        self.0.lock().expect("column sessions").contains_key(&space)
+    }
+
+    pub(crate) fn sweep(&self) {
+        self.0
+            .lock()
+            .expect("column sessions")
+            .retain(|_, entries| {
+                entries.retain(|entry| entry.strong_count() > 0);
+                !entries.is_empty()
+            });
+    }
+
+    fn prune(&self, space: [u8; 32], remove: impl Fn(&Key) -> bool) {
+        let mut sessions = self.0.lock().expect("column sessions");
+        let Some(entries) = sessions.get_mut(&space) else {
+            return;
+        };
+        entries.retain(|entry| {
+            let Some(connection) = entry.upgrade() else {
+                return false;
+            };
+            let mut columns = connection.lock().expect("session columns");
+            columns.retain(|key, _| key.0 != space || !remove(key));
+            columns.keys().any(|key| key.0 == space)
+        });
+        if entries.is_empty() {
+            sessions.remove(&space);
+        }
+    }
+
+    pub(crate) fn remove_space(&self, space: [u8; 32]) {
+        self.prune(space, |_| true);
+    }
+
+    pub(crate) fn remove_instance(&self, space: [u8; 32], instance: [u8; 32]) {
+        self.prune(space, |key| key.1 == instance);
+    }
+
+    pub(crate) fn removed(&self, space: [u8; 32], report: &BatchReport) {
+        if !report.removed.is_empty() {
+            self.prune(space, |key| report.removed.contains(&key.3));
+        }
+    }
+}
+
+pub(crate) fn flag_key(plan: &ExecutablePlan, column: &FieldUse) -> SiteId {
+    let mut bytes = b"CF/directory/user-column/1".to_vec();
+    bytes.extend(column.relation.0.to_le_bytes());
+    bytes.extend(column.field.0.to_le_bytes());
+    SiteId(commonfabric_core_ir::bundle::content_hash(
+        &[&plan.header.lineage.0[..], &bytes].concat(),
+    ))
+}
+
+/// Only the full principal selects a durable override. A session override
+/// must never turn into an ordinary field of a shared occurrence.
+pub(crate) fn flags(
+    snapshot: &binding::Snapshot,
+    plan: &ExecutablePlan,
+    principal: &[u8; 32],
+    rows: &mut [ConfirmedRow],
+) -> binding::Result<()> {
+    for (column, scope) in &plan.interface.field_scopes {
+        if *scope != Scope::PerUser || plan.relations[&column.relation].scope != Scope::PerSpace {
+            continue;
+        }
+        let ids = rows
+            .iter()
+            .filter(|r| r.relation == column.relation)
+            .map(|r| Id::from_bytes(r.row.id))
+            .collect::<Vec<_>>();
+        let key = StateKey {
+            site: flag_key(plan, column),
+            lineage: plan.header.lineage,
+            partition: principal,
+        };
+        for chunk in ids.chunks(256) {
+            let values = snapshot.owned_state(key, chunk)?;
+            for row in rows.iter_mut().filter(|r| r.relation == column.relation) {
+                if let Some(v) = values.get(&Id::from_bytes(row.row.id)) {
+                    row.row.fields.insert(column.field.0, v.value.clone());
+                    row.row.field_labels.insert(column.field.0, v.label);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// User singletons with private floors need checked projections. Session
+/// singletons stay local so a committed edit can finalize its own draft.
+pub(super) fn private(plan: &ExecutablePlan) -> bool {
+    !plan.interface.field_scopes.is_empty()
+        || plan.relations.values().any(|r| {
+            r.scope == Scope::PerUser
+                && r.policies
+                    .existence
+                    .into_iter()
+                    .chain(r.policies.declared_floor)
+                    .chain(r.fields.values().filter_map(|f| f.floor))
+                    .any(|id| !plan.policies[&id].confidentiality.clauses.is_empty())
+        })
+}
+
+/// Cached provider arguments can carry session state from any depth.
+pub(super) fn session_local(plan: &ExecutablePlan) -> bool {
+    !plan.interface.field_scopes.is_empty()
+        || plan.relations.values().any(|r| r.scope != Scope::PerSpace)
+        || plan
+            .policies
+            .values()
+            .any(|policy| !policy.confidentiality.clauses.is_empty())
+        || plan.inputs.values().any(|input| {
+            matches!(
+                &plan.types[input.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. } | RefKind::Members { .. }
+                }
+            )
+        })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a, 'store> {
+    Store(&'a Store),
+    Overlay(&'a OverlayView<'store>),
+}
+
+impl<'a, 'store> Source<'a, 'store> {
+    pub fn overlay(self) -> Option<&'a OverlayView<'store>> {
+        match self {
+            Self::Overlay(view) => Some(view),
+            Self::Store(_) => None,
+        }
+    }
+}
+
+pub(super) struct Viewer<'a, 'store> {
+    pub reader: Reader,
+    access: Option<(&'a BrowserBindings, SessionId, Source<'a, 'store>)>,
+}
+
+impl From<PrincipalId> for Viewer<'_, '_> {
+    fn from(principal: PrincipalId) -> Self {
+        Self {
+            reader: principal.into(),
+            access: None,
+        }
+    }
+}
+
+impl BrowserBindings {
+    pub(super) fn viewer<'a, 'store>(
+        &'a self,
+        actor: ActingSession,
+        instance: [u8; 32],
+        source: Source<'a, 'store>,
+    ) -> Viewer<'a, 'store> {
+        Viewer {
+            reader: self.reader(actor.principal, instance),
+            access: Some((self, actor.id, source)),
+        }
+    }
+}
+
+impl Viewer<'_, '_> {
+    pub fn session(&self) -> Option<SessionId> {
+        self.access.map(|(_, id, _)| id)
+    }
+
+    /// Restore labels and values together before the normal row decoder
+    /// resolves references and admits classes into the projection.
+    pub fn restore(
+        &self,
+        plan: &ExecutablePlan,
+        hash: Option<PlanHash>,
+        instance: [u8; 32],
+        rows: &mut [ConfirmedRow],
+    ) -> HostResult<()> {
+        if plan.interface.field_scopes.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let hash = hash.ok_or("Missing occurrence plan")?;
+        let (host, id, source) = self.access.ok_or("Missing occurrence reader")?;
+        let principal = &self.reader.principal.0;
+        match source {
+            Source::Store(store) => store.read_accounted(|s| flags(s, plan, principal, rows))?,
+            Source::Overlay(view) => flags(view.durable_snapshot(), plan, principal, rows)?,
+        }
+        let columns = host
+            .directory_links
+            .get(&id)
+            .and_then(|peer| peer.columns());
+        let session = columns.as_ref().map(|c| c.lock().expect("session columns"));
+        let staged = host.columns.0.lock().expect("pending columns");
+        for (field, scope) in &plan.interface.field_scopes {
+            let site = flag_key(plan, field);
+            for r in rows.iter_mut().filter(|r| r.relation == field.relation) {
+                let key = (host.roots.space, instance, hash, r.row.id, field.clone());
+                let value = match scope {
+                    Scope::PerUser => source.overlay().and_then(|view| {
+                        view.owned_writes()
+                            .filter(|w| {
+                                w.lineage == plan.header.lineage
+                                    && w.site == site
+                                    && w.owner.as_bytes() == &r.row.id
+                            })
+                            .last()
+                            .map(|w| &w.value)
+                    }),
+                    Scope::PerSession => source
+                        .overlay()
+                        .and_then(|view| {
+                            staged
+                                .iter()
+                                .rev()
+                                .find_map(|(&(session, ingress), changes)| {
+                                    if session == id && view.applied(ingress) {
+                                        changes.get(&key)
+                                    } else {
+                                        None
+                                    }
+                                })
+                        })
+                        .or_else(|| session.as_ref()?.get(&key)),
+                    Scope::PerSpace => None,
+                };
+                if let Some(v) = value {
+                    r.row.fields.insert(field.field.0, v.value.clone());
+                    r.row.field_labels.insert(field.field.0, v.label);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A declined gesture or discarded WAL suffix leaves session fields untouched.
+#[derive(Default)]
+pub(super) struct Pending(Mutex<BTreeMap<(SessionId, u64), SessionColumns>>);
+
+impl Pending {
+    pub fn clear(&mut self) {
+        self.0.get_mut().expect("pending columns").clear();
+    }
+
+    pub fn stage(&self, actor: SessionId, ingress: u64, key: Key, value: Labeled) {
+        self.0
+            .lock()
+            .expect("pending columns")
+            .entry((actor, ingress))
+            .or_default()
+            .insert(key, value);
+    }
+
+    pub fn fits(
+        &self,
+        actor: SessionId,
+        view: &OverlayView<'_>,
+        peers: &BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
+    ) -> bool {
+        let staged = self.0.lock().expect("pending columns");
+        if !staged.contains_key(&(actor, view.ingress())) {
+            return true;
+        }
+        let Some(columns) = peers.get(&actor).and_then(|peer| peer.columns()) else {
+            return false;
+        };
+        fits(
+            &columns,
+            staged.iter().filter_map(|(&(id, ingress), writes)| {
+                (id == actor && (ingress == view.ingress() || view.applied(ingress)))
+                    .then_some(writes)
+            }),
+        )
+    }
+
+    pub fn release(
+        &mut self,
+        sessions: &Sessions,
+        peers: &BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
+        report: &BatchReport,
+    ) {
+        for ((id, ingress), values) in std::mem::take(self.0.get_mut().expect("pending columns")) {
+            if report
+                .outcomes
+                .iter()
+                .any(|(i, decision)| *i == ingress && decision.applied())
+                && let Some(columns) = peers.get(&id).and_then(|peer| peer.columns())
+            {
+                sessions.install(&columns, values);
+            }
+        }
+    }
+}

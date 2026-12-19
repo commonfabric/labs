@@ -164,10 +164,6 @@ impl<S: Recipient> Relay<S> {
         }
     }
 
-    pub(crate) fn joined(&self, id: S::Key, editor: Editor) -> bool {
-        self.streams.get(&(id, editor)).is_some_and(|s| s.joined)
-    }
-
     /// Rechecks every member before assembling any sibling list so that
     /// an expired sender cannot appear in another session's next delivery.
     pub(crate) fn refresh_with(

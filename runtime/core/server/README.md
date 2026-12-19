@@ -160,7 +160,12 @@ simultaneous background deliveries. The default is available parallelism clamped
 to 8–32. Values from 1 through 128 allow tuning for memory limits or storage
 waits. The lookup queue holds four requests per worker with a minimum of 32. The
 directory starts the same number of additional engine workers at initialization.
-Each space keeps its projection state on one of those threads.
+Each space keeps its cached worlds on one of those threads. For a batch with
+multiple recipients and server projections, the engine can share the work with a
+process-wide pool of up to eight threads. Each additional worker uses a private
+world and a read-only connection while the engine holds the space turn. The
+engine collects the checked deliveries in session order before releasing the
+batch. Spaces without separate readers run on the engine thread.
 
 Set `CF_WORK_LOG` to a file path to record the store work of each request to a
 space. The server appends one JSON line for each request: its kind (`subscribe`,
@@ -170,16 +175,23 @@ engine worker, excluding waits for the turn and the lookup queue), the
 `rows_read`, `rows_decoded` and `pages_read` that the store binding counted on
 the space's projection reader while the request was served, and under `writer`
 the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
-`transactions` it counted on the space's writer connection. A line holds no
-content of the space. The setting has no field in the configuration file and is
-read once at startup.
+`transactions` it counted on the space's writer connection and auxiliary
+projection readers. A line holds no content of the space. The setting has no
+field in the configuration file and is read once at startup.
 
-Set `CF_CHECK_LOADS` to any value to check that the directory application loads
-every relation its view reads and event handlers depend on. The server runs each
-read and handler a second time against all relations of the instance and panics
-if rows, labels, positions, dependencies, or bounds differ. The separate engine
-projection path is outside this check. Use the setting for tests and diagnosis.
-It has no field in the configuration file and is read once at startup.
+The space engine keeps a checked image for each subscription. Row exports use
+the declared output columns even on a browser connection. Indexed windows can
+read a bounded page from SQLite without promoting the collection into the
+resident image. Public pages can be shared at the same generation and batch.
+Each recipient still passes its own authority and release checks.
+
+Set `CF_CHECK_LOADS` to any value to compare narrowed reads and handler inputs
+with a full load of the instance. The server panics if the two evaluations
+disagree on rows, labels, positions, dependencies, or bounds. The comparison
+deliberately scans relations and disables page reuse. Leave it unset when
+measuring indexed read costs. It does not apply to projections over already
+resident inputs. The server reads the setting once at startup. It has no field
+in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact

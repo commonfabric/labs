@@ -356,7 +356,7 @@ async fn receive(socket: &mut Socket) -> ServerMessage {
         .await
         .unwrap()
         .unwrap();
-    ServerMessage::decode(&socket.session.next_write(Some(wake)).unwrap()).unwrap()
+    ServerMessage::decode(&socket.session.next_write(Some(wake)).unwrap().bytes).unwrap()
 }
 async fn frame(socket: &mut Socket) -> FrameMessage {
     let ServerMessage::Frame(frame) = receive(socket).await else {
