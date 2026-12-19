@@ -578,6 +578,38 @@ fn durable_effect_requests_reject_null_nested_in_records() {
 }
 
 #[test]
+fn collection_keys_require_scalars_through_optionals_and_unions() {
+    let mut plan = fixture();
+    let leaf = TypeId(plan.types.len() as u32);
+    let union = TypeId(leaf.0 + 1);
+    let key = TypeId(leaf.0 + 2);
+    plan.types.extend([
+        TypeDef::String,
+        TypeDef::Union {
+            cases: [(0, leaf), (1, NUMBER)].into(),
+        },
+        TypeDef::Optional { value: union },
+    ]);
+    for collection in [
+        TypeDef::Set { element: key },
+        TypeDef::Map { key, value: INT },
+    ] {
+        plan.types.push(collection);
+        for compound in [
+            TypeDef::Array { element: INT },
+            TypeDef::Record {
+                fields: [(0, field(INT))].into(),
+            },
+        ] {
+            mutation(&plan, OperandType, |changed| {
+                changed.types[leaf.0 as usize] = compound;
+            });
+        }
+        plan.types.pop();
+    }
+}
+
+#[test]
 fn durable_schemas_reject_nested_local_collections() {
     let mut plan = fixture();
     let leaf = TypeId(plan.types.len() as u32);

@@ -1524,6 +1524,48 @@ fn unwrap_present(v: Value) -> Value {
 }
 
 #[test]
+fn membership_and_lookup_observe_the_probe_label_even_for_equal_zeros() {
+    let mut app = Survey::source(
+        r#"
+        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { found: Default<boolean, false> };
+        type Probe = { key: number };
+        const contains = handler<Probe, State>((e, s) => {
+            const seen = new Set([0]);
+            s.found = seen.has(e.key);
+        });
+        const lookup = handler<Probe, State>((e, s) => {
+            const entries = new Map<number, boolean>();
+            entries.set(0, true);
+            s.found = entries.get(e.key) ?? false;
+        });
+        export default pattern((s: PatternState<State>) => ({
+            contains: contains(s), lookup: lookup(s), found: s.found
+        }));
+        "#,
+    );
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Label::default()
+        })
+        .unwrap();
+    for handler in ["contains", "lookup"] {
+        let probe = Datum::new(number(-0.0), private.clone());
+        let event = Value::Record([(0, probe)].into());
+        assert!(matches!(
+            app.invoke(handler, event, app.labels.public()),
+            Err(RunFault::WriteRefused(_))
+        ));
+        app.send(handler, vec![number(1.0)]);
+        assert_eq!(app.output("found"), Value::Bool(false));
+        app.send(handler, vec![number(-0.0)]);
+        assert_eq!(app.output("found"), Value::Bool(true));
+    }
+}
+
+#[test]
 fn sender_event_fields_reach_the_handler_unchanged() {
     let mut app = Survey::source(
         r#"
