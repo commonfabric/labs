@@ -35,10 +35,11 @@ Checks on this revision do not cover follow-up patches.
 - [ ] Complete review on #10529. The checkpoint has 115 unresolved threads
       (113 Cubic, two Codex), including 52 on outdated lines. Verify each
       against the final tree and record the disposition on GitHub. Require
-      zero unresolved threads. In particular, keep private-to-shared writes
-      refused until the [chat extension requirements](../../base/pattern-language/survey/chat-extensions/NEEDS.md)
-      for Quote, Note and OfferHelp have an approved release path or an
-      explicit decision to defer.
+      zero unresolved threads.
+- [ ] Verify [chat extension publication](../../base/pattern-language/survey/chat-extensions/NEEDS.md#session-drafts-and-publication)
+      through the signed server. Session-local drafts use the space policy
+      unless derived from reader-protected inputs. Check Note editor delivery
+      and atomic reaction publication with a captured verb (CORE-102).
 - [ ] Check cold startup separately from warm sends. Record first WASM
       delivery and first interactive screen for Lunch Poll and Topics.
       A single sample cannot establish CLIENT-61's proposed 150 ms p95.
@@ -109,8 +110,11 @@ fixtures and agreement across Rust, the browser and the authoring tools.
 
 1. [ ] Distinguish instants, calendar days and both duration units
        (LANG-100). Check decoding and define how to migrate unitless numbers.
-2. [ ] Resolve LANG-96 against the decision in topic 4337. Specify whether
-       `null` is storable and how missing fields differ from empty values.
+2. [ ] Implement [DATA-7](../specs/compiled-row-runtime/05-data-model.md#values-and-absence)
+       and LANG-96. Store `null` as a present value. Preserve absent fields
+       on upgrade. Check optional and nullable declarations independently
+       through compilation, the wire, SQLite, identity keys and replay.
+       Include the lazy fallback in the plain evaluator and compiled tests.
 3. [ ] Specify extensible value encoding and content identity, including
        policy digests (PLAN-56, STORE-76). Share vectors. Preserve the exact
        bytes and addresses used by retained plans and blobs, including
@@ -126,6 +130,13 @@ fixtures and agreement across Rust, the browser and the authoring tools.
        `once<Result>` across patterns (CORE-102, LANG-136).
 
 ### Security, parity and performance
+
+- [ ] Specify explicit declassification through a trusted action with
+      self-certification initially. Bind the reviewed value, source version,
+      issuer, session and destination audience to one gesture. Refuse replay
+      or a changed value or audience. Require the CFC specification and
+      proof before implementation. Gesture endorsement alone grants no
+      release of personal data. LABEL-94 covers pattern references.
 
 - [ ] Finish [#10614](https://github.com/commonfabric/labs/pull/10614)
       and topic 4583. Audit component events outside the reviewed list,

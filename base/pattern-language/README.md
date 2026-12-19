@@ -12,13 +12,15 @@ For plain evaluation, import the dialog handlers, tool schemas and transcript
 types from `@commonfabric/pattern-language/dialog`. These helpers run in the
 host and are outside the compiler's authoring language.
 
-The authoring declarations use `undefined` as the empty stored value. They
-reject nullable data types where TypeScript can see them, including in rows,
-inputs, outputs, event payloads, and query parameters. `null` remains a distinct
-JavaScript value inside functions and in decoded external data. Map it to
-`undefined` or another permitted value before passing it into stored state.
-Creation inputs may omit fields whose types include `undefined` or declare a
-`Default<T, Value>`.
+The
+[presence and nullability requirements](../../docs/specs/compiled-row-runtime/05-data-model.md#values-and-absence)
+await compiler, codec and store support. The authoring declarations use
+`undefined` as the empty stored value. They reject nullable data types where
+TypeScript can see them, including in rows, inputs, outputs, event payloads, and
+query parameters. `null` remains a distinct JavaScript value inside functions
+and in decoded external data. Map it to `undefined` or another permitted value
+before passing it into stored state. Creation inputs may omit fields whose types
+include `undefined` or declare a `Default<T, Value>`.
 
 To preserve the type of a pattern's outputs for composition, use
 `pattern<Input, Output>(body)` or let TypeScript infer both parameters from an

@@ -160,14 +160,14 @@ struct Packed<'a> {
   types and offsets. A row names its layout, so a decoder finds a field by
   its identifier through the layout and walks no schema. A change that adds
   a field adds a layout and rewrites no row.
-- **STORE-81.** A field that holds no value is SQL `NULL` in a column of
-  its own and a cleared presence bit in the packed column, at every depth
-  of a nested record. Nothing else is stored as `NULL` in a field's
-  column, so `NULL` there always means no value. A key-encoded column of a
-  field a view orders on is never `NULL`: a row with no value has the
-  key's leading mark (CORE-91), so the index holds it and a window reads
-  it last. An opaque value is stored as its bytes, whatever `null` it
-  holds inside.
+- **STORE-81.** SQL `NULL` in a field column and a cleared presence bit
+  in a packed record mean absence. A present `null` uses a non-NULL
+  encoding with a distinct value tag and a set presence bit in a packed
+  record. Apply this rule at every nesting depth. Key columns preserve
+  the distinction even for a missing field (CORE-91). A reader uses
+  the row's layout version when interpreting presence. An upgrade
+  preserves missing fields as absent and never reinterprets their
+  encodings as present nulls. An opaque value retains its bytes.
 - **STORE-78.** A row is not limited to scalar fields. A nested record
   that is one field (DATA-68) is stored as one value in the packed column,
   and so is a tagged union and an array of values. A nested field with an

@@ -682,14 +682,13 @@ then evaluated as something else.
   `toSorted` places `undefined` whatever its comparator. An index key
   therefore holds a leading mark that puts the rows with no value in a
   range of their own, which a window reads last in either direction.
-  `null` has no place in an order: an order key, a grouping value, an
-  index key, and a distinct value are stored types and never hold it
-  (LANG-96), and ordering by an expression whose type includes `null` is a
-  compile error.
-- **CORE-105.** A value in the function representation has one of two
-  empty tags, `undefined` or `null`, and they are different values with
-  different canonical encodings. A field of a row has no tag for `null`:
-  its layout holds a value or a mark that it has none.
+  A nullable expression needs an explicit order key. Narrow it first
+  or map `null` to an orderable value. Grouping and distinct keys can
+  carry `null` directly and distinguish it from absence (DATA-7).
+- **CORE-105.** The function representation distinguishes absence, a
+  present `null` and a call that returns no payload (`Unit`). Only
+  `null` can occupy a field as an empty value. A decoder preserves
+  presence separately from the value tag, including in nested records.
 
 **Data that changes.** Calendar and time zone operations, where the
 language has them, read a snapshot of the time zone database whose hash is
