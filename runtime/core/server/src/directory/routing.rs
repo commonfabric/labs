@@ -2762,10 +2762,24 @@ impl Shared {
                     .ok()
                     .and_then(|instance| live.instance_plan(peer, instance, None))
                     .is_none_or(|installed| {
-                        matches!(
-                            live.application.delivery_kind(&installed, m),
-                            crate::exec_core::window::DeliveryKind::Session
-                        )
+                        use crate::exec_core::{install, window::DeliveryKind};
+                        let lineage = installed.plan.header.lineage;
+                        install::primary(&live.core, lineage, installed.hash)
+                            && match live.application.delivery_kind(&installed, m) {
+                                DeliveryKind::Session => true,
+                                // A configured root gets its member inputs and
+                                // editor state from the installed descriptor.
+                                DeliveryKind::Directory => {
+                                    install::configured(live.core.store(), lineage).is_ok_and(
+                                        |owner| {
+                                            owner.is_some_and(|row| {
+                                                row.id.as_bytes().as_slice() == m.instance
+                                            })
+                                        },
+                                    )
+                                }
+                                DeliveryKind::Indexed | DeliveryKind::Rows => false,
+                            }
                     }),
                 ClientMessage::Window(m) => peer.engine && queued(m.sub_id),
                 ClientMessage::Unsubscribe(m) => peer.engine && queued(m.sub_id),
@@ -2858,6 +2872,11 @@ impl Shared {
                         .engine
                         .as_ref()
                         .is_some_and(|engine| engine.delivered(peer, *plan_hash))
+                    && !super::plan_files::current_delivery(
+                        live,
+                        peer,
+                        commonfabric_core_ir::plan::PlanHash(*plan_hash),
+                    )
                 {
                     peer.refuse(&request);
                     return Ok(());
@@ -2901,9 +2920,6 @@ impl Shared {
             }
             Request::Source(m) if access.is_owner() => {
                 let (reply, changed) = live.source_request(peer, m, &extensions, compiled.save)?;
-                if changed && branch.is_none() && live.engine.is_some() {
-                    live.retire_engine()?;
-                }
                 if let Some(bytes) = reply {
                     peer.send(bytes);
                 } else {
@@ -5090,6 +5106,205 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
     #[test]
     fn a_mounted_roster_keeps_the_editor_stream_and_presence_grant() -> HostResult<()> {
         check_editor_stream(MOUNTED_EDITOR)
+    }
+
+    #[test]
+    fn confidential_instantiated_note_keeps_editor_stream_and_edits() -> HostResult<()> {
+        check_editor_stream(CONFIDENTIAL_EDITOR)
+    }
+
+    #[test]
+    fn confidential_editor_with_protected_highlights_keeps_editor_stream_and_edits()
+    -> HostResult<()> {
+        check_editor_stream(CONFIDENTIAL_HIGHLIGHTS_EDITOR)
+    }
+
+    #[test]
+    fn mixed_member_view_and_editor_keeps_editor_stream_and_edits() -> HostResult<()> {
+        check_editor_stream(MIXED_MEMBER_EDITOR)
+    }
+
+    const CONFIDENTIAL_EDITOR: &str = r#"
+import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type Text} from "@commonfabric/pattern-language";
+type SecretText = Confidential<Default<Text,"">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+interface NoteState { body: SecretText; title: Default<string,""> }
+const rename = handler<void,NoteState>((_,s)=>{s.title="Named";});
+export const ConfidentialNote = pattern((s: PatternState<NoteState>) => ({
+    title: s.title, rename: rename(s), [UI]: <div><cf-code-editor $value={s.body} /></div>
+}));
+"#;
+
+    const CONFIDENTIAL_HIGHLIGHTS_EDITOR: &str = r#"
+import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type Text,type TextRange} from "@commonfabric/pattern-language";
+type Secret<T> = Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+interface NoteState { body: Secret<Default<Text,"">>; comments: Secret<Default<{ range: TextRange }[],[]>>; title: Default<string,""> }
+const rename = handler<void,NoteState>((_,s)=>{s.title="Named";});
+export const HighlightedNote = pattern((s: PatternState<NoteState>) => ({
+    title: s.title,
+    rename: rename(s),
+    [UI]: <div><cf-code-editor $value={s.body} highlights={s.comments.map((row) => ({ range: row.range, active: true }))} /></div>
+}));
+"#;
+
+    const MIXED_MEMBER_EDITOR: &str = r#"
+import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type InstanceRef,type PatternState,type Text} from "@commonfabric/pattern-language";
+type SecretText = Confidential<Default<Text,"">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+interface Child { title: string; }
+interface MixedState { body: SecretText; title: Default<string,"">; items: Default<{ item: InstanceRef<Child> }[], []> }
+const rename = handler<void,MixedState>((_,s)=>{s.title="Named";});
+export const MixedNote = pattern((s: PatternState<MixedState>) => ({
+    title: s.title,
+    rename: rename(s),
+    [UI]: <section><cf-code-editor $value={s.body} />{s.items.map((row) => <div>{row.item}</div>)}</section>
+}));
+"#;
+
+    const DIRECTORY_MEMBER_VIEW: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+interface Child { title: string; }
+interface HostState { title: Default<string,"">; items: Default<{ item: InstanceRef<Child> }[], []> }
+const rename = handler<void,HostState>((_,s)=>{s.title="Named";});
+export const Host = pattern((s: PatternState<HostState>) => ({
+    title: s.title,
+    rename: rename(s),
+    [UI]: <section>{s.items.map((row) => <div>{row.item}</div>)}</section>
+}));
+"#;
+
+    #[test]
+    fn directory_delivered_member_view_grants_fetch_source_while_subscribed() -> HostResult<()> {
+        use commonfabric_core_abi::source::{SourceMessage, SourceResult};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_owner, owner, _) = connect(&host);
+        let (_lease, mut reader, mut output) = connect_as(&host, AuthorityCase::Direct, 4);
+        Arc::get_mut(&mut reader).unwrap().engine = true;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        grant_role(live, &owner, 2, &reader, Role::Reader)?;
+        let (instance, _, _, hash) = install_setter(live, &owner, DIRECTORY_MEMBER_VIEW)?;
+        let plan = live.instance_plan(&reader, instance, None).unwrap();
+        let view = crate::http::root_view(&plan.plan).unwrap().0;
+        let fetch = |turn: &mut Turn,
+                     output: &mut DeliveryQueue,
+                     request_id: u32|
+         -> HostResult<SourceResult> {
+            shared.serve(
+                &mut turn.slot,
+                &reader,
+                Request::Source(SourceMessage::FetchSource {
+                    request_id,
+                    space: id.to_vec(),
+                    plan_hash: hash,
+                }),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &mut false,
+            )?;
+            let packet = output.try_recv()?;
+            let reply = SourceMessage::decode(&packet.0).ok_or("Expected source reply")?;
+            let SourceMessage::SourceReply { result, .. } = reply else {
+                panic!("unexpected source message: {reply:?}");
+            };
+            Ok(result)
+        };
+        assert!(matches!(
+            fetch(&mut turn, &mut output, 1)?,
+            SourceResult::Refused
+        ));
+        subscribe_preview(shared, &mut turn, &reader, &mut output, instance, view, 1)?;
+        assert!(matches!(
+            fetch(&mut turn, &mut output, 2)?,
+            SourceResult::Found { .. }
+        ));
+        shared.serve(
+            &mut turn.slot,
+            &reader,
+            Request::View(
+                ClientMessage::Unsubscribe(crate::protocol::UnsubscribeMessage { sub_id: 1 }),
+                Default::default(),
+            ),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            &mut false,
+        )?;
+        assert!(matches!(
+            fetch(&mut turn, &mut output, 3)?,
+            SourceResult::Refused
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn directory_delivered_member_view_supports_one_shot_reads() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut peer, mut output) = connect(&host);
+        Arc::get_mut(&mut peer).unwrap().engine = true;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, ..) = install_setter(live, &peer, DIRECTORY_MEMBER_VIEW)?;
+        let plan = live.instance_plan(&peer, instance, None).unwrap();
+        let view = crate::http::root_view(&plan.plan).unwrap().0;
+        let once_request = |request_id| SubscribeMessage {
+            sub_id: 1,
+            request_id,
+            space: id.to_vec(),
+            instance: instance.to_vec(),
+            view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: true,
+        };
+        for request_id in [1, 2] {
+            shared.serve(
+                &mut turn.slot,
+                &peer,
+                Request::View(
+                    ClientMessage::Subscribe(once_request(request_id)),
+                    crate::protocol::ReadOptions {
+                        once: true,
+                        ..Default::default()
+                    },
+                ),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &mut false,
+            )?;
+            let packet = output.try_recv()?;
+            let message = ServerMessage::decode(&packet.0)?;
+            assert!(matches!(message, ServerMessage::First(f) if f.sub_id == 1));
+            assert!(peer.subs.lock().unwrap().is_empty());
+        }
+        Ok(())
     }
 
     const MOUNTED_EDITOR: &str = r#"

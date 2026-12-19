@@ -53,7 +53,7 @@ impl Shared {
 /// Directory-rendered UI subscriptions can mount dynamic providers. Ask
 /// for the current release with an empty plan cache so a client-supplied
 /// held hash can neither grant nor suppress access (LABEL-96).
-fn current_delivery(live: &Live, peer: &Peer, hash: PlanHash) -> bool {
+pub(super) fn current_delivery(live: &Live, peer: &Peer, hash: PlanHash) -> bool {
     let Some(watcher) = live.subscribers.get(&peer.id) else {
         return false;
     };

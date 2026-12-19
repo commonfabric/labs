@@ -487,6 +487,7 @@ pub(crate) fn view_image(
 pub(crate) enum DeliveryKind {
     Rows,
     Indexed,
+    Directory,
     Session,
 }
 
@@ -521,7 +522,23 @@ impl DeliveryKind {
             )
             && named.window_relations().next().is_some()
         {
-            Self::Indexed
+            return Self::Indexed;
+        }
+        // Member views without collaborative editors resolve dynamic UI
+        // provider bindings in a live directory window, including providers
+        // created after the queue installed its plans. Roots with collaborative
+        // editors stay on the queue session so editor streams stay attached
+        // while member views resolve through `mounts::Windows`.
+        let member_view = plan.interface.requires.values().any(|contract| {
+            contract
+                .queries
+                .values()
+                .any(|query| query.name.current.index_key() == b"[UI]")
+        }) && plan.templates.values().any(|template| {
+            !commonfabric_core_exec::client::projected::sites(&template.root).is_empty()
+        });
+        if member_view && plan.interface.text_editors.is_empty() {
+            Self::Directory
         } else {
             Self::Session
         }

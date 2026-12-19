@@ -332,6 +332,18 @@ pub(crate) fn bindings(store: &Store, plan: &ExecutablePlan) -> HostResult<Boots
     Ok(seed)
 }
 
+/// A queue installs one schema per lineage. Additional declarations
+/// keep their own bindings in live directory windows.
+pub(crate) fn primary(
+    space: &commonfabric_core_exec::space_instance::SpaceInstance,
+    lineage: LineageId,
+    hash: PlanHash,
+) -> bool {
+    space
+        .running(lineage)
+        .is_none_or(|head| head.plan_hash == hash)
+}
+
 impl BrowserBindings {
     pub(super) fn directory_states(
         &mut self,
@@ -349,7 +361,9 @@ impl BrowserBindings {
                 continue;
             };
             let lineage = instance.lineage;
-            if configured(store, lineage)?.is_some_and(|row| row.id == instance.id) {
+            if !primary(space, lineage, instance.plan)
+                || configured(store, lineage)?.is_some_and(|row| row.id == instance.id)
+            {
                 continue;
             }
             let plan = self

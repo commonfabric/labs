@@ -228,7 +228,11 @@ async function browserBuild(dir: string) {
   return await Promise.all([
     read("commonfabric_core_wasm.wasm"),
     read("worker.js"),
-    read("main.js"),
+    read("prefilled.js").catch((error) => {
+      // Fixtures can supply a single custom page for both launch modes.
+      if (error instanceof Deno.errors.NotFound) return read("main.js");
+      throw error;
+    }),
     read("map.js").catch((error) => {
       if (error instanceof Deno.errors.NotFound) return undefined;
       throw error;

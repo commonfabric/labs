@@ -277,6 +277,11 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     let dir = temp.path();
     fs::create_dir(dir.join("public")).unwrap();
     let plan = origin(readers);
+    // Both issuers need a local home so the directory can check revocations.
+    // Issuer 4 has no grant on the harness space and must still be refused there.
+    for issuer in [1, 4] {
+        installed::create(dir, issuer, &key(issuer), &plan);
+    }
     let (root, instance) = install(dir, &plan);
     let stamp = IntegrityAtom::PolicyCertified {
         policy_id: "harness".into(),

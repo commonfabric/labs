@@ -69,6 +69,8 @@ fn reconnect_after_last_unsubscribe_still_binds_the_same_principal() {
     first.sequence = 2;
     first.subscription.id = 2;
     first.session.id = vec![2];
+    assert!(core.first(first.clone()).is_err());
+    core.reconnect();
     let mut foreign = first.clone();
     foreign.session.principal = "another reader".into();
     assert!(core.first(foreign).is_err());

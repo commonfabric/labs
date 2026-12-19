@@ -919,7 +919,18 @@ async fn survey(survey: Survey) {
             .find(|(_, o)| o.name.current == commonfabric_core_ir::plan::Text::from("options"))
             .unwrap();
         let (_, first) = connect_view(addr, 7, hash, 1, false, options.0).await;
-        assert_plan(&first, &compiled);
+        // The named output ships its checked row binding. The UI below
+        // ships the executable that renders the same installation.
+        let binding = commonfabric_core_protocol::describe::row_binding(
+            &first.dictionaries.identifiers,
+            [first.sub_id].into_iter(),
+            first.sub_id,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(binding.plan_hash, hash);
+        assert_eq!(binding.view, options.0);
+        assert_eq!(first.dictionaries.plans, 0u32.to_le_bytes());
     }
     let (mut viewer, first) = connect_view(addr, 7, hash, 1, false, ui).await;
     assert_plan(&first, &compiled);
@@ -2247,6 +2258,7 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
         relation: fixture::REL,
     };
     let indexes = store.indexes(relation).unwrap();
+    let instance = store.configured_instance(plan.header.lineage).unwrap();
     let mut labels = LabelStore::open(&store).unwrap();
     labels
         .write(&mut store, |tx| {
@@ -2259,7 +2271,7 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
                 relation,
                 &Row {
                     id: [9; 32],
-                    owner: principal(1).0,
+                    owner: *instance.as_bytes(),
                     partition: 0,
                     issuer: None,
                     expiry: None,

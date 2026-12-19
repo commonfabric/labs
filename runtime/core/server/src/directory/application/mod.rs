@@ -131,6 +131,15 @@ impl Worker {
         self.pages.get_mut().page.lock().expect("index page").take();
         self.changed = None;
     }
+    pub(super) fn directory_mount(
+        &self,
+        peer: &super::Peer,
+        instance: [u8; 32],
+        hash: PlanHash,
+    ) -> bool {
+        self.mounts.borrow().get(peer, 0, instance, hash).is_some()
+    }
+
     pub(super) fn delivery_kind(
         &self,
         installed: &InstancePlan,
@@ -2152,7 +2161,7 @@ async fn queued_writers_cannot_starve_ingress_replenishment() -> HostResult<()> 
     Ok(())
 }
 
-fn admission_config() -> AdmissionConfig {
+pub(crate) fn admission_config() -> AdmissionConfig {
     #[cfg(feature = "measure")]
     if let Some(&block_size) = super::measurement::INGRESS_BLOCK.get() {
         return AdmissionConfig {

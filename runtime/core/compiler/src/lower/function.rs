@@ -1,6 +1,7 @@
 //! Typed value slots are local to a block. Branches receive explicit
 //! arguments and calls receive captured values before authored arguments.
 use super::*;
+use crate::limits::Budget;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use std::{cell::Cell, rc::Rc};
 
@@ -37,9 +38,25 @@ pub(super) enum Projection {
 #[derive(Clone, Default)]
 struct Allocation {
     contents: Map<Projection, Allocations>,
-    writes: Trace,
+    // A fork shares the write history until a nonempty trace arrives.
+    writes: Rc<Trace>,
     // A write of a constant can have an empty trace.
     last_write: usize,
+}
+
+impl Allocation {
+    fn merge_writes(&mut self, trace: &Trace, file: &str, budget: &mut Budget) -> Result<bool> {
+        if trace.is_empty() {
+            return Ok(false);
+        }
+        let before = self.writes.len();
+        if Rc::strong_count(&self.writes) > 1 {
+            budget.charge(file, flow::TRACE_ENTRY_WORK * before)?;
+        }
+        budget.charge(file, flow::TRACE_ENTRY_WORK * trace.len())?;
+        Rc::make_mut(&mut self.writes).extend(trace.iter().cloned());
+        Ok(before != self.writes.len())
+    }
 }
 
 #[derive(Clone)]
@@ -51,6 +68,23 @@ pub(super) struct Value {
 }
 
 impl Value {
+    /// Each influence reference and allocation ID costs one 64-bit entry
+    /// on every target, including when copying a shared value for a write.
+    pub(super) fn fact_work(&self) -> usize {
+        flow::TRACE_ENTRY_WORK * (self.trace.len() + self.allocations.ids.len())
+    }
+
+    pub(super) fn make_mut<'a>(
+        value: &'a mut Rc<Self>,
+        file: &str,
+        budget: &mut Budget,
+    ) -> Result<&'a mut Self> {
+        if Rc::strong_count(value) > 1 {
+            budget.charge(file, value.fact_work())?;
+        }
+        Ok(Rc::make_mut(value))
+    }
+
     pub(super) fn merge(&mut self, other: &Self) -> bool {
         let before = self.trace.len();
         self.trace.extend(other.trace.iter().cloned());
@@ -73,13 +107,24 @@ pub(super) enum Binding {
     ContextField(String),
     Event,
     EventField(String),
-    Local(Value),
+    // A fork shares unchanged values with its parent. Pointer equality
+    // lets a join skip their trace and allocation sets entirely.
+    Local(Rc<Value>),
     // The slot has a write history independent of the value it holds.
-    Mutable(LocalId, Value, usize),
+    Mutable(LocalId, Rc<Value>, usize),
     EventPath(String, Vec<String>),
     Verb(HandlerId),
     Dialog(Map<String, Binding>),
     ProtectedComparatorCapture,
+}
+
+impl Binding {
+    fn value(&self) -> Option<&Value> {
+        match self {
+            Self::Local(v) | Self::Mutable(_, v, _) => Some(v),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -190,15 +235,35 @@ impl Frame {
         self.heap = std::mem::take(&mut caller.heap);
     }
 
-    pub(super) fn restore_call_heap(&mut self, caller: &mut Frame) {
+    pub(super) fn restore_call_heap(
+        &mut self,
+        caller: &mut Frame,
+        budget: &mut Budget,
+    ) -> Result<()> {
         caller.write_count = self.write_count;
         caller.last_unknown_write = caller.last_unknown_write.max(self.last_unknown_write);
         for binding in caller.env.values_mut() {
-            if let Binding::Local(value) | Binding::Mutable(_, value, _) = binding {
-                self.refresh(value);
+            if let Binding::Local(value) | Binding::Mutable(_, value, _) = binding
+                && !value.allocations.ids.is_empty()
+            {
+                let writes = value
+                    .allocations
+                    .ids
+                    .iter()
+                    .filter_map(|id| self.heap.get(id))
+                    .map(|site| site.writes.len())
+                    .sum::<usize>();
+                budget.charge(
+                    &self.file,
+                    flow::TRACE_ENTRY_WORK * (value.allocations.ids.len() + writes),
+                )?;
+                if writes != 0 {
+                    self.refresh(Value::make_mut(value, &self.file, budget)?);
+                }
             }
         }
         caller.heap = std::mem::take(&mut self.heap);
+        Ok(())
     }
 
     fn fresh_site(&self) -> usize {
@@ -326,27 +391,39 @@ impl Frame {
         (self.next_allocation.get(), self.write_count)
     }
 
-    pub(super) fn wrote_capture(&self, (first_local, before): (usize, usize)) -> bool {
-        self.write_count > before
-            && (self.last_unknown_write > before
-                || self
-                    .heap
-                    .range(..first_local)
-                    .any(|(_, site)| site.last_write > before))
+    pub(super) fn wrote_capture(
+        &self,
+        (first_local, before): (usize, usize),
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        if self.write_count <= before {
+            return Ok(false);
+        }
+        if self.last_unknown_write > before {
+            return Ok(true);
+        }
+        for (_, site) in self.heap.range(..first_local) {
+            budget.charge(&self.file, 1)?;
+            if site.last_write > before {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     // Only the receiver and its transitive containers observe the write.
     // Following incoming edges keeps sibling fields independent.
-    pub(super) fn collection_write(&mut self, collection: &mut Value) {
+    pub(super) fn collection_write(
+        &mut self,
+        collection: &mut Value,
+        budget: &mut Budget,
+    ) -> Result<()> {
         self.write_count += 1;
         if !collection.allocations.all_local || collection.allocations.ids.is_empty() {
             self.last_unknown_write = self.write_count;
         }
         collection.trace.extend(self.branch.iter().cloned());
-        let local = match self.definition(collection.id) {
-            Some(Operation::LocalGet { local }) => Some(*local),
-            _ => None,
-        };
+        self.charge_heap(budget)?;
         let mut parents = Map::<usize, Vec<usize>>::new();
         for (&id, site) in &self.heap {
             for &child in site.contents.values().flat_map(|v| &v.ids) {
@@ -363,8 +440,16 @@ impl Frame {
         for &id in &affected {
             let site = self.heap.entry(id).or_default();
             site.last_write = self.write_count;
-            site.writes.extend(collection.trace.iter().cloned());
+            site.merge_writes(&collection.trace, &self.file, budget)?;
         }
+        if collection.trace.is_empty() {
+            return Ok(());
+        }
+        let local = match self.definition(collection.id) {
+            Some(Operation::LocalGet { local }) => Some(*local),
+            _ => None,
+        };
+        let work = flow::TRACE_ENTRY_WORK * collection.trace.len();
         for binding in self.env.values_mut() {
             // Parameters can have a local slot without a known allocation.
             let value = match binding {
@@ -377,23 +462,83 @@ impl Frame {
                 }
                 _ => continue,
             };
-            value.trace.extend(collection.trace.iter().cloned());
+            budget.charge(&self.file, work)?;
+            Value::make_mut(value, &self.file, budget)?
+                .trace
+                .extend(collection.trace.iter().cloned());
         }
+        Ok(())
+    }
+
+    /// Captured locals whose traces grew through assignment at this site.
+    /// A write through an alias alone does not establish that the local
+    /// receives the branch on every lowering pass.
+    pub(super) fn assigned_since(&self, incoming: &Frame) -> Set<LocalId> {
+        self.env
+            .iter()
+            .filter_map(|(key, binding)| {
+                let Binding::Mutable(id, value, site) = binding else {
+                    return None;
+                };
+                let Binding::Mutable(_, original, _) = incoming.env.get(key)? else {
+                    return None;
+                };
+                (value.trace.len() > original.trace.len()
+                    && self
+                        .heap
+                        .get(site)
+                        .is_some_and(|a| a.last_write > incoming.write_count))
+                .then_some(*id)
+            })
+            .collect()
+    }
+
+    fn binding_work(&self) -> usize {
+        self.env
+            .values()
+            .filter_map(Binding::value)
+            .map(Value::fact_work)
+            .sum()
+    }
+
+    /// Charges the heap copy before cloning the frame. Write traces stay shared.
+    pub(super) fn clone_with_budget(&self, budget: &mut Budget) -> Result<Self> {
+        self.charge_heap(budget)?;
+        Ok(self.clone())
+    }
+
+    // Charge one visit per heap key and projection, even for empty sets.
+    // Allocation IDs are copied. Shared write traces pay on mutation.
+    fn charge_heap(&self, budget: &mut Budget) -> Result<()> {
+        budget.charge(&self.file, self.heap.len())?;
+        for site in self.heap.values() {
+            budget.charge(&self.file, site.contents.len())?;
+            for value in site.contents.values() {
+                budget.charge(&self.file, flow::TRACE_ENTRY_WORK * value.ids.len())?;
+            }
+        }
+        Ok(())
     }
 
     // Join captured bindings without exporting child-local value slots.
     // Loops repeat the transfer while the entry facts grow.
-    pub(super) fn merge_bindings(&mut self, inner: &Frame) -> bool {
+    pub(super) fn merge_bindings(&mut self, inner: &Frame, budget: &mut Budget) -> Result<bool> {
+        budget.charge(
+            &self.file,
+            flow::TRACE_ENTRY_WORK
+                * (inner.return_trace.len() + inner.return_allocations.ids.len()),
+        )?;
         self.write_count = self.write_count.max(inner.write_count);
         self.last_unknown_write = self.last_unknown_write.max(inner.last_unknown_write);
         self.return_trace.extend(inner.return_trace.iter().cloned());
         let mut changed = self.return_allocations.merge(&inner.return_allocations);
+        inner.charge_heap(budget)?;
         for (&id, site) in &inner.heap {
             let target = self.heap.entry(id).or_default();
             target.last_write = target.last_write.max(site.last_write);
-            let before = target.writes.len();
-            target.writes.extend(site.writes.iter().cloned());
-            changed |= before != target.writes.len();
+            if !Rc::ptr_eq(&target.writes, &site.writes) {
+                changed |= target.merge_writes(&site.writes, &self.file, budget)?;
+            }
             for (&at, value) in &site.contents {
                 changed |= target
                     .contents
@@ -402,6 +547,7 @@ impl Frame {
                     .merge(value);
             }
         }
+
         for (key, binding) in &mut self.env {
             let (target, value) = match (binding, inner.env.get(key)) {
                 (Binding::Mutable(id, target, _), Some(Binding::Mutable(other, value, _)))
@@ -414,9 +560,12 @@ impl Frame {
                 }
                 _ => continue,
             };
-            changed |= target.merge(value);
+            if !Rc::ptr_eq(target, value) {
+                budget.charge(&self.file, value.fact_work())?;
+                changed |= Value::make_mut(target, &self.file, budget)?.merge(value);
+            }
         }
-        changed
+        Ok(changed)
     }
 
     /// Effect-only instructions do not consume SSA IDs.
@@ -861,8 +1010,8 @@ impl<'a> Lower<'a, '_> {
         span: Span,
         policy: Option<PolicyId>,
         dynamic: bool,
-    ) -> Influence {
-        Influence {
+    ) -> Rc<Influence> {
+        Rc::new(Influence {
             file: f.file.clone(),
             start: span.start,
             length: span.end - span.start,
@@ -873,7 +1022,7 @@ impl<'a> Lower<'a, '_> {
             input: None,
             policy: policy.map(|id| id.0),
             dynamic,
-        }
+        })
     }
 
     fn snapshot(&mut self, f: &mut Frame, span: Span) -> Result<()> {
@@ -893,7 +1042,7 @@ impl<'a> Lower<'a, '_> {
             .collect::<Vec<_>>();
         for (key, name) in fields {
             let value = self.read(f, &name, span)?;
-            f.env.insert(key, Binding::Local(value));
+            f.env.insert(key, Binding::Local(value.into()));
         }
         Ok(())
     }
@@ -965,7 +1114,7 @@ impl<'a> Lower<'a, '_> {
             def.floor,
             def.write_ceiling.is_some() && def.write_ceiling != def.floor,
         );
-        read.input = Some(slot.input.0);
+        Rc::make_mut(&mut read).input = Some(slot.input.0);
         let trace: Trace = [read].into();
         let v = f
             .slots
@@ -1157,12 +1306,15 @@ impl<'a> Lower<'a, '_> {
         let e = e.get_inner_expression();
         let s = e.span();
         if let Some(b) = self.binding(f, e) {
+            if let Some(value) = b.value() {
+                self.graph.budget.charge(&f.file, value.fact_work())?;
+            }
             return match b {
                 Binding::Field(name) => self.read(f, &name, s),
-                Binding::Local(v) => Ok(v),
+                Binding::Local(v) => Ok(Rc::unwrap_or_clone(v)),
                 Binding::Mutable(local, v, _) => Ok(f
-                    .push(v.ty, Operation::LocalGet { local }, v.trace)
-                    .with_allocations(v.allocations)),
+                    .push(v.ty, Operation::LocalGet { local }, v.trace.clone())
+                    .with_allocations(v.allocations.clone())),
                 Binding::EventPath(name, path) => {
                     let (field, ty) = f.events[&name];
                     let row = f.event.as_ref().ok_or_else(|| f.fail("missing event"))?.id;
@@ -1739,13 +1891,36 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// An arm with no instructions only needs the forwarded slots.
+    pub(super) fn forwarding_arm(
+        &mut self,
+        f: &Frame,
+        result: Option<TypeId>,
+        exit: Exit,
+    ) -> Result<Box<Arm>> {
+        self.graph.budget.charge(
+            &f.file,
+            f.types.len() * (size_of::<TypeId>() + size_of::<ValueId>()),
+        )?;
+        Ok(Box::new(Arm {
+            arguments: (0..f.types.len() as u32).map(ValueId).collect(),
+            body: Block {
+                parameters: f.types.clone(),
+                result,
+                instructions: vec![],
+                exit,
+            },
+        }))
+    }
+
     pub(super) fn branch_frame(&mut self, f: &Frame, index: u32) -> Result<Frame> {
         self.graph.budget.charge(
             &f.file,
-            64 * (f.env.len() + f.branch.len() + 1)
+            64 * (f.env.len() + 1) + flow::TRACE_ENTRY_WORK * f.branch.len()
                 // Each forwarded value copies two type IDs and one arm argument.
                 + f.types.len() * (2 * size_of::<TypeId>() + size_of::<ValueId>()),
         )?;
+        f.charge_heap(self.graph.budget)?;
         let mut inner = Frame {
             file: f.file.clone(),
             id: f.id,
@@ -1907,8 +2082,8 @@ impl<'a> Lower<'a, '_> {
                 b = self.cast_value(&mut no, b, ty, branches[1].span())?;
             }
         }
-        f.merge_bindings(&yes);
-        f.merge_bindings(&no);
+        f.merge_bindings(&yes, self.graph.budget)?;
+        f.merge_bindings(&no, self.graph.budget)?;
         let mut trace = condition.trace;
         trace.extend(a.trace);
         trace.extend(b.trace);
@@ -2329,7 +2504,7 @@ impl<'a> Lower<'a, '_> {
         ) {
             v = self.resolve_row(f, v)?.1;
         }
-        Ok(Binding::Local(v))
+        Ok(Binding::Local(v.into()))
     }
 
     pub(super) fn helper_frame(&mut self, f: &Frame, key: &Key, span: Span) -> Result<Frame> {
@@ -2376,11 +2551,11 @@ impl<'a> Lower<'a, '_> {
                 }
                 let b = if let Binding::Mutable(local, v, _) = b.clone() {
                     let value = f
-                        .push(v.ty, Operation::LocalGet { local }, v.trace)
-                        .with_allocations(v.allocations);
-                    Binding::Local(capture(&mut inner, &value))
+                        .push(v.ty, Operation::LocalGet { local }, v.trace.clone())
+                        .with_allocations(v.allocations.clone());
+                    Binding::Local(capture(&mut inner, &value).into())
                 } else if let Binding::Local(v) = b {
-                    Binding::Local(capture(&mut inner, v))
+                    Binding::Local(capture(&mut inner, v).into())
                 } else {
                     b.clone()
                 };
@@ -2423,7 +2598,7 @@ impl<'a> Lower<'a, '_> {
         // Destructuring emits field reads. Reserve every parameter slot first.
         for binding in &mut values {
             if let Binding::Local(value) = binding {
-                *value = capture(&mut inner, value);
+                *value = capture(&mut inner, value).into();
             }
         }
         for (p, b) in body.params.items.iter().zip(values) {
@@ -2431,14 +2606,16 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("use fixed helper parameters"));
             }
             if let Binding::Local(v) = b {
-                self.bind_value(&mut inner, &p.pattern, v)?;
+                self.bind_value(&mut inner, &p.pattern, Rc::unwrap_or_clone(v))?;
             } else {
                 inner.bind(&p.pattern, b)?;
             }
         }
         self.graph.budget.charge(
             &f.file,
-            64 * (arguments.len() + inner.env.len() + inner.branch.len() + 1),
+            64 * (arguments.len() + inner.env.len() + 1)
+                + inner.binding_work()
+                + flow::TRACE_ENTRY_WORK * inner.branch.len(),
         )?;
         if let Ty::Function(_, ret, _) = signature
             && !matches!(ret.as_ref(), Ty::Void | Ty::Undefined)
@@ -2451,7 +2628,7 @@ impl<'a> Lower<'a, '_> {
         {
             value.trace.append(&mut inner.return_trace);
         }
-        inner.restore_call_heap(f);
+        inner.restore_call_heap(f, self.graph.budget)?;
         // A state capture supplies every slot. Keep only the slots used
         // by the helper so callers inherit its actual input scopes.
         if inner.pure && !inner.slots.is_empty() {
@@ -2617,7 +2794,7 @@ impl<'a> Lower<'a, '_> {
                             local,
                             value: value.id,
                         });
-                        Binding::Mutable(local, value, f.fresh_site())
+                        Binding::Mutable(local, value.into(), f.fresh_site())
                     } else if let Some(id) = self.verb(f, e)? {
                         Binding::Verb(id)
                     } else if matches!(self.binding(f, e), Some(Binding::State)) {
@@ -2639,12 +2816,12 @@ impl<'a> Lower<'a, '_> {
                         // The annotation supplies the enum and union tags that
                         // a literal alone cannot encode in the record slots.
                         let ty = self.scalar(&Ty::Record(fields.clone()))?;
-                        Binding::Local(self.expected(f, e, ty)?)
+                        Binding::Local(self.expected(f, e, ty)?.into())
                     } else {
-                        Binding::Local(self.expr(f, e)?)
+                        Binding::Local(self.expr(f, e)?.into())
                     };
                     if let Binding::Local(value) = binding {
-                        self.bind_value(f, &decl.id, value)?;
+                        self.bind_value(f, &decl.id, Rc::unwrap_or_clone(value))?;
                         continue;
                     }
                     f.bind(&decl.id, binding)?;
@@ -2713,11 +2890,11 @@ impl<'a> Lower<'a, '_> {
                     }
                     if inner.branch != f.branch {
                         for mut read in inner.branch.difference(&f.branch).cloned() {
-                            read.dynamic = true;
+                            Rc::make_mut(&mut read).dynamic = true;
                             after.insert(read);
                         }
                     }
-                    f.merge_bindings(&inner);
+                    f.merge_bindings(&inner, self.graph.budget)?;
                     arms.push(Box::new(Arm {
                         arguments: (0..f.types.len() as u32).map(ValueId).collect(),
                         body: inner.block,
@@ -2814,7 +2991,7 @@ impl<'a> Lower<'a, '_> {
         let mut v = if let ("=", Some(e)) = (op, rhs) {
             self.expected(f, e, old.ty)?
         } else {
-            let lhs = f.push(old.ty, Operation::LocalGet { local }, old.trace);
+            let lhs = f.push(old.ty, Operation::LocalGet { local }, old.trace.clone());
             let rhs = match rhs {
                 Some(e) => self.expr(f, e)?,
                 None => self.literal(
@@ -2836,7 +3013,7 @@ impl<'a> Lower<'a, '_> {
         f.effect(Operation::LocalSet { local, value: v.id });
         f.write_count += 1;
         f.heap.entry(site).or_default().last_write = f.write_count;
-        f.env.insert(key, Binding::Mutable(local, v, site));
+        f.env.insert(key, Binding::Mutable(local, v.into(), site));
         Ok(())
     }
 
