@@ -127,15 +127,23 @@ per-user hide flag. Note's selection is derived from reader-protected text. Its
 session draft and selection carry the Note's reader policy, as do the resulting
 comment and range.
 
-- [x] Check cancellation and reopening for OfferHelp and Quote in two browser
-      sessions. Only the opener sees the input and Cancel.
+These drafts are intended for publication at their declared audience. A session
+selects the draft that the handler reads. It gives no confidentiality guarantee.
+Refuse any flow from personal data to a broader audience, including through
+control flow, without an authorized release.
+
+- [x] Check cancellation and reopening for OfferHelp and Quote. Only the opener
+      sees the input and Cancel. Check the received frames of another
+      participant and another session of the opener for a unique draft string.
 - [x] In the native workload, submit a Note comment after a concurrent edit,
       reject another session of the same principal, and follow the range through
       edits and deletion. Count the OfferHelp send against a test destination
       independently of Chat.
 - [ ] Deliver an editable snapshot to the conditional Note editor in a browser.
       Verify selection, submission, input clearing, highlights and exclusion of
-      nonreaders through the signed server.
+      nonreaders through the signed server. A nonreader's direct subscription to
+      the controlled editor is refused. Check separately that Chat renders
+      “Unavailable” for the message (S5).
 - [ ] Commit the reaction's writes and its captured publication callback
       together. Check the owner, issuer, session and single use in the same
       transaction. Verify OfferHelp and Quote from a second browser. Preserve

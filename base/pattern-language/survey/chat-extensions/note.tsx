@@ -126,6 +126,7 @@ export const Note = pattern((state: PatternState<Input>, { viewer }) => ({
             </cf-code-editor>
             <cf-input
               aria-label="Comment"
+              value={state.draft}
               oncf-input={edit(state)}
             />
             <button type="button" onClick={comment(state)}>Comment</button>

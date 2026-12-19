@@ -18,7 +18,7 @@ import {
   provision,
 } from "./catalog.ts";
 import type { Argument } from "./actions.ts";
-import { editorControl } from "./editor.ts";
+import { contains, editorControl } from "./editor.ts";
 import { reviewControl } from "./review.ts";
 import { deployment, type Person } from "./server.ts";
 
@@ -212,15 +212,6 @@ async function open(
       };
     },
   };
-}
-
-/** Checks literal canaries in binary and UTF-16 payloads at either byte alignment. */
-function contains(frame: Uint8Array, canary: string) {
-  return ["utf-8", "utf-16le", "utf-16be"].some((encoding) =>
-    [0, 1].some((offset) =>
-      new TextDecoder(encoding).decode(frame.subarray(offset)).includes(canary)
-    )
-  );
 }
 
 /** Runs each policy profile in a separate deployment. */
@@ -783,9 +774,15 @@ async function profile(enabled: boolean) {
               ) expect(result.kind, name).toBe("first");
               if (name === "note") {
                 if (id !== ids.note && peer === cy) {
-                  expect(result.kind).toBe("first");
-                  expect(result.dom?.text).toBe("Unavailable");
-                  expect(result.dom?.buttons).toEqual([]);
+                  // A direct subscription includes the controlled draft's
+                  // reader-protected session default. Refuse the entire view.
+                  expect(result.kind).toBe("refusal");
+                  expect(result.dom).toBeUndefined();
+                  expect(result.ui).toBeUndefined();
+                  expect((await peer.read(id, "summary")).kind).toBe("refusal");
+                  expect((await peer.read(id, "activity")).kind).toBe(
+                    "refusal",
+                  );
                 } else {expect(result.dom?.buttons).toEqual([
                     "Comment",
                     "Stamp",

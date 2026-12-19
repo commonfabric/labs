@@ -37,9 +37,13 @@ Checks on this revision do not cover follow-up patches.
       against the final tree and record the disposition on GitHub. Require
       zero unresolved threads.
 - [ ] Verify [chat extension publication](../../base/pattern-language/survey/chat-extensions/NEEDS.md#session-drafts-and-publication)
-      through the signed server. Session-local drafts use the space policy
-      unless derived from reader-protected inputs. Check Note editor delivery
-      and atomic reaction publication with a captured verb (CORE-102).
+      through the signed server. Refuse any private-to-shared write
+      without an approved release. The text entered for publication in
+      OfferHelp and Quote uses the space policy and session scope (DATA-67).
+      Note drafts and selections use the Note's reader policy. Keep personal
+      search and hide state private. Check Note editor delivery, the
+      unavailable message for a nonreader and atomic reaction publication
+      with a captured verb (CORE-102).
 - [ ] Check cold startup separately from warm sends. Record first WASM
       delivery and first interactive screen for Lunch Poll and Topics.
       A single sample cannot establish CLIENT-61's proposed 150 ms p95.

@@ -6,7 +6,7 @@ import { commitGesture } from "../../scripts/browser-transfers.ts";
 import { spaceArguments } from "../../src/protocol/mod.ts";
 import { invoke } from "./actions.ts";
 import { bindings, install, provision } from "./catalog.ts";
-import { mountSurvey } from "./editor.ts";
+import { contains, mountSurvey } from "./editor.ts";
 import { instantiatePlan } from "./instantiate.ts";
 import { deployment } from "./server.ts";
 
@@ -93,51 +93,64 @@ async function drafts() {
         (await invoke(driver, root.instance, "post", { instance: body })).kind,
       ).toBe("committed");
       await chrome(async (page) => {
-        const context = await page.context().browser()!.newContext();
-        try {
-          const second = await context.newPage();
-          const tabs = await Promise.all(
-            [page, second].map((tab, i) =>
-              mountSurvey(tab, people[i], identity, space, bundle, wasm)
-            ),
-          );
-          const button = (name: string) =>
-            page.getByRole("button", { name, exact: true }).first();
-          await Promise.all(
-            tabs.map((t) =>
-              t.page.getByRole("button", { name: "Offer help", exact: true })
-                .waitFor()
-            ),
-          );
-          const click = (name: string) =>
-            commitGesture(tabs[0].sockets[0], () => button(name).click());
-          for (
-            const [picker, label, words] of [[
-              "Offer help",
-              "Offer",
-              "bring plates",
-            ], ["Quote", "Words", " Lunch "]]
-          ) {
-            await click(picker);
-            const selector = 'cf-input[aria-label="' + label + '"] input';
-            const input = page.locator(selector);
-            await input.waitFor();
-            await input.fill(words);
-            expect(await input.inputValue()).toBe(words);
-            expect(await second.locator(selector).count()).toBe(0);
-            expect(await second.getByText("Cancel", { exact: true }).count())
+        await using resources = new AsyncDisposableStack();
+        const otherSession = async () => {
+          const context = await page.context().browser()!.newContext();
+          resources.defer(() => context.close());
+          return await context.newPage();
+        };
+        const observers = [await otherSession(), await otherSession()];
+        const canary = crypto.randomUUID();
+        let disclosed = false;
+        const tabs = await Promise.all(
+          [page, ...observers].map((tab, i) =>
+            mountSurvey(
+              tab,
+              i === 1 ? people[1] : people[0],
+              identity,
+              space,
+              bundle,
+              wasm,
+              i === 0 ? undefined : (frame) => {
+                disclosed ||= contains(frame, canary);
+              },
+            )
+          ),
+        );
+        const button = (name: string) =>
+          page.getByRole("button", { name, exact: true }).first();
+        await Promise.all(
+          tabs.map((t) =>
+            t.page.getByRole("button", { name: "Offer help", exact: true })
+              .waitFor()
+          ),
+        );
+        const click = (name: string) =>
+          commitGesture(tabs[0].sockets[0], () => button(name).click());
+        for (
+          const [picker, label] of [["Offer help", "Offer"], ["Quote", "Words"]]
+        ) {
+          const words = picker + " " + canary;
+          await click(picker);
+          const selector = 'cf-input[aria-label="' + label + '"] input';
+          const input = page.locator(selector);
+          await input.waitFor();
+          await input.fill(words);
+          expect(await input.inputValue()).toBe(words);
+          for (const other of observers) {
+            expect(await other.locator(selector).count()).toBe(0);
+            expect(await other.getByText("Cancel", { exact: true }).count())
               .toBe(0);
-            await click("Cancel");
-            await input.waitFor({ state: "detached" });
-            await click(picker);
-            expect(await input.inputValue()).toBe("");
-            await click("Cancel");
-            await input.waitFor({ state: "detached" });
           }
-          for (const t of tabs) expect(t.errors).toEqual([]);
-        } finally {
-          await context.close();
+          await click("Cancel");
+          await input.waitFor({ state: "detached" });
+          await click(picker);
+          expect(await input.inputValue()).toBe("");
+          await click("Cancel");
+          await input.waitFor({ state: "detached" });
         }
+        for (const t of tabs) expect(t.errors).toEqual([]);
+        expect(disclosed).toBe(false);
       });
     } finally {
       await driver.close();

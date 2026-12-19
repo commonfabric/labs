@@ -53,6 +53,15 @@ async function observe(page: Page, selector: string, absent = false) {
   );
 }
 
+/** Checks literal canaries in binary and UTF-16 payloads at either byte alignment. */
+export function contains(frame: Uint8Array, canary: string) {
+  return ["utf-8", "utf-16le", "utf-16be"].some((encoding) =>
+    [0, 1].some((offset) =>
+      new TextDecoder(encoding).decode(frame.subarray(offset)).includes(canary)
+    )
+  );
+}
+
 /** Uses the native browser entry with the prebuilt Wasm core. */
 export async function mountSurvey(
   page: Page,
@@ -61,6 +70,7 @@ export async function mountSurvey(
   space: string,
   source: string,
   wasm: string,
+  onFrame?: (bytes: Uint8Array) => void,
 ) {
   const errors: string[] = [];
   const edits: number[] = [];
@@ -81,6 +91,11 @@ export async function mountSurvey(
   });
   page.on("websocket", (socket) => {
     sockets.push(socket);
+    if (onFrame) {
+      socket.on("framereceived", ({ payload }) => {
+        if (typeof payload !== "string") onFrame(new Uint8Array(payload));
+      });
+    }
     socket.on("framesent", ({ payload }) => {
       if (typeof payload === "string") {
         throw new Error("Expected binary editor traffic");

@@ -654,7 +654,18 @@ fn shared_and_private_note() {
         );
         edit(&mut space, &mut state, author, 2, 0, 0, "!");
         select(&mut space, &mut state, false);
+        let check_draft = |space: &mut Space, state: &State, actor: &str, expected: &str| {
+            let frame = space.read(&d, state, actor);
+            let field = |name| {
+                let (key, column) = &frame.world.inputs[&d.input(name).unwrap()];
+                &*frame.world.rows[key].fields[column].value
+            };
+            assert_eq!(*field("draft"), text(expected));
+            assert_eq!(*field("selection") == Value::Undefined, expected.is_empty());
+        };
+        check_draft(&mut space, &state, "Bea", "I have two");
         for actor in ["Bea/2", "Ada"] {
+            check_draft(&mut space, &state, actor, "");
             assert!(
                 space
                     .send(&d, &mut state, actor, "comment", vec![])
@@ -670,6 +681,7 @@ fn shared_and_private_note() {
         );
         assert_eq!(space.output(&d, &state, "Cy", "activity").is_err(), private);
         let comment = created(&submitted.unwrap());
+        check_draft(&mut space, &state, "Bea", "");
         let range = d.field(comment.relation, "range").unwrap();
         let highlight = |space: &mut Space, state: &State, actor: &str| {
             let f = space.read(&d, state, actor);
