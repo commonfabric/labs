@@ -3121,20 +3121,70 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
     assert_eq!(core.next_deadline(1000.), None);
 }
 
-fn incremental_reconnect() -> (BrowserCore, First) {
+fn mounted_siblings() -> (BrowserCore, First, First) {
     let mut core = BrowserCore::default();
-    let mut first = baseline(&fixture());
+    let first = baseline(&fixture());
     core.first(first.clone()).unwrap();
     let mut sibling = first.clone();
     sibling.subscription.id = 2;
     sibling.subscription.instance = vec![3];
     sibling.sequence = 2;
-    core.first(sibling).unwrap();
+    core.first(sibling.clone()).unwrap();
+    (core, first, sibling)
+}
 
+fn catch_up(sequence: u64, subscription: u32) -> Frame {
+    let mut resume = delta(sequence, vec![]);
+    resume.deltas[0].subscription = subscription;
+    resume.deltas[0].request_id = Some(2);
+    resume
+}
+
+#[test]
+fn mixed_reconnect_keeps_the_replacement_session_after_unmount() {
+    let (mut core, mut first, mut sibling) = mounted_siblings();
+    first.sequence = 3;
+    first.request_id = 2;
+    first.session.id = vec![2];
+    core.first(first).unwrap();
+    core.frame(catch_up(4, 2)).unwrap();
+    core.unsubscribe(1);
+
+    sibling.sequence = 5;
+    sibling.request_id = 2;
+    sibling.space_position = 5;
+    assert_eq!(core.first(sibling.clone()), Err(Refusal::InvalidInput));
+    sibling.session.id = vec![2];
+    core.first(sibling).unwrap();
+}
+
+#[test]
+fn mixed_reconnect_live_first_binds_the_session_while_a_sibling_is_waiting() {
+    let (mut core, mut first, mut sibling) = mounted_siblings();
+    core.frame(catch_up(3, 1)).unwrap();
+    first.sequence = 4;
+    first.request_id = 2;
+    first.space_position = 4;
+    first.session.id = vec![2];
+    core.first(first.clone()).unwrap();
+
+    first.sequence = 5;
+    first.session.id = vec![1];
+    assert_eq!(core.first(first), Err(Refusal::InvalidInput));
+    sibling.sequence = 5;
+    assert_eq!(core.first(sibling.clone()), Err(Refusal::InvalidInput));
+    // Naming S2 cannot make the sibling's S1 request current.
+    sibling.session.id = vec![2];
+    assert_eq!(core.first(sibling.clone()), Err(Refusal::InvalidInput));
+    sibling.request_id = 2;
+    core.first(sibling).unwrap();
+    core.unsubscribe_session(&[2]).unwrap();
+}
+
+fn incremental_reconnect() -> (BrowserCore, First) {
+    let (mut core, mut first, _) = mounted_siblings();
     for sub in [1, 2] {
-        let mut resume = delta(2 + u64::from(sub), vec![]);
-        resume.deltas[0].subscription = sub;
-        resume.deltas[0].request_id = Some(2);
+        let resume = catch_up(2 + u64::from(sub), sub);
         core.frame_with_labels(resume, vec![(1, Label::default())])
             .unwrap();
     }

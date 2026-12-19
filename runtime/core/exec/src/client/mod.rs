@@ -260,9 +260,8 @@ struct Snapshot {
     delivered: views::Delivered,
     policy: BrowserPolicy,
     classes: PlanTable<u32, TimedLabel>,
-    // A First binds the confirmed request to its session. A catch-up
-    // confirms a new request without announcing the connection's session ID.
-    request_session: Option<BrowserSession>,
+    // The confirmed request still belongs to an earlier connection.
+    awaiting_resume: bool,
     // A refused window consumes its ID but leaves the confirmed window in place.
     confirmed_request_id: u32,
     latest_request_id: u32,
@@ -321,6 +320,8 @@ pub struct BrowserCore {
     // survive a failed publication and precede the next diff.
     staged: Vec<Change>,
     session: Option<BrowserSession>,
+    // A catch-up can start recovery before a First names the session.
+    session_id_pending: bool,
     last_sequence: u64,
     last_event: u64,
     // A remote submission can reuse only a fully published paint at this cut.
@@ -413,9 +414,9 @@ impl BrowserCore {
         {
             return Ok(true);
         }
-        // After every held request resumes by frame, a live First or a new
-        // sibling names the session whose dictionary the frames extended.
-        if self.snapshots.values().all(|s| s.request_session.is_none()) {
+        // A live First or a new sibling names the session whose dictionary
+        // the catch-up extended. Other subscriptions can still be waiting.
+        if self.session_id_pending {
             return Ok(false);
         }
         Err(if old.is_some() {
@@ -423,6 +424,12 @@ impl BrowserCore {
         } else {
             Refusal::Refused
         })
+    }
+
+    fn begin_reconnect(&mut self) {
+        for snapshot in self.snapshots.values_mut() {
+            snapshot.awaiting_resume = true;
+        }
     }
 
     /// Applies a frame and its label dictionary entries as one delivery.
@@ -548,10 +555,7 @@ impl BrowserCore {
             // A live resync reuses the transport's last confirmed request.
             if first.request_id != old.confirmed_request_id
                 || old.request != request
-                || old
-                    .request_session
-                    .as_ref()
-                    .is_some_and(|s| s != &first.session)
+                || old.awaiting_resume
             {
                 return Err(Refusal::InvalidInput);
             }
@@ -568,7 +572,7 @@ impl BrowserCore {
             delivered,
             policy: first.policy,
             classes,
-            request_session: Some(first.session.clone()),
+            awaiting_resume: false,
             confirmed_request_id: first.request_id,
             latest_request_id,
             request,
@@ -584,17 +588,16 @@ impl BrowserCore {
             return Err(Refusal::Limit);
         }
         advance(&mut self.watermarks, &snapshot);
+        if !self.session_id_pending && self.session.as_ref() != Some(&first.session) {
+            self.begin_reconnect();
+        }
         let replaced = self.snapshots.insert(id, snapshot);
         if replaced.is_some() {
             self.trees.remove(id);
             self.subscriptions.unsubscribe(id, &mut self.staged);
         }
-        for snapshot in self.snapshots.values_mut() {
-            snapshot
-                .request_session
-                .get_or_insert_with(|| first.session.clone());
-        }
         self.session = Some(first.session);
+        self.session_id_pending = false;
         self.plans = plans;
         self.last_sequence = first.sequence;
         self.rebase();
@@ -611,6 +614,7 @@ impl BrowserCore {
         let mut plans = self.plans.clone();
         install_plans(&mut plans, frame.plans)?;
         let mut replacement = PlanMap::new();
+        let mut starts_reconnect = false;
         for mut delta in frame.deltas {
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
@@ -623,6 +627,10 @@ impl BrowserCore {
                 || replacement.contains_key(&delta.subscription)
             {
                 return Err(Refusal::InvalidInput);
+            }
+            // A late sibling catch-up joins the recovery already in progress.
+            if delta.request_id.is_some() && delta.window.is_none() && !snapshot.awaiting_resume {
+                starts_reconnect = true;
             }
             let plan = plans[&snapshot.request.plan].verified();
             let views = if let Some(edits) = changes.remove(&delta.subscription) {
@@ -764,6 +772,10 @@ impl BrowserCore {
         // Stage the only remaining fallible writes before consuming pending
         // events. Until then a failed frame leaves every replay unchanged.
         self.stage_rows(&mut replacement)?;
+        if starts_reconnect && !self.session_id_pending {
+            self.begin_reconnect();
+            self.session_id_pending = true;
+        }
         let mut pending = Vec::new();
         for mut entry in std::mem::take(&mut self.pending) {
             if undisclosed.contains(&entry.id) {
@@ -903,7 +915,7 @@ impl BrowserCore {
                 if let Some(window) = window {
                     snapshot.request.window = window;
                 } else {
-                    snapshot.request_session = None;
+                    snapshot.awaiting_resume = false;
                 }
             }
             snapshot.space_position = space_position;
