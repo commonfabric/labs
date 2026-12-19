@@ -7,13 +7,19 @@ recovery.
 
 ## Choosing the board
 
-Set `TOPICS_BOARD` to the **instance** returned by `cf instantiate` for
-[the interactive board](../../patterns/apps/topics/ui.tsx). Obtain the address
-for a migrated board from its operator. The independent logic entry and the
-offline transition rehearsal have different exports. Confirm that
-`bin/cf describe "$TOPICS_BOARD"` lists `activity`, `matches`, `replies`,
-`resources`, `related`, `lookup`, `revision` and `detail`. Each board has its
-own numbering.
+By default `deno task -q topics` targets the team Topics board on Watershed:
+
+- **Board instance (`TOPICS_BOARD`):**
+  `cf://watershed.saga-castor.ts.net/did:peer:3zQmNwKmwFBKtBSM3iCah3MUXD5rC9eqeyHYdvhGq3gZBG2t/cfrow1:0089e3b2e5206a968aa38d045f4343d6743e9c709877bad7332b9c93094f3adc`
+- **Deployment pin (`CF_DEPLOYMENT`):**
+  `did:peer:3zQmYMJzM1B5uaqe4yVm6pPebWpzMoopFjd82yphzgadYQLC`
+
+To target another board, set `TOPICS_BOARD` to the **instance** returned by
+`cf instantiate` for [the interactive board](../../patterns/apps/topics/ui.tsx).
+The independent logic entry and the offline transition rehearsal have different
+exports. Confirm that `bin/cf describe "$TOPICS_BOARD"` lists `activity`,
+`matches`, `replies`, `resources`, `related`, `lookup`, `revision` and `detail`.
+Each board has its own numbering.
 
 Before cutover, retire writers using other board versions. Verify the migrated
 comment counts against live comments and the activity timestamps against the

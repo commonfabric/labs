@@ -112,7 +112,7 @@ a porting reference. If you are developing patterns, use the `pattern-dev` skill
 at `skills/pattern-dev/SKILL.md`. `docs/common/README.md` indexes the pattern
 documentation. When authoring or reviewing a skill itself, read
 `docs/development/skill-authoring.md` and `docs/development/skill-audit.md`. For
-reading or changing Topics on Estuary, use `skills/topics/SKILL.md`.
+reading or changing Topics on Watershed, use `skills/topics/SKILL.md`.
 
 ### Runtime Development
 
