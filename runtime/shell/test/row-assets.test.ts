@@ -1683,6 +1683,87 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
     });
     expect(tallHybrid.height).toBeGreaterThan(hybridBox.frame.height + 150);
     expect(tallHybrid.bottom).toBeGreaterThanOrEqual(1000);
+
+    // A sole themed wrapper marked with data-cf-sized keeps its explicit height
+    // instead of absorbing remaining viewport height, while unmarked wrappers keep fallback sizing.
+    const sizedBoxes = await page.evaluate(() => {
+      const theme = document.querySelector(".row-shell > main > cf-theme")!;
+      const frame = document.querySelector("cf-iframe")!;
+      const originalParent = frame.parentElement!;
+      const originalNext = frame.nextSibling;
+
+      const wrap = document.createElement("div");
+      wrap.setAttribute("style", "height: 96px");
+      wrap.setAttribute("data-cf-sized", "");
+      wrap.append(frame);
+      const savedChildren = [...theme.childNodes];
+      theme.replaceChildren(wrap);
+      const soleShortHost = Math.round(frame.getBoundingClientRect().height);
+      const soleShortInner = Math.round(
+        frame.shadowRoot!.querySelector("iframe")!.getBoundingClientRect()
+          .height,
+      );
+
+      wrap.setAttribute("style", "height: 560px");
+      const button = document.createElement("button");
+      button.textContent = "Reset";
+      button.style.height = "40px";
+      wrap.prepend(button);
+      const tallWithSiblingWrap = Math.round(
+        wrap.getBoundingClientRect().height,
+      );
+      const tallWithSiblingInner = Math.round(
+        frame.shadowRoot!.querySelector("iframe")!.getBoundingClientRect()
+          .height,
+      );
+      button.remove();
+
+      wrap.setAttribute("style", "width: 400px; aspect-ratio: 2 / 1");
+      const aspectInner = Math.round(
+        frame.shadowRoot!.querySelector("iframe")!.getBoundingClientRect()
+          .height,
+      );
+
+      wrap.setAttribute("style", "height: auto");
+      wrap.removeAttribute("data-cf-sized");
+      const autoFallback = Math.round(
+        frame.shadowRoot!.querySelector("iframe")!.getBoundingClientRect()
+          .height,
+      );
+
+      wrap.setAttribute("style", "height: 100%");
+      const percentFallback = Math.round(
+        frame.shadowRoot!.querySelector("iframe")!.getBoundingClientRect()
+          .height,
+      );
+
+      wrap.setAttribute("style", "min-height: 200px");
+      const unsizedFallback = Math.round(
+        frame.shadowRoot!.querySelector("iframe")!.getBoundingClientRect()
+          .height,
+      );
+
+      theme.replaceChildren(...savedChildren);
+      originalParent.insertBefore(frame, originalNext);
+      return {
+        soleShortHost,
+        soleShortInner,
+        tallWithSiblingWrap,
+        tallWithSiblingInner,
+        aspectInner,
+        autoFallback,
+        percentFallback,
+        unsizedFallback,
+      };
+    });
+    expect(sizedBoxes.soleShortHost).toBe(96);
+    expect(sizedBoxes.soleShortInner).toBe(96);
+    expect(sizedBoxes.tallWithSiblingWrap).toBe(560);
+    expect(sizedBoxes.tallWithSiblingInner).toBe(520);
+    expect(sizedBoxes.aspectInner).toBe(200);
+    expect(sizedBoxes.autoFallback).toBeGreaterThanOrEqual(400);
+    expect(sizedBoxes.percentFallback).toBeGreaterThanOrEqual(400);
+    expect(sizedBoxes.unsizedFallback).toBeGreaterThanOrEqual(400);
   }, true));
 
 describe("row-assets", () => {

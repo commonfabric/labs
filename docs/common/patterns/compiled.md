@@ -176,6 +176,13 @@ defines `inputs` and `verbs`. Pass inputs as props and bind each verb as
 `on<VerbName>`, such as `onIncrement`. Only declared contract props reach the
 guest. The host accepts `title`, `aria-label` and `aria-describedby` on the
 frame element. Put other HTML attributes such as `style` on a native wrapper.
+When embedding a guest frame alongside native controls, place it directly inside
+a wrapper element with a concrete `height` (such as `px`, `rem`, `dvh`, or a
+length `calc(...)` — not `auto` or `%`) or a positive `aspect-ratio` (such as
+`<div style="height: 96px"><Timer ... /></div>`,
+`<div style="height: 560px"><Chart ... /></div>`, or
+`<div style="width: 100%; aspect-ratio: 16 / 9"><Stage ... /></div>`) so
+compact bars and tall canvases each take their intended height.
 
 The host embeds `script` inside a classic inline `<script>` tag, not an ES
 module. Author the guest in `guest.ts` using `connect<Contract>().then(...)` or
