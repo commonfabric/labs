@@ -262,6 +262,21 @@ impl Machine<'_, '_, '_> {
         Ok(self.row(key).is_some())
     }
 
+    /// A row or field projection binds its result to the current overlay.
+    pub(super) fn project_field(
+        &mut self,
+        frame: &Frame<'_>,
+        key: &RowKey,
+        field: FieldId,
+        link: &Datum,
+    ) -> Step<Datum> {
+        if self.in_entry_block(frame) {
+            self.provenance
+                .read(key.relation, key.id, field, frame.slots.len());
+        }
+        self.read_field(key, field, link)
+    }
+
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let column = FieldUse {
             relation: key.relation,
@@ -786,27 +801,57 @@ impl Machine<'_, '_, '_> {
         self.add_evidence(datum, evidence)
     }
 
-    /// Records the label of an unchanged input or stored field for both write
-    /// checks. A firing can pass on that input's authorship (LABEL-108).
-    fn remember_input(
+    /// A reference can select an authored field even when the link itself
+    /// carries no evidence. The payload is frozen and depth-checked here.
+    fn can_supply_author(&self, value: &Datum) -> Step<bool> {
+        if matches!(*value.value, Value::Reference(_))
+            || self
+                .labels
+                .resolve(&value.label)?
+                .integrity()
+                .iter()
+                .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+        {
+            return Ok(true);
+        }
+        for child in value.children() {
+            if self.can_supply_author(child)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Checks provenance before a staged field can supply another write.
+    fn stage_input(
         &mut self,
         frame: &Frame<'_>,
-        column: &FieldDef,
+        key: &RowKey,
         field: FieldId,
-        value: &Datum,
+        value: &mut Datum,
     ) -> Step<()> {
-        if self.environment.origin == EventOrigin::Session
-            || matches!(*value.value, Value::Undefined)
-            || !self.in_entry_block(frame)
-            || column
-                .floor
-                .is_none_or(|id| self.plan.policies[&id].authorship.is_none())
-        {
+        if self.environment.origin == EventOrigin::Session {
             return Ok(());
         }
-        let pc = frame.next - 1;
-        self.charge(pc as u64)?;
-        if frame.block.copies_field(pc, field, frame.slots.len()) {
+        let relevant =
+            !matches!(*value.value, Value::Undefined) && self.can_supply_author(value)?;
+        let copied = if relevant && self.in_entry_block(frame) {
+            let pc = frame.next - 1;
+            self.charge(pc as u64)?;
+            frame
+                .block
+                .copies_field(pc, field, frame.slots.len(), &self.provenance)
+        } else {
+            false
+        };
+        self.provenance.write(key.relation, key.id, field, copied);
+        if relevant && !copied {
+            *value = self.without_authorship(value.clone())?;
+        } else if copied
+            && self.plan.relations[&key.relation].fields[&field]
+                .floor
+                .is_some_and(|id| self.plan.policies[&id].authorship.is_some())
+        {
             self.passed_on
                 .insert((self.overlay.staged.len(), field), value.label.clone());
         }
@@ -1021,10 +1066,7 @@ impl Machine<'_, '_, '_> {
         {
             let relation = &self.plan.relations[relation];
             let field = &relation.fields[field];
-            let requirement = field
-                .ty
-                .requires_integrity
-                .or_else(|| crate::cfc::field_write_policy(&relation.policies, field));
+            let requirement = field.write_requirement(&relation.policies);
             if requirement
                 .is_some_and(|id| self.plan.policies[&id].integrity != IntegrityExpr::None)
             {
@@ -1453,7 +1495,7 @@ impl Machine<'_, '_, '_> {
         if *value.value == Value::Undefined && !field_info.ty.optional {
             return Err(Failure::invalid_value());
         }
-        self.remember_input(frame, field_info, field, &value)?;
+        self.stage_input(frame, key, field, &mut value)?;
         value.label = self.operation_label()?;
         if let Some(marker) = marker {
             self.add_evidence(&mut value, vec![marker])?;
@@ -1547,7 +1589,7 @@ impl Machine<'_, '_, '_> {
             Self::storable(&value)?;
             let marker = self.direct_author(frame, *field, &value, branched)?;
             if initial.is_some() && issuer != Some(*field) {
-                self.remember_input(frame, definition, *field, &value)?;
+                self.stage_input(frame, &key, *field, &mut value)?;
             }
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
             if let Some(marker) = marker {

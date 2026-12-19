@@ -477,19 +477,23 @@ fn an_event_no_session_sent_cannot_meet_a_required_authorship_it_lacks() {
     create_and_edit(&plan, EventOrigin::Engine, &[author("requester")]).unwrap();
 }
 
-#[test]
-fn an_equal_literal_does_not_copy_event_authorship() {
-    let mut plan = attested_plan();
+fn edit_with_equal_literal(plan: &mut ExecutablePlan) {
     let edit = plan.handlers[&EDIT].function.0 as usize;
     let string = plan.functions[edit].body.instructions[0].result.unwrap();
     let constant = plan_constant(
-        &mut plan,
+        plan,
         string,
         Literal::String {
             value: "text".into(),
         },
     );
     plan.functions[edit].body.instructions[0].operation = Operation::Constant { constant };
+}
+
+#[test]
+fn an_equal_literal_does_not_copy_event_authorship() {
+    let mut plan = attested_plan();
+    edit_with_equal_literal(&mut plan);
     let authors = [author("other")];
     assert_eq!(
         create_and_edit(&plan, EventOrigin::Engine, &authors).unwrap(),
@@ -684,6 +688,348 @@ fn an_unchanged_stored_field_keeps_its_author() {
     assert_eq!(stored[1], authors);
 }
 
+#[derive(Clone, Copy)]
+enum Source {
+    Record,
+    SelectedRecord,
+    LoopResult,
+    SelectedRow,
+}
+
+const TMP: FieldId = FieldId(2);
+const FLAG: FieldId = FieldId(0);
+const A: FieldId = FieldId(1);
+const B: FieldId = FieldId(2);
+
+fn intermediate_plan(source: Source) -> ExecutablePlan {
+    let mut plan = attested_plan();
+    let edit = plan.handlers[&EDIT].function.0 as usize;
+    let string = plan_type(&mut plan, TypeDef::String);
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let nested = record_type(&mut plan, &[string]);
+    let event = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [
+                (FLAG, field(boolean)),
+                (A, field(nested)),
+                (B, field(nested)),
+            ]
+            .into(),
+        },
+    );
+    let row = plan.relations[&RECORDS].row_type;
+    let TypeDef::Row { fields } = &mut plan.types[row.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(TMP, field(nested));
+    let mut tmp = plan.relations[&RECORDS].fields[&KEY].clone();
+    tmp.ty = field(nested);
+    tmp.floor = None;
+    tmp.write_ceiling = None;
+    plan.relations
+        .get_mut(&RECORDS)
+        .unwrap()
+        .fields
+        .insert(TMP, tmp);
+    let reference = plan.functions[edit].body.parameters[1];
+    let parameters = vec![event, reference, reference];
+    let signature = plan_type(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: parameters.clone(),
+            result: UNIT,
+        },
+    );
+    let get = |ty, row, field| {
+        instruction(
+            Some(ty),
+            Operation::RowGet {
+                row: ValueId(row),
+                field,
+            },
+        )
+    };
+    let set = |field, value| {
+        instruction(
+            None,
+            Operation::RowSet {
+                row: ValueId(1),
+                field,
+                value: ValueId(value),
+            },
+        )
+    };
+    let select = |ty, left, right| {
+        let arm = |id| {
+            Box::new(Arm {
+                arguments: vec![ValueId(id)],
+                body: Block {
+                    parameters: vec![ty],
+                    result: Some(ty),
+                    instructions: vec![],
+                    exit: Exit::Yield {
+                        value: Some(ValueId(0)),
+                    },
+                },
+            })
+        };
+        instruction(
+            Some(ty),
+            Operation::If {
+                condition: ValueId(3),
+                yes: arm(left),
+                no: arm(right),
+            },
+        )
+    };
+    let mut instructions = match source {
+        Source::SelectedRow => vec![
+            get(boolean, 0, FLAG),
+            select(reference, 1, 2),
+            get(string, 4, KEY),
+            set(KEY, 5),
+        ],
+        Source::Record => vec![get(nested, 0, A)],
+        Source::SelectedRecord => vec![
+            get(boolean, 0, FLAG),
+            get(nested, 0, A),
+            get(nested, 0, B),
+            select(nested, 4, 5),
+        ],
+        Source::LoopResult => vec![
+            get(nested, 0, B),
+            instruction(
+                Some(nested),
+                Operation::Loop {
+                    initial: vec![ValueId(3)],
+                    body: Box::new(Block {
+                        parameters: vec![nested],
+                        result: Some(nested),
+                        instructions: vec![],
+                        exit: Exit::Yield {
+                            value: Some(ValueId(0)),
+                        },
+                    }),
+                },
+            ),
+        ],
+    };
+    if !matches!(source, Source::SelectedRow) {
+        let record = (parameters.len() + instructions.len() - 1) as u32;
+        instructions.extend([
+            set(TMP, record),
+            get(nested, 1, TMP),
+            instruction(
+                Some(string),
+                Operation::RecordGet {
+                    record: ValueId(record + 1),
+                    field: KEY.0,
+                },
+            ),
+            set(KEY, record + 2),
+        ]);
+    }
+    let function = &mut plan.functions[edit];
+    function.signature = signature;
+    function.body.parameters = parameters;
+    function.body.instructions = instructions;
+    function
+        .effects
+        .writes_through_parameters
+        .insert(ParameterId(1), [KEY, TMP].into());
+    for i in [1, 2] {
+        function
+            .effects
+            .reads
+            .through_parameters
+            .insert(ParameterId(i), [KEY, TMP].into());
+    }
+    let handler = plan.handlers.get_mut(&EDIT).unwrap();
+    handler.argument_row_type = event;
+    handler.effects = function.effects.clone();
+    handler.state.insert(ParameterId(2), InputId(1));
+    let input = plan.inputs.get_mut(&InputId(0)).unwrap();
+    input.kind = InputKind::Reference {
+        reads: [KEY, TMP].into(),
+        writes: [KEY, TMP, COUNT].into(),
+    };
+    let second = input.clone();
+    plan.inputs.insert(InputId(1), second);
+
+    plan
+}
+
+fn check_intermediate(source: Source) {
+    let plan = intermediate_plan(source);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let policy = BrowserPolicy {
+        bindings: [(POLICY, 0)].into(),
+        ..Default::default()
+    };
+    let mut world = materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
+    let public = labels.public();
+    let mut args = Vec::new();
+    let mut fields = BTreeMap::from([(FLAG.0, Datum::new(Value::Bool(false), public.clone()))]);
+    for (id, name) in [(A, "first"), (B, "second")] {
+        let label = labels
+            .intern(Label {
+                integrity: vec![author(name)],
+                ..Default::default()
+            })
+            .unwrap();
+        let text = Datum::new(Value::Text(name.into()), label);
+        let record = Datum::new(
+            Value::Record([(KEY.0, text.clone())].into()),
+            public.clone(),
+        );
+        fields.insert(id.0, record);
+        let key = RowKey {
+            relation: RECORDS,
+            id: commonfabric_core_ir::identity::Id::from_bytes([id.0 as u8; 32]),
+        };
+        let previous = Datum::new(Value::Text("previous".into()), public.clone());
+        let tmp = Datum::new(Value::Record([(KEY.0, previous)].into()), public.clone());
+        world.rows.insert(
+            key.clone(),
+            Row {
+                existence: public.clone(),
+                fields: [(KEY, text), (TMP, tmp)].into(),
+            },
+        );
+        args.push(Datum::new(
+            Value::Reference(Reference::Row(key)),
+            public.clone(),
+        ));
+    }
+    args.insert(0, Datum::new(Value::Record(fields), public.clone()));
+    let viewer = session(&labels, "requester", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let (bindings, authority) = (Default::default(), Default::default());
+    let mut evaluator =
+        Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    evaluator.origin = EventOrigin::Engine;
+    let mut oracle = oracle_world(&world);
+    oracle.context.insert(
+        ContextValue::Principal,
+        oracle::Datum::new(oracle::Value::Principal("requester".into()), public.clone()),
+    );
+    for field in [KEY, TMP] {
+        oracle.destinations.insert(
+            oracle::Destination::Field(RECORDS, field),
+            oracle::WritePolicy {
+                ceiling: public.clone(),
+                integrity: None,
+            },
+        );
+    }
+    let inputs = args
+        .iter()
+        .map(|arg| match &*arg.value {
+            Value::Reference(Reference::Row(key)) => oracle::Datum::new(
+                oracle::Value::Reference(oracle::Reference::Row(oracle::RowKey {
+                    relation: key.relation,
+                    id: key.id,
+                })),
+                public.clone(),
+            ),
+            _ => oracle_value(arg),
+        })
+        .collect();
+    let run = oracle::interpret_handler(
+        &plan,
+        EDIT,
+        inputs,
+        &Environment {
+            origin: EventOrigin::Engine,
+            world: &oracle,
+            clearance: viewer.clearance(),
+            reader: None,
+            library: &BTreeMap::new(),
+            identity: &identity,
+            ingress: 1,
+        },
+        &mut labels,
+        65536,
+    )
+    .unwrap();
+    run.result.unwrap();
+    let edits = evaluator
+        .handler(EDIT, args, 1, &mut labels, 65536)
+        .unwrap();
+    assert_eq!(edits.len(), run.changes.len());
+    for (edit, reference) in edits.iter().zip(&run.changes) {
+        let (Change::Set(_, field, value), oracle::Change::Set(_, other_field, other)) =
+            (&edit.change, &reference.change)
+        else {
+            panic!("expected field writes")
+        };
+        assert_eq!(field, other_field);
+        assert_eq!(&oracle_value(value), other);
+    }
+    let (text, expected) = match source {
+        Source::Record => ("first", vec![author("first")]),
+        _ => ("second", vec![]),
+    };
+    let Change::Set(_, KEY, out) = &edits.last().unwrap().change else {
+        panic!("expected output")
+    };
+    assert_eq!(*out.value, Value::Text(text.into()));
+    assert_eq!(labels.resolve(&out.label).unwrap().integrity(), expected);
+    if !matches!(source, Source::SelectedRow) {
+        let Change::Set(_, TMP, tmp) = &edits[0].change else {
+            panic!("expected intermediate record")
+        };
+        let Value::Record(fields) = &*tmp.value else {
+            unreachable!()
+        };
+        assert_eq!(
+            labels.resolve(&fields[&KEY.0].label).unwrap().integrity(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_staged_branch_selection_drops_nested_authorship() {
+    check_intermediate(Source::SelectedRecord);
+}
+
+#[test]
+fn a_staged_loop_result_drops_nested_authorship() {
+    check_intermediate(Source::LoopResult);
+}
+
+#[test]
+fn a_staged_unchanged_record_keeps_nested_authorship() {
+    check_intermediate(Source::Record);
+}
+
+#[test]
+fn a_branch_selected_row_drops_the_authorship_of_its_field() {
+    check_intermediate(Source::SelectedRow);
+}
+
+#[test]
+fn a_projection_keeps_the_provenance_of_the_version_it_read() {
+    let plan = intermediate_plan(Source::Record);
+    let body = &plan.functions[plan.handlers[&EDIT].function.0 as usize].body;
+    let row = commonfabric_core_ir::identity::Id::from_bytes([1; 32]);
+    let mut provenance = FieldProvenance::default();
+    // Slot 4 reads the staged record. Slot 5 projects its text.
+    provenance.write(RECORDS, row, TMP, false);
+    provenance.read(RECORDS, row, TMP, 4);
+    provenance.write(RECORDS, row, TMP, true);
+    assert!(!body.copies_field(4, KEY, 6, &provenance));
+
+    let mut provenance = FieldProvenance::default();
+    provenance.write(RECORDS, row, TMP, true);
+    provenance.read(RECORDS, row, TMP, 4);
+    provenance.write(RECORDS, row, TMP, false);
+    assert!(body.copies_field(4, KEY, 6, &provenance));
+}
+
 #[test]
 fn reference_and_runtime_agree_on_session_and_engine_authorship() {
     let mut plan = attested_plan();
@@ -703,6 +1049,8 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
         integrity: None,
     };
     let world = oracle::World {
+        existence: [(RECORDS, private.clone())].into(),
+        field_labels: [((RECORDS, KEY), private.clone())].into(),
         policies: [(POLICY, private)].into(),
         destinations: [
             (oracle::Destination::Membership(RECORDS), write.clone()),
@@ -716,53 +1064,65 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
         .into(),
         ..Default::default()
     };
-    for origin in [EventOrigin::Engine, EventOrigin::Session] {
-        for integrity in [vec![], vec![author("other")]] {
-            let expected = create_and_edit(&plan, origin, &integrity).unwrap();
-            let label = labels
-                .intern(Label {
-                    integrity,
-                    ..Default::default()
-                })
-                .unwrap();
-            let text = oracle::Datum::new(oracle::Value::Text("text".into()), label);
-            let event = oracle::Datum::new(
-                oracle::Value::Record([(KEY.0, text)].into()),
-                public.clone(),
-            );
-            let viewer = session(&labels, "requester", 0);
-            let run = oracle::interpret_handler(
-                &plan,
-                POST,
-                vec![event],
-                &Environment {
-                    origin,
-                    world: &world,
-                    clearance: viewer.clearance(),
-                    reader: None,
-                    library: &BTreeMap::new(),
-                    identity: &SpaceIdentity::new(&[1; 32]),
-                    ingress: 1,
-                },
-                &mut labels,
-                65536,
-            )
-            .unwrap();
-            run.result.unwrap();
-            let oracle::Change::Create(_, row) = &run.changes[0].change else {
-                panic!("expected a row creation");
-            };
-            assert_eq!(
-                labels
-                    .resolve(&row.fields[&KEY].label)
-                    .unwrap()
-                    .confidentiality(),
-                &[vec![Atom::User("requester".into())]]
-            );
-            assert_eq!(
-                labels.resolve(&row.fields[&KEY].label).unwrap().integrity(),
-                expected[0]
-            );
+    let mut literal = plan.clone();
+    edit_with_equal_literal(&mut literal);
+    for plan in [&plan, &literal] {
+        for origin in [EventOrigin::Engine, EventOrigin::Session] {
+            for integrity in [vec![], vec![author("other")]] {
+                let expected = create_and_edit(plan, origin, &integrity).unwrap();
+                let label = labels
+                    .intern(Label {
+                        integrity,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let text = oracle::Datum::new(oracle::Value::Text("text".into()), label);
+                let event = oracle::Datum::new(
+                    oracle::Value::Record([(KEY.0, text)].into()),
+                    public.clone(),
+                );
+                let viewer = session(&labels, "requester", 0);
+                let mut world = world.clone();
+                let mut args = vec![event];
+                for (handler, expected) in [POST, EDIT].into_iter().zip(expected) {
+                    let run = oracle::interpret_handler(
+                        plan,
+                        handler,
+                        args.clone(),
+                        &Environment {
+                            origin,
+                            world: &world,
+                            clearance: viewer.clearance(),
+                            reader: None,
+                            library: &BTreeMap::new(),
+                            identity: &SpaceIdentity::new(&[1; 32]),
+                            ingress: 1,
+                        },
+                        &mut labels,
+                        65536,
+                    )
+                    .unwrap();
+                    run.result.unwrap();
+                    let value = match &run.changes[0].change {
+                        oracle::Change::Create(key, row) if handler == POST => {
+                            world.rows.insert(key.clone(), row.clone());
+                            args.push(oracle::Datum::new(
+                                oracle::Value::Reference(oracle::Reference::Row(key.clone())),
+                                public.clone(),
+                            ));
+                            &row.fields[&KEY]
+                        }
+                        oracle::Change::Set(_, KEY, value) if handler == EDIT => value,
+                        change => panic!("unexpected change {change:?}"),
+                    };
+                    let stored = labels.resolve(&value.label).unwrap();
+                    assert_eq!(
+                        stored.confidentiality(),
+                        &[vec![Atom::User("requester".into())]]
+                    );
+                    assert_eq!(stored.integrity(), expected);
+                }
+            }
         }
     }
 }

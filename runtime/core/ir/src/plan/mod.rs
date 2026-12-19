@@ -327,6 +327,23 @@ record! {
     }
 }
 
+impl FieldDef {
+    /// Selects the write policy whose integrity requirement accompanies the ceiling.
+    pub fn write_policy(&self, policies: &RelationPolicies) -> Option<PolicyId> {
+        self.write_ceiling
+            .or(policies.write_ceiling)
+            .or(self.floor)
+            .or(policies.declared_floor)
+    }
+
+    /// An explicit field requirement takes precedence over the write policy.
+    pub fn write_requirement(&self, policies: &RelationPolicies) -> Option<PolicyId> {
+        self.ty
+            .requires_integrity
+            .or_else(|| self.write_policy(policies))
+    }
+}
+
 record! {
     NestedPath {
         root: FieldId,

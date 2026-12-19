@@ -69,11 +69,56 @@ pub enum EventOrigin {
     Session,
 }
 
+/// Provenance of field reads in one handler's entry block (LABEL-108).
+/// A read keeps the origin it saw even if the handler replaces the field again.
+#[derive(Default)]
+pub struct FieldProvenance {
+    derived: PlanKeys<(RelationId, crate::identity::Id, FieldId)>,
+    derived_reads: PlanKeys<usize>,
+}
+
+impl FieldProvenance {
+    /// Records whether the latest staged value is an unchanged copy.
+    pub fn write(
+        &mut self,
+        relation: RelationId,
+        row: crate::identity::Id,
+        field: FieldId,
+        copied: bool,
+    ) {
+        let key = (relation, row, field);
+        if copied {
+            self.derived.remove(&key);
+        } else {
+            self.derived.insert(key);
+        }
+    }
+
+    /// Binds a projection to the version visible at its result slot.
+    pub fn read(
+        &mut self,
+        relation: RelationId,
+        row: crate::identity::Id,
+        field: FieldId,
+        slot: usize,
+    ) {
+        if self.derived.contains(&(relation, row, field)) {
+            self.derived_reads.insert(slot);
+        }
+    }
+}
+
 impl Block {
     /// Traces the field written at `pc` to a parameter through fixed projections.
     /// A branch or loop matters only when its result supplies the value or
     /// selects a reference along the path. Callers charge for the prefix.
-    pub fn copies_field(&self, pc: usize, field: FieldId, slots: usize) -> bool {
+    pub fn copies_field(
+        &self,
+        pc: usize,
+        field: FieldId,
+        slots: usize,
+        provenance: &FieldProvenance,
+    ) -> bool {
         use Operation::*;
         let mut path = Vec::new();
         let mut source = match self.instructions[pc].operation {
@@ -91,6 +136,9 @@ impl Block {
         for (index, instruction) in (self.parameters.len()..slots).rev().zip(results) {
             if source.0 as usize != index {
                 continue;
+            }
+            if provenance.derived_reads.contains(&index) {
+                return false;
             }
             source = match &instruction.operation {
                 RowGet { row, field } => {

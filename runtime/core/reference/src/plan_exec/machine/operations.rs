@@ -389,7 +389,8 @@ impl Machine<'_, '_, '_> {
                         None => self.result(Value::Undefined, false).map(Some),
                     };
                 }
-                return Ok(Some(Slot::immutable(self.read_field(
+                return Ok(Some(Slot::immutable(self.project_field(
+                    frame,
                     Self::row_key(&link)?,
                     *field,
                     &link,
@@ -404,7 +405,9 @@ impl Machine<'_, '_, '_> {
                 let Reference::Field { row, field, .. } = Self::reference(&link)? else {
                     return Err(RunFault::InvalidValue.into());
                 };
-                return Ok(Some(Slot::immutable(self.read_field(row, *field, &link)?)));
+                return Ok(Some(Slot::immutable(
+                    self.project_field(frame, row, *field, &link)?,
+                )));
             }
             RowCreate {
                 relation,

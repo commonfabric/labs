@@ -270,6 +270,28 @@ impl LabelDictionary {
         Ok((subject.filter(|_| !ambiguous), label))
     }
 
+    /// Removes value-bound authorship when control flow selects a component.
+    pub fn without_authorship(&mut self, label: &TimedLabel) -> Result<TimedLabel, KernelFault> {
+        let original = self.resolve(label)?;
+        let authored =
+            |atom: &crate::IntegrityAtom| matches!(atom, crate::IntegrityAtom::AuthoredBy { .. });
+        if !original.integrity().iter().any(authored) {
+            return Ok(label.clone());
+        }
+        self.intern(FactoredLabel::new(
+            crate::Label {
+                confidentiality: original.confidentiality().to_vec(),
+                integrity: original
+                    .integrity()
+                    .iter()
+                    .filter(|atom| !authored(atom))
+                    .cloned()
+                    .collect(),
+            },
+            original.exchange_units().to_vec(),
+        )?)
+    }
+
     /// Adds the confidentiality of an observation to an unchanged value.
     pub fn observe(
         &mut self,

@@ -141,7 +141,7 @@ impl Machine<'_, '_, '_> {
                 Some(item) => self.select_field(item),
             },
             Value::Reference(Reference::Row(key)) => self
-                .read_field(key, field, &source)
+                .project_field(frame, key, field, &source)
                 .map(Slot::immutable)
                 .map(Some),
             _ => Err(Failure::invalid_value()),
@@ -785,7 +785,9 @@ impl Machine<'_, '_, '_> {
                 let Reference::Field { row, field, .. } = Self::reference(&link)? else {
                     return Err(Failure::invalid_value());
                 };
-                return Ok(Some(Slot::immutable(self.read_field(row, *field, &link)?)));
+                return Ok(Some(Slot::immutable(
+                    self.project_field(frame, row, *field, &link)?,
+                )));
             }
             RowCreate {
                 relation,

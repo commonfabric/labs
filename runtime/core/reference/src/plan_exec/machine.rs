@@ -135,6 +135,7 @@ struct Machine<'p, 'e, 'k> {
     operands: Option<TimedLabel>,
     changes: Vec<Staged>,
     rows: BTreeMap<super::RowKey, Option<super::Row>>,
+    provenance: FieldProvenance,
     represented_rows: BTreeMap<super::RowKey, String>,
     ordinals: BTreeMap<SiteId, u64>,
     occurrence_ordinal: u64,
@@ -180,6 +181,7 @@ pub(super) fn execute(
         operands: None,
         changes: Vec::new(),
         rows: BTreeMap::new(),
+        provenance: FieldProvenance::default(),
         represented_rows: BTreeMap::new(),
         ordinals: BTreeMap::new(),
         occurrence_ordinal: 0,
@@ -419,8 +421,26 @@ impl<'p> Machine<'p, '_, '_> {
         if depth >= MAX_DEPTH {
             return Err(RunFault::ResourceLimit.into());
         }
+        self.map_children(value, |vm, child| vm.freeze(child, depth + 1))
+    }
+
+    /// A selected container exposes each of its components independently.
+    /// The storage walk has already checked depth and resolved aliases.
+    fn without_authorship(&mut self, mut value: Datum) -> Step<Datum> {
+        value.label = self.labels.without_authorship(&value.label)?;
+        if value.children().next().is_none() {
+            return Ok(value);
+        }
+        self.map_children(value, Self::without_authorship)
+    }
+
+    fn map_children(
+        &mut self,
+        value: Datum,
+        mut visit: impl FnMut(&mut Self, Datum) -> Step<Datum>,
+    ) -> Step<Datum> {
         self.charge(value.children().count() as u64)?;
-        let mut child = |value: &Datum| self.freeze(value.clone(), depth + 1);
+        let mut child = |value: &Datum| visit(self, value.clone());
         let data = match &*value.value {
             Value::Record(fields) => Value::Record(
                 fields

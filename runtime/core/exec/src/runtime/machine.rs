@@ -271,6 +271,7 @@ struct Machine<'p, 'e, 'k> {
     branch: Option<TimedLabel>,
     operands: Option<TimedLabel>,
     overlay: super::Overlay,
+    provenance: FieldProvenance,
     represented_rows: super::RowTable<String>,
     // A staged field keeps the label of its verified event input across
     // admission. Two writes may share a value but have different authors.
@@ -371,6 +372,7 @@ pub(crate) fn execute(
         overlay: Default::default(),
         handler,
         handler_inputs: None,
+        provenance: FieldProvenance::default(),
         represented_rows: Default::default(),
         passed_on: PlanTable::new(),
         ingress,
@@ -719,40 +721,54 @@ impl<'p> Machine<'p, '_, '_> {
         if depth >= MAX_DEPTH {
             return Err(Failure::value_depth());
         }
+        self.map_children(value, |vm, child| vm.freeze(child, depth + 1))
+    }
+
+    /// A selected container exposes each of its components independently.
+    /// The storage walk has already checked depth and resolved aliases.
+    fn without_authorship(&mut self, mut value: Datum) -> Step<Datum> {
+        value.label = self.labels.without_authorship(&value.label)?;
+        if value.children().next().is_none() {
+            return Ok(value);
+        }
+        self.map_children(value, Self::without_authorship)
+    }
+
+    fn map_children(
+        &mut self,
+        value: Datum,
+        mut visit: impl FnMut(&mut Self, Datum) -> Step<Datum>,
+    ) -> Step<Datum> {
         self.charge(value.children().count() as u64)?;
         let mut data = (*value.value).clone();
-        let mut freeze = |child: &mut Datum| -> Step<()> {
-            if child.has_aliases() {
-                *child = self.freeze(child.clone(), depth + 1)?;
-            }
-            Ok(())
-        };
         match &mut data {
             Value::Record(fields) => {
                 for child in fields.values_mut() {
-                    freeze(child)?;
+                    *child = visit(self, child.clone())?;
                 }
             }
             Value::Object(fields) => {
                 for (_, child) in fields {
-                    freeze(child)?;
+                    *child = visit(self, child.clone())?;
                 }
             }
             Value::Array(values) | Value::Set(values) => {
                 for child in values {
-                    freeze(child)?;
+                    *child = visit(self, child.clone())?;
                 }
             }
             Value::Map(entries) => {
                 for (key, value) in entries {
-                    freeze(key)?;
-                    freeze(value)?;
+                    *key = visit(self, key.clone())?;
+                    *value = visit(self, value.clone())?;
                 }
             }
-            Value::Some(child) | Value::Union { payload: child, .. } => freeze(child)?,
+            Value::Some(child) | Value::Union { payload: child, .. } => {
+                *child = visit(self, child.clone())?
+            }
             Value::Reference(super::Reference::Pattern { bindings, .. }) => {
                 for child in bindings.values_mut() {
-                    freeze(child)?;
+                    *child = visit(self, child.clone())?;
                 }
             }
             _ => return Err(Failure::invalid_value()),

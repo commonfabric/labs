@@ -109,6 +109,21 @@ impl Machine<'_, '_, '_> {
         Ok(self.row(key).is_some())
     }
 
+    /// A row or field projection binds its result to the current overlay.
+    pub(super) fn project_field(
+        &mut self,
+        frame: &Frame<'_>,
+        key: &RowKey,
+        field: FieldId,
+        link: &Datum,
+    ) -> Step<Datum> {
+        if self.in_entry_block(frame) {
+            self.provenance
+                .read(key.relation, key.id, field, frame.slots.len());
+        }
+        self.read_field(key, field, link)
+    }
+
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let declared = self
             .environment
@@ -345,22 +360,61 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    fn copies_field(&mut self, frame: &Frame<'_>, field: FieldId, column: &FieldDef) -> Step<bool> {
-        if self.environment.origin != EventOrigin::Engine
-            || !frame.path.is_empty()
-            || self
+    fn in_entry_block(&self, frame: &Frame<'_>) -> bool {
+        frame.path.is_empty()
+            && self
                 .handler
-                .is_none_or(|id| self.plan.handlers[&id].function != frame.function)
-            || column
-                .floor
-                .and_then(|id| self.plan.policies.get(&id))
-                .is_none_or(|policy| policy.authorship.is_none())
+                .is_some_and(|id| self.plan.handlers[&id].function == frame.function)
+    }
+
+    /// A reference can select an authored field even when the link itself
+    /// carries no evidence. The payload is frozen and depth-checked here.
+    fn can_supply_author(&self, value: &Datum) -> Step<bool> {
+        if matches!(*value.value, Value::Reference(_))
+            || self
+                .labels
+                .resolve(&value.label)?
+                .integrity()
+                .iter()
+                .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
         {
+            return Ok(true);
+        }
+        for child in value.children() {
+            if self.can_supply_author(child)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Checks provenance before a staged field can supply another write.
+    fn stage_input(
+        &mut self,
+        frame: &Frame<'_>,
+        key: &RowKey,
+        field: FieldId,
+        value: &mut Datum,
+    ) -> Step<bool> {
+        if self.environment.origin == EventOrigin::Session {
             return Ok(false);
         }
-        let pc = frame.next - 1;
-        self.charge(pc as u64)?;
-        Ok(frame.block.copies_field(pc, field, frame.slots.len()))
+        let relevant =
+            !matches!(*value.value, Value::Undefined) && self.can_supply_author(value)?;
+        let copied = if relevant && self.in_entry_block(frame) {
+            let pc = frame.next - 1;
+            self.charge(pc as u64)?;
+            frame
+                .block
+                .copies_field(pc, field, frame.slots.len(), &self.provenance)
+        } else {
+            false
+        };
+        self.provenance.write(key.relation, key.id, field, copied);
+        if relevant && !copied {
+            *value = self.without_authorship(value.clone())?;
+        }
+        Ok(copied)
     }
 
     /// Resolves declared current-principal claims for this exact write.
@@ -655,6 +709,27 @@ impl Machine<'_, '_, '_> {
             }
             _ => None,
         };
+        if let Destination::Field(relation, field) = destination
+            && policy.integrity.is_none()
+        {
+            let relation = self
+                .plan
+                .relations
+                .get(relation)
+                .ok_or(RunFault::InvalidPlan)?;
+            let field = relation.fields.get(field).ok_or(RunFault::InvalidPlan)?;
+            if let Some(id) = field.write_requirement(&relation.policies)
+                && self
+                    .plan
+                    .policies
+                    .get(&id)
+                    .ok_or(RunFault::InvalidPlan)?
+                    .integrity
+                    != IntegrityExpr::None
+            {
+                return Err(RunFault::PolicyUnavailable.into());
+            }
+        }
         let allowed = self.writer_allowed(destination)?
             && (match existence_ceiling {
                 Some(ceiling) => self.labels.can_write_ids(label, ceiling)?,
@@ -786,9 +861,12 @@ impl Machine<'_, '_, '_> {
         };
         let previous = self.labels.resolve(previous)?.integrity();
         let replacement = self.labels.resolve(replacement)?.integrity();
-        Ok(previous
-            .iter()
-            .all(|atom| replacement.binary_search(atom).is_ok()))
+        // Authorship belongs to the previous value. Only a declared floor
+        // can require the replacement to carry it (LABEL-108).
+        Ok(previous.iter().all(|atom| {
+            matches!(atom, IntegrityAtom::AuthoredBy { .. })
+                || replacement.binary_search(atom).is_ok()
+        }))
     }
 
     pub(super) fn storable(value: &Datum) -> Step<()> {
@@ -828,8 +906,7 @@ impl Machine<'_, '_, '_> {
             return Err(RunFault::InvalidValue.into());
         }
         let attempted = self.operation_label()?;
-        let copied = !matches!(*value.value, Value::Undefined)
-            && self.copies_field(frame, field, field_info)?;
+        let copied = self.stage_input(frame, key, field, &mut value)?;
         value.label = self.attest(key, field, &value, attempted, false, copied)?;
         row.fields.insert(field, value.clone());
         self.stage(
@@ -899,7 +976,7 @@ impl Machine<'_, '_, '_> {
             let attempted = self.labels.join_ids(&existence, &value.label)?;
             let copied = initial.is_some()
                 && owner != Some(*field)
-                && self.copies_field(frame, *field, definition)?;
+                && self.stage_input(frame, &key, *field, &mut value)?;
             value.label = self.attest(&key, *field, &value, attempted, true, copied)?;
             values.insert(*field, value);
         }
