@@ -3429,6 +3429,27 @@ fn incremental_reconnect_rejects_the_retired_session_for_every_first() {
 }
 
 #[test]
+fn reconnect_baseline_for_the_same_view_keeps_mounted_elements() {
+    let mut core = BrowserCore::default();
+    let mut first = baseline(&fixture());
+    core.first(first.clone()).unwrap();
+    let initial = core.tick(1000.).unwrap();
+    assert!(!initial.changes.is_empty());
+
+    core.reconnect();
+    first.sequence = 2;
+    first.request_id = 2;
+    first.session.id = vec![2];
+    core.first(first).unwrap();
+    let renewed = core.tick(1000.).unwrap();
+    assert!(
+        renewed.changes.is_empty(),
+        "expected no DOM teardown on identical renewal baseline, got {:?}",
+        renewed.changes
+    );
+}
+
+#[test]
 fn a_waiting_sibling_can_start_a_new_session_before_recovery_finishes() {
     let (mut core, mut first, mut sibling) = mounted_siblings();
     core.reconnect();
