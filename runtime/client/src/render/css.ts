@@ -94,7 +94,7 @@ function styleProperty(name: string) {
 const custom = /^--[a-zA-Z0-9_-]+$/;
 const number = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
 const length =
-  /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|em|rem|ch|ex|v[wh]|vmin|vmax|[sdl]v[wh]|[sdl]vmin|[sdl]vmax|pt)?$/i;
+  /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|em|rem|ch|ex|v[whib]|vmin|vmax|[sdl]v[whib]|[sdl]vmin|[sdl]vmax|pt)?$/i;
 const family = /^-?[a-z_][a-z0-9_-]*(?: +-?[a-z_][a-z0-9_-]*)*$/i;
 
 /** Accepts plain family names, optionally enclosed by matching quotes. */
@@ -215,19 +215,22 @@ function propertyName(name: string) {
 }
 
 const definiteHeightLength =
-  /^(?:0|(?:\d+(?:\.\d+)?|\.\d+)(?:px|em|rem|ch|ex|cm|mm|in|pt|pc|v[wh]|vmin|vmax|[sdl]v[wh]|[sdl]vmin|[sdl]vmax))$/i;
+  /^(?:0|(?:\d+(?:\.\d+)?|\.\d+)(?:px|em|rem|ch|ex|cm|mm|in|pt|pc|v[whib]|vmin|vmax|[sdl]v[whib]|[sdl]vmin|[sdl]vmax))$/i;
 const heightKeywordOrPercent =
   /^(?:auto|initial|unset|inherit|revert|revert-layer|min-content|max-content|fit-content|stretch|(?:\d+(?:\.\d+)?|\.\d+)%)$/i;
 const positiveAspectRatio =
   /^(?:0*[1-9]\d*(?:\.\d+)?|0?\.\d*[1-9]\d*)(?: *\/ *(?:0*[1-9]\d*(?:\.\d+)?|0?\.\d*[1-9]\d*))?$/;
 
 function isCalcFactorLength(term: string): boolean {
-  const factors = term.trim().split(/\s*[*\/]\s*/);
+  const parts = term.trim().split(/\s*([*\/])\s*/);
   let hasLength = false;
-  for (const raw of factors) {
-    const token = raw.replace(/^[(\s]+|[)\s]+$/g, "");
+  for (let i = 0; i < parts.length; i += 2) {
+    const op = i === 0 ? "*" : parts[i - 1];
+    const token = parts[i].replace(/^[(\s]+|[)\s]+$/g, "");
     if (!token) return false;
-    if (definiteHeightLength.test(token) && token !== "0") {
+    if (op === "/") {
+      if (!number.test(token) || Number(token) === 0) return false;
+    } else if (definiteHeightLength.test(token) && token !== "0") {
       if (hasLength) return false;
       hasLength = true;
     } else if (!number.test(token)) {
