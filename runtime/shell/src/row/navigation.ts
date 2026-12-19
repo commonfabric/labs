@@ -99,6 +99,14 @@ export const shellStyles = `
     flex:1 0 auto; display:flex; flex-direction:column; min-height:0;
     padding-block:24px 48px
   }
+  > main:not(.row-panel):has(
+    > cf-theme > cf-iframe,
+    > cf-theme > cf-theme > cf-iframe,
+    > cf-theme > :where(div, cf-vstack):only-child > cf-iframe,
+    > cf-theme > cf-theme > :where(div, cf-vstack):only-child > cf-iframe
+  ) {
+    padding-block:12px
+  }
   > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))):has(
     > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
     > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
@@ -108,11 +116,15 @@ export const shellStyles = `
   }
   > main:not(.row-panel) {
     & :where(cf-iframe) { min-height:min(28rem, 65dvh) }
+    & > cf-theme > :where(div, cf-vstack):only-child:has(> cf-iframe),
+    & > cf-theme > cf-theme > :where(div, cf-vstack):only-child:has(> cf-iframe) {
+      flex:1 0 auto; display:flex; flex-direction:column; min-height:0
+    }
     & > cf-theme > cf-iframe,
     & > cf-theme > cf-theme > cf-iframe,
-    & > cf-theme > cf-vstack > cf-iframe,
-    & > cf-theme > cf-theme > cf-vstack > cf-iframe {
-      flex:1 0 auto; min-height:min(72dvh, 48rem)
+    & > cf-theme > :where(div, cf-vstack):only-child > cf-iframe,
+    & > cf-theme > cf-theme > :where(div, cf-vstack):only-child > cf-iframe {
+      flex:1 0 0; min-height:max(min(28rem, 65dvh), calc(100dvh - 11rem))
     }
   }
   > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))) {

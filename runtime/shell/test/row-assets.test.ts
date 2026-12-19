@@ -1548,6 +1548,15 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
     expect(hybridBox.frame.height).toBeGreaterThanOrEqual(400);
     expect(Math.abs(hybridBox.frame.height - hybridBox.host.height))
       .toBeLessThanOrEqual(2);
+
+    await page.setViewportSize({ width: 1280, height: 1040 });
+    const tallHybrid = await page.evaluate(() => {
+      const frame = document.querySelector("cf-iframe")!.shadowRoot!
+        .querySelector("iframe")!.getBoundingClientRect();
+      return { height: frame.height, bottom: frame.bottom };
+    });
+    expect(tallHybrid.height).toBeGreaterThan(hybridBox.frame.height + 150);
+    expect(tallHybrid.bottom).toBeGreaterThanOrEqual(1000);
   }, true));
 
 describe("row-assets", () => {
