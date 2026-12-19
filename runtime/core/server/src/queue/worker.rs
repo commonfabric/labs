@@ -1087,7 +1087,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
             // Only the browser adapter owns the checked projection history.
             let core = (self.core as &dyn std::any::Any)
                 .downcast_ref::<crate::exec_core::ExecSpaceCore>()?;
-            core.resume(
+            core.resume_window(
                 CoreRead {
                     worlds: self.worlds,
                     sequencer: self.sequencer,
@@ -1096,6 +1096,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 actor,
                 request.sub_id,
                 last,
+                replacement,
             )
             .ok()?
         };

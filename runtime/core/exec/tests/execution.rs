@@ -3122,6 +3122,59 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
 }
 
 #[test]
+fn reconnect_keeps_the_resumed_siblings_class_and_deadline_in_either_order() {
+    for first_before_frame in [true, false] {
+        let mut core = BrowserCore::default();
+        let mut first = baseline(&fixture());
+        first.rows[0].row.labels.existence = 1;
+        let expires = Label {
+            confidentiality: vec![vec![Atom::Expires(2)]],
+            ..Label::default()
+        };
+        core.first_with_labels(first.clone(), vec![(1, expires.clone())])
+            .unwrap();
+        let mut sibling = first.clone();
+        sibling.subscription.id = 2;
+        sibling.subscription.instance = vec![3];
+        sibling.sequence = 2;
+        core.first(sibling).unwrap();
+        core.tick(1000.).unwrap();
+
+        first.session.id = vec![2];
+        first.request_id = 2;
+        first.sequence = if first_before_frame { 3 } else { 4 };
+        let mut resume = delta(7 - first.sequence, vec![]);
+        resume.deltas[0].subscription = 2;
+        resume.deltas[0].request_id = Some(2);
+        let replace = |core: &mut BrowserCore| {
+            core.first_with_labels(first, vec![(1, Label::default())])
+                .unwrap();
+        };
+        if first_before_frame {
+            replace(&mut core);
+            core.frame(resume).unwrap();
+        } else {
+            core.frame(resume).unwrap();
+            replace(&mut core);
+        }
+        core.tick(1000.).unwrap();
+        assert_eq!(core.next_deadline(1000.), Some(3));
+        let mut conflict = delta(5, vec![]);
+        conflict.deltas[0].subscription = 2;
+        assert_eq!(
+            core.frame_with_labels(conflict, vec![(1, Label::default())]),
+            Err(Refusal::InvalidInput)
+        );
+        let mut next = delta(5, vec![]);
+        next.deltas[0].subscription = 2;
+        core.frame(next).unwrap();
+        core.tick(1000.).unwrap();
+        assert_eq!(core.next_deadline(1000.), Some(3));
+        assert!(core.install_label(1, expires).is_err());
+    }
+}
+
+#[test]
 fn reconnect_without_reads_for_installs_the_redacted_class_atomically() {
     let mut first = baseline(&fixture());
     first.rows[0].row.labels.existence = 1;

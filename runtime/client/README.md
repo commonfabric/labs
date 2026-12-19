@@ -242,14 +242,17 @@ While the trusted confirmation dialog is open, an idle worker can preview a
 reviewed gesture. A preview consumes no event number and creates no pending
 edit. Only confirmation permits the host to attach evidence and send the event.
 If the subscription, positions, gesture, clock second and core state still
-match, the host queues the commit ahead of incoming deliveries and can send
-without waiting for the worker reply. Otherwise it waits for a fresh submission.
-Disconnecting invalidates the review.
+match, the host can send as soon as the bridge confirms it posted the commit to
+the worker. Without that confirmation it waits for the submission result. A
+failed dispatch or a preview unanswered for five seconds closes the session
+without sending the gesture. Disconnecting invalidates the review.
 
 Each authenticated session has its own mapping from class numbers to exposed
 labels. A fresh baseline can therefore redact a principal whose delegation
-expired. A replacement baseline within the session keeps the mapping and always
-enters the core as a baseline, even when the host routes it as a delta.
+expired. Each subscription retains the classes its confirmed rows need across
+incremental catch-up. A live replacement keeps the session mapping and rebuilds
+the review labels from the complete baseline without completing an outstanding
+request.
 
 After a sequence gap, the host delivers a space's frame deltas and outcomes
 together once all its recovering subscriptions install replacement baselines.

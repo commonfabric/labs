@@ -137,9 +137,25 @@ impl Server {
         sub_id: u32,
         positions: Option<Positions>,
     ) -> ServerMessage {
+        self.request_window(
+            socket,
+            sub_id,
+            if positions.is_some() { 2 } else { 1 },
+            positions,
+        )
+        .await
+    }
+
+    async fn request_window(
+        &self,
+        socket: &mut Socket,
+        sub_id: u32,
+        request_id: u32,
+        positions: Option<Positions>,
+    ) -> ServerMessage {
         let request = ClientMessage::Subscribe(SubscribeMessage {
             sub_id,
-            request_id: if positions.is_some() { 2 } else { 1 },
+            request_id,
             space: installed::id(1).to_vec(),
             instance: self.instance.to_vec(),
             view: fixture::VIEW.0,
@@ -263,6 +279,44 @@ async fn t_server_18_resume_sends_incremental_changes_when_retained() {
     assert_eq!(next.seq, 2);
     assert!(contains(&next.deltas[0].delta, 14));
     next.seq = 3;
+    apply(&mut client, ServerMessage::Frame(next));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reconnect_replaces_one_window_and_resumes_its_sibling() {
+    let server = Server::start().await;
+    let (mut writer, _) = server.first(2).await;
+    server.commit(&mut writer, 11, 128).await;
+    let (mut reader, first) = server.first(1).await;
+    let mut client = Core::default();
+    let held = first.positions;
+    apply(&mut client, ServerMessage::First(first));
+    apply(&mut client, server.subscribe(&mut reader, 2, None).await);
+    drop(reader);
+    server.commit(&mut writer, 12, 128).await;
+
+    let mut reader = server.socket(1).await;
+    let ServerMessage::First(mut fresh) = server.request_window(&mut reader, 1, 2, None).await
+    else {
+        panic!("Expected a replacement baseline")
+    };
+    fresh.seq = 3;
+    apply(&mut client, ServerMessage::First(fresh));
+    let ServerMessage::Frame(mut resume) = server.subscribe(&mut reader, 2, Some(held)).await
+    else {
+        panic!("Expected a sibling catch-up")
+    };
+    assert_eq!(resume.deltas[0].sub_id, 2);
+    assert!(contains(&resume.deltas[0].delta, 12));
+    resume.seq = 4;
+    apply(&mut client, ServerMessage::Frame(resume));
+    server.commit(&mut writer, 13, 128).await;
+    let ServerMessage::Frame(mut next) = receive(&mut reader).await else {
+        panic!("Expected both windows to stay subscribed")
+    };
+    assert_eq!(next.deltas.len(), 2);
+    next.seq = 5;
     apply(&mut client, ServerMessage::Frame(next));
     server.stop().await;
 }

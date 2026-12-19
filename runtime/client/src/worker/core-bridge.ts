@@ -21,8 +21,16 @@ export interface CoreBridge {
   /** The bridge implements read-only preparation of reviewed gestures. */
   canPrepare?(): boolean;
 
-  /** Submits or previews a timed gesture, or maps a stateless edit. */
-  submit(buffer: Bytes, nowMs: number, mode?: "mapping" | "prepare"): CoreReply;
+  /**
+   * Submits or previews a timed gesture, or maps a stateless edit. A worker
+   * bridge calls `dispatched` synchronously after posting the request.
+   */
+  submit(
+    buffer: Bytes,
+    nowMs: number,
+    mode?: "mapping" | "prepare",
+    dispatched?: () => void,
+  ): CoreReply;
 
   /** Flushes released changes with the host's current time in milliseconds. */
   tick(nowMs: number): CoreReply;

@@ -799,6 +799,17 @@ impl ExecSpaceCore {
         sub: u32,
         requested: crate::protocol::Positions,
     ) -> HostResult<crate::protocol::FrameMessage> {
+        self.resume_window(read, actor, sub, requested, false)
+    }
+
+    pub(crate) fn resume_window(
+        &self,
+        read: CoreRead,
+        actor: ActingSession,
+        sub: u32,
+        requested: crate::protocol::Positions,
+        same_session: bool,
+    ) -> HostResult<crate::protocol::FrameMessage> {
         let host = &self.bindings;
         let peer = host
             .peers
@@ -882,7 +893,33 @@ impl ExecSpaceCore {
         )?;
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
-        let classes = classes.into_iter().collect::<Vec<_>>();
+        // Positions carry no record of the old reads-for delegation. Only
+        // another user's identity can change exposure under redact_for_viewer.
+        let depends_on_reader = |atom: &Atom| matches!(atom, Atom::User(id) | Atom::DisplayableToUser(id) if id != &peer.session.principal);
+        let resume_classes = |classes: BTreeMap<u32, Label>| -> HostResult<Vec<_>> {
+            if !same_session
+                && classes.values().any(|label| {
+                    label
+                        .confidentiality
+                        .iter()
+                        .flatten()
+                        .any(depends_on_reader)
+                        || label.integrity.iter().any(|atom| {
+                            matches!(
+                                atom,
+                                IntegrityAtom::PolicyCertified {
+                                    enforcer: Some(enforcer),
+                                    ..
+                                } if depends_on_reader(enforcer)
+                            )
+                        })
+                })
+            {
+                return Err("Label exposure requires a fresh baseline".into());
+            }
+            Ok(classes.into_iter().collect())
+        };
+        let classes = resume_classes(classes)?;
         let reader = take_reader(&mut policy);
         let baseline = client::First {
             policy: policy.clone(),
@@ -996,7 +1033,7 @@ impl ExecSpaceCore {
         for row in peer.recipient.support(sub) {
             classes.extend(table(read.labels, &policy, std::slice::from_ref(row))?);
         }
-        let classes = classes.into_iter().collect::<Vec<_>>();
+        let classes = resume_classes(classes)?;
         let delivery = checked(with_release_reader(reader.clone(), || {
             CheckedFrame::check_views(
                 &frame,

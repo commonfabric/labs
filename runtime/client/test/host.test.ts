@@ -42,6 +42,7 @@ import {
   encodeSpaceMessage,
   type SpaceRequest,
 } from "../src/protocol/space.ts";
+import { ReviewLabels, templateEvidence } from "../src/trusted/interaction.ts";
 import { testDom } from "./dom.ts";
 import {
   binding,
@@ -256,7 +257,8 @@ function fixture(
     & {
       callerOwnedCore?: boolean;
       paired?: boolean;
-      prepare?: boolean | "error";
+      prepare?: boolean | "error" | "stall";
+      commit?: CoreBridge["submit"];
     },
 ) {
   const {
@@ -265,6 +267,7 @@ function fixture(
     onLoadingChange,
     paired,
     prepare,
+    commit,
     ...limits
   } = options ?? {};
   const { document, root } = testDom();
@@ -346,7 +349,7 @@ function fixture(
       return onDeliver(message);
     },
     canPrepare: () => Boolean(prepare),
-    submit(bytes, now, mode) {
+    submit(bytes, now, mode, dispatched) {
       submissions.push(mode ?? "commit");
       times.push({ entry: "submit", now });
       const reader = new FrameReader(bytes);
@@ -354,6 +357,7 @@ function fixture(
       if (eventType !== "click") throw new Error("Unexpected gesture");
       reader.end();
       if (mode === "prepare") {
+        if (prepare === "stall") return new Promise<Bytes>(() => {});
         if (prepare === "error") {
           const writer = new FrameWriter();
           writer.u8(1);
@@ -363,6 +367,8 @@ function fixture(
         }
         return reply(gestures[0]!);
       }
+      if (commit) return commit(bytes, now, mode, dispatched);
+      dispatched?.();
       const result = gestures.shift()!;
       if (!prepare) return reply(result);
       return committedReply.promise.then(() =>
@@ -1223,6 +1229,85 @@ describe("host", () => {
       expect(f.deliveries.at(-1)?.kind).toBe("frame");
       expect(f.modes.at(-1)).toBe("live");
       expect(f.errors).toEqual([]);
+    });
+
+    it("reviews the new row and labels from an unsolicited First", async () => {
+      const payload = JSON.stringify({
+        user_inputs: {},
+        template_hash: newHash,
+        action_node: 3,
+        instance: newHash,
+        owning_row: newHash,
+        gesture_time: 1000,
+      });
+      const f = fixture(undefined, {
+        confirmReview: () => Promise.resolve({ payload, signature: empty }),
+      });
+      f.transport.welcome = {
+        kind: "welcome",
+        interaction: Uint8Array.of(1),
+        principal: "viewer",
+        expires: 1000n,
+        renewalNonce: empty,
+        retryWindowMs: 100n,
+        limits: { message: 100000, window: 100, eventsPerSecond: 10 },
+        token: empty,
+        serverSignature: empty,
+      };
+      f.show();
+      const request = f.transport.subscriptions()[0]!;
+      const w = new FrameWriter("payload");
+      w.u32(0);
+      w.u32(1);
+      w.u32(request.view);
+      w.u32(0);
+      w.u32(2);
+      // Window existence and a new row sharing one label.
+      w.u8(3);
+      w.u32(0);
+      w.blob(Uint8Array.of(7));
+      w.u8(2);
+      w.bytes(Uint8Array.fromHex(newHash));
+      w.bool(true);
+      w.u32(0);
+      w.u32(1);
+      w.u32(0);
+      w.bool(true);
+      w.bool(false);
+      w.bool(false);
+      w.u32(1);
+      w.u32(0);
+      w.u32(0);
+      const rows = w.finish();
+      const replacement = { ...first(request, 2n), rows };
+      const bytes = encodeMessage(replacement);
+      baselineMode.set(bytes, "live");
+      f.stage([setHole(1, 0, "replacement")]);
+      f.transport.listener!.receive(bytes);
+      f.scheduler.paint();
+      f.root.elements("button")[0]!.dispatch(new Event("focusin"));
+      f.submit({ event: event("approved"), changes: [] });
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
+
+      const labels = new ReviewLabels();
+      labels.apply(rows, false);
+      const bindings = labels.bindings({
+        view: request.view,
+        template: 0,
+        planHash: oldHash,
+        columns: new Map([["0", 0]]),
+        disclosed: { "0": "replacement" },
+      })!;
+      expect(f.errors).toEqual([]);
+      expect(f.transport.events()[0]?.evidence).toEqual(
+        templateEvidence(
+          { seq: 2n, bindings },
+          request,
+          replacement.positions,
+          payload,
+        ),
+      );
+      await f.host.close();
     });
 
     it("preserves the original negotiation and delta count through recovery", () => {
@@ -2915,6 +3000,76 @@ describe("host", () => {
     });
   });
 });
+
+for (const failure of ["closed worker", "unanswered preview"] as const) {
+  it(
+    "closes without sending a reviewed gesture on failure of the worker (" +
+      failure + ")",
+    async () => {
+      const url = new URL("data:text/javascript,self.onmessage=()=>{}");
+      const worker = openWorkerCore(url, url);
+      const opened = Promise.withResolvers<void>();
+      const confirmation = Promise.withResolvers<
+        { payload: string; signature: Bytes }
+      >();
+      const released = Promise.withResolvers<void>();
+      const f = fixture(undefined, {
+        prepare: failure === "closed worker" ? true : "stall",
+        commit: worker.core.submit,
+        confirmReview: () => {
+          opened.resolve();
+          return confirmation.promise;
+        },
+        releaseCore: () => {
+          worker.close();
+          released.resolve();
+        },
+      });
+      try {
+        f.show();
+        f.root.elements("button")[0]!.dispatch(new Event("focusin"));
+        f.transport.listener!.receive(encodeSpaceMessage({
+          kind: "nonce",
+          requestId: 2,
+          seq: 2n,
+          nonce: oldHash,
+          expiresAtMs: 60000n,
+        }));
+        f.submit({ event: event("approved"), changes: [] });
+        await opened.promise;
+        expect(f.submissions).toEqual(["prepare"]);
+        if (failure === "closed worker") {
+          worker.close();
+          confirmation.resolve({
+            payload: "approval",
+            signature: new Uint8Array(5261),
+          });
+        } else {
+          confirmation.reject(new Error("Canceled"));
+          f.transport.receive(frame(3n));
+          f.scheduler.advance(5000);
+        }
+        await released.promise;
+        expect(f.submissions).toEqual(
+          failure === "closed worker" ? ["prepare", "commit"] : ["prepare"],
+        );
+        expect(f.errors).toHaveLength(1);
+        expect(f.errors[0]).toEqual(
+          new Error(
+            failure === "closed worker"
+              ? "Browser core worker shut down"
+              : "Browser core preview timed out",
+          ),
+        );
+        expect(f.transport.events()).toEqual([]);
+        expect(f.transport.closed).toBe(true);
+        expect(f.scheduler.timers.size).toBe(0);
+      } finally {
+        await f.host.close();
+      }
+    },
+  );
+}
 
 for (
   const action of [

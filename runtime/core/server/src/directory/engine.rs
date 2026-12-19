@@ -484,11 +484,10 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 return None;
             }
             let directory = self.directory.upgrade()?;
-            let turn = self
-                .reads
-                .lock()
-                .unwrap()
-                .target(&directory, target.space)?;
+            // Parallel recipients share this lock. Release the exclusive
+            // destination turn before the next recipient tries to acquire it.
+            let mut reads = self.reads.lock().unwrap();
+            let turn = reads.target(&directory, target.space)?;
             let live = turn.slot.live.as_ref()?;
             let role = peer.access(live).filter(|r| r.can_read())?;
             let address = Address::new(
@@ -2110,6 +2109,11 @@ mod recovery {
     }
 
     #[test]
+    fn parallel_subscribers_resolve_the_same_external_link() -> HostResult<()> {
+        exercise(Case::ExternalLinks)
+    }
+
+    #[test]
     fn links_and_title_use_the_engine_for_peer_edits() -> HostResult<()> {
         exercise(Case::LinkList)
     }
@@ -2247,6 +2251,7 @@ mod recovery {
     }
 
     enum Case {
+        ExternalLinks,
         ColumnBudget,
         Columns,
         Remove,
@@ -2787,6 +2792,43 @@ mod recovery {
                 ServerMessage::decode(&output.try_recv()?.0)?,
                 ServerMessage::First(_)
             ));
+        }
+        if matches!(case, Case::ExternalLinks) {
+            use crate::exec_core::DirectoryLinks;
+            use commonfabric_core_store::instances::ExternalInstance;
+
+            let target = ExternalInstance {
+                space: id,
+                instance: root.id,
+            };
+            let reads = Arc::new(Mutex::new(LinkReads::default()));
+            let start = std::sync::Barrier::new(2);
+            let source = || -> HostResult<Store> {
+                let mut store = Store::open_in_memory()?;
+                store.prepare_instances()?;
+                store.write(|w| w.bind_external_instance(target))?;
+                Ok(store)
+            };
+            let sources = (source()?, source()?);
+            let project = |peer: &Arc<Peer>, store: Store| {
+                let links = Destinations {
+                    columns: peer.columns.clone(),
+                    reads: reads.clone(),
+                    space: [8; 32],
+                    directory: Arc::downgrade(shared),
+                    peer: Arc::downgrade(peer),
+                };
+                start.wait();
+                links.inside(&store, *target.handle().as_bytes())
+            };
+            let (a, b) = std::thread::scope(|scope| {
+                let other = scope.spawn(|| project(&reader, sources.0));
+                (project(&writer, sources.1), other.join().unwrap())
+            });
+            assert!(a.is_some());
+            assert_eq!(a, b);
+            assert!(reads.lock().unwrap().busy.is_empty());
+            return Ok(());
         }
         if matches!(case, Case::ColumnBudget) {
             let field = plan.interface.field_scopes.keys().next().unwrap().clone();

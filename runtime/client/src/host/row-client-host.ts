@@ -22,6 +22,7 @@ import {
 import { CollaborativeEditor } from "../bindings/collaborative.ts";
 import {
   type Bytes,
+  decodeMessage,
   encodeMessage,
   encodeOutcomeQuery,
   encodeTextEdit,
@@ -50,6 +51,7 @@ import {
   type WindowMessage,
 } from "../protocol/mod.ts";
 import {
+  baselineMode,
   FrameReader,
   MAX_FRAME_BYTES,
   readCoreReply,
@@ -236,6 +238,7 @@ interface DeferredFrame extends RecoveryFrame {
 }
 
 const maxQueuedDeliveries = 256;
+const previewTimeoutMs = 5000;
 
 function copyWindow(window: ViewWindow): ViewWindow {
   return { cursor: window.cursor.slice(), count: window.count };
@@ -278,6 +281,7 @@ export class RowClientHost {
   #queue: Job[] = [];
   #turn = 0;
   #prepareWhenIdle?: () => void;
+  #cancelPreview?: () => void;
   #applied = 0n;
   #queuedDeliveryBytes = 0;
   #deferredDeliveryBytes = 0;
@@ -687,7 +691,7 @@ export class RowClientHost {
       }
       return this.#enter(
         "submit",
-        () => core.submit(bytes, time, "prepare"),
+        () => this.#preview(core.submit(bytes, time, "prepare")),
         (payload) => {
           const result = codec.decodeSubmit(payload);
           if (result.event && result.subId === sub.view.subId) {
@@ -696,6 +700,21 @@ export class RowClientHost {
         },
         "preview",
       );
+    });
+  }
+
+  /** Bounds the serialized turn when a worker stops answering previews. */
+  #preview(reply: CoreReply): CoreReply {
+    if (!(reply instanceof Promise)) return reply;
+    const deadline = Promise.withResolvers<Bytes>();
+    const cancel = this.#scheduler.delay(
+      () => deadline.reject(new Error("Browser core preview timed out")),
+      previewTimeoutMs,
+    );
+    this.#cancelPreview = cancel;
+    return Promise.race([reply, deadline.promise]).finally(() => {
+      cancel();
+      this.#cancelPreview = undefined;
     });
   }
 
@@ -759,12 +778,14 @@ export class RowClientHost {
           event: { ...prepared.event, createdAtMs: now },
         }
         : undefined;
+      let dispatched = false;
+      const onDispatch = preview ? () => dispatched = true : undefined;
       const reply = this.#enter(
         "submit",
-        () => core.submit(bytes, now),
+        () => core.submit(bytes, now, undefined, onDispatch),
         (payload) => {
           const result = codec.decodeSubmit(payload);
-          if (preview) {
+          if (preview && dispatched) {
             if (
               !result.event || result.subId !== preview.subId ||
               !deepEqual(result.event, preview.event, compareBytes)
@@ -778,12 +799,12 @@ export class RowClientHost {
           submitted?.(result);
           trackEditReply(event, result.changes);
           this.#apply(result);
-          if (!preview) this.#flushEvents();
+          if (!dispatched) this.#flushEvents();
         },
       );
       // Only a confirmed review reaches this point. The commit is already
       // queued in the worker, ahead of any receipt for this invocation.
-      if (preview) {
+      if (preview && dispatched) {
         register(preview.subId, preview.event);
         this.#flushEvents();
       }
@@ -826,6 +847,7 @@ export class RowClientHost {
     if (this.#closing) return this.#closing;
     // Cleanup can dispose the renderer once a synchronous callback returns.
     this.#closing = Promise.resolve().then(() => this.#releaseSession());
+    this.#cancelPreview?.();
     this.#cancelSettlement?.();
     this.#settlement?.reject(new Error("Row session closed"));
     this.#settlement = undefined;
@@ -1116,8 +1138,13 @@ export class RowClientHost {
       | Settled
       | Extract<SpaceReply, { kind: "nonce" }>;
     try {
-      const decoded = decodeRowDelivery(bytes);
+      // Keep a live baseline intact for the review projection. Its request
+      // number identifies the held window and cannot settle a new request.
+      const decoded = baselineMode.get(bytes) === "live"
+        ? decodeMessage(bytes)
+        : decodeRowDelivery(bytes);
       if (decoded.kind === "unknown") return;
+      if (!("seq" in decoded)) throw new TypeError("Expected a server message");
       message = decoded;
       if (bytes[5] === 43 && decoded.kind === "frame") {
         bytes = encodeMessage(decoded);
@@ -1265,9 +1292,11 @@ export class RowClientHost {
     deliveryBytes: number,
     journaled = false,
   ): void {
-    const response = message.kind === "first" || message.kind === "refusal"
-      ? message
-      : undefined;
+    const live = message.kind === "first" && baselineMode.get(bytes) === "live";
+    const response =
+      !live && (message.kind === "first" || message.kind === "refusal")
+        ? message
+        : undefined;
     if (response) {
       if (
         !this.#matchesRequest(response) ||
@@ -1323,6 +1352,10 @@ export class RowClientHost {
     this.#enqueue(
       () => {
         if (response && !this.#matchesRequest(response)) return;
+        if (
+          live && (!this.#subscriptions.has(message.subId) ||
+            this.#recoveringSubs.has(message.subId))
+        ) return;
         if (
           message.kind === "stream" && this.#recoveringSubs.has(message.subId)
         ) {
@@ -1499,7 +1532,7 @@ export class RowClientHost {
         ),
       ];
       this.#applied = ordinal;
-      this.#applyDelivery(delivery, epoch);
+      this.#applyDelivery(delivery, epoch, baselineMode.get(input) === "live");
     };
     if (action === "paint" && core.deliverAndTick) {
       const now = this.#clock.now();
@@ -1641,7 +1674,7 @@ export class RowClientHost {
     this.#cancelEventRetry = undefined;
   }
 
-  #applyDelivery(message: ViewMessage, epoch: number): void {
+  #applyDelivery(message: ViewMessage, epoch: number, live: boolean): void {
     const transport = this.#options.transport;
     if (
       this.#options.confirmReview && transport.welcome?.interaction &&
@@ -1684,7 +1717,7 @@ export class RowClientHost {
           sub.positions = message.positions;
           sub.includeChanges = false;
           if (
-            epoch === this.#recoveryEpoch &&
+            !live && epoch === this.#recoveryEpoch &&
             sub.request?.requestId === message.requestId
           ) {
             this.#completeRequest(sub);
