@@ -217,6 +217,47 @@ pub(crate) struct Program {
     name: String,
 }
 
+fn root_prefix(path: &str) -> Option<&str> {
+    if let Some(hash) = path.find('#') {
+        let tail = &path[hash + 1..];
+        let end = tail.find(['/', '.'])?;
+        Some(&path[..hash + 1 + end])
+    } else {
+        path.rsplit_once('.').map(|(root, _)| root)
+    }
+}
+
+fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a str> {
+    let root_view = crate::http::root_view(plan);
+    if let Some(root) = lock.views.active.iter().find_map(|(path, n)| {
+        let id = ViewId(*n);
+        (plan.interface.outputs.contains_key(&id) || root_view == Some(id))
+            .then(|| root_prefix(path))?
+    }) {
+        return Some(root);
+    }
+    if let Some(root) = lock.exports.active.iter().find_map(|(path, n)| {
+        let rest = path
+            .strip_prefix("verb:")
+            .filter(|_| plan.interface.verbs.contains_key(&VerbId(*n)))
+            .or_else(|| {
+                path.strip_prefix("input:")
+                    .filter(|_| plan.inputs.contains_key(&InputId(*n)))
+            })?;
+        root_prefix(rest)
+    }) {
+        return Some(root);
+    }
+    if let Some((root, _, _, _)) = crate::exec_core::cursor::singletons(plan, lock).next() {
+        return Some(root);
+    }
+    lock.relations.active.iter().find_map(|(path, n)| {
+        plan.relations
+            .contains_key(&RelationId(*n))
+            .then(|| root_prefix(path))?
+    })
+}
+
 impl Program {
     pub(super) fn load(live: &Live, p: &InstancePlan) -> Option<Self> {
         let assets = live.application.assets(live.core.store(), p.hash).ok()?;
@@ -230,24 +271,7 @@ impl Program {
     ) -> Option<Self> {
         let plan = assets.entries.get(&hash)?.installed.verified();
         let lock = PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()?;
-        let name = lock
-            .relations
-            .active
-            .iter()
-            .find_map(|(path, n)| {
-                plan.relations
-                    .contains_key(&RelationId(*n))
-                    .then(|| path.rsplit_once('/').map(|(root, _)| root.to_owned()))?
-            })
-            .or_else(|| {
-                // A provider can export a view without any singleton state.
-                lock.views.active.iter().find_map(|(path, n)| {
-                    plan.interface
-                        .outputs
-                        .contains_key(&ViewId(*n))
-                        .then(|| path.rsplit_once('.').map(|(root, _)| root.to_owned()))?
-                })
-            })?;
+        let name = declaration_name(plan.executable(), &lock)?.to_owned();
         Some(Self {
             assets,
             hash,
@@ -1220,17 +1244,8 @@ pub(super) fn child(
         .ok_or("Missing child")?
         .installed
         .verified();
-    let name = source
-        .lock
-        .relations
-        .active
-        .iter()
-        .find_map(|(path, n)| {
-            plan.relations
-                .contains_key(&RelationId(*n))
-                .then(|| path.rsplit_once('/').map(|(root, _)| root))?
-        })
-        .ok_or("Missing child declaration")?;
+    let name =
+        declaration_name(plan.executable(), &source.lock).ok_or("Missing child declaration")?;
     let provider = Declaration {
         plan,
         lock: &source.lock,
@@ -1439,17 +1454,7 @@ pub(super) fn capture(
         .ok_or("Missing child")?
         .installed
         .verified();
-    let name = source
-        .lock
-        .relations
-        .active
-        .iter()
-        .find_map(|(path, n)| {
-            plan.relations
-                .contains_key(&RelationId(*n))
-                .then(|| path.rsplit_once('/').map(|(root, _)| root))?
-        })
-        .ok_or("Missing declaration")?;
+    let name = declaration_name(plan.executable(), &source.lock).ok_or("Missing declaration")?;
     let child = Declaration {
         plan,
         lock: &source.lock,
@@ -2860,5 +2865,145 @@ export const Book = pattern((s:PatternState<State>)=>({
     }
     stop.cancel();
     server.await??;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn declaration_name_handles_imported_modules_collections_and_requests() -> HostResult<()> {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    let compile = |entry: &str, modules: &[(&str, &str)]| -> (ExecutablePlan, PlanLock) {
+        let request = CompileRequest {
+            entry: entry.into(),
+            modules: modules
+                .iter()
+                .map(|(path, source)| ((*path).into(), (*source).into()))
+                .collect(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let compiled = match compile_in_process(&request) {
+            CompileResponse::Analyzed {
+                executable: Some(compiled),
+                ..
+            } => compiled,
+            other => panic!("failed to compile declaration_name test pattern: {other:?}"),
+        };
+        let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
+        let lock = compiled.updated_lock;
+        (plan, lock)
+    };
+    // 1. Imported module path containing `/` with collection-only `[UI]` pattern.
+    let imported = r#"
+import {pattern, UI, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+interface State { sources: PerUser<Default<{ label: string }[], []>> }
+export const Consumer = pattern((s: PatternState<State>) => ({
+    [UI]: <div>{s.sources.length}</div>,
+}));
+"#;
+    let entry_reexport = r#"import { Consumer } from "./dir/file.tsx"; export default Consumer;"#;
+    let (plan, lock) = compile(
+        "main.tsx",
+        &[("main.tsx", entry_reexport), ("dir/file.tsx", imported)],
+    );
+    let expected = lock
+        .views
+        .active
+        .keys()
+        .find(|k| k.ends_with(".[UI]"))
+        .and_then(|k| k.strip_suffix(".[UI]"))
+        .unwrap()
+        .to_owned();
+    assert!(expected.contains("dir/file.tsx#Consumer"), "{expected}");
+    assert_eq!(declaration_name(&plan, &lock), Some(expected.as_str()));
+    // 2. Strip views and exports so only collection relations remain (including nested `.a.b` and `/request/0`).
+    let mut relation_only = lock.clone();
+    relation_only.views.active.clear();
+    relation_only.exports.active.clear();
+    assert_eq!(
+        declaration_name(&plan, &relation_only),
+        Some(expected.as_str())
+    );
+    let rel_id = *plan.relations.keys().next().unwrap();
+    for (lock_key, want) in [
+        ("dir/file.tsx#Consumer.sources", "dir/file.tsx#Consumer"),
+        ("dir/file.tsx#Consumer.a.b", "dir/file.tsx#Consumer"),
+        ("entry#Consumer/request/0", "entry#Consumer"),
+        ("entry#Consumer/PerUser", "entry#Consumer"),
+    ] {
+        let mut synthetic = relation_only.clone();
+        synthetic.relations.active.clear();
+        synthetic.relations.active.insert(lock_key.into(), rel_id.0);
+        assert_eq!(
+            declaration_name(&plan, &synthetic),
+            Some(want),
+            "lock_key={lock_key}"
+        );
+    }
+    // 3. Output-only pattern without relations, including dotted export names.
+    let provider = r#"
+import {pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Empty {}
+export const Provider = pattern((_s: PatternState<Empty>) => ({
+    "stats.count": "ready",
+}));
+"#;
+    let (provider_plan, provider_lock) = compile("main.tsx", &[("main.tsx", provider)]);
+    assert!(
+        provider_lock
+            .views
+            .active
+            .keys()
+            .any(|k| k == "entry#Provider.stats.count"),
+        "{:?}",
+        provider_lock.views.active
+    );
+    assert_eq!(
+        declaration_name(&provider_plan, &provider_lock),
+        Some("entry#Provider")
+    );
+    // 4. Child with forwarded writable field shares parent's relation in the lock
+    //    (where `entry#App/PerSpace` sorts before `entry#Button`), yet resolves to `entry#Button`.
+    let writable_child = r#"
+import {UI, pattern, handler, type PatternState} from "@commonfabric/pattern-language";
+interface Counter { count: number }
+const increment = handler<void, Counter>((_, s) => { s.count = s.count + 1; });
+export const Button = pattern((s: PatternState<Counter>) => ({
+    [UI]: <button onClick={increment(s)}>{s.count}</button>
+}));
+export const App = pattern((s: PatternState<Counter>) => ({
+    [UI]: <Button count={s.count} />
+}));
+"#;
+    let writable_req = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), writable_child.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    };
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compile_in_process(&writable_req)
+    else {
+        panic!("failed to compile writable child fixture");
+    };
+    let app_plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
+    let child_plan =
+        commonfabric_core_ir::plan::decode_executable(&compiled.links[0].plan_bytes).unwrap();
+    assert_eq!(
+        declaration_name(&app_plan, &compiled.updated_lock),
+        Some("entry#App")
+    );
+    assert_eq!(
+        declaration_name(&child_plan, &compiled.updated_lock),
+        Some("entry#Button")
+    );
     Ok(())
 }
