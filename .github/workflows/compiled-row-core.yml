@@ -58,7 +58,8 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      - name: 🔧 Set up Deno for compiled workload tests
+      - &native-deno
+        name: 🔧 Set up Deno for compiled workload tests
         uses: ./.github/actions/deno-setup
         with:
           cache: "false"
@@ -95,7 +96,8 @@ jobs:
             fi
           fi
 
-      - name: 🔧 Install the workspace toolchain
+      - &native-toolchain
+        name: 🔧 Install the workspace toolchain
         if: &build steps.changes.outputs.unchanged != 'true'
         run: rustup show
 
@@ -129,9 +131,11 @@ jobs:
       - name: 🧪 Run native tests
         if: *build
         run: |
-          # The server's signed worker fixture launches the sibling binary.
-          cargo build --locked -p harness-binary --bin cf-harness
-          cargo test --locked --workspace --exclude commonfabric-core-workloads
+          # Keep the features the server's dev-dependencies contribute to
+          # the workspace even though its tests run on another runner.
+          cargo test --locked --workspace \
+            --exclude commonfabric-core-workloads --exclude commonfabric-core-server \
+            --features commonfabric-core-server/measure,commonfabric-core-store/test-support
 
       - name: 🧪 Check native pattern language table parity
         if: *build
@@ -143,6 +147,26 @@ jobs:
         working-directory: .
         run: deno test -A --frozen --shuffle=$(deno task -q test-seed) patterns/showcase/iframe-*/*.test.mts
 
+  rust-server:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - *checkout
+      - *native-deno
+      - *core-changes
+      - *native-toolchain
+      - *rust-cache
+
+      - name: 🧪 Run native server tests
+        if: *build
+        run: |
+          # The server's signed worker fixture launches the sibling binary.
+          cargo build --locked -p harness-binary --bin cf-harness
+          cargo test --locked -p commonfabric-core-server
+
   rust-workloads:
     timeout-minutes: 60
     runs-on: ubuntu-24.04
@@ -151,18 +175,9 @@ jobs:
         working-directory: runtime/core
     steps:
       - *checkout
-
-      - name: 🔧 Set up Deno for compiled workload tests
-        uses: ./.github/actions/deno-setup
-        with:
-          cache: "false"
-
+      - *native-deno
       - *core-changes
-
-      - name: 🔧 Install the workspace toolchain
-        if: *build
-        run: rustup show
-
+      - *native-toolchain
       - *rust-cache
 
       - name: 🧪 Run native workload tests
