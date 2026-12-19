@@ -272,7 +272,7 @@ fn t_ident_3_and_13_gesture_is_bound_to_the_authenticated_device() {
         1,
     )
     .unwrap();
-    let review = |proof: &[u8]| {
+    let review = |key: &[u8], signature: &[u8]| {
         session.event(
             1,
             &did(8),
@@ -281,19 +281,33 @@ fn t_ident_3_and_13_gesture_is_bound_to_the_authenticated_device() {
                 reviewed: true,
                 evidence: Some(Gesture {
                     payload: b"review",
-                    proof,
+                    key,
+                    signature,
                 }),
                 ..event()
             },
         )
     };
-    assert_eq!(review(&key(2).try_sign(b"review").unwrap()), Ok(None));
+    let signed = |n: u8| key(n).try_sign_bare(b"review").unwrap();
+    assert_eq!(review(key(2).public_key(), &signed(2)), Ok(None));
     assert_eq!(
-        review(&key(1).try_sign(b"review").unwrap()),
+        review(key(1).public_key(), &signed(1)),
         Err(ReasonClass::Evidence)
     );
-    assert_eq!(review(&[0; 64]), Err(ReasonClass::Evidence));
-    assert_eq!(review(&[0; 5325]), Err(ReasonClass::Evidence));
+    // The session's key beside another key's signature, and the reverse.
+    assert_eq!(
+        review(key(2).public_key(), &signed(1)),
+        Err(ReasonClass::Evidence)
+    );
+    assert_eq!(
+        review(key(1).public_key(), &signed(2)),
+        Err(ReasonClass::Evidence)
+    );
+    assert_eq!(review(&[0; 64], &signed(2)), Err(ReasonClass::Evidence));
+    assert_eq!(
+        review(key(2).public_key(), &[0; 64]),
+        Err(ReasonClass::Evidence)
+    );
 }
 
 #[test]
@@ -385,13 +399,15 @@ fn t_ident_5_no_reviewed_action_even_for_an_owner() {
     )
     .unwrap();
     let members = home(id(1));
-    let copied = key(1).try_sign(b"review").unwrap();
+    let copier = key(1);
+    let copied = copier.try_sign_bare(b"review").unwrap();
     let action = |e| session.event(1, &did(8), &members, &e);
     assert_eq!(
         action(Event {
             evidence: Some(Gesture {
                 payload: b"review",
-                proof: &copied
+                key: copier.public_key(),
+                signature: &copied,
             }),
             ..event()
         }),

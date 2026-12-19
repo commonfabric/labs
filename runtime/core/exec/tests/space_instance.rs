@@ -80,7 +80,7 @@ fn signature(key: &[u8; 32], bytes: &[u8]) -> Vec<u8> {
 }
 
 impl SessionCrypto for Crypto {
-    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], sig: &[u8]) -> bool {
+    fn verify_principal(&self, key: &[u8; 32], _: &[u8], bytes: &[u8], sig: &[u8]) -> bool {
         signature(key, bytes) == sig
     }
 
@@ -104,6 +104,7 @@ fn session(principal: PrincipalId) -> Session {
 fn signed(review: Review, actor: PrincipalId) -> ReviewEvidence {
     ReviewEvidence {
         review,
+        key: vec![],
         signature: signature(
             &session(actor).session_signing_key,
             &space_review_signing_bytes(&review),
@@ -752,7 +753,7 @@ fn t_space_12_pins_the_grant_argument_and_signing_domains() {
     });
     assert_eq!(
         hex(content_hash(&payload)),
-        "28d2b4fa1a80d0ece1014705d3e2589b58e29137b409772e3e386869f29697de"
+        "3c08ac2dba076150a31f008e7679d44752933d93750365e7f3f8f14500217e28"
     );
 }
 

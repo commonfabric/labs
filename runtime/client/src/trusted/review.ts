@@ -3,7 +3,11 @@
 import { sha256 } from "@commonfabric/content-hash";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
-import { PRINCIPAL_SIGNATURE_LENGTH, SigningKey } from "../identity/mod.ts";
+import {
+  PUBLIC_KEY_LENGTH,
+  SIGNATURE_LENGTH,
+  SigningKey,
+} from "../identity/mod.ts";
 import { type Bytes, MAX_FRAME_BYTES } from "../protocol/binary.ts";
 
 /** A server-issued challenge with the exact disclosure tree for this row. */
@@ -25,32 +29,38 @@ export interface Review {
   readonly nonce: string;
 }
 
-/** UTF-8 JSON is signed as transmitted, with a separate signature. */
+/**
+ * UTF-8 JSON is signed as transmitted. The signature and the signer's public
+ * key are separate fields, and the signature does not cover the key.
+ */
 export interface SignedGesture {
   readonly payload: string;
+  readonly key: Uint8Array;
   readonly signature: Uint8Array;
 }
 
 /**
- * Frames the exact signed UTF-8 bytes and raw principal proof for the kernel.
- * Throws a `RangeError` for lengths outside the gesture envelope.
+ * Frames the exact signed UTF-8 bytes, the signature and then the signer's
+ * public key for the kernel. Throws a `RangeError` for lengths outside the
+ * gesture envelope.
  */
 export function encodeSignedGestureEvidence(gesture: SignedGesture): Bytes {
   const header = 5;
   const payload = new TextEncoder().encode(gesture.payload);
-  const { signature } = gesture;
-  const length = header + payload.length + signature.length;
+  const { key, signature } = gesture;
+  const length = header + payload.length + signature.length + key.length;
   if (
-    !payload.length || signature.length !== PRINCIPAL_SIGNATURE_LENGTH ||
-    length > MAX_FRAME_BYTES
+    !payload.length || signature.length !== SIGNATURE_LENGTH ||
+    key.length !== PUBLIC_KEY_LENGTH || length > MAX_FRAME_BYTES
   ) {
     throw new RangeError("Invalid signed gesture length");
   }
   const bytes = new Uint8Array(length);
-  bytes[0] = 1;
+  bytes[0] = 2;
   new DataView(bytes.buffer).setUint32(1, payload.length, false);
   bytes.set(payload, header);
   bytes.set(signature, header + payload.length);
+  bytes.set(key, header + payload.length + signature.length);
   return bytes;
 }
 
@@ -159,8 +169,9 @@ export function confirmAction(
         let signature: Uint8Array | undefined;
         return {
           payload,
+          key: key.publicKey,
           get signature() {
-            return signature ??= key.sign(
+            return signature ??= key.signBare(
               new TextEncoder().encode("cf-gesture\n" + payload),
             );
           },

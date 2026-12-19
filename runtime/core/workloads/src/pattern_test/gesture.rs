@@ -115,10 +115,14 @@ impl Review {
         let bytes = [b"cf-gesture\n".as_slice(), payload.as_bytes()].concat();
         let signature = actor
             .key
-            .try_sign_deterministic(&bytes)
+            .try_sign_bare_deterministic(&bytes)
             .map_err(debug)?
             .to_vec();
-        Ok(SignedGesture { payload, signature })
+        Ok(SignedGesture {
+            payload,
+            key: actor.key.public_key().to_vec(),
+            signature,
+        })
     }
 
     pub fn verify(
@@ -251,10 +255,16 @@ mod tests {
             let payload = data.to_string();
             let signature = actor
                 .key
-                .try_sign_deterministic(&[b"cf-gesture\n".as_slice(), payload.as_bytes()].concat())
+                .try_sign_bare_deterministic(
+                    &[b"cf-gesture\n".as_slice(), payload.as_bytes()].concat(),
+                )
                 .unwrap()
                 .to_vec();
-            let altered = SignedGesture { payload, signature };
+            let altered = SignedGesture {
+                payload,
+                key: actor.key.public_key().to_vec(),
+                signature,
+            };
             assert_eq!(
                 review.verify(&actor, &mut session, target(), &altered, 42),
                 Err(error)

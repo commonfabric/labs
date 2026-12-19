@@ -11,12 +11,16 @@ use commonfabric_core_store::binding::Snapshot;
 
 use super::*;
 
-/// The IR's canonical cf-succession payload and ML-DSA-65 principal proof.
+/// The IR's canonical succession payload, its ML-DSA-65 signature and the
+/// signer's key.
 pub use commonfabric_core_ir::plan::SuccessionStatement as SignedSuccessionStatement;
 
 type Digest = [u8; 32];
-const ROOT: &[u8] = b"cf-plan-endorsement\n";
-const REVOKE: &[u8] = b"cf-revoke-endorsement\n";
+const ROOT: &[u8] = b"cf-plan-endorsement-v2\n";
+const REVOKE: &[u8] = b"cf-revoke-endorsement-v2\n";
+/// The purpose of the earlier version of an endorsement, whose record held
+/// the key ahead of the signature.
+const EARLIER_ROOT: &[u8] = b"cf-plan-endorsement\n";
 const LINK: &[u8] = b"cf-succession-evidence\n";
 
 /// A requirement pins the digest of these signed fields, independently of
@@ -31,7 +35,11 @@ pub struct PlanEndorsement {
 
 impl PlanEndorsement {
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut bytes = ROOT.to_vec();
+        self.bytes_under(ROOT)
+    }
+
+    fn bytes_under(&self, purpose: &[u8]) -> Vec<u8> {
+        let mut bytes = purpose.to_vec();
         bytes.extend(self.lineage.0);
         bytes.extend(self.plan_hash.0);
         bytes.extend(self.issuer);
@@ -95,14 +103,15 @@ impl UpgradeSpace<'_> {
         &mut self,
         crypto: &dyn SessionCrypto,
         root: &PlanEndorsement,
-        signature: &SuccessionSignature,
+        (signature, signer): &(SuccessionSignature, SuccessionKey),
     ) -> Result<()> {
         let mut bytes = root.signing_bytes();
-        if !self.holds(root) || !crypto.verify_principal(&root.issuer, &bytes, signature) {
+        if !self.holds(root) || !crypto.verify_principal(&root.issuer, signer, &bytes, signature) {
             return Err(Error::InvalidSignature);
         }
         let id = content_hash(&bytes);
         bytes.extend(signature);
+        bytes.extend(signer);
         self.persist(key(root.lineage, ROOT, id), bytes)
     }
 
@@ -111,13 +120,14 @@ impl UpgradeSpace<'_> {
         &mut self,
         crypto: &dyn SessionCrypto,
         root: &PlanEndorsement,
-        signature: &SuccessionSignature,
+        (signature, signer): &(SuccessionSignature, SuccessionKey),
     ) -> Result<()> {
         let mut bytes = root.revocation_bytes();
-        if !self.holds(root) || !crypto.verify_principal(&root.issuer, &bytes, signature) {
+        if !self.holds(root) || !crypto.verify_principal(&root.issuer, signer, &bytes, signature) {
             return Err(Error::InvalidSignature);
         }
         bytes.extend(signature);
+        bytes.extend(signer);
         self.persist(
             key(root.lineage, REVOKE, content_hash(&root.signing_bytes())),
             bytes,
@@ -191,6 +201,13 @@ impl UpgradeSpace<'_> {
         let mut reader = self.home.reader()?;
         let (signed, revoked, records) = reader.read(|s| {
             let signed = read(s, owner, key(root.lineage, ROOT, id))?;
+            if signed.is_none() {
+                // An endorsement in the earlier version does not hold.
+                let earlier = content_hash(&root.bytes_under(EARLIER_ROOT));
+                if read(s, owner, key(root.lineage, EARLIER_ROOT, earlier))?.is_some() {
+                    commonfabric_core_identity::warn_old_style("a stored plan endorsement");
+                }
+            }
             let revoked = read(s, owner, key(root.lineage, REVOKE, id))?;
             let mut records = Vec::new();
             // RULING-PENDING(LABEL-97). History indexes the evidence only.
@@ -228,6 +245,9 @@ impl UpgradeSpace<'_> {
         }
         let mut links = Vec::new();
         for (hop, signer, bytes) in records {
+            if SignedSuccessionStatement::is_earlier_version(&bytes) {
+                commonfabric_core_identity::warn_old_style("stored succession evidence");
+            }
             let signed = SignedSuccessionStatement::decode(&bytes).map_err(binding::Error::from)?;
             let claim = &signed.claim;
             if claim.signer != signer
@@ -265,12 +285,14 @@ fn verify_record(
     payload: &[u8],
     signed: &[u8],
 ) -> Result<()> {
-    let proof: &SuccessionSignature = signed
+    // The payload, then the signature alone, then the signer's key.
+    let (signature, signer) = signed
         .strip_prefix(payload)
-        .and_then(|bytes| bytes.try_into().ok())
+        .and_then(|bytes| bytes.split_at_checked(size_of::<SuccessionSignature>()))
+        .filter(|(_, signer)| signer.len() == size_of::<SuccessionKey>())
         .ok_or(Error::InvalidSignature)?;
     crypto
-        .verify_principal(issuer, payload, proof)
+        .verify_principal(issuer, signer, payload, signature)
         .then_some(())
         .ok_or(Error::InvalidSignature)
 }
@@ -283,8 +305,14 @@ fn verify_link(
 ) -> Result<SuccessionLink> {
     let claim = &statement.claim;
     let bytes = claim.signing_bytes().map_err(binding::Error::from)?;
-    let signer = VerifiedSigner::verify(crypto, claim.signer, &bytes, &statement.signature)
-        .ok_or(Error::InvalidSignature)?;
+    let signer = VerifiedSigner::verify(
+        crypto,
+        claim.signer,
+        &statement.key,
+        &bytes,
+        &statement.signature,
+    )
+    .ok_or(Error::InvalidSignature)?;
     Ok(SuccessionLink {
         issuer: signer.key(),
         lineage: claim.lineage.0,

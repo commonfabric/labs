@@ -2,7 +2,7 @@
 
 use super::*;
 
-use commonfabric_core_identity::{SigningKey, derive_child_seed, verify_principal_signature};
+use commonfabric_core_identity::{SigningKey, derive_child_seed, verify_signature};
 use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
 use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan},
@@ -75,16 +75,21 @@ impl Actor {
         let bytes = space::space_review_signing_bytes(&review);
         let signature = self
             .key
-            .try_sign_deterministic(&bytes)
+            .try_sign_bare_deterministic(&bytes)
             .map_err(debug)?
             .to_vec();
+        let key = self.key.public_key().to_vec();
         let receipt = space
             .invoke(
                 self,
                 self.session,
                 &nonce,
                 verb,
-                Some(&ReviewEvidence { review, signature }),
+                Some(&ReviewEvidence {
+                    review,
+                    key,
+                    signature,
+                }),
                 START,
             )
             .map_err(debug)?;
@@ -99,9 +104,16 @@ impl Actor {
 
 // The reserved review protocol checks the signature over fixed-width fields.
 impl SessionCrypto for Actor {
-    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
+    fn verify_principal(
+        &self,
+        key: &[u8; 32],
+        public_key: &[u8],
+        bytes: &[u8],
+        signature: &[u8],
+    ) -> bool {
         *key == self.key.did().digest()
-            && verify_principal_signature(self.key.did().as_str(), bytes, signature).is_ok()
+            && public_key == self.key.public_key()
+            && verify_signature(self.key.public_key(), bytes, signature).is_ok()
     }
     fn decode(&self, payload: &str) -> Option<Evidence> {
         serde_json::from_str(payload).ok()
