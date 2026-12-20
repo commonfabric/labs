@@ -1814,7 +1814,8 @@ test("the browser lanes run each native client and shell file once", async () =>
   const helpers = early.steps!.map((step) => step.run).join("\n");
   for (
     const target of [
-      "space_admin_wire",
+      "target/debug/space_admin_wire",
+      "target/debug/commonfabric-row-server",
       "row-review",
       "browser_vectors",
       "console-browser-test",
@@ -1824,6 +1825,12 @@ test("the browser lanes run each native client and shell file once", async () =>
     assertStringIncludes(helpers, target);
   }
   const browser = job.steps!;
+  const wire = browser.find((step) => step.run?.includes("wire.tar"));
+  assertEquals(wire?.["working-directory"], "runtime/core");
+  assertEquals(
+    wire?.if,
+    "steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'client-and-patterns'",
+  );
   const producer = core.jobs["browser-tools"].steps!.map((step) => step.run)
     .join("\n");
   assertStringIncludes(producer, "runtime/client/scripts/native-fixture.ts");

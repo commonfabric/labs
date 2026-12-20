@@ -320,24 +320,32 @@ jobs:
         if: *browser
         working-directory: runtime/core
         run: |
-          mkdir "$RUNNER_TEMP/helpers"
           cargo build --locked -p commonfabric-core-abi --example browser_vectors
-          cp target/debug/examples/browser_vectors "$RUNNER_TEMP/helpers/"
           cargo build --locked --manifest-path ../client/integration/native/Cargo.toml --target-dir target
-          cp target/debug/row-review "$RUNNER_TEMP/helpers/"
+          tar -cf "$RUNNER_TEMP/screen.tar" -C target/debug row-review -C examples browser_vectors
           # Select the exact test executable even when Cargo restores older builds.
           cargo test --locked -p commonfabric-core-server --test space_admin_wire --no-run \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/artifacts.jsonl"
           wire=$(jq -er 'select(.target.name == "space_admin_wire" and .executable) | .executable' "$RUNNER_TEMP/artifacts.jsonl")
-          cp "$wire" "$RUNNER_TEMP/helpers/space_admin_wire"
-          tar -C "$RUNNER_TEMP/helpers" -cf "$RUNNER_TEMP/helpers.tar" .
+          cp "$wire" target/debug/space_admin_wire
+          # The test binary embeds Cargo's absolute path to its debug server.
+          tar -cf "$RUNNER_TEMP/wire.tar" target/debug/space_admin_wire target/debug/commonfabric-row-server
 
-      - name: 📤 Upload the client test helpers
+      - name: 📤 Upload the screen test helpers
         if: *browser
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: client-helpers
-          path: ${{ runner.temp }}/helpers.tar
+          name: client-screen-helpers
+          path: ${{ runner.temp }}/screen.tar
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: 📤 Upload the wire test and its server
+        if: *browser
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: client-wire-helpers
+          path: ${{ runner.temp }}/wire.tar
           retention-days: 1
           if-no-files-found: error
 
@@ -404,16 +412,30 @@ jobs:
           name: browser-assets
           path: ${{ runner.temp }}/release/row-assets
 
-      - name: 📥 Download the client test helpers
-        if: &helpers steps.changes.outputs.skip_browser != 'true' && (matrix.lane == 'client-and-patterns' || matrix.lane == 'client-screen')
+      - name: 📥 Download the screen test helpers
+        if: &screen steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'client-screen'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: client-helpers
+          name: client-screen-helpers
           path: ${{ runner.temp }}
 
-      - name: 🔧 Unpack the client test helpers
-        if: *helpers
-        run: tar -C "$RUNNER_TEMP/release" -xf "$RUNNER_TEMP/helpers.tar"
+      - name: 🔧 Unpack the screen test helpers
+        if: *screen
+        run: tar -C "$RUNNER_TEMP/release" -xf "$RUNNER_TEMP/screen.tar"
+
+      - name: 📥 Download the wire test and its server
+        if: &client steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'client-and-patterns'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: client-wire-helpers
+          path: ${{ runner.temp }}
+
+      - name: 🔧 Restore the wire test server at its Cargo path
+        if: *client
+        working-directory: runtime/core
+        run: |
+          tar -xf "$RUNNER_TEMP/wire.tar"
+          mv target/debug/space_admin_wire "$RUNNER_TEMP/release/"
 
       - name: 🔧 Unpack the browser tools
         if: *browser
@@ -431,7 +453,7 @@ jobs:
           echo "CF_FIXTURE=$CF_TEST_BIN_DIR/fixtures/runtime/client/demo/fixtures.rs" >> "$GITHUB_ENV"
 
       - name: 🔎 Check and execute compiled row patterns
-        if: &client steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'client-and-patterns'
+        if: *client
         run: |
           deno task check-iframe-bundles
           deno task check-row-patterns
@@ -468,7 +490,7 @@ jobs:
             runtime/client/integration/
 
       - name: 🧪 Run screen, parity, trusted interaction and scrubber tests
-        if: steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'client-screen'
+        if: *screen
         run: |
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
             runtime/client/integration/screen.browser.test.ts \
