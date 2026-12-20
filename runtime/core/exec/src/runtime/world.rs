@@ -41,6 +41,22 @@ mod tracked {
         }
     }
 
+    impl Versioned<PlanTable<PolicyId, Clearance>> {
+        /// Lookup indexes retain keys and read traces. They check access at
+        /// probe time, so a clock tick alone can keep the index version.
+        /// Always replace the clearance, including its clock.
+        pub(crate) fn refresh_floor(&mut self, id: PolicyId, floor: Clearance) {
+            if !self
+                .data
+                .get(&id)
+                .is_some_and(|old| old.same_except_time(&floor))
+            {
+                Rc::make_mut(&mut self.version);
+            }
+            self.data.insert(id, floor);
+        }
+    }
+
     impl<T> Deref for Versioned<T> {
         type Target = T;
         fn deref(&self) -> &T {

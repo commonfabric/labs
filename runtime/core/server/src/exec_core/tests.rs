@@ -621,20 +621,26 @@ fn check_cold_scan(plan: ExecutablePlan, expired: usize) -> Vec<usize> {
     counts
 }
 
-#[test]
-fn presence_updates_follow_demand_and_policy_positions_once() {
-    let dir = tempfile::tempdir().unwrap();
+fn prepared_scan(
+    dir: &std::path::Path,
+) -> (
+    ExecSpaceCore,
+    Store,
+    LabelStore,
+    ActingSession,
+    SubscribeMessage,
+) {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
-    let hash = write(dir.path(), &plan);
-    let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[]).unwrap());
+    let hash = write(dir, &plan);
+    let plans = Arc::new(PlanAssets::catalog(dir, hash, &[]).unwrap());
     let actor = ActingSession {
         id: SessionId(1),
         principal: PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest()),
     };
     let mut core = ExecSpaceCore::new(plans, vec![actor.principal], Default::default());
     core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
-    let mut store = Store::open(dir.path().join("db")).unwrap();
+    let mut store = Store::open(dir.join("db")).unwrap();
     store
         .set_member(
             commonfabric_core_store::members::Subject::Principal(actor.principal),
@@ -642,10 +648,103 @@ fn presence_updates_follow_demand_and_policy_positions_once() {
         )
         .unwrap();
     core.open(&mut store).unwrap();
-    let mut labels = LabelStore::open(&store).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
     let request = scan_request(store.configured_instance(plan.header.lineage).unwrap());
     core.prepare_view(&mut store, &labels, actor, &request)
         .unwrap();
+    (core, store, labels, actor, request)
+}
+
+#[test]
+fn refused_first_image_rolls_back_new_and_replacement_registrations() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, mut request) = prepared_scan(dir.path());
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let mut worlds = Worlds::default();
+    let mut subscribe = |core: &mut ExecSpaceCore, worlds: &mut Worlds, request| {
+        core.subscribe(
+            CoreRead {
+                worlds,
+                sequencer: &sequencer,
+                labels: &mut labels,
+            },
+            actor,
+            request,
+        )
+    };
+    assert!(matches!(
+        subscribe(&mut core, &mut worlds, request.clone())?,
+        ViewReply::Delivery(_)
+    ));
+    let previous = worlds.active.clone();
+    let original = request.sub_id;
+    let admitted = core.subscription_requests(actor.id);
+    assert!(previous.contains_key(&(actor.id, original)));
+    assert_eq!(admitted, [(original, request.request_id)]);
+
+    // Keep the request valid through hydration. The recipient rejects the
+    // checked first image at admission because it belongs to another session.
+    core.bindings.peers.get_mut(&actor.id).unwrap().session.id[0] ^= 1;
+    for sub in [original + 1, original] {
+        request.sub_id = sub;
+        request.request_id += 1;
+        assert!(matches!(
+            subscribe(&mut core, &mut worlds, request.clone())?,
+            ViewReply::Refusal(Refusal::Refused)
+        ));
+        assert_eq!(worlds.active, previous);
+        assert_eq!(core.subscription_requests(actor.id), admitted);
+    }
+    Ok(())
+}
+
+#[test]
+fn projection_reset_registers_only_surviving_browser_demand() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let mut worlds = Worlds::default();
+    let reply = core.subscribe(
+        CoreRead {
+            worlds: &mut worlds,
+            sequencer: &Sequencer::open(&mut store, Default::default())?,
+            labels: &mut labels,
+        },
+        actor,
+        request,
+    )?;
+    let ViewReply::Delivery(first) = reply else {
+        panic!("Missing subscription")
+    };
+    let initial = worlds.active.clone();
+    assert_eq!(initial.len(), 1);
+    worlds.reset(&core);
+    assert_eq!(worlds.active, initial);
+
+    // An effect can withdraw the view using a different worker-local cache.
+    let sub = first.sub_id;
+    let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
+    peer.demand.get_mut(&sub).unwrap().withdrawn = Some(Box::new(first));
+    worlds.reset(&core);
+    assert!(worlds.active.is_empty());
+    let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
+    peer.demand.get_mut(&sub).unwrap().withdrawn = None;
+    worlds.reset(&core);
+    assert_eq!(worlds.active, initial);
+
+    // Source installation retires the peer directly, without unsubscribe.
+    core.bindings
+        .replace_assets(Arc::new(PlanAssets::default()));
+    assert!(core.bindings.peers.is_empty());
+    core.pattern_committed();
+    core.refresh_indexes(&mut store, &mut worlds)?;
+    assert!(worlds.active.is_empty());
+    Ok(())
+}
+
+#[test]
+fn presence_updates_follow_demand_and_policy_positions_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
     let sequencer = Sequencer::open(&mut store, Default::default()).unwrap();
     let mut position = labels.position();
     let mut last = None;
