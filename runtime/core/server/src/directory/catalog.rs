@@ -200,18 +200,27 @@ impl Catalog {
     }
 
     pub fn mark_open(&self, id: SpaceId, owner: SpaceId) -> HostResult<()> {
-        let db = self.db();
-        if db
-            .prepare_cached("SELECT 1 FROM active WHERE space_id=? AND creating=0")?
-            .exists([id])?
-        {
-            return Ok(());
-        }
-        db.execute(
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
             "INSERT INTO active(space_id,owner) VALUES(?,?)
             ON CONFLICT(space_id) DO UPDATE SET creating=0",
             [id, owner],
         )?;
+        // Charge the creator when an existing space opens (e.g. moves onto or
+        // returns to this host after eviction) so `charged` always tracks every
+        // space currently accounted against `creators.spaces`.
+        if tx.execute(
+            "INSERT OR IGNORE INTO charged VALUES(?,?)",
+            params![id, owner],
+        )? == 1
+        {
+            tx.execute(
+                "INSERT INTO creators VALUES(?,1) ON CONFLICT(owner) DO UPDATE SET spaces=spaces+1",
+                [owner],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -250,23 +259,9 @@ impl Catalog {
     pub fn release(&self, id: SpaceId) -> HostResult<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        if !credit_charged(&tx, id)? {
-            // Backward compatibility for catalogs where `active` held the
-            // reservation before `charged` existed; a moved-in space that was
-            // never charged on this host simply has no creator count to credit.
-            if let Some(owner) = tx
-                .query_row("SELECT owner FROM active WHERE space_id=?", [id], |r| {
-                    r.get::<_, SpaceId>(0)
-                })
-                .optional()?
-            {
-                tx.execute(
-                    "UPDATE creators SET spaces=spaces-1 WHERE owner=? AND spaces>0",
-                    [owner],
-                )?;
-                tx.execute("DELETE FROM creators WHERE spaces<=0 AND owner=?", [owner])?;
-            }
-        }
+        // Only credit if `charged` holds a reservation for `id`, preventing
+        // double-credit across evict -> return -> delete or moved-in spaces.
+        let _ = credit_charged(&tx, id)?;
         tx.execute("DELETE FROM active WHERE space_id=?", [id])?;
         tx.execute(
             "DELETE FROM rule_queue WHERE consumer=?1 OR source=?1",

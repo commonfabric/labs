@@ -910,7 +910,9 @@ impl HttpState {
                         Some(&active),
                     ) {
                         Ok(next) => *active = Arc::new(next),
-                        Err(error) => eprintln!("Browser build reload failed: {error}"),
+                        Err(error) => {
+                            crate::auth::log_error("Browser build reload failed", error);
+                        }
                     }
                 }
                 active.clone()
@@ -1785,10 +1787,11 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
         .lookup(move || directory.upload(turn, &peer, media, &bytes))
         .await
     {
-        Ok(Some(Ok(result))) => {
+        Ok(Ok(Some(Ok(result)))) => {
             ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
         }
-        Ok(Some(Err(()))) => StatusCode::TOO_MANY_REQUESTS.into_response(),
+        Ok(Ok(Some(Err(())))) => StatusCode::TOO_MANY_REQUESTS.into_response(),
+        Ok(Err(_refusal)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         _ => StatusCode::FORBIDDEN.into_response(),
     }
 }

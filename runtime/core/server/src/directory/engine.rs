@@ -443,10 +443,41 @@ async fn a_busy_external_destination_is_observed_on_retry() -> HostResult<()> {
 
 #[tokio::test]
 async fn a_non_local_linked_space_in_a_gated_directory_is_busy_not_absent() -> HostResult<()> {
-    use crate::interconnect::GateTable;
+    use crate::interconnect::{GateRefusal, GateTable, InterconnectGate, WritePermit};
     use commonfabric_core_identity::SigningKey;
+    use futures_util::future::BoxFuture;
+    use std::collections::BTreeSet;
+
+    struct ClusterGate {
+        inner: GateTable,
+        remote: std::sync::Mutex<BTreeSet<String>>,
+    }
+    impl InterconnectGate for ClusterGate {
+        fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal> {
+            self.inner.check(space, epoch)
+        }
+        fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal> {
+            self.inner.admit_write(space, epoch)
+        }
+        fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal> {
+            self.inner.admit_local(space)
+        }
+        fn changes(&self, space: &str) -> tokio::sync::watch::Receiver<()> {
+            self.inner.changes(space)
+        }
+        fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()> {
+            self.inner.drained(space)
+        }
+        fn known_remote(&self, space: &str) -> bool {
+            self.remote.lock().unwrap().contains(space)
+        }
+    }
+
     let root = tempfile::tempdir()?;
-    let gate = Arc::new(GateTable::default());
+    let gate = Arc::new(ClusterGate {
+        inner: GateTable::default(),
+        remote: Default::default(),
+    });
     let directory = super::Directory::gated(
         root.path(),
         CreationPolicy {
@@ -456,21 +487,44 @@ async fn a_non_local_linked_space_in_a_gated_directory_is_busy_not_absent() -> H
         Some(gate.clone()),
     )?;
     let remote = SigningKey::from_seed(&[19; 32]).did().digest();
-    // Do NOT open `remote` in `gate`: the gate answers `GateClosed { current: None }`,
-    // simulating a linked space hosted on another node or not mounted here.
+    let no_home = SigningKey::from_seed(&[20; 32]).did().digest();
+    // 1. Explicit linked space not admitted on this host (`GateClosed { current: None }`)
+    // must be recorded as busy/unavailable, never silently absent (P1-2).
     let mut reads = LinkReads::default();
     assert!(reads.target(&directory.shared, remote).is_none());
     assert!(
         reads.busy.contains(&remote),
         "non-local gated space must be recorded as busy/unavailable, not silently absent"
     );
-    // `load_home` must likewise refuse instead of poisoning `homes` as unregistered.
+
+    // 2. A principal who legitimately has NO Home space anywhere (not open, not
+    // mounted, not active, not known remote) must NOT be refused by `load_home` (C8).
+    directory.shared.load_home(no_home)?;
+    assert!(directory.shared.homes.get(no_home).is_none());
+
+    // 3. When a Home space IS known to exist elsewhere (`known_remote`) or is
+    // sealed on this host (`GateClosed { current: Some(_) }`), `load_home` refuses
+    // cleanly with `GateRefusal` so the caller retries instead of reading absent.
+    gate.remote
+        .lock()
+        .unwrap()
+        .insert(crate::auth::did(&remote));
     let err = directory.shared.load_home(remote).unwrap_err();
     assert!(
-        err.is::<crate::interconnect::GateRefusal>(),
-        "expected GateRefusal from load_home for non-local space, got: {err}"
+        err.is::<GateRefusal>(),
+        "expected GateRefusal from load_home for known-remote Home, got: {err}"
     );
     assert!(directory.shared.homes.get(remote).is_none());
+
+    let sealed_home = SigningKey::from_seed(&[21; 32]).did().digest();
+    let sealed_did = crate::auth::did(&sealed_home);
+    gate.inner.open(&sealed_did, 1);
+    gate.inner.seal(&sealed_did);
+    let err = directory.shared.load_home(sealed_home).unwrap_err();
+    assert!(
+        err.is::<GateRefusal>(),
+        "expected GateRefusal for sealed Home: {err}"
+    );
     Ok(())
 }
 
@@ -1044,7 +1098,13 @@ impl Live {
                 .ok_or("Directory stopped")?;
             engine.publication = directory.stage_engine_rules(&store, id, peer)?;
         }
-        let store = Self::pump(&mut self.engine, store, self.generation)?;
+        let store = Self::pump_with_permit(
+            &mut self.engine,
+            store,
+            self.generation,
+            writing.then_some(permit),
+            writing.then_some(refused),
+        )?;
         let engine = self.engine.as_mut().expect("active engine");
         if let Some(sub) = subscription {
             let session = engine.clients[&peer.id].session.acting.id;
@@ -1060,6 +1120,9 @@ impl Live {
             policy.configure(&mut self.core);
         } else {
             self.core = resume(store)?;
+        }
+        if refused.is_some() {
+            return Ok(self);
         }
         if writing {
             if let Some(permit) = permit.take()
@@ -1288,8 +1351,25 @@ impl Live {
         store: commonfabric_core_store::binding::Store,
         generation: u64,
     ) -> HostResult<Store> {
+        Self::pump_with_permit(slot, store, generation, None, None)
+    }
+
+    fn pump_with_permit(
+        slot: &mut Option<Engine>,
+        store: commonfabric_core_store::binding::Store,
+        generation: u64,
+        mut permit: Option<&mut Option<crate::interconnect::WritePermit>>,
+        refused: Option<&mut Option<crate::interconnect::GateRefusal>>,
+    ) -> HostResult<Store> {
         let engine = slot.take().expect("active engine");
-        let (engine, store) = engine.pump(store, generation)?;
+        let taken = permit.as_deref_mut().and_then(Option::take);
+        let (engine, store, remaining, gate_refusal) = engine.pump(store, generation, taken)?;
+        if let Some(slot_permit) = permit {
+            *slot_permit = remaining;
+        }
+        if let (Some(out), Some(r)) = (refused, gate_refusal) {
+            *out = Some(r);
+        }
         *slot = Some(engine);
         Ok(store)
     }
@@ -1499,7 +1579,14 @@ impl Engine {
                     )?;
                 }
             }
-            let store = self.drain(store, worlds, report.durable.generation, interrupted)?;
+            let store = self.drain(
+                store,
+                worlds,
+                report.durable.generation,
+                interrupted,
+                None,
+                None,
+            )?;
             Ok((self, store, state, frames))
         })
     }
@@ -1508,12 +1595,26 @@ impl Engine {
         mut self,
         store: commonfabric_core_store::binding::Store,
         generation: u64,
-    ) -> HostResult<(Self, commonfabric_core_store::binding::Store)> {
+        mut permit: Option<crate::interconnect::WritePermit>,
+    ) -> HostResult<(
+        Self,
+        commonfabric_core_store::binding::Store,
+        Option<crate::interconnect::WritePermit>,
+        Option<crate::interconnect::GateRefusal>,
+    )> {
         self.worlds.clone().run_tracked(move |worlds, interrupted| {
             // Move only the affected demands on unwind. The engine still owns
             // the clients and cancels their connections when it drops.
+            let mut refused = None;
             let store = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.drain(store, worlds, generation, interrupted)
+                self.drain(
+                    store,
+                    worlds,
+                    generation,
+                    interrupted,
+                    Some(&mut permit),
+                    Some(&mut refused),
+                )
             }))
             .unwrap_or_else(|panic| {
                 if let Some(batch) = interrupted {
@@ -1522,7 +1623,7 @@ impl Engine {
                 }
                 std::panic::resume_unwind(panic)
             })?;
-            Ok((self, store))
+            Ok((self, store, permit, refused))
         })
     }
 
@@ -1532,6 +1633,8 @@ impl Engine {
         worlds: &mut Worlds,
         generation: u64,
         interrupted: &mut Option<Interrupted>,
+        mut permit: Option<&mut Option<crate::interconnect::WritePermit>>,
+        mut refused: Option<&mut Option<crate::interconnect::GateRefusal>>,
     ) -> HostResult<commonfabric_core_store::binding::Store> {
         let queue = &self.queue;
         let mut running = self.paused.take().unwrap().resume(store);
@@ -1562,6 +1665,22 @@ impl Engine {
             // are durable and the dependent turns have been reserved.
             if let Some(publication) = self.publication.take() {
                 publication.publish(running.store(), self.id)?;
+            }
+            // Finalize the write permit after commit durability and BEFORE
+            // flushing any engine replies or deltas to connected peers (P1-1).
+            if let Some(p) = permit.as_deref_mut()
+                && let Some(write_permit) = p.take()
+                && let Err(r) = write_permit.finish()
+            {
+                if let Some(slot) = refused.as_deref_mut() {
+                    *slot = Some(r);
+                }
+                for client in self.clients.values_mut() {
+                    while let Ok(wake) = client.output.try_recv() {
+                        let _ = client.session.next_write(Some(wake));
+                    }
+                }
+                break;
             }
             let mut resync = false;
             for client in self.clients.values_mut() {
@@ -1820,6 +1939,8 @@ impl Live {
         peer: &Peer,
         control: commonfabric_core_abi::collaborative::Request,
         _policy: &CreationPolicy,
+        permit: &mut Option<crate::interconnect::WritePermit>,
+        refused: &mut Option<crate::interconnect::GateRefusal>,
     ) -> HostResult<Self> {
         let Some((engine, session)) = self.engine.as_mut().and_then(|engine| {
             let session = engine.clients.get(&peer.id)?.session.clone();
@@ -1838,7 +1959,13 @@ impl Live {
         }
         let (store, paused) = running.pause()?;
         engine.paused = Some(paused);
-        self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
+        self.core = resume(Self::pump_with_permit(
+            &mut self.engine,
+            store,
+            self.generation,
+            Some(permit),
+            Some(refused),
+        )?)?;
         Ok(self)
     }
 
@@ -1909,7 +2036,7 @@ impl Peer {
                     .await
                     .and_then(|result| result)
                 {
-                    eprintln!("Subscription cleanup failed: {error}");
+                    crate::auth::log_error("Subscription cleanup failed", error);
                 }
             });
         }
@@ -2132,7 +2259,9 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
             include_changes: false,
         });
         queue.request(session.clone(), request, 1)?;
-        (engine, store) = engine.pump(store, 1)?;
+        let (next, next_store, _, _) = engine.pump(store, 1, None)?;
+        engine = next;
+        store = next_store;
         assert_eq!(
             engine.worlds.run(|worlds| Ok(worlds.mark_projection()))?,
             Some(sub_id == 2)
@@ -3003,6 +3132,7 @@ mod recovery {
             let upload = |data: &[u8]| -> HostResult<_> {
                 let reply = shared
                     .upload(shared.blocking_turn(id), &writer, "image/png".into(), data)
+                    .unwrap()
                     .unwrap()
                     .unwrap();
                 let code = hex::decode(reply["receipt"].as_str().unwrap())?;

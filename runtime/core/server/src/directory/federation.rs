@@ -378,11 +378,11 @@ impl Shared {
                         if let Err(error) =
                             host.push_on_live_link(peer.remote().digest(), &watch.revocation())
                         {
-                            eprintln!("Rule revocation deferred: {error}");
+                            crate::auth::log_error("Rule revocation deferred", error);
                         }
                     }
                 }
-                Err(error) => eprintln!("Cannot read pending revocations: {error}"),
+                Err(error) => crate::auth::log_error("Cannot read pending revocations", error),
             }
         });
     }
@@ -391,7 +391,7 @@ impl Shared {
         let watches = match self.catalog.source_watches(source) {
             Ok(watches) => watches,
             Err(error) => {
-                eprintln!("Cannot read rule watches: {error}");
+                crate::auth::log_error("Cannot read rule watches", error);
                 return;
             }
         };
@@ -421,7 +421,7 @@ impl Shared {
                 })
                 .await;
                 if let Ok(Err(error)) = result {
-                    eprintln!("Rule delivery deferred: {error}");
+                    crate::auth::log_error("Rule delivery deferred", error);
                 }
             });
         }

@@ -103,10 +103,16 @@ impl From<WireError> for io::Error {
 
 /// The header extension carrying a [`SessionBinding`].
 pub const EXTENSION_BINDING: u8 = 1;
+/// The header extension carrying a client ML-DSA-65 proof-of-possession
+/// signature ([`commonfabric_core_identity::SIGNATURE_LEN`] bytes) over
+/// [`SessionBinding::proof_bytes`], proving the client holding `principal`'s
+/// private key bound the session.
+pub const EXTENSION_BINDING_PROOF: u8 = 2;
 /// The most extensions a header carries, and the largest one.
 pub const MAX_EXTENSIONS: usize = 8;
 pub const MAX_EXTENSION_BYTES: usize = 4096;
 const BINDING_BYTES: usize = 2 + 32 + 8 + commonfabric_core_identity::PUBLIC_KEY_LEN;
+const BINDING_PROOF_DOMAIN: &[u8] = b"cf-crrt-binding-v1\0";
 
 /// What a router's client signed its session to (CONN-26), when the
 /// router welcomed it with `d52-compact`: the session slot and anchor of
@@ -120,6 +126,53 @@ pub struct SessionBinding {
     pub anchor: [u8; 32],
     pub render_validity_ms: u64,
     pub public_key: Box<commonfabric_core_identity::PublicKey>,
+}
+
+impl SessionBinding {
+    /// Canonical bytes a client signs with its ML-DSA-65 key to prove
+    /// possession of `principal`'s private key for this session binding.
+    pub fn proof_bytes(&self, principal: PrincipalId) -> Vec<u8> {
+        let mut out = Vec::with_capacity(BINDING_PROOF_DOMAIN.len() + 32 + BINDING_BYTES);
+        out.extend_from_slice(BINDING_PROOF_DOMAIN);
+        out.extend_from_slice(&principal.0);
+        out.extend_from_slice(&self.slot.to_le_bytes());
+        out.extend_from_slice(&self.anchor);
+        out.extend_from_slice(&self.render_validity_ms.to_le_bytes());
+        out.extend_from_slice(self.public_key.as_slice());
+        out
+    }
+
+    /// Produces the detached ML-DSA-65 proof-of-possession signature
+    /// (`SIGNATURE_LEN` bytes) carried in [`EXTENSION_BINDING_PROOF`].
+    pub fn sign_proof(
+        &self,
+        key: &commonfabric_core_identity::SigningKey,
+    ) -> crate::HostResult<Vec<u8>> {
+        let principal = PrincipalId(key.did().digest());
+        let proof = key.try_sign(&self.proof_bytes(principal))?;
+        Ok(proof[commonfabric_core_identity::PUBLIC_KEY_LEN..].to_vec())
+    }
+
+    /// Verifies a detached ML-DSA-65 proof-of-possession signature against
+    /// `principal` and `self.public_key`.
+    pub fn verify_proof(&self, principal: PrincipalId, signature: &[u8]) -> bool {
+        if signature.len() != commonfabric_core_identity::SIGNATURE_LEN {
+            return false;
+        }
+        if commonfabric_core_identity::did_from_public_key(&self.public_key).digest() != principal.0
+        {
+            return false;
+        }
+        let mut combined = Vec::with_capacity(commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN);
+        combined.extend_from_slice(self.public_key.as_slice());
+        combined.extend_from_slice(signature);
+        commonfabric_core_identity::verify_principal_signature(
+            &crate::auth::did(&principal.0),
+            &self.proof_bytes(principal),
+            &combined,
+        )
+        .is_ok()
+    }
 }
 
 impl std::fmt::Debug for SessionBinding {
@@ -158,6 +211,25 @@ pub struct StreamOpenHeader {
 }
 
 impl StreamOpenHeader {
+    /// Attaches a client ML-DSA-65 proof-of-possession signature
+    /// ([`SessionBinding::sign_proof`]) in [`EXTENSION_BINDING_PROOF`].
+    pub fn with_binding_proof(mut self, proof: Vec<u8>) -> Self {
+        self.extensions.insert(EXTENSION_BINDING_PROOF, proof);
+        self
+    }
+
+    /// Whether this header carries both a [`SessionBinding`] and a verified
+    /// client ML-DSA-65 proof-of-possession signature over it.
+    pub fn verify_binding_proof(&self) -> bool {
+        let Some(binding) = &self.binding else {
+            return false;
+        };
+        let Some(sig) = self.extensions.get(&EXTENSION_BINDING_PROOF) else {
+            return false;
+        };
+        binding.verify_proof(self.principal, sig)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let space = self.space.as_str().as_bytes();
         let mut out = Vec::with_capacity(FIXED_HEADER + space.len());
@@ -212,7 +284,7 @@ impl StreamOpenHeader {
         if count > MAX_EXTENSIONS {
             return Err(WireError::Extension);
         }
-        let mut binding = None;
+        let mut binding: Option<SessionBinding> = None;
         let mut extensions = BTreeMap::new();
         let mut last = None;
         for _ in 0..count {
@@ -223,6 +295,16 @@ impl StreamOpenHeader {
             }
             last = Some(tag);
             let value = take(len)?;
+            if tag == EXTENSION_BINDING_PROOF {
+                let Some(b) = &binding else {
+                    return Err(WireError::Extension);
+                };
+                if !b.verify_proof(principal, value) {
+                    return Err(WireError::Extension);
+                }
+                extensions.insert(tag, value.to_vec());
+                continue;
+            }
             if tag != EXTENSION_BINDING {
                 extensions.insert(tag, value.to_vec());
                 continue;
@@ -460,6 +542,14 @@ pub trait InterconnectGate: Send + Sync + 'static {
     /// something only while the gate refuses the space, since an open gate
     /// goes on admitting.
     fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()>;
+
+    /// Whether the host knows `space` exists on another host in the cluster
+    /// even while this host's gate has no view of it (`GateClosed { current: None }`).
+    /// Used to distinguish a principal with no Home space anywhere from one
+    /// whose Home space is hosted elsewhere.
+    fn known_remote(&self, _space: &str) -> bool {
+        false
+    }
 }
 
 /// An [`InterconnectGate`] the operator sets directly, one space at a time.

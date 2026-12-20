@@ -194,12 +194,17 @@ impl Shared {
         peer: &Peer,
         media_type: String,
         bytes: &[u8],
-    ) -> Option<Result<serde_json::Value, ()>> {
-        turn.slot.wake(self, turn.id).ok()?;
-        let live = turn.slot.live.as_ref()?;
-        peer.verified.live(now()).ok()?;
-        if !peer.access(live)?.can_write() {
-            return None;
+    ) -> Result<Option<Result<serde_json::Value, ()>>, crate::interconnect::GateRefusal> {
+        let Some(()) = turn.slot.wake(self, turn.id).ok() else {
+            return Ok(None);
+        };
+        let Some(live) = turn.slot.live.as_ref() else {
+            return Ok(None);
+        };
+        if peer.verified.live(now()).is_err()
+            || !peer.access(live).is_some_and(|role| role.can_write())
+        {
+            return Ok(None);
         }
         let file = BlobRef {
             space: turn.id,
@@ -209,26 +214,32 @@ impl Shared {
             upload: None,
         };
         let jobs = self.root.join("file-jobs");
-        std::fs::create_dir_all(&jobs).ok()?;
+        if std::fs::create_dir_all(&jobs).is_err() {
+            return Ok(None);
+        }
         // The marker survives a restart. The live sweeper receives the
         // deadline directly while the writer still owns this space.
-        std::fs::OpenOptions::new()
+        if std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(jobs.join(hex(&turn.id)))
-            .ok()?;
+            .is_err()
+        {
+            return Ok(None);
+        }
         let staged = now();
-        let Some(code) = store_file(
+        let Ok(stored) = store_file(
             live.core.store(),
             &self.policy,
             peer.session.principal,
             &file,
             bytes,
             staged,
-        )
-        .ok()?
-        else {
-            return Some(Err(()));
+        ) else {
+            return Ok(None);
+        };
+        let Some(code) = stored else {
+            return Ok(Some(Err(())));
         };
         self.schedule_file_collection(
             turn.id,
@@ -236,9 +247,10 @@ impl Shared {
                 .saturating_add(self.policy.upload_lifetime_ms)
                 .saturating_add(self.policy.file_retention_ms),
         );
-        Some(Ok(
+        turn.finish_permit()?;
+        Ok(Some(Ok(
             serde_json::json!({"hash":hex(&file.hash),"mediaType":file.media_type,"size":file.size,"receipt":hex(&code)}),
-        ))
+        )))
     }
 
     pub(crate) fn fetch(

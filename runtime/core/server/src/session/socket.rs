@@ -723,10 +723,18 @@ impl Routing {
                         }
                         // The session learns only that it ended. The cause
                         // goes to the operator's log.
-                        eprintln!(
-                            "Request failed: {}",
-                            crate::auth::scrub_log_text(&error.to_string())
-                        );
+                        if let Some(router) = peer.router_identity() {
+                            eprintln!(
+                                "Request failed (router={}): {}",
+                                crate::auth::scrub_log_text(router),
+                                crate::auth::scrub_log_text(&error.to_string())
+                            );
+                        } else {
+                            eprintln!(
+                                "Request failed: {}",
+                                crate::auth::scrub_log_text(&error.to_string())
+                            );
+                        }
                         End::Session(Closing::Restart)
                     })
             })
@@ -897,7 +905,7 @@ fn register(
         lease.token,
     );
     if lease.routed {
-        peer.mark_routed();
+        peer.mark_routed(lease.router_identity.clone());
     }
     if lease.presence.is_some() {
         peer.presence
@@ -1843,7 +1851,8 @@ pub(super) async fn routed(
     mut recv: quinn::RecvStream,
 ) {
     let refused = quinn::VarInt::from_u32(REFUSED);
-    if require_session_binding && header.binding.is_none() {
+    let binding_proof_verified = header.verify_binding_proof();
+    if require_session_binding && (header.binding.is_none() || !binding_proof_verified) {
         let _ = send.reset(refused);
         let _ = recv.stop(refused);
         return;
@@ -1882,6 +1891,7 @@ pub(super) async fn routed(
         .admit_routed(
             header.principal,
             header.binding.as_ref(),
+            binding_proof_verified,
             &authority,
             router_identity,
             require_session_binding,

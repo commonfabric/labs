@@ -519,11 +519,12 @@ impl Deployment {
         &self,
         principal: PrincipalId,
         binding: Option<&crate::interconnect::SessionBinding>,
+        binding_proof_verified: bool,
         authority: &str,
         router_identity: Option<String>,
         require_binding: bool,
     ) -> Result<Lease, Closing> {
-        if require_binding && binding.is_none() {
+        if require_binding && (binding.is_none() || !binding_proof_verified) {
             return Err(Closing::Authority);
         }
         let mut verified = chain::direct(
@@ -615,7 +616,6 @@ impl Deployment {
 pub(crate) struct Lease {
     pub signed: bool,
     pub routed: bool,
-    #[expect(dead_code, reason = "audit identity carried with the routed lease")]
     pub router_identity: Option<String>,
     pub live_edits: bool,
     pub restore_gap: bool,

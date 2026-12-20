@@ -338,7 +338,7 @@ pub(crate) fn redacted_space(id: &[u8; 32]) -> String {
     static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     let salt = SALT.get_or_init(|| {
         let mut bytes = [0u8; 32];
-        let _ = getrandom::fill(&mut bytes);
+        getrandom::fill(&mut bytes).expect("getrandom failed for log redaction salt");
         bytes
     });
     let mut hasher = Sha256::new();
@@ -376,6 +376,11 @@ pub(crate) fn scrub_log_text(text: &str) -> String {
         }
     }
     out
+}
+
+/// Logs an operational error to stderr with raw DIDs redacted.
+pub(crate) fn log_error(context: &str, error: impl std::fmt::Display) {
+    eprintln!("{context}: {}", scrub_log_text(&error.to_string()));
 }
 
 #[cfg(test)]

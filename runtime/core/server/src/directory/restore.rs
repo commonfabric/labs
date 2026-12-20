@@ -841,7 +841,7 @@ impl Journal {
 impl Drop for Journal {
     fn drop(&mut self) {
         if let Err(error) = self.finish() {
-            eprintln!("Cannot checkpoint restore journal: {error}");
+            crate::auth::log_error("Cannot checkpoint restore journal", error);
         }
     }
 }

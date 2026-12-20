@@ -37,6 +37,7 @@ use crate::{
 
 type Packet = (Vec<u8>, OwnedSemaphorePermit);
 type Scheduled = (Option<tokio::time::Instant>, Packet);
+type StagedFrame = (Vec<u8>, bool);
 
 /// The socket selects against other work. Retain a pending packet across
 /// canceled receives so a later reply cannot overtake a tick-shaped delta.
@@ -77,9 +78,14 @@ fn next_frame(now: tokio::time::Instant) -> tokio::time::Instant {
 enum Refreshed {
     Done,
     Failed,
-    /// The gate refused a space the refresh needs; it resolves when the
-    /// gate's answer for that space next changes.
-    Refused(futures_util::future::BoxFuture<'static, ()>),
+    /// The gate refused a space the refresh needs; carries the refused space,
+    /// whether it was still locally known/moving when refused, and the
+    /// notification for the gate's next change on that space.
+    Refused {
+        space: SpaceId,
+        was_known: bool,
+        changed: futures_util::future::BoxFuture<'static, ()>,
+    },
 }
 
 struct Description {
@@ -103,7 +109,7 @@ pub(crate) struct Peer {
     creation_reviews: Mutex<Vec<commonfabric_core_store::space::ReviewNonce>>,
     pub(super) id: SpaceId,
     pub engine: bool,
-    routed: std::sync::OnceLock<()>,
+    router_identity: std::sync::OnceLock<Option<String>>,
     pub(super) authority: commonfabric_core_address::Authority,
     pub limits: Limits,
     pub session: Session,
@@ -120,6 +126,7 @@ pub(crate) struct Peer {
     token: [u8; 32],
     pub closed: CancellationToken,
     output: mpsc::Sender<Scheduled>,
+    staged: Mutex<Option<Vec<StagedFrame>>>,
     capacity: Arc<Semaphore>,
     pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
     pub(super) rooms:
@@ -184,7 +191,7 @@ impl Peer {
                 id: identity.0,
                 authority: identity.1,
                 engine,
-                routed: std::sync::OnceLock::new(),
+                router_identity: std::sync::OnceLock::new(),
                 limits,
                 columns: Default::default(),
                 reviews: Mutex::default(),
@@ -199,6 +206,7 @@ impl Peer {
                 presence_reads: Default::default(),
                 token,
                 output,
+                staged: Mutex::default(),
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
@@ -306,6 +314,14 @@ impl Peer {
     }
 
     pub(super) fn enqueue(&self, bytes: Vec<u8>, delta: bool) {
+        if let Some(staged) = self.staged.lock().unwrap().as_mut() {
+            staged.push((bytes, delta));
+            return;
+        }
+        self.enqueue_now(bytes, delta);
+    }
+
+    fn enqueue_now(&self, bytes: Vec<u8>, delta: bool) {
         let at = delta.then(|| next_frame(tokio::time::Instant::now()));
         let Ok(permit) = self
             .capacity
@@ -324,12 +340,18 @@ impl Peer {
         self.refuse_with(request, Refusal::NotFound);
     }
 
-    pub(crate) fn mark_routed(&self) {
-        let _ = self.routed.set(());
+    pub(crate) fn mark_routed(&self, router_identity: Option<String>) {
+        let _ = self.router_identity.set(router_identity);
     }
 
     pub(super) fn is_routed(&self) -> bool {
-        self.routed.get().is_some()
+        self.router_identity.get().is_some()
+    }
+
+    /// The authenticated router identity (e.g. mTLS certificate CN) for a
+    /// routed session, if any.
+    pub(crate) fn router_identity(&self) -> Option<&str> {
+        self.router_identity.get().and_then(Option::as_deref)
     }
 
     /// Answers a post-commit gate refusal without acknowledging `Committed`:
@@ -1040,6 +1062,67 @@ fn finish_permit(permit: &mut Option<WritePermit>) -> Result<(), crate::intercon
     match permit.take() {
         Some(permit) => permit.finish(),
         None => Ok(()),
+    }
+}
+
+/// Buffers outbound frames across a multi-step commit until `WritePermit::finish`
+/// confirms the host still owns the space, then releases them in exact order.
+struct StageGuard {
+    peers: Vec<Arc<Peer>>,
+}
+
+impl StageGuard {
+    fn begin(peer: &Arc<Peer>, live: &Live) -> Self {
+        let mut seen = BTreeSet::new();
+        let mut peers = Vec::new();
+        if seen.insert(peer.id) {
+            *peer.staged.lock().unwrap() = Some(Vec::new());
+            peers.push(peer.clone());
+        }
+        for subscriber in live.subscribers.values() {
+            if let Some(sub) = subscriber.peer.upgrade()
+                && seen.insert(sub.id)
+            {
+                *sub.staged.lock().unwrap() = Some(Vec::new());
+                peers.push(sub);
+            }
+        }
+        Self { peers }
+    }
+
+    fn flush(mut self) {
+        for peer in self.peers.drain(..) {
+            if let Some(frames) = peer.staged.lock().unwrap().take() {
+                for (bytes, delta) in frames {
+                    peer.enqueue_now(bytes, delta);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        for peer in &self.peers {
+            peer.staged.lock().unwrap().take();
+        }
+    }
+}
+
+fn undo_subscribe(live: &mut Live, peer: &Peer, id: SpaceId, sub_id: u32) {
+    peer.subs
+        .lock()
+        .expect("session subscriptions")
+        .remove(&sub_id);
+    if let Some(s) = live.subscribers.get_mut(&peer.id) {
+        s.demands.remove(&sub_id);
+        peer.update_presence(id, |reads| {
+            reads.directory.remove(&sub_id);
+        });
+        peer.rooms.lock().unwrap().retain(|e| e.sub_id != sub_id);
+        if s.demands.is_empty() {
+            live.remove_subscriber(peer.id);
+        }
     }
 }
 
@@ -1846,7 +1929,7 @@ impl Shared {
             self.invalidate_from(id, Some(RuleCause::session(peer)))?;
         }
         slot.last_activity = std::time::Instant::now();
-        if result.is_ok() && slot.live.as_ref().is_some_and(|l| l.application.pending) {
+        if slot.live.as_ref().is_some_and(|l| l.application.pending) {
             if self.gate.is_some() && turn.permit.is_none() {
                 drop(turn);
                 self.deliver_once_admitted(id);
@@ -1987,7 +2070,7 @@ impl Shared {
 
     pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
         if let Err(error) = self.invalidate_from(home, None) {
-            eprintln!("Cannot invalidate home: {error}");
+            crate::auth::log_error("Cannot invalidate home", error);
         }
     }
 
@@ -2241,8 +2324,12 @@ impl Shared {
                             };
                             (failed, current)
                         }
-                        Err(_) => {
-                            refused = Some(changed);
+                        Err(refusal) => {
+                            let was_known = !matches!(
+                                refusal,
+                                crate::interconnect::GateRefusal::GateClosed { current: None }
+                            );
+                            refused = Some((cut.source, was_known, changed));
                             (false, false)
                         }
                     }
@@ -2315,8 +2402,12 @@ impl Shared {
                     } else {
                         match result {
                             Ok(Refreshed::Done) => (),
-                            Ok(Refreshed::Refused(changed)) => {
-                                refused.get_or_insert(changed);
+                            Ok(Refreshed::Refused {
+                                space,
+                                was_known,
+                                changed,
+                            }) => {
+                                refused.get_or_insert((space, was_known, changed));
                             }
                             Ok(Refreshed::Failed) | Err(_) => failed = true,
                         }
@@ -2335,7 +2426,7 @@ impl Shared {
                     && refused.is_none()
                     && let Err(e) = directory.catalog.finish_rules(&complete)
                 {
-                    eprintln!("Cannot settle rule wave: {e}");
+                    crate::auth::log_error("Cannot settle rule wave", e);
                     failed = true;
                 }
                 pending
@@ -2369,14 +2460,34 @@ impl Shared {
             if failed {
                 return;
             }
-            if let Some(changed) = refused
+            if let Some((refused_space, was_known, changed)) = refused
                 && let Some(cut) = cut
             {
+                let source_departed = directory.departed_token(cut.source);
+                let refused_departed = directory.departed_token(refused_space);
+                if directory.is_known_remote(cut.source) || directory.is_known_remote(refused_space)
+                {
+                    return;
+                }
                 tokio::select! {
                     _ = directory.stop.cancelled() => (),
+                    _ = source_departed.cancelled() => (),
+                    _ = refused_departed.cancelled() => (),
                     () = changed => {
+                        if directory.is_known_remote(cut.source)
+                            || directory.is_known_remote(refused_space)
+                            || (was_known
+                                && matches!(
+                                    directory.admit_local(refused_space),
+                                    Err(crate::interconnect::GateRefusal::GateClosed {
+                                        current: None
+                                    })
+                                ))
+                        {
+                            return;
+                        }
                         if let Err(e) = directory.resume_cut(cut, peer) {
-                            eprintln!("Cannot resume refused rule wave: {e}");
+                            crate::auth::log_error("Cannot resume refused rule wave", e);
                         }
                     }
                 }
@@ -2403,7 +2514,7 @@ impl Shared {
                     _ = directory.stop.cancelled() => (),
                     _ = tokio::time::sleep(delay) => {
                         if let Err(e) = directory.resume_cut(cut, peer) {
-                            eprintln!("Cannot resume deferred rule: {e}");
+                            crate::auth::log_error("Cannot resume deferred rule", e);
                         }
                     }
                 }
@@ -2470,7 +2581,17 @@ impl Shared {
                     let changed = directory.gate_changed(space);
                     match directory.admit_local(space) {
                         Ok(permit) => turn.permit = permit,
-                        Err(_) => return Err(Refused(changed)),
+                        Err(refusal) => {
+                            let was_known = !matches!(
+                                refusal,
+                                crate::interconnect::GateRefusal::GateClosed { current: None }
+                            );
+                            return Err(Refused {
+                                space,
+                                was_known,
+                                changed,
+                            });
+                        }
                     }
                     turns.insert(space, turn);
                 }
@@ -2490,7 +2611,7 @@ impl Shared {
                 Ok(Some(Err(outcome))) => return outcome,
                 Ok(None) => return Failed,
                 Err(error) => {
-                    eprintln!("Cannot recover projection: {error}");
+                    crate::auth::log_error("Cannot recover projection", error);
                     return Failed;
                 }
             };
@@ -2509,7 +2630,7 @@ impl Shared {
                         turn.slot.wake_for(&directory, id, Some(&homes))
                     }
                 {
-                    eprintln!("Cannot wake dependent space: {e}");
+                    crate::auth::log_error("Cannot wake dependent space", e);
                     return Failed;
                 }
                 if cause.is_some() && turn.slot.live.is_none() {
@@ -2526,7 +2647,7 @@ impl Shared {
                         Ok(live)
                     })
                 {
-                    eprintln!("Home refresh failed: {e}");
+                    crate::auth::log_error("Home refresh failed", e);
                     return Failed;
                 }
                 if !wake
@@ -2588,7 +2709,7 @@ impl Shared {
             if let Err(error) = shared.drain(turn, permit).await
                 && !shared.stop.is_cancelled()
             {
-                eprintln!("Directory effect delivery failed: {error}");
+                crate::auth::log_error("Directory effect delivery failed", error);
             }
         };
         self.tasks
@@ -2816,8 +2937,8 @@ impl Shared {
                         shared.issue_busy.notify_one();
                         continue;
                     }
-                    Ok(Err(error)) => eprintln!("Cannot retry deferred issue: {error}"),
-                    Err(error) => eprintln!("Deferred issue task failed: {error}"),
+                    Ok(Err(error)) => crate::auth::log_error("Cannot retry deferred issue", error),
+                    Err(error) => crate::auth::log_error("Deferred issue task failed", error),
                 }
                 return;
             }
@@ -3025,7 +3146,14 @@ impl Shared {
                 && peer.verified.unrestricted()
                 && !peer.session.acts_for
             {
-                return slot.update(|live| live.editor_turn(peer, control.clone(), &self.policy));
+                let mut refused = None;
+                slot.update(|live| {
+                    live.editor_turn(peer, control.clone(), &self.policy, permit, &mut refused)
+                })?;
+                if let Some(refusal) = refused {
+                    return peer.refuse_permit(&request, refusal);
+                }
+                return Ok(());
             }
             peer.refuse(&request);
             return Ok(());
@@ -3417,8 +3545,9 @@ impl Shared {
                         subscriber.refresh_presence(id, peer);
                     }
                     if let Some((instance, installed, view)) = issues {
+                        let stage = StageGuard::begin(peer, live);
                         peer.send(bytes);
-                        return slot.update(|live| {
+                        slot.update(|live| {
                             let (mut live, changed) = live.fire_issues(
                                 Some(peer),
                                 peer.session.principal,
@@ -3435,13 +3564,36 @@ impl Shared {
                             } else {
                                 Ok(live)
                             }
-                        });
+                        })?;
+                        if let Err(refusal) = finish_permit(permit) {
+                            drop(stage);
+                            if !options.once
+                                && let Some(live) = slot.live.as_mut()
+                            {
+                                undo_subscribe(live, peer, id, m.sub_id);
+                            }
+                            return peer.refuse_permit(&request, refusal);
+                        }
+                        stage.flush();
+                        return Ok(());
                     }
                     if let Some(activation) = activation {
+                        let stage = StageGuard::begin(peer, live);
                         peer.send(bytes);
-                        return slot.update(|live| {
+                        slot.update(|live| {
                             live.activate(peer, m.sub_id, activation, &self.policy)
-                        });
+                        })?;
+                        if let Err(refusal) = finish_permit(permit) {
+                            drop(stage);
+                            if !options.once
+                                && let Some(live) = slot.live.as_mut()
+                            {
+                                undo_subscribe(live, peer, id, m.sub_id);
+                            }
+                            return peer.refuse_permit(&request, refusal);
+                        }
+                        stage.flush();
+                        return Ok(());
                     }
                     Some(bytes)
                 } else {
@@ -3741,9 +3893,24 @@ impl Shared {
                     live.retire_engine()?;
                 }
                 let live = slot.live.as_mut().expect("live directory entry");
-                if committed && let Err(refusal) = finish_permit(permit) {
-                    return peer.refuse_permit(&request, refusal);
-                }
+                let inserted_member = if committed
+                    && changed
+                    && matches!(verb, SpaceVerbId::Grant | SpaceVerbId::Redeem)
+                {
+                    live.core.inserted_member(membership_position).map(|m| m.id)
+                } else {
+                    None
+                };
+                let deleted = live.core.deleted();
+                let needs_followup = inserted_member.is_some() || deleted;
+                let stage = if committed && needs_followup {
+                    Some(StageGuard::begin(peer, live))
+                } else {
+                    if committed && let Err(refusal) = finish_permit(permit) {
+                        return peer.refuse_permit(&request, refusal);
+                    }
+                    None
+                };
                 let event = EventOutcome {
                     client_event_id: m.client_event_id.clone(),
                     kind: result,
@@ -3751,7 +3918,7 @@ impl Shared {
                 live.release_frames(
                     Some((peer.as_ref(), event)),
                     frames,
-                    changed || live.core.deleted(),
+                    changed || deleted,
                     branch,
                     if matches!(verb, SpaceVerbId::Bind | SpaceVerbId::Remove)
                         && committed
@@ -3784,14 +3951,17 @@ impl Shared {
                 )?;
                 // An insertion handler can commit and publish its own delta.
                 // Queue the membership receipt and its roster first.
-                if committed
-                    && changed
-                    && matches!(verb, SpaceVerbId::Grant | SpaceVerbId::Redeem)
-                    && let Some(member) = live.core.inserted_member(membership_position)
-                {
-                    slot.update(|live| live.member_inserted(member.id, &self.policy))?;
-                } else if live.core.deleted() {
+                if let Some(member_id) = inserted_member {
+                    slot.update(|live| live.member_inserted(member_id, &self.policy))?;
+                } else if deleted {
                     self.delete(id, slot)?;
+                }
+                if let Some(stage) = stage {
+                    if let Err(refusal) = finish_permit(permit) {
+                        drop(stage);
+                        return peer.refuse_permit(&request, refusal);
+                    }
+                    stage.flush();
                 }
                 return Ok(());
             }
@@ -3905,6 +4075,9 @@ impl Shared {
                 };
                 let state =
                     live.lookup(key, peer, admission.branch_outcome.map(|result| *result))?;
+                if let Err(refusal) = finish_permit(permit) {
+                    return peer.refuse_permit(&request, refusal);
+                }
                 if matches!(state, crate::protocol::SettledState::Found(_)) {
                     let mut retries = peer.retries.lock().unwrap();
                     retries.insert(key);
@@ -3922,6 +4095,14 @@ impl Shared {
             _ => None,
         };
         if let Some(bytes) = response {
+            if let Err(refusal) = finish_permit(permit) {
+                if let Request::View(ClientMessage::Subscribe(m), options) = &request
+                    && !options.once
+                {
+                    undo_subscribe(live, peer, id, m.sub_id);
+                }
+                return peer.refuse_permit(&request, refusal);
+            }
             if let Request::Describe(m) = &request
                 && branch.is_none()
                 && peer.direct()
@@ -5127,6 +5308,323 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// A deferred rule wave must stop waiting when its refused space departs
+    /// permanently from this host (either forgotten from the gate after
+    /// sealing, or unmounted).
+    #[tokio::test]
+    async fn deferred_rule_wave_exits_when_refused_space_departs_permanently() -> HostResult<()> {
+        use crate::interconnect::GateTable;
+        use std::time::Duration;
+
+        // Case 1: consumer sealed then forgotten from the gate -> wave exits cleanly.
+        {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _out) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let gate = Arc::new(GateTable::default());
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(4),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+            let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+            gate.open(&name(3), 1);
+            gate.open(&name(5), 1);
+            let (source, _) = create_seeded(&directory, &peer, 3)?;
+            let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+            gate.seal(&name(5));
+            shared.catalog.queue_rules(
+                source,
+                (0, 1),
+                &RuleWriter::new(peer.session.principal, None),
+                &[consumer].into(),
+            )?;
+            let cut = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
+            shared.resume_cut(cut, None)?;
+            reservation_ends(shared, consumer).await;
+            gate.forget(&name(5));
+            shared.tasks.close();
+            tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait()).await?;
+        }
+
+        // Case 2: source mounted, sealed, evicted, and unmounted -> departed_token stops the wave.
+        {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _out) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let source_root = tempfile::tempdir()?;
+            let gate = Arc::new(GateTable::default());
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(4),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+            let source = SigningKey::from_seed(&[3; 32]).did().digest();
+            let consumer = SigningKey::from_seed(&[5; 32]).did().digest();
+            let source_name = crate::auth::did(&source);
+            let consumer_name = crate::auth::did(&consumer);
+            shared.mount(source, source_root.path()).await?;
+            gate.open(&source_name, 1);
+            gate.open(&consumer_name, 1);
+            create_seeded(&directory, &peer, 3)?;
+            create_seeded(&directory, &peer, 5)?;
+            gate.seal(&source_name);
+            shared.evict(source).await?;
+            shared.catalog.queue_rules(
+                source,
+                (0, 1),
+                &RuleWriter::new(peer.session.principal, None),
+                &[consumer].into(),
+            )?;
+            let cut = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
+            shared.resume_cut(cut, None)?;
+            reservation_ends(shared, consumer).await;
+            shared.unmount(source).await?;
+            shared.tasks.close();
+            tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait()).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Regression test for P1-1: subscribing to a view that fires `PerUser`
+    /// issues (`routing.rs` `if let Some((instance, installed, view)) = issues`)
+    /// must call `WritePermit::finish()` BEFORE sending `First` or deltas, and
+    /// block the reply + undo the subscription if `finish()` returns an error.
+    #[tokio::test]
+    async fn subscribe_with_user_issues_blocks_reply_when_write_guard_finish_fails()
+    -> HostResult<()> {
+        use crate::interconnect::{
+            GateRefusal, GateTable, InterconnectGate, WriteGuard, WritePermit,
+        };
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+
+        const ISSUE_PLAN: &str = r#"
+import { pattern, once, handler, type Default, type PerUser, type PatternState } from "@commonfabric/pattern-language";
+interface State {
+    version: Default<number, 1>;
+    seen: PerUser<Default<string, "">>;
+}
+const remember = handler<{ text: string }, State>(({ text }, s) => { s.seen = s.seen + text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const rememberTask = remember(s);
+    return {
+        rememberTask,
+        seen: s.seen,
+        mine: once<PerUser<boolean>>(rememberTask, s.version > 0 ? { text: "x" } : undefined, s.version),
+    };
+});
+"#;
+
+        struct FailingGuard {
+            inner: Option<WritePermit>,
+            refusal: GateRefusal,
+        }
+        impl WriteGuard for FailingGuard {
+            fn finish(mut self: Box<Self>) -> Result<(), GateRefusal> {
+                drop(self.inner.take());
+                Err(self.refusal)
+            }
+        }
+        #[derive(Default)]
+        struct FailingGate {
+            table: GateTable,
+            fail: Mutex<Option<GateRefusal>>,
+        }
+        impl InterconnectGate for FailingGate {
+            fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal> {
+                self.table.check(space, epoch)
+            }
+            fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal> {
+                let inner = self.table.admit_write(space, epoch)?;
+                if let Some(refusal) = *self.fail.lock().unwrap() {
+                    Ok(WritePermit::with_guard(FailingGuard {
+                        inner: Some(inner),
+                        refusal,
+                    }))
+                } else {
+                    Ok(inner)
+                }
+            }
+            fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal> {
+                let inner = self.table.admit_local(space)?;
+                if let Some(refusal) = *self.fail.lock().unwrap() {
+                    Ok(WritePermit::with_guard(FailingGuard {
+                        inner: Some(inner),
+                        refusal,
+                    }))
+                } else {
+                    Ok(inner)
+                }
+            }
+            fn changes(&self, space: &str) -> tokio::sync::watch::Receiver<()> {
+                self.table.changes(space)
+            }
+            fn drained<'a>(&'a self, space: &str) -> futures_util::future::BoxFuture<'a, ()> {
+                self.table.drained(space)
+            }
+        }
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, direct_peer, mut direct_out) = connect(&host);
+        let (_lease2, routed_peer, mut routed_out) = connect(&host);
+        routed_peer.mark_routed(Some("router-test.cf".into()));
+        assert_eq!(routed_peer.router_identity(), Some("router-test.cf"));
+
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(FailingGate::default());
+        let space_seed = 3u8;
+        let space_id = SigningKey::from_seed(&[space_seed; 32]).did().digest();
+        gate.table.open(&crate::auth::did(&space_id), 1);
+        let directory = super::super::Directory::gated(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+            Some(gate.clone()),
+        )?;
+        let (id, _) = create_seeded(&directory, &direct_peer, space_seed)?;
+        let shared = &directory.shared;
+        let (instance, mine_view) = {
+            let mut turn = shared.turn(id).await?;
+            turn.slot.wake(shared, id)?;
+            let live = turn.slot.live.as_mut().unwrap();
+            let request = CompileRequest {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), ISSUE_PLAN.into())].into(),
+                lock: None,
+                edits: Default::default(),
+                lock_mode: LockMode::Init,
+                limits: Default::default(),
+            };
+            let CompileResponse::Analyzed {
+                executable: Some(compiled),
+                ..
+            } = compile_in_process(&request)
+            else {
+                panic!("failed to compile ISSUE_PLAN");
+            };
+            let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
+            let lineage = plan.header.lineage;
+            live.save_system(direct_peer.session, lineage, request, compiled)?;
+            let instance = *live
+                .core
+                .instantiate_event(
+                    direct_peer.session,
+                    lineage,
+                    &Default::default(),
+                    false,
+                    crate::lifecycle::now() as i64,
+                    Some((&[42; 32], live.position + 1)),
+                )
+                .unwrap()
+                .instance_id
+                .as_bytes();
+            live.position += 1;
+            direct_peer.ids.lock().unwrap().sent(id, instance);
+            routed_peer.ids.lock().unwrap().sent(id, instance);
+            let installed = live.instance_plan(&direct_peer, instance, None).unwrap();
+            let mine_view = installed
+                .plan
+                .interface
+                .outputs
+                .iter()
+                .find(|(_, out)| out.name.current == "mine".into())
+                .map(|(v, _)| v.0)
+                .expect("mine output view");
+            (instance, mine_view)
+        };
+
+        let refusal = GateRefusal::GateClosed { current: Some(1) };
+        *gate.fail.lock().unwrap() = Some(refusal);
+
+        let make_sub = |sub_id: u32| {
+            Request::View(
+                ClientMessage::Subscribe(SubscribeMessage {
+                    sub_id,
+                    request_id: sub_id,
+                    space: id.to_vec(),
+                    instance: instance.to_vec(),
+                    view: mine_view,
+                    parameters: vec![],
+                    window: crate::protocol::ViewWindow {
+                        cursor: vec![],
+                        count: 16,
+                    },
+                    held_plan_hashes: vec![],
+                    positions: None,
+                    include_changes: false,
+                }),
+                Default::default(),
+            )
+        };
+
+        // 1. Direct peer: finish() fails after fire_issues -> must NOT send First;
+        // must send Refusal and undo the subscription registration.
+        let turn = shared.turn(id).await?;
+        shared.dispatch(
+            Some(turn),
+            Admission::default(),
+            &direct_peer,
+            make_sub(1),
+            Options::default(),
+            super::super::source::Compilations::default(),
+        )?;
+        let (bytes, _) = direct_out.try_recv().expect("expected Refusal reply");
+        assert!(
+            matches!(ServerMessage::decode(&bytes), Ok(ServerMessage::Refusal(_))),
+            "expected Refusal when finish() fails on subscribe-fired issues, got: {:?}",
+            ServerMessage::decode(&bytes)
+        );
+        assert!(direct_out.try_recv().is_err(), "no First or delta may leak");
+        assert!(
+            direct_peer.subs.lock().unwrap().is_empty(),
+            "subscription must be undone on refusal"
+        );
+
+        // 2. Routed peer: finish() fails -> dispatch returns Err(GateRefusal),
+        // zero frames sent to routed peer, subscription undone.
+        let turn = shared.turn(id).await?;
+        let err = shared
+            .dispatch(
+                Some(turn),
+                Admission::default(),
+                &routed_peer,
+                make_sub(2),
+                Options::default(),
+                super::super::source::Compilations::default(),
+            )
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<GateRefusal>(), Some(&refusal));
+        assert!(routed_out.try_recv().is_err(), "no First or delta may leak");
+        assert!(
+            routed_peer.subs.lock().unwrap().is_empty(),
+            "routed subscription must be undone on refusal"
+        );
+
+        directory.shutdown().await;
+        Ok(())
+    }
+
     /// A gate that says when a caller starts waiting for a space's writes to
     /// drain, and when that wait ends.
     #[derive(Default)]
@@ -5328,7 +5826,7 @@ pub(super) mod tests {
             shared.refresh_sources(id, [[7; 32]].into(), None, BTreeSet::new(), false, None);
         assert!(matches!(
             tokio::time::timeout(LIMIT, refresh).await??,
-            Refreshed::Refused(_)
+            Refreshed::Refused { .. }
         ));
         assert!(futures_util::poll!(&mut waiting).is_pending());
         tokio::time::timeout(LIMIT, gate.drained(&name)).await?;
@@ -5467,7 +5965,7 @@ pub(super) mod tests {
         // Re-arm the idle job twice with exactly the same marker timestamp.
         for bytes in [b"first".as_slice(), b"second"] {
             let result = shared.upload(shared.turn(id).await?, &peer, "text/plain".into(), bytes);
-            assert!(matches!(result, Some(Ok(_))));
+            assert!(matches!(result, Ok(Some(Ok(_)))));
             assert_eq!(marker.metadata()?.modified()?, modified);
             assert!(shared.file_deadlines.lock().unwrap().contains_key(&id));
             tokio::time::timeout(Duration::from_secs(10), async {

@@ -2414,14 +2414,88 @@ async fn a_failed_write_guard_finish_never_acknowledges_committed() {
         .await;
     assert_eq!(routed.next().await, Some(HostMsg::Refused(refusal)));
 
+    // 1b. Review nonce over a routed stream when finish() fails: must NOT send
+    // Nonce; must end the stream with HostMsg::Refused(refusal).
+    let mut routed_review = Route::open(&connection, 1, 10, 1).await;
+    let review_req = Review {
+        space_id: target.0,
+        request_id: 51,
+        verb_id: SpaceVerb::Delete(target.0).id() as u32,
+    }
+    .encode()
+    .unwrap();
+    routed_review.send(review_req.clone()).await;
+    assert_eq!(routed_review.next().await, Some(HostMsg::Refused(refusal)));
+
+    // 1c. Outcome query over a routed stream when finish() fails: must NOT
+    // send Settled; must end the stream with HostMsg::Refused(refusal).
+    let mut routed_outcome = Route::open(&connection, 1, 10, 1).await;
+    let outcome_req = OutcomeQuery {
+        request_id: 52,
+        space_id: target.0,
+        target: write_routed.outcome_target().unwrap(),
+        client_event_id: write_routed.client_event_id.clone().try_into().unwrap(),
+    }
+    .encode()
+    .unwrap();
+    routed_outcome.send(outcome_req).await;
+    assert_eq!(routed_outcome.next().await, Some(HostMsg::Refused(refusal)));
+
+    // 1d. Subscribe over a routed stream when finish() fails: must NOT send
+    // First; must end the stream with HostMsg::Refused(refusal).
+    let mut routed_sub = Route::open(&connection, 1, 10, 1).await;
+    routed_sub.send(subscription(target, 3)).await;
+    assert_eq!(routed_sub.next().await, Some(HostMsg::Refused(refusal)));
+
     // 2. Over a direct /ws session: server must NOT send Committed; it must
     // answer Outcome::Busy.
-    let (mut local, _) =
+    let (mut local, token) =
         socket::open_kind(format!("ws://{}/ws", host.http), 1, ClientKind::Row).await;
     let frame = invoke(&mut local, &write_local).await;
     assert!(
         matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
         "expected Busy when WriteGuard::finish fails, got: {frame:?}"
+    );
+
+    // 2b. HTTP /api/upload when finish() fails: must NOT return 200 OK; must
+    // answer 503 Service Unavailable.
+    let mut http_stream = TcpStream::connect(host.http).await.unwrap();
+    let body = b"hello";
+    let http_req = format!(
+        "POST /api/upload HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nx-cf-space: {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        host.http,
+        socket::hex(&token),
+        socket::hex(&target.0),
+        body.len(),
+    );
+    http_stream.write_all(http_req.as_bytes()).await.unwrap();
+    http_stream.write_all(body).await.unwrap();
+    let mut http_reply = vec![];
+    timeout(socket::LIMIT, http_stream.read_to_end(&mut http_reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        http_reply.starts_with(b"HTTP/1.1 503"),
+        "expected 503 when WriteGuard::finish fails on upload, got: {}",
+        String::from_utf8_lossy(&http_reply)
+    );
+
+    // 2c. Direct /ws Review nonce and Subscribe when finish() fails: must NOT
+    // send Nonce or First; must answer Refusal.
+    let review_reply = local.exchange(review_req).await;
+    assert!(
+        Nonce::decode(&review_reply).is_none(),
+        "must not issue review Nonce when finish() fails"
+    );
+    let sub_reply = local.exchange(subscription(target, 3)).await;
+    assert!(
+        matches!(
+            ServerMessage::decode(&sub_reply),
+            Ok(ServerMessage::Refusal(_))
+        ),
+        "expected Refusal on Subscribe when finish() fails, got: {:?}",
+        ServerMessage::decode(&sub_reply)
     );
     drop(local);
 
@@ -2525,10 +2599,107 @@ async fn evicted_spaces_credit_per_creator_quota_over_host_lifetime() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evict_return_delete_cannot_double_credit_per_creator_quota() {
+    // Regression test for F5 / P1-4: evicting a space, letting it return
+    // (re-open via `mark_open`), and then deleting it must NOT double-credit
+    // the creator and allow 3 live spaces against a limit of 2.
+    let host = Host::serve_with(tempfile::tempdir().unwrap(), false, 2).await;
+    host.serving().await;
+    host.spaces.attached().await;
+    let (_endpoint, connection) = host.router().await;
+
+    for n in [10u8, 11, 12, 13] {
+        host.gate.open(space(n).as_str(), 1);
+    }
+    let mut r10 = Route::open(&connection, 1, 10, 1).await;
+    let target10 = (id(10), created(&mut r10, 10).await);
+    let mut r11 = Route::open(&connection, 1, 11, 1).await;
+    let _ = created(&mut r11, 11).await;
+    drop(r10);
+    drop(r11);
+
+    // Evict space 10 (credits creator once -> 1 live).
+    host.gate.seal(space(10).as_str());
+    host.spaces.evict_space(space(10).as_str()).await.unwrap();
+
+    // Space 10 returns to this host and re-opens (`mark_open` re-charges -> 2 live).
+    host.gate.open(space(10).as_str(), 2);
+    let mut r10_back = Route::open(&connection, 1, 10, 2).await;
+    commit(&mut r10_back, target10, 1, grant(3)).await;
+
+    // With 10 and 11 both live, creating 12 must be refused.
+    let mut r12 = Route::open(&connection, 1, 12, 1).await;
+    let reply = Created::decode(&r12.exchange(create(12)).await).unwrap();
+    assert!(matches!(reply.result, CreateResult::Refused));
+    drop(r12);
+
+    // Delete space 10 (credits once -> 1 live, NOT 0).
+    commit(&mut r10_back, target10, 2, SpaceVerb::Delete(id(10))).await;
+    drop(r10_back);
+
+    // Creating 12 succeeds (reaches limit 2: spaces 11 and 12 live).
+    let mut r12 = Route::open(&connection, 1, 12, 1).await;
+    let _ = created(&mut r12, 12).await;
+    drop(r12);
+
+    // Creating 13 MUST be refused — cannot hold 3 live spaces under limit 2.
+    let mut r13 = Route::open(&connection, 1, 13, 1).await;
+    let reply = Created::decode(&r13.exchange(create(13)).await).unwrap();
+    assert!(
+        matches!(reply.result, CreateResult::Refused),
+        "double-credit allowed a 3rd live space under limit 2: {:?}",
+        reply.result
+    );
+    drop(r13);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unmount_credits_per_creator_quota() {
+    // Limit creator 1 to 1 live space. Mount space 10 at its own root, create
+    // it, evict and unmount it, then verify creator 1 can create space 11.
+    let host = Host::serve_with(tempfile::tempdir().unwrap(), false, 1).await;
+    host.serving().await;
+    host.spaces.attached().await;
+    let mounts = tempfile::tempdir().unwrap();
+    let mount10 = mounts.path().join("space10");
+    fs::create_dir_all(&mount10).unwrap();
+    host.spaces
+        .mount_space(space(10).as_str(), mount10)
+        .await
+        .unwrap();
+    host.gate.open(space(10).as_str(), 1);
+    host.gate.open(space(11).as_str(), 1);
+
+    let (_endpoint, connection) = host.router().await;
+    let mut r10 = Route::open(&connection, 1, 10, 1).await;
+    let _ = created(&mut r10, 10).await;
+    drop(r10);
+
+    // Limit 1 reached: creating 11 is refused while 10 is mounted.
+    let mut r11 = Route::open(&connection, 1, 11, 1).await;
+    let reply = Created::decode(&r11.exchange(create(11)).await).unwrap();
+    assert!(matches!(reply.result, CreateResult::Refused));
+    drop(r11);
+
+    host.gate.seal(space(10).as_str());
+    host.spaces.evict_space(space(10).as_str()).await.unwrap();
+    host.spaces.unmount_space(space(10).as_str()).await.unwrap();
+
+    // After unmount, creator 1 can create space 11.
+    let mut r11 = Route::open(&connection, 1, 11, 1).await;
+    let _ = created(&mut r11, 11).await;
+    drop(r11);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn require_session_binding_refuses_unsigned_and_records_router_cn() {
     let host = Host::serve_with(tempfile::tempdir().unwrap(), true, 4).await;
     let sp = space(10);
+    let sp_forged = space(11);
     host.gate.open(sp.as_str(), 1);
+    host.gate.open(sp_forged.as_str(), 1);
 
     // Connect with a named router CN so we can verify identity recording.
     let router_cert = host.routers.issue(
@@ -2539,7 +2710,7 @@ async fn require_session_binding_refuses_unsigned_and_records_router_cn() {
     let (_endpoint, connection) = host.connect(client).await;
     let connection = connection.unwrap();
 
-    // Unsigned routed stream (binding: None) is refused with stream reset REFUSED.
+    // 1. Unsigned routed stream (binding: None) is refused with stream reset.
     let mut unsigned = Route::open(&connection, 1, 10, 1).await;
     let err = timeout(
         socket::LIMIT,
@@ -2551,28 +2722,89 @@ async fn require_session_binding_refuses_unsigned_and_records_router_cn() {
     assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
     assert!(host.sessions.routed_identities().is_empty());
 
-    // Bound routed stream (binding: Some(...)) is admitted and records router CN.
+    // 2. D2 regression: a router that knows only principal 1's public key
+    // fabricates a SessionBinding WITHOUT a client ML-DSA-65 proof-of-possession.
+    // Attempting Create MUST be refused!
+    let forged_binding = SessionBinding {
+        slot: 1,
+        anchor: [7; 32],
+        render_validity_ms: 60_000,
+        public_key: Box::new(*key(1).public_key()),
+    };
+    let mut forged_create = Route::bound(&connection, 1, 11, 1, Some(forged_binding.clone())).await;
+    let _ = interconnect::write_frame(&mut forged_create.send, &create(11)).await;
+    let err = timeout(
+        socket::LIMIT,
+        interconnect::read_frame(&mut forged_create.recv, MAX_HOST_FRAME),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
+
+    // 3. D2 regression: a binding carrying a proof signed by the WRONG key
+    // (key(2) forging for principal(1)) MUST also be refused!
+    let wrong_proof = forged_binding.sign_proof(&key(2)).unwrap();
+    let wrong_header = StreamOpenHeader {
+        session_id: [3; 16],
+        principal: PrincipalId(id(1)),
+        space: sp_forged.clone(),
+        target_epoch: 1,
+        binding: Some(forged_binding.clone()),
+        extensions: BTreeMap::new(),
+    }
+    .with_binding_proof(wrong_proof);
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    send.write_all(&wrong_header.encode()).await.unwrap();
+    let err = timeout(
+        socket::LIMIT,
+        interconnect::read_frame(&mut recv, MAX_HOST_FRAME),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
+    assert!(host.sessions.routed_identities().is_empty());
+
+    // 4. Legitimately bound stream with client ML-DSA-65 proof-of-possession
+    // is admitted, serves Create & Subscribe, and records router CN.
+    let valid_proof = forged_binding.sign_proof(&key(1)).unwrap();
     let header = StreamOpenHeader {
         session_id: [2; 16],
         principal: PrincipalId(id(1)),
-        space: sp,
+        space: sp.clone(),
         target_epoch: 1,
-        binding: Some(SessionBinding {
-            slot: 1,
-            anchor: [7; 32],
-            render_validity_ms: 60_000,
-            public_key: Box::new(*key(1).public_key()),
-        }),
+        binding: Some(forged_binding.clone()),
         extensions: BTreeMap::new(),
-    };
+    }
+    .with_binding_proof(valid_proof);
     let (mut send, recv) = connection.open_bi().await.unwrap();
     send.write_all(&header.encode()).await.unwrap();
     let mut bound = Route { send, recv };
-    let _ = created(&mut bound, 10).await;
+    let target = (id(10), created(&mut bound, 10).await);
+    let ServerMessage::First(_) =
+        ServerMessage::decode(&bound.exchange(subscription(target, 3)).await).unwrap()
+    else {
+        panic!("Valid bound Subscribe should succeed")
+    };
     assert_eq!(
         host.sessions.routed_identities(),
         vec!["router-east-1.cf".to_owned()]
     );
+
+    // 5. D2 regression on Subscribe: a router fabricating a SessionBinding
+    // without client proof on the already-created space 10 MUST be refused!
+    let mut forged_sub = Route::bound(&connection, 1, 10, 1, Some(forged_binding)).await;
+    let _ = interconnect::write_frame(&mut forged_sub.send, &subscription(target, 3)).await;
+    let err = timeout(
+        socket::LIMIT,
+        interconnect::read_frame(&mut forged_sub.recv, MAX_HOST_FRAME),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
+
     drop(bound);
     host.stop().await;
 }
@@ -2589,5 +2821,103 @@ async fn p256_router_certificate_is_refused_by_cnsa_verifier() {
     // schemes (ECDSA_NISTP384_SHA384 / ML_DSA_87), so a P-256 client cannot
     // present a matching certificate and is refused with CERTIFICATE_REQUIRED.
     refused_handshake(&host, client, CERTIFICATE_REQUIRED).await;
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gated_host_serves_home_reading_plan_for_principal_without_home() {
+    // Regression test for C8: a principal who legitimately has NO Home space
+    // anywhere runs a plan that reads `WishSource::Home` on a gated host over
+    // a routed QUIC stream and receives `First` (not `HostMsg::Refused` / `Busy`).
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        source::{LockMode, SaveResult, SourceBundle, SourceMessage},
+    };
+    use commonfabric_core_compiler::PlanLock;
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+
+    const HOME_WISH: &str = r#"
+import {pattern,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{name?:Wish<string,"home","title">}>)=>({
+    [UI]: <p>{s.name ?? "missing"}</p>
+}));
+"#;
+
+    let host = Host::start().await;
+    // Open ONLY space 10; principal 1's Home space (`id(1)`) does not exist anywhere.
+    host.gate.open(space(10).as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut route, 10).await);
+
+    let save = SourceMessage::SavePattern {
+        request_id: 2,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Init,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), HOME_WISH.into())].into(),
+            lock: None,
+        },
+    }
+    .encode_with(&Options {
+        condition: Some(Condition::First),
+        ..Default::default()
+    })
+    .unwrap();
+    let reply = route.exchange(save).await;
+    let Some(SourceMessage::SavePatternResult {
+        result: SaveResult::Accepted { lock, .. },
+        ..
+    }) = SourceMessage::decode(&reply)
+    else {
+        panic!("SavePattern failed: {:?}", SourceMessage::decode(&reply));
+    };
+    let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let lineage = hex(&lock.lineage);
+    let view = lock.views.active["entry#Page.[UI]"];
+
+    let args = commonfabric_core_abi::space::arguments(
+        &[
+            (1, call::Value::Bytes(lineage)),
+            (2, call::Value::Record(Default::default())),
+            (3, call::Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let inst_event = EventMessage {
+        client_event_id: vec![78; 32],
+        space: target.0.to_vec(),
+        instance: target.1.to_vec(),
+        plan: None,
+        handler: SpaceVerbId::Instantiate as u32,
+        owning_row: None,
+        arguments: args,
+        session_values: vec![],
+        dependencies: vec![],
+        evidence: None,
+        created_at_ms: now() as f64,
+    };
+    let frame = invoke(&mut route, &inst_event).await;
+    let Outcome::Committed { allocations } = &frame.outcomes[0].kind else {
+        panic!("expected committed instance: {frame:?}");
+    };
+    let app = (target.0, allocations.as_slice().try_into().unwrap());
+    introduce(&mut route, app).await;
+
+    // Subscribe to the Home-reading view: principal 1 has NO Home space anywhere,
+    // so the gated host must serve `First` with the fallback rather than refusing.
+    let sub_reply = route.exchange(subscription(app, view)).await;
+    assert!(
+        matches!(
+            ServerMessage::decode(&sub_reply),
+            Ok(ServerMessage::First(_))
+        ),
+        "principal without Home space must receive First on gated host, got: {:?}",
+        ServerMessage::decode(&sub_reply)
+    );
+    drop(route);
     host.stop().await;
 }

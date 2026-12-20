@@ -571,7 +571,7 @@ impl Sweeper {
                 let mut signaled = false;
                 let mut deferred = BTreeSet::new();
                 if let Err(error) = shared.collect_files() {
-                    eprintln!("File collection failed: {error}");
+                    crate::auth::log_error("File collection failed", error);
                 }
                 while !shared.stop.is_cancelled() {
                     let next = shared
@@ -604,7 +604,7 @@ impl Sweeper {
                                     let mut registry = shared.registry.lock().unwrap();
                                     registry.maintenance.defer_checkpoint(id, Instant::now());
                                 } else {
-                                    eprintln!("Space maintenance failed: {error}");
+                                    crate::auth::log_error("Space maintenance failed", error);
                                     turn.slot.fence();
                                 }
                                 None
@@ -619,7 +619,7 @@ impl Sweeper {
                         if let Some(job) = passive
                             && let Err(error) = job.run()
                         {
-                            eprintln!("Passive restore checkpoint failed: {error}");
+                            crate::auth::log_error("Passive restore checkpoint failed", error);
                         }
                         drop(permit);
                         #[cfg(feature = "measure")]
@@ -635,12 +635,12 @@ impl Sweeper {
                             }
                         }
                         if let Err(error) = shared.collect_files() {
-                            eprintln!("File collection failed: {error}");
+                            crate::auth::log_error("File collection failed", error);
                         }
                         #[cfg(test)]
                         shared.collected.notify_one();
                         if let Err(error) = shared.sweep(idle) {
-                            eprintln!("Directory parking failed: {error}");
+                            crate::auth::log_error("Directory parking failed", error);
                         }
                         // A subscriber can pin a space long after a large import.
                         // Return unused pages outside the registry and space locks.
@@ -652,7 +652,7 @@ impl Sweeper {
                         if let Err(error) = shared.cold.lock().unwrap().idle(&shared)
                             && !super::catchup::projection_busy(&*error)
                         {
-                            eprintln!("Idle projection failed: {error}");
+                            crate::auth::log_error("Idle projection failed", error);
                         }
                         swept = Instant::now();
                     }
@@ -666,7 +666,7 @@ impl Sweeper {
                                 Ok(n) if n > 0 => continue,
                                 result => {
                                     if let Err(error) = result {
-                                        eprintln!("Directory timer failed: {error}");
+                                        crate::auth::log_error("Directory timer failed", error);
                                     }
                                     delay = Some(retry);
                                 }
@@ -674,7 +674,7 @@ impl Sweeper {
                         },
                         Ok(None) => (),
                         Err(error) => {
-                            eprintln!("Directory schedule failed: {error}");
+                            crate::auth::log_error("Directory schedule failed", error);
                             delay = Some(retry);
                         }
                     }
@@ -798,6 +798,9 @@ pub(crate) struct Shared {
     pub(super) federation: super::federation::Federation,
     pub(super) waves: Arc<Mutex<super::routing::Waves>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
+    /// Per-space cancellation tokens triggered when a space is unmounted from
+    /// this host so deferred rule waves stop waiting for a permanently moved space.
+    departed: Mutex<BTreeMap<SpaceId, tokio_util::sync::CancellationToken>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -1041,6 +1044,7 @@ impl Directory {
         let cold = Mutex::new(super::catchup::Mounted::new()?);
         let shared = Arc::new_cyclic(|weak| Shared {
             failed_effects: Default::default(),
+            departed: Default::default(),
             weak: weak.clone(),
             gate,
             recovering: Default::default(),
@@ -1692,15 +1696,20 @@ impl Shared {
     }
 
     /// The turn for work nobody is waiting on, which keeps until the gate
-    /// admits the space. `None` if the directory stops first.
+    /// admits the space. `None` if the directory stops or the space departs first.
     pub(super) async fn turn_once_admitted(&self, id: SpaceId) -> Option<Turn> {
+        let departed = self.departed_token(id);
         loop {
+            if departed.is_cancelled() || self.is_known_remote(id) {
+                return None;
+            }
             let changed = self.gate_changed(id);
             if let Ok(turn) = self.turn(id).await {
                 return Some(turn);
             }
             tokio::select! {
                 _ = self.stop.cancelled() => return None,
+                _ = departed.cancelled() => return None,
                 _ = changed => (),
             }
         }
@@ -1803,6 +1812,21 @@ impl Shared {
 
     /// A projection can need a parked home before any socket visits it.
     /// Never wait for another writer while holding the consumer's turn.
+    ///
+    /// Cross-host contract (P1-2 / C8):
+    /// - Explicit linked spaces (`compose.rs` / `engine.rs::LinkReads`) always
+    ///   treat a gate refusal (including `GateClosed { current: None }`) as
+    ///   busy/unavailable so a consumer never commits wrong state against a
+    ///   moved-away source.
+    /// - Home reads (`WishSource::Home`) are optional because a principal may
+    ///   legitimately have no Home space anywhere in the cluster. When the gate
+    ///   reports `GateClosed { current: None }` and the host neither knows the
+    ///   Home exists remotely (`InterconnectGate::known_remote`), nor has a
+    ///   mounted root or active catalog entry for it, return `Ok(())` without
+    ///   caching `Home::Unregistered` so the plan runs with its missing-home
+    ///   fallback while still picking up a Home created or mounted later.
+    ///   If the Home is sealed/moving (`current: Some(_)`), stale, busy, mounted,
+    ///   active locally, or known remote, return the refusal so the caller retries.
     pub(super) fn load_home(&self, id: SpaceId) -> HostResult<()> {
         if self.homes.get(id).is_none() {
             // A resident Home with no designation is a published miss.
@@ -1811,6 +1835,18 @@ impl Shared {
             }
             let mut turn = match self.available(id) {
                 Ok(turn) => turn,
+                Err(Unavailable::Refused(refusal @ GateRefusal::GateClosed { current: None })) => {
+                    let known_elsewhere = self
+                        .gate
+                        .as_ref()
+                        .is_some_and(|g| g.known_remote(&did(&id)))
+                        || self.space_roots.read().unwrap().contains_key(&id)
+                        || self.catalog.active(id)?.is_some();
+                    if known_elsewhere {
+                        return Err(refusal.into());
+                    }
+                    return Ok(());
+                }
                 Err(Unavailable::Refused(refusal)) => return Err(refusal.into()),
                 Err(reason) => return Err(format!("Home writer: {reason}").into()),
             };
@@ -1822,6 +1858,22 @@ impl Shared {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn is_known_remote(&self, id: SpaceId) -> bool {
+        self.gate
+            .as_ref()
+            .is_some_and(|gate| gate.known_remote(&did(&id)))
+    }
+
+    pub(super) fn departed_token(&self, id: SpaceId) -> tokio_util::sync::CancellationToken {
+        self.departed.lock().unwrap().entry(id).or_default().clone()
+    }
+
+    fn cancel_departed(&self, id: SpaceId) {
+        if let Some(token) = self.departed.lock().unwrap().remove(&id) {
+            token.cancel();
+        }
     }
 
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
@@ -2196,6 +2248,7 @@ impl Shared {
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);
+        self.cancel_departed(id);
         self.catalog.credit(id)?;
         Ok(())
     }

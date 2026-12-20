@@ -331,7 +331,7 @@ async fn consume(host: Weak<Shared>, mirror: Arc<Mirror>) {
             Ok(Ok(again)) => (again.delay, again.gated.into_iter().collect()),
             error => {
                 let error = error.map(|result| result.err());
-                eprintln!("Release refresh failed: {error:?}");
+                crate::auth::log_error("Release refresh failed", format!("{error:?}"));
                 (Duration::from_secs(2), FuturesUnordered::new())
             }
         };
