@@ -68,7 +68,7 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
             let key = keys::signer(cli.key.as_deref())?;
             let into = existing_dir(into.as_deref().unwrap_or(Path::new(".")))?;
             let fetched = fetch(&index, &key, reference).await?;
-            let program = Program::from_value(&fetched.reply["program"])?;
+            let program = Program::fetched(&fetched.reply)?;
             Provenance::load(&log)?.record(&into, &fetched).save(&log)?;
             Ok(json!({
                 "status":"found",
@@ -77,15 +77,14 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
                 "number":fetched.number,
                 "recordedFor":into,
                 "entry":program.entry,
-                "files":program.files.iter().map(|(path, bytes)| {
-                    (path.clone(), json!(String::from_utf8_lossy(bytes)))
-                }).collect::<serde_json::Map<_,_>>(),
+                "files":program.texts(),
+                "assets":program.assets(),
             }))
         }
         IndexCommand::Take { reference, dir } => {
             let key = keys::signer(cli.key.as_deref())?;
             let fetched = fetch(&index, &key, reference).await?;
-            let program = Program::from_value(&fetched.reply["program"])?;
+            let program = Program::fetched(&fetched.reply)?;
             let dir = program.write_copy(dir)?;
             Provenance::load(&log)?.record(&dir, &fetched).save(&log)?;
             Ok(json!({
@@ -305,9 +304,60 @@ pub fn share_body(
 struct Program {
     entry: String,
     files: BTreeMap<String, Vec<u8>>,
+    lock: Option<Vec<u8>>,
 }
 
 impl Program {
+    /// The program of a `getPattern` reply, refused when its files give a
+    /// bundle identity other than the one the reply names. The identity
+    /// covers the lock's hash, and the index returns the lock only to its
+    /// owner, so the check needs the lock or the reply's `lockHash`; with
+    /// neither, the files are taken as the index sent them.
+    fn fetched(reply: &Value) -> Result<Self> {
+        let program = Self::from_value(&reply["program"])?;
+        let claimed = reply["bundle"]
+            .as_str()
+            .ok_or("The index named no bundle identity")?;
+        let lock_hash = match (&program.lock, reply["lockHash"].as_str()) {
+            (Some(lock), _) => Some(commonfabric_core_ir::bundle::content_hash(lock)),
+            (None, Some(hash)) => Some(commonfabric_core_client::fixed(hash)?),
+            (None, None) => return Ok(program),
+        };
+        let mut manifest = SourceManifest::from_files(&program.entry, &program.files, None)
+            .map_err(|_| usage("Invalid file in fetched program"))?;
+        manifest.lock_hash = lock_hash;
+        let identity = manifest
+            .hash()
+            .map_err(|_| usage("Invalid file in fetched program"))?;
+        if hex::encode(identity.0) != claimed {
+            return Err(Failure(json!({
+                "status":"fault",
+                "message":"The fetched files do not match the bundle identity the index named",
+            }))
+            .into());
+        }
+        Ok(program)
+    }
+
+    /// The text files, as text.
+    fn texts(&self) -> serde_json::Map<String, Value> {
+        self.files
+            .iter()
+            .filter_map(|(path, bytes)| {
+                Some((path.clone(), json!(std::str::from_utf8(bytes).ok()?)))
+            })
+            .collect()
+    }
+
+    /// The other files, as base64.
+    fn assets(&self) -> serde_json::Map<String, Value> {
+        self.files
+            .iter()
+            .filter(|(_, bytes)| std::str::from_utf8(bytes).is_err())
+            .map(|(path, bytes)| (path.clone(), json!(STANDARD.encode(bytes))))
+            .collect()
+    }
+
     fn from_value(value: &Value) -> Result<Self> {
         let malformed =
             || Failure(json!({"status":"fault","message":"The index sent a malformed program"}));
@@ -316,8 +366,8 @@ impl Program {
         for (path, text) in value["modules"].as_object().ok_or_else(malformed)? {
             files.insert(path.clone(), text.as_str().ok_or_else(malformed)?.into());
         }
-        if let Some(assets) = value.get("assets").and_then(Value::as_object) {
-            for (path, data) in assets {
+        if let Some(assets) = value.get("assets") {
+            for (path, data) in assets.as_object().ok_or_else(malformed)? {
                 let bytes = STANDARD
                     .decode(data.as_str().ok_or_else(malformed)?)
                     .map_err(|_| malformed())?;
@@ -329,7 +379,11 @@ impl Program {
         if !files.contains_key(&entry) || !files.keys().all(|p| valid_path(p)) {
             return Err(malformed().into());
         }
-        Ok(Self { entry, files })
+        let lock = match value.get("lock") {
+            None | Some(Value::Null) => None,
+            Some(lock) => Some(lock.as_str().ok_or_else(malformed)?.as_bytes().to_vec()),
+        };
+        Ok(Self { entry, files, lock })
     }
 
     /// Writes the files into a new or empty directory, without the lock:
@@ -796,9 +850,56 @@ mod tests {
             json!({"entry":"main.tsx","modules":{}}),
             json!({"entry":"main.tsx","modules":{"main.tsx":"", "../x.ts":""}}),
             json!({"entry":"main.tsx","modules":{"main.tsx":""},"assets":{"main.tsx":""}}),
+            json!({"entry":"main.tsx","modules":{"main.tsx":""},"assets":["a"]}),
+            json!({"entry":"main.tsx","modules":{"main.tsx":""},"lock":7}),
         ] {
             assert!(Program::from_value(&program).is_err(), "{program}");
         }
+    }
+
+    #[test]
+    fn a_fetched_program_must_match_the_bundle_identity_it_is_named_by() {
+        let program = json!({
+            "entry":"main.tsx",
+            "modules":{"main.tsx":"export default 1;\n"},
+            "assets":{"img.png":STANDARD.encode([0, 255, 1])},
+            "lock":r#"{"lineage":"ab"}"#,
+        });
+        // The vector of the share test, rebuilt from the wire form.
+        let bundle = "5f7635421910f3129e3c165ae321cf3bdf5fc3acd4cc5f0984bd6e9a48c49054";
+        let fetched = Program::fetched(&json!({"bundle":bundle,"program":program})).unwrap();
+        assert_eq!(
+            fetched.texts(),
+            *json!({"main.tsx":"export default 1;\n"})
+                .as_object()
+                .unwrap()
+        );
+        assert_eq!(
+            fetched.assets(),
+            *json!({"img.png":"AP8B"}).as_object().unwrap()
+        );
+        let mut altered = program.clone();
+        altered["modules"]["main.tsx"] = json!("export default 2;\n");
+        assert!(Program::fetched(&json!({"bundle":bundle,"program":altered})).is_err());
+        assert!(Program::fetched(&json!({"program":program})).is_err());
+        // Without the lock, the reply's lock hash stands in for it.
+        let mut lockless = program.clone();
+        lockless.as_object_mut().unwrap().remove("lock");
+        let lock_hash = hex::encode(commonfabric_core_ir::bundle::content_hash(
+            br#"{"lineage":"ab"}"#,
+        ));
+        Program::fetched(&json!({"bundle":bundle,"lockHash":lock_hash,"program":lockless}))
+            .unwrap();
+        let mut lockless_altered = altered.clone();
+        lockless_altered.as_object_mut().unwrap().remove("lock");
+        assert!(
+            Program::fetched(
+                &json!({"bundle":bundle,"lockHash":lock_hash,"program":lockless_altered})
+            )
+            .is_err()
+        );
+        // With neither, the files cannot be checked.
+        Program::fetched(&json!({"bundle":bundle,"program":lockless})).unwrap();
     }
 
     #[test]

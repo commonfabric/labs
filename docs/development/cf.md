@@ -356,7 +356,13 @@ no space session. `--index URL` or `CF_INDEX_URL` selects another index.
 - `index take REF DIR` writes a shared version's files into a new or empty
   directory, without its lock. `REF` is a pseudonym, `PSEUDONYM@NUMBER` or a
   link. The copy's first `save` starts a new lineage.
-- `index read REF [--into DIR]` prints a shared version's files.
+- `index read REF [--into DIR]` prints a shared version's files: text
+  files as text, and other files as base64 under `assets`.
+
+`take` and `read` refuse files whose bundle identity differs from the one
+the index names. The identity covers the lock's hash, so the check needs
+the lock, which the index returns only to its owner, or the `lockHash` the
+index may send in its place.
 - `index share ENTRY --lock FILE --description TEXT [--root DIR]
   [--name TEXT] [--tag TAG] [--channel beta|stable] [--parent
   PSEUDONYM@NUMBER] [--brand ID]` shares one bundle: the entry, its
