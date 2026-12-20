@@ -264,6 +264,18 @@ describe("HistoryScrubberController", () => {
     expect(saved.size).toBe(0);
   });
 
+  it("sends the discard before waiting for view teardown", async () => {
+    const { controller, view, saved } = fixture();
+    await controller.connect();
+    await controller.scrub(1n);
+    const closing = Promise.withResolvers<void>();
+    view.close = () => closing.promise;
+    const disconnecting = controller.disconnect();
+    expect(saved.size).toBe(0);
+    closing.resolve();
+    await disconnecting;
+  });
+
   it("discards an untouched preview when unsubscribe throws", async () => {
     const { controller, view, saved } = fixture();
     await controller.connect();

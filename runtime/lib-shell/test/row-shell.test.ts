@@ -2,6 +2,7 @@ import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import type { PendingEvents } from "../../client/src/host/pending-events.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 
 import { sha256 } from "@commonfabric/content-hash";
 import {
@@ -395,6 +396,39 @@ describe("Compiled-row shell", () => {
     await listening.promise;
     socket.dispatchEvent(new CloseEvent("close"));
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+  });
+
+  it("releases waiting devices immediately when closed during backoff", async () => {
+    const request = globalThis.fetch;
+    try {
+      globalThis.fetch = deployment().request;
+      const server = await browserDeployment(origin);
+      using time = new FakeTime();
+      let attempts = 0;
+      globalThis.fetch = () => {
+        attempts++;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      };
+      const channels = server.channels!;
+      const refresh = channels.refresh();
+      const open = deviceSocket(server);
+      await time.runMicrotasks();
+      channels.close();
+      const settled = Promise.all([
+        refresh,
+        expect(open).rejects.toThrow("Deployment closed"),
+      ]);
+      expect(
+        await Promise.race([
+          settled.then(() => true),
+          time.runMicrotasks().then(() => false),
+        ]),
+      ).toBe(true);
+      time.tick(10_000);
+      expect(attempts).toBe(1);
+    } finally {
+      globalThis.fetch = request;
+    }
   });
 
   it("holds device opens until the replacement endpoint verifies", async () => {

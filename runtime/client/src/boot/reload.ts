@@ -31,24 +31,34 @@ async function readDescription(
   base: URL,
   request: typeof fetch,
 ): Promise<SignedDescription> {
-  try {
-    const response = await request(new URL("/.well-known/cf-server", base), {
-      credentials: "omit",
-      cache: "no-store",
-      redirect: "error",
-    });
-    if (!response.ok) throw new Error(response.statusText);
-    return {
-      origin: base.origin,
-      received: performance.now(),
-      date: Date.parse(response.headers.get("Date") ?? ""),
-      body: await response.text(),
-    };
-  } catch (cause) {
+  function unavailable(cause: unknown): never {
     throw new DeploymentUnavailable("Server description unavailable", {
       cause,
     });
   }
+  let response: Response;
+  try {
+    response = await request(new URL("/.well-known/cf-server", base), {
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+    });
+  } catch (cause) {
+    return unavailable(cause);
+  }
+  if (!response.ok) {
+    const error = new Error(
+      "Server description unavailable (HTTP " + response.status + ")",
+    );
+    if (response.status === 429 || response.status >= 500) unavailable(error);
+    throw error;
+  }
+  return {
+    origin: base.origin,
+    received: performance.now(),
+    date: Date.parse(response.headers.get("Date") ?? ""),
+    body: await response.text().catch(unavailable),
+  };
 }
 
 /** Verifies the description against the current authority and optional pin. */

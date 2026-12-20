@@ -72,14 +72,24 @@ export async function browserDeployment(
   let sockets = new SessionSockets();
   let refreshing: Promise<void> | undefined;
   let closed = false;
+  let cancelDelay: (() => void) | undefined;
 
   // All sessions wait for the same verified replacement, even when the
   // browser goes offline before the server can answer discovery.
   async function refresh(delay: number) {
     let backoff = 250;
     while (!closed) {
-      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-      if (closed) return;
+      if (delay) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delay);
+          cancelDelay = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+        cancelDelay = undefined;
+        if (closed) return;
+      }
       try {
         endpoint = await directoryEndpoint(base, identity);
         if (!closed) sockets = new SessionSockets();
@@ -118,6 +128,7 @@ export async function browserDeployment(
       },
       close() {
         closed = true;
+        cancelDelay?.();
         sockets.close();
       },
     },

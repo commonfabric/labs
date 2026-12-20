@@ -103,14 +103,29 @@ describe("manifest", () => {
   });
 
   it("marks only failed description transfers as retryable", async () => {
-    const unavailable = () =>
-      Promise.resolve(new Response(null, { status: 503 }));
+    const respond = (status: number) => () =>
+      Promise.resolve(new Response(null, { status }));
+    const interrupted = () =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new TypeError("Interrupted"));
+            },
+          }),
+        ),
+      );
     const offline = () => Promise.reject(new TypeError("offline"));
     const malformed = () => Promise.resolve(new Response("!"));
-    for (const request of [unavailable, offline]) {
+    for (const request of [respond(503), respond(429), offline, interrupted]) {
       await expect(newestBuild(origin, undefined, request)).rejects.toThrow(
         DeploymentUnavailable,
       );
+    }
+    for (const code of [403, 404]) {
+      const failure = newestBuild(origin, undefined, respond(code));
+      await expect(failure).rejects.toThrow("HTTP " + code);
+      await expect(failure).rejects.not.toThrow(DeploymentUnavailable);
     }
     await expect(newestBuild(origin, undefined, malformed)).rejects.toThrow(
       SyntaxError,
