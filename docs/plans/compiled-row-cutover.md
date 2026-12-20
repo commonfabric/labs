@@ -135,8 +135,11 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          identities when reading retained plans and declarations. The
          [sequencer tests](https://github.com/commonfabric/labs/blob/e20b5c452a24ee46fc558eb7de8e8d83bbaa4fc2/runtime/core/store/tests/sequencer.rs)
          passed at `e20b5c452a` in [#10679](https://github.com/commonfabric/labs/pull/10679).
-   - [ ] Verify individual stored plan lookups in source history and
-         follow publication (PLAN-58).
+   - [x] Verify stored plan identities in source history and follow
+         publication (PLAN-58). At [`50364fe2eb`](https://github.com/commonfabric/labs/commit/50364fe2eb5f2c1531fbc77af9257d4a1ac42131),
+         the store tests reject mismatched frames during history reads,
+         reconstruction and release of a root or child plan. Restoring
+         the original bytes lets the same operations succeed.
    - [ ] Check for missing plan references and unavailable execution
          profiles in retained events. Verify replay across upgrades.
 4. [ ] Apply the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
