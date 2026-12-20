@@ -87,15 +87,17 @@ and patched the server launcher in `bench-install.ts` to read
 `BENCH_EXE`. Those changes were local to the measurement.
 
 ```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo build --locked --release --bin cf --bin commonfabric-row-server --bin commonfabric-compiler
+mkdir -p "$CARGO_TARGET_DIR/browser"
 bash wasm/build-browser.sh "$CARGO_TARGET_DIR/browser/commonfabric_core_wasm.wasm"
 # Save the first server, apply the session change, then build the second.
 cargo build --locked --release -p commonfabric-core-server -p commonfabric-core-compiler
-cd ../..
-deno run --frozen -A runtime/client/scripts/_paired.ts
 ```
 
-The temporary driver called `prepare` in stress mode once. It passed
+The run used `deno run --frozen -A runtime/client/scripts/_paired.ts`
+in the temporary checkout. The driver called `prepare` in stress mode
+once. It passed
 each server path to the launcher in `bench-install.ts` through
 `BENCH_EXE`, alternating A then B on odd iterations and B then A on
 even iterations. For each layer and iteration 0 through 8, it called
