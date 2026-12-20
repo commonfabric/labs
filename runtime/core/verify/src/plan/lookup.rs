@@ -364,3 +364,155 @@ fn equality(
             member,
         })
 }
+
+/// A necessary condition for a filtering projection to keep a reference.
+/// The caller must evaluate the original predicate on every candidate.
+#[derive(Clone, Copy)]
+pub struct ReferenceLookup {
+    pub relation: RelationId,
+    pub reference: FieldId,
+    pub target: RelationId,
+    pub key: FieldId,
+    pub parameter: ParameterId,
+}
+
+/// Recognizes a numeric equality one required reference away from the
+/// scanned row. The caller must prove the scan feeds only this filter.
+pub fn reference_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<ReferenceLookup> {
+    let query = plan.queries.get(&id)?;
+    let [scan, filter, ..] = query.nodes.as_slice() else {
+        return None;
+    };
+    let Operator::Scan { relation } = scan.operator else {
+        return None;
+    };
+    let Operator::Project {
+        from,
+        sources,
+        arguments,
+        function,
+        filter: true,
+        ..
+    } = &filter.operator
+    else {
+        return None;
+    };
+    let [QueryArgument::Parameter { id: parameter }] = arguments.as_slice() else {
+        return None;
+    };
+    if from.node.0 != 0
+        || !sources.is_empty()
+        || !query.guards.is_empty()
+        || query.row_set_mode != RowSetMode::Strict
+        || plan.interface.listing_reads.contains_key(&id)
+        || !matches!(
+            plan.types.get(scan.row_type.0 as usize)?,
+            TypeDef::Reference {
+                kind: RefKind::RowRef { .. }
+            }
+        )
+    {
+        return None;
+    }
+    let predicate = plan.functions.get(function.0 as usize)?;
+    let body = &predicate.body;
+    if predicate.kind != FunctionKind::Pure || body.parameters.len() != 2 {
+        return None;
+    }
+    let [resolve, link, follow, get, test, rest @ ..] = body.instructions.as_slice() else {
+        return None;
+    };
+    let Operation::RowResolve {
+        relation: source,
+        row: ValueId(1),
+    } = resolve.operation
+    else {
+        return None;
+    };
+    let Operation::RowGet {
+        field: reference,
+        row: ValueId(2),
+    } = link.operation
+    else {
+        return None;
+    };
+    let Operation::RowResolve {
+        relation: target,
+        row: ValueId(3),
+    } = follow.operation
+    else {
+        return None;
+    };
+    let Operation::RowGet {
+        field: key,
+        row: ValueId(4),
+    } = get.operation
+    else {
+        return None;
+    };
+    let Operation::NumberCompare {
+        op: Comparison::Equal,
+        left,
+        right,
+    } = test.operation
+    else {
+        return None;
+    };
+    if source != relation || !matches!((left.0, right.0), (0, 5) | (5, 0)) {
+        return None;
+    }
+    // A conjunction may compute anything on a hit. A miss must return
+    // the failed comparison directly, without any other observation.
+    let result = match rest {
+        [] => ValueId(6),
+        [step]
+            if matches!(&step.operation, Operation::If { condition: ValueId(6), no, .. }
+            if no.arguments == [ValueId(6)] && no.body.instructions.is_empty()
+                && matches!(no.body.exit, Exit::Yield { value: Some(ValueId(0)) })) =>
+        {
+            ValueId(7)
+        }
+        _ => return None,
+    };
+    if !matches!(body.exit, Exit::Return { value: Some(id) } if id == result) {
+        return None;
+    }
+    let column = |relation, field| {
+        let def = plan.relations.get(&relation)?;
+        let field = def.fields.get(&field)?;
+        (matches!(def.source, RelationSource::Stored)
+            && def.scope == Scope::PerSpace
+            && field.storage == StorageClass::Column
+            && field.nested_path.is_none()
+            && !field.ty.optional
+            && field.ty.requires_integrity.is_none())
+        .then_some(field.ty.ty)
+    };
+    let TypeDef::Reference {
+        kind: RefKind::RowRef { row_type },
+    } = plan.types.get(column(relation, reference)?.0 as usize)?
+    else {
+        return None;
+    };
+    // The stored reference encodes only an ID. Decoding checks its type,
+    // so require that type to determine the target relation uniquely.
+    if *row_type != plan.relations.get(&target)?.row_type
+        || plan
+            .relations
+            .iter()
+            .any(|(&r, d)| r != target && d.row_type == *row_type)
+        || !matches!(
+            plan.types.get(column(target, key)?.0 as usize)?,
+            TypeDef::Number
+        )
+    {
+        return None;
+    }
+    Some(ReferenceLookup {
+        relation,
+        reference,
+        target,
+        key,
+        parameter: *parameter,
+    })
+}

@@ -441,16 +441,36 @@ impl Read<'_> {
                         if let (Some(relation), Some(directory)) = (source, &selection.directory)
                             && mode == ProjectionMode::Live
                             && plan.relations[&relation].scope == Scope::PerSpace
-                            && plan.interface.index_reads.contains_key(&view.query)
                             && !self.host.has_instances(self.policy.instance)
                         {
-                            scoped = evaluator.with_instance_prefix(
-                                view.query,
-                                snapshot,
-                                key(plan, relation),
-                                &projection.classes,
-                                directory.collection_instance(relation),
-                            );
+                            scoped = if plan.interface.index_reads.contains_key(&view.query) {
+                                evaluator.with_instance_prefix(
+                                    view.query,
+                                    snapshot,
+                                    key(plan, relation),
+                                    &projection.classes,
+                                    directory.collection_instance(relation),
+                                )
+                            } else {
+                                evaluator.with_instance_lookup(
+                                    view.query,
+                                    snapshot,
+                                    &projection.classes,
+                                    |r| {
+                                        // Hydration checks reference types against all
+                                        // visible headers, including expired targets.
+                                        // Singletons can have synthetic default rows.
+                                        (projection.loaded.contains(&r)
+                                            && !projection.expired.contains(&r)
+                                            && !self
+                                                .policy
+                                                .inputs
+                                                .values()
+                                                .any(|f| f.relation == r))
+                                        .then(|| directory.collection_instance(r))
+                                    },
+                                )
+                            };
                             reader = &scoped;
                         }
                         let source = source

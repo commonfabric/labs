@@ -212,6 +212,11 @@ fixtures and agreement across Rust, the browser and the authoring tools.
 
 ### Security, parity and performance
 
+- [x] Use existing SQLite indexes for eligible filters that compare a
+      referenced numeric field with a parameter. Verify instance ownership,
+      visibility on nonmatches, duplicate keys, ordering and the remaining
+      predicate before applying the window. Check the result against full
+      evaluation with an independent inventory pattern.
 - [x] Verify the [benchmark entry point](../development/BENCHMARKS.md)
       against the deployed Topics board. Exercise two populated discussions
       in the Activity window and verify the visible replies on return.

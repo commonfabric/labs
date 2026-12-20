@@ -138,6 +138,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
 });"#,
         ),
     };
+    compile_view(source)
+}
+
+fn compile_view(source: Option<&str>) -> (ExecutablePlan, PlanLock) {
     let response = compile_in_process(&CompileRequest {
         entry: "ui.tsx".into(),
         modules: if let Some(source) = source {
@@ -835,4 +839,252 @@ fn mounted_predicate_observes_a_row_forwarded_by_leave() {
     assert_eq!(mounted.existence, full.existence);
     assert_eq!(mounted.rows.len(), 1);
     assert_eq!(mounted.rows[0].record, full.rows[0].record);
+}
+
+#[test]
+fn reference_filter_preserves_visibility_order_and_residuals_before_slicing() {
+    let (plan, lock) = compile_view(Some(
+        r#"// @jsxImportSource @commonfabric/pattern-language
+import { pattern, type Default, type PatternState, type PerSpace, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Shelf { code: number }
+interface Stock {
+  shelves: PerSpace<Default<Shelf[], []>>;
+  items: PerSpace<Default<{ shelf: Shelf; quantity: number }[], []>>;
+  selected: PerSession<Default<number, 0>>;
+}
+export const Inventory = pattern((state: PatternState<Stock>) => {
+  const { shelves, items, selected } = state;
+  return {
+    [UI]: <section>
+      {shelves.filter(s => s.code === selected).slice(0, 1).map(s => <div>{s.code}</div>)}
+      {items.filter(i => i.shelf.code === selected && i.quantity > 0)
+        .slice(0, 2).map(i => <div>{i.quantity}</div>)}
+    </section>
+  };
+});"#,
+    ));
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let shelves = RelationId(lock.relations.active["entry#Inventory.shelves"]);
+    let items = RelationId(lock.relations.active["entry#Inventory.items"]);
+    let view = ViewId(lock.views.active["entry#Inventory.[UI]/list/1"]);
+    let query = plan.views[&view].query;
+    assert!(commonfabric_core_verify::reference_lookup(&plan, query).is_some());
+    // The reference stores an ID. Its row type must identify one target.
+    let mut ambiguous = plan.clone();
+    ambiguous
+        .relations
+        .insert(RelationId(u32::MAX), plan.relations[&shelves].clone());
+    assert!(commonfabric_core_verify::reference_lookup(&ambiguous, query).is_none());
+    let field = |r: RelationId, name: &str| FieldId(lock.fields[&r.0].active[name]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("db")).unwrap();
+    store.install_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let hidden = labels.intern(private("other")).unwrap();
+    let mut classes = BTreeMap::from([(0, public.clone()), (1, hidden)]);
+    let datum = |value| Datum::new(value, public.clone());
+    let number = |n: u8| datum(Value::Number(Number::new(f64::from(n))));
+    let owner = |relation| {
+        if relation == shelves {
+            [1; 32]
+        } else {
+            [2; 32]
+        }
+    };
+    let id = |relation, n: u8| [if relation == shelves { 100 + n } else { n }; 32];
+    let row_key = |relation, n| RowKey {
+        relation,
+        id: Id::from_bytes(id(relation, n)),
+    };
+    let mut world = World::default();
+    for relation in [shelves, items] {
+        world.existence.insert(relation, public.clone());
+        for &id in plan.relations[&relation].fields.keys() {
+            world.field_labels.insert((relation, id), public.clone());
+        }
+        let table = key(&plan, relation);
+        let indexes = store.indexes(table).unwrap();
+        store
+            .write(|writer| {
+                for n in 1u8..=if relation == shelves { 36 } else { 80 } {
+                    let fields = if relation == shelves {
+                        // Two shelves share a code.
+                        BTreeMap::from([(
+                            field(shelves, "code"),
+                            number(match n {
+                                1 | 2 => 7,
+                                3 => 8,
+                                _ => 10,
+                            }),
+                        )])
+                    } else {
+                        // The first candidate is out of stock. Occurrence order
+                        // runs opposite to ID order across both matching shelves.
+                        let shelf = match n {
+                            76 => 36,
+                            77.. => 1 + n % 2,
+                            _ => 3,
+                        };
+                        BTreeMap::from([
+                            (
+                                field(items, "shelf"),
+                                datum(Value::Reference(Reference::Row(row_key(shelves, shelf)))),
+                            ),
+                            (
+                                field(items, "quantity"),
+                                number(if n == 80 { 0 } else { n }),
+                            ),
+                        ])
+                    };
+                    let order = 100 - u64::from(n);
+                    let mut row = empty(id(relation, n), owner(relation), 0, &indexes);
+                    row.occurrence = Some(order.to_be_bytes().to_vec());
+                    for (id, value) in &fields {
+                        row.fields.insert(
+                            id.0,
+                            client::encode_field(
+                                &plan,
+                                plan.relations[&relation].fields[id].ty.ty,
+                                value,
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    writer.upsert(table, &row)?;
+                    if (relation == shelves && n == 1) || (relation == items && n == 79) {
+                        // The same key in another installation must not participate.
+                        row.id = id(relation, 99);
+                        row.owner = [9; 32];
+                        writer.upsert(table, &row)?;
+                    }
+                    world
+                        .row_order
+                        .insert(row_key(relation, n), (order, public.clone()));
+                    world.rows.insert(
+                        row_key(relation, n),
+                        commonfabric_core_exec::Row {
+                            fields,
+                            existence: public.clone(),
+                        },
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let first = baseline(&plan);
+    let (session, display) = first.policy.session(&first.session, 100, &labels).unwrap();
+    let identity = SpaceIdentity::new(&[9; 32]);
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    for (selected, budget, restricted) in [
+        (7, 1_000_000, None),
+        (9, 1_000_000, None),
+        // More than 32 targets must fall back without truncation.
+        (10, 1_000_000, None),
+        // A narrowed read would fit, but the complete scan does not.
+        (7, 450, None),
+        (7, 1_000_000, Some(shelves)),
+        (7, 1_000_000, Some(items)),
+        (11, 1_000_000, None),
+    ] {
+        // Even a nonmatch must participate in the visibility check.
+        for (relation, n) in [(shelves, 3), (items, 1)] {
+            let table = key(&plan, relation);
+            let class = u32::from(restricted == Some(relation));
+            let mut row = store
+                .read(|s| s.get(table, &id(relation, n)))
+                .unwrap()
+                .unwrap();
+            row.labels.existence = class;
+            row.visibility.values_mut().for_each(|v| *v = class);
+            store.write(|w| w.upsert(table, &row)).unwrap();
+            world.rows.get_mut(&row_key(relation, n)).unwrap().existence = classes[&class].clone();
+        }
+        if selected == 11 {
+            // An index's public visibility class cannot prove that an
+            // omitted reference carries consistent identity evidence.
+            let conflict = labels
+                .intern(Label {
+                    integrity: ["a", "b"]
+                        .map(|subject| {
+                            commonfabric_core_kernel::IntegrityAtom::RepresentsPrincipal {
+                                subject: subject.into(),
+                            }
+                        })
+                        .into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let shelf = field(items, "shelf");
+            classes.insert(2, conflict.clone());
+            let table = key(&plan, items);
+            let mut row = store
+                .read(|s| s.get(table, &id(items, 1)))
+                .unwrap()
+                .unwrap();
+            row.field_labels.insert(shelf.0, 2);
+            store.write(|w| w.upsert(table, &row)).unwrap();
+            world
+                .rows
+                .get_mut(&row_key(items, 1))
+                .unwrap()
+                .fields
+                .get_mut(&shelf)
+                .unwrap()
+                .label = conflict;
+        }
+        for param in &plan.queries[&query].parameters {
+            world
+                .query_parameters
+                .insert((query, param.id), number(selected));
+        }
+        let evaluator = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
+        let mut work = EvalCounters::default();
+        let result = store
+            .read(|snapshot| {
+                Ok(evaluator
+                    .with_instance_lookup(query, snapshot, &classes, |r| Some(owner(r)))
+                    .read_display(view, &display, &[], &mut labels, budget, &mut work))
+            })
+            .unwrap();
+        let expected = evaluator.read_display(
+            view,
+            &display,
+            &[],
+            &mut labels,
+            budget,
+            &mut EvalCounters::default(),
+        );
+        if restricted.is_some() || budget == 450 || selected == 11 {
+            assert!(expected.is_err());
+            assert_eq!(result.err(), expected.err());
+            continue;
+        }
+        let (actual, expected) = (result.unwrap(), expected.unwrap());
+        assert_eq!(actual.existence, expected.existence);
+        if selected != 10 {
+            assert_eq!(work.rows_scanned, 0);
+            assert_eq!(work.index_rows, if selected == 7 { 4 } else { 1 });
+        }
+        assert_eq!(
+            actual.rows.len(),
+            match selected {
+                7 => 2,
+                10 => 1,
+                _ => 0,
+            }
+        );
+        if selected == 10 {
+            assert_eq!(actual.rows[0].id, row_key(items, 76).id);
+        }
+        assert_eq!(actual.rows.len(), expected.rows.len());
+        for (a, b) in actual.rows.iter().zip(expected.rows) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.record, b.record);
+        }
+    }
 }
