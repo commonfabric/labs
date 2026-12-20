@@ -39,6 +39,8 @@ interface ViewportMetrics {
     textSample: string;
     svgs: number;
     canvases: number;
+    images: number;
+    gradient: boolean;
     buttons: number;
     inputs: number;
     horizontalOverflowPx: number;
@@ -122,8 +124,21 @@ async function act(page: Page, step: Probe["steps"][number]) {
   if (step.action === "click") {
     await root.getByRole("button", match).click();
   } else if (step.action === "select") {
-    await root.getByRole("combobox", match).and(root.locator("select"))
-      .selectOption({ value: step.value });
+    const field = root.getByRole("combobox", match).and(
+      root.locator(step.guest ? "select" : "cf-select, select"),
+    );
+    if (await field.evaluate((el) => el.localName === "cf-select")) {
+      // The host carries the name. The shadow select uses internal keys,
+      // so resolve the exact displayed option before selecting its key.
+      const select = field.locator("select");
+      const value = await select.getByRole("option", {
+        name: step.value,
+        exact: true,
+      }).evaluate((el) => (el as HTMLOptionElement).value);
+      await select.selectOption({ value });
+    } else {
+      await field.selectOption({ value: step.value });
+    }
   } else {
     const named = root.getByLabel(step.name, { exact: true })
       .or(root.getByRole("textbox", match))
@@ -280,6 +295,14 @@ async function measureViewport(
       return {
         textLen: text.length,
         textSample: text.slice(0, 200),
+        // A decorative guest can paint the entire scene as a CSS gradient.
+        gradient: !!document.body?.checkVisibility() &&
+          document.body.offsetHeight > 0 &&
+          getComputedStyle(document.body).backgroundImage.includes("gradient("),
+        images: [...document.images].filter((el) =>
+          el.naturalWidth > 0 && el.checkVisibility() &&
+          el.getClientRects().length
+        ).length,
         svgs: [...document.querySelectorAll("svg")].filter((el) =>
           el.checkVisibility() && el.getClientRects().length
         ).length,
@@ -344,7 +367,7 @@ function checkViewport(
   for (const frame of guestFrames) {
     if (
       !frame.textLen && !frame.svgs && !frame.canvases && !frame.buttons &&
-      !frame.inputs
+      !frame.inputs && !frame.gradient && !frame.images
     ) fail("empty_guest_frame");
     if (frame.horizontalOverflowPx > 4) {
       warnings.push(

@@ -77,17 +77,18 @@ def nullable(schema):
 STRING = {"type": "string"}
 INTEGER = {"type": "integer"}
 BOOLEAN = {"type": "boolean"}
+SCORE = {"type": "integer", "enum": [1, 2, 3, 4]}
 SCHEMAS = {
-    FIRST: obj(verdict=STRING, score=INTEGER, summary=STRING),
+    FIRST: obj(verdict=dict(STRING, enum=["pass", "fail"]), score=SCORE, summary=STRING),
     VISUAL: obj(defects=array(obj(view=STRING, detail=STRING, clear=BOOLEAN)),
-                visual_hygiene_pass=BOOLEAN, max_build_cap=INTEGER),
+                visual_hygiene_pass=BOOLEAN, max_build_cap=dict(INTEGER, enum=[2, 4])),
     GOALS: obj(viewer=nullable(STRING), observation=nullable(STRING),
                action=nullable(array({"anyOf": [STRING, INTEGER]})),
                goals=nullable(array(obj(index=INTEGER, verdict=STRING, evidence=STRING))),
                agent=nullable(obj(verdict=STRING, evidence=STRING))),
     SPECIFICITY: obj(choice=INTEGER, reason=STRING),
-    TASTE: obj(winner=STRING, reason=STRING),
-    RATING: obj(idea=INTEGER, build=INTEGER, use=STRING, notes=STRING),
+    TASTE: obj(winner=dict(STRING, enum=["first", "second", "tie"]), reason=STRING),
+    RATING: obj(idea=SCORE, build=SCORE, use=dict(STRING, enum=["yes", "maybe", "no"]), notes=STRING),
     DIAGNOSE: obj(primary_root_cause_category=STRING, summary=STRING,
                   evidence=array(STRING), recommended_action=STRING),
 }

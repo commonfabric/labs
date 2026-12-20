@@ -43,20 +43,18 @@ def verified(n, base=LAB):
     return scores
 
 
-def verify(n, base=LAB, *, require_binding=False):
+def verify(n, base=LAB):
     scores = verified(n, base)
     diagnosis = unseal(base / f"sealed-diagnosis-round-{n}.json")
     if not isinstance(diagnosis, dict):
         raise ValueError("Invalid diagnosis")
-    if n == 2 and not require_binding and "round" not in diagnosis and "judge_sha256" not in diagnosis:
-        return scores
     if diagnosis.get("round") != n or diagnosis.get("judge_sha256") != digest(canonical(scores)):
         raise ValueError("Diagnosis does not bind this score report")
     return scores
 
 
 def publish(n, base=LAB, root=ROOT):
-    scores = verify(n, base, require_binding=True)
+    scores = verify(n, base)
     pending = load(base / f"round-{n}-pending.json")
     picked_file = root / "picked.json"
     old = load(picked_file)

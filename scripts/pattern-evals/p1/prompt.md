@@ -18,7 +18,7 @@ Write only `spec.json`, a single JSON object shaped like this:
   "sections": [{"title": "A collection", "entries": [
     {"title": "A real item", "body": "Complete content", "sources": []}
   ]}],
-  "visibility": [{"data": "Exact data name", "visibleTo": "Exact audience"}]
+  "visibility": [{"data": "Exact data name", "visibleTo": "Exact audience", "condition": "When this audience rule applies"}]
 }
 ```
 

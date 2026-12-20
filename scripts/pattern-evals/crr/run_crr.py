@@ -16,7 +16,7 @@ import time
 import gates
 import browser_smoke
 from staging import (CURRICULUM, DEFAULT_LABS, EXAMPLE_SETS, HERE,
-                     assert_no_evaluation_leak, copy_pattern, files, load, load_curriculum, read, stage_workspace, write)
+                     assert_no_evaluation_leak, copy_pattern, files, load, load_curriculum, private_output, read, stage_workspace, write)
 
 BUILDER_GATES = ("typecheck", "compiler", "builder_test")
 BUCKETS = ("infra", *BUILDER_GATES, "goal_fail", "secrecy_fail", "evolution_fail",
@@ -845,6 +845,8 @@ def options(argv):
     if args.existing_pattern and not args.existing_pattern.is_dir():
         p.error("Existing pattern must be a directory")
     if args.out:
+        if args.out.is_symlink():
+            p.error("Choose an output directory that is not a symlink")
         args.out = args.out.resolve()
         for protected in (args.labs, DEFAULT_LABS):
             if args.out.is_relative_to(protected.resolve()):
@@ -870,7 +872,7 @@ def main(argv=None):
         output = args.out or (scratch / "dry" if args.dry_run and not args.keep_workspaces
                               else Path(tempfile.mkdtemp(prefix="crr-results-")).resolve())
         if not args.dry_run or args.keep_workspaces:
-            output.mkdir(mode=0o700, parents=True, exist_ok=True)
+            private_output(output)
             print(output)
         try:
             tools = gates.binaries(args.labs, scratch / "target", args.dry_run)

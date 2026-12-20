@@ -562,6 +562,10 @@ class GateTests(Temporary):
                 patch.object(gates, "execute", return_value=failure) as execute:
             self.assertTrue(gates.run_typecheck(self.root)["infra"])
             self.assertEqual(execute.call_args.kwargs["env"]["DENO_NO_REMOTE"], "1")
+        diagnostic = 'TS2322 [ERROR]: Type string is not assignable to number.\nconst x: number = "failed to fetch";'
+        with patch.object(gates, "inspect_source", return_value=dict(guest=False, errors=[])), \
+                patch.object(gates, "execute", return_value=dict(failure, infra=False, stderr=diagnostic)):
+            self.assertFalse(gates.run_typecheck(self.root)["infra"])
         for msg in ["cannot publish manifest", "commonfabric-compiler: could not read root.lock"]:
             with patch.object(gates, "execute", return_value=dict(failure, infra=False, stderr=msg)):
                 self.assertTrue(gates.run_compile(self.root, COMPILER)["infra"])

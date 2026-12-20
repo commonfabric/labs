@@ -7,7 +7,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "judge"))
-from common import load, read, write
+from common import load, private_output, read, write
 from spec_check import check, strings
 sys.path.pop(0)
 

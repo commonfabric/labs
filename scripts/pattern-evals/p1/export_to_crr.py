@@ -42,8 +42,8 @@ def main(argv=None):
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args(argv)
     item = export_to_crr(load(args.spec), load(args.situation))
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    write(args.out, item)
+    args.out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write(args.out, item, mode=0o600)
 
 
 if __name__ == "__main__":

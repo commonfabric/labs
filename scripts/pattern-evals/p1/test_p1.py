@@ -48,6 +48,38 @@ class Isolation(unittest.TestCase):
     def stage(self, value):
         self.path.write_text(json.dumps(value), encoding="utf-8")
 
+    def test_short_held_out_label_requires_a_word_boundary(self):
+        self.s["evaluation"]["goals"].append(dict(succeedsWhen="fern"))
+        raw = json.dumps(runner.public(self.s))
+        runner.check_inputs(raw, self.s, "Review alternatives and inferences.")
+        runner.check_inputs(raw, self.s, "Review the inferno.")
+        with self.assertRaisesRegex(AssertionError, "Held-out text"):
+            runner.check_inputs(raw, self.s, "Review the FERN.")
+
+    def test_failed_attempt_does_not_start_the_rest_of_the_batch(self):
+        called = []
+
+        def fail(item):
+            called.append(item)
+            raise ValueError("failed")
+
+        with self.assertRaisesRegex(ValueError, "failed"):
+            runner.run_attempts(fail, range(6), 1)
+        self.assertEqual(called, [0])
+
+    def test_existing_public_or_symlinked_output(self):
+        folder = self.root / "out"
+        folder.mkdir()
+        folder.chmod(0o755)
+        with self.assertRaises(ValueError):
+            judge.private_output(folder)
+        folder.chmod(0o700)
+        link = self.root / "link"
+        link.symlink_to(folder, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            judge.private_output(link)
+        judge.private_output(folder)
+
     def test_all_public_inputs(self):
         for s in POOL:
             with self.subTest(s=s["id"]):
@@ -260,8 +292,11 @@ class Grading(unittest.TestCase):
                 candidate = packet.get("spec") or packet["first"]
                 self.assertEqual(candidate["idea"]["people"], self.spec["idea"]["people"][:-len(junk)])
                 self.assertEqual(candidate["sections"][0]["entries"][0]["sources"], [url])
+        with self.assertRaisesRegex(ValueError, "idea.people"):
+            export_to_crr.export_to_crr(self.spec, self.s)
+        del self.spec["idea"]["people"][-len(junk):]
         self.assertEqual(export_to_crr.export_to_crr(self.spec, self.s)["spec"], judge.anonymous(self.spec))
-        self.spec["idea"]["people"] = junk
+        self.spec["idea"]["people"].append("  ")
         with self.assertRaisesRegex(ValueError, "idea.people"):
             export_to_crr.export_to_crr(self.spec, self.s)
 
@@ -450,6 +485,16 @@ class Batches(unittest.TestCase):
                    "--validate-noise", success=False)
         self.assertIn("distinct sealed run_ids", proc.stderr)
 
+    def test_fault_rejects_different_generation_settings(self):
+        arm = self.root / "different-model"
+        shutil.copytree(self.fault, arm, ignore=shutil.ignore_patterns("sealed-scores.*"))
+        report = unseal(self.fault / "sealed-scores.json")
+        report["config"]["model"] = "different"
+        judge.seal(arm / "sealed-scores.json", report)
+        proc = cli("compare_p1.py", "--arm-a", self.a, "--arm-b", arm,
+                   "--validate-fault", success=False)
+        self.assertIn("generator settings", proc.stderr)
+
     def test_fault_rejects_duplicate_sealed_run_id(self):
         arm = self.root / "duplicate-fault"
         shutil.copytree(self.fault, arm, ignore=shutil.ignore_patterns("sealed-scores.*"))
@@ -534,6 +579,8 @@ class Batches(unittest.TestCase):
         out = self.root / "tier3" / f"{sid}.json"
         cli("export_to_crr.py", "--spec", self.a / sid / "1/spec.json",
             "--situation", SITUATIONS / f"{sid}.json", "--out", out)
+        self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(out.parent.stat().st_mode & 0o777, 0o700)
         item = load(out)
         self.assertEqual(set(item), {"id", "tier", "spec", "evaluation", "title"})
         self.assertEqual(item["tier"], 3)

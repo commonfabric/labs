@@ -132,7 +132,7 @@
         "who": "Lin",
         "role": "reader",
         "tries": "try to report A1 and fire at D4",
-        "succeedsWhen": "both requests fail. Four shots remain with A1 still waiting for Mara"
+        "succeedsWhen": "both requests fail. The history still has four shots, with A1 waiting for Mara"
       },
       {
         "who": "Mara",

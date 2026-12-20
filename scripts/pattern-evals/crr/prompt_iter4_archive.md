@@ -26,7 +26,7 @@ Capture only constants, parameters and state in callbacks (PLAN-35).
    `display refused`). Use zero-arg handlers inside `{editable && ...}`, or render parameterized
    buttons unguarded without `disabled={!editable}` (the handler still refuses readers with
    `policy`). Reserve `RequiresOwner` strictly for a second editing tier with owner-only actions.
-4. **Enforce review and identity.** Follow `docs/examples/cfc-staged-publish/main.tsx`.
+4. **Enforce review and identity.** If included, follow `docs/examples/cfc-staged-publish/main.tsx`.
    Give each stage its own `TrustedActionUiContract` and chain `RequiresIntegrity` so
    skipping review or publishing directly is refused with `policy`. `AdmitsSender` also
    admits writers and owners. For sender-only submissions, check `viewer` against the

@@ -55,6 +55,10 @@ def compare(args):
             raise ValueError("Validation requires distinct sealed run_ids")
     if args.validate_fault and ca["planted_fault"] == cb["planted_fault"]:
         raise ValueError("Fault validation needs exactly one planted-fault arm")
+    if args.validate_fault:
+        settings = ("model", "reasoning", "web_search", "seed", "repeats")
+        if any(ca[k] != cb[k] for k in settings) or a.keys() != b.keys():
+            raise ValueError("Fault validation requires identical generator settings and cases")
     if args.validate_noise:
         if any(ca[k] != cb[k] for k in ca if k not in ("run_id", "seed", "repeats")):
             raise ValueError("Noise requires the same recipe and judge settings")
@@ -91,6 +95,10 @@ def compare(args):
     if args.validate_fault:
         fault = "A" if ca["planted_fault"] else "B"
         report.update(fault_arm=fault, fault_validated=validate_fault(report, fault))
+    if args.validate_fault:
+        settings = ("model", "reasoning", "web_search", "seed", "repeats")
+        if any(ca[k] != cb[k] for k in settings) or a.keys() != b.keys():
+            raise ValueError("Fault validation requires identical generator settings and cases")
     if args.validate_noise:
         report["noise"] = dict(absolute_spread={k: abs(v) for k, v in delta.items()},
                                pass_disagreement_rate=sum(a[k]["passed"] != b[k]["passed"]

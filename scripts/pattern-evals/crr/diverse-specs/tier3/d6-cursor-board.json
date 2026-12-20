@@ -26,7 +26,7 @@
       },
       {
         "name": "Step away",
-        "does": "Clear just this pointer when leaving the board. Remove disconnected or expired pointers and never save them with the pins. Reopening starts without a pointer."
+        "does": "Clear just this pointer when leaving the board. Remove a pointer when its tab disconnects or its session expires (one hour without renewal by default). Never save them with the pins. Reopening starts without a pointer."
       },
       {
         "name": "Isolate a group",

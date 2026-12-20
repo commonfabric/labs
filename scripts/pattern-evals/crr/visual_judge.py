@@ -53,6 +53,21 @@ Set "pass": true ONLY when all four scores are at least 3 and there are no sever
 AXES = ("visual_craft", "layout_fit", "spec_fidelity_ui", "shareability")
 
 
+def record(fields):
+    return {"type": "object", "properties": fields, "required": list(fields),
+            "additionalProperties": False}
+
+
+STRINGS = {"type": "array", "items": {"type": "string"}}
+GRADE = record({
+    "scores": record({axis: {"type": "integer", "enum": [1, 2, 3, 4, 5]} for axis in AXES}),
+    "pass": {"type": "boolean"},
+    "summary": {"type": "string"},
+    "strengths": STRINGS,
+    "defects": STRINGS,
+})
+
+
 def parse_grade(text):
     parsed = json.loads(text)
     if not isinstance(parsed, dict) or set(parsed) != {"scores", "pass", "summary", "strengths", "defects"}:
@@ -112,10 +127,12 @@ def isolated_grade(item_dir, root, payload, model, reasoning):
     if not probe["passed"]:
         raise RuntimeError("Visual judge isolation check failed")
 
+    (root / "schema.json").write_text(json.dumps(GRADE), encoding="utf-8")
     cmd = [
         "codex", "exec", "--ephemeral", "--skip-git-repo-check", "--no-subagents",
         *CONFIG_FLAGS, *profile, "-c", 'web_search="disabled"', "--model", model,
         "-c", f"model_reasoning_effort={json.dumps(reasoning)}",
+        "--output-schema", "schema.json", "-o", "answer.json",
         "-i", "desktop.png", "-i", "mobile.png", "--", "-",
     ]
     proc = subprocess.run(cmd, cwd=root, env=env, input=payload, text=True,
@@ -124,8 +141,8 @@ def isolated_grade(item_dir, root, payload, model, reasoning):
         result = dict(passed=False, infra=True, error=f"Visual judge exited with code {proc.returncode}")
     else:
         try:
-            result = parse_grade(proc.stdout)
-        except ValueError as exc:
+            result = parse_grade((root / "answer.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
             result = dict(passed=False, infra=True, error=f"Invalid visual judgment: {exc}")
     usage = re.search(r"(?:^|\n)tokens used\s+([\d,]+)\s*\Z", proc.stderr or "")
     if usage:

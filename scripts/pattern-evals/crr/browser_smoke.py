@@ -17,6 +17,9 @@ import visual_judge
 from staging import DEFAULT_LABS, public_spec
 
 HERE = Path(__file__).resolve().parent
+# The local server admits 30 compilations per minute per principal. Each
+# pattern needs a save. Start the next batch on its own temporary server.
+BATCH_SIZE = 30
 DEFAULT_CF = DEFAULT_LABS / "runtime/core/target/debug/cf"
 DEFAULT_ASSETS = DEFAULT_LABS / "runtime/core/target/row-assets"
 
@@ -359,7 +362,7 @@ def render_gallery(run_dir, entries, out_path):
             )
 
         imgs = ""
-        if (Path(e["item_dir"]) / "desktop.png").is_file():
+        if all((Path(e["item_dir"]) / name).is_file() for name in ("desktop.png", "mobile.png")):
             imgs = (
                 f'<div class="shots">'
                 f'<figure class="desk"><img src="{html.escape(desktop_src)}" alt="Desktop 1280x840" loading="lazy"><figcaption>Desktop 1280×840</figcaption></figure>'
@@ -432,14 +435,7 @@ def deploy(cf_bin, ws_origin, owner_key, journal_dir, owner_did, item):
     space = cli("create")["address"]
     lineage = cli("save", "--first", space, item["pattern_dir"] / "main.tsx")["lineage"]
     bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"], cf_bin=cf_bin)
-    try:
-        inst = cli("instantiate", "--bindings", json.dumps(bindings), space, lineage)
-    except RuntimeError:
-        if not bindings:
-            raise
-        # A source heuristic can infer an extra key for an optional input.
-        bindings = {}
-        inst = cli("instantiate", "--bindings", "{}", space, lineage)
+    inst = cli("instantiate", "--bindings", json.dumps(bindings), space, lineage)
     item["bindings"] = bindings
     return urllib.parse.quote(inst["instance"], safe="")
 
@@ -449,6 +445,8 @@ def run_chrome(tmp_path, origin, owner_key, manifest_items, labs_dir, results):
     output = tmp_path / "smoke_out.json"
     manifest.write_text(json.dumps(dict(serverOrigin=origin, ownerKeyPath=str(owner_key),
                                         items=manifest_items)), encoding="utf-8")
+    # Playwright is scoped to the driver's scripts workspace. A different
+    # checkout under test cannot resolve imports for this copy of the driver.
     run_cli([
         "deno", "run", "--allow-net=127.0.0.1", "--allow-read", "--allow-write",
         "--allow-run", "--allow-env", "--allow-ffi", "--allow-sys",
@@ -564,12 +562,13 @@ def run_browser_smoke(
         else:
             ready.append(item)
 
-    failure = "No result from browser runner"
-    if ready:
+    failures = {}
+    for start in range(0, len(ready), BATCH_SIZE):
+        batch = ready[start:start + BATCH_SIZE]
         try:
-            browser_batch(ready, cf_bin, assets_dir, labs_dir, results)
+            browser_batch(batch, cf_bin, assets_dir, labs_dir, results)
         except (RuntimeError, OSError, KeyError, ValueError, subprocess.TimeoutExpired) as exc:
-            failure = str(exc)
+            failures.update({item["key"]: str(exc) for item in batch})
 
     for item in items:
         path = item["item_dir"] / "browser_smoke.json"
@@ -581,6 +580,7 @@ def run_browser_smoke(
             except ValueError:
                 pass
         if smoke is None:
+            failure = failures.get(item["key"], "No result from browser runner")
             smoke = dict(status="infra", errors=["browser_runner_failed"], exception=failure)
         smoke.update(id=item["key"], label=item["label"], passed=smoke["status"] == "verified",
                      bindings=item.get("bindings"))

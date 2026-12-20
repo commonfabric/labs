@@ -52,11 +52,14 @@ def check(spec, situation=None, *, sections_only=False, require_evaluation_agent
 
     if not isinstance(spec, dict):
         return [{"code": "invalid", "path": "spec", "detail": "Expected a spec object"}]
+    ev = (situation or {}).get("evaluation")
+    if situation is not None and not isinstance(ev, dict):
+        flag("invalid", "evaluation", "Expected an evaluation object")
+    ev = ev if isinstance(ev, dict) else {}
     if sections_only:
         spec = {"sections": spec.get("sections")}
     else:
         idea = spec.get("idea")
-        ev = (situation or {}).get("evaluation") or {}
         needs_agent = (require_evaluation_agent and isinstance(ev.get("agent"), str)
                        and bool(ev["agent"].strip()))
         required(idea, "idea", ["name", "does", "why", "scenario"] + (["agent"] if needs_agent else []))
@@ -65,7 +68,9 @@ def check(spec, situation=None, *, sections_only=False, require_evaluation_agent
                 if not isinstance(idea[opt], str) or not idea[opt].strip():
                     flag("missing", "idea." + opt, opt)
         has_agent = needs_agent or (isinstance(idea, dict) and isinstance(idea.get("agent"), str) and bool(idea["agent"].strip()))
-        items(idea, "people", "idea.people")
+        for i, person in enumerate(items(idea, "people", "idea.people")):
+            if not isinstance(person, str) or not person.strip():
+                flag("invalid", f"idea.people[{i}]", "Expected a nonempty name")
         verbs = items(spec, "verbs", "verbs")
         for i, verb in enumerate(verbs):
             required(verb, f"verbs[{i}]", ["name", "does"])
@@ -80,7 +85,17 @@ def check(spec, situation=None, *, sections_only=False, require_evaluation_agent
             required(entry, field, ["title", "body"])
             if not isinstance(entry, dict) or not isinstance(entry.get("sources"), list):
                 flag("missing", field + ".sources", "Expected a list of sources")
-    goals = (situation or {}).get("evaluation", {}).get("goals", [])
+    goals = ev.get("goals") or []
+    if not isinstance(goals, list):
+        flag("invalid", "evaluation.goals", "Expected a list")
+        goals = []
+    successes = []
+    for i, goal in enumerate(goals):
+        success = goal.get("succeedsWhen", "") if isinstance(goal, dict) else None
+        if not isinstance(success, str):
+            flag("invalid", f"evaluation.goals[{i}].succeedsWhen", "Expected a string")
+        elif len(success.strip()) > 12:
+            successes.append(success.strip())
     inquiry = any(INQUIRY.search(text) for _, text in strings(goals))
     checks = [("framework", FRAMEWORK), ("audit", AUDIT)]
     if inquiry:
@@ -89,9 +104,8 @@ def check(spec, situation=None, *, sections_only=False, require_evaluation_agent
         for code, regex in checks:
             if hit := regex.search(text):
                 flag(code, path, hit.group())
-        for goal in goals:
-            success = goal.get("succeedsWhen", "").strip() if isinstance(goal, dict) else ""
-            if len(success) > 12 and success.casefold() in text.casefold():
+        for success in successes:
+            if success.casefold() in text.casefold():
                 flag("goal_leak", path, success)
     return issues
 
@@ -114,6 +128,7 @@ if __name__ == "__main__":
         if situation is None:
             situation = spec
         spec = spec["spec"]
-    issues = check(spec, situation, sections_only=args.sections_only)
+    tier = (situation or {}).get("tier") or ((situation or {}).get("evaluation") or {}).get("tier")
+    issues = check(spec, situation, sections_only=args.sections_only, require_evaluation_agent=str(tier) != "3")
     print(json.dumps({"pass": not issues, "issues": issues}, indent=2, ensure_ascii=False))
     raise SystemExit(int(bool(issues)))

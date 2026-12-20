@@ -5,7 +5,7 @@
   "spec": {
     "idea": {
       "name": "Back by one",
-      "does": "Ranks lunch suggestions and lets a single dietary veto rule out a popular stop.",
+      "does": "Ranks lunch suggestions and lets a single veto rule out a popular stop.",
       "people": [
         "Hannah",
         "Mateo",

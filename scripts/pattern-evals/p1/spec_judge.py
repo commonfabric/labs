@@ -15,7 +15,7 @@ sys.path[:0] = [str(HERE.parent / name) for name in ("crr", "judge")]
 try:
     from run_crr import CODEX_ENV, CONFIG_FLAGS, permissions, probe_access
     from gates import execute
-    from common import canonical, digest, load, read, resolve_pair, write
+    from common import canonical, digest, load, private_output, read, resolve_pair, write
     from prompts import BOOLEAN, INTEGER, PREAMBLE, STRING, array, obj
     from seal import seal, unseal
     from spec_check import check, strings

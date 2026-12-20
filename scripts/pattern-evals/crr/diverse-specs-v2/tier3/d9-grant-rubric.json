@@ -26,7 +26,7 @@
       },
       {
         "name": "Submit my ballot",
-        "does": "Each juror explicitly publishes their current scores into the shared table (memos stay private forever). Until a juror submits, or before Nadia opens the reveal, nobody else sees that juror's scores or derived totals."
+        "does": "Each juror submits their current scores for Nadia to reveal. Memos stay private forever. Until a juror submits, or before Nadia opens the reveal, nobody else sees that juror's scores or derived totals."
       },
       {
         "name": "Open or close reveal",

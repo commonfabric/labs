@@ -22,7 +22,7 @@
       },
       {
         "name": "Cancel a booking",
-        "does": "A writer can cancel a booking they created (or any non-maintenance booking if shared policy permits; owner Yuki can cancel any booking including maintenance). Require Yuki (owner) to create or remove Maintenance blocks."
+        "does": "Writers can cancel only bookings they created. Yuki (owner) can cancel any booking, including Maintenance blocks."
       },
       {
         "name": "Lock a maintenance window",

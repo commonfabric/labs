@@ -16,5 +16,5 @@ Use false for languageGap when the spec itself requires the guest.
 
 If provided, check locally with `"$CF_BIN" test --json --seed 42 main.test.tsx`
 and `"$COMPILER_BIN" --compile main.tsx --out-dir "$(mktemp -d ./.check.XXXXXX)"`.
-Fix failures. Otherwise finish directly. Leave clean sources and tests in the
+Fix failures and remove the .check.* directories you created. Otherwise finish directly. Leave clean sources and tests in the
 workspace root. Do not edit spec.json or docs/ or create root.lock here.

@@ -1,7 +1,7 @@
 """Generate and judge independent spec attempts. Only complete batches are sealed."""
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from itertools import product
 import json
 from pathlib import Path
@@ -71,6 +71,11 @@ def check_inputs(raw, situation, prompt):
         public_fields.extend((data.get("name"), data.get("visibleTo")))
         public_fields.extend(texts(data.get("rows")))
     public_values = {value for value in public_fields if isinstance(value, str)}
+    def contains(value, text):
+        if len(value) > 12:
+            return value in text
+        return re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text) is not None
+
     private = set()
     for value in texts(prose):
         if not value.strip() or value in public_values:
@@ -88,7 +93,7 @@ def check_inputs(raw, situation, prompt):
         normalized = fold(text.replace(r'\"', '"').replace(r"\n", " "))
         if PRIVATE_KEY.search(normalized):
             raise AssertionError(f"Private field in {name}")
-        if any(value in normalized for value in private):
+        if any(contains(value, normalized) for value in private):
             raise AssertionError(f"Held-out text in {name}")
 
 
@@ -183,6 +188,26 @@ def options(argv):
     return args
 
 
+def run_attempts(attempt, pairs, jobs):
+    """Keep at most one call per worker in flight and preserve input order."""
+    pending = {}
+    indexed = enumerate(pairs)
+    results = {}
+    with ThreadPoolExecutor(max_workers=jobs) as workers:
+        while True:
+            while len(pending) < jobs:
+                entry = next(indexed, None)
+                if entry is None:
+                    break
+                i, pair = entry
+                pending[workers.submit(attempt, pair)] = i
+            if not pending:
+                return [results[i] for i in range(len(results))]
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                results[pending.pop(future)] = future.result()
+
+
 def main(argv=None):
     args = options(argv)
     start = time.monotonic()
@@ -207,7 +232,7 @@ def main(argv=None):
     for item in pool.values():
         check_inputs(json.dumps(public(item), ensure_ascii=False), item, prompt)
     out = args.out or Path(tempfile.mkdtemp(prefix="p1-results-"))
-    out.mkdir(parents=True, exist_ok=True, mode=0o700)
+    judge.private_output(out)
     print(out.resolve(), flush=True)
     config = dict(run_id=str(uuid4()), backend=args.backend, model=args.model, reasoning=args.reasoning,
                   eval_model=args.eval_model, eval_reasoning=args.eval_reasoning,
@@ -237,8 +262,7 @@ def main(argv=None):
         write(folder / "report.json", report)
         return report
 
-    with ThreadPoolExecutor(max_workers=args.jobs) as workers:
-        rows = list(workers.map(attempt, product(ids, range(1, args.repeats + 1))))
+    rows = run_attempts(attempt, product(ids, range(1, args.repeats + 1)), args.jobs)
     sha = seal(out / "sealed-scores.json", dict(config=config, scores=rows))
     summary = dict(config=config, sha256=sha, wall_seconds=round(time.monotonic() - start, 6),
                    aggregate=metrics(rows),

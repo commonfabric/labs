@@ -125,6 +125,19 @@ class BrowserChecks(unittest.TestCase):
         self.assertEqual((summary["infra"], summary["unverified"], summary["verified"]), (1, 1, 0))
         self.assertNotIn("<img", gallery.read_text())
 
+    def test_large_run_splits_at_the_compile_quota_and_keeps_batch_errors_separate(self):
+        for repeat in range(1, 32):
+            item = self.item.parent / str(repeat)
+            (item / "pattern").mkdir(parents=True)
+            (item / "pattern/main.tsx").write_text("export default {}")
+            (item / "report.json").write_text(json.dumps(report(probe())))
+        with patch.object(browser, "browser_batch", side_effect=[RuntimeError("first"), None]) as run:
+            browser.run_browser_smoke(self.root)
+        self.assertEqual([len(call.args[0]) for call in run.call_args_list], [30, 1])
+        for call, expected in zip(run.call_args_list, ["first", "No result from browser runner"]):
+            path = call.args[0][0]["item_dir"] / "browser_smoke.json"
+            self.assertEqual(json.loads(path.read_text())["exception"], expected)
+
     def test_interaction_and_visual_verdicts_are_independent(self):
         smoke = dict(status="verified", passed=True, interaction=dict(status="unverified"))
         entry = dict(id="trays", repeat="1", smoke=smoke, visual_judge=None)
@@ -164,7 +177,13 @@ class BrowserChecks(unittest.TestCase):
             "guestFrames": [{"textSample": "SECRET"}]}}
 
         def inspect(cmd, *, cwd, input, env, **options):
-            self.assertEqual({path.name for path in cwd.iterdir()}, {"desktop.png", "mobile.png"})
+            self.assertEqual({path.name for path in cwd.iterdir()}, {"desktop.png", "mobile.png", "schema.json"})
+            self.assertEqual(cmd[cmd.index("--output-schema") + 1], "schema.json")
+            self.assertEqual(json.loads((cwd / "schema.json").read_text()), judge.GRADE)
+            (cwd / cmd[cmd.index("-o") + 1]).write_text(json.dumps({
+                "scores": dict.fromkeys(judge.AXES, 4), "pass": True, "summary": "Good",
+                "strengths": [], "defects": [],
+            }))
             self.assertNotIn("SECRET", input)
             self.assertIn("Count", input)
             self.assertIn("horizontalOverflowPx", input)
@@ -183,9 +202,18 @@ class BrowserChecks(unittest.TestCase):
         with patch("run_crr.probe_access", return_value={"passed": True}), \
                 patch.object(subprocess, "run", side_effect=inspect) as run:
             result = judge.judge_item(self.item, spec=spec, smoke=smoke)
-            self.assertTrue(result["infra"])
+            self.assertTrue(result["passed"])
             self.assertEqual(result["tokens_used"], 1234)
             run.assert_called_once()
+
+    def test_deploy_does_not_retry_with_a_different_instance(self):
+        item = dict(pattern_dir=self.item, title="Trays")
+        replies = ['{"address":"space"}', '{"lineage":"version"}', RuntimeError("unavailable")]
+        with patch.object(browser, "infer_input_bindings", return_value={"title": "Trays"}), \
+                patch.object(browser, "run_cli", side_effect=replies) as call:
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                browser.deploy("cf", "server", "owner", "journal", "did", item)
+            self.assertEqual(call.call_count, 3)
 
     def run_chrome_cases(self, markup, plans):
         if not shutil.which("deno") or not (
@@ -302,3 +330,45 @@ class BrowserChecks(unittest.TestCase):
         for name in ("partial", "duplicate"):
             self.assertEqual(cases[name]["interaction"]["status"], "unverified")
             self.assertEqual(cases[name]["interaction"]["completed"], 0)
+
+    def test_chrome_selects_by_native_value_or_exact_component_option_label(self):
+        markup = b"""
+            <div class="row-shell"><main>
+              <cf-select role="combobox" aria-label="Bench"></cf-select>
+              <select aria-label="Rack"><option>None</option><option value="n">North</option></select>
+              <output>Waiting</output>
+            </main></div>
+            <script>
+              window.commonfabric = {viewSettled: async () => {}};
+              const shadow = document.querySelector("cf-select").attachShadow({mode: "open"});
+              shadow.innerHTML = '<select><option value="0">West</option><option value="1">East</option></select>';
+              const bench = shadow.querySelector("select");
+              if (location.pathname === "/duplicate") bench.add(new Option("East", "2"));
+              const rack = document.querySelector("main select");
+              rack.onchange = () => {
+                document.querySelector("output").textContent = bench.value + "/" + rack.value;
+              };
+            </script>
+        """
+        steps = [{"action": "select", "name": "Bench", "value": "East"},
+                 {"action": "select", "name": "Rack", "value": "n"}]
+        plan = probe(steps=steps, expect={"text": "1/n"})
+        results = self.run_chrome_cases(markup, dict(exact=plan, duplicate=plan))
+        self.assertEqual(results["exact"]["interaction"]["status"], "verified")
+        self.assertEqual(results["duplicate"]["interaction"]["completed"], 0)
+
+    def test_chrome_distinguishes_a_painted_guest_from_an_empty_frame(self):
+        markup = b"""
+            <div class="row-shell"><main>
+              <cf-iframe style="display:block;width:260px;height:150px"><iframe></iframe></cf-iframe>
+            </main></div>
+            <script>
+              window.commonfabric = {viewSettled: async () => {}};
+              document.querySelector("iframe").srcdoc = location.pathname === "/painted"
+                ? "<style>body{height:100px;background:conic-gradient(red,blue)}</style><body></body>"
+                : "<body></body>";
+            </script>
+        """
+        results = self.run_chrome_cases(markup, dict(painted=None, empty=None))
+        self.assertEqual(results["painted"]["status"], "verified", results["painted"]["errors"])
+        self.assertIn("desktop_empty_guest_frame", results["empty"]["errors"])

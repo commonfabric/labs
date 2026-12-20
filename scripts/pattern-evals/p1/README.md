@@ -3,9 +3,14 @@
 Run from `scripts/pattern-evals/p1` with Python 3.10+ and the sibling `judge/`
 and `crr/` directories. Python dependencies are standard library only.
 
+Store results outside Labs in a new directory or an empty private one (0700).
+Fault validation requires the same cases, generation and judge settings, seed
+and repeat count in both arms.
+
 ## Offline controls
 
 ```sh
+python3 -m unittest discover -s ../judge -v
 python3 -m unittest discover -s . -v
 runs=$(mktemp -d)
 python3 run_p1.py --all --backend mock --jobs 4 --out "$runs/base"

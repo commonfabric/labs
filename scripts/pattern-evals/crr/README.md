@@ -1,9 +1,11 @@
 # Pipeline 2 · compiled-row evaluation
 
 Run from this directory with Python 3.10+ and the sibling `../judge` scripts.
-The default checkout contains this script. Override it with `--labs DIR`. The
-default curriculum is its `docs/plans/pattern-creation-eval/curriculum`. Pass
-`--curriculum DIR` for a different tree or `--curriculum FILE` for one item.
+Use `--labs DIR` to select the checkout under test. The Chrome driver uses the
+script checkout's Deno workspace and lockfile for Playwright. The runner loads
+the tested checkout's `docs/plans/pattern-creation-eval/curriculum` by default.
+Pass `--curriculum DIR` for a different tree or `--curriculum FILE` for one
+item.
 
 ## Run
 
@@ -70,9 +72,10 @@ python3 run_crr.py --backend codex --model gpt-6.3-astra --reasoning high \
   positive integer. Repairs stop when typecheck, compilation and the builder's
   own tests all pass, the limit is reached, or infrastructure fails. Dry runs
   show the first-shot success path.
-- `--prompt FILE` replaces the initial `prompt.md` only. For a prompt comparison
-  repeat the same command with `--prompt prompt_baseline.md` and a fresh output
-  directory. Both variants use `repair_prompt.md` on subsequent turns.
+- `--prompt FILE` replaces the initial `prompt.md` only. To isolate the effect
+  of the cleanup instruction, rerun with `--prompt prompt_baseline.md` and a
+  fresh output directory. Both variants use `repair_prompt.md` on subsequent
+  turns.
 - `--eval-model` and `--eval-reasoning` independently default to `--model` and
   `--reasoning`. Set both to keep the evaluator fixed across builder variants.
 - Existing patterns require a single item. They run offline by default. They
@@ -81,8 +84,9 @@ python3 run_crr.py --backend codex --model gpt-6.3-astra --reasoning high \
   preservation checks.
 - `--skip-spec-check` bypasses judge validation only. Holdout checks always run.
 - Each repeat starts fresh with the same seed. Without `--out`, the runner
-  prints a new results directory. Exit 0 means all selected checks passed. Exit
-  1 indicates failures. Invalid CLI arguments exit 2.
+  prints a new results directory. If you supply a directory, choose a new path
+  or an empty private directory (0700) outside Labs. Exit 0 means all selected
+  checks passed. Exit 1 indicates failures. Invalid CLI arguments exit 2.
 
 ## Isolation and verification
 

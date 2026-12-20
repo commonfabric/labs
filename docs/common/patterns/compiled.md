@@ -182,7 +182,7 @@ uses `board-card` for both `type` and `accept`.
 Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
 `rect` and `line` elements. Use a literal `viewBox`, coordinates and paint.
 For example, a dot can be drawn with
-`<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5" fill="#146b53" /></svg>`.
+`<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5" fill="currentColor" /></svg>`.
 Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside
 a native button with an accessible name. Keep handlers and changing values
 outside the SVG.

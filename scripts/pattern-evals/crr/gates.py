@@ -132,13 +132,16 @@ def run_typecheck(root, labs=DEFAULT_LABS, *, dry=False):
                                              DENO_NO_REMOTE="1"), dry=dry)
         if not dry:
             result.update(guest=inspection["guest"], seconds=round(time.monotonic() - start, 4))
+        # A type diagnostic can quote arbitrary program text, including words
+        # that look like network errors. Only inspect the preceding loader log.
+        loader = re.split(r"(?m)^(?:error: )?TS\d+(?:\s|:)", result.get("stderr", ""), maxsplit=1)[0]
         if not result["passed"] and (result["exit_code"] == 2 or re.search(
                 r"not cached|not found in cache|could not find npm package|panicked at|cache-only|"
                 r"\bdns\b|failed to lookup|network (?:is |error|unreachable)|error sending request|"
                 r"client error \(connect\)|connection (?:refused|reset|timed out)|failed to fetch|"
                 r"download (?:failed|https?://)|lockfile is out of date|frozen lockfile|"
                 r"sandbox-exec:|unshare:|operation not permitted|remote modules are disabled",
-                result.get("stderr", ""), re.I)):
+                loader, re.I)):
             result.update(infra=True, passed=False)
         return result
 

@@ -30,10 +30,16 @@ def digest(data):
 
 
 def write(path, value, *, mode=0o666):
-    path = Path(path)
-    with open(path, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, mode)) as f:
-        json.dump(value, f, indent=2, ensure_ascii=False, allow_nan=False)
-        f.write("\n")
+    data = (json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+    with open(path, "xb", opener=lambda p, flags: os.open(p, flags, mode)) as f:
+        f.write(data)
+
+
+def private_output(path):
+    """Create a fresh results directory or accept an empty private one."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_symlink() or path.stat().st_mode & 0o077 or any(path.iterdir()):
+        raise ValueError("Results require an empty private directory (0700) without symlinks")
 
 
 def manifest(folder):
@@ -55,8 +61,15 @@ def manifest(folder):
 def fingerprint(pattern, input_file):
     if not Path(pattern).is_dir():
         raise NotADirectoryError(pattern)
-    files = {p.relative_to(pattern).as_posix(): digest(p.read_bytes())
-             for p in Path(pattern).rglob("*") if p.is_file()}
+    pattern = Path(pattern)
+    files = {}
+    if pattern.is_symlink():
+        raise ValueError("Candidate root is a symlink")
+    for p in pattern.rglob("*"):
+        if p.is_symlink():
+            raise ValueError(f"Symlink in candidate tree: {p}")
+        if p.is_file():
+            files[p.relative_to(pattern).as_posix()] = digest(p.read_bytes())
     return digest(canonical([files, load(input_file)]))
 
 
