@@ -416,7 +416,7 @@ fn normalize_authority(authority: &str) -> Option<(String, Option<u16>)> {
 }
 
 /// Compares two authorities after normalizing host case and default port `:443`.
-fn authorities_match(proof_authority: &str, expected_authority: &str) -> bool {
+pub(crate) fn authorities_match(proof_authority: &str, expected_authority: &str) -> bool {
     match (
         normalize_authority(proof_authority),
         normalize_authority(expected_authority),
@@ -764,6 +764,21 @@ impl std::fmt::Debug for WritePermit {
     }
 }
 
+/// Where a space currently lives according to the host's [`InterconnectGate`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpaceLocation {
+    /// This host owns (or is actively opening/moving) the space.
+    Here,
+    /// Another host in the cluster owns the space.
+    Elsewhere,
+    /// The space exists in the cluster (e.g. parked, down, or recovering) but
+    /// is not active on any host.
+    Parked,
+    /// The gate does not know (default / single-host / unpopulated feed).
+    #[default]
+    Unknown,
+}
+
 /// Decides whether this host may act on a space. A server that accepts
 /// routers holds one gate for every path to its spaces: a routed stream is
 /// admitted at its epoch, and everything else at whatever epoch the host
@@ -796,10 +811,30 @@ pub trait InterconnectGate: Send + Sync + 'static {
 
     /// Whether the host knows `space` exists on another host in the cluster
     /// even while this host's gate has no view of it (`GateClosed { current: None }`).
-    /// Used to distinguish a principal with no Home space anywhere from one
-    /// whose Home space is hosted elsewhere.
+    /// Retained for compatibility; new implementations should override
+    /// [`space_location`](Self::space_location) so the server can distinguish
+    /// spaces owned elsewhere from spaces that exist in the cluster (e.g.
+    /// parked or activating here).
     fn known_remote(&self, _space: &str) -> bool {
         false
+    }
+
+    /// Where `space` (a canonical space DID) lives in the cluster, if known.
+    ///
+    /// - [`SpaceLocation::Here`], [`SpaceLocation::Elsewhere`], and
+    ///   [`SpaceLocation::Parked`] all indicate the space exists in the
+    ///   cluster, so Home reads refuse with retryable `Busy` rather than
+    ///   serving an absent-Home fallback when the space is not open locally.
+    /// - Only [`SpaceLocation::Elsewhere`] indicates another host owns the
+    ///   space, allowing deferred local work to stop waiting after
+    ///   [`admit_local`](Self::admit_local) returns
+    ///   [`GateRefusal::GateClosed`] with `current: None`.
+    fn space_location(&self, space: &str) -> SpaceLocation {
+        if self.known_remote(space) {
+            SpaceLocation::Elsewhere
+        } else {
+            SpaceLocation::Unknown
+        }
     }
 }
 

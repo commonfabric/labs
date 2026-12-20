@@ -31,7 +31,7 @@ use crate::{
     HostResult,
     auth::{decode_hex, did, hex},
     connectors::{OutboxDispatcher, Registry as Effects},
-    interconnect::{GateRefusal, InterconnectGate, WritePermit},
+    interconnect::{GateRefusal, InterconnectGate, SpaceLocation, WritePermit},
     resolve::space_instance,
 };
 use commonfabric_core_ir::plan::LineageId;
@@ -798,9 +798,13 @@ pub(crate) struct Shared {
     pub(super) federation: super::federation::Federation,
     pub(super) waves: Arc<Mutex<super::routing::Waves>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
-    /// Per-space cancellation tokens triggered when a space is unmounted from
-    /// this host so deferred rule waves stop waiting for a permanently moved space.
+    /// Per-space cancellation tokens triggered when a space is unmounted or
+    /// permanently closed/evicted from this host so deferred work stops waiting.
     departed: Mutex<BTreeMap<SpaceId, tokio_util::sync::CancellationToken>>,
+    /// Spaces explicitly unmounted or permanently closed/evicted after the gate
+    /// reported `GateClosed { current: None }`; cleared when the space mounts,
+    /// opens, or is admitted locally again.
+    departed_consumers: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -1045,6 +1049,7 @@ impl Directory {
         let shared = Arc::new_cyclic(|weak| Shared {
             failed_effects: Default::default(),
             departed: Default::default(),
+            departed_consumers: Default::default(),
             weak: weak.clone(),
             gate,
             recovering: Default::default(),
@@ -1615,10 +1620,15 @@ impl Shared {
     /// Admits a write to `id` that no routed stream carries. A directory
     /// without a gate admits everything and has no permit to give.
     pub(crate) fn admit_local(&self, id: SpaceId) -> Result<Option<WritePermit>, GateRefusal> {
-        self.gate
+        let permit = self
+            .gate
             .as_ref()
             .map(|gate| gate.admit_local(&did(&id)))
-            .transpose()
+            .transpose()?;
+        if permit.is_some() {
+            self.clear_departed(id);
+        }
+        Ok(permit)
     }
 
     /// Resolves at the gate's next change for `id` after this call, or never
@@ -1697,15 +1707,27 @@ impl Shared {
 
     /// The turn for work nobody is waiting on, which keeps until the gate
     /// admits the space. `None` if the directory stops or the space departs first.
+    ///
+    /// Always attempts `turn` (which calls `admit_local`) before consulting
+    /// `space_location` or departure markers so a laggy placement feed never
+    /// abandons a locally admitted space, and never abandons while the gate
+    /// still knows the space (`GateClosed { current: Some(_) }`, e.g. sealed
+    /// during an aborted move).
     pub(super) async fn turn_once_admitted(&self, id: SpaceId) -> Option<Turn> {
         let departed = self.departed_token(id);
         loop {
-            if departed.is_cancelled() || self.is_known_remote(id) {
+            if self.stop.is_cancelled() {
                 return None;
             }
             let changed = self.gate_changed(id);
-            if let Ok(turn) = self.turn(id).await {
-                return Some(turn);
+            match self.turn(id).await {
+                Ok(turn) => return Some(turn),
+                Err(GateRefusal::GateClosed { current: None })
+                    if departed.is_cancelled() || self.has_departed(id) =>
+                {
+                    return None;
+                }
+                Err(_) => (),
             }
             tokio::select! {
                 _ = self.stop.cancelled() => return None,
@@ -1820,13 +1842,14 @@ impl Shared {
     ///   moved-away source.
     /// - Home reads (`WishSource::Home`) are optional because a principal may
     ///   legitimately have no Home space anywhere in the cluster. When the gate
-    ///   reports `GateClosed { current: None }` and the host neither knows the
-    ///   Home exists remotely (`InterconnectGate::known_remote`), nor has a
-    ///   mounted root or active catalog entry for it, return `Ok(())` without
-    ///   caching `Home::Unregistered` so the plan runs with its missing-home
-    ///   fallback while still picking up a Home created or mounted later.
+    ///   reports `GateClosed { current: None }`, its [`InterconnectGate::space_location`]
+    ///   is [`SpaceLocation::Unknown`], and the host has neither a mounted root
+    ///   nor an active catalog entry for it, return `Ok(())` without caching
+    ///   `Home::Unregistered` so the plan runs with its missing-home fallback
+    ///   while still picking up a Home created or mounted later.
     ///   If the Home is sealed/moving (`current: Some(_)`), stale, busy, mounted,
-    ///   active locally, or known remote, return the refusal so the caller retries.
+    ///   active locally, or known to exist in the cluster (`Here`, `Elsewhere`,
+    ///   or `Parked`), return the refusal so the caller retries.
     pub(super) fn load_home(&self, id: SpaceId) -> HostResult<()> {
         if self.homes.get(id).is_none() {
             // A resident Home with no designation is a published miss.
@@ -1836,13 +1859,11 @@ impl Shared {
             let mut turn = match self.available(id) {
                 Ok(turn) => turn,
                 Err(Unavailable::Refused(refusal @ GateRefusal::GateClosed { current: None })) => {
-                    let known_elsewhere = self
-                        .gate
-                        .as_ref()
-                        .is_some_and(|g| g.known_remote(&did(&id)))
-                        || self.space_roots.read().unwrap().contains_key(&id)
-                        || self.catalog.active(id)?.is_some();
-                    if known_elsewhere {
+                    let exists_in_cluster =
+                        !matches!(self.space_location(id), SpaceLocation::Unknown)
+                            || self.space_roots.read().unwrap().contains_key(&id)
+                            || self.catalog.active(id)?.is_some();
+                    if exists_in_cluster {
                         return Err(refusal.into());
                     }
                     return Ok(());
@@ -1860,38 +1881,39 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) fn is_known_remote(&self, id: SpaceId) -> bool {
-        self.gate
-            .as_ref()
-            .is_some_and(|gate| gate.known_remote(&did(&id)))
+    pub(super) fn space_location(&self, id: SpaceId) -> SpaceLocation {
+        self.gate.as_ref().map_or(SpaceLocation::Unknown, |gate| {
+            gate.space_location(&did(&id))
+        })
     }
 
-    /// Whether this host currently holds `id` locally (mounted under
-    /// `space_roots`, marked `active` in the catalog for opening/recovery,
-    /// or resident/open/fenced in memory).
-    pub(super) fn is_locally_held(&self, id: SpaceId) -> bool {
-        self.space_roots.read().unwrap().contains_key(&id)
-            || self.catalog.active(id).ok().flatten().is_some()
-            || self
-                .registry
-                .lock()
-                .expect("directory registry")
-                .slots
-                .get(&id)
-                .is_some_and(|resident| resident.open || resident.fenced)
+    /// Whether there is positive evidence that `id` has departed this host:
+    /// another host owns it (`SpaceLocation::Elsewhere`), or this host
+    /// explicitly unmounted or permanently evicted/closed it after the gate
+    /// forgot it. Only consult after `admit_local(id)` returned
+    /// `GateRefusal::GateClosed { current: None }`.
+    pub(super) fn has_departed(&self, id: SpaceId) -> bool {
+        self.space_location(id) == SpaceLocation::Elsewhere
+            || self.departed_consumers.lock().unwrap().contains(&id)
     }
 
     pub(super) fn departed_token(&self, id: SpaceId) -> tokio_util::sync::CancellationToken {
         self.departed.lock().unwrap().entry(id).or_default().clone()
     }
 
-    fn cancel_departed(&self, id: SpaceId) {
+    fn mark_departed(&self, id: SpaceId) {
+        self.departed_consumers.lock().unwrap().insert(id);
         if let Some(token) = self.departed.lock().unwrap().remove(&id) {
             token.cancel();
         }
     }
 
+    fn clear_departed(&self, id: SpaceId) {
+        self.departed_consumers.lock().unwrap().remove(&id);
+    }
+
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
+        self.clear_departed(id);
         live.application.directory = self.weak.clone();
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
@@ -2224,6 +2246,7 @@ impl Shared {
         let mut turn = self.stoppable_turn(id).await?;
         if let Some(current) = self.space_roots.read().unwrap().get(&id) {
             return if *current == root {
+                self.clear_departed(id);
                 Ok(())
             } else {
                 Err("The space has another root: unmount it first".into())
@@ -2242,6 +2265,7 @@ impl Shared {
         // Read again from the new root.
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().insert(id, root);
+        self.clear_departed(id);
         Ok(())
     }
 
@@ -2263,7 +2287,7 @@ impl Shared {
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);
-        self.cancel_departed(id);
+        self.mark_departed(id);
         self.catalog.clear_departed_consumer(id)?;
         self.catalog.credit(id)?;
         Ok(())
@@ -2328,7 +2352,7 @@ impl Shared {
             Err(GateRefusal::GateClosed { current: None })
         ) && !self.space_roots.read().unwrap().contains_key(&id)
         {
-            self.cancel_departed(id);
+            self.mark_departed(id);
             self.catalog.clear_departed_consumer(id)?;
         }
         if let Some(active) = self.catalog.active(id)? {

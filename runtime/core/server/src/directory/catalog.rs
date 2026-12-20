@@ -1196,4 +1196,81 @@ mod tests {
             "creator must not hold 3 live spaces against limit 2"
         );
     }
+
+    /// Regression test for A7 (kills `A7_NORECORDS`): a pre-upgrade catalog
+    /// whose parked space exists only as an on-disk `Registration::Active`
+    /// record (with NO `active` table row) must backfill `charged` from
+    /// `records/` with zero `legacy_charges`, credit cleanly if released
+    /// without waking first, and never double-charge on reopen.
+    #[test]
+    fn upgraded_catalog_backfills_charged_from_on_disk_records_without_waking() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, x, y, z, w) = ([21u8; 32], [22u8; 32], [23u8; 32], [24u8; 32], [25u8; 32]);
+        {
+            let catalog = Catalog::open(dir.path(), false).unwrap();
+            assert!(catalog.reserve(x, a, 2).unwrap());
+            catalog.mark_open(x, a).unwrap();
+            assert!(catalog.reserve(y, a, 2).unwrap());
+            catalog.mark_open(y, a).unwrap();
+            // Park X so it has NO row in `active`, only an on-disk Active record.
+            catalog.parked(x).unwrap();
+            let rec_path = layout::sharded_path(&dir.path().join("records"), x);
+            fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
+            let record = Registration::Active {
+                owner: a,
+                genesis: [0; 32],
+                instance: [0; 32],
+                generation: 0,
+            };
+            fs::write(&rec_path, serde_json::to_vec(&record).unwrap()).unwrap();
+            catalog
+                .db()
+                .execute_batch("DROP TABLE charged; DROP TABLE legacy_charges;")
+                .unwrap();
+        }
+
+        // First open migrates: both X (from `records/`) and Y (from `active`)
+        // must be in `charged`, with 0 legacy deficit.
+        {
+            let catalog = Catalog::open(dir.path(), false).unwrap();
+            let (charged_count, legacy_sum): (i64, i64) = {
+                let db = catalog.db();
+                let charged: i64 = db
+                    .query_row("SELECT COUNT(*) FROM charged", [], |r| r.get(0))
+                    .unwrap();
+                let legacy: i64 = db
+                    .query_row(
+                        "SELECT COALESCE(SUM(spaces), 0) FROM legacy_charges",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                (charged, legacy)
+            };
+            assert_eq!(
+                charged_count, 2,
+                "on-disk Active record for parked X must be backfilled into charged"
+            );
+            assert_eq!(
+                legacy_sum, 0,
+                "exact records/ backfill must leave zero legacy_charges"
+            );
+            // Limit 2 is full and waking X must not double-charge.
+            assert!(!catalog.reserve(z, a, 2).unwrap());
+        }
+
+        // Second open is idempotent; releasing parked X WITHOUT waking it first
+        // must credit `creators.spaces` immediately because X is in `charged`.
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        catalog.release(x).unwrap();
+        assert!(
+            catalog.reserve(z, a, 2).unwrap(),
+            "releasing backfilled parked X without waking must free its creator slot"
+        );
+        catalog.mark_open(z, a).unwrap();
+        assert!(
+            !catalog.reserve(w, a, 2).unwrap(),
+            "limit 2 must remain enforced after releasing X and reserving Z"
+        );
+    }
 }

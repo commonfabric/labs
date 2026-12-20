@@ -634,7 +634,7 @@ impl Demand {
                 .update(preview)
                 .and_then(|c| Provisional::change(sub, c))
             {
-                peer.enqueue_live(live, &[change]);
+                peer.enqueue_live(live.core.space_id(), live, &[change]);
             }
             self.application.as_mut().unwrap().keep_overlay(overlay);
         }
@@ -768,10 +768,10 @@ impl Provisional {
 }
 
 impl Peer {
-    fn enqueue_live(&self, live: &Live, changes: &[LiveChange]) {
+    fn enqueue_live(&self, space: SpaceId, live: &Live, changes: &[LiveChange]) {
         if !changes.is_empty() {
             match frame().encode_live(live.generation, &[], changes) {
-                Ok(bytes) => self.enqueue(bytes, true),
+                Ok(bytes) => self.enqueue_for(Some(space), bytes, true),
                 Err(_) => self.closed.cancel(),
             }
         }
@@ -861,7 +861,7 @@ impl Shared {
                 demand.application.as_mut().unwrap().keep_overlay(overlay);
                 changes.extend(change.and_then(|c| Provisional::change(sub, c)));
             }
-            viewer.enqueue_live(live, &changes);
+            viewer.enqueue_live(space, live, &changes);
         }
         live.subscribers = subscribers;
         Some(message)
@@ -916,7 +916,7 @@ impl Live {
                 }
                 demand.application.as_mut().unwrap().keep_overlay(p);
             }
-            viewer.enqueue_live(self, &changes);
+            viewer.enqueue_live(self.core.space_id(), self, &changes);
         }
         self.subscribers = subscribers;
     }
@@ -1103,13 +1103,13 @@ fn finish_permit(permit: &mut Option<WritePermit>) -> Result<(), crate::intercon
 ///   turn stay ordered behind the author's receipt, and
 /// - concurrent or overlapping turns on other spaces (or nested turns on the
 ///   same space) sharing a peer never overwrite or drop each other's frames.
-struct StageGuard {
+pub(super) struct StageGuard {
     space: SpaceId,
     peers: Vec<(Arc<Peer>, u64)>,
 }
 
 impl StageGuard {
-    fn for_peers(space: SpaceId, peers: impl IntoIterator<Item = Arc<Peer>>) -> Self {
+    pub(super) fn for_peers(space: SpaceId, peers: impl IntoIterator<Item = Arc<Peer>>) -> Self {
         let mut seen = BTreeSet::new();
         let mut registered = Vec::new();
         for peer in peers {
@@ -1135,11 +1135,13 @@ impl StageGuard {
     }
 
     fn begin(space: SpaceId, peer: &Arc<Peer>, live: &Live) -> Self {
-        let peers = std::iter::once(peer.clone()).chain(
-            live.subscribers
-                .values()
-                .filter_map(|subscriber| subscriber.peer.upgrade()),
-        );
+        let peers = std::iter::once(peer.clone())
+            .chain(
+                live.subscribers
+                    .values()
+                    .filter_map(|subscriber| subscriber.peer.upgrade()),
+            )
+            .chain(live.engine.iter().flat_map(|engine| engine.peers()));
         Self::for_peers(space, peers)
     }
 
@@ -1159,7 +1161,7 @@ impl StageGuard {
         frames
     }
 
-    fn flush(mut self) {
+    pub(super) fn flush(mut self) {
         for (peer, id) in self.peers.drain(..) {
             for (bytes, delta) in Self::take_stage(&peer, self.space, id) {
                 peer.enqueue_now(bytes, delta);
@@ -2542,8 +2544,13 @@ impl Shared {
             {
                 let source_departed = directory.departed_token(cut.source);
                 let refused_departed = directory.departed_token(refused_space);
-                if directory.is_known_remote(cut.source) || directory.is_known_remote(refused_space)
-                {
+                let abandoned = |space: SpaceId| {
+                    matches!(
+                        directory.admit_local(space),
+                        Err(crate::interconnect::GateRefusal::GateClosed { current: None })
+                    ) && directory.has_departed(space)
+                };
+                if (!was_known && abandoned(refused_space)) || abandoned(cut.source) {
                     return;
                 }
                 tokio::select! {
@@ -2551,15 +2558,15 @@ impl Shared {
                     _ = source_departed.cancelled() => (),
                     _ = refused_departed.cancelled() => (),
                     () = changed => {
-                        if directory.is_known_remote(cut.source)
-                            || directory.is_known_remote(refused_space)
-                            || (was_known
-                                && matches!(
-                                    directory.admit_local(refused_space),
-                                    Err(crate::interconnect::GateRefusal::GateClosed {
-                                        current: None
-                                    })
-                                ))
+                        let refused_forgotten = matches!(
+                            directory.admit_local(refused_space),
+                            Err(crate::interconnect::GateRefusal::GateClosed { current: None })
+                        );
+                        if abandoned(cut.source)
+                            || (refused_forgotten
+                                && (was_known
+                                    || (refused_space == cut.source
+                                        && directory.has_departed(refused_space))))
                         {
                             return;
                         }
@@ -2666,10 +2673,7 @@ impl Shared {
                                 refusal,
                                 crate::interconnect::GateRefusal::GateClosed { current: None }
                             );
-                            if closed_unknown
-                                && (directory.is_known_remote(space)
-                                    || !directory.is_locally_held(space))
-                            {
+                            if closed_unknown && directory.has_departed(space) {
                                 return Err(Departed);
                             }
                             let was_known = !closed_unknown;
@@ -6041,6 +6045,449 @@ export const Work = pattern((s: PatternState<State>) => {
             vec![vec![0xB2]],
             "another space's unstaged frame was captured or dropped by A's refused stage"
         );
+        Ok(())
+    }
+
+    /// Regression test for R3-5: provisional overlay frames emitted via
+    /// `Peer::enqueue_live` must be staged under the space's `StageGuard` so
+    /// a refused write drops them and a flushed write keeps them ordered
+    /// behind the staged receipt.
+    #[tokio::test]
+    async fn enqueue_live_is_staged_under_stage_guard() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+        )?;
+        let (space, _) = create_seeded(&directory, &peer, 3)?;
+        let mut turn = directory.shared.turn(space).await?;
+        turn.slot.wake(&directory.shared, space)?;
+        let live = turn.slot.live.as_ref().unwrap();
+        let change = LiveChange {
+            sub_id: 1,
+            kind: LiveKind::Reverted,
+            positions: Default::default(),
+            revision: 7,
+            delta: vec![],
+        };
+        let expected_live =
+            frame().encode_live(live.generation, &[], std::slice::from_ref(&change))?;
+
+        // 1. Refused (dropped) stage: neither the receipt nor the provisional
+        //    overlay frame escapes.
+        {
+            let stage = StageGuard::for_peers(space, [peer.clone()]);
+            peer.send_for(space, vec![0xD1]);
+            peer.enqueue_live(space, live, std::slice::from_ref(&change));
+            assert!(
+                out.try_recv().is_err(),
+                "staged receipt or live overlay frame escaped before finish"
+            );
+            drop(stage);
+        }
+        assert!(
+            out.try_recv().is_err(),
+            "refused stage leaked a provisional overlay frame"
+        );
+
+        // 2. Flushed stage: receipt and live overlay frame are both held until
+        //    flush and arrive in exact order (receipt before live overlay).
+        {
+            let stage = StageGuard::for_peers(space, [peer.clone()]);
+            peer.send_for(space, vec![0xD2]);
+            peer.enqueue_live(space, live, std::slice::from_ref(&change));
+            assert!(
+                out.try_recv().is_err(),
+                "frames must stay buffered until StageGuard::flush"
+            );
+            stage.flush();
+        }
+        let mut got = vec![];
+        while let Ok((bytes, _)) = out.try_recv() {
+            got.push(bytes);
+        }
+        assert_eq!(
+            got,
+            vec![vec![0xD2], expected_live],
+            "staged receipt must precede live overlay frame on flush"
+        );
+        Ok(())
+    }
+
+    /// Test gate wrapping `GateTable` with configurable `SpaceLocation` answers
+    /// (modeling a cluster placement feed that can lag behind local admission
+    /// or report `Here`/`Parked`/`Elsewhere`).
+    #[derive(Default)]
+    struct LocationGate {
+        table: crate::interconnect::GateTable,
+        locations: Mutex<BTreeMap<String, crate::interconnect::SpaceLocation>>,
+    }
+
+    impl LocationGate {
+        fn set_location(&self, space: &str, location: crate::interconnect::SpaceLocation) {
+            self.locations
+                .lock()
+                .unwrap()
+                .insert(space.to_owned(), location);
+        }
+    }
+
+    impl crate::interconnect::InterconnectGate for LocationGate {
+        fn check(&self, space: &str, epoch: u64) -> Result<(), crate::interconnect::GateRefusal> {
+            self.table.check(space, epoch)
+        }
+        fn admit_write(
+            &self,
+            space: &str,
+            epoch: u64,
+        ) -> Result<crate::interconnect::WritePermit, crate::interconnect::GateRefusal> {
+            self.table.admit_write(space, epoch)
+        }
+        fn admit_local(
+            &self,
+            space: &str,
+        ) -> Result<crate::interconnect::WritePermit, crate::interconnect::GateRefusal> {
+            self.table.admit_local(space)
+        }
+        fn changes(&self, space: &str) -> tokio::sync::watch::Receiver<()> {
+            self.table.changes(space)
+        }
+        fn drained<'a>(&'a self, space: &str) -> futures_util::future::BoxFuture<'a, ()> {
+            self.table.drained(space)
+        }
+        fn space_location(&self, space: &str) -> crate::interconnect::SpaceLocation {
+            self.locations
+                .lock()
+                .unwrap()
+                .get(space)
+                .copied()
+                .unwrap_or(crate::interconnect::SpaceLocation::Unknown)
+        }
+    }
+
+    /// Regression test for R3-6: a stale/laggy placement feed reporting
+    /// `Elsewhere` or `Parked` while `admit_local` succeeds must never cause
+    /// `turn_once_admitted` or rule waves to abandon an admitted local space.
+    #[tokio::test]
+    async fn laggy_placement_feed_does_not_abandon_admitted_local_space() -> HostResult<()> {
+        use crate::interconnect::SpaceLocation;
+        use std::time::Duration;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(LocationGate::default());
+        let directory = super::super::Directory::gated(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(4),
+                ..Default::default()
+            },
+            Some(gate.clone()),
+        )?;
+        let shared = &directory.shared;
+        let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+        gate.table.open(&name(3), 1);
+        gate.table.open(&name(5), 1);
+        let (source, _) = create_seeded(&directory, &peer, 3)?;
+        let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+
+        for stale in [SpaceLocation::Elsewhere, SpaceLocation::Parked] {
+            gate.set_location(&name(3), stale);
+            gate.set_location(&name(5), stale);
+            let turn =
+                tokio::time::timeout(Duration::from_secs(5), shared.turn_once_admitted(consumer))
+                    .await?;
+            assert!(
+                turn.is_some(),
+                "turn_once_admitted abandoned an admitted local space when feed lagged as {stale:?}"
+            );
+            drop(turn);
+        }
+
+        // A rule wave while both spaces are locally admitted and the feed still
+        // lags as `Elsewhere` must execute and settle normally.
+        gate.set_location(&name(3), SpaceLocation::Elsewhere);
+        gate.set_location(&name(5), SpaceLocation::Elsewhere);
+        shared.catalog.queue_rules(
+            source,
+            (0, 1),
+            &RuleWriter::new(peer.session.principal, None),
+            &[consumer].into(),
+        )?;
+        shared.resume_cut(
+            RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            },
+            None,
+        )?;
+        reservation_ends(shared, consumer).await;
+        shared.tasks.close();
+        tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait()).await?;
+        assert!(shared.catalog.pending_rules(None)?.is_empty());
+        Ok(())
+    }
+
+    /// Regression test for R3-6: while a consumer is sealed (`GateClosed { current: Some(_) }`),
+    /// e.g. during an aborted move, reporting `Parked` or `Elsewhere` must NOT
+    /// strand pending rule waves or `turn_once_admitted` — both must wait for
+    /// gate change and complete after reopen.
+    #[tokio::test]
+    async fn sealed_gate_waits_and_resumes_after_reopen_even_if_location_is_parked_or_elsewhere()
+    -> HostResult<()> {
+        use crate::interconnect::SpaceLocation;
+        use std::time::Duration;
+
+        for loc in [SpaceLocation::Parked, SpaceLocation::Elsewhere] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _out) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let gate = Arc::new(LocationGate::default());
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(4),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+            let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+            gate.table.open(&name(3), 1);
+            gate.table.open(&name(5), 1);
+            let (source, _) = create_seeded(&directory, &peer, 3)?;
+            let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+
+            gate.table.seal(&name(5));
+            gate.set_location(&name(5), loc);
+
+            let waiting_turn = {
+                let shared = shared.clone();
+                tokio::spawn(async move { shared.turn_once_admitted(consumer).await.is_some() })
+            };
+
+            shared.catalog.queue_rules(
+                source,
+                (0, 1),
+                &RuleWriter::new(peer.session.principal, None),
+                &[consumer].into(),
+            )?;
+            shared.resume_cut(
+                RuleCut {
+                    source,
+                    generation: 0,
+                    position: 1,
+                },
+                None,
+            )?;
+            reservation_ends(shared, consumer).await;
+            tokio::task::yield_now().await;
+
+            assert_eq!(
+                shared.catalog.pending_rules(None)?.len(),
+                1,
+                "sealed consumer rule must stay queued while sealed with location {loc:?}"
+            );
+            assert!(
+                !waiting_turn.is_finished(),
+                "turn_once_admitted must wait while sealed with location {loc:?}"
+            );
+
+            // Abort the move: reopen the consumer even while the placement feed
+            // still lags as `loc`.
+            gate.table.open(&name(5), 2);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), waiting_turn).await??,
+                "turn_once_admitted must succeed after reopen with lagging {loc:?}"
+            );
+            shared.tasks.close();
+            tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait()).await?;
+            assert!(
+                shared.catalog.pending_rules(None)?.is_empty(),
+                "queued rule must run and settle after reopen with {loc:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Regression test for R3-4 (kills `C7_ALWAYS`): during a restart or
+    /// activation window where the consumer has not yet reopened (`GateClosed { current: None }`,
+    /// not explicitly unmounted/evicted here, and `space_location` is `Here`,
+    /// `Parked`, or `Unknown`), queued rules must remain pending and execute
+    /// once the consumer opens instead of being settled unrun.
+    #[tokio::test]
+    async fn restart_window_keeps_rules_pending_until_consumer_opens() -> HostResult<()> {
+        use crate::interconnect::SpaceLocation;
+        use std::time::Duration;
+
+        for loc in [
+            SpaceLocation::Here,
+            SpaceLocation::Parked,
+            SpaceLocation::Unknown,
+        ] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _out) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+            let (source, consumer);
+            // Phase 1: create both spaces, park the consumer so it has no
+            // `active` row or in-memory slot, and queue a rule for it.
+            {
+                let gate = Arc::new(LocationGate::default());
+                gate.table.open(&name(3), 1);
+                gate.table.open(&name(5), 1);
+                let directory = super::super::Directory::gated(
+                    dir.path(),
+                    super::super::CreationPolicy {
+                        default: Some(4),
+                        ..Default::default()
+                    },
+                    Some(gate.clone()),
+                )?;
+                (source, _) = create_seeded(&directory, &peer, 3)?;
+                (consumer, _) = create_seeded(&directory, &peer, 5)?;
+                directory.shared.catalog.parked(consumer)?;
+                directory.shared.catalog.queue_rules(
+                    source,
+                    (0, 1),
+                    &RuleWriter::new(peer.session.principal, None),
+                    &[consumer].into(),
+                )?;
+                directory.shared.stop.cancel();
+                directory.shared.tasks.close();
+                directory.shared.tasks.wait().await;
+            }
+
+            // Phase 2: simulate process restart. `space_roots` is empty,
+            // `active` has no row for `consumer`, and `consumer`'s gate is
+            // still `GateClosed { current: None }`. Source opens first.
+            let gate = Arc::new(LocationGate::default());
+            gate.set_location(&name(5), loc);
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(4),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+            gate.table.open(&name(3), 1);
+            reservation_ends(shared, consumer).await;
+            tokio::task::yield_now().await;
+
+            assert_eq!(
+                shared.catalog.pending_rules(None)?.len(),
+                1,
+                "queued rule was settled unrun during restart window with location {loc:?}"
+            );
+
+            // Consumer now opens on this host -> wave resumes and settles it.
+            gate.table.open(&name(5), 1);
+            shared.tasks.close();
+            tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait()).await?;
+            assert!(
+                shared.catalog.pending_rules(None)?.is_empty(),
+                "queued rule must run and settle once consumer opens (location {loc:?})"
+            );
+        }
+        Ok(())
+    }
+
+    /// Regression test for C7 (kills `C7_NOCLEAR_UNMOUNT`): unmounting a
+    /// mounted consumer clears its dependency edges and queued rules, and marks
+    /// it departed so subsequent waves targeting it settle without hanging.
+    #[tokio::test]
+    async fn unmount_clears_departed_consumer_and_unblocks_subsequent_waves() -> HostResult<()> {
+        use crate::interconnect::GateTable;
+        use std::time::Duration;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let consumer_root = tempfile::tempdir()?;
+        let gate = Arc::new(GateTable::default());
+        let directory = super::super::Directory::gated(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(4),
+                ..Default::default()
+            },
+            Some(gate.clone()),
+        )?;
+        let shared = &directory.shared;
+        let source = SigningKey::from_seed(&[3; 32]).did().digest();
+        let consumer = SigningKey::from_seed(&[5; 32]).did().digest();
+        let source_name = crate::auth::did(&source);
+        let consumer_name = crate::auth::did(&consumer);
+
+        shared.mount(consumer, consumer_root.path()).await?;
+        gate.open(&source_name, 1);
+        gate.open(&consumer_name, 1);
+        create_seeded(&directory, &peer, 3)?;
+        create_seeded(&directory, &peer, 5)?;
+
+        shared.catalog.replace_follows(
+            consumer,
+            &[super::super::catalog::Follow {
+                source_space: source,
+                lineage: commonfabric_core_ir::plan::LineageId([7; 32]),
+                publisher: peer.session.principal.0,
+            }],
+        )?;
+        let writer = RuleWriter::new(peer.session.principal, None);
+        shared
+            .catalog
+            .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
+
+        // Seal, forget, and evict while still mounted: `close` leaves consumer
+        // rows intact until `unmount` completes.
+        gate.seal(&consumer_name);
+        gate.forget(&consumer_name);
+        shared.evict(consumer).await?;
+        assert!(
+            !shared.catalog.follows(consumer)?.is_empty(),
+            "mounted consumer rows should remain until unmount"
+        );
+
+        shared.unmount(consumer).await?;
+        assert!(
+            shared.catalog.follows(consumer)?.is_empty(),
+            "unmount must clear departed consumer's dependency edges"
+        );
+        assert!(
+            shared.catalog.pending_rules(None)?.is_empty(),
+            "unmount must clear departed consumer's queued rules"
+        );
+
+        // Any subsequent wave queued for the unmounted consumer must settle
+        // immediately without hanging.
+        shared
+            .catalog
+            .queue_rules(source, (0, 2), &writer, &[consumer].into())?;
+        shared.resume_cut(
+            RuleCut {
+                source,
+                generation: 0,
+                position: 2,
+            },
+            None,
+        )?;
+        reservation_ends(shared, consumer).await;
+        shared.tasks.close();
+        let ended = tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait()).await;
+        assert!(
+            ended.is_ok(),
+            "rule wave hung after consumer was explicitly unmounted"
+        );
+        assert!(shared.catalog.pending_rules(None)?.is_empty());
         Ok(())
     }
 

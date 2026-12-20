@@ -844,9 +844,9 @@ fn request(bytes: &[u8], authority: &str) -> Result<Option<(Request, Options)>, 
             extensions.branch = administration::branch(bytes).ok_or(End::Protocol)?;
             let m = Resolve::decode(bytes).ok_or(End::Protocol)?;
             let expected = authority;
-            let address = parse_strict(&m.address)
-                .ok()
-                .filter(|a| a.authority().to_string() == expected);
+            let address = parse_strict(&m.address).ok().filter(|a| {
+                crate::interconnect::authorities_match(&a.authority().to_string(), expected)
+            });
             Request::Resolve(m, address)
         }
         Err(DecodeError::Unknown {
@@ -2005,4 +2005,64 @@ pub(super) async fn routed(
     // replies now.
     while packets.recv().await.is_some() {}
     let _ = worker.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_identity::SigningKey;
+
+    #[test]
+    fn resolve_matches_normalized_authorities() {
+        let space = crate::auth::did(&SigningKey::from_seed(&[7; 32]).did().digest());
+        let decode_resolve = |addr: &str, host_authority: &str| {
+            let bytes = Resolve {
+                request_id: 1,
+                address: addr.to_owned(),
+            }
+            .encode()
+            .unwrap();
+            match request(&bytes, host_authority)
+                .ok()
+                .flatten()
+                .expect("decoded Resolve")
+                .0
+            {
+                Request::Resolve(_, parsed) => parsed,
+                _ => panic!("expected Request::Resolve"),
+            }
+        };
+
+        // Portless canonical address resolves on `:443` and portless hosts, and
+        // configured authority case is normalized.
+        assert!(
+            decode_resolve(&format!("cf://example.com/{space}"), "example.com:443").is_some(),
+            "portless address must resolve against a :443 configured authority"
+        );
+        assert!(
+            decode_resolve(&format!("cf://example.com/{space}"), "EXAMPLE.COM:443").is_some(),
+            "canonical address must resolve against case-variant :443 authority"
+        );
+        assert!(
+            decode_resolve(&format!("cf://example.com/{space}"), "example.com").is_some(),
+            "portless address must resolve against a portless configured authority"
+        );
+        assert!(
+            decode_resolve(
+                &format!("cf://example.com:8443/{space}"),
+                "EXAMPLE.COM:8443"
+            )
+            .is_some(),
+            "non-443 address must resolve against matching host:port authority"
+        );
+        // Non-443 ports and different hosts must still be rejected.
+        assert!(
+            decode_resolve(&format!("cf://example.com:8443/{space}"), "example.com:443").is_none(),
+            "different port must not resolve"
+        );
+        assert!(
+            decode_resolve(&format!("cf://other.example/{space}"), "example.com:443").is_none(),
+            "different host must not resolve"
+        );
+    }
 }
