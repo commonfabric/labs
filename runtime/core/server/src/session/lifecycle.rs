@@ -118,6 +118,7 @@ struct Active {
     requirements: Requirements,
     end: watch::Sender<Option<Closing>>,
     _client: Option<commonfabric_core_abi::session::ClientInfo>,
+    router_identity: Option<String>,
 }
 
 struct Registry {
@@ -158,6 +159,18 @@ impl Sessions {
 
     pub fn active(&self) -> usize {
         self.0.lock().expect("sessions").sessions.len()
+    }
+
+    /// The router certificate identities (leaf Subject CN or `sha256:`
+    /// fingerprint) of currently active routed sessions.
+    pub fn routed_identities(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .expect("sessions")
+            .sessions
+            .values()
+            .filter_map(|s| s.router_identity.clone())
+            .collect()
     }
 
     /// RULING-PENDING(IDENT-20) The home-space writer calls this after
@@ -434,6 +447,7 @@ impl Deployment {
                 requirements,
                 end,
                 _client: m.client,
+                router_identity: None,
             },
         );
         let event_bytes = match m.kind {
@@ -472,6 +486,8 @@ impl Deployment {
         Ok((
             Lease {
                 signed,
+                routed: false,
+                router_identity: None,
                 live_edits,
                 restore_gap,
                 mount_reuse,
@@ -504,7 +520,12 @@ impl Deployment {
         principal: PrincipalId,
         binding: Option<&crate::interconnect::SessionBinding>,
         authority: &str,
+        router_identity: Option<String>,
+        require_binding: bool,
     ) -> Result<Lease, Closing> {
+        if require_binding && binding.is_none() {
+            return Err(Closing::Authority);
+        }
         let mut verified = chain::direct(
             principal,
             self.config.delegations.as_ref(),
@@ -539,6 +560,7 @@ impl Deployment {
                 requirements,
                 end,
                 _client: None,
+                router_identity: router_identity.clone(),
             },
         );
         drop(registry);
@@ -569,6 +591,8 @@ impl Deployment {
         };
         Ok(Lease {
             signed: binding.is_some(),
+            routed: true,
+            router_identity,
             live_edits: false,
             restore_gap: false,
             mount_reuse: false,
@@ -590,6 +614,9 @@ impl Deployment {
 
 pub(crate) struct Lease {
     pub signed: bool,
+    pub routed: bool,
+    #[expect(dead_code, reason = "audit identity carried with the routed lease")]
+    pub router_identity: Option<String>,
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,

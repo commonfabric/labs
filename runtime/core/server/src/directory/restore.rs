@@ -1248,6 +1248,9 @@ pub(super) fn remember_genesis(
 
 impl super::Directory {
     pub(crate) fn public_key(&self, id: super::SpaceId) -> HostResult<Option<Vec<u8>>> {
+        let Ok(_permit) = self.shared.admit_local(id) else {
+            return Ok(None);
+        };
         public_key(&self.shared.space_root(id), id)
     }
 

@@ -72,6 +72,7 @@ impl Catalog {
                 "
                 CREATE TABLE active(space_id BLOB PRIMARY KEY, owner BLOB NOT NULL,
                     creating INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+                CREATE TABLE charged(space_id BLOB PRIMARY KEY, owner BLOB NOT NULL) WITHOUT ROWID;
                 CREATE TABLE creators(owner BLOB PRIMARY KEY, spaces INTEGER NOT NULL
                     CHECK(spaces >= 0)) WITHOUT ROWID;
                 CREATE TABLE next_due(space_id BLOB PRIMARY KEY, deadline INTEGER NOT NULL)
@@ -93,8 +94,13 @@ impl Catalog {
         let migrate = !db
             .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mounted_sources'")?
             .exists([])?;
+        let migrate_charged = !db
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='charged'")?
+            .exists([])?;
         let tx = db.transaction()?;
         tx.execute_batch("
+            CREATE TABLE IF NOT EXISTS charged (
+                space_id BLOB PRIMARY KEY, owner BLOB NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS view_sources (
                 consumer BLOB, source_space BLOB, kind INTEGER,
                 PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
@@ -131,6 +137,9 @@ impl Catalog {
                 SELECT space_id,source_space,0 FROM follows;",
             )?;
             mark_backed(&tx)?;
+        }
+        if migrate_charged {
+            tx.execute_batch("INSERT OR IGNORE INTO charged SELECT space_id, owner FROM active;")?;
         }
         tx.commit()?;
         Ok(Self(Mutex::new(db), Mutex::default()))
@@ -212,23 +221,52 @@ impl Catalog {
         Ok(())
     }
 
+    /// Credits a space's per-creator quota on this host when the space leaves
+    /// (evicted or unmounted in gated cluster mode). Idempotent: crediting a
+    /// space that was not charged on this host, or was already credited, is a
+    /// no-op.
+    pub fn credit(&self, id: SpaceId) -> HostResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        credit_charged(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Indexes revocation proofs from a mounted space's restore journal so
+    /// revocations recorded on another host are honoured locally.
+    pub fn index_revocations(&self, id: SpaceId, proofs: &[Vec<u8>]) -> HostResult<()> {
+        if proofs.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        index_proofs(&tx, id, proofs)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Only after data removal. The tombstone and issuer proofs survive.
     pub fn release(&self, id: SpaceId) -> HostResult<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        if tx.execute(
-            "UPDATE creators SET spaces=spaces-1 WHERE owner=
-            (SELECT owner FROM active WHERE space_id=?)",
-            [id],
-        )? != 1
-        {
-            return Err("Missing creation reservation".into());
+        if !credit_charged(&tx, id)? {
+            // Backward compatibility for catalogs where `active` held the
+            // reservation before `charged` existed; a moved-in space that was
+            // never charged on this host simply has no creator count to credit.
+            if let Some(owner) = tx
+                .query_row("SELECT owner FROM active WHERE space_id=?", [id], |r| {
+                    r.get::<_, SpaceId>(0)
+                })
+                .optional()?
+            {
+                tx.execute(
+                    "UPDATE creators SET spaces=spaces-1 WHERE owner=? AND spaces>0",
+                    [owner],
+                )?;
+                tx.execute("DELETE FROM creators WHERE spaces<=0 AND owner=?", [owner])?;
+            }
         }
-        tx.execute(
-            "DELETE FROM creators WHERE spaces=0 AND owner=
-            (SELECT owner FROM active WHERE space_id=?)",
-            [id],
-        )?;
         tx.execute("DELETE FROM active WHERE space_id=?", [id])?;
         tx.execute(
             "DELETE FROM rule_queue WHERE consumer=?1 OR source=?1",
@@ -387,11 +425,35 @@ fn charge(tx: &Connection, id: SpaceId, owner: SpaceId, creating: bool) -> HostR
         "INSERT INTO active VALUES(?,?,?)",
         params![id, owner, creating],
     )?;
+    if tx.execute(
+        "INSERT OR IGNORE INTO charged VALUES(?,?)",
+        params![id, owner],
+    )? == 1
+    {
+        tx.execute(
+            "INSERT INTO creators VALUES(?,1) ON CONFLICT(owner) DO UPDATE SET spaces=spaces+1",
+            [owner],
+        )?;
+    }
+    Ok(())
+}
+
+fn credit_charged(tx: &Connection, id: SpaceId) -> HostResult<bool> {
+    let Some(owner) = tx
+        .query_row("SELECT owner FROM charged WHERE space_id=?", [id], |r| {
+            r.get::<_, SpaceId>(0)
+        })
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    tx.execute("DELETE FROM charged WHERE space_id=?", [id])?;
     tx.execute(
-        "INSERT INTO creators VALUES(?,1) ON CONFLICT(owner) DO UPDATE SET spaces=spaces+1",
+        "UPDATE creators SET spaces=spaces-1 WHERE owner=? AND spaces>0",
         [owner],
     )?;
-    Ok(())
+    tx.execute("DELETE FROM creators WHERE spaces<=0 AND owner=?", [owner])?;
+    Ok(true)
 }
 
 /// Only catalog-less deployments need discovery. Schema and initial work

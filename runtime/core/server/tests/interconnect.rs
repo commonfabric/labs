@@ -51,7 +51,8 @@ use commonfabric_core_server::{
     http::serve_directory,
     interconnect::{
         self, GateRefusal, GateTable, HostMsg, Interconnect, InterconnectGate, MAX_FRAME_BYTES,
-        MAX_HOST_FRAME, SessionBinding, SpaceControl, StreamOpenHeader, WireError, WritePermit,
+        MAX_HOST_FRAME, SessionBinding, SpaceControl, StreamOpenHeader, WireError, WriteGuard,
+        WritePermit,
     },
     lifecycle::{SessionConfig, Sessions, chain::verify_routed_open, open_bytes},
     protocol::*,
@@ -111,7 +112,7 @@ impl Ca {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, name);
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
         let cert = params.self_signed(&key).unwrap().der().clone();
         Self {
             cert,
@@ -127,8 +128,23 @@ impl Ca {
 
     fn issue(&self, name: &str, usage: rcgen::ExtendedKeyUsagePurpose) -> Identity {
         let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
         params.extended_key_usages = vec![usage];
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        (vec![cert.der().clone()], key.into())
+    }
+
+    fn issue_p256(&self, name: &str, usage: rcgen::ExtendedKeyUsagePurpose) -> Identity {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.extended_key_usages = vec![usage];
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = params.signed_by(&key, &self.issuer).unwrap();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
         (vec![cert.der().clone()], key.into())
@@ -136,6 +152,18 @@ impl Ca {
 
     fn router(&self) -> Identity {
         self.issue("router.test", rcgen::ExtendedKeyUsagePurpose::ClientAuth)
+    }
+}
+
+struct FailingGuard {
+    inner: Option<WritePermit>,
+    refusal: GateRefusal,
+}
+
+impl WriteGuard for FailingGuard {
+    fn finish(mut self: Box<Self>) -> Result<(), GateRefusal> {
+        drop(self.inner.take());
+        Err(self.refusal)
     }
 }
 
@@ -152,6 +180,9 @@ struct Gate {
     /// only their requests' admissions see it.
     muted: AtomicBool,
     silent: watch::Sender<()>,
+    /// When set, every newly admitted permit's [`WriteGuard::finish`] returns
+    /// this refusal.
+    fail_finish: std::sync::Mutex<Option<GateRefusal>>,
 }
 
 impl std::ops::Deref for Gate {
@@ -166,7 +197,17 @@ impl Gate {
         &self,
         admission: Result<WritePermit, GateRefusal>,
     ) -> Result<WritePermit, GateRefusal> {
-        admission.inspect(|_| self.admitted.send_modify(|n| *n += 1))
+        let refusal = *self.fail_finish.lock().unwrap();
+        admission.map(|permit| {
+            self.admitted.send_modify(|n| *n += 1);
+            match refusal {
+                Some(refusal) => WritePermit::with_guard(FailingGuard {
+                    inner: Some(permit),
+                    refusal,
+                }),
+                None => permit,
+            }
+        })
     }
 }
 
@@ -226,6 +267,14 @@ impl Host {
 
     /// Serves the directory under `dir`, which another host may have left.
     async fn serve(dir: tempfile::TempDir) -> Self {
+        Self::serve_with(dir, false, 4).await
+    }
+
+    async fn serve_with(
+        dir: tempfile::TempDir,
+        require_session_binding: bool,
+        creator_limit: usize,
+    ) -> Self {
         let public = dir.path().join("public");
         fs::create_dir_all(&public).unwrap();
         let (hosts, routers) = (Ca::new("hosts"), Ca::new("routers"));
@@ -244,7 +293,8 @@ impl Host {
             config,
             gate.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .require_session_binding(require_session_binding);
         let addr = endpoint.local_addr().unwrap();
         let spaces = endpoint.spaces();
         let auth = Auth::new(key(99), SessionConfig::default())
@@ -255,7 +305,7 @@ impl Host {
         let http = listener.local_addr().unwrap();
         let (stop, done) = oneshot::channel();
         let policy = CreationPolicy {
-            creators: [(did(&id(1)), 4)].into(),
+            creators: [(did(&id(1)), creator_limit)].into(),
             max_file_bytes: 16,
             max_pending_file_bytes: 64,
             upload_lifetime_ms: 60_000,
@@ -1109,6 +1159,9 @@ async fn a_sealed_space_drains_once_its_admitted_writes_have_committed() {
         writes.push(signed(&mut setup, target, n, grant(n + 10)).await);
     }
     let refused = writes.pop().unwrap();
+    timeout(socket::LIMIT, host.gate.drained(space.as_str()))
+        .await
+        .unwrap();
     assert_eq!(host.gate.in_flight(space.as_str()), 0);
 
     // Another connection holds the database's write lock, so the admitted
@@ -1198,6 +1251,10 @@ async fn a_sealed_space_drains_once_its_admitted_writes_have_committed() {
         settled(&mut route, target, &refused).await,
         SettledState::NotRecorded { .. }
     ));
+    next.gate.seal(space.as_str());
+    timeout(socket::LIMIT, next.gate.drained(space.as_str()))
+        .await
+        .unwrap();
     assert_eq!(next.gate.in_flight(space.as_str()), 0);
     next.stop().await;
     host.stop().await;
@@ -2328,4 +2385,209 @@ async fn framing_refuses_oversized_and_truncated_frames() {
             .unwrap(),
         Some(b"abc".to_vec())
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_write_guard_finish_never_acknowledges_committed() {
+    let host = Host::start().await;
+    let sp = space(10);
+    host.gate.open(sp.as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut setup = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut setup, 10).await);
+    let write_routed = signed(&mut setup, target, 1, grant(3)).await;
+    let write_local = signed(&mut setup, target, 2, grant(4)).await;
+    timeout(socket::LIMIT, host.gate.drained(sp.as_str()))
+        .await
+        .unwrap();
+
+    // Arm the gate so every WriteGuard::finish() returns GateClosed (e.g.
+    // host lease expired while the commit was in flight).
+    let refusal = GateRefusal::GateClosed { current: Some(1) };
+    *host.gate.fail_finish.lock().unwrap() = Some(refusal);
+
+    // 1. Over a routed stream: server must NOT send Committed; it must end the
+    // stream with HostMsg::Refused(refusal).
+    let mut routed = Route::open(&connection, 1, 10, 1).await;
+    routed
+        .send(ClientMessage::Event(write_routed.clone()).encode().unwrap())
+        .await;
+    assert_eq!(routed.next().await, Some(HostMsg::Refused(refusal)));
+
+    // 2. Over a direct /ws session: server must NOT send Committed; it must
+    // answer Outcome::Busy.
+    let (mut local, _) =
+        socket::open_kind(format!("ws://{}/ws", host.http), 1, ClientKind::Row).await;
+    let frame = invoke(&mut local, &write_local).await;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
+        "expected Busy when WriteGuard::finish fails, got: {frame:?}"
+    );
+    drop(local);
+
+    // 3. Space creation over direct /ws when finish() fails: must NOT send
+    // CreateResult::Created; must answer CreateResult::Busy.
+    let sp2 = space(11);
+    host.gate.open(sp2.as_str(), 1);
+    let (mut local, _) =
+        socket::open_kind(format!("ws://{}/ws", host.http), 1, ClientKind::Row).await;
+    let mut genesis = commonfabric_core_abi::space::Genesis {
+        space_id: id(11),
+        first_owner: id(1),
+        created_at_ms: now(),
+        root: None,
+        signature: vec![],
+    };
+    genesis.signature = key(11).try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+    let req = commonfabric_core_abi::space::Create {
+        request_id: 99,
+        genesis,
+    }
+    .encode()
+    .unwrap();
+    local.send(Message::Binary(req.into())).await.unwrap();
+    let reply = match timeout(socket::LIMIT, local.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        Message::Binary(bytes) => commonfabric_core_abi::space::Created::decode(&bytes).unwrap(),
+        other => panic!("unexpected ws message: {other:?}"),
+    };
+    assert!(
+        matches!(
+            reply.result,
+            commonfabric_core_abi::space::CreateResult::Busy { .. }
+        ),
+        "expected CreateResult::Busy when WriteGuard::finish fails, got: {:?}",
+        reply.result
+    );
+    drop(local);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicted_spaces_credit_per_creator_quota_over_host_lifetime() {
+    // Limit creator 1 to 2 live spaces at a time, then create 4 over the
+    // host's lifetime as spaces are evicted/moved off.
+    let host = Host::serve_with(tempfile::tempdir().unwrap(), false, 2).await;
+    host.serving().await;
+    host.spaces.attached().await;
+    let (_endpoint, connection) = host.router().await;
+
+    for n in [10u8, 11, 12, 13] {
+        host.gate.open(space(n).as_str(), 1);
+    }
+    // Create spaces 10 and 11 (reaches limit 2).
+    let mut r10 = Route::open(&connection, 1, 10, 1).await;
+    let _ = created(&mut r10, 10).await;
+    let mut r11 = Route::open(&connection, 1, 11, 1).await;
+    let _ = created(&mut r11, 11).await;
+
+    // While 10 and 11 are still hosted, creating 12 is refused.
+    let mut r12 = Route::open(&connection, 1, 12, 1).await;
+    let mut g12 = commonfabric_core_abi::space::Genesis {
+        space_id: id(12),
+        first_owner: id(1),
+        created_at_ms: now(),
+        root: None,
+        signature: vec![],
+    };
+    g12.signature = key(12).try_sign(&g12.signing_bytes()).unwrap().to_vec();
+    let req12 = commonfabric_core_abi::space::Create {
+        request_id: 1,
+        genesis: g12,
+    }
+    .encode()
+    .unwrap();
+    let reply = commonfabric_core_abi::space::Created::decode(&r12.exchange(req12).await).unwrap();
+    assert!(matches!(
+        reply.result,
+        commonfabric_core_abi::space::CreateResult::Refused
+    ));
+    drop(r10);
+    drop(r11);
+    drop(r12);
+
+    // Evict spaces 10 and 11 (simulating moving them off this host).
+    for n in [10u8, 11] {
+        host.gate.seal(space(n).as_str());
+        host.spaces.evict_space(space(n).as_str()).await.unwrap();
+    }
+
+    // Now the host can create spaces 12 and 13 (> limit 2 over its lifetime).
+    let mut r12 = Route::open(&connection, 1, 12, 1).await;
+    let _ = created(&mut r12, 12).await;
+    let mut r13 = Route::open(&connection, 1, 13, 1).await;
+    let _ = created(&mut r13, 13).await;
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn require_session_binding_refuses_unsigned_and_records_router_cn() {
+    let host = Host::serve_with(tempfile::tempdir().unwrap(), true, 4).await;
+    let sp = space(10);
+    host.gate.open(sp.as_str(), 1);
+
+    // Connect with a named router CN so we can verify identity recording.
+    let router_cert = host.routers.issue(
+        "router-east-1.cf",
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+    );
+    let client = host.client(vec![kx_group::SECP384R1MLKEM1024], Some(router_cert));
+    let (_endpoint, connection) = host.connect(client).await;
+    let connection = connection.unwrap();
+
+    // Unsigned routed stream (binding: None) is refused with stream reset REFUSED.
+    let mut unsigned = Route::open(&connection, 1, 10, 1).await;
+    let err = timeout(
+        socket::LIMIT,
+        interconnect::read_frame(&mut unsigned.recv, MAX_HOST_FRAME),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
+    assert!(host.sessions.routed_identities().is_empty());
+
+    // Bound routed stream (binding: Some(...)) is admitted and records router CN.
+    let header = StreamOpenHeader {
+        session_id: [2; 16],
+        principal: PrincipalId(id(1)),
+        space: sp,
+        target_epoch: 1,
+        binding: Some(SessionBinding {
+            slot: 1,
+            anchor: [7; 32],
+            render_validity_ms: 60_000,
+            public_key: Box::new(*key(1).public_key()),
+        }),
+        extensions: BTreeMap::new(),
+    };
+    let (mut send, recv) = connection.open_bi().await.unwrap();
+    send.write_all(&header.encode()).await.unwrap();
+    let mut bound = Route { send, recv };
+    let _ = created(&mut bound, 10).await;
+    assert_eq!(
+        host.sessions.routed_identities(),
+        vec!["router-east-1.cf".to_owned()]
+    );
+    drop(bound);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p256_router_certificate_is_refused_by_cnsa_verifier() {
+    let host = Host::start().await;
+    let p256_router = host.routers.issue_p256(
+        "weak-router.test",
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+    );
+    let client = host.client(vec![kx_group::SECP384R1MLKEM1024], Some(p256_router));
+    // Server's CertificateRequest advertises only CNSA 2.0 Level 5 signature
+    // schemes (ECDSA_NISTP384_SHA384 / ML_DSA_87), so a P-256 client cannot
+    // present a matching certificate and is refused with CERTIFICATE_REQUIRED.
+    refused_handshake(&host, client, CERTIFICATE_REQUIRED).await;
+    host.stop().await;
 }

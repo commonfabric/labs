@@ -381,15 +381,47 @@ pub async fn read_frame(
     Ok(Some(payload))
 }
 
+/// A gate guard backing a [`WritePermit`].
+///
+/// The default [`finish`](Self::finish) succeeds and drops the guard. A host
+/// gate that must re-verify lease validity after a write is durable (and
+/// before acknowledging the write to a client) implements `finish` to return
+/// a [`GateRefusal`] instead.
+pub trait WriteGuard: Send {
+    fn finish(self: Box<Self>) -> Result<(), GateRefusal> {
+        Ok(())
+    }
+}
+
+struct DropGuard<T: Send + 'static>(T);
+
+impl<T: Send + 'static> WriteGuard for DropGuard<T> {}
+
 /// A gate's admission of one write, held until the write has committed,
 /// failed or been abandoned. Holds whatever guard the gate counts by, and
-/// drops it with itself.
+/// drops it with itself unless finalized with [`finish`](Self::finish).
 #[must_use = "dropping a permit tells the gate that its write has settled"]
-pub struct WritePermit(#[expect(dead_code, reason = "held for its drop")] Box<dyn Send>);
+pub struct WritePermit(Option<Box<dyn WriteGuard>>);
 
 impl WritePermit {
+    /// Wraps a drop-only guard whose [`finish`](Self::finish) always succeeds.
     pub fn new(guard: impl Send + 'static) -> Self {
-        Self(Box::new(guard))
+        Self(Some(Box::new(DropGuard(guard))))
+    }
+
+    /// Wraps a [`WriteGuard`] whose [`finish`](WriteGuard::finish) reports
+    /// whether the committed write may be acknowledged.
+    pub fn with_guard(guard: impl WriteGuard + 'static) -> Self {
+        Self(Some(Box::new(guard)))
+    }
+
+    /// Consumes the permit and asks its gate guard whether the write may be
+    /// acknowledged.
+    pub fn finish(mut self) -> Result<(), GateRefusal> {
+        match self.0.take() {
+            Some(guard) => guard.finish(),
+            None => Ok(()),
+        }
     }
 }
 
@@ -583,9 +615,62 @@ impl InterconnectGate for GateTable {
     }
 }
 
+/// CNSA 2.0 Level 5 certificate and handshake signature verification
+/// algorithms (`ECDSA_P384_SHA384` and `ML_DSA_87` only).
+fn cnsa_signature_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
+    use rustls::{
+        SignatureScheme,
+        crypto::aws_lc_rs,
+        pki_types::{SignatureVerificationAlgorithm, alg_id},
+    };
+    static ALGS: std::sync::OnceLock<rustls::crypto::WebPkiSupportedAlgorithms> =
+        std::sync::OnceLock::new();
+    *ALGS.get_or_init(|| {
+        let defaults = aws_lc_rs::default_provider().signature_verification_algorithms;
+        let allowed = |alg: &&dyn SignatureVerificationAlgorithm| {
+            let pk = alg.public_key_alg_id();
+            let sig = alg.signature_alg_id();
+            (pk == alg_id::ECDSA_P384 && sig == alg_id::ECDSA_SHA384)
+                || (pk == alg_id::ML_DSA_87 && sig == alg_id::ML_DSA_87)
+        };
+        let all: &'static [&'static dyn SignatureVerificationAlgorithm] = Box::leak(
+            defaults
+                .all
+                .iter()
+                .copied()
+                .filter(allowed)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let mapping: &'static [(
+            SignatureScheme,
+            &'static [&'static dyn SignatureVerificationAlgorithm],
+        )] = Box::leak(
+            defaults
+                .mapping
+                .iter()
+                .filter_map(|&(scheme, algs)| {
+                    if !matches!(
+                        scheme,
+                        SignatureScheme::ECDSA_NISTP384_SHA384 | SignatureScheme::ML_DSA_87
+                    ) {
+                        return None;
+                    }
+                    let kept: Vec<&'static dyn SignatureVerificationAlgorithm> =
+                        algs.iter().copied().filter(allowed).collect();
+                    (!kept.is_empty()).then(|| (scheme, &*Box::leak(kept.into_boxed_slice())))
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        rustls::crypto::WebPkiSupportedAlgorithms { all, mapping }
+    })
+}
+
 /// aws-lc-rs restricted to CNSA 2.0 Level 5: key exchange
-/// `SECP384R1MLKEM1024` or `MLKEM1024` only, and `TLS13_AES_256_GCM_SHA384`
-/// first.
+/// `SECP384R1MLKEM1024` or `MLKEM1024` only, `TLS13_AES_256_GCM_SHA384`
+/// first, and certificate signature verification restricted to
+/// `ECDSA_P384_SHA384` and `ML_DSA_87`.
 ///
 /// `TLS13_AES_128_GCM_SHA256` stays in the list, second, only because
 /// QUIC protects its Initial packets with it (RFC 9001 section 5.2, under
@@ -605,6 +690,7 @@ pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
             aws_lc_rs::kx_group::SECP384R1MLKEM1024,
             aws_lc_rs::kx_group::MLKEM1024,
         ],
+        signature_verification_algorithms: cnsa_signature_algorithms(),
         ..aws_lc_rs::default_provider()
     })
 }
@@ -682,6 +768,7 @@ pub struct Interconnect {
     pub(crate) endpoint: quinn::Endpoint,
     pub(crate) gate: Arc<dyn InterconnectGate>,
     pub(crate) spaces: SpaceControl,
+    pub(crate) require_session_binding: bool,
 }
 
 impl Interconnect {
@@ -695,7 +782,16 @@ impl Interconnect {
             endpoint: quinn::Endpoint::server(config, address)?,
             gate,
             spaces: SpaceControl::default(),
+            require_session_binding: false,
         })
+    }
+
+    /// Requires every routed stream header to carry a client
+    /// [`SessionBinding`], refusing unsigned routed streams when `required`
+    /// is `true`.
+    pub fn require_session_binding(mut self, required: bool) -> Self {
+        self.require_session_binding = required;
+        self
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -706,6 +802,100 @@ impl Interconnect {
     pub fn spaces(&self) -> SpaceControl {
         self.spaces.clone()
     }
+}
+
+/// Extracts an audit identity for a connecting router from its verified
+/// peer certificate chain: its leaf Subject Common Name (CN) when present,
+/// otherwise a `sha256:` fingerprint of the leaf certificate DER.
+pub(crate) fn router_identity(connection: &quinn::Connection) -> Option<String> {
+    let certs = connection
+        .peer_identity()?
+        .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+        .ok()?;
+    let leaf = certs.first()?;
+    Some(cert_common_name(leaf.as_ref()).unwrap_or_else(|| {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(leaf.as_ref());
+        format!("sha256:{}", crate::auth::hex(&digest[..8]))
+    }))
+}
+
+/// Extracts the Subject Common Name (`2.5.4.3`) from a DER-encoded X.509
+/// certificate, if present and valid UTF-8.
+pub(crate) fn cert_common_name(der: &[u8]) -> Option<String> {
+    fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let (&tag, rest) = input.split_first()?;
+        let (&first, mut rest) = rest.split_first()?;
+        let len = if first & 0x80 == 0 {
+            usize::from(first)
+        } else {
+            let count = usize::from(first & 0x7f);
+            if count == 0 || count > 4 || rest.len() < count {
+                return None;
+            }
+            let mut len = 0usize;
+            for &byte in &rest[..count] {
+                len = (len << 8) | usize::from(byte);
+            }
+            rest = &rest[count..];
+            len
+        };
+        if rest.len() < len {
+            return None;
+        }
+        let (value, tail) = rest.split_at(len);
+        Some((tag, value, tail))
+    }
+
+    const SEQ: u8 = 0x30;
+    const SET: u8 = 0x31;
+    const OID: u8 = 0x06;
+    const CN_OID: &[u8] = &[0x55, 0x04, 0x03]; // 2.5.4.3
+
+    let (tag, cert, _) = read_tlv(der)?;
+    if tag != SEQ {
+        return None;
+    }
+    let (tag, mut tbs, _) = read_tlv(cert)?;
+    if tag != SEQ {
+        return None;
+    }
+    // Optional [0] EXPLICIT version
+    if tbs.first() == Some(&0xa0) {
+        let (_, _, rest) = read_tlv(tbs)?;
+        tbs = rest;
+    }
+    // Skip serialNumber, signature, issuer, validity
+    for _ in 0..4 {
+        let (_, _, rest) = read_tlv(tbs)?;
+        tbs = rest;
+    }
+    let (tag, mut subject, _) = read_tlv(tbs)?;
+    if tag != SEQ {
+        return None;
+    }
+    while !subject.is_empty() {
+        let (tag, mut rdn, rest) = read_tlv(subject)?;
+        subject = rest;
+        if tag != SET {
+            continue;
+        }
+        while !rdn.is_empty() {
+            let (tag, atv, rest) = read_tlv(rdn)?;
+            rdn = rest;
+            if tag != SEQ {
+                continue;
+            }
+            let (oid_tag, oid_val, after_oid) = read_tlv(atv)?;
+            if oid_tag == OID && oid_val == CN_OID {
+                let (val_tag, val, _) = read_tlv(after_oid)?;
+                if matches!(val_tag, 0x0c | 0x13 | 0x14 | 0x16) {
+                    return std::str::from_utf8(val).ok().map(ToOwned::to_owned);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Acts on the spaces of the server that accepts an [`Interconnect`], from

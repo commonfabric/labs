@@ -330,3 +330,80 @@ fn digit(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+/// Process-local pseudonym for a space identifier in diagnostic stderr logs,
+/// so raw space DIDs and 32-byte digests never leak to host logs.
+pub(crate) fn redacted_space(id: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let salt = SALT.get_or_init(|| {
+        let mut bytes = [0u8; 32];
+        let _ = getrandom::fill(&mut bytes);
+        bytes
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(b"cf-log-space-v1:");
+    hasher.update(salt);
+    hasher.update(id);
+    let digest = hasher.finalize();
+    format!("space#{}", hex(&digest[..6]))
+}
+
+/// Redacts any raw `did:` or percent-encoded `did%3A` identifiers in free-form
+/// error text before writing to stderr.
+pub(crate) fn scrub_log_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = text[i..].starts_with("did:")
+            || text[i..]
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("did%3a"));
+        if matched {
+            out.push_str("<redacted-did>");
+            i += 4;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(bytes[i], b':' | b'-' | b'_' | b'.' | b'%'))
+            {
+                i += 1;
+            }
+        } else {
+            let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod log_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn redacted_space_never_exposes_raw_did_or_hex() {
+        let id = [0x42u8; 32];
+        let raw_did = did(&id);
+        let raw_hex = hex(&id);
+        let tag = redacted_space(&id);
+        assert!(tag.starts_with("space#"));
+        assert_eq!(tag.len(), "space#".len() + 12);
+        assert!(!tag.contains(&raw_did));
+        assert!(!tag.contains(&raw_hex));
+        assert_eq!(tag, redacted_space(&id));
+        assert_ne!(tag, redacted_space(&[0x43u8; 32]));
+    }
+
+    #[test]
+    fn scrub_log_text_redacts_plain_and_encoded_dids() {
+        let raw = did(&[0x7au8; 32]);
+        let line = format!("failed on {raw} and url=did%3Akey%3Az6MkTest123/path");
+        let scrubbed = scrub_log_text(&line);
+        assert!(!scrubbed.contains(&raw), "{scrubbed}");
+        assert!(!scrubbed.contains("did:key"), "{scrubbed}");
+        assert!(!scrubbed.contains("did%3Akey"), "{scrubbed}");
+        assert!(scrubbed.contains("<redacted-did>"), "{scrubbed}");
+    }
+}

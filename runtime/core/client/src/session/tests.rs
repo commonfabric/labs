@@ -1278,9 +1278,10 @@ async fn waiting_stops_before_it_would_overrun_the_budget() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
     let seen = notices(&mut client);
-    // Two 40 ms waits fit in 100 ms; a third would end at 120 ms.
+    // Exponential backoff: 40 ms + 80 ms = 120 ms fit in 160 ms; a third wait
+    // (160 ms) would end at ~280 ms and exceed the budget.
     client.set_busy_retry(Some(crate::BusyRetry {
-        max_wait: Duration::from_millis(100),
+        max_wait: Duration::from_millis(160),
         min_delay: Duration::from_millis(10),
         jitter_pct: 0,
         ..Default::default()
@@ -1298,10 +1299,12 @@ async fn waiting_stops_before_it_would_overrun_the_budget() -> Result<()> {
     let error = result.unwrap_err();
     assert!(error.is_busy(), "{error:?}");
     assert_eq!(error.retry_after_ms(), Some(40));
-    assert!(started.elapsed() >= Duration::from_millis(80));
+    assert!(started.elapsed() >= Duration::from_millis(120));
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    assert!(seen.iter().map(|n| n.wait).sum::<Duration>() <= Duration::from_millis(100));
+    assert_eq!(seen[0].wait, Duration::from_millis(40));
+    assert_eq!(seen[1].wait, Duration::from_millis(80));
+    assert!(seen.iter().map(|n| n.wait).sum::<Duration>() <= Duration::from_millis(160));
     Ok(())
 }
 

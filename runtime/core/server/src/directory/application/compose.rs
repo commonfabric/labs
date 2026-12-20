@@ -3,10 +3,8 @@
 
 use super::*;
 use crate::{
-    directory::create::Unavailable,
     exec_core::composition::{Declaration, Frame},
     http::PlanAssets,
-    interconnect::GateRefusal,
 };
 use commonfabric_core_exec::{Reference, Value};
 
@@ -407,11 +405,10 @@ impl Live {
             Some(turn) => turn,
             None => match directory.available(space) {
                 Ok(turn) => turn,
-                // A space this host has no view of is absent here, as a
-                // space of another server is.
-                Err(Unavailable::Refused(GateRefusal::GateClosed { current: None })) => {
-                    return None;
-                }
+                // Any refusal from an installed gate (including a space this
+                // host has no view of because it is hosted elsewhere or
+                // unmounted) marks the source unavailable/busy rather than
+                // silently reading it as absent and committing wrong state.
                 Err(_) => {
                     worker.busy_sources.borrow_mut().insert(space);
                     return None;

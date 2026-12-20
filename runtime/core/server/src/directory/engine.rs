@@ -383,11 +383,10 @@ impl LinkReads {
             Some(turn) => turn,
             None => match directory.available(space) {
                 Ok(turn) => turn,
-                // A space this host has no view of is absent here, as a
-                // space of another server is.
-                Err(super::create::Unavailable::Refused(
-                    crate::interconnect::GateRefusal::GateClosed { current: None },
-                )) => return None,
+                // Any refusal from an installed gate (including a space this
+                // host has no view of because it is hosted elsewhere or
+                // unmounted) marks the source busy/unavailable rather than
+                // silently reading it as absent and committing wrong state.
                 Err(_) => {
                     self.busy.insert(space);
                     return None;
@@ -439,6 +438,39 @@ async fn a_busy_external_destination_is_observed_on_retry() -> HostResult<()> {
         &retry.observed[&space],
         &host.heads.get(space).unwrap()
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_non_local_linked_space_in_a_gated_directory_is_busy_not_absent() -> HostResult<()> {
+    use crate::interconnect::GateTable;
+    use commonfabric_core_identity::SigningKey;
+    let root = tempfile::tempdir()?;
+    let gate = Arc::new(GateTable::default());
+    let directory = super::Directory::gated(
+        root.path(),
+        CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        },
+        Some(gate.clone()),
+    )?;
+    let remote = SigningKey::from_seed(&[19; 32]).did().digest();
+    // Do NOT open `remote` in `gate`: the gate answers `GateClosed { current: None }`,
+    // simulating a linked space hosted on another node or not mounted here.
+    let mut reads = LinkReads::default();
+    assert!(reads.target(&directory.shared, remote).is_none());
+    assert!(
+        reads.busy.contains(&remote),
+        "non-local gated space must be recorded as busy/unavailable, not silently absent"
+    );
+    // `load_home` must likewise refuse instead of poisoning `homes` as unregistered.
+    let err = directory.shared.load_home(remote).unwrap_err();
+    assert!(
+        err.is::<crate::interconnect::GateRefusal>(),
+        "expected GateRefusal from load_home for non-local space, got: {err}"
+    );
+    assert!(directory.shared.homes.get(remote).is_none());
     Ok(())
 }
 
@@ -822,6 +854,8 @@ impl Live {
         message: ClientMessage,
         once: bool,
         policy: &CreationPolicy,
+        permit: &mut Option<crate::interconnect::WritePermit>,
+        refused: &mut Option<crate::interconnect::GateRefusal>,
     ) -> HostResult<Self> {
         let id = self.core.space_id();
         let root = self.reader.borrow_mut().read(|s| s.root_instance())?;
@@ -1028,6 +1062,12 @@ impl Live {
             self.core = resume(store)?;
         }
         if writing {
+            if let Some(permit) = permit.take()
+                && let Err(r) = permit.finish()
+            {
+                *refused = Some(r);
+                return Ok(self);
+            }
             let mut frames = BrowserFrames::new();
             let mut replies = Vec::new();
             let mut pending = std::mem::take(engine.paused().directory_frames());

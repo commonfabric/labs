@@ -1289,10 +1289,19 @@ async fn accepted_streams_disable_nagle() {
     assert!(stream.nodelay().unwrap());
 }
 
+/// Bound on reading a routed stream's opening header so an authenticated
+/// router cannot park tasks indefinitely on silent streams.
+const ROUTED_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Accepts routers on the interconnect until shutdown, which closes every
 /// connection and so ends their streams.
 async fn accept_routers(state: Arc<HttpState>, interconnect: crate::interconnect::Interconnect) {
-    let crate::interconnect::Interconnect { endpoint, gate, .. } = interconnect;
+    let crate::interconnect::Interconnect {
+        endpoint,
+        gate,
+        require_session_binding,
+        ..
+    } = interconnect;
     loop {
         let incoming = tokio::select! {
             _ = state.stopping.cancelled() => break,
@@ -1301,7 +1310,12 @@ async fn accept_routers(state: Arc<HttpState>, interconnect: crate::interconnect
                 None => break,
             },
         };
-        let connection = router_connection(state.clone(), gate.clone(), incoming);
+        let connection = router_connection(
+            state.clone(),
+            gate.clone(),
+            require_session_binding,
+            incoming,
+        );
         state.connections.spawn(connection);
     }
     endpoint.close(quinn::VarInt::from_u32(0), b"shutdown");
@@ -1311,18 +1325,38 @@ async fn accept_routers(state: Arc<HttpState>, interconnect: crate::interconnect
 async fn router_connection(
     state: Arc<HttpState>,
     gate: Arc<dyn crate::interconnect::InterconnectGate>,
+    require_session_binding: bool,
     incoming: quinn::Incoming,
 ) {
     let Ok(connection) = incoming.await else {
         return;
     };
-    while let Ok((send, mut recv)) = connection.accept_bi().await {
-        let (state, gate) = (state.clone(), gate.clone());
+    let router_id = crate::interconnect::router_identity(&connection);
+    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+        let (state, gate, router_id) = (state.clone(), gate.clone(), router_id.clone());
         state.clone().connections.spawn(async move {
-            match crate::interconnect::StreamOpenHeader::read(&mut recv).await {
-                Ok(header) => socket::routed(state, gate, header, send, recv).await,
-                Err(_) => {
-                    let _ = recv.stop(quinn::VarInt::from_u32(crate::interconnect::REFUSED));
+            let header = tokio::time::timeout(
+                ROUTED_HEADER_TIMEOUT,
+                crate::interconnect::StreamOpenHeader::read(&mut recv),
+            )
+            .await;
+            match header {
+                Ok(Ok(header)) => {
+                    socket::routed(
+                        state,
+                        gate,
+                        require_session_binding,
+                        router_id,
+                        header,
+                        send,
+                        recv,
+                    )
+                    .await
+                }
+                Ok(Err(_)) | Err(_) => {
+                    let refused = quinn::VarInt::from_u32(crate::interconnect::REFUSED);
+                    let _ = send.reset(refused);
+                    let _ = recv.stop(refused);
                 }
             }
         });

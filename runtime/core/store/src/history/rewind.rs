@@ -103,6 +103,6 @@ pub fn rewind_to_timestamp_ms(
     report.removed = restored.removed;
     report.expired = restored.expired;
     overlay.commit_decision = log::EventOutcome::Accepted(encode(&report)?);
-    commit(store, input, b"history/rewind", target, overlay, None)?;
+    commit(store, input, super::REWIND_TARGET, target, overlay, None)?;
     Ok(report)
 }

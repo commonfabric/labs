@@ -963,8 +963,15 @@ impl super::Directory {
     }
 
     pub(crate) fn reserved_target(&self, id: [u8; 32], instance: [u8; 32], plan: [u8; 32]) -> bool {
-        plan == self.reserved_plan()
-            && matches!(super::create::read_registration(&self.shared.space_root(id),id),
-            Ok(super::create::Registration::Active{instance:registered,..}) if registered==instance)
+        if plan != self.reserved_plan() {
+            return false;
+        }
+        let Ok(_permit) = self.shared.admit_local(id) else {
+            return false;
+        };
+        matches!(
+            super::create::read_registration(&self.shared.space_root(id), id),
+            Ok(super::create::Registration::Active{instance:registered,..}) if registered==instance
+        )
     }
 }

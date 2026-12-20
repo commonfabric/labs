@@ -103,6 +103,7 @@ pub(crate) struct Peer {
     creation_reviews: Mutex<Vec<commonfabric_core_store::space::ReviewNonce>>,
     pub(super) id: SpaceId,
     pub engine: bool,
+    routed: std::sync::OnceLock<()>,
     pub(super) authority: commonfabric_core_address::Authority,
     pub limits: Limits,
     pub session: Session,
@@ -183,6 +184,7 @@ impl Peer {
                 id: identity.0,
                 authority: identity.1,
                 engine,
+                routed: std::sync::OnceLock::new(),
                 limits,
                 columns: Default::default(),
                 reviews: Mutex::default(),
@@ -322,6 +324,30 @@ impl Peer {
         self.refuse_with(request, Refusal::NotFound);
     }
 
+    pub(crate) fn mark_routed(&self) {
+        let _ = self.routed.set(());
+    }
+
+    pub(super) fn is_routed(&self) -> bool {
+        self.routed.get().is_some()
+    }
+
+    /// Answers a post-commit gate refusal without acknowledging `Committed`:
+    /// a routed stream ends with the refusal, while a direct session receives
+    /// a retryable `Busy` reply.
+    pub(super) fn refuse_permit(
+        &self,
+        request: &Request,
+        refusal: crate::interconnect::GateRefusal,
+    ) -> HostResult<()> {
+        if self.is_routed() {
+            Err(refusal.into())
+        } else {
+            self.defer(request);
+            Ok(())
+        }
+    }
+
     /// Answers a request the gate refused, which ran nothing: its sender may
     /// retry it here or find the space's other host. An outcome query learns
     /// nothing about the event, rather than that the event is absent.
@@ -356,6 +382,19 @@ impl Peer {
                 }
                 .encode()
                 .expect("bounded busy creation"),
+            ),
+            Request::Source(commonfabric_core_abi::source::SourceMessage::SavePattern {
+                request_id,
+                ..
+            }) => self.send(
+                commonfabric_core_abi::source::SourceMessage::SavePatternResult {
+                    seq: 1,
+                    request_id: *request_id,
+                    result: commonfabric_core_abi::source::SaveResult::Busy { retry_after_ms },
+                    outcome: None,
+                }
+                .encode()
+                .expect("bounded busy save"),
             ),
             Request::Outcome(OutcomeQuery { request_id, .. }) => self.send(
                 ServerMessage::Refusal(crate::protocol::RefusalMessage {
@@ -997,6 +1036,13 @@ impl Pending {
     }
 }
 
+fn finish_permit(permit: &mut Option<WritePermit>) -> Result<(), crate::interconnect::GateRefusal> {
+    match permit.take() {
+        Some(permit) => permit.finish(),
+        None => Ok(()),
+    }
+}
+
 impl Shared {
     /// A single task drains each FIFO. Dropping a socket's receiver cannot
     /// abandon a request already admitted on another socket.
@@ -1100,6 +1146,7 @@ impl Shared {
         // and delivery of its effects can go on past it.
         turn.permit = batch[0].permit.take();
         let mut committed = 0;
+        let mut verdicts = Vec::new();
         if batch.len() > 1
             && batch.iter().all(|w| !w.admission.deferred)
             && turn.slot.live.is_some()
@@ -1110,52 +1157,94 @@ impl Shared {
                 .catalog
                 .rule_wakes(id, true)
                 .is_ok_and(|ids| ids.is_empty());
-            let calls = batch
+            let call_count = batch
                 .iter()
                 .take_while(|w| independent || Arc::ptr_eq(&w.peer, &batch[0].peer))
-                .map(|w| {
-                    let Request::View(ClientMessage::Event(m), _) = &w.request else {
-                        unreachable!()
-                    };
-                    (&*w.peer, m)
-                })
-                .collect::<Vec<_>>();
+                .count();
             let recorded = super::work::kind(&batch[0].request);
             let start = std::time::Instant::now();
-            let result = turn.slot.update(|live| {
-                if recorded.is_some() {
-                    live.core.store().take_work();
-                    live.reader.borrow().take_work();
-                }
-                let (mut live, replies, changed) = live.application_group(&calls, &self.policy)?;
-                committed = replies.len();
-                if committed > 0 {
-                    let replies = calls.iter().zip(replies).map(|((peer, m), kind)| {
-                        (
-                            *peer,
-                            EventOutcome {
-                                client_event_id: m.client_event_id.clone(),
-                                kind,
-                            },
-                        )
-                    });
-                    let instance = calls[0].1.instance.as_slice().try_into()?;
-                    self.publish_group(&mut live, &batch[0].peer, replies, changed, instance)?;
-                }
-                if committed > 0
-                    && let Some(kind) = recorded
-                {
-                    super::work::record(
-                        kind,
-                        start.elapsed(),
-                        live.reader.borrow().take_work(),
-                        live.core.store().take_work(),
-                    );
-                }
-                Ok(live)
-            });
+            let mut batch_permits: Vec<Option<WritePermit>> = Vec::with_capacity(call_count);
+            batch_permits.push(turn.permit.take());
+            for item in &mut batch[1..call_count] {
+                batch_permits.push(item.permit.take());
+            }
+            let result = {
+                let calls = batch[..call_count]
+                    .iter()
+                    .map(|w| {
+                        let Request::View(ClientMessage::Event(m), _) = &w.request else {
+                            unreachable!()
+                        };
+                        (&*w.peer, m)
+                    })
+                    .collect::<Vec<_>>();
+                turn.slot.update(|live| {
+                    if recorded.is_some() {
+                        live.core.store().take_work();
+                        live.reader.borrow().take_work();
+                    }
+                    let (mut live, replies, changed) =
+                        live.application_group(&calls, &self.policy)?;
+                    committed = replies.len();
+                    if committed > 0 {
+                        verdicts = batch_permits
+                            .iter_mut()
+                            .take(committed)
+                            .map(finish_permit)
+                            .collect();
+                        let ok_replies: Vec<_> = calls
+                            .iter()
+                            .zip(replies)
+                            .zip(&verdicts)
+                            .filter_map(|(((peer, m), kind), verdict)| {
+                                verdict.is_ok().then(|| {
+                                    (
+                                        *peer,
+                                        EventOutcome {
+                                            client_event_id: m.client_event_id.clone(),
+                                            kind,
+                                        },
+                                    )
+                                })
+                            })
+                            .collect();
+                        if !ok_replies.is_empty() {
+                            let instance = calls[0].1.instance.as_slice().try_into()?;
+                            self.publish_group(
+                                &mut live,
+                                &batch[0].peer,
+                                ok_replies,
+                                changed,
+                                instance,
+                            )?;
+                        }
+                    }
+                    if committed > 0
+                        && let Some(kind) = recorded
+                    {
+                        super::work::record(
+                            kind,
+                            start.elapsed(),
+                            live.reader.borrow().take_work(),
+                            live.core.store().take_work(),
+                        );
+                    }
+                    Ok(live)
+                })
+            };
+            // Return unused permits to their owners when the group fell back
+            // or committed fewer items than were offered.
+            if committed == 0 {
+                turn.permit = batch_permits[0].take();
+            }
+            for (i, permit) in batch_permits.into_iter().enumerate().skip(committed.max(1)) {
+                batch[i].permit = permit;
+            }
             if let Err(error) = result {
-                eprintln!("Directory batch failed: {error}");
+                eprintln!(
+                    "Directory batch failed: {}",
+                    crate::auth::scrub_log_text(&error.to_string())
+                );
                 return;
             }
         }
@@ -1193,8 +1282,12 @@ impl Shared {
             let _ = done.send(result);
         } else {
             turn.slot.last_activity = std::time::Instant::now();
-            for item in batch {
-                let _ = item.done.send(Ok(()));
+            for (item, verdict) in batch.into_iter().zip(verdicts) {
+                let outcome = match verdict {
+                    Ok(()) => Ok(()),
+                    Err(refusal) => item.peer.refuse_permit(&item.request, refusal),
+                };
+                let _ = item.done.send(outcome);
             }
         }
     }
@@ -1560,15 +1653,18 @@ impl Shared {
                     .unwrap()
                     .extract_if(.., |n| n.space == m.genesis.space_id)
                     .collect();
-                self.create(
-                    actor,
-                    &m.genesis,
-                    turn.ok_or("Missing reservation")?,
-                    reviews,
-                )
-                .unwrap_or(CreateResult::Busy {
-                    retry_after_ms: 1000,
-                })
+                let mut turn = turn.ok_or("Missing reservation")?;
+                let result = self
+                    .create_in_turn(actor, &m.genesis, &mut turn, reviews)
+                    .unwrap_or(CreateResult::Busy {
+                        retry_after_ms: 1000,
+                    });
+                if matches!(result, CreateResult::Created { .. })
+                    && let Err(refusal) = turn.finish_permit()
+                {
+                    return peer.refuse_permit(&request, refusal);
+                }
+                result
             };
             if let CreateResult::Created {
                 space_id,
@@ -1601,8 +1697,9 @@ impl Shared {
         }
         if let Err(error) = slot.wake(self, id) {
             eprintln!(
-                "Directory wake failed for {}: {error}",
-                crate::auth::did(&id)
+                "Directory wake failed for {}: {}",
+                crate::auth::redacted_space(&id),
+                crate::auth::scrub_log_text(&error.to_string())
             );
             return Err(error);
         }
@@ -1676,7 +1773,14 @@ impl Shared {
                         .entry(source.0)
                         .or_default()
                         .insert((id, peer.id), Arc::downgrade(peer));
-                    self.load_home(source.0)?;
+                    if let Err(error) = self.load_home(source.0) {
+                        if let Some(&refusal) =
+                            error.downcast_ref::<crate::interconnect::GateRefusal>()
+                        {
+                            return peer.refuse_permit(&request, refusal);
+                        }
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1694,8 +1798,15 @@ impl Shared {
         if write && let Some(live) = slot.live.as_mut() {
             live.application.writer = Arc::downgrade(peer);
         }
-        let result = self.serve(
-            slot, peer, request, extensions, compiled, admission, &mut write,
+        let result = self.serve_with_permit(
+            slot,
+            &mut turn.permit,
+            peer,
+            request,
+            extensions,
+            compiled,
+            admission,
+            &mut write,
         );
         if let Some(live) = slot.live.as_mut() {
             live.application.writer = Weak::new();
@@ -1735,8 +1846,13 @@ impl Shared {
             self.invalidate_from(id, Some(RuleCause::session(peer)))?;
         }
         slot.last_activity = std::time::Instant::now();
-        if slot.live.as_ref().is_some_and(|l| l.application.pending) {
-            self.deliver(turn);
+        if result.is_ok() && slot.live.as_ref().is_some_and(|l| l.application.pending) {
+            if self.gate.is_some() && turn.permit.is_none() {
+                drop(turn);
+                self.deliver_once_admitted(id);
+            } else {
+                self.deliver(turn);
+            }
         }
         result
     }
@@ -2095,28 +2211,47 @@ impl Shared {
                 predecessor.cancelled().await;
             }
             let cut = pending.first().map(|item| item.cut);
-            let status = cut.map_or(Ok(Some(true)), |cut| directory.current_cut(cut));
-            let mut failed = status.is_err();
-            let current = match status {
-                Ok(Some(current)) => current,
-                Ok(None) => {
-                    // The source was fenced while waiting for a prior wave.
-                    ranks.clear();
-                    pending.clear();
-                    false
-                }
-                Err(error) => {
-                    eprintln!("Cannot verify queued rule cut: {error}");
-                    false
+            // A space the gate refuses defers the wave rather than failing
+            // it: its rules stay queued until the gate's answer changes, and
+            // `current_cut` never opens a space's database outside the gate.
+            let mut refused = None;
+            let (mut failed, current) = match cut {
+                None => (false, true),
+                Some(cut) => {
+                    let changed = directory.gate_changed(cut.source);
+                    match directory.admit_local(cut.source) {
+                        Ok(_cut_permit) => {
+                            let status = directory.current_cut(cut);
+                            let failed = status.is_err();
+                            let current = match status {
+                                Ok(Some(current)) => current,
+                                Ok(None) => {
+                                    // The source was fenced while waiting for a prior wave.
+                                    ranks.clear();
+                                    pending.clear();
+                                    false
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "Cannot verify queued rule cut: {}",
+                                        crate::auth::scrub_log_text(&error.to_string())
+                                    );
+                                    false
+                                }
+                            };
+                            (failed, current)
+                        }
+                        Err(_) => {
+                            refused = Some(changed);
+                            (false, false)
+                        }
+                    }
                 }
             };
             let deferred = Arc::new(Mutex::new(BTreeMap::new()));
             // Ranks visit every input before its consumers. Keep the full path
             // for fence checks even after an upstream writer has finished.
             let mut ancestors = BTreeMap::<SpaceId, Arc<BTreeSet<SpaceId>>>::new();
-            // A space the gate refuses defers the wave rather than failing
-            // it: its rules stay queued until the gate's answer changes.
-            let mut refused = None;
             for group in ranks {
                 if failed || refused.is_some() {
                     break;
@@ -2719,10 +2854,28 @@ impl Shared {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn serve(
         &self,
         slot: &mut SpaceSlot,
+        peer: &Arc<Peer>,
+        request: Request,
+        extensions: Options,
+        compiled: super::source::Compilations,
+        admission: Admission,
+        write: &mut bool,
+    ) -> HostResult<()> {
+        self.serve_with_permit(
+            slot, &mut None, peer, request, extensions, compiled, admission, write,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn serve_with_permit(
+        &self,
+        slot: &mut SpaceSlot,
+        permit: &mut Option<WritePermit>,
         peer: &Arc<Peer>,
         request: Request,
         extensions: Options,
@@ -2850,6 +3003,9 @@ impl Shared {
                     commonfabric_core_ir::identity::Id::from_bytes(target),
                 )?
             {
+                if let Err(refusal) = finish_permit(permit) {
+                    return peer.refuse_permit(&request, refusal);
+                }
                 let reply = EventOutcome {
                     client_event_id: client_event_id.clone(),
                     kind: crate::protocol::Outcome::Committed {
@@ -2974,8 +3130,21 @@ impl Shared {
                 {
                     m.positions = None;
                 }
-                return slot
-                    .update(|live| live.engine_turn(peer, message, options.once, &self.policy));
+                let mut refused = None;
+                slot.update(|live| {
+                    live.engine_turn(
+                        peer,
+                        message,
+                        options.once,
+                        &self.policy,
+                        permit,
+                        &mut refused,
+                    )
+                })?;
+                if let Some(refusal) = refused {
+                    return peer.refuse_permit(&request, refusal);
+                }
+                return Ok(());
             }
         }
         // Row clients and browser mounts resolve the same viewer-dependent
@@ -3063,6 +3232,9 @@ impl Shared {
             }
             Request::Source(m) if access.is_owner() => {
                 let (reply, changed) = live.source_request(peer, m, &extensions, compiled.save)?;
+                if changed && let Err(refusal) = finish_permit(permit) {
+                    return peer.refuse_permit(&request, refusal);
+                }
                 if let Some(bytes) = reply {
                     peer.send(bytes);
                 } else {
@@ -3378,6 +3550,9 @@ impl Shared {
                             self.following.changed(id);
                         }
                     }
+                    if committed && let Err(refusal) = finish_permit(permit) {
+                        return peer.refuse_permit(&request, refusal);
+                    }
                     return live.publish(
                         peer,
                         Some(EventOutcome {
@@ -3566,6 +3741,9 @@ impl Shared {
                     live.retire_engine()?;
                 }
                 let live = slot.live.as_mut().expect("live directory entry");
+                if committed && let Err(refusal) = finish_permit(permit) {
+                    return peer.refuse_permit(&request, refusal);
+                }
                 let event = EventOutcome {
                     client_event_id: m.client_event_id.clone(),
                     kind: result,
@@ -3662,7 +3840,8 @@ impl Shared {
                     peer.refuse(&request);
                     return Ok(());
                 }
-                return slot.update(|live| {
+                let mut refused = None;
+                slot.update(|live| {
                     let effects = live.application.effects.clone();
                     let (mut live, kind, publication) = match invocation {
                         Some(target) => crate::exec_core::SpaceEngine::dispatch_invocation(
@@ -3675,12 +3854,24 @@ impl Shared {
                         )?,
                         None => live.application_event(peer, m, &self.policy, &effects, branch)?,
                     };
+                    let committed_write =
+                        matches!(&kind, Some(crate::protocol::Outcome::Committed { .. }))
+                            || matches!(
+                                &kind,
+                                Some(crate::protocol::Outcome::Receipt(r))
+                                    if matches!(r.disposition, call::Disposition::Committed { .. })
+                            );
                     let event = kind.map(|kind| EventOutcome {
                         client_event_id: m.client_event_id.clone(),
                         kind,
                     });
                     if matches!(publication, Some(Publication::Session(..))) {
                         *write = false;
+                    } else if (*write && (committed_write || publication.is_some()))
+                        && let Err(r) = finish_permit(permit)
+                    {
+                        refused = Some(r);
+                        return Ok(live);
                     }
                     let mut replies = vec![];
                     if event.is_some()
@@ -3700,7 +3891,11 @@ impl Shared {
                         )?;
                     }
                     Ok(live)
-                });
+                })?;
+                if let Some(refusal) = refused {
+                    return peer.refuse_permit(&request, refusal);
+                }
+                return Ok(());
             }
             Request::Outcome(m) => {
                 let key = Retry {
@@ -4839,6 +5034,96 @@ pub(super) mod tests {
                 "known: {known}"
             );
         }
+        Ok(())
+    }
+
+    /// On restart in the mounted layout, `recover_rules` must wait for the
+    /// gate before calling `current_cut` instead of opening unmounted space
+    /// files and poisoning `failed_effects`; and evicting or reopening a space
+    /// clears `failed_effects`.
+    #[tokio::test]
+    async fn mounted_restart_defers_rule_recovery_and_evict_clears_failed_effects() -> HostResult<()>
+    {
+        use crate::interconnect::GateTable;
+        use std::time::Duration;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let source_root = tempfile::tempdir()?;
+        let consumer_root = tempfile::tempdir()?;
+        let policy = || super::super::CreationPolicy {
+            default: Some(4),
+            ..Default::default()
+        };
+        let source = SigningKey::from_seed(&[2; 32]).did().digest();
+        let consumer = SigningKey::from_seed(&[15; 32]).did().digest();
+        let source_name = crate::auth::did(&source);
+        let consumer_name = crate::auth::did(&consumer);
+
+        let gate = Arc::new(GateTable::default());
+        let directory = super::super::Directory::gated(dir.path(), policy(), Some(gate.clone()))?;
+        directory.shared.mount(source, source_root.path()).await?;
+        directory
+            .shared
+            .mount(consumer, consumer_root.path())
+            .await?;
+        gate.open(&source_name, 1);
+        gate.open(&consumer_name, 1);
+        create_seeded(&directory, &peer, 2)?;
+        create_seeded(&directory, &peer, 15)?;
+        directory.park_idle(Duration::ZERO)?;
+        directory.shared.catalog.queue_rules(
+            source,
+            (0, 1),
+            &RuleWriter::new(peer.session.principal, None),
+            &[consumer].into(),
+        )?;
+        directory.shutdown().await;
+        drop(directory);
+
+        // Restart BEFORE mounting either space root or opening the gate.
+        let gate = Arc::new(GateTable::default());
+        let directory = super::super::Directory::gated(dir.path(), policy(), Some(gate.clone()))?;
+        let shared = &directory.shared;
+        reservation_ends(shared, consumer).await;
+        assert!(
+            shared.failed_effects.lock().unwrap().is_empty(),
+            "recover_rules must defer on gate refusal without poisoning failed_effects"
+        );
+        assert_eq!(shared.catalog.pending_rules(None)?.len(), 1);
+
+        // Mount and open both spaces: the deferred rule wave now runs and settles.
+        shared.mount(source, source_root.path()).await?;
+        shared.mount(consumer, consumer_root.path()).await?;
+        gate.open(&source_name, 1);
+        gate.open(&consumer_name, 1);
+        assert_eq!(
+            settled(shared, source, consumer).await?,
+            (false, false, 0, 1)
+        );
+
+        // Verify `hosts_home` checks the mounted space root and respects the gate (LABS-6).
+        assert!(shared.hosts_home(source));
+        gate.seal(&source_name);
+        assert!(!shared.hosts_home(source));
+
+        // Verify `failed_effects` is cleared when a space is evicted.
+        shared.failed_effects.lock().unwrap().insert(source);
+        assert!(shared.failed_effects.lock().unwrap().contains(&source));
+        shared.evict(source).await?;
+        assert!(!shared.failed_effects.lock().unwrap().contains(&source));
+
+        // Verify `failed_effects` is also cleared when a space is reopened.
+        shared.failed_effects.lock().unwrap().insert(source);
+        gate.open(&source_name, 2);
+        {
+            let mut turn = shared.turn(source).await?;
+            turn.slot.wake(shared, source)?;
+        }
+        assert!(!shared.failed_effects.lock().unwrap().contains(&source));
+
+        directory.shutdown().await;
         Ok(())
     }
 

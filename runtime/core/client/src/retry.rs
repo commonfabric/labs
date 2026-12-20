@@ -38,7 +38,7 @@ impl Default for BusyRetry {
             max_wait: Duration::from_secs(30),
             min_delay: Duration::from_millis(50),
             max_delay: Duration::from_secs(5),
-            jitter_pct: 25,
+            jitter_pct: 100,
         }
     }
 }
@@ -56,14 +56,35 @@ impl BusyRetry {
     /// `retry_after_ms`, `elapsed` into the operation's waiting, with
     /// `roll` a random number choosing the jitter; `None` to stop.
     ///
-    /// The wait is `retry_after_ms` held within `min_delay` and
-    /// `max_delay` (if `min_delay` is the greater, it wins), plus up to
-    /// `jitter_pct` percent of that, all at most `max_delay`. So it is
-    /// never less than the deployment asked for, unless that is more than
-    /// `max_delay`. It stops once the wait would end past `max_wait`.
+    /// Equivalent to [`delay_for_attempt`](Self::delay_for_attempt) at
+    /// `attempt == 0`.
     pub fn delay(&self, retry_after_ms: u32, elapsed: Duration, roll: u64) -> Option<Duration> {
+        self.delay_for_attempt(retry_after_ms, 0, elapsed, roll)
+    }
+
+    /// How long to wait before retry `attempt` (0-indexed) after the
+    /// deployment asked for `retry_after_ms`, `elapsed` into the operation's
+    /// waiting, with `roll` a random number choosing the jitter; `None` to stop.
+    ///
+    /// The base wait starts at `retry_after_ms` clamped to `[min_delay, max_delay]`
+    /// (if `min_delay` is greater, it wins) and doubles on each subsequent
+    /// attempt (`base * 2^attempt`, capped at `max_delay`), then adds up to
+    /// `jitter_pct` percent of that grown base, all at most `max_delay`. So it
+    /// is never less than the deployment asked for (unless that exceeds
+    /// `max_delay`), spreads out herds that were refused together, and stops
+    /// once the wait would end past `max_wait`.
+    pub fn delay_for_attempt(
+        &self,
+        retry_after_ms: u32,
+        attempt: u32,
+        elapsed: Duration,
+        roll: u64,
+    ) -> Option<Duration> {
         let ceiling = self.max_delay.max(self.min_delay);
-        let base = Duration::from_millis(u64::from(retry_after_ms)).clamp(self.min_delay, ceiling);
+        let initial =
+            Duration::from_millis(u64::from(retry_after_ms)).clamp(self.min_delay, ceiling);
+        let shift = attempt.min(30);
+        let base = initial.saturating_mul(1u32 << shift).min(ceiling);
         let span = base.as_nanos() * u128::from(self.jitter_pct.min(100)) / 100;
         // `span` is at most `base`, whose nanoseconds fit in a u64 for any
         // wait a u32 of milliseconds can ask for; a larger floor or ceiling
@@ -133,7 +154,7 @@ impl Outage {
     pub(crate) fn plan(&self, retry_after_ms: u32) -> Option<Duration> {
         let roll = crate::random::<8>().map_or(0, u64::from_le_bytes);
         self.policy?
-            .delay(retry_after_ms, self.start.elapsed(), roll)
+            .delay_for_attempt(retry_after_ms, self.attempt, self.start.elapsed(), roll)
     }
 
     /// Reports the wait to the client's observer, then waits.
@@ -364,5 +385,54 @@ mod tests {
         assert_eq!(busy_after(classified.as_ref()), Some(7));
         let other: Box<dyn std::error::Error + Send + Sync> = ClientError::Timeout.into();
         assert_eq!(busy_after(other.as_ref()), None);
+    }
+
+    #[test]
+    fn backoff_grows_per_attempt_up_to_max_delay_with_default_jitter() {
+        let p = policy(0);
+        assert_eq!(
+            p.delay_for_attempt(100, 0, Duration::ZERO, 0),
+            Some(100 * MS)
+        );
+        assert_eq!(
+            p.delay_for_attempt(100, 1, Duration::ZERO, 0),
+            Some(200 * MS)
+        );
+        assert_eq!(
+            p.delay_for_attempt(100, 2, Duration::ZERO, 0),
+            Some(400 * MS)
+        );
+        assert_eq!(
+            p.delay_for_attempt(100, 3, Duration::ZERO, 0),
+            Some(800 * MS)
+        );
+        assert_eq!(
+            p.delay_for_attempt(100, 4, Duration::ZERO, 0),
+            Some(1_600 * MS)
+        );
+        assert_eq!(
+            p.delay_for_attempt(100, 5, Duration::ZERO, 0),
+            Some(3_200 * MS)
+        );
+        assert_eq!(
+            p.delay_for_attempt(100, 6, Duration::ZERO, 0),
+            Some(5_000 * MS)
+        );
+        assert_eq!(
+            p.delay_for_attempt(100, u32::MAX, Duration::ZERO, 0),
+            Some(5_000 * MS)
+        );
+
+        // Default policy uses 100% additive jitter (doubling the spread up to max_delay).
+        let def = BusyRetry::default();
+        assert_eq!(def.jitter_pct, 100);
+        assert_eq!(
+            def.delay_for_attempt(100, 1, Duration::ZERO, 0),
+            Some(200 * MS)
+        );
+        let max_wait = def
+            .delay_for_attempt(100, 1, Duration::ZERO, 200_000_000)
+            .unwrap();
+        assert_eq!(max_wait, 400 * MS);
     }
 }

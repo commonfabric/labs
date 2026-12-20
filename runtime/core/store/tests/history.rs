@@ -1431,3 +1431,21 @@ fn a_write_after_a_rewind_commits_and_survives_reopening() {
     assert_eq!(get(&s, 9).unwrap().fields, row(9, 2).fields);
     assert_eq!(batch(&s, 6).unwrap().header.coarse_time_ms, 9500);
 }
+
+#[test]
+fn rewound_store_passes_format_upgrade_replay_plan_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    let mut s = timeline(&path);
+    rewind_to_timestamp_ms(&mut s, 2500, 9000).unwrap();
+    s.park().unwrap();
+    // Simulate opening a rewound store across a format upgrade (format 5 -> current),
+    // which runs `log::check_replay_plans` over every retained batch including `history/rewind`.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("UPDATE meta SET v = X'35' WHERE k = 'format'", [])
+            .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(ids(&s), [1, 2, 9]);
+}

@@ -435,6 +435,16 @@ pub(crate) struct Turn {
     pub(super) permit: Option<WritePermit>,
 }
 
+impl Turn {
+    /// Finalizes this turn's gate permit, if one is still held.
+    pub(super) fn finish_permit(&mut self) -> Result<(), GateRefusal> {
+        match self.permit.take() {
+            Some(permit) => permit.finish(),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Why a space's writer has no turn to give.
 #[derive(Debug)]
 pub(super) enum Unavailable {
@@ -771,7 +781,7 @@ pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
     weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
-    gate: Option<Arc<dyn InterconnectGate>>,
+    pub(super) gate: Option<Arc<dyn InterconnectGate>>,
     /// The recovery of each space that a gated directory defers until the
     /// gate admits it.
     recovering: Mutex<BTreeMap<SpaceId, Recovery>>,
@@ -1089,7 +1099,11 @@ impl Directory {
                             .available(id)
                             .map_err(|_| "Space busy during recovery")?;
                         turn.slot.fence();
-                        eprintln!("Damaged space {} fenced during recovery: {error}", hex(&id));
+                        eprintln!(
+                            "Damaged space {} fenced during recovery: {}",
+                            crate::auth::redacted_space(&id),
+                            crate::auth::scrub_log_text(&error.to_string())
+                        );
                     }
                 }
             }
@@ -1485,6 +1499,7 @@ impl SpaceSlot {
                 directory.catch_up(id)?;
             }
             if let Some(live) = self.reopen(directory, id)? {
+                directory.failed_effects.lock().unwrap().remove(&id);
                 if let Some(cut) = super::restore::transfer_engine_intent(
                     live.core.store(),
                     id,
@@ -1511,7 +1526,10 @@ impl SpaceSlot {
 
 impl Shared {
     pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
-        if !matches!(read_registration(&self.root, id), Ok(Registration::Active {owner,..}) if owner == id)
+        let Ok(_permit) = self.admit_local(id) else {
+            return false;
+        };
+        if !matches!(read_registration(&self.space_root(id), id), Ok(Registration::Active {owner,..}) if owner == id)
         {
             return false;
         }
@@ -1793,11 +1811,7 @@ impl Shared {
             }
             let mut turn = match self.available(id) {
                 Ok(turn) => turn,
-                // A home this host has no view of is another host's.
-                Err(Unavailable::Refused(GateRefusal::GateClosed { current: None })) => {
-                    self.homes.unregistered(id);
-                    return Ok(());
-                }
+                Err(Unavailable::Refused(refusal)) => return Err(refusal.into()),
                 Err(reason) => return Err(format!("Home writer: {reason}").into()),
             };
             turn.slot.discover(self, id)?;
@@ -1852,6 +1866,20 @@ impl Shared {
         actor: PrincipalId,
         g: &Genesis,
         mut turn: Turn,
+        reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
+    ) -> HostResult<CreateResult> {
+        let result = self.create_in_turn(actor, g, &mut turn, reviews)?;
+        if matches!(result, CreateResult::Created { .. }) {
+            turn.finish_permit()?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn create_in_turn(
+        &self,
+        actor: PrincipalId,
+        g: &Genesis,
+        turn: &mut Turn,
         reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
     ) -> HostResult<CreateResult> {
         use CreateResult::*;
@@ -2043,7 +2071,11 @@ impl Shared {
                 Ok(Some(turn)) => shared.deliver(turn),
                 Ok(None) => (),
                 // The space's next admitted turn tries again.
-                Err(error) => eprintln!("Space recovery failed for {}: {error}", did(&id)),
+                Err(error) => eprintln!(
+                    "Space recovery failed for {}: {}",
+                    crate::auth::redacted_space(&id),
+                    crate::auth::scrub_log_text(&error.to_string())
+                ),
             }
         });
     }
@@ -2133,6 +2165,13 @@ impl Shared {
         if turn.slot.holds_files() {
             return Err("The space is open: evict it first".into());
         }
+        // Index any revocations already recorded in the mounted space's
+        // restore journal so they are honoured locally (LABS-6).
+        let journal = layout::locate(&root.join("restore"), id)?;
+        if journal.try_exists()? {
+            self.catalog
+                .index_revocations(id, &read_restore(&journal)?.revocations)?;
+        }
         // Read again from the new root.
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().insert(id, root);
@@ -2156,6 +2195,8 @@ impl Shared {
         }
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
+        self.failed_effects.lock().unwrap().remove(&id);
+        self.catalog.credit(id)?;
         Ok(())
     }
 
@@ -2211,6 +2252,8 @@ impl Shared {
         self.homes.remove(id);
         self.ingress.lock().unwrap().remove(&id);
         self.file_deadlines.lock().unwrap().remove(&id);
+        self.failed_effects.lock().unwrap().remove(&id);
+        self.catalog.credit(id)?;
         if let Some(active) = self.catalog.active(id)? {
             self.defer_recovery(active);
         }

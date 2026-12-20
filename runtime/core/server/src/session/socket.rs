@@ -661,10 +661,16 @@ impl Routing {
             && extensions.branch.is_none()
             && matches!(&request, Request::View(ClientMessage::Event(_), _))
         {
-            return directory
+            return match directory
                 .enqueue(state, peer, (admission, permit), request, extensions)
                 .await
-                .map_err(|_| Closing::Restart.into());
+            {
+                Ok(()) => Ok(()),
+                Err(error) => match error.downcast_ref::<GateRefusal>() {
+                    Some(&refusal) => Err(refusal.into()),
+                    None => Err(Closing::Restart.into()),
+                },
+            };
         }
         let request = if extensions.branch.is_none()
             && (matches!(request, Request::Describe(_) | Request::Resolve(..))
@@ -707,15 +713,21 @@ impl Routing {
                         peer.verified.principal().digest(),
                     ))
                 {
-                    return Err(Closing::Authority);
+                    return Err(End::Session(Closing::Authority));
                 }
                 directory
                     .dispatch(turn, admission, &peer, request, extensions, compiled)
                     .map_err(|error| {
+                        if let Some(&refusal) = error.downcast_ref::<GateRefusal>() {
+                            return End::Refused(refusal);
+                        }
                         // The session learns only that it ended. The cause
                         // goes to the operator's log.
-                        eprintln!("Request failed: {error}");
-                        Closing::Restart
+                        eprintln!(
+                            "Request failed: {}",
+                            crate::auth::scrub_log_text(&error.to_string())
+                        );
+                        End::Session(Closing::Restart)
                     })
             })
             .await
@@ -884,6 +896,9 @@ fn register(
         state.auth.sessions(),
         lease.token,
     );
+    if lease.routed {
+        peer.mark_routed();
+    }
     if lease.presence.is_some() {
         peer.presence
             .set(state.auth.sessions().relay()?.clone())
@@ -1821,11 +1836,18 @@ async fn multiplex(
 pub(super) async fn routed(
     state: Arc<HttpState>,
     gate: Arc<dyn InterconnectGate>,
+    require_session_binding: bool,
+    router_identity: Option<String>,
     header: StreamOpenHeader,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
     let refused = quinn::VarInt::from_u32(REFUSED);
+    if require_session_binding && header.binding.is_none() {
+        let _ = send.reset(refused);
+        let _ = recv.stop(refused);
+        return;
+    }
     let scope = Arc::new(Scope {
         space: header.space,
         epoch: header.target_epoch,
@@ -1857,7 +1879,13 @@ pub(super) async fn routed(
     let opened = state
         .auth
         .deployment
-        .admit_routed(header.principal, header.binding.as_ref(), &authority)
+        .admit_routed(
+            header.principal,
+            header.binding.as_ref(),
+            &authority,
+            router_identity,
+            require_session_binding,
+        )
         .ok()
         .and_then(|lease| {
             let verified = lease.verified()?;

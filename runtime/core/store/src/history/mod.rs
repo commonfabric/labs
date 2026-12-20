@@ -152,13 +152,17 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
 const UNDO_TARGET: &[u8] = b"history/undo";
 const RECOVER_TARGET: &[u8] = b"history/recover";
 const POLICY_TARGET: &[u8] = b"history/policy";
+pub(super) const REWIND_TARGET: &[u8] = b"history/rewind";
 
 /// Identifies a direct history commit with no handler plan. Each operation
 /// records one target batch or branch ID as an unlabeled big-endian u64.
 pub(crate) fn is_builtin_history(record: &log::BatchRecord) -> bool {
     matches!(record.events.as_slice(), [event]
         if event.plan_hash == [0; 32]
-        && matches!(event.target.as_slice(), UNDO_TARGET | RECOVER_TARGET | POLICY_TARGET)
+        && matches!(
+            event.target.as_slice(),
+            UNDO_TARGET | RECOVER_TARGET | POLICY_TARGET | REWIND_TARGET
+        )
         && matches!(event.arguments.as_slice(), [arg] if arg.label == 0 && arg.value.len() == 8))
 }
 
