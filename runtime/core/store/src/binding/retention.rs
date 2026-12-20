@@ -167,6 +167,7 @@ pub(super) fn prepare(db: &Database, generation: Option<u64>) -> Result<()> {
         // Refuse before switching journals, vacuuming or altering any table.
         if format.as_slice() != [FORMAT] {
             super::visit_retained_plans(db, |_, _| {})?;
+            log::check_replay_plans(db)?;
         }
     }
     if incremental && !upgrade {

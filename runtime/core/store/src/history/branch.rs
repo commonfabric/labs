@@ -718,7 +718,7 @@ pub fn merge_branch(
         report.policy_batch = Some(commit(
             store,
             input,
-            b"history/policy",
+            super::POLICY_TARGET,
             branch.id,
             overlay,
             policy,

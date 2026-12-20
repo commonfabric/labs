@@ -247,7 +247,8 @@ fn space_replay_restores_each_committed_row_version() -> Result<()> {
         space::SpaceEvent,
     };
     let dir = tempfile::tempdir().unwrap();
-    let mut source = installed(&dir.path().join("source"));
+    let path = dir.path().join("source");
+    let mut source = installed(&path);
     let mut dest = installed(&dir.path().join("copy"));
     let mut snapshots = vec![];
     for value in [7, 8, 9] {
@@ -294,6 +295,9 @@ fn space_replay_restores_each_committed_row_version() -> Result<()> {
         )?;
         snapshots.push(rows(&source));
     }
+    source.park()?;
+    Connection::open(&path)?.execute("UPDATE meta SET v=x'35' WHERE k='format'", [])?;
+    let source = Store::open(&path)?;
     for (index, expected) in snapshots.into_iter().enumerate() {
         let batch = index as u64 + 1;
         source.read(|snapshot| {
@@ -1471,7 +1475,11 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
         .unwrap();
     }
 
-    drop(store);
+    store.park().unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE meta SET v=x'35' WHERE k='format'", [])
+        .unwrap();
     let store = Store::open(&path).unwrap();
     let mut replay_store = installed(&replay_path);
     let mut replay = Sequencer::open(&mut replay_store, BatchLimits::default()).unwrap();
@@ -2332,6 +2340,14 @@ fn upgrade_checks_historical_executables_before_changing_the_database() -> Resul
         let path = dir.path().join("legacy.sqlite");
         let mut store = installed(&path);
         let old = executable_hash(&plan())?;
+        Sequencer::open(&mut store, BatchLimits::default())?.submit(
+            vec![QueuedEvent {
+                plan_hash: old.0,
+                ..event(1)
+            }],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(accepted()),
+            BatchOptions::default(),
+        )?;
         let mut current = plan();
         current.types.push(TypeDef::Unit);
         store.install_plan(&current)?;
@@ -2386,7 +2402,64 @@ fn upgrade_checks_historical_executables_before_changing_the_database() -> Resul
             Err(Error::Format("Retained plan hash mismatch"))
         ));
         assert_eq!(metadata()?, before);
+
+        assert_eq!(
+            Connection::open(&path)?.execute("DELETE FROM plans WHERE hash=?", [old.0])?,
+            1
+        );
+        assert!(matches!(
+            Store::open(&path),
+            Err(Error::Format(
+                "Logged plan is missing from the source store"
+            ))
+        ));
+        assert_eq!(metadata()?, before);
     }
+    Ok(())
+}
+
+#[test]
+fn upgrade_checks_handler_plans_only_in_the_retained_window() -> Result<()> {
+    use commonfabric_core_store::log::trim_batch_log;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.sqlite");
+    let mut store = installed(&path);
+    for (ingress, plan_hash) in [(1, [0; 32]), (2, executable_hash(&plan())?.0)] {
+        Sequencer::open(&mut store, BatchLimits::default())?.submit(
+            vec![QueuedEvent {
+                plan_hash,
+                ..event(ingress)
+            }],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(accepted()),
+            BatchOptions::default(),
+        )?;
+    }
+    store.park()?;
+    let format =
+        Connection::open(&path)?.query_row("SELECT v FROM meta WHERE k='format'", [], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })?;
+    let set_format =
+        |v: &[u8]| Connection::open(&path)?.execute("UPDATE meta SET v=? WHERE k='format'", [v]);
+    set_format(b"5")?;
+    // A zero hash alone cannot identify a space transaction.
+    assert!(matches!(
+        Store::open(&path),
+        Err(Error::Format(
+            "Logged plan is missing from the source store"
+        ))
+    ));
+    set_format(&format)?;
+    let mut store = Store::open(&path)?;
+    while trim_batch_log(&mut store, 2)? < 2 {}
+    store.park()?;
+    set_format(b"5")?;
+    let store = Store::open(&path)?;
+    assert_eq!(
+        record(&store, 0, 2).events[0].plan_hash,
+        executable_hash(&plan())?.0
+    );
     Ok(())
 }
 
@@ -2782,6 +2855,17 @@ fn source_events_replay_the_original_files_and_roll_back_with_the_log() {
         )
         .unwrap();
     assert_eq!(counts, (2, 2, 2));
+    store.park().unwrap();
+    // Both installations must replay from evidence alone.
+    assert_eq!(
+        db.execute("DELETE FROM plans WHERE hash=?", [hash.0])
+            .unwrap(),
+        1
+    );
+    db.execute("UPDATE meta SET v=x'35' WHERE k='format'", [])
+        .unwrap();
+    drop(db);
+    let store = open();
 
     let mut copy = Store::open(dir.path().join("copy.sqlite")).unwrap();
     let mut replay = Sequencer::open(&mut copy, BatchLimits::default()).unwrap();

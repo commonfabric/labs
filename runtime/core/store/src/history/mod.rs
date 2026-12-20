@@ -147,6 +147,19 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
         .map_err(|_| binding::Error::Format("Cannot encode history record").into())
 }
 
+const UNDO_TARGET: &[u8] = b"history/undo";
+const RECOVER_TARGET: &[u8] = b"history/recover";
+const POLICY_TARGET: &[u8] = b"history/policy";
+
+/// Identifies a direct history commit with no handler plan. Each operation
+/// records one target batch or branch ID as an unlabeled big-endian u64.
+pub(crate) fn is_builtin_history(record: &log::BatchRecord) -> bool {
+    matches!(record.events.as_slice(), [event]
+        if event.plan_hash == [0; 32]
+        && matches!(event.target.as_slice(), UNDO_TARGET | RECOVER_TARGET | POLICY_TARGET)
+        && matches!(event.arguments.as_slice(), [arg] if arg.label == 0 && arg.value.len() == 8))
+}
+
 // LIFE-20. History never submits an effect or reverses an authority change.
 // LABEL-51. Only new classes and explicitly merged declarations share this transaction.
 fn commit(

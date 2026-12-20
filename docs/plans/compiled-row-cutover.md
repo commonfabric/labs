@@ -140,8 +140,20 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          the store tests reject mismatched frames during history reads,
          reconstruction and release of a root or child plan. Restoring
          the original bytes lets the same operations succeed.
-   - [ ] Check for missing plan references and unavailable execution
-         profiles in retained events. Verify replay across upgrades.
+   - [x] Check that each applied handler event in retained history
+         names a plan in the source catalog before upgrading formats
+         3, 4 or 5 (STORE-71). At [`17c99ac8b7`](https://github.com/commonfabric/labs/commit/17c99ac8b731706c89914697ef70314fa7f448a8),
+         the store tests reject a missing historical plan and replay
+         two plan revisions, refusals, space transactions and source
+         installs after a format 5 upgrade.
+   - [x] Preserve direct undo, recovery and branch policy records
+         without a handler plan. The [history test](https://github.com/commonfabric/labs/blob/67b3a3faf47ebd41d13d46d6828a84b5e7da7dc3/runtime/core/store/tests/history.rs)
+         compares all three records before and after the upgrade.
+   - [ ] Support replay of those direct operations in the sequencer
+         without looking up a handler for the zero hash.
+   - [ ] Validate executable frames embedded in source installations
+         before upgrading. Check for unavailable execution profiles
+         across the retained replay window.
 4. [ ] Apply the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
        in plain evaluation (LANG-2). Reconcile compound keys with the
        operation library's scalar input restriction. Replay the Map and
