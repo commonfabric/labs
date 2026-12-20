@@ -91,7 +91,7 @@ fn plan() -> ExecutablePlan {
         header: Header {
             format_version: 1,
             language_version: 1,
-            execution_profile: ProfileHash([0; 32]),
+            execution_profile: commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE,
             lineage: LINEAGE,
         },
         types: vec![
@@ -2422,44 +2422,61 @@ fn upgrade_checks_historical_executables_before_changing_the_database() -> Resul
 fn upgrade_checks_handler_plans_only_in_the_retained_window() -> Result<()> {
     use commonfabric_core_store::log::trim_batch_log;
 
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("legacy.sqlite");
-    let mut store = installed(&path);
-    for (ingress, plan_hash) in [(1, [0; 32]), (2, executable_hash(&plan())?.0)] {
-        Sequencer::open(&mut store, BatchLimits::default())?.submit(
-            vec![QueuedEvent {
-                plan_hash,
-                ..event(ingress)
-            }],
-            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(accepted()),
-            BatchOptions::default(),
-        )?;
-    }
-    store.park()?;
-    let format =
-        Connection::open(&path)?.query_row("SELECT v FROM meta WHERE k='format'", [], |r| {
-            r.get::<_, Vec<u8>>(0)
+    // Exercise a missing plan, one unsupported plan, and more unsupported
+    // revisions than the upgrade can cache.
+    for unavailable in [0, 1, 257] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.sqlite");
+        let mut store = installed(&path);
+        let first = store.write(|writer| {
+            let mut old = plan();
+            // A zero hash alone cannot identify a space transaction.
+            let mut hash = [0; 32];
+            for revision in 0..unavailable {
+                old.header.execution_profile = ProfileHash(id(revision));
+                hash = writer.retain_executable(&old)?.0;
+            }
+            Ok(hash)
         })?;
-    let set_format =
-        |v: &[u8]| Connection::open(&path)?.execute("UPDATE meta SET v=? WHERE k='format'", [v]);
-    set_format(b"5")?;
-    // A zero hash alone cannot identify a space transaction.
-    assert!(matches!(
-        Store::open(&path),
-        Err(Error::Format(
+        for (ingress, plan_hash) in [(1, first), (2, executable_hash(&plan())?.0)] {
+            Sequencer::open(&mut store, BatchLimits::default())?.submit(
+                vec![QueuedEvent {
+                    plan_hash,
+                    ..event(ingress)
+                }],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(accepted()),
+                BatchOptions::default(),
+            )?;
+        }
+        store.park()?;
+        let get_format = || {
+            Connection::open(&path)?.query_row("SELECT v FROM meta WHERE k='format'", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+        };
+        let format = get_format()?;
+        let set_format = |v: &[u8]| {
+            Connection::open(&path)?.execute("UPDATE meta SET v=? WHERE k='format'", [v])
+        };
+        set_format(b"5")?;
+        let expected = if unavailable > 0 {
+            "Unsupported replay execution profile"
+        } else {
             "Logged plan is missing from the source store"
-        ))
-    ));
-    set_format(&format)?;
-    let mut store = Store::open(&path)?;
-    while trim_batch_log(&mut store, 2)? < 2 {}
-    store.park()?;
-    set_format(b"5")?;
-    let store = Store::open(&path)?;
-    assert_eq!(
-        record(&store, 0, 2).events[0].plan_hash,
-        executable_hash(&plan())?.0
-    );
+        };
+        assert!(matches!(Store::open(&path), Err(Error::Format(reason)) if reason == expected));
+        assert_eq!(get_format()?, b"5");
+        set_format(&format)?;
+        let mut store = Store::open(&path)?;
+        while trim_batch_log(&mut store, 2)? < 2 {}
+        store.park()?;
+        set_format(b"5")?;
+        let store = Store::open(&path)?;
+        assert_eq!(
+            record(&store, 0, 2).events[0].plan_hash,
+            executable_hash(&plan())?.0
+        );
+    }
     Ok(())
 }
 
@@ -2819,6 +2836,40 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
         assert_eq!(saved.visibility[&ORDERED], 4);
         assert_eq!(saved.visibility[&link], item.visibility[&link]);
     }
+}
+
+#[test]
+fn upgrade_checks_profiles_in_source_imports_and_roots() -> Result<()> {
+    for unsupported in [0, 1] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("save.sqlite");
+        let mut plans = [plan(), plan()];
+        plans[0].header.lineage = LineageId([43; 32]);
+        plans[unsupported].header.execution_profile = ProfileHash([42; 32]);
+        let (store, report) = save_source_fixture(
+            Store::open(&path)?,
+            &[(&plans[0], "Child"), (&plans[1], "Entry")],
+            "source",
+            None,
+            None,
+        );
+        report?;
+        store.park()?;
+        let db = Connection::open(&path)?;
+        db.execute("UPDATE meta SET v=x'35' WHERE k='format'", [])?;
+        // The installation carries these plans independently of the catalog.
+        assert_eq!(db.execute("DELETE FROM plans", [])?, 2);
+        assert!(matches!(
+            Store::open(&path),
+            Err(Error::Format("Unsupported replay execution profile"))
+        ));
+        assert_eq!(
+            db.query_row("SELECT v FROM meta WHERE k='format'", [], |r| r
+                .get::<_, Vec<u8>>(0))?,
+            b"5"
+        );
+    }
+    Ok(())
 }
 
 #[test]

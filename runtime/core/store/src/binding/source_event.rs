@@ -72,6 +72,14 @@ pub(crate) struct DecodedInstallation {
     bound: u64,
 }
 
+impl DecodedInstallation {
+    pub(crate) fn check_profiles(&self) -> Result<()> {
+        self.decoded
+            .iter()
+            .try_for_each(super::retention::check_profile)
+    }
+}
+
 impl BatchRecord {
     /// Identifies a LIFE-55 batch for dispatch to `replay_source_batch`.
     pub fn is_source_install(&self) -> bool {

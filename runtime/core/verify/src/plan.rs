@@ -49,8 +49,9 @@ mod schema;
 mod sections;
 pub use sections::{safe_preview_url, safe_property, safe_url};
 
+pub use commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE;
 use derivations::VerifiedLabels;
-pub use profile::{BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp};
+pub use profile::BootstrapLibraryOp;
 use schema::Schema;
 
 type Check<T = ()> = Result<T, Failure>;
@@ -655,7 +656,7 @@ fn check_sections(
     predecessor: bool,
 ) -> Check<Artifacts> {
     require(
-        plan.header.execution_profile == BOOTSTRAP_EXECUTION_PROFILE,
+        plan.header.execution_profile.is_supported(),
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
     )?;
     let mut schema = Schema::new(plan, imports, budget)?;

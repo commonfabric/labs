@@ -7,9 +7,8 @@ use std::{collections::BTreeMap, path::Path};
 
 use commonfabric_core_ir::plan::{
     self, AtomParameter, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IntegrityExpr,
-    LineageId, PolicyAtom, PolicyDef, PolicyId, ProfileHash, RelationDef, RelationId,
-    RelationSource, RowKind, Scope, StorageClass, Text, TypeDef, TypeId, atom_kind,
-    executable_hash,
+    LineageId, PolicyAtom, PolicyDef, PolicyId, RelationDef, RelationId, RelationSource, RowKind,
+    Scope, StorageClass, Text, TypeDef, TypeId, atom_kind, executable_hash,
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_store::{
@@ -92,7 +91,7 @@ fn plan() -> ExecutablePlan {
         header: Header {
             format_version: 1,
             language_version: 1,
-            execution_profile: ProfileHash([0; 32]),
+            execution_profile: commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE,
             lineage: R.lineage,
         },
         types: vec![
