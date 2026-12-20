@@ -365,6 +365,34 @@ pub(super) fn outbox(store: Store) -> HostResult<Outbox> {
 }
 
 impl Live {
+    /// Recheck the live consumer at dispatch. A later release may have
+    /// replaced the request, closed the subscription, or revoked access.
+    pub(super) fn activate_missing(mut self, settings: &CreationPolicy) -> HostResult<Self> {
+        for (id, sub) in std::mem::take(&mut self.application.refresh_demand) {
+            let Some(subscriber) = self.subscribers.get(&id) else {
+                continue;
+            };
+            let Some(peer) = subscriber.peer.upgrade().filter(|p| p.active()) else {
+                continue;
+            };
+            let Some(demand) = subscriber.demands.get(&sub).filter(|d| d.branch.is_none()) else {
+                continue;
+            };
+            let Some(read) = demand
+                .application
+                .as_ref()
+                .filter(|r| !r.missing_requests.is_empty())
+            else {
+                continue;
+            };
+            if let Some(mut calls) = read.activation(&self, &peer, &demand.parameters) {
+                calls.retain(|call| read.missing_requests.contains(&call.id));
+                self = self.activate(&peer, sub, calls, settings)?;
+            }
+        }
+        Ok(self)
+    }
+
     pub(in crate::directory) fn activate(
         mut self,
         peer: &Peer,
@@ -491,11 +519,12 @@ impl Execution<'_> {
         caller: &commonfabric_core_exec::cfc::Session,
         world: &mut commonfabric_core_exec::World,
         labels: &mut LabelDictionary,
-    ) -> Option<ProviderExpiry> {
+    ) -> Option<(ProviderExpiry, Vec<RuleId>)> {
         let plan = &installed.plan;
         let instance = policy.instance;
         let time = (policy.time * 1000) as i64;
         let mut expiry = ProviderExpiry::default();
+        let mut missing = vec![];
         for (&id, rule) in &plan.rules {
             if !matches!(rule.trigger, RuleTrigger::Demand { .. }) {
                 continue;
@@ -578,20 +607,23 @@ impl Execution<'_> {
             }
             let error =
                 at_limit(world, &site, &rule.budget, class, time).then(|| "Budget".to_owned());
-            // A budget window affects only a missing response.
-            if error.is_some()
-                && !world.rows.contains_key(&commonfabric_core_exec::RowKey {
-                    relation: slot.relation,
-                    id: commonfabric_core_ir::identity::Id::from_bytes(
-                        key.row_id(&self.application.identity),
-                    ),
-                })
-            {
-                expiry.include(bucket_expiry(time as u64, budget_interval_ms(&rule.budget)));
+            // A durable pending row already has a dispatcher. Only a missing
+            // response can need a new request or a budget-window wakeup.
+            if !world.rows.contains_key(&commonfabric_core_exec::RowKey {
+                relation: slot.relation,
+                id: commonfabric_core_ir::identity::Id::from_bytes(
+                    key.row_id(&self.application.identity),
+                ),
+            }) {
+                if error.is_some() {
+                    expiry.include(bucket_expiry(time as u64, budget_interval_ms(&rule.budget)));
+                } else {
+                    missing.push(id);
+                }
             }
             request.join(world, labels, &self.application.identity, slot, key, error)?;
         }
-        Some(expiry)
+        Some((expiry, missing))
     }
 }
 

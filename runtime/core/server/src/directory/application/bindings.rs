@@ -1359,6 +1359,7 @@ impl Subscription {
             .map(|id| Some((id, portable(projection.classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
         Some(crate::exec_core::window::Rendered {
+            missing_requests: projection.missing_requests,
             pins: subscription::visible_pins(projection.pins, &image),
             policy,
             classes,

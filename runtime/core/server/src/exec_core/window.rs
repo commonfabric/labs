@@ -230,6 +230,7 @@ impl Window {
                     assert_eq!(a.classes, b.classes);
                     assert_eq!(a.plans, b.plans);
                     assert_eq!(a.providers, b.providers);
+                    assert_eq!(a.missing_requests, b.missing_requests);
                 }
             }
             if disclose {
@@ -385,6 +386,7 @@ impl Window {
 /// A checked image before recipient-specific diffing, ID allocation and redaction.
 #[derive(Clone)]
 pub(crate) struct Rendered {
+    pub missing_requests: Vec<RuleId>,
     pub mounted_membership: bool,
     pub pins: crate::exec_core::WindowTargets,
     pub policy: client::BrowserPolicy,

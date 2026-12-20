@@ -96,6 +96,7 @@ pub(super) struct Worker {
     pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
     pub pending: bool,
+    pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
     composition: super::CompositionPolicy,
 }
 
@@ -392,6 +393,7 @@ impl Worker {
             identity: Arc::new(store.space_identity()?),
             receipts,
             pending: false,
+            refresh_demand: Default::default(),
             composition: policy.composition,
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
@@ -436,6 +438,7 @@ struct HistoricalRender {
 }
 
 struct Projection {
+    missing_requests: Vec<RuleId>,
     page: Option<crate::exec_core::window::Inputs>,
     mount_members: Option<commonfabric_core_store::members::Members>,
     preview_rows: Option<subscription::PreviewRows>,
@@ -1671,6 +1674,7 @@ impl Execution<'_> {
             })
             && inputs::member_input(plan).is_none()
             && rows.len() <= 4096;
+        let mut missing_requests = vec![];
         let (page, world, origins, home_inputs) = if direct {
             (
                 Some(crate::exec_core::window::Inputs {
@@ -1733,14 +1737,16 @@ impl Execution<'_> {
             }
             if !plan.rules.is_empty() && installed.branch.is_none() {
                 let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-                provider_expiry.include(self.join_responses(
+                let (expiry, missing) = self.join_responses(
                     installed,
                     &policy,
                     &store,
                     &caller,
                     &mut world,
                     &mut labels,
-                )?);
+                )?;
+                provider_expiry.include(expiry);
+                missing_requests = missing;
             }
             let homes = &self.application.homes;
             let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
@@ -1876,6 +1882,7 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
+            missing_requests,
             page,
             mount_members,
             preview_rows,

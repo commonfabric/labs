@@ -1488,35 +1488,33 @@ export default pattern((s: PatternState<Chat>) => {
     app.shutdown().await;
 }
 
-#[tokio::test]
-async fn compiled_fetch_subscribes_to_the_author_output() {
+struct DemandServer {
+    ready: commonfabric_core_server::launch::Ready,
+    task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+    service: tokio::net::TcpListener,
+    instance: [u8; 32],
+    site: commonfabric_core_exec::outbox::derived::Site,
+}
+
+async fn serve_demand(
+    root: &std::path::Path,
+    source: &str,
+    compiled: &CompiledPlan,
+    name: &str,
+    connector: serde_json::Value,
+) -> DemandServer {
     use commonfabric_core_exec::outbox::derived::Site;
     use commonfabric_core_kernel::Atom;
-    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use commonfabric_core_server::launch;
     use commonfabric_core_store::{
         binding::Store,
         labels::{Grant, LabelStore},
     };
     use socket::{hex, key};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-        time::{Duration, timeout},
-    };
+    use tokio::net::TcpListener;
 
-    let source = r#"import {pattern,fetchText,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
-export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
- const page=fetchText({url:s.path,maxRequests:1});
- return {answer:page.result ?? "waiting", [UI]:<p>{page.pending ? "pending" : page.result ?? "idle"}</p>};
-});"#;
-    let compiled = compile(source);
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let (&rule, _) = plan.rules.first_key_value().unwrap();
-    let views = &compiled.updated_lock.views.active;
-    let answer = views[&format!("{}.answer", compiled.root)];
-    let ui = views[&format!("{}.[UI]", compiled.root)];
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
     installed::synthetic(root, 7, &plan);
     use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
@@ -1543,7 +1541,7 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         )
         .unwrap();
     let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
-    let site = Site::from_plan(&verified, instance, rule, "http").unwrap();
+    let site = Site::from_plan(&verified, instance, rule, name).unwrap();
     let sink = [7; 32];
     let grant = [8; 32];
     LabelStore::open(&store)
@@ -1565,9 +1563,9 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
     let config = json!([{
         "space":key(7).did().as_str(), "credential_file":"http.json",
         "url":format!("http://{}/",service.local_addr().unwrap()), "sink_id":hex(&sink),
-        "connector":{"http":{"methods":["GET"]}}, "timeout_ms":5000, "max_response_bytes":4096,
+        "connector":connector, "timeout_ms":5000, "max_response_bytes":4096,
         "idempotent":true, "repeatable":true,
-        "bindings":[{"plan_hash":hex(&compiled.plan_hash),"effect":rule.0,"name":"http",
+        "bindings":[{"plan_hash":hex(&compiled.plan_hash),"effect":rule.0,"name":name,
             "site":hex(&site.call_site.0),"grant":hex(&grant),"lifetime_ms":60000,
             "demand_installer":key(1).did().to_string()}]
     }]);
@@ -1575,7 +1573,7 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         root,
         "http.json",
         &format!("http://{}", service.local_addr().unwrap()),
-        "fetch-token",
+        "test-token",
     );
     let options = connectors::deployment(root, config);
     let (ready, started) = tokio::sync::oneshot::channel();
@@ -1584,11 +1582,217 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         options,
         Some(ready),
     ));
+
+    DemandServer {
+        ready: started.await.unwrap(),
+        task,
+        service,
+        instance,
+        site,
+    }
+}
+
+fn has_text(rows: &[u8], text: &str) -> bool {
+    let encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    rows.windows(encoded.len()).any(|w| w == encoded)
+}
+
+#[tokio::test]
+async fn generation_follows_a_changed_question_only_while_subscribed() {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::protocol::{
+        ClientMessage, SubscribeMessage, UnsubscribeMessage, ViewWindow,
+    };
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use futures_util::SinkExt;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::{Duration, timeout},
+    };
+    use tokio_tungstenite::tungstenite::Message;
+
+    let source = r#"
+import {generateText,handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Chat = {question: Default<string, "">};
+const ask = handler<void, Chat>((_, s) => {
+  s.question = s.question === "" ? "hello" : "later";
+});
+export default pattern((s: PatternState<Chat>) => {
+  const reply = generateText({prompt: s.question});
+  return {
+    ask: ask(s),
+    [UI]: <div>
+      <button onClick={ask(s)}>Ask</button>
+      <p>{reply.pending ? "pending" : reply.error ?? reply.result ?? "idle"}</p>
+    </div>
+  };
+});
+"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        site,
+        ..
+    } = serve_demand(
+        dir.path(),
+        source,
+        &compiled,
+        "model",
+        json!({"model":{"default":"small","allowed":["small"]}}),
+    )
+    .await;
     let launch::Ready {
         address: addr,
         stop,
         ..
-    } = started.await.unwrap();
+    } = ready;
+    let hash = PlanHash(compiled.plan_hash);
+    let lock = &compiled.updated_lock;
+    let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let click = |browser: &socket::Socket, id, handler| {
+        let mut event = socket::browser_event(browser, 7, hash, &[id; 32]);
+        event.handler = HandlerId(handler);
+        event.arguments.clear();
+        Message::Binary(Core::encode_event(&event).unwrap().into())
+    };
+    timeout(Duration::from_secs(15), async {
+        let (mut browser, first) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+        assert!(has_text(&first.rows, "idle"));
+        // The same question is visible in two mounted views.
+        let second = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 2,
+            request_id: 43,
+            space: installed::id(7).to_vec(),
+            instance: browser.instance.to_vec(),
+            view: ui,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        });
+        browser
+            .send(Message::Binary(second.encode().unwrap().into()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(socket::receive(&mut browser).await, ServerMessage::First(m) if m.sub_id == 2)
+        );
+        let ask = click(&browser, 1, lock.handlers.active["entry#ask"]);
+        browser.send(ask).await.unwrap();
+        let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+            panic!("Expected a question update")
+        };
+        assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+        assert_eq!(frame.deltas.len(), 2);
+        assert!(frame.deltas.iter().all(|d| has_text(&d.delta, "pending")));
+
+        let (mut stream, _) = service.accept().await.unwrap();
+        let mut request = vec![];
+        while !request.ends_with(b"}") {
+            assert!(request.len() < 4096);
+            assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+        }
+        assert!(request.starts_with(b"POST / HTTP/1.1"));
+        assert!(request.ends_with(br#"{"model":"small","prompt":"hello"}"#));
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\
+              Connection: close\r\n\r\n{\"text\":\"done\"}",
+            )
+            .await
+            .unwrap();
+        drop(stream);
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+                panic!("Expected a generation update")
+            };
+            if frame.deltas.iter().any(|d| has_text(&d.delta, "done")) {
+                assert_eq!(frame.deltas.len(), 2);
+                assert!(frame.deltas.iter().all(|d| has_text(&d.delta, "done")));
+                break;
+            }
+        }
+
+        // The same socket can still invoke the exported verb after unmount.
+        for sub_id in [1, 2] {
+            let end = ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id });
+            browser
+                .send(Message::Binary(end.encode().unwrap().into()))
+                .await
+                .unwrap();
+        }
+        let verb = lock.exports.active[&format!("verb:{}.ask", compiled.root)];
+        let ask = click(&browser, 2, verb);
+        browser.send(ask).await.unwrap();
+        let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+            panic!("Expected an unmounted verb receipt")
+        };
+        assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+        assert!(frame.deltas.is_empty());
+    })
+    .await
+    .unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let store =
+        commonfabric_core_store::binding::Store::open(installed::path(dir.path(), 7)).unwrap();
+    let responses = store
+        .reader()
+        .unwrap()
+        .read(|s| s.scan_relation(site.relation))
+        .unwrap();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        service.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn compiled_fetch_subscribes_to_the_author_output() {
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::{Duration, timeout},
+    };
+
+    let source = r#"import {pattern,fetchText,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
+ const page=fetchText({url:s.path,maxRequests:1});
+ return {answer:page.result ?? "waiting", [UI]:<p>{page.pending ? "pending" : page.result ?? "idle"}</p>};
+});"#;
+    let compiled = compile(source);
+    let views = &compiled.updated_lock.views.active;
+    let answer = views[&format!("{}.answer", compiled.root)];
+    let ui = views[&format!("{}.[UI]", compiled.root)];
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        instance,
+        ..
+    } = serve_demand(
+        dir.path(),
+        source,
+        &compiled,
+        "http",
+        json!({"http":{"methods":["GET"]}}),
+    )
+    .await;
+    let launch::Ready {
+        address: addr,
+        stop,
+        ..
+    } = ready;
     timeout(Duration::from_secs(10), async {
         use commonfabric_core_server::protocol::{ClientMessage, SubscribeMessage, ViewWindow};
         use futures_util::SinkExt;
@@ -1616,10 +1820,6 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         let response = socket::receive(&mut ws).await;
         let ServerMessage::First(first) = response else {
             panic!("{response:?}")
-        };
-        let has_text = |rows: &[u8], text: &str| {
-            let encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            rows.windows(encoded.len()).any(|w| w == encoded)
         };
         assert!(has_text(&first.rows, "waiting"));
         let (mut stream, _) = service.accept().await.unwrap();

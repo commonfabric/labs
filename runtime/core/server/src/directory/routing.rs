@@ -3902,6 +3902,13 @@ impl Live {
                             Some(&mut fanout),
                             background,
                         );
+                        // Even an unchanged pending indicator can stand for
+                        // a new prompt. Keep only the subscription identity
+                        // until the connector worker can check it again.
+                        if result.is_some() && !read.missing_requests.is_empty() {
+                            self.application.refresh_demand.insert((peer.id, sub));
+                            self.application.pending = true;
+                        }
                         demand.application = Some(read);
                         match result {
                             Some(Released::Pending(job)) => {
