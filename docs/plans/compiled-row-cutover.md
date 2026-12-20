@@ -156,8 +156,12 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          the store tests reject an unsupported import or root, a
          mismatched root hash and a damaged evidence blob. Restoring
          the original bytes lets the upgrade succeed.
-   - [ ] Check for unavailable execution profiles across the retained
-         replay window.
+   - [x] Check that the verifier supports the execution profiles of
+         retained applied handler events and embedded source plans
+         (PLAN-13, STORE-71). At [`07911c0a07`](https://github.com/commonfabric/labs/commit/07911c0a0735cb28c355d69d3bb7e90f24a6fc2d),
+         the upgrade tests reject unavailable profiles on handler plans,
+         source roots and imports. Trimming the last event that needs
+         the unavailable profile lets the upgrade proceed.
 4. [ ] Apply the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
        in plain evaluation (LANG-2). Reconcile compound keys with the
        operation library's scalar input restriction. Replay the Map and
