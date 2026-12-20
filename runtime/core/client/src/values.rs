@@ -106,12 +106,10 @@ pub(crate) fn output(value: &Value, base: &Address) -> Result<Json> {
         Value::Bool(v) => json!(v),
         Value::Number(n) => number_output(f64::from_bits(*n)),
         Value::Int(n) => json!(n),
-        // CORE-79 permits lone surrogates. Only the JSON string requires Unicode scalars.
-        Value::Text(bytes) => json!(String::from_utf16_lossy(
-            &Text::from_index_key(bytes)
-                .map_err(|_| "Invalid text")?
-                .to_utf16()
-        )),
+        Value::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => json!(text),
+            Err(_) => json!({"utf16": unpaired_units(bytes)?}),
+        },
         Value::Bytes(bytes) | Value::Opaque(bytes) => json!(hex::encode(bytes)),
         Value::Ref(id) => json!(at(base, Entity::Row(*id), vec![])?.to_string()),
         Value::Enum(n) => json!(n),
@@ -221,6 +219,34 @@ fn fields<'a>(fs: &'a [Field], args: &'a Json) -> Result<Vec<(&'a Field, &'a Jso
     Ok(pairs)
 }
 
+/// CORE-79 permits unpaired surrogates. Validate the extended UTF-8
+/// encoding before returning units that a Rust string cannot hold.
+pub(super) fn unpaired_units(bytes: &[u8]) -> Result<Vec<u16>> {
+    Ok(Text::from_index_key(bytes)
+        .map_err(|_| "Invalid text")?
+        .to_utf16())
+}
+
+fn text_input(v: &Json) -> Result<Text> {
+    if let Some(s) = v.as_str() {
+        return Ok(s.into());
+    }
+    let invalid = || usage("Expected a string or UTF-16 units containing an unpaired surrogate");
+    let fields = v.as_object().filter(|m| m.len() == 1).ok_or_else(invalid)?;
+    let units = fields
+        .get("utf16")
+        .and_then(Json::as_array)
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|u| u16::try_from(u.as_u64()?).ok())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    if char::decode_utf16(units.iter().copied()).all(|c| c.is_ok()) {
+        return Err(invalid().into());
+    }
+    Ok(Text::from_utf16(&units))
+}
+
 fn text(v: &Json) -> Result<&str> {
     Ok(v.as_str().ok_or_else(|| usage("Expected string"))?)
 }
@@ -266,7 +292,7 @@ async fn input(
             "bool" | "boolean" => Input::Bool(v.as_bool().ok_or_else(invalid)?),
             "number" => Input::Number(Number::new(number_input(v).ok_or_else(invalid)?)),
             "int" => Input::Int(v.as_i64().ok_or_else(invalid)?),
-            "text" | "string" => Input::Text(text(v)?.into()),
+            "text" | "string" => Input::Text(text_input(v)?),
             "bytes" => Input::Bytes(Bytes(hex::decode(text(v)?).map_err(|_| invalid())?)),
             "blob" => Input::Blob(
                 Box::new(commonfabric_core_protocol::argument::BlobRef {
@@ -466,7 +492,8 @@ fn binding(v: &Json) -> Result<Value> {
     Ok(match v {
         Json::Null => Value::Unit,
         Json::Bool(b) => Value::Bool(*b),
-        Json::String(s) => Value::text(&s.as_str().into()),
+        Json::String(_) => Value::text(&text_input(v)?),
+        Json::Object(map) if map.contains_key("utf16") => Value::text(&text_input(v)?),
         Json::Object(map) if map.len() == 1 && v["int"].is_i64() => {
             Value::Int(v["int"].as_i64().unwrap())
         }
@@ -518,7 +545,7 @@ pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {
                     }
                     Value::Record(bindings)
                 }
-                "text" | "string" => Value::text(&text(v)?.into()),
+                "text" | "string" => Value::text(&text_input(v)?),
                 _ => return Err(usage("Unknown space verb field type").into()),
             },
         );
@@ -545,15 +572,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_replaces_only_unpaired_surrogates_in_a_read() {
-        let base = crate::parse_lenient("cf://example.com", None).unwrap();
-        let text = Text::from_utf16(&[0xd800, 0x61, 0xdc00, 0xd83d, 0xde00]);
+    fn unpaired_surrogates_round_trip_through_nested_json_bindings() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        let units = [0xd800, 0x61, 0xdc00, 0xd83d, 0xde00];
         let value = Value::Array(vec![
-            Some(Value::Text(text.index_key().to_vec())),
-            Some(Value::Bool(true)),
+            Some(Value::text(&Text::from_utf16(&units))),
+            Some(Value::text(&"�a�😀".into())),
         ]);
-        assert_eq!(output(&value, &base).unwrap(), json!(["�a�😀", true]));
+        let encoded = output(&value, &base)?;
+        assert_eq!(encoded, json!([{"utf16":units}, "�a�😀"]));
+        assert_eq!(binding(&encoded)?, value);
         assert!(output(&Value::Text(vec![0xff]), &base).is_err());
+        for invalid in [
+            json!({"utf16":[-1]}),
+            json!({"utf16":[65536]}),
+            json!({"utf16":[0.1]}),
+            json!({"utf16":[0xd800], "extra":1}),
+            json!({"utf16":[0xd83d, 0xde00]}),
+            json!({"utf16":"invalid"}),
+        ] {
+            assert!(binding(&invalid).is_err());
+        }
+        Ok(())
     }
 
     #[test]

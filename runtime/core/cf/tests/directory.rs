@@ -2661,6 +2661,30 @@ fn special_numbers_survive_a_call_and_read_after_restart() {
     assert_eq!(column(&reply), numbers);
 }
 
+#[test]
+fn unpaired_surrogates_stay_distinct_from_replacement_characters() {
+    let s = Server::start();
+    let (_, app, _) = install_newest(&s, NEWEST);
+    let keys = [
+        json!({"utf16":[0xd800, 0x61, 0xdc00, 0xd83d, 0xde00]}),
+        json!("�a�😀"),
+    ];
+    let rows = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| json!({"0":i,"1":key}))
+        .collect::<Vec<_>>();
+    let input = json!({"0":rows}).to_string();
+    let receipt = s.ok(&["call", &format!("{app}/fill"), &input]);
+    assert_eq!(receipt["status"], "committed");
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let reply = s.ok(&["read", &format!("{app}/newestKeys")]);
+    assert_eq!(column(&reply), [keys[1].clone(), keys[0].clone()]);
+}
+
 /// A client can search, write and replace one subscription on one lease.
 /// Check the projected search against an independent full scan.
 #[test]
