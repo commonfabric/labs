@@ -26,11 +26,11 @@ pub fn read_batch(
     batch: u64,
 ) -> Result<Option<BatchRecord>> {
     check_generation(snapshot.db(), generation)?;
-    read_batch_from(snapshot.db(), batch, true).map(|r| r.map(|(record, _)| record))
+    read_batch_from(snapshot.db(), batch, |_| true).map(|r| r.map(|(record, _)| record))
 }
 
-/// Checks the catalog lookups replay needs before upgrading a store (STORE-71).
-/// Plan hashes and outcomes are inline, even for external arguments.
+/// Checks catalog references and embedded plans before upgrading a store (STORE-71).
+/// Only source installs need their external evidence to recover plan bytes.
 pub(crate) fn check_replay_plans(db: &Database) -> Result<()> {
     let floor = meta(db, "history_floor")?;
     let head = head_batch(db)?;
@@ -38,12 +38,14 @@ pub(crate) fn check_replay_plans(db: &Database) -> Result<()> {
         return Err(Error::Format("History floor cannot pass the head"));
     }
     for batch in floor.max(1)..=head {
-        let (record, _) = read_batch_from(db, batch, false)?
+        let (record, _) = read_batch_from(db, batch, BatchRecord::is_source_install)?
             .ok_or(Error::Format("Batch log has a gap in retained history"))?;
-        // Source installs carry their executables in evidence. Space verbs
-        // replay the recorded mutations without calling a handler.
-        if record.is_source_install()
-            || crate::history::is_builtin_history(&record)
+        if record.is_source_install() {
+            record.decode_source_install()?;
+            continue;
+        }
+        // Direct history operations and space verbs do not call a handler.
+        if crate::history::is_builtin_history(&record)
             || (matches!(record.events.as_slice(), [event] if event.plan_hash == [0; 32])
                 && record
                     .plane_records
@@ -104,7 +106,7 @@ pub(crate) fn trim_one(
         return Ok((floor, false));
     }
     if floor != 0 {
-        let (removed, arguments) = read_batch_from(db, floor, false)?
+        let (removed, arguments) = read_batch_from(db, floor, |_| false)?
             .ok_or(Error::Format("Batch log has a gap in retained history"))?;
         let latest = removed
             .events
@@ -253,7 +255,11 @@ pub(crate) fn purge_deferred(
 type StoredBatch = (BatchRecord, Vec<[u8; 32]>);
 
 /// Reads the record at the specified primary key and checks its identity.
-fn read_batch_from(db: &Database, batch: u64, materialize: bool) -> Result<Option<StoredBatch>> {
+fn read_batch_from(
+    db: &Database,
+    batch: u64,
+    materialize: impl FnOnce(&BatchRecord) -> bool,
+) -> Result<Option<StoredBatch>> {
     let records = db.query(
         "SELECT record FROM batch_log WHERE batch = ?",
         [sql_position(batch)?],
@@ -266,7 +272,7 @@ fn read_batch_from(db: &Database, batch: u64, materialize: bool) -> Result<Optio
             let (mut record, external) = decode_at(batch, &bytes)?;
             let references = if external {
                 super::arguments::restore_batch(
-                    materialize.then_some(db),
+                    materialize(&record).then_some(db),
                     &mut record,
                     bytes.starts_with(super::codec::EVIDENCE_PREFIX),
                 )?

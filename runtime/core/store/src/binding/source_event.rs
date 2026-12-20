@@ -4,7 +4,10 @@
 
 use commonfabric_core_ir::{
     bundle::{SourceBundle, content_hash},
-    plan::{decode_executable, encode_executable, executable_hash},
+    plan::{
+        ExecutablePlan, decode_executable, decode_hashed_executable, encode_executable,
+        executable_hash,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,10 +66,58 @@ struct Declaration {
     debug: Option<Vec<u8>>,
 }
 
+pub(crate) struct DecodedInstallation {
+    saved: Installation,
+    decoded: Vec<ExecutablePlan>,
+    bound: u64,
+}
+
 impl BatchRecord {
     /// Identifies a LIFE-55 batch for dispatch to `replay_source_batch`.
     pub fn is_source_install(&self) -> bool {
         matches!(self.events.as_slice(), [event] if event.target == TARGET)
+    }
+
+    /// Upgrades and replay must accept the same embedded plans (STORE-71).
+    pub(crate) fn decode_source_install(&self) -> Result<DecodedInstallation> {
+        let invalid = || Error::Format("Invalid source installation batch");
+        if !self.is_source_install() {
+            return Err(invalid());
+        }
+        let event = &self.events[0];
+        let evidence = event.evidence.as_deref().ok_or_else(invalid)?;
+        if !event.arguments.is_empty()
+            || event.admitted_at_ms != self.header.coarse_time_ms
+            || !self.prior_rows.is_empty()
+            || !self.plane_records.is_empty()
+            || !self.remote_basis.is_empty()
+            || event.outcome != EventOutcome::Accepted(content_hash(evidence).to_vec())
+        {
+            return Err(invalid());
+        }
+        let saved: Installation = from_bytes(evidence)?;
+        let bound = saved
+            .ingress_bound
+            .map_or(event.ingress, u64::from_le_bytes);
+        if bound < event.ingress || !saved.canonical(evidence)? {
+            return Err(invalid());
+        }
+        let (root, imports) = saved.plans.split_last().ok_or_else(invalid)?;
+        let mut decoded = Vec::with_capacity(saved.plans.len());
+        for import in imports {
+            decoded.push(decode_executable(&import.executable)?);
+        }
+        let (plan, hash) =
+            decode_hashed_executable(&root.executable).map_err(|error| Error::Plan(error.rule))?;
+        if hash.0 != event.plan_hash {
+            return Err(invalid());
+        }
+        decoded.push(plan);
+        Ok(DecodedInstallation {
+            saved,
+            decoded,
+            bound,
+        })
     }
 }
 
@@ -183,32 +234,19 @@ impl Sequencer<'_> {
         let head = self.durable();
         let mut positions = head.partition_positions.clone();
         positions.insert(0, head.space_position);
-        if !record.is_source_install()
+        if head.batch.checked_add(1) != Some(batch)
             || record.header.generation != head.generation
             || record.header.space_position != head.space_position
             || record.header.partition_positions != positions
         {
             return Err(invalid());
         }
+        let DecodedInstallation {
+            saved,
+            decoded,
+            bound,
+        } = record.decode_source_install()?;
         let event = &record.events[0];
-        let evidence = event.evidence.as_deref().ok_or_else(invalid)?;
-        if self.durable().batch.checked_add(1) != Some(batch)
-            || !event.arguments.is_empty()
-            || event.admitted_at_ms != record.header.coarse_time_ms
-            || !record.prior_rows.is_empty()
-            || !record.plane_records.is_empty()
-            || !record.remote_basis.is_empty()
-            || event.outcome != EventOutcome::Accepted(content_hash(evidence).to_vec())
-        {
-            return Err(invalid());
-        }
-        let saved: Installation = from_bytes(evidence)?;
-        let bound = saved
-            .ingress_bound
-            .map_or(event.ingress, u64::from_le_bytes);
-        if bound < event.ingress || !saved.canonical(evidence)? {
-            return Err(invalid());
-        }
         let bundle = SourceBundle::decode(&saved.bundle)?;
         let files = SourceFiles {
             entry: bundle.entry,
@@ -226,14 +264,6 @@ impl Sequencer<'_> {
             None => None,
         };
         let source = files.record(saved.compiler_version)?;
-        let decoded = saved
-            .plans
-            .iter()
-            .map(|d| decode_executable(&d.executable))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if executable_hash(decoded.last().ok_or_else(invalid)?)?.0 != event.plan_hash {
-            return Err(invalid());
-        }
         let plans = decoded
             .iter()
             .zip(&saved.plans)

@@ -2601,7 +2601,7 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
 
 fn save_source_fixture(
     store: Store,
-    root: &ExecutablePlan,
+    declarations: &[(&ExecutablePlan, &str)],
     text: &str,
     signer: Option<Box<commonfabric_core_identity::PublicKey>>,
     provenance: Option<commonfabric_core_store::space::Provenance>,
@@ -2629,12 +2629,15 @@ fn save_source_fixture(
         modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
         lock: b"exact lock".to_vec(),
     };
-    let plans = [SourcePlan {
-        plan: root,
-        entry: &files.entry,
-        export: "Entry",
-        debug: Some(b"frame"),
-    }];
+    let plans = declarations
+        .iter()
+        .map(|&(plan, export)| SourcePlan {
+            plan,
+            entry: &files.entry,
+            export,
+            debug: Some(b"frame"),
+        })
+        .collect::<Vec<_>>();
     let record = files.record("build-17").unwrap();
     let install = SourceInstall::new(entry, 10, &plans, &record, &files).unwrap();
     let result = sequencer.save_source_with_provenance(
@@ -2732,7 +2735,7 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
     };
     let (store, result) = save_source_fixture(
         seed(&path),
-        &root,
+        &[(&root, "Entry")],
         "indexed",
         Some(Box::new(key)),
         Some(provenance.clone()),
@@ -2819,13 +2822,99 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
 }
 
 #[test]
+fn upgrade_checks_source_installations_even_with_an_intact_catalog() -> Result<()> {
+    use commonfabric_core_ir::{
+        bundle::content_hash,
+        plan::{CodecError, encode_executable},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("save.sqlite");
+    let root = plan();
+    let mut import = plan();
+    import.header.lineage = LineageId([43; 32]);
+    let (store, report) = save_source_fixture(
+        Store::open(&path)?,
+        &[(&import, "Child"), (&root, "Entry")],
+        &"x".repeat(8192),
+        None,
+        None,
+    );
+    let generation = report?.durable.generation;
+    let original = record(&store, generation, 1);
+    store.park()?;
+
+    let db = Connection::open(&path)?;
+    db.execute("UPDATE meta SET v=x'35' WHERE k='format'", [])?;
+    let external: Vec<u8> =
+        db.query_row("SELECT record FROM batch_log WHERE batch=1", [], |row| {
+            row.get(0)
+        })?;
+    let replace = |bytes: &[u8]| db.execute("UPDATE batch_log SET record=? WHERE batch=1", [bytes]);
+    let format = || {
+        db.query_row("SELECT v FROM meta WHERE k='format'", [], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+    };
+    for plan in [&import, &root] {
+        let mut broken = original.clone();
+        let event = &mut broken.events[0];
+        let evidence = event.evidence.as_mut().unwrap();
+        let frame = encode_executable(plan)?;
+        let start = evidence
+            .windows(frame.len())
+            .position(|bytes| bytes == frame)
+            .unwrap();
+        // Keep the envelope digest valid so the failure comes from decoding the plan.
+        evidence[start + 5] = 0;
+        event.outcome = EventOutcome::Accepted(content_hash(evidence).to_vec());
+        replace(&broken.encode()?)?;
+        assert!(matches!(
+            Store::open(&path),
+            Err(Error::Plan(CodecError::UnsupportedFormat))
+        ));
+        assert_eq!(format()?, b"5");
+    }
+    let mut wrong = original.clone();
+    wrong.events[0].plan_hash = [0; 32];
+    replace(&wrong.encode()?)?;
+    assert!(matches!(
+        Store::open(&path),
+        Err(Error::Format("Invalid source installation batch"))
+    ));
+    assert_eq!(format()?, b"5");
+
+    replace(&external)?;
+    let evidence = original.events[0].evidence.as_deref().unwrap();
+    let set_blob = |bytes: &[u8]| {
+        db.execute(
+            "UPDATE blobs SET bytes=? WHERE hash=?",
+            params![bytes, content_hash(evidence)],
+        )
+    };
+    assert_eq!(set_blob(b"damaged")?, 1);
+    assert!(matches!(
+        Store::open(&path),
+        Err(Error::Format("Invalid logged argument reference"))
+    ));
+    assert_eq!(format()?, b"5");
+
+    assert_eq!(set_blob(evidence)?, 1);
+    drop(db);
+    let store = Store::open(&path)?;
+    assert_eq!(record(&store, generation, 1), original);
+    Ok(())
+}
+
+#[test]
 fn source_events_replay_the_original_files_and_roll_back_with_the_log() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("save.sqlite");
     let open = || Store::open(&path).unwrap();
     let root = plan();
     let hash = executable_hash(&root).unwrap();
-    let save = |store, text: &str| save_source_fixture(store, &root, text, None, None);
+    let save =
+        |store, text: &str| save_source_fixture(store, &[(&root, "Entry")], text, None, None);
     let store = open();
     let db = Connection::open(&path).unwrap();
     db.execute_batch("CREATE TRIGGER fail_log BEFORE INSERT ON batch_log BEGIN SELECT RAISE(ABORT, 'fail log'); END;").unwrap();
