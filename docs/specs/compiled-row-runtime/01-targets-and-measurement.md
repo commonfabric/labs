@@ -500,7 +500,7 @@ five large-store sizes:
 | --- | --- |
 | Wire overhead of one high-frequency continuation `micro` frame (CONN-6 envelope without `request_id`, `session_slot`, `burst_slot`, `burst_seq`, and 16-byte keyed hash, apart from `step_bytes`), and of a burst's opening `micro` frame (also binding the 32-byte `space_digest` of SPACE-1, 32-byte `plan_hash`, direct `DATA-17` target identifiers, `burst_id`, optional `after_burst_id`, and `created_at_ms` to `burst_slot`) | At most 36 bytes on a continuation frame, and at most 256 bytes on an opening frame, measured on encoded CONN-2 vectors for both instance and rotated row-bound targets |
 | Wire bytes of one key-indexed ML-DSA-65 interaction signature (`session_slot`, framing, and 3,309-byte signature, with no repeated public key) | At most 3,328 bytes |
-| Server memory per additional active viewer class on the open 10,000-row board workload with one 50-row sorted window subscribed per class and user-partition and `Home` wish bindings held fixed | At most 64 KiB in both the space's allocator arena and process resident memory across 16 additional viewer classes, printed beside floor F42 |
+| Server memory per additional active viewer class on the open 10,000-row board workload with one 50-row sorted window subscribed per class and user-partition and `Home` wish bindings held fixed | Across 16 additional viewer classes, at most 64 KiB per class in each of the space's arena, live Rust allocations and live SQLite allocations when available. Report process resident memory separately beside floor F42 |
 | Parked non-rule-backed `DerivedExport` spaces woken on the foreground commit turn of an upstream space (and while `background_catchup` is `measure-only`) | 0 wakes, 0 pages read, and 0 bytes written (pages read and syncs of SERVER-63's optional idle `budgeted` sweep are counted and reported apart) |
 
 ## Controls
@@ -791,8 +791,13 @@ separately.
   targets) and for key-indexed signatures hold the protocol bounds table.
   With 16 additional viewer classes subscribed to one 50-row sorted window
   each on the open 10,000-row board workload (holding user-partition and
-  `Home` wish bindings fixed), both the space's arena and process resident
-  memory grow by at most 64 KiB per additional viewer class. In a hot
+  `Home` wish bindings fixed), the space's arena, live Rust
+  allocations and live SQLite allocations (when measured) each grow by at
+  most 64 KiB per additional viewer class. Check the counters separately
+  because their coverage overlaps. The allocator can retain resident
+  pages after freeing objects, so use live bytes to measure the cost of
+  retaining the classes. Report process resident memory separately as a
+  diagnostic. In a hot
   diamond ($C \to \{B_1, B_2\} \to A$) with 1,000 parked non-rule-backed
   derived-export consumers also bound to $C$ and `background_catchup` set to
   `measure-only`, a commit in $C$ evaluates $A$ once and performs zero wakes,

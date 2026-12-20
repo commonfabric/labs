@@ -60,6 +60,13 @@ can join existing spaces but cannot create one.
 The optional booleans `sender_role` and `invitation_by_secret` default to false.
 Set `invitation_lifetime_ms` to a positive bound for invitations.
 
+The temporary `require_plan_endorsement` flag in `creation.json` defaults to
+false. Any pattern can declare a trusted action in its verified template. To
+restrict these actions to approved plans or bindings, set the flag to true and
+configure
+[reviewed pattern actions](../../../docs/development/cf.md#reviewed-pattern-actions).
+Both modes require the person's signed confirmation.
+
 To enable file uploads, set positive values for `max_file_bytes`,
 `max_pending_file_bytes` (per principal per space), and `upload_lifetime_ms` in
 `creation.json`. Each defaults to zero. The optional `file_retention_ms`

@@ -664,6 +664,43 @@ async fn scale(
         measured.1,
     )
 }
+
+// The browser signs the rendered action directly, without requesting a nonce.
+#[tokio::test]
+async fn direct_signed_action_checks_the_deployment_policy_at_commit() -> HostResult<()> {
+    for settings in [json!({}), json!({"require_plan_endorsement":true})] {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (lock, plan, hash) = setup_board(dir, 100, &[1]).await;
+        let instance = installed::root(dir, 7, &key(1), &plan);
+        fs::write(dir.join("creation.json"), settings.to_string())?;
+        let server = Server::start(dir, 99).await;
+        let (browser, session) = signed_socket(&server).await;
+        let (mut browser, first) = socket::subscription(
+            browser,
+            id(7).to_vec(),
+            instance.to_vec(),
+            false,
+            lock.views.active["entry#default.[UI]"],
+        )
+        .await;
+        let signed = reviewed(&first, &session, instance, &plan, hash.0, 77, None);
+        let frame = FrameMessage::decode_batch(&exchange(&mut browser, signed).await)?.0;
+        let outcome = &frame.outcomes[0].kind;
+        if settings["require_plan_endorsement"] == true {
+            assert!(
+                matches!(outcome, Outcome::Refused { reason } if reason.class() == call::ReasonClass::Evidence),
+                "{frame:?}"
+            );
+        } else {
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{frame:?}");
+        }
+        drop(browser);
+        server.stop().await;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn t_tgt_15_ordinary_and_reviewed_pairs() {
     if !measure::child() {
@@ -1476,17 +1513,36 @@ async fn t_tgt_15_viewer_class_memory_bound() {
             delta as f64 / classes as f64
         );
     };
-    report("arena", after.arena as i128 - before.arena as i128);
-    report("rust_live", after.rust as i128 - before.rust as i128);
-    if let (Some(start), Some(end)) = (before.sqlite, after.sqlite) {
-        report("sqlite_live", i128::from(end) - i128::from(start));
+    let arena = after.arena as i128 - before.arena as i128;
+    let rust = after.rust as i128 - before.rust as i128;
+    let sqlite = before
+        .sqlite
+        .zip(after.sqlite)
+        .map(|(start, end)| i128::from(end) - i128::from(start));
+    report("arena", arena);
+    report("rust_live", rust);
+    if let Some(delta) = sqlite {
+        report("sqlite_live", delta);
     } else {
         eprintln!("F42 sqlite_live unavailable");
     }
     report("rss", after.rss as i128 - before.rss as i128);
-    let arena = after.arena.saturating_sub(before.arena);
-    let rss = after.rss.saturating_sub(before.rss);
-    assert!(arena <= 16 * 65536 && rss <= 16 * 65536);
+    // Resident pages can remain mapped after a free. Check live allocations
+    // independently of the arena, which can include the same bytes.
+    assert_eq!(classes, 16);
+    assert!(
+        before.rust > 0 && after.rust > 0,
+        "missing live Rust allocation samples"
+    );
+    let budget = classes as i128 * 64 * 1024;
+    assert!(arena <= budget, "space arena grew by {arena} bytes");
+    assert!(rust <= budget, "live Rust allocations grew by {rust} bytes");
+    if let Some(delta) = sqlite {
+        assert!(
+            delta <= budget,
+            "live SQLite allocations grew by {delta} bytes"
+        );
+    }
     for (mut child, mut signal) in viewers {
         signal.write_u8(0).await.unwrap();
         assert!(child.wait().unwrap().success());

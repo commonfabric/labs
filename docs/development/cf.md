@@ -463,18 +463,23 @@ drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
 ## Reviewed pattern actions
 
 For a `TrustedActionWrite` handler, use the control that discloses the
-reviewed values in the shell. In `creation.json`, list a plan's lowercase
-hex hash in `endorsed_plans` to let the directory derive reviewed controls
-and inputs from its verified templates. The list defaults to empty.
+reviewed values in the shell. The person confirms the action there.
+By default, any pattern can declare these controls in its own verified
+templates. This temporary policy applies even if `endorsed_plans` has
+entries. It grants no space permissions or authority to release private data.
+
+For independent approval, set `require_plan_endorsement` to `true` in
+`creation.json` and restart the server. List each approved plan's lowercase
+hex hash in `endorsed_plans` or approve individual bindings below. A server
+with this flag set and neither kind of approval refuses the action.
 
 To endorse a single binding, add a `reviewed_actions` entry with
 `"kind": "template"`. Set `verb` to the handler ID and name the exact plan
 hash, template hash, and action node. An omitted `kind` or `"kind": "verb"`
 selects an exported verb by ID and requires review even when the browser
 addresses its handler directly. An explicit template binding takes
-precedence even for a listed plan. If its inputs differ from the mounted
-control's inputs, the directory refuses the action. Without either form
-of endorsement, the directory refuses review and commit. Calling the
+precedence in both modes. If its inputs differ from the mounted
+control's inputs, the directory refuses the action. Calling the
 exported verb with `cf call` cannot supply a mounted control's gesture.
 
 Each plan can have one entry per exported verb ID and one per distinct

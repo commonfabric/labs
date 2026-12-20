@@ -81,6 +81,10 @@ pub struct CreationPolicy {
     #[serde(default)]
     pub preview_rate: Option<u32>,
 
+    /// Require deployment approval for verified template bindings (CLIENT-70).
+    #[serde(default)]
+    pub require_plan_endorsement: bool,
+
     /// Plan hashes whose verified template bindings the deployment endorses.
     #[serde(default)]
     pub endorsed_plans: BTreeSet<String>,

@@ -425,7 +425,7 @@ states that the verb admits a principal whose role is `sender`, and
   on a reviewed action of `h` (§8.15.9, CLIENT-65). It takes no name for
   the action or for the surface (LANG-23). The action is an event binding
   of `h` in a view (LANG-122), and the surface is the template that holds
-  the binding, which a trust statement endorses by its hash (CLIENT-70).
+  the binding, subject to the deployment policy in CLIENT-70.
   An event that another handler sends, a rule's firing, an effect's
   response, an event from a guest frame, an event to `h` as an exported
   verb from a tool, and an event from a session with an `acts-for` link

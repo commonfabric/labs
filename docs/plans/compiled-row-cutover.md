@@ -1,9 +1,8 @@
 # Compiled-row cutover
 
-**Hold the merge and the Topics transfer.** Estuary is writable and remains
-the source of truth for discussions. The compiled-row CLI defaults to
-Watershed. Do not use that default for live discussion until the transfer
-is verified.
+**Hold the merge for the owner.** The compiled-row CLI defaults to
+Watershed. Keep general writes closed during the Topics transfer and
+verify the destination before reopening them.
 
 [Implementation PR #10529](https://github.com/commonfabric/labs/pull/10529)
 lands the runtime and the [specification](../specs/compiled-row-runtime/README.md)
@@ -20,8 +19,10 @@ Checks on this revision do not cover follow-up patches.
       FUSE mount. Keep `patterns-legacy/` outside live pattern checks.
       The [iframe bundle gate](../../tasks/test-topology/gates.ts) covers
       two examples and six showcases.
-- [x] Meet the warm FabriChat send target on Watershed. The 100-message
-      Chrome room measured 42.65 ms against 50 ms at `586c5bac2b`.
+- [ ] Verify the 50 ms warm FabriChat send target on Watershed. Check
+      the new message in the visible timeline. In the 100-message room at
+      `69c97ce59e`, the sent text reached the DOM outside the viewport.
+      The next animation frame alone cannot establish visible delivery.
       Keep both durability barriers in the harness. The 100-session
       [AGENT-46](../specs/compiled-row-runtime/29-harness-targets-and-conformance.md)
       target is 12 ms median and 20 ms p95.
@@ -61,10 +62,12 @@ Checks on this revision do not cover follow-up patches.
       `runtime/client` imports, profile lookup, delegated devices and Loom
       panels. Keep the pattern evaluation curriculum running against it.
 
-## Topics transfer (paused)
+## Topics transfer
 
-Only Topics is in scope before the merge. Wait for explicit authorization
-to freeze or copy. A rehearsal dump is unsuitable for the final transfer.
+Only Topics is in scope before the merge. The authorized transfer uses
+a fresh export after the Estuary freeze. At `07c3924df8`, all import batches
+have committed. Verify each discussion and the final grants before opening
+the destination.
 
 1. Check destination identity, contents and permissions again. Stop on any
    unexpected rows. Take a restorable backup, save the complete Estuary
@@ -206,6 +209,12 @@ fixtures and agreement across Rust, the browser and the authoring tools.
 
 ### Security, parity and performance
 
+- [ ] Replace the [temporary self-declaration policy](../development/EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
+      when the server can enforce the agreed trust policy for installed
+      plans and their successors. Strict mode checks exact plan hashes and
+      explicit bindings. Track succession under LABEL-97 separately.
+      Check a confirmed FabriChat send and
+      reload on Watershed without a per-build configuration change.
 - [ ] Specify explicit declassification through a trusted action with
       self-certification initially. Bind the reviewed value, source version,
       issuer, session and destination audience to one gesture. Refuse replay
@@ -234,7 +243,9 @@ fixtures and agreement across Rust, the browser and the authoring tools.
 - [x] Report live Rust and SQLite allocation deltas separately from
       space arena and process RSS growth. See the
       [T-TGT-15 viewer memory record](../history/development/performance/2026-12-20-viewer-memory.md)
-      for the test configuration, measurements and limits.
+      for the initial test configuration and measurements. Gate the space
+      arena, live Rust allocations and live SQLite bytes when available
+      separately at 64 KiB per additional class. Report RSS separately.
 - [ ] Rerun the [mail workload](../../runtime/core/workloads/mail/README.md)
       on Watershed at 215,000 and one million messages. At one million,
       improve bulk writes from 120 toward 400 rows/s and restart reads
