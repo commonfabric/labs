@@ -6,6 +6,7 @@ use commonfabric_core_ir::plan::Function;
 mod application;
 mod guest;
 mod list;
+mod presence;
 mod selection;
 mod style;
 
@@ -794,6 +795,44 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
+    // A closed application has no source arrays or parameters. Its
+    // function can still depend on the queries it reads.
+    fn closed_query(
+        &mut self,
+        query: QueryId,
+        row_type: TypeId,
+        function: FunctionId,
+        inputs: Set<ViewInput>,
+    ) {
+        let node = NodeId(0);
+        self.plan.queries.insert(
+            query,
+            QueryDef {
+                parameters: vec![],
+                nodes: vec![QueryNode {
+                    row_type,
+                    operator: Operator::Apply {
+                        sources: vec![],
+                        function,
+                    },
+                }],
+                output: QueryEdge { node, row_type },
+                viewer_dependent: false,
+                inputs,
+                identity: ElementIdentity::Untraced,
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+                guards: vec![],
+            },
+        );
+        for target in [
+            LabelTarget::ElementOrder { query, node },
+            LabelTarget::ElementExistence { query, node },
+        ] {
+            self.plan.labels.insert(target, LabelExpr::Dynamic);
+        }
+    }
+
     /// Mounts one provider projection behind a parameterless interface row.
     /// The nested view owns the typed holes, captures and region selectors,
     /// which can differ even between providers of the same interface.
@@ -817,33 +856,7 @@ impl<'a> Lower<'a, '_> {
             value: Some(rows.id),
         };
         let function = self.finish(frame, rows.ty, false)?;
-        let node = NodeId(0);
-        self.plan.queries.insert(
-            query,
-            QueryDef {
-                parameters: vec![],
-                nodes: vec![QueryNode {
-                    row_type,
-                    operator: Operator::Apply {
-                        sources: vec![],
-                        function,
-                    },
-                }],
-                output: QueryEdge { node, row_type },
-                viewer_dependent: false,
-                inputs: Set::new(),
-                identity: ElementIdentity::Untraced,
-                row_set_mode: RowSetMode::Strict,
-                evaluation: Evaluation::Recompute,
-                guards: vec![],
-            },
-        );
-        for target in [
-            LabelTarget::ElementOrder { query, node },
-            LabelTarget::ElementExistence { query, node },
-        ] {
-            self.plan.labels.insert(target, LabelExpr::Dynamic);
-        }
+        self.closed_query(query, row_type, function, Set::new());
         let view = &self.plan.views[&local];
         let item = view
             .template
@@ -965,9 +978,18 @@ impl<'a> Lower<'a, '_> {
             }
             _ => return Err(f.fail("expected a conditional JSX child")),
         };
-        self.branch_template(f, p, test, ids, |this, inner, arm, i| {
+        let start = p.values.len();
+        let region = self.branch_template(f, p, test, ids, |this, inner, arm, i| {
             this.template_root(inner, arm, branches[i])
-        })
+        })?;
+        if branches[0].is_none()
+            && p.values.len() == start + 1
+            && let TemplateNode::Region { selector, .. } = &region
+            && let Some(list) = self.presence_region(f, p, test, ids, *selector)?
+        {
+            return Ok(list);
+        }
+        Ok(region)
     }
 
     fn branch_template(
@@ -1838,7 +1860,7 @@ impl<'a> Lower<'a, '_> {
                 .facts
                 .calls
                 .values()
-                .any(|(_, t, _)| matches!(t,Ty::Author(name) if name=="members"))
+                .any(|(_, t, _)| matches!(t,Ty::Author(name) if name=="members" || name=="present"))
         {
             self.projection = Some(ProjectionSnapshot::new(&f, &parameters, self.graph.budget)?);
         }

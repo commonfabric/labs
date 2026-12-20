@@ -5614,6 +5614,51 @@ fn t_lang_28_presence_is_local_until_a_stored_drop() {
 }
 
 #[test]
+fn t_lang_28_closed_presence_region_keeps_the_durable_projection() {
+    use commonfabric_core_ir::plan::{ParameterSource, ViewId};
+    let source = r#"
+        import {pattern,present,type Presence,type PatternState,type Default,UI} from '@commonfabric/pattern-language';
+        interface State { status:Presence<string>; saved:Default<string,'ready'> }
+        export default pattern((s:PatternState<State>)=>{
+            const busy=present(s.status).filter(e=>e.value==='busy');
+            return {[UI]:<main>{s.saved}{s.saved==='ready' && <section>
+                {busy.length===0 && <p role="status">Nobody</p>}
+            </section>}</main>};
+        });
+    "#;
+    let (compiled, plan) = accepted(&request(source));
+    let view = ViewId(compiled.updated_lock.views.active[&format!("{}.[UI]", compiled.root)]);
+    let root = &plan.queries[&plan.views[&view].query];
+    assert!(
+        root.parameters
+            .iter()
+            .any(|p| matches!(p.source, ParameterSource::Input { .. }))
+    );
+    assert!(root.presence_fields(&plan).is_empty());
+    let child = plan.views.iter().find(|(id, _)| **id != view).unwrap().1;
+    let local = &plan.queries[&child.query];
+    assert_eq!(local.presence_fields(&plan).len(), 1);
+    assert!(local.parameters.is_empty());
+    let mut checked = request(source);
+    checked.lock_mode = LockMode::Check;
+    checked.lock = Some(compiled.updated_lock.clone());
+    assert_eq!(accepted(&checked).0.plan_bytes, compiled.plan_bytes);
+    for mixed in [
+        source.replace("busy.length===0", "busy.length===s.saved.length"),
+        source.replace("Nobody", "{s.saved}"),
+    ] {
+        let (_, plan) = accepted(&request(&mixed));
+        assert_eq!(plan.views.len(), 1);
+        assert_eq!(
+            plan.queries[&plan.views.values().next().unwrap().query]
+                .presence_fields(&plan)
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
 fn t_lang_28_presence_event_reference_sets_the_field() {
     let source = r#"
         import {pattern,present,type Presence,type PatternState,UI} from '@commonfabric/pattern-language';
