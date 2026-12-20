@@ -23,6 +23,9 @@ Checks on this revision do not cover follow-up patches.
       the new message in the visible timeline. In the 100-message room at
       `69c97ce59e`, the sent text reached the DOM outside the viewport.
       The next animation frame alone cannot establish visible delivery.
+      [Window reuse measurements](../history/development/performance/2026-12-20-chat-window-reuse.md)
+      isolate the traffic savings. Profile the remaining server time
+      before delivery and check that the composer leaves the new row visible.
       Keep both durability barriers in the harness. The 100-session
       [AGENT-46](../specs/compiled-row-runtime/29-harness-targets-and-conformance.md)
       target is 12 ms median and 20 ms p95.
