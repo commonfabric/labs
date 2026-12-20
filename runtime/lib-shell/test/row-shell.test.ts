@@ -34,8 +34,12 @@ import {
   verifyRevocation,
 } from "../../client/src/identity/mod.ts";
 import {
+  browserDeployment,
+  connectDevice,
   createRoom,
+  DeviceHandshakeInterrupted,
   DeviceIdentity,
+  deviceSocket,
   guestChannel,
   type RecoveryPeer,
   RowSession,
@@ -83,6 +87,7 @@ function deployment(tamper = false) {
   const bytes = encoder.encode(JSON.stringify(manifest));
   const path = assetPath("build-manifest.json", sha256(bytes).toHex());
   const body = {
+    socket: "/socket",
     builds: [{ manifest: path }, { manifest: "old" }],
     identity: key.did,
   };
@@ -312,6 +317,108 @@ describe("Compiled-row shell", () => {
       },
     );
   }
+
+  it("shares a discovery retry and retires the unproved device session on close", async () => {
+    const original = deployment();
+    const request = globalThis.fetch;
+    const transport = globalThis.WebSocket;
+    const endpoints: string[] = [];
+    try {
+      globalThis.WebSocket = new Proxy(transport, {
+        construct(_target, [url]) {
+          endpoints.push(url);
+          return Object.assign(new EventTarget(), {
+            url,
+            close() {},
+          });
+        },
+      });
+      globalThis.fetch = original.request;
+      const server = await browserDeployment(origin);
+      const channels = server.channels!;
+      const old = await deviceSocket(server);
+      let attempts = 0;
+      globalThis.fetch = (input) =>
+        ++attempts === 1
+          ? Promise.reject(new TypeError("Offline"))
+          : original.request(input);
+      const refresh = channels.refresh();
+      expect(channels.refresh()).toBe(refresh);
+      expect(old.readyState).toBe(WebSocket.CLOSED);
+      const replacement = await deviceSocket(server);
+      expect(attempts).toBe(2);
+      expect(endpoints).toEqual([
+        "wss://server.invalid/socket",
+        "wss://server.invalid/socket",
+      ]);
+      expect(replacement.readyState).toBe(WebSocket.CONNECTING);
+      channels.close();
+      expect(replacement.readyState).toBe(WebSocket.CLOSED);
+      await expect(deviceSocket(server)).rejects.toThrow("Deployment closed");
+    } finally {
+      globalThis.fetch = request;
+      globalThis.WebSocket = transport;
+    }
+  });
+
+  it("rejects a lost device handshake before a driver is ready", async () => {
+    const root = new SigningKey();
+    const device = await DeviceIdentity.link(
+      disk(),
+      () => Promise.resolve(root),
+      BigInt(Date.now() + 60000),
+      () => Promise.resolve(),
+    );
+    const listening = Promise.withResolvers<void>();
+    class Handshake extends EventTarget {
+      override addEventListener(
+        ...args: Parameters<EventTarget["addEventListener"]>
+      ) {
+        super.addEventListener(...args);
+        if (args[0] === "message") listening.resolve();
+      }
+    }
+    const socket = new Handshake() as WebSocket;
+    const pending = connectDevice(
+      {
+        ...deployment(),
+        channels: {
+          open: () => Promise.resolve({ socket }),
+          refresh: () => Promise.resolve(),
+          close() {},
+        },
+      },
+      device,
+      root.did,
+      () => Promise.resolve(),
+    );
+    await listening.promise;
+    socket.dispatchEvent(new CloseEvent("close"));
+    await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+  });
+
+  it("holds device opens until the replacement endpoint verifies", async () => {
+    const original = deployment();
+    const other = deployment();
+    const request = globalThis.fetch;
+    try {
+      globalThis.fetch = original.request;
+      const server = await browserDeployment(origin, original.identity);
+      const response = Promise.withResolvers<Response>();
+      globalThis.fetch = () => response.promise;
+      const refresh = server.channels!.refresh();
+      const open = deviceSocket(server);
+      response.resolve(
+        other.request(new URL("/.well-known/cf-server", origin)),
+      );
+      await Promise.all([
+        expect(refresh).rejects.toThrow("Invalid server description signature"),
+        expect(open).rejects.toThrow("Invalid server description signature"),
+      ]);
+    } finally {
+      globalThis.fetch = request;
+    }
+  });
 
   it("retires a projected action on a terminal send failure", async () => {
     const { original, peer, events } = run(disk());

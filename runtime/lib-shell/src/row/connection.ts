@@ -32,6 +32,9 @@ import {
 } from "./device-identity.ts";
 import { type Deployment, deviceSocket } from "./reload.ts";
 
+/** The transport closed before the server accepted or refused the device. */
+export class DeviceHandshakeInterrupted extends Error {}
+
 /** Starts control handling before the first challenge and keeps it through renewal. */
 export async function connectDevice(
   deployment: Deployment,
@@ -52,7 +55,9 @@ export async function connectDevice(
   let expires = 0n;
   socket.addEventListener("close", () => {
     clearTimeout(renewal);
-    if (!ending) ready.reject(new Error("Connection closed"));
+    if (!ending) {
+      ready.reject(new DeviceHandshakeInterrupted("Connection closed"));
+    }
   }, { once: true });
   socket.addEventListener("message", (event) => {
     try {
@@ -99,8 +104,8 @@ export async function connectDevice(
       }, remaining / 2);
       ready.resolve();
     } catch (error) {
-      socket.close();
       ready.reject(error);
+      socket.close();
     }
   });
   await ready.promise;
@@ -142,7 +147,7 @@ export async function registerHome(
   key: SigningKey,
 ) {
   const space = spaceDigest(key.did);
-  const { socket, homeRoot, profileRoot } = channels?.open(true) ??
+  const { socket, homeRoot, profileRoot } = await channels?.open(true) ??
     await directorySocket(
       base.href,
       identity,

@@ -1,7 +1,10 @@
 /** The byte transport for an authenticated compiled-row session. */
 
 import { parseAddressStrict } from "../address/mod.ts";
-import { deploymentDescription } from "../boot/reload.ts";
+import {
+  deploymentDescription,
+  type SignedDescription,
+} from "../boot/reload.ts";
 import {
   didFromDigest,
   didFromPublicKey,
@@ -479,10 +482,16 @@ const welcomes = new WeakMap<WebSocket, Welcome>();
 const utf8 = new TextEncoder();
 
 /** Resolves the signed endpoint and system lineages for one deployment. */
-export async function directoryEndpoint(origin: URL, identity?: string) {
+export async function directoryEndpoint(
+  origin: URL,
+  identity?: string,
+  initial?: SignedDescription,
+) {
   const { description, received, date } = await deploymentDescription(
     origin,
     identity,
+    fetch,
+    initial,
   );
   if (typeof description.socket !== "string") {
     throw new Error("Missing deployment socket");

@@ -51,9 +51,9 @@ if (script?.src === import.meta.url) {
         /^\/assets\/[a-f0-9]{64}\/(worker\.js|commonfabric_core_wasm\.wasm)$/
           .test(asset)
       ) {
-        fetch(asset, { redirect: "error" }).then((response) =>
-          response.arrayBuffer()
-        ).catch(() => {});
+        fetch(new URL(asset, location.origin), { redirect: "error" }).then((
+          response,
+        ) => response.arrayBuffer()).catch(() => {});
       }
     }
   }

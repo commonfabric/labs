@@ -110,6 +110,44 @@ describe("Shipped row shell", () => {
     }, installBuild("../shell/src/row/start.ts"));
   });
 
+  it("warms local assets and reuses one signed description on update", async () => {
+    const owner = new SigningKey();
+    await withDirectory(owner, owner.did, async (server, manifest) => {
+      const asset = (name: string) =>
+        manifest.files.find((file) => file.name === name)!.path;
+      const worker = asset("worker.js");
+      const wasm = asset("commonfabric_core_wasm.wasm");
+      await chrome(async (page) => {
+        const requests: string[] = [];
+        page.on("request", (request) => requests.push(request.url()));
+        await page.route("https://other.invalid/**", (route) => route.abort());
+        await page.route(server.url + "/", (route) =>
+          route.fulfill({
+            contentType: "text/html",
+            body: `<!doctype html><base href="https://other.invalid/">
+            <script type="module" src="${server.url}${asset("main.js")}"
+              data-worker="${worker}" data-wasm="${wasm}"></script>`,
+          }), { times: 1 });
+        const signIn = page.getByLabel("Identity key file");
+        await page.goto(server.url);
+        await signIn.waitFor({ state: "attached" });
+        expect(requests).toContain(server.url + worker);
+        expect(requests).toContain(server.url + wasm);
+        expect(requests.every((url) => new URL(url).origin === server.url))
+          .toBe(true);
+
+        await page.evaluate(() => history.replaceState({ cfUpdate: true }, ""));
+        requests.length = 0;
+        await page.reload();
+        await signIn.waitFor({ state: "attached" });
+        expect(requests.some((url) => url.endsWith("/build-manifest.json")))
+          .toBe(true);
+        expect(requests.filter((url) => url.endsWith("/.well-known/cf-server")))
+          .toHaveLength(1);
+      });
+    }, install);
+  });
+
   for (
     const end of [
       { kind: "refused", reason: "update-required", features: [] },

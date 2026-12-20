@@ -8,20 +8,61 @@ import { verifyPrincipalSignature } from "../identity/mod.ts";
 import type { EndSession } from "../protocol/mod.ts";
 import { loadBuild } from "./manifest.ts";
 
-/** Verifies a fresh same-authority description against the optional deployment pin. */
+/** Signals a failed description transfer that the shell can retry. */
+export class DeploymentUnavailable extends Error {}
+
+/** Signed response handed to the selected build during one navigation. */
+export interface SignedDescription {
+  /** Origin that served the description. */
+  readonly origin: string;
+
+  /** Original signed JSON for the receiving build to verify. */
+  readonly body: string;
+
+  /** Monotonic time when the response headers arrived. */
+  readonly received: number;
+
+  /** Deployment clock at the time of the response. */
+  readonly date: number;
+}
+
+/** Reads the response before parsing so a broken transfer remains retryable. */
+async function readDescription(
+  base: URL,
+  request: typeof fetch,
+): Promise<SignedDescription> {
+  try {
+    const response = await request(new URL("/.well-known/cf-server", base), {
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+    });
+    if (!response.ok) throw new Error(response.statusText);
+    return {
+      origin: base.origin,
+      received: performance.now(),
+      date: Date.parse(response.headers.get("Date") ?? ""),
+      body: await response.text(),
+    };
+  } catch (cause) {
+    throw new DeploymentUnavailable("Server description unavailable", {
+      cause,
+    });
+  }
+}
+
+/** Verifies the description against the current authority and optional pin. */
 export async function deploymentDescription(
   base: URL,
   identity?: string,
   request = fetch,
+  initial?: SignedDescription,
 ) {
-  const response = await request(new URL("/.well-known/cf-server", base), {
-    credentials: "omit",
-    cache: "no-store",
-    redirect: "error",
-  });
-  if (!response.ok) throw new Error("Server description unavailable");
-  const received = performance.now();
-  const { signature, ...description } = await response.json();
+  const signed = initial ?? await readDescription(base, request);
+  if (signed.origin !== base.origin) {
+    throw new Error("Unexpected deployment origin");
+  }
+  const { signature, ...description } = JSON.parse(signed.body);
   const bytes = new TextEncoder().encode(
     "cf-row/description\0" + base.host + "\0" + JSON.stringify(description),
   );
@@ -36,8 +77,9 @@ export async function deploymentDescription(
   ) throw new Error("Invalid server description signature");
   return {
     description,
-    received,
-    date: Date.parse(response.headers.get("Date") ?? ""),
+    signed,
+    received: signed.received,
+    date: signed.date,
   };
 }
 
@@ -48,7 +90,11 @@ export async function newestBuild(
   request = fetch,
   scope: "startup" | "complete" = "complete",
 ) {
-  const { description } = await deploymentDescription(base, identity, request);
+  const { description, signed } = await deploymentDescription(
+    base,
+    identity,
+    request,
+  );
   const path = description.builds?.[0]?.manifest;
   if (
     typeof path !== "string" ||
@@ -56,7 +102,8 @@ export async function newestBuild(
   ) {
     throw new Error("Missing current engine build");
   }
-  return await loadBuild(new URL(path, base), request, scope);
+  const build = await loadBuild(new URL(path, base), request, scope);
+  return { ...build, signedDescription: signed };
 }
 
 /** Handles a terminal session message after the host has paused submissions. */

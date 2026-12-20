@@ -1,6 +1,11 @@
 /** Recovery of one tab's authenticated row session across build changes. */
 
-import { newestBuild, reloadForUpdate } from "@commonfabric/client";
+import {
+  DeploymentUnavailable,
+  newestBuild,
+  reloadForUpdate,
+  type SignedDescription,
+} from "@commonfabric/client";
 import {
   type Bytes,
   decodeClientMessage,
@@ -50,8 +55,8 @@ export interface Deployment {
   channels?: {
     open(
       login?: boolean,
-    ): { socket: WebSocket; homeRoot?: string; profileRoot?: string };
-    refresh(): Promise<void>;
+    ): Promise<{ socket: WebSocket; homeRoot?: string; profileRoot?: string }>;
+    refresh(delay?: number): Promise<void>;
     close(): void;
   };
 }
@@ -60,10 +65,34 @@ export interface Deployment {
 export async function browserDeployment(
   base: URL,
   pin?: string,
+  initial?: SignedDescription,
 ): Promise<Deployment> {
-  let endpoint = await directoryEndpoint(base, pin);
+  let endpoint = await directoryEndpoint(base, pin, initial);
   const { identity, date, received } = endpoint;
   let sockets = new SessionSockets();
+  let refreshing: Promise<void> | undefined;
+  let closed = false;
+
+  // All sessions wait for the same verified replacement, even when the
+  // browser goes offline before the server can answer discovery.
+  async function refresh(delay: number) {
+    let backoff = 250;
+    while (!closed) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      if (closed) return;
+      try {
+        endpoint = await directoryEndpoint(base, identity);
+        if (!closed) sockets = new SessionSockets();
+        refreshing = undefined;
+        return;
+      } catch (error) {
+        if (!(error instanceof DeploymentUnavailable)) throw error;
+        delay = backoff;
+        backoff = Math.min(10_000, backoff * 2);
+      }
+    }
+  }
+
   return {
     base,
     identity,
@@ -74,23 +103,32 @@ export async function browserDeployment(
         BigInt(date + 1000 * Math.floor((performance.now() - received) / 1000))
       : undefined,
     channels: {
-      open(login) {
+      async open(login) {
+        if (refreshing) await refreshing;
+        if (closed) throw new Error("Deployment closed");
         const { socket, homeRoot, profileRoot } = endpoint;
         return { socket: sockets.open(socket, login), homeRoot, profileRoot };
       },
-      async refresh() {
-        endpoint = await directoryEndpoint(base, identity);
-        sockets = new SessionSockets();
+      refresh(delay = 0) {
+        if (!refreshing) {
+          refreshing = refresh(delay);
+          sockets.close();
+        }
+        return refreshing;
       },
-      close: () => sockets.close(),
+      close() {
+        closed = true;
+        sockets.close();
+      },
     },
   };
 }
 
 /** Uses the shell's connection when it owns the deployment. */
 export async function deviceSocket(server: Deployment) {
-  return server.channels?.open().socket ??
-    await sessionSocket(server.base.href, server.identity);
+  return server.channels
+    ? (await server.channels.open()).socket
+    : await sessionSocket(server.base.href, server.identity);
 }
 
 /** Verifies the complete build for mirrors or only the startup files for a tab. */

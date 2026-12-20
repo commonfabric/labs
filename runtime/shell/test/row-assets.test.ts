@@ -1846,8 +1846,12 @@ describe("row-assets", () => {
       const sessions: number[] = [];
       let restart: (() => void) | undefined;
       await page.routeWebSocket("**/*", (socket) => {
+        if (++connections === 2) {
+          // Lose the first replacement before its welcome.
+          return socket.close();
+        }
         const peer = socket.connectToServer();
-        if (++connections === 1) {
+        if (connections === 1) {
           peer.onMessage((bytes) => {
             if (typeof bytes !== "string" && bytes[5] === 15) {
               sessions.push(decodeControl(new Uint8Array(bytes)).session ?? 0);
@@ -1870,12 +1874,18 @@ describe("row-assets", () => {
       await settled(page);
       expect(sessions).toEqual([0, 1, 2]);
       if (!restart) throw new Error("Missing directory connection");
+      // A transient outage can outlast the socket and the first discovery.
+      await page.route(
+        "**/.well-known/cf-server",
+        (route) => route.fulfill({ status: 503 }),
+        { times: 1 },
+      );
       restart();
       await withStuckNet(recovered.promise, "Directory reconnect");
       await increment.click();
       await page.getByText("Counter is the 1st number").waitFor();
       await settled(page);
-      expect([discoveries, connections]).toEqual([3, 2]);
+      expect([discoveries, connections]).toEqual([5, 3]);
     }, true));
 
   it("renders an exported view while Home is still loading", () =>

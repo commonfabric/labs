@@ -5,6 +5,7 @@ import {
   connectDevice,
   type Deployment,
   type DeviceConnection,
+  DeviceHandshakeInterrupted,
   didFromDigest,
   mintPersona,
   mountPattern,
@@ -15,6 +16,7 @@ import {
   type VerifiedBuild,
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
+import { newestBuild, type SignedDescription } from "@commonfabric/client";
 import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
@@ -58,13 +60,18 @@ export function sendRowAction(
   return driver.invoke(event);
 }
 
+/** Returns the server identity pinned by the page, when present. */
+function deploymentPin() {
+  return document.querySelector<HTMLMetaElement>("meta[name=server]")
+    ?.content || undefined;
+}
+
 /** Pins a same-origin deployment before sending a device proof. */
-async function deployment(): Promise<Deployment> {
-  const pin = document.querySelector<HTMLMetaElement>("meta[name=server]")
-    ?.content;
+async function deployment(initial?: SignedDescription): Promise<Deployment> {
   const server = await browserDeployment(
     new URL(location.origin),
-    pin || undefined,
+    deploymentPin(),
+    initial,
   );
   spaceDigest(server.identity);
   return server;
@@ -249,16 +256,28 @@ async function browserRuntime(
   async function reconnect() {
     // A restart can end every session on a connection. Retire the whole
     // group before the remaining close notices can start another recovery.
-    server.channels?.close();
-    connections.clear();
-    if (restartDelay !== undefined) {
-      const delay = restartDelay;
-      restartDelay = undefined;
-      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const previous = primary;
+    let delay = restartDelay;
+    restartDelay = undefined;
+    let backoff = 250;
+    while (!stopped && !ending) {
+      connections.clear();
+      await server.channels?.refresh(delay);
       if (stopped || ending) return;
+      try {
+        await session.boot();
+        return;
+      } catch (error) {
+        // After welcome the new primary has its own close listener.
+        if (
+          !(error instanceof DeviceHandshakeInterrupted) || primary !== previous
+        ) {
+          throw error;
+        }
+        delay = backoff;
+        backoff = Math.min(10_000, backoff * 2);
+      }
     }
-    await server.channels?.refresh();
-    if (!stopped && !ending) await session.boot();
   }
 
   function connect(did: string) {
@@ -674,6 +693,7 @@ export async function startRowShell(
   initialUrl = location.href,
   assets?: PatternAssets,
   initialDeviceLink: DeviceLinkFragment = { kind: "absent" },
+  initialDescription?: SignedDescription,
 ) {
   // The HTML bootstrap captures the URL before importing this module.
   if (looksLikeDeviceLink(new URL(initialUrl).hash)) initialUrl = location.href;
@@ -701,7 +721,12 @@ export async function startRowShell(
   }
   try {
     if (history.state?.cfUpdate && !location.pathname.startsWith("/join")) {
-      const build = await verifiedBuild(await deployment(), "startup");
+      const build = await newestBuild(
+        new URL(location.origin),
+        deploymentPin(),
+        fetch,
+        "startup",
+      );
       history.replaceState({ cfTab: history.state.cfTab }, "");
       login.dispose();
       const url = URL.createObjectURL(await build.file("main.js").blob());
@@ -709,9 +734,12 @@ export async function startRowShell(
         const module = await import(url);
         if (typeof module.startRowShell === "function") {
           // This build consumed the device link before it loaded the next.
-          await module.startRowShell(initialUrl, resources(build), {
-            kind: "absent",
-          });
+          await module.startRowShell(
+            initialUrl,
+            resources(build),
+            { kind: "absent" },
+            build.signedDescription,
+          );
         }
       } finally {
         URL.revokeObjectURL(url);
@@ -747,7 +775,7 @@ export async function startRowShell(
         }));
       },
     }, async () => {
-      const server = await deployment();
+      const server = await deployment(initialDescription);
       const personal = ["/", "/index.html"].includes(
         location.pathname,
       );
