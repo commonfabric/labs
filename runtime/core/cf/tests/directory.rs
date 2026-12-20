@@ -2901,6 +2901,45 @@ export const List = pattern((s:PatternState<State>)=>({
 "#;
 
 #[test]
+fn collection_defaults_are_stored_once_per_instance() {
+    let s = Server::start();
+    let source = APPENDED.replace("Item[],[]", r#"Item[],[{key:"a"},{key:"a"},{key:"b"}]"#);
+    let (space, app, saved) = install_newest(&s, &source);
+    let keys = |s: &Server, app: &str| column(&s.ok(&["read", &format!("{app}/keys")]));
+    assert_eq!(keys(&s, &app), ["a", "a", "b"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+    let relation = lock["relations"]["active"]["entry#List.items"].to_string();
+    let field = lock["fields"][&relation]["active"]["key"].to_string();
+    for (items, expected) in [(json!([]), vec![]), (json!([{(field):"c"}]), vec!["c"])] {
+        let other = s.ok(&[
+            "instantiate",
+            &space,
+            lineage,
+            "--bindings",
+            &json!({"items":items}).to_string(),
+        ]);
+        assert_eq!(keys(&s, other["instance"].as_str().unwrap()), expected);
+    }
+    let commit = |name: &str, args| {
+        let reply = call(&s, &format!("{app}/{name}"), args);
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    commit("drop", json!({"0":"a"}));
+    commit("fill", json!({"0":["c"]}));
+    assert_eq!(keys(&s, &app), ["a", "b", "c"]);
+    for key in ["a", "b", "c"] {
+        commit("drop", json!({"0":key}));
+    }
+    assert!(keys(&s, &app).is_empty());
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+    assert!(keys(&s, &app).is_empty());
+}
+
+#[test]
 fn append_overflow_renumbers_the_stored_prefix_and_invalidates_a_full_tail() {
     use commonfabric_core_store::binding::Store;
     for high in [u64::MAX - 1, u64::MAX - 2] {

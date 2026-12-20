@@ -880,6 +880,11 @@ impl Schema<'_> {
             }
             SubPlanTarget::Plan { hash } => {
                 let remote = self.imported(hash)?;
+                // LANG-14 materializes starting rows only on entry creation.
+                require(
+                    remote.interface.collection_defaults.is_empty(),
+                    InvalidBinding,
+                )?;
                 for (&id, binding) in bindings {
                     let expected = remote.inputs.get(&id).ok_or(UnknownInput(id))?;
                     self.import_type(self.binding(binding, row, bound)?, remote, expected.ty)?;

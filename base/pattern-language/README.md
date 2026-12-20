@@ -22,6 +22,14 @@ and in decoded external data. Map it to `undefined` or another permitted value
 before passing it into stored state. Creation inputs may omit fields whose types
 include `undefined` or declare a `Default<T, Value>`.
 
+An entry pattern can give a shared collection starting rows. For example,
+`Default<Book[], [{ title: "Dawn" }, { title: "Dusk" }]>` creates two stored
+books when the caller omits the collection. Supplying `[]` starts it empty. The
+rows can be edited or removed, and reopening the instance leaves those changes
+in place. Use plain per-space records with string, number, boolean or string
+enum fields. Keep private data out of these literals because the plan contains
+them.
+
 To preserve the type of a pattern's outputs for composition, use
 `pattern<Input, Output>(body)` or let TypeScript infer both parameters from an
 annotated input parameter. With inference, the check walks the body's full

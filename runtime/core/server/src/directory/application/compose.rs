@@ -1552,6 +1552,11 @@ impl Child {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
+        if !self.plan.interface.collection_defaults.is_empty() {
+            return Err(binding::Error::Format(
+                "Starting rows require a top-level instance",
+            ));
+        }
         writer.install_child(&self.plan)?;
         writer.create_linked(self.instance, &self.bindings)?;
         if self.label != 0 {

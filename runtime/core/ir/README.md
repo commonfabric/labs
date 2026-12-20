@@ -181,6 +181,14 @@ consumer depends on the role requirement of each verb it uses.
 navigation. The verifier requires an inside link result. Membership leaves the
 handler's role requirement unchanged. The encoder omits an empty set.
 
+`collection_defaults` (tag `0xf5`, LANG-14) maps each seeded relation to its
+input ID and a nonempty ordered list of row literals. Each record uses strictly
+increasing field IDs. The encoder omits an empty map and the decoder rejects an
+explicit empty map. The verifier checks the input’s row reference type, the
+stored relation and its columns, and each literal against the relation’s row
+type. The input retains its empty list of references as the value default. Only
+instance creation assigns identities to the starting rows.
+
 Each inside link, outside link, or title hole owns a separate column in its
 view. Link release replaces the destination before delivery, so another hole or
 event capture cannot share that column. A template may have one title hole,
