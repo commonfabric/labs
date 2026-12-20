@@ -45,6 +45,10 @@ export interface Deployment {
   /** Pinned deployment DID. */
   identity: string;
 
+  /** Personal and profile root lineages from the signed description. */
+  readonly homeRoot?: string;
+  readonly profileRoot?: string;
+
   /** Deployment clock estimate for linking before the first handshake. */
   now?: () => bigint;
 
@@ -106,6 +110,12 @@ export async function browserDeployment(
   return {
     base,
     identity,
+    get homeRoot() {
+      return endpoint.homeRoot;
+    },
+    get profileRoot() {
+      return endpoint.profileRoot;
+    },
     // HTTP Date has whole-second precision. Device grants must be valid
     // even if the page reloads during the second in which they were issued.
     now: !pin && Number.isFinite(date)

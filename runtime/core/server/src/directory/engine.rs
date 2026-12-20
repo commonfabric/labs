@@ -610,7 +610,12 @@ pub(super) fn invocation(
     sender: bool,
 ) -> Option<Invocation> {
     let export = Invocation::Export(VerbId(event.handler));
-    if sender || !peer.engine || peer.session.acts_for || !peer.verified.unrestricted() {
+    if sender
+        || !peer.engine
+        || peer.session.acts_for
+        || !peer.verified.unrestricted()
+        || peer.verified.calls_export(event)
+    {
         return Some(export);
     }
     let Ok(instance) = event.instance.as_slice().try_into() else {
@@ -764,6 +769,17 @@ impl Live {
         self.attach_head(&directory)?;
         self.application.clear_page();
         self.application.leases.clear();
+        // Dropping an engine restarts peers that need a new baseline. A
+        // peer that closed its last view may still be waiting for a reply
+        // on the same session, for example when forking a history preview.
+        if let Some(engine) = &mut self.engine {
+            let core = engine.core.get_mut();
+            engine.clients.retain(|_, client| {
+                !core
+                    .subscription_requests(client.session.acting.id)
+                    .is_empty()
+            });
+        }
         self.engine = None;
         // A role or installation change may leave unaffected windows open.
         // Transfer their demands even if they need no new projection.

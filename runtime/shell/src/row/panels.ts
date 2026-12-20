@@ -176,7 +176,7 @@ function watchInlineSpaces(
     active.delete(host);
     state.token = -1;
     state.container.remove();
-    // The view owns its engine. The shell owns the shared directory.
+    // The view releases its subscription. The shell keeps the engine.
     await state.close?.();
   };
 
@@ -566,12 +566,7 @@ export async function displayPanels(
   const instance = result.target.kind === "row" && result.target.instance ||
     result.entity;
   try {
-    // Resolution and description are read-only. Finish recording the device
-    // in Home before opening a subscription or starting sidebar recovery.
-    const [description] = await Promise.all([
-      driver.describe(instance),
-      recording,
-    ]);
+    const description = await driver.describe(instance);
     if (state.panel === "inspector") {
       inspect(app, driver, description);
       return;
@@ -670,6 +665,10 @@ export async function displayPanels(
     globalThis.addEventListener("pagehide", projection.close, { once: true });
   } finally {
     // Let the session resume journaled actions without waiting for Home.
-    if (deferSidebar && notices.isConnected) void populateSidebar(true);
+    if (deferSidebar) {
+      Promise.resolve(recording).then(() => {
+        if (notices.isConnected) void populateSidebar(true);
+      });
+    }
   }
 }

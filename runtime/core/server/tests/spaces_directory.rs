@@ -57,6 +57,100 @@ use tokio_tungstenite::{
 include!("support/directory.rs");
 
 #[tokio::test]
+async fn device_enrollment_establishes_only_the_verified_issuers_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::configured(temp.path(), 99, SessionConfig::default()).await;
+    let start = now() / 1000 * 1000;
+    let month = 30 * 86_400_000u64;
+    let link = |issuer, kind, start, lifetime| {
+        Delegation::issue(
+            &key(issuer),
+            key(2).did().clone(),
+            kind,
+            Scope::ALL,
+            start,
+            Some(start + lifetime),
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
+    let grant = link(1, Kind::Represents, start, month);
+    let enroll = |chain, home| {
+        open_enrolled(
+            server.addr,
+            2,
+            vec![chain],
+            None,
+            vec![],
+            vec!["base".into()],
+            Some(home),
+        )
+    };
+    let mut invalid = grant.clone();
+    *invalid.last_mut().unwrap() ^= 1;
+    let mut unsigned = genesis(1, 1, start);
+    unsigned.genesis.signature[0] ^= 1;
+    for (chain, home) in [
+        (invalid, genesis(1, 1, start)),
+        (grant.clone(), unsigned),
+        (grant.clone(), genesis(1, 3, start)),
+        (
+            link(3, Kind::Represents, start, month),
+            genesis(3, 3, start),
+        ),
+        (link(1, Kind::ActsFor, start, 60_000), genesis(1, 1, start)),
+        (
+            link(1, Kind::Represents, start, month + 1000),
+            genesis(1, 1, start),
+        ),
+        (
+            link(1, Kind::Represents, start - 120_000, 60_000),
+            genesis(1, 1, start),
+        ),
+    ] {
+        let (_, reply, _) = enroll(chain, home).await;
+        assert!(matches!(reply, Control::Refused { .. }));
+    }
+    // None of the rejected attempts established the issuer's revocation index.
+    assert!(matches!(
+        server.open(2, vec![grant.clone()]).await.1,
+        Control::Refused { .. }
+    ));
+    for time in [start, start + 1] {
+        let (_, reply, _) = enroll(grant.clone(), genesis(1, 1, time)).await;
+        assert!(matches!(reply, Control::Welcome { .. }));
+    }
+    assert!(matches!(
+        server.open(2, vec![grant.clone()]).await.1,
+        Control::Welcome { .. }
+    ));
+    // A fresh genesis cannot replace the original or erase a revocation.
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, start)).await);
+    let proof = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Delegate(key(2).did().clone()),
+    )
+    .unwrap();
+    let args = commonfabric_core_abi::space::arguments(
+        &[(1, call::Value::Bytes(proof.encode().unwrap()))].into(),
+    )
+    .unwrap();
+    let revoke = event(home, 7, SpaceVerbId::RevokeDelegation, args, None);
+    assert!(matches!(
+        invoke(&mut owner, revoke).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    assert!(matches!(
+        enroll(grant, genesis(1, 1, start + 2)).await.1,
+        Control::Refused { .. }
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_space_1_signed_creation_is_serialized_and_survives_restart() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

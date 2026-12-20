@@ -76,7 +76,8 @@ fn shared_subscribe_vectors() {
                 ReadOptions {
                     generation: Some(8),
                     once: true,
-                    projection: Some(vec![0, 4])
+                    projection: Some(vec![0, 4]),
+                    rows: false,
                 }
             );
             assert_eq!(
@@ -509,6 +510,24 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
         panic!()
     };
     assert_ne!(engine.dictionaries.plans, [0; 4]);
+    let rows = exchange(
+        &mut browser,
+        server
+            .request(2)
+            .encode_read(&ReadOptions {
+                rows: true,
+                once: true,
+                ..Default::default()
+            })
+            .unwrap(),
+    )
+    .await;
+    let ServerMessage::First(rows) = ServerMessage::decode(&rows).unwrap() else {
+        panic!("Expected the same export on the engine session")
+    };
+    assert_eq!(rows.dictionaries.plans, [0; 4]);
+    assert_eq!(rows.rows, first.rows);
+    assert!(rows.support_rows.is_empty());
     // Engine deliveries also carry prediction rows. Compare the exported
     // scan at the same window size for first delivery, update and resume.
     let exported = |rows: &[u8], delta| {

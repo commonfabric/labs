@@ -540,8 +540,12 @@ export class Renderer {
           !this.#root.contains(element)
         ) return;
         pending = true;
-        void act(structuredClone(proposal), templateKey.planHash).finally(() =>
-          pending = false
+        element.setAttribute("aria-busy", "true");
+        void act(structuredClone(proposal), templateKey.planHash).finally(
+          () => {
+            pending = false;
+            element.setAttribute("aria-busy", "false");
+          },
         );
       };
       element.addEventListener("click", invoke);

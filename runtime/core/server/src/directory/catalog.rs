@@ -453,6 +453,26 @@ struct IndexedRevocations {
 }
 
 impl Revocations for IndexedRevocations {
+    fn establish_home(&self, genesis: &commonfabric_core_abi::space::Genesis) -> HostResult<()> {
+        if !self.external.local_only() {
+            return Err("Home unavailable".into());
+        }
+        let id = genesis.space_id;
+        if let Some(directory) = self.directory.upgrade()
+            && matches!(
+                read_registration(&directory.root, id),
+                Ok(Registration::Unknown)
+            )
+            && let Some(turn) = directory.available(id)
+        {
+            // The directory checks the genesis signature and enforces
+            // creation policy. Only a published Home can answer revocations.
+            let actor = commonfabric_core_store::events::PrincipalId(id);
+            directory.create(actor, genesis, turn, Vec::new())?;
+        }
+        Ok(())
+    }
+
     fn revoked(
         &self,
         issuer: &MlDsa65Did,

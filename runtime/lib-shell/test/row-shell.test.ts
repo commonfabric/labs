@@ -42,7 +42,6 @@ import {
   DeviceIdentity,
   deviceSocket,
   guestChannel,
-  prepareEngine,
   type RecoveryPeer,
   RowSession,
   type UnconfirmedAction,
@@ -462,74 +461,44 @@ describe("Compiled-row shell", () => {
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
   });
 
-  it("releases a prepared engine if the target has no interface", async () => {
-    const { server, device, socket, listening, closed, welcome } =
-      await handshake();
-    {
-      const prepared = prepareEngine(server, device);
-      await listening;
-      expect(prepared.claim({ ...server }, device, () => Promise.resolve()))
-        .toBeUndefined();
-      prepared.close();
-    }
-    welcome();
-    await closed;
-    expect(socket.readyState).toBe(WebSocket.CLOSED);
-  });
-
-  it("hands off one verified engine and its terminal messages to the mount", async () => {
-    const { server, device, socket, listening, welcome, deliver } =
+  it("negotiates one device engine and reports its terminal message once", async () => {
+    const { server, device, socket, listening, deliver, welcome } =
       await handshake();
     const ended: string[] = [];
-    const end = (message: { reason: string }) => {
-      ended.push(message.reason);
-      return Promise.resolve();
-    };
-    {
-      const prepared = prepareEngine(server, device);
-      await listening;
-      welcome();
-      const active = await prepared.claim(server, device, end);
-      expect(active?.socket).toBe(socket);
-      expect(prepared.claim(server, device, end)).toBeUndefined();
-      prepared.close();
-    }
-    expect(socket.readyState).toBe(WebSocket.OPEN);
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message) => {
+        ended.push(message.reason);
+        return Promise.resolve();
+      },
+    );
+    await listening;
+    welcome();
+    const connection = await opening;
+    expect(connection.socket).toBe(socket);
+    expect(connection.welcome.principal).toBe(device.principal);
     deliver({ kind: "closing", reason: "authority" });
     expect(ended).toEqual(["authority"]);
     expect(socket.readyState).toBe(WebSocket.CLOSED);
   });
 
-  for (const terminal of [false, true]) {
-    it(`rejects a prepared engine lost before handoff ${terminal ? "with" : "without"} a closing notice`, async () => {
-      const { server, device, socket, listening, welcome, deliver } =
-        await handshake();
-      const prepared = prepareEngine(server, device);
-      await listening;
-      welcome();
-      if (terminal) deliver({ kind: "closing", reason: "authority" });
-      else socket.close();
-      const ended: string[] = [];
-      const active = prepared.claim(server, device, (message) => {
+  it("reports a refused engine before exposing the driver", async () => {
+    const { server, device, listening, deliver } = await handshake();
+    const ended: string[] = [];
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message) => {
         ended.push(message.reason);
         return Promise.resolve();
-      });
-      await expect(active!).rejects.toThrow("Engine connection closed");
-      expect(ended).toEqual(terminal ? ["authority"] : []);
-    });
-  }
-
-  it("reports a refused engine only to the route that claims it", async () => {
-    const { server, device, listening, deliver } = await handshake();
-    const prepared = prepareEngine(server, device);
+      },
+    );
     await listening;
     deliver({ kind: "refused", reason: "authentication", features: [] });
-    const ended: string[] = [];
-    const active = prepared.claim(server, device, (message) => {
-      ended.push(message.reason);
-      return Promise.resolve();
-    });
-    await expect(active!).rejects.toThrow("Engine connection closed");
+    await expect(opening).rejects.toThrow("Session ended (authentication)");
     expect(ended).toEqual(["authentication"]);
   });
 

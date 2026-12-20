@@ -24,7 +24,11 @@ import {
   verifyChain,
   verifyPrincipalSignature,
 } from "../../client/src/identity/mod.ts";
-import { sendRowAction, startRowShell } from "../src/row/entry.ts";
+import {
+  identityConnections,
+  sendRowAction,
+  startRowShell,
+} from "../src/row/entry.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
@@ -260,6 +264,7 @@ function directory(identity: Awaited<ReturnType<typeof linked>>) {
     {
       kind: "welcome",
       principal: identity.device.principal,
+      session: 7,
       expires: 60000n,
       renewalNonce: new Uint8Array(16),
       retryWindowMs: 100n,
@@ -271,6 +276,8 @@ function directory(identity: Awaited<ReturnType<typeof linked>>) {
     key,
   );
   const driver = identity.device.driver(socket, owner.did);
+  expect(driver.principal).toBe(identity.device.principal);
+  expect(driver.session).toBe(0);
   driver.bindSpaceKey(owner.publicKey);
   const target = {
     digest: interaction.spaceDigest(owner.publicKey),
@@ -279,6 +286,7 @@ function directory(identity: Awaited<ReturnType<typeof linked>>) {
   };
   return {
     driver,
+    socket,
     space: digest.toHex(),
     instance: instance.toHex(),
     planHash: planHash.toHex(),
@@ -326,6 +334,60 @@ function invitations() {
   };
   return { wire, buffers, terms, client };
 }
+
+describe("identityConnections()", () => {
+  it("shares a pending open across spaces and ignores an obsolete socket close", async () => {
+    const identity = await linked();
+    let opens = 0;
+    const pool = identityConnections(() => {
+      opens++;
+      return Promise.resolve(directory(identity));
+    }, () => false);
+    const home = identity.device.principal;
+    const other = new SigningKey().did;
+    const [first, same, target] = await Promise.all([
+      pool.connect(home),
+      pool.connect(home),
+      pool.connect(other),
+    ]);
+    expect(first).toBe(same);
+    expect(target.socket).toBe(first.socket);
+    expect(target.driver).not.toBe(first.driver);
+    expect(await pool.connect(other)).toBe(target);
+    expect(opens).toBe(1);
+    pool.retire();
+    const current = await pool.connect(home);
+    first.socket.dispatchEvent(new CloseEvent("close"));
+    expect(await pool.connect(home)).toBe(current);
+    current.socket.dispatchEvent(new CloseEvent("close"));
+    expect((await pool.connect(other)).socket).not.toBe(current.socket);
+    expect(opens).toBe(3);
+  });
+
+  it("retries failed opens and closes a late welcome after sign-out", async () => {
+    const identity = await linked();
+    const lease = directory(identity);
+    const home = identity.device.principal;
+    let closed = false;
+    let fail = true;
+    let retired = false;
+    lease.socket.close = () => {
+      retired = true;
+    };
+    const pool = identityConnections(
+      () =>
+        fail ? Promise.reject(new Error("Offline")) : Promise.resolve(lease),
+      () => closed,
+    );
+    await expect(pool.connect(home)).rejects.toThrow("Offline");
+    fail = false;
+    const pending = pool.connect(home);
+    closed = true;
+    await expect(pending).rejects.toThrow("Session closed");
+    expect(retired).toBe(true);
+    await expect(pool.connect(home)).rejects.toThrow("Session closed");
+  });
+});
 
 describe("Row shell browser", () => {
   it("scrubs a device link while the initial description is in flight", async () => {
@@ -570,6 +632,61 @@ describe("Row shell browser", () => {
     expect(signed.arguments.toHex()).toBe("030405");
     expect(signed.authority).toEqual({ kind: "space", surface: 1 });
     expect(identity.prompts).toBe(1);
+  });
+
+  it("requires the enrolled identity and confirmation for a reviewed recovery", async () => {
+    const identity = await linked();
+    const lease = directory(identity);
+    const target = {
+      instance: lease.instance,
+      planHash: lease.planHash,
+      handler: 6 as const,
+    };
+    const args = Uint8Array.of(3, 4, 5);
+    const owner = new SigningKey();
+    const unbound = Object.assign(new EventTarget(), {
+      readyState: WebSocket.OPEN,
+    }) as WebSocket;
+    expect(() => identity.device.driver(unbound, owner.did)).toThrow(
+      "Unexpected device principal",
+    );
+    let confirmations = 0;
+    const confirm = () => Promise.resolve(++confirmations === 2);
+    expect(await lease.driver.reviewSpace(target, args, confirm))
+      .toBeUndefined();
+    await lease.driver.reviewSpace(target, args, confirm);
+    expect(confirmations).toBe(2);
+    expect((await lease.signed()).authority).toEqual({
+      kind: "space",
+      surface: 1,
+    });
+  });
+
+  it("routes gestures to their issuing view before matching an identical target", async () => {
+    const lease = directory(await linked());
+    const sent: string[] = [];
+    const view = (name: string) => ({
+      send() {
+        sent.push(name);
+        return true;
+      },
+      owns: (id: string) => id === name,
+      matches: (space: string, instance: string) =>
+        space === lease.space && instance === lease.instance,
+    });
+    const first = "01".repeat(32);
+    const second = "02".repeat(32);
+    const sibling = "03".repeat(32);
+    for (const id of [first, second, sibling]) {
+      const event = lease.driver.event(7, Uint8Array.of(3), id, lease);
+      expect(
+        sendRowAction(encodeMessage(event), view(first), lease.driver, [
+          view(sibling),
+          view(second),
+        ]),
+      ).toBe(true);
+    }
+    expect(sent).toEqual([first, second, sibling]);
   });
 
   it("submits and settles a signed projected action without a mounted pattern", async () => {

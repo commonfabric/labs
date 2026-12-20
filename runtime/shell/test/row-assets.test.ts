@@ -29,7 +29,11 @@ import { buildFixture } from "../../client/scripts/native-fixture.ts";
 import { compileRust } from "../../client/scripts/rust-compiler.ts";
 import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
-import { didFromPublicKey, SigningKey } from "../../client/src/identity/mod.ts";
+import {
+  decodeDelegation,
+  didFromPublicKey,
+  SigningKey,
+} from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { publishFiles } from "./row-shell-directory.ts";
 
@@ -1103,6 +1107,9 @@ it("T-LANG-26 and T-CLIENT-27 promote a writer on an open Chrome connection", ()
         timeout: 9000,
       });
       await page.locator("cf-space-act button").click();
+      // The proposal reads membership asynchronously. Keep the caller a
+      // writer until its proposal has actually finished without a dialog.
+      await page.locator('cf-space-act[aria-busy="false"]').waitFor();
       expect(await page.getByRole("dialog").count()).toBe(0);
       await promote();
       await page.getByText("Owner controls", { exact: true }).waitFor({
@@ -1254,7 +1261,11 @@ async function approve(page: Page, ...values: string[]) {
 }
 
 /** Waits for a signed space mutation, which outlives the room's subscription. */
-function spaceReceipt(page: Page, verb: number) {
+function spaceReceipt(
+  page: Page,
+  verb: number,
+  authority: "space" | "export" = "space",
+) {
   const committed = Promise.withResolvers<string>();
   page.on("websocket", (socket) => {
     let target: { id: string; space: string } | undefined;
@@ -1263,7 +1274,7 @@ function spaceReceipt(page: Page, verb: number) {
       const event = decodeSigned(new Uint8Array(payload));
       if (
         event.kind === "event" && event.target.handler === verb &&
-        event.authority.kind === "space"
+        event.authority.kind === authority
       ) {
         target = {
           id: event.clientEventId.toHex(),
@@ -1822,7 +1833,7 @@ it("discards an untouched preview on exit after opening History from a live view
   }));
 
 describe("row-assets", () => {
-  it("shares one connection and recovers once when all sessions restart", () =>
+  it("shares one engine session and recovers once when it restarts", () =>
     withPatterns(async ({ page, install, writer, open }) => {
       const room = await install("patterns/examples/counter/main.tsx", "root");
       await writer(room);
@@ -1840,8 +1851,7 @@ describe("row-assets", () => {
       await settled(page);
       expect([discoveries, sockets]).toEqual([1, 1]);
 
-      // On reload the target directory owns slot zero. A server restart
-      // announces each closing in slot order on the same socket.
+      // Home, directory lookups and the counter share the same lease.
       const recovered = Promise.withResolvers<void>();
       let connections = 0;
       const sessions: number[] = [];
@@ -1873,7 +1883,7 @@ describe("row-assets", () => {
       await page.reload();
       await increment.waitFor();
       await settled(page);
-      expect(sessions).toEqual([0, 1]);
+      expect(sessions).toEqual([0]);
       if (!restart) throw new Error("Missing directory connection");
       // A transient outage can outlast the socket and the first discovery.
       await page.route(
@@ -1943,13 +1953,17 @@ describe("row-assets", () => {
       const did = room.split("/")[3];
       const events: string[] = [];
       const clients: string[] = [];
+      let homeDid = "";
       const lookups = new Map<string, number>();
       page.on("websocket", (socket) => {
         socket.on("framesent", ({ payload }) => {
           if (typeof payload === "string") return;
           if (payload[5] === 14) {
             const proof = decodeControl(new Uint8Array(payload));
-            if (proof.kind === "open") clients.push(proof.clientKind);
+            if (proof.kind === "open") {
+              clients.push(proof.clientKind);
+              homeDid = decodeDelegation(proof.chain[0]).issuer;
+            }
           }
           if (payload[5] === 20) {
             const read = decodeResolution(new Uint8Array(payload));
@@ -1987,8 +2001,7 @@ describe("row-assets", () => {
       );
       expect(events.length).toBeGreaterThan(0);
       expect(events).not.toContain(spaceDigest(did));
-      // Initial sign-in also proves ownership of Home with the root key.
-      expect(clients).toEqual(["row", "row", "engine"]);
+      expect(clients).toEqual(["engine"]);
       clients.length = 0;
       lookups.clear();
       events.length = 0;
@@ -1997,9 +2010,10 @@ describe("row-assets", () => {
       await counter.waitFor();
       await picker.click();
       await listing.waitFor();
-      expect(clients).toEqual(["row", "engine"]);
+      expect(clients).toEqual(["engine"]);
       expect(lookups.has(did)).toBe(true);
-      expect(lookups.size).toBe(2);
+      expect(homeDid).not.toBe(did);
+      expect(lookups.has(homeDid)).toBe(true);
       expect(new Set(lookups.values())).toEqual(new Set([0]));
       expect(await listing.count()).toBe(1);
       expect(events).toEqual([]);
@@ -2116,8 +2130,16 @@ describe("row-assets", () => {
         const prompt = page.getByText(
           "Set a display name in your home profile to send messages.",
         );
+        // A direct link can render while the browser is installing Home.
+        // Let it finish before the CLI tries to install the same root.
+        const recorded = spaceReceipt(
+          page,
+          spaceVerbs.recordDelegation,
+          "export",
+        );
         await open(chat);
         await prompt.waitFor();
+        await withStuckNet(recorded, "Record the device in Home");
         const home = await cli("home", "setup", entry);
         await open(chat);
         await prompt.waitFor();
@@ -2344,3 +2366,96 @@ describe("row-assets", () => {
     }
   });
 });
+
+it("shares Home's engine with two inline counters and retires only the removed view", () =>
+  withPatterns(async ({ page, cli, install, open }) => {
+    const home = await cli("home", "setup", entry);
+    const left = await install("patterns/examples/counter/main.tsx", "root");
+    const right = await install("patterns/examples/counter/main.tsx", "root");
+    const spaces = [left, right].map((address) =>
+      spaceDigest(address.split("/")[3])
+    );
+    const clients: string[] = [];
+    const events = new Map<string, string>();
+    const committed = new Set<string>();
+    const removed = Promise.withResolvers<void>();
+    let sockets = 0;
+    let leftSub: number | undefined;
+    page.on("websocket", (socket) => {
+      sockets++;
+      socket.on("framesent", ({ payload }) => {
+        if (typeof payload === "string") return;
+        const bytes = new Uint8Array(payload);
+        if (bytes[5] === 14) {
+          const proof = decodeControl(bytes);
+          if (proof.kind === "open") clients.push(proof.clientKind);
+        }
+        if (bytes[5] === 0 || bytes[5] === 2) {
+          const request = decodeClientMessage(bytes);
+          if (request.kind === "subscribe" && request.space === spaces[0]) {
+            leftSub = request.subId;
+          }
+          if (request.kind === "unsubscribe" && request.subId === leftSub) {
+            removed.resolve();
+          }
+        }
+        if (bytes[5] !== 41) return;
+        const signed = decodeSigned(bytes);
+        if (signed.kind !== "event") return;
+        const space = spaceDigest(didFromPublicKey(signed.spaceId));
+        if (spaces.includes(space)) {
+          events.set(signed.clientEventId.toHex(), space);
+        }
+      });
+      socket.on("framereceived", ({ payload }) => {
+        if (typeof payload === "string" || payload[5] !== 5) return;
+        const frame = decodeServerMessage(new Uint8Array(payload));
+        if (frame.kind !== "frame") return;
+        for (const reply of frame.outcomes) {
+          if (reply.kind === "committed" && events.has(reply.clientEventId)) {
+            committed.add(reply.clientEventId);
+          }
+        }
+      });
+    });
+    await open(home.instance);
+    const main = page.locator("main");
+    const heading = main.getByRole("heading", { name: "My Spaces" });
+    await heading.waitFor();
+    await settled(page);
+    await main.evaluate((root, addresses) => {
+      for (const address of addresses) {
+        const slot = document.createElement("div");
+        slot.className = "cf-inline-space";
+        slot.setAttribute("aria-label", address);
+        root.append(slot);
+      }
+    }, [left, right]);
+    const first = main.locator(`.cf-inline-space[aria-label="${left}"]`);
+    const second = main.locator(`.cf-inline-space[aria-label="${right}"]`);
+    const increment = { name: "+ Increment" };
+    await Promise.all([
+      first.getByRole("button", increment).waitFor(),
+      second.getByRole("button", increment).waitFor(),
+    ]);
+    // Both fresh cores issue their first gesture on the same session.
+    await first.getByRole("button", increment).click();
+    await second.getByRole("button", increment).click();
+    await first.getByText("Counter is the 1st number").waitFor();
+    await second.getByText("Counter is the 1st number").waitFor();
+    await settled(page);
+    expect([...events.values()].sort()).toEqual([...spaces].sort());
+    expect(committed).toEqual(new Set(events.keys()));
+
+    expect(leftSub).toBeDefined();
+    await first.evaluate((host) => host.remove());
+    await withStuckNet(removed.promise, "Unsubscribe removed inline counter");
+    await second.getByRole("button", increment).click();
+    await second.getByText("Counter is the 2nd number").waitFor();
+    await settled(page);
+    expect([...events.values()].sort()).toEqual([...spaces, spaces[1]].sort());
+    expect(committed).toEqual(new Set(events.keys()));
+    expect(await heading.isVisible()).toBe(true);
+    expect(sockets).toBe(1);
+    expect(clients).toEqual(["engine"]);
+  }));

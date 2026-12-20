@@ -172,6 +172,15 @@ reads them only after it has sent `welcome`.
   from an engine client, the plan formats and execution profiles its core
   runs. It may carry a name and a build of the client, which the server
   records for diagnosis and which decide nothing.
+  When enrolling a device, the client may include the issuer's signed
+  home-space genesis as a `create` message in tag 12. The issuer must be
+  both the space identifier and its first owner. This requires one direct,
+  unrestricted, expiring `represents` link, with no additional session
+  scope or `reads-for` grant. The server verifies the device signature and
+  delegation before using the genesis. It creates a home space only for
+  a missing local registration, under the ordinary creation policy and
+  quota. It must establish that the delegation is unrevoked before it
+  sends `welcome`. There is no separate reply to the embedded `create`.
   The server advertises `acts-for-write-bound` in its description,
   challenge and the optional offers field of `welcome` (tag 9). A
   client can require it in `open` to ensure the server applies

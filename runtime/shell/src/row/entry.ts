@@ -7,10 +7,10 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
   didFromDigest,
+  ensurePersonalRoot,
   mintPersona,
   mountPattern,
   type PatternAssets,
-  prepareEngine,
   type RecordStatement,
   type RowSession,
   spaceDigest,
@@ -18,7 +18,6 @@ import {
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
-import { parseAddressStrict } from "@commonfabric/client/address";
 import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
@@ -51,16 +50,25 @@ import {
 // Embedding applications can serve the same verified inventory independently.
 export { embeddingBuild };
 
-/** Projected views use the directory lease and its signing sequence. */
+type ActionView = Pick<
+  NonNullable<Awaited<ReturnType<typeof mountPattern>>>,
+  "send" | "owns" | "matches"
+>;
+
+/** Prefer the issuing view. After a restart only the saved target remains. */
 export function sendRowAction(
   bytes: Bytes,
-  pattern: { send(bytes: Bytes): boolean } | undefined,
+  pattern: ActionView | undefined,
   driver: Pick<DeviceConnection["driver"], "invoke">,
+  inline: Iterable<ActionView> = [],
 ) {
-  if (pattern) return pattern.send(bytes);
   const event = decodeClientMessage(bytes);
-  if (event.kind !== "event") throw new Error("Expected a projected action");
-  return driver.invoke(event);
+  if (event.kind !== "event") throw new Error("Expected a journaled action");
+  if (pattern?.owns(event.clientEventId)) return pattern.send(bytes);
+  const views = [...inline];
+  const target = views.find((p) => p.owns(event.clientEventId)) ??
+    views.find((p) => p.matches(event.space, event.instance)) ?? pattern;
+  return target ? target.send(bytes) : driver.invoke(event);
 }
 
 /** Returns the server identity pinned by the page, when present. */
@@ -90,6 +98,53 @@ function resources({ manifest }: VerifiedBuild): PatternAssets {
   };
 }
 
+/** Shares an in-flight handshake and its space drivers for one active identity. */
+export function identityConnections<
+  T extends Pick<DeviceConnection, "driver" | "socket">,
+>(
+  open: (did: string) => Promise<T>,
+  closed: () => boolean,
+) {
+  let directory: Promise<T> | undefined;
+  const spaces = new Map<string, T>();
+
+  function retire() {
+    directory = undefined;
+    spaces.clear();
+  }
+
+  /** All directory operations for the active device share one lease. */
+  async function connect(did: string) {
+    if (closed()) throw new Error("Session closed");
+    const cached = spaces.get(did);
+    if (cached) return cached;
+    const space = spaceDigest(did);
+    if (!directory) {
+      const opening = open(did);
+      directory = opening;
+      const onClose = () => {
+        if (directory === opening) retire();
+      };
+      opening.then(({ socket }) => {
+        if (closed() || directory !== opening) socket.close();
+        else socket.addEventListener("close", onClose, { once: true });
+      }, onClose);
+    }
+    const pending = directory;
+    const connection = await pending;
+    if (closed() || pending !== directory) {
+      throw new Error("Session closed");
+    }
+    const existing = spaces.get(did);
+    if (existing) return existing;
+    const scoped = { ...connection, driver: connection.driver.forSpace(space) };
+    spaces.set(did, scoped);
+    return scoped;
+  }
+
+  return { connect, retire };
+}
+
 /** Handles terminal messages from every socket through the tab's one journal. */
 async function browserRuntime(
   server: Deployment,
@@ -103,11 +158,9 @@ async function browserRuntime(
   let primary: DeviceConnection;
   let title: string | undefined;
   let pattern: Awaited<ReturnType<typeof mountPattern>>;
-  const inlinePatterns = new Map<
-    string,
+  const inlinePatterns = new Set<
     NonNullable<Awaited<ReturnType<typeof mountPattern>>>
   >();
-  let branch: bigint | undefined;
   let activeSettled: (() => Promise<void>) | undefined;
   let unmount: (() => Promise<void>) | undefined;
   function release() {
@@ -131,8 +184,6 @@ async function browserRuntime(
   let stopped = false;
   let ending = false;
   let restartDelay: number | undefined;
-  let directory: Promise<DeviceConnection> | undefined;
-  const spaces = new Map<string, DeviceConnection>();
   const statementKey = "cf.row.delegation." + server.identity;
   const statements = binaryRecords();
   const legacy = localStorage.getItem(statementKey);
@@ -143,12 +194,22 @@ async function browserRuntime(
     );
     localStorage.removeItem(statementKey);
   }
-  const rootDevice = await login.authenticate(server, async (_verb, bytes) => {
-    await statements.write(statementKey, bytes);
-  });
+  const { device: rootDevice, connection: enrolled } = await login.authenticate(
+    server,
+    async (_verb, bytes) => {
+      await statements.write(statementKey, bytes);
+    },
+    end,
+  );
   const personaKey = "cf.row.persona." + server.identity;
-  const connectRoot = (did: string) =>
-    connectDevice(server, rootDevice, did, end);
+  let initial = enrolled;
+  const connectRoot = (did: string) => {
+    const linked = initial;
+    initial = undefined;
+    return linked?.socket.readyState === WebSocket.OPEN
+      ? Promise.resolve(linked)
+      : connectDevice(server, rootDevice, did, end);
+  };
   let device = rootDevice;
   const requestedPersona = sessionStorage.getItem(personaKey);
   if (requestedPersona && requestedPersona !== rootDevice.principal) {
@@ -218,6 +279,21 @@ async function browserRuntime(
     : route;
   async function end(message: EndSession) {
     if (ending || stopped) return;
+    if (!session) {
+      // Initial enrollment can require an update before a principal or
+      // journal has been selected. No pending actions have been opened yet.
+      if (
+        message.reason === "update-required" || message.reason === "features"
+      ) {
+        const build = await verifiedBuild(server, "startup");
+        history.replaceState({
+          cfTab: history.state?.cfTab ?? crypto.randomUUID(),
+          cfUpdate: build.manifest.identifier,
+        }, "");
+        location.reload();
+      }
+      return;
+    }
     if (
       current && pattern && message.kind === "closing" &&
       message.reason === "restart"
@@ -265,8 +341,7 @@ async function browserRuntime(
     restartDelay = undefined;
     let backoff = 250;
     while (!stopped && !ending) {
-      directory = undefined;
-      spaces.clear();
+      retire();
       await server.channels?.refresh(delay);
       if (stopped || ending) return;
       try {
@@ -285,36 +360,13 @@ async function browserRuntime(
     }
   }
 
-  /** All directory operations for the active device share one lease. */
-  async function connect(did: string) {
-    if (stopped || ending) throw new Error("Session closed");
-    const cached = spaces.get(did);
-    if (cached) return cached;
-    const space = spaceDigest(did);
-    if (!directory) {
-      const opening = connectDevice(server, device, did, end);
-      directory = opening;
-      const retire = () => {
-        if (directory !== opening) return;
-        directory = undefined;
-        spaces.clear();
-      };
-      opening.then(({ socket }) => {
-        if (stopped || ending || directory !== opening) socket.close();
-        else socket.addEventListener("close", retire, { once: true });
-      }, retire);
-    }
-    const pending = directory;
-    const connection = await pending;
-    if (stopped || ending || pending !== directory) {
-      throw new Error("Session closed");
-    }
-    const existing = spaces.get(did);
-    if (existing) return existing;
-    const scoped = { ...connection, driver: connection.driver.forSpace(space) };
-    spaces.set(did, scoped);
-    return scoped;
-  }
+  const { connect, retire } = identityConnections(
+    (did) =>
+      device === rootDevice
+        ? connectRoot(did)
+        : connectDevice(server, device, did, end),
+    () => stopped || ending,
+  );
 
   async function recordFor(
     target: typeof rootDevice,
@@ -327,7 +379,12 @@ async function browserRuntime(
     const owned = target !== device;
     try {
       const { driver } = conn;
-      const instance = await driver.spaceInstance();
+      const [instance] = await Promise.all([
+        driver.spaceInstance(),
+        verb === "record-delegation"
+          ? ensurePersonalRoot(server, driver)
+          : undefined,
+      ]);
       committed(
         await driver.call(
           verb === "record-delegation"
@@ -345,7 +402,7 @@ async function browserRuntime(
     recordFor(rootDevice, verb, bytes);
   let registration: Promise<boolean> | undefined;
 
-  /** A directory write can retire an engine. Finish recording before subscribing. */
+  /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
     if (statement instanceof Uint8Array) {
       try {
@@ -390,9 +447,8 @@ async function browserRuntime(
     },
     peer: {
       async connect() {
-        if (current) {
-          registration = register(await statements.read(statementKey));
-        }
+        registration = register(await statements.read(statementKey));
+        if (!current) await registration;
         primary = await connect(
           current ? localSpace(current.address) : principal,
         );
@@ -444,24 +500,13 @@ async function browserRuntime(
             openExternalUrl(url, globalThis);
           },
         });
-        // On a direct navigation, the directory lookup and the engine
-        // handshake are independent. Wait for resolution before subscribing.
-        const { entity, tokens } = parseAddressStrict(current.address);
-        const direct = !current.panel && !tokens.length &&
-          entity?.kind !== "spaceInstance" &&
-          localSpace(current.address) !== principal;
-        if (!direct || rootDevice !== device) await recording;
-        const prepared = direct ? prepareEngine(server, device) : undefined;
+        if (rootDevice !== device) await recording;
         unmount = await displayPanels(
           current,
           device,
           session,
           connect,
           async (root, sub, showTitle, history) => {
-            if (branch !== sub.branch) {
-              session.releaseBaseline(sub.space, sub.subId);
-              branch = sub.branch;
-            }
             const active = await mountPattern(
               root,
               sub,
@@ -469,7 +514,7 @@ async function browserRuntime(
               server,
               device,
               session,
-              end,
+              primary,
               report,
               current.embed || self !== top || !sub.instance ||
                 sub.branch !== undefined
@@ -494,7 +539,6 @@ async function browserRuntime(
                 onCommit: history.changed,
                 ...viewCallbacks(showTitle),
               },
-              prepared,
             );
             if (stopped || ending || !root.isConnected) {
               await active?.close();
@@ -507,11 +551,6 @@ async function browserRuntime(
               ...page.commonfabric,
               viewSettled: whenAllSettled,
             };
-            active.socket.addEventListener("close", () => {
-              if (pattern === active && !stopped && !ending) {
-                primary.socket.close();
-              }
-            }, { once: true });
             return {
               whenSettled: active.whenSettled,
               async close() {
@@ -596,7 +635,7 @@ async function browserRuntime(
               server,
               device,
               session,
-              end,
+              primary,
               report,
               current.embed || self !== top || !sub.instance
                 ? undefined
@@ -622,46 +661,34 @@ async function browserRuntime(
               return undefined;
             }
             if (!active) return undefined;
-            const inlineKey = `${sub.space}/${sub.instance ?? ""}`;
-            inlinePatterns.set(inlineKey, active);
+            inlinePatterns.add(active);
             return async () => {
-              if (inlinePatterns.get(inlineKey) === active) {
-                inlinePatterns.delete(inlineKey);
-              }
+              inlinePatterns.delete(active);
               await active.close();
             };
           },
           recording,
-        ).finally(() => prepared?.close());
-        if (await recording) {
+        );
+        const origin = primary;
+        recording.then((pending) => {
+          if (!pending || stopped || ending || primary !== origin) return;
           document.body.append(
             element(
               "output",
               "Device linked. Recording the delegation is pending.",
             ),
           );
-        }
+        });
       },
       async queryOutcome(event) {
-        const hasInline = [...inlinePatterns.keys()].some((k) =>
-          k.startsWith(`${event.space}/`)
+        const connection = await connect(
+          didFromDigest(Uint8Array.fromHex(event.space)),
         );
-        if (hasInline) {
-          const conn = await connect(
-            didFromDigest(Uint8Array.fromHex(event.space)),
-          );
-          return await conn.driver.queryOutcome(event);
-        }
-        return await primary.driver.queryOutcome(event);
+        return connection.driver.queryOutcome(event);
       },
       report,
       send(bytes) {
-        const message = decodeClientMessage(bytes);
-        const target = message.kind === "event"
-          ? inlinePatterns.get(`${message.space}/${message.instance}`) ??
-            pattern
-          : pattern;
-        return sendRowAction(bytes, target, primary.driver);
+        return sendRowAction(bytes, pattern, primary.driver, inlinePatterns);
       },
       discard() {
         release();
