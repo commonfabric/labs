@@ -69,10 +69,11 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
         IndexCommand::Read { reference, into } => {
             let key = keys::signer(cli.key.as_deref())?;
             let into = existing_dir(into.as_deref().unwrap_or(Path::new(".")))?;
+            let log = log()?;
+            let provenance = Provenance::load(&log)?;
             let fetched = fetch(&index, &key, reference).await?;
             let program = Program::fetched(&fetched.reply)?;
-            let log = log()?;
-            Provenance::load(&log)?.record(&into, &fetched).save(&log)?;
+            provenance.record(&into, &fetched).save(&log)?;
             Ok(json!({
                 "status":"found",
                 "ref":fetched.parent.reference,
@@ -86,11 +87,14 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
         }
         IndexCommand::Take { reference, dir } => {
             let key = keys::signer(cli.key.as_deref())?;
+            // The log is read first, so a copy is never written that
+            // cannot be recorded.
+            let log = log()?;
+            let provenance = Provenance::load(&log)?;
             let fetched = fetch(&index, &key, reference).await?;
             let program = Program::fetched(&fetched.reply)?;
             let dir = program.write_copy(dir)?;
-            let log = log()?;
-            Provenance::load(&log)?.record(&dir, &fetched).save(&log)?;
+            provenance.record(&dir, &fetched).save(&log)?;
             Ok(json!({
                 "status":"found",
                 "ref":fetched.parent.reference,
