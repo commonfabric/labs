@@ -133,7 +133,7 @@ fn check_syntax(file: &str, text: &str, limits: Limits, guest: bool) -> Result<(
             offset,
             "D16",
             format!(
-                "operator chain exceeds {MAX_CHAIN} syntax markers. Split the expression into smaller parts"
+                "operator chain exceeds {MAX_CHAIN} operator markers. Split the expression into smaller parts"
             ),
         )
     };

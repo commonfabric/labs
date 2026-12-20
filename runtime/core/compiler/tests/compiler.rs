@@ -376,9 +376,24 @@ fn a_flat_module_at_the_marker_limit_is_distinct_from_a_deep_expression() {
     assert!(error.message.contains("2049 markers, maximum 2048"));
     assert!(error.message.contains("imported file"));
 
-    let chain = rejected(&request(&format!("const x = {}1;", "1 + ".repeat(260))));
-    assert_eq!(chain.rule, "D16");
-    assert!(chain.message.contains("operator chain"));
+    // The assignment and each character of && count toward the chain.
+    for (prefix, rest) in [
+        (format!("const x = {}1 ", "1 + ".repeat(255)), "+ 1;"),
+        (
+            format!("const x = {}true &", "true && ".repeat(127)),
+            "& true;",
+        ),
+    ] {
+        let chain = rejected(&request(&format!("{prefix}{rest}")));
+        assert_eq!(chain.rule, "D16");
+        assert_eq!((chain.line, chain.column), (1, prefix.len() + 1));
+        assert!(
+            chain
+                .message
+                .contains("operator chain exceeds 256 operator markers")
+        );
+        assert!(chain.message.contains("Split the expression"));
+    }
 }
 
 #[test]
