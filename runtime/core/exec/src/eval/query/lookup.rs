@@ -342,7 +342,9 @@ impl Read<'_, '_> {
         arguments: &[QueryArgument],
     ) -> Option<()> {
         let e = self.evaluator;
-        let (id, access) = e.mounted?;
+        let mount = e.mounted?;
+        let id = mount.query;
+        let access = mount.access;
         let source = access.source;
         let (_, relation, function, references) = site;
         if !references
@@ -365,7 +367,7 @@ impl Read<'_, '_> {
         }
         let index = commonfabric_core_store::schema::Index::Owner;
         let now = e.session.event_time();
-        let classes = source.classes(index, now).ok()?;
+        let classes = mount.classes(index, now)?;
         if classes != [0] {
             return None;
         }
