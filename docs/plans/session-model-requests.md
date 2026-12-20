@@ -29,9 +29,10 @@ underlying data accessible there if the viewer can read the row.
 
 ## Proposed first case
 
-Start with text in a native view. The author explicitly chooses a request for
-one tab. A trusted control previews the exact outgoing content, configured
-destination and retention terms. A viewer gesture confirms that snapshot.
+Start with text in a browser view rendered by the shell, outside any guest
+frame. The author explicitly chooses a request for one tab. A trusted control
+previews the exact outgoing content, configured destination and retention
+terms. A viewer gesture confirms that snapshot.
 If the content, destination or authority changes before confirmation, refresh
 the preview and ask again. Mounting, editing and rendering alone never issue
 a request. A retry requires another gesture.
