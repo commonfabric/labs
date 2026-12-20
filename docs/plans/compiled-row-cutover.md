@@ -178,7 +178,12 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          the client tests compare event and query bytes with typed
          arguments and round-trip nested bindings. The CLI writes all
          four special numbers and reads them back after a server restart.
-   - [ ] Check large integers, text, bytes and references.
+   - [x] Preserve text containing unpaired UTF-16 surrogates in typed
+         reads, JSON and input bindings (CORE-79). At [`f53dce1c4c`](https://github.com/commonfabric/labs/commit/f53dce1c4c4dda2e884c19f9ad52e0f84e04dc62),
+         the CLI distinguishes unpaired surrogates from replacement
+         characters after a server restart. Rust callers matching
+         `TypedValue` exhaustively need to handle `Utf16`.
+   - [ ] Check large integers, bytes and references.
 7. [ ] Complete the value inventory in module 05 with per-type encodings,
        limits and handling of unknown types.
 8. [ ] Cover every admitted order key with comparisons across scans,
