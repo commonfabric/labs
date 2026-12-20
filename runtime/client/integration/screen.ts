@@ -1,7 +1,7 @@
 /** Exercises the documented development launch with a fresh Chrome profile. */
 
 import { expect } from "@std/expect";
-import { fromFileUrl } from "@std/path";
+import { fromFileUrl, join } from "@std/path";
 import type { Page } from "playwright-core";
 
 import {
@@ -325,19 +325,25 @@ export async function childSlots() {
   try {
     const wasm = dir + "/test.wasm";
     await run("bash", ["wasm/build-browser.sh", wasm], core);
-    const vectors = await new Deno.Command("cargo", {
-      cwd: core,
-      args: [
-        "run",
-        "--locked",
-        "-p",
-        "commonfabric-core-abi",
-        "--example",
-        "browser_vectors",
-        "--",
-        "--slots",
-      ],
-    }).output();
+    const bin = Deno.env.get("CF_TEST_BIN_DIR");
+    const vectors = await new Deno.Command(
+      bin ? join(bin, "browser_vectors") : "cargo",
+      {
+        cwd: core,
+        args: [
+          ...bin ? [] : [
+            "run",
+            "--locked",
+            "-p",
+            "commonfabric-core-abi",
+            "--example",
+            "browser_vectors",
+            "--",
+          ],
+          "--slots",
+        ],
+      },
+    ).output();
     if (!vectors.success) {
       throw new Error(new TextDecoder().decode(vectors.stderr));
     }

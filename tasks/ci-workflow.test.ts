@@ -1805,15 +1805,40 @@ test("the Dashboard workflow records no tests", async () => {
   );
 });
 
-test("the browser lanes run each native client and shell file once after building assets", async () => {
+test("the browser lanes run each native client and shell file once", async () => {
   const core = await parsedWorkflow("compiled-row-core.yml");
-  const job = core.jobs["browser-and-harness"];
-  assertEquals(job.needs, "browser-tools");
+  const job = core.jobs["browser-tests"];
+  assertEquals(job.needs, ["browser-tools", "client-tools", "wasm-budget"]);
+  const early = core.jobs["client-tools"];
+  assertEquals(early.needs, undefined);
+  const helpers = early.steps!.map((step) => step.run).join("\n");
+  for (
+    const target of [
+      "space_admin_wire",
+      "row-review",
+      "browser_vectors",
+      "console-browser-test",
+      "runtime/state-inspector/row/",
+    ]
+  ) {
+    assertStringIncludes(helpers, target);
+  }
   const browser = job.steps!;
   const producer = core.jobs["browser-tools"].steps!.map((step) => step.run)
     .join("\n");
   assertStringIncludes(producer, "runtime/client/scripts/native-fixture.ts");
-  assertStringIncludes(producer, "deno task row-assets");
+  assert(!producer.includes("deno task row-assets"));
+  const assets = core.jobs["wasm-budget"].steps!.map((step) => step.run).join(
+    "\n",
+  );
+  assertStringIncludes(
+    assets,
+    'CF_TEST_BROWSER_WASM="$RUNNER_TEMP/row-browser.wasm" deno task row-assets',
+  );
+  assertStringIncludes(
+    assets,
+    'cmp "$RUNNER_TEMP/row-browser.wasm" "$RUNNER_TEMP/rebuilt.wasm"',
+  );
   const end = browser.findIndex((step) =>
     step.run?.includes("CF_TEST_BIN_DIR=")
   );
@@ -1826,20 +1851,29 @@ test("the browser lanes run each native client and shell file once after buildin
     );
   const assigned: string[] = [];
   const lanes = [
-    "browser-and-harness",
+    "client-and-patterns",
     "client-integration",
+    "client-screen",
     "shell",
-    "inspection-and-scale",
+    "scale-and-compiler",
   ];
   assertEquals(job.strategy?.["fail-fast"], false);
   assertEquals(job.strategy?.matrix?.lane, lanes);
-  for (const step of browser.slice(end + 1)) {
+  const webkit = browser.filter((step) =>
+    step.run?.includes("install --with-deps webkit")
+  );
+  assertEquals(webkit.map((step) => step.if), [
+    "steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'shell'",
+  ]);
+  for (const step of [...early.steps!, ...browser.slice(end + 1)]) {
     if (!step.run?.includes("deno test")) continue;
     assert(
-      lanes.some((lane) =>
-        step.if ===
-          `steps.changes.outputs.skip_browser != 'true' && matrix.lane == '${lane}'`
-      ),
+      early.steps!.includes(step)
+        ? step.if === "steps.changes.outputs.skip_browser != 'true'"
+        : lanes.some((lane) =>
+          step.if ===
+            `steps.changes.outputs.skip_browser != 'true' && matrix.lane == '${lane}'`
+        ),
     );
     const words = commandWords(step.run);
     for (const file of files) {

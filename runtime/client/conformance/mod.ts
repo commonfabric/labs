@@ -190,22 +190,28 @@ export async function withDeployment<T>(
             "multiplex::t_ident_14",
             "multiplex::t_ident_14_private_home",
           ];
-          const result = await new Deno.Command("cargo", {
-            cwd: new URL("../../core/", import.meta.url),
-            args: [
-              "test",
-              "--locked",
-              "-p",
-              "commonfabric-core-server",
-              "--test",
-              "space_admin_wire",
-              "--",
-              "--exact",
-              ...names,
-              "--color",
-              "never",
-            ],
-          }).output();
+          const bin = Deno.env.get("CF_TEST_BIN_DIR");
+          const result = await new Deno.Command(
+            bin ? join(bin, "space_admin_wire") : "cargo",
+            {
+              cwd: new URL("../../core/", import.meta.url),
+              args: [
+                ...bin ? [] : [
+                  "test",
+                  "--locked",
+                  "-p",
+                  "commonfabric-core-server",
+                  "--test",
+                  "space_admin_wire",
+                  "--",
+                ],
+                "--exact",
+                ...names,
+                "--color",
+                "never",
+              ],
+            },
+          ).output();
           const output = new TextDecoder().decode(result.stdout);
           if (
             !result.success ||
