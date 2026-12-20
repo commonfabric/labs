@@ -468,6 +468,10 @@ impl Evaluator<'_> {
     ) -> Result<Option<QueryOutput>, Refusal> {
         let query = self.plan.queries.get(&id).ok_or(Refusal::Missing)?;
         #[cfg(not(target_arch = "wasm32"))]
+        if self.mounted.is_some_and(|mount| mount.owner.is_some()) {
+            return Ok(None);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if query
             .nodes
             .get(1)
@@ -1036,6 +1040,12 @@ impl Evaluator<'_> {
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
         let id = self.plan.views.get(&view).ok_or(Refusal::Missing)?.query;
+        // An instance mount already carries the only eligible source. Passing a
+        // global access must neither run a whole-relation query nor replace it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.mounted.is_some_and(|mount| mount.owner.is_some()) {
+            return self.query(id, args, labels, budget, counters);
+        }
         if args.is_empty()
             && let Some(source) = access
             && let Some(output) = self.indexed_query(id, source, labels, budget, counters)?

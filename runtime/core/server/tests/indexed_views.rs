@@ -622,6 +622,28 @@ fn topics_activity_filters_by_instance_before_limiting_the_prefix() {
                 }
                 let output = result.unwrap();
                 let reference = reference.unwrap();
+                // A caller supplying a global access cannot replace this mount.
+                let global = store
+                    .read(|snapshot| {
+                        let scoped =
+                            evaluator.with_instance_prefix(query, snapshot, key, &classes, *owner);
+                        let access = indexed::Access {
+                            source: indexed::Source::Sqlite(snapshot, key),
+                            classes: &classes,
+                        };
+                        let mut work = EvalCounters::default();
+                        let rows = scoped
+                            .read_view(view, &[], Some(access), &mut labels, 16_777_216, &mut work)
+                            .unwrap();
+                        assert_eq!(work.rows_scanned, 0);
+                        assert_eq!(work.index_rows, expected.max(1) as u64);
+                        Ok(rows.rows.into_iter().map(|row| row.id).collect::<Vec<_>>())
+                    })
+                    .unwrap();
+                assert_eq!(
+                    global,
+                    reference.rows.iter().map(|row| row.id).collect::<Vec<_>>()
+                );
                 assert_eq!(counts.rows_scanned, 0);
                 // A miss probes one local row to preserve predicate observations.
                 assert_eq!(counts.index_rows, expected.max(1) as u64);
