@@ -979,8 +979,8 @@ impl SpaceCore for BoundCore {
     fn pattern_image(&mut self) -> Option<&mut MemoryImage> {
         self.core.pattern_image()
     }
-    fn refresh_indexes(&mut self, store: &mut Store) -> HostResult<()> {
-        self.core.refresh_indexes(store)
+    fn refresh_indexes(&mut self, store: &mut Store, worlds: &mut Worlds) -> HostResult<()> {
+        self.core.refresh_indexes(store, worlds)
     }
     fn pattern_committed(&mut self) {
         self.core.pattern_committed()

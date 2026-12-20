@@ -220,10 +220,19 @@ fixtures and agreement across Rust, the browser and the authoring tools.
 - [x] Verify the [benchmark entry point](../development/BENCHMARKS.md)
       against the deployed Topics board. Exercise two populated discussions
       in the Activity window and verify the visible replies on return.
-- [ ] Reduce Topics switching latency on Watershed. Check window reads on
-      installed instances with interleaved rows, then measure projection
-      rebuilds and repeated work on unchanged lists. Compare browser timings
-      on the full board and a disposable copy with matching discussion sizes.
+- [ ] Bring sidebar selection on the installed Topics board to at most
+      100 ms on loopback, ideally 50 ms. Time the click through the first
+      visible frame with the selected heading and replies. Report the
+      first selection, repeated switches and switches after at least a
+      second of inactivity separately. Model network round trips and
+      transfer time separately from the loopback result.
+  - [x] Check installed window reads with interleaved rows.
+  - [x] Keep large, active projections within a shared memory budget and
+        check authorization on every lookup across clock changes.
+  - [x] Measure first selection and repeated work on unchanged lists
+        against a disposable instance with matching discussion sizes.
+  - [ ] Recheck the full board after rollout. Track the 50 ms goal and
+        repeat the loopback measurement under load.
 
 - [ ] Replace the [temporary self-declaration policy](../development/EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
       when the server can enforce the agreed trust policy for installed

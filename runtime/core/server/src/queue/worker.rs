@@ -143,7 +143,11 @@ pub trait SpaceCore {
     fn pattern_committed(&mut self) {}
 
     /// Completes derived index maintenance before admitting the next turn.
-    fn refresh_indexes(&mut self, _store: &mut Store) -> HostResult<()> {
+    fn refresh_indexes(
+        &mut self,
+        _store: &mut Store,
+        _worlds: &mut crate::exec_core::Worlds,
+    ) -> HostResult<()> {
         Ok(())
     }
 
@@ -651,7 +655,7 @@ impl Running {
             // A settlement can intern a new response label. Subsequent
             // browser projections must see the same dictionary and rows.
             self.labels = LabelStore::open(effects.store())?;
-            *worlds = Default::default();
+            worlds.reset(exec);
             for delivery in deliveries {
                 self.subscribed.deliver(queue, delivery, &[], &[])?;
             }
@@ -843,7 +847,7 @@ impl Running {
         }
         worker.refresh_editors(&[], &[]);
         if pattern {
-            core.refresh_indexes(store)?;
+            core.refresh_indexes(store, worlds)?;
         }
 
         Ok(true)

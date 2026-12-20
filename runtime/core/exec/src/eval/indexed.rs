@@ -1044,7 +1044,9 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Mounts both sides of a reference filter from a single snapshot.
+    /// The evaluator's world must already be scoped to one instance.
+    /// Mounts both sides of a reference filter from the same snapshot when
+    /// possible. Otherwise the query reads that same scoped world.
     /// The class table must cover every label on the hydrated rows.
     /// Supply an owner only for complete per-space collections whose decoded
     /// references all resolve to live rows. Borrowed collections may have
@@ -1092,8 +1094,8 @@ impl Evaluator<'_> {
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
         let id = self.plan.views.get(&view).ok_or(Refusal::Missing)?.query;
-        // An instance mount already carries the only eligible source. Passing a
-        // global access must neither run a whole-relation query nor replace it.
+        // A directory world contains just the instance's rows. Even when no
+        // index qualified, global access would broaden that selection.
         #[cfg(not(target_arch = "wasm32"))]
         if self.instance_scoped {
             return self.query(id, args, labels, budget, counters);

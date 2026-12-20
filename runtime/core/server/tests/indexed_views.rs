@@ -635,6 +635,29 @@ fn topics_activity_filters_by_instance_before_limiting_the_prefix() {
                             source: indexed::Source::Sqlite(snapshot, key),
                             classes: &classes,
                         };
+                        // A direct window has no reference lookup. The
+                        // fallback must ignore the shared table even when
+                        // the global index would happen to find a local row.
+                        let mut fallback_work = EvalCounters::default();
+                        let fallback = evaluator
+                            .with_instance_lookup(query, snapshot, &classes, |_| None)
+                            .read_view(
+                                view,
+                                &[],
+                                Some(access),
+                                &mut labels,
+                                16_777_216,
+                                &mut fallback_work,
+                            )
+                            .unwrap();
+                        assert_eq!(fallback_work.index_rows, 0);
+                        assert!(
+                            fallback
+                                .rows
+                                .iter()
+                                .map(|row| row.id)
+                                .eq(reference.rows.iter().map(|row| row.id))
+                        );
                         let mut work = EvalCounters::default();
                         let rows = scoped
                             .read_view(view, &[], Some(access), &mut labels, 16_777_216, &mut work)

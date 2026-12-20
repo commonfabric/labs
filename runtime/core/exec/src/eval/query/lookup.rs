@@ -42,15 +42,14 @@ impl LookupCache {
 }
 
 struct Entry {
-    keys: Vec<(Input, Scalar)>,
-    targets: Vec<RowKey>,
+    keys: Box<[(Input, Scalar)]>,
+    targets: Box<[RowKey]>,
     group: usize,
 }
 
 impl Entry {
     fn heap_bytes(&self) -> usize {
-        self.keys.capacity() * size_of::<(Input, Scalar)>()
-            + self.targets.capacity() * size_of::<RowKey>()
+        size_of_val(&*self.keys) + size_of_val(&*self.targets)
     }
 }
 
@@ -195,8 +194,8 @@ impl Index {
             index.positions[original] = i;
             index.ids.push(key.id);
             counts.index_rows += 1;
-            let miss = miss::classify(e, function, key, source, site.3, &mut scratch)?;
-            index.record(i, miss, &mut scratch.trace, site.3)?;
+            miss::classify(e, function, key, source, site.3, &mut scratch)?;
+            index.record(i, &scratch.miss, &mut scratch.trace, site.3)?;
         }
         (!index.inputs.is_empty()).then_some(index)
     }
@@ -204,7 +203,7 @@ impl Index {
     fn record(
         &mut self,
         i: usize,
-        miss: miss::Miss,
+        miss: &miss::Miss,
         trace: &mut Trace,
         references: bool,
     ) -> Option<()> {
@@ -221,9 +220,11 @@ impl Index {
         if group >= 16 || (!references && group != 0) || miss.keys.len() > 16 {
             return None;
         }
+        // A linked equality retains one key and one target per row. Keep
+        // spare capacity in the shared scan buffers alone.
         let entry = Entry {
-            keys: miss.keys,
-            targets: miss.targets,
+            keys: Box::from(miss.keys.as_slice()),
+            targets: Box::from(miss.targets.as_slice()),
             group,
         };
         self.entry_bytes += entry.heap_bytes();
@@ -301,8 +302,8 @@ impl Index {
                 return None;
             }
             let function = &e.plan().functions[site.2.0 as usize];
-            let miss = miss::classify(e, function, &key, source, site.3, &mut scratch)?;
-            self.record(i, miss, &mut scratch.trace, site.3)?;
+            miss::classify(e, function, &key, source, site.3, &mut scratch)?;
+            self.record(i, &scratch.miss, &mut scratch.trace, site.3)?;
         }
         Some(())
     }
@@ -705,7 +706,7 @@ fn projection_bytes_charge_arithmetic_operands_until_the_last_posting_is_removed
         };
         let mut cache = world.rows.cache.borrow_mut();
         let index = cache.0.get_mut(&site).unwrap();
-        index.record(i, miss, &mut Trace::default(), true).unwrap();
+        index.record(i, &miss, &mut Trace::default(), true).unwrap();
     };
     let record_arithmetic = |world: &crate::World, i, value| {
         let left = Input::Arithmetic(
@@ -762,34 +763,35 @@ fn projection_bytes_charge_repeated_link_buffers_and_reverse_postings() {
         relation: RelationId(1),
         id: Id::from_bytes([1; 32]),
     };
-    let record = |index: &mut Index, i, reads| {
-        let mut targets = vec![target.clone(); reads];
-        targets.dedup();
-        let miss = miss::Miss {
-            keys: vec![(Input::Argument(0), Scalar::Int(1))],
-            targets,
-        };
-        index.record(i, miss, &mut Trace::default(), true).unwrap();
-    };
     const ROWS: usize = 2048;
-    for i in 0..ROWS {
-        record(&mut index, i, 0);
-    }
+    let mut miss = miss::Miss {
+        keys: Vec::with_capacity(16),
+        targets: Vec::with_capacity(256),
+    };
+    miss.keys.push((Input::Argument(0), Scalar::Int(1)));
+    let record = |index: &mut Index, miss: &miss::Miss| {
+        for i in 0..ROWS {
+            index.record(i, miss, &mut Trace::default(), true).unwrap();
+        }
+    };
+    record(&mut index, &miss);
+    let keys = ROWS * size_of::<(Input, Scalar)>();
+    assert_eq!(index.entry_bytes, keys);
     world.rows.cache.borrow_mut().0.insert(site, index);
     let baseline = world.projection_bytes();
     let mut index = world.rows.cache.borrow_mut().0.remove(&site).unwrap();
-    for i in 0..ROWS {
-        record(&mut index, i, 256);
-    }
-    let buffers = ROWS * 256 * size_of::<RowKey>();
-    assert!(buffers > 16 * 1024 * 1024);
+    miss.targets.resize(256, target.clone());
+    miss.targets.dedup();
+    record(&mut index, &miss);
+    let buffers = ROWS * size_of::<RowKey>();
+    assert_eq!(index.entry_bytes, keys + buffers);
     assert_eq!(index.dependents.positions(&target).len(), ROWS);
     world.rows.cache.borrow_mut().0.insert(site, index);
     assert!(world.projection_bytes() >= baseline + buffers + ROWS * size_of::<usize>());
     let mut index = world.rows.cache.borrow_mut().0.remove(&site).unwrap();
-    for i in 0..ROWS {
-        record(&mut index, i, 0);
-    }
+    miss.targets.clear();
+    record(&mut index, &miss);
+    assert!(index.dependents.positions(&target).is_empty());
     world.rows.cache.borrow_mut().0.insert(site, index);
     assert_eq!(world.projection_bytes(), baseline);
 }
