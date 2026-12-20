@@ -2288,7 +2288,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
     let root = tempfile::tempdir()?;
     let (directory, id) = super::application::test_directory(root.path())?;
     let shared = &directory.shared;
-    let mut turn = shared.turn(id).await;
+    let mut turn = shared.turn(id).await.unwrap();
     turn.slot.wake(shared, id)?;
     let store = turn.slot.live.as_ref().unwrap().core.store();
     let same_writer = store.same_writer();
@@ -2344,7 +2344,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
         assert!(Instant::now() < deadline, "Text maintenance did not drain");
     }
     assert!(!shared.fenced(id));
-    let mut turn = shared.turn(id).await;
+    let mut turn = shared.turn(id).await.unwrap();
     let live = turn.slot.live.as_mut().unwrap();
     assert!(same_writer(live.core.store()));
     assert!(!live.core.store().text_maintenance_pending());
@@ -2368,7 +2368,7 @@ async fn settlement_keeps_an_earlier_sorting_subscriber_with_its_hub() -> HostRe
         (subscriber, Arc::new([source, hub].into())),
         (sibling, Arc::new([source].into())),
     ]);
-    let mut turn = shared.turn(hub).await;
+    let mut turn = shared.turn(hub).await.unwrap();
     turn.slot.fence();
     let mut pending = Some(turn);
     // Dropping the turn publishes the fence. Try between the subscriber

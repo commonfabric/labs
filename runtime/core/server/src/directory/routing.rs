@@ -5039,7 +5039,8 @@ pub(super) mod tests {
         assert!(futures_util::poll!(&mut waiting).is_pending());
         // A refresh of its projections gives its turns up instead, since a
         // rule wave holding writers behind it would hold up the drain.
-        let refresh = shared.refresh_sources(id, [[7; 32]].into(), BTreeSet::new(), false, None);
+        let refresh =
+            shared.refresh_sources(id, [[7; 32]].into(), None, BTreeSet::new(), false, None);
         assert!(matches!(
             tokio::time::timeout(LIMIT, refresh).await??,
             Refreshed::Refused(_)
@@ -9427,7 +9428,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 let mut maintenance = if late {
                     None
                 } else {
-                    Some(shared.turn(hub).await)
+                    Some(shared.turn(hub).await.unwrap())
                 };
                 queue(1, branch.iter().copied().chain([consumer]).collect())?;
                 assert!(shared.waves.lock().unwrap().reserved.contains_key(&hub));

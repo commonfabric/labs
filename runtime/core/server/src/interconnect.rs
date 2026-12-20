@@ -562,9 +562,9 @@ impl InterconnectGate for GateTable {
     }
 
     fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal> {
-        self.ask(space, |slot| match slot.view {
-            Some((true, _)) => Ok(slot.admit()),
-            _ => Err(slot.closed()),
+        self.ask(space, |entry| match entry.view {
+            Some((true, _)) => Ok(entry.admit()),
+            _ => Err(entry.closed()),
         })
     }
 
