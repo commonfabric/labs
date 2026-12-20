@@ -157,19 +157,25 @@ export async function registerHome(
     driver = await RowDriver.authenticate(socket, space, key, identity, {
       releaseSession: !!channels,
     });
-    const result = await driver.resolve(`cf://${base.host}/${key.did}/~space`);
+    const address = `cf://${base.host}/${key.did}/~root`;
+    const [result, existing] = await Promise.all([
+      driver.resolve(`cf://${base.host}/${key.did}/~space`),
+      homeRoot ? driver.resolve(address) : undefined,
+    ]);
     if (result.kind === "notFound") {
       await exchangeGenesis(socket, driver, {
         kind: "create",
-        requestId: 2,
+        requestId: 0xffff_ffff,
         genesis: signGenesis(key, key.did, homeRoot),
       });
     }
     // Another tab can win creation between resolution and genesis.
     const instance = await driver.spaceInstance();
     if (!homeRoot) return;
-    const address = `cf://${base.host}/${key.did}/~root`;
-    const root = await driver.resolve(address);
+    // A miss can race another tab creating Home. Check again after genesis.
+    const root = result.kind === "found" && existing?.kind === "found"
+      ? existing
+      : await driver.resolve(address);
     if (root.kind === "found") return;
     if (root.kind === "unavailable") throw new Error("Home unavailable");
     // A personal space can have a custom lineage or no declared root.
@@ -202,65 +208,52 @@ export async function stagedFollowRelease(
     | { kind: "match"; lineage: string; source: string; publisher: string },
 ): Promise<{ readonly kind: "bytes"; readonly value: Bytes }> {
   const description = await driver.describe(instance);
-  const sub = 1;
-  let index = driver.messages.length;
-  const first = await driver.subscribe(sub, undefined, { instance, view: 17 });
-  if (first.kind !== "first") throw new Error("Follows unavailable");
   let followId = target.kind === "id" ? target.follow : undefined;
-  try {
-    while (true) {
-      const message = await driver.receive(index++);
-      if (
-        message.kind !== "first" &&
-        (message.kind !== "frame" ||
-          !message.deltas.some((d) => d.subId === sub))
-      ) continue;
-      const rows = decodeRows(message, sub, description);
-      if (rows.hasMore) throw new Error("Incomplete follows");
-      if (
-        target.kind === "id" && message.kind === "first" &&
-        !rows.edits.some((e) => e.kind === "update" && e.id === target.follow)
-      ) {
-        throw new Error("Missing follow");
-      }
-      for (const edit of rows.edits) {
-        if (edit.kind !== "update") continue;
-        if (!followId && target.kind === "match") {
-          const active = edit.fields.get(3)?.value;
-          const id = edit.fields.get(4)?.value;
-          const from = edit.fields.get(5)?.value;
-          const pub = edit.fields.get(6)?.value;
-          if (
-            active?.kind === "bool" && active.value &&
-            id?.kind === "bytes" && id.value.toHex() === target.lineage &&
-            from?.kind === "bytes" && from.value.toHex() === target.source &&
-            pub?.kind === "bytes" && pub.value.toHex() === target.publisher
-          ) {
-            followId = edit.id;
-          }
-        }
-        if (!followId || edit.id !== followId) continue;
-        // A staging delta carries only changed columns. The follow ID
-        // binds it to the publisher and lineage in the original event.
-        const active = edit.fields.get(3)?.value;
-        if (active?.kind === "bool" && !active.value) {
-          throw new Error("Follow withdrawn");
-        }
-        const state = edit.fields.get(17)?.value;
-        if (state?.kind !== "text" || state.value === "unavailable") continue;
-        const number = edit.fields.get(22)?.value;
-        if (state.value !== "staged" || number?.kind !== "bytes") {
-          throw new Error("Release unavailable");
-        }
-        return { kind: "bytes", value: number.value };
-      }
-      if (message.kind === "first" && !followId) {
-        throw new Error("Missing follow");
-      }
+  for await (const { subId: sub, message } of driver.follow(instance, 17)) {
+    const rows = decodeRows(message, sub, description);
+    if (rows.hasMore) throw new Error("Incomplete follows");
+    if (
+      target.kind === "id" && message.kind === "first" &&
+      !rows.edits.some((e) => e.kind === "update" && e.id === target.follow)
+    ) {
+      throw new Error("Missing follow");
     }
-  } finally {
-    driver.unsubscribe(sub);
+    for (const edit of rows.edits) {
+      if (edit.kind !== "update") continue;
+      if (!followId && target.kind === "match") {
+        const active = edit.fields.get(3)?.value;
+        const id = edit.fields.get(4)?.value;
+        const from = edit.fields.get(5)?.value;
+        const pub = edit.fields.get(6)?.value;
+        if (
+          active?.kind === "bool" && active.value &&
+          id?.kind === "bytes" && id.value.toHex() === target.lineage &&
+          from?.kind === "bytes" && from.value.toHex() === target.source &&
+          pub?.kind === "bytes" && pub.value.toHex() === target.publisher
+        ) {
+          followId = edit.id;
+        }
+      }
+      if (!followId || edit.id !== followId) continue;
+      // A staging delta carries only changed columns. The follow ID
+      // binds it to the publisher and lineage in the original event.
+      const active = edit.fields.get(3)?.value;
+      if (active?.kind === "bool" && !active.value) {
+        throw new Error("Follow withdrawn");
+      }
+      const state = edit.fields.get(17)?.value;
+      if (state?.kind !== "text" || state.value === "unavailable") continue;
+      const number = edit.fields.get(22)?.value;
+      if (state.value !== "staged" || number?.kind !== "bytes") {
+        throw new Error("Release unavailable");
+      }
+      return { kind: "bytes", value: number.value };
+    }
+    if (message.kind === "first" && !followId) {
+      throw new Error("Missing follow");
+    }
   }
+  throw new Error("Follows unavailable");
 }
 
 /** A review follow stages the deployment's release without enabling automatic upgrades. */

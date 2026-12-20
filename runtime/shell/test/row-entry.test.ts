@@ -110,6 +110,42 @@ describe("Shipped row shell", () => {
     }, installBuild("../shell/src/row/start.ts"));
   });
 
+  it("discovers the deployment once while the shell module is in flight", async () => {
+    const owner = new SigningKey();
+    await withDirectory(owner, owner.did, async (server) => {
+      await chrome(async (page) => {
+        await page.context().addCookies([{
+          name: "session",
+          value: "example",
+          url: server.url,
+        }]);
+        const description = server.url + "/.well-known/cf-server";
+        let requests = 0;
+        page.on("request", (request) => {
+          if (request.url() === description) requests++;
+        });
+        const discovery = page.waitForRequest(description);
+        await page.route("**/main.js", async (route) => {
+          await discovery;
+          await route.continue();
+        }, { times: 1 });
+        await page.goto(server.url);
+        const signIn = page.getByLabel("Identity key file");
+        await signIn.waitFor({ state: "attached" });
+        expect(await (await discovery).headerValue("cookie")).toBeNull();
+        expect(requests).toBe(1);
+
+        await page.route(description, (route) => route.abort(), { times: 1 });
+        await page.reload();
+        await signIn.waitFor({ state: "attached" });
+        expect(requests).toBe(3);
+
+        await page.goto(server.url + "/join");
+        expect(requests).toBe(3);
+      });
+    }, install);
+  });
+
   it("warms local assets and reuses one signed description on update", async () => {
     const owner = new SigningKey();
     await withDirectory(owner, owner.did, async (server, manifest) => {

@@ -140,8 +140,52 @@ async function engine(
   return { socket, welcome: await ready.promise };
 }
 
+/**
+ * Opens the engine while the directory resolves a possible interface.
+ * Until a mount claims it, a refusal belongs only to this speculative
+ * open. A route with no interface must not change the active session.
+ */
+export function prepareEngine(server: Deployment, device: DeviceIdentity) {
+  let available = true;
+  let terminal: EndSession | undefined;
+  let forward: ((message: EndSession) => Promise<void>) | undefined;
+  const pending = engine(server, device, (message) => {
+    if (forward) return forward(message);
+    terminal = message;
+    return Promise.resolve();
+  });
+  // The directory can take longer than a refused handshake.
+  pending.catch(() => {});
+  return {
+    claim(
+      deployment: Deployment,
+      identity: DeviceIdentity,
+      end: (message: EndSession) => Promise<void>,
+    ) {
+      if (!available || server !== deployment || device !== identity) return;
+      available = false;
+      forward = end;
+      if (terminal) void end(terminal);
+      return pending.then((connection) => {
+        if (terminal || connection.socket.readyState !== WebSocket.OPEN) {
+          throw new Error("Engine connection closed");
+        }
+        return connection;
+      });
+    },
+    close() {
+      if (!available) return;
+      available = false;
+      pending.then(({ socket }) => socket.close(), () => {});
+    },
+  };
+}
+
 /** Waits for the session identifier before creating the worker and renderer. */
 async function baseline(socket: WebSocket, sub: ViewSubscription) {
+  if (socket.readyState !== WebSocket.OPEN) {
+    throw new Error("Engine connection closed");
+  }
   const request = encodeMessage({
     ...sub,
     kind: "subscribe",
@@ -192,6 +236,7 @@ export async function mountPattern(
     planHash: string,
   ) => Promise<void>,
   callbacks: MountCallbacks = {},
+  prepared?: ReturnType<typeof prepareEngine>,
 ) {
   // Each engine session reports its end until the view moves off it, so a
   // closing still queued on a replaced session cannot end the view.
@@ -205,10 +250,9 @@ export async function mountPattern(
     };
   };
   let reporting = forward();
-  const { socket, welcome: first } = await engine(
-    server,
-    device,
-    reporting.end,
+  const { socket, welcome: first } = await (
+    prepared?.claim(server, device, reporting.end) ??
+      engine(server, device, reporting.end)
   );
   const live = new WebSocketRowTransport();
   let current = socket;

@@ -10,6 +10,7 @@ import {
   mintPersona,
   mountPattern,
   type PatternAssets,
+  prepareEngine,
   type RecordStatement,
   type RowSession,
   spaceDigest,
@@ -17,12 +18,14 @@ import {
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
   decodeClientMessage,
   type EndSession,
   spaceArguments,
+  spaceVerbs,
 } from "@commonfabric/client/protocol";
 
 import {
@@ -128,7 +131,8 @@ async function browserRuntime(
   let stopped = false;
   let ending = false;
   let restartDelay: number | undefined;
-  const connections = new Map<string, Promise<DeviceConnection>>();
+  let directory: Promise<DeviceConnection> | undefined;
+  const spaces = new Map<string, DeviceConnection>();
   const statementKey = "cf.row.delegation." + server.identity;
   const statements = binaryRecords();
   const legacy = localStorage.getItem(statementKey);
@@ -261,7 +265,8 @@ async function browserRuntime(
     restartDelay = undefined;
     let backoff = 250;
     while (!stopped && !ending) {
-      connections.clear();
+      directory = undefined;
+      spaces.clear();
       await server.channels?.refresh(delay);
       if (stopped || ending) return;
       try {
@@ -280,31 +285,37 @@ async function browserRuntime(
     }
   }
 
-  function connect(did: string) {
+  /** All directory operations for the active device share one lease. */
+  async function connect(did: string) {
     if (stopped || ending) throw new Error("Session closed");
-    const cached = connections.get(did);
+    const cached = spaces.get(did);
     if (cached) return cached;
-    const pending = connectDevice(server, device, did, end).then(
-      (connection) => {
-        connection.socket.addEventListener(
-          "close",
-          () => {
-            if (connections.get(did) === pending) connections.delete(did);
-          },
-          { once: true },
-        );
-        if (stopped || connections.get(did) !== pending) {
-          connection.socket.close();
-        }
-        return connection;
-      },
-    ).catch((error) => {
-      if (connections.get(did) === pending) connections.delete(did);
-      throw error;
-    });
-    connections.set(did, pending);
-    return pending;
+    const space = spaceDigest(did);
+    if (!directory) {
+      const opening = connectDevice(server, device, did, end);
+      directory = opening;
+      const retire = () => {
+        if (directory !== opening) return;
+        directory = undefined;
+        spaces.clear();
+      };
+      opening.then(({ socket }) => {
+        if (stopped || ending || directory !== opening) socket.close();
+        else socket.addEventListener("close", retire, { once: true });
+      }, retire);
+    }
+    const pending = directory;
+    const connection = await pending;
+    if (stopped || ending || pending !== directory) {
+      throw new Error("Session closed");
+    }
+    const existing = spaces.get(did);
+    if (existing) return existing;
+    const scoped = { ...connection, driver: connection.driver.forSpace(space) };
+    spaces.set(did, scoped);
+    return scoped;
   }
+
   async function recordFor(
     target: typeof rootDevice,
     verb: Parameters<RecordStatement>[0],
@@ -317,14 +328,11 @@ async function browserRuntime(
     try {
       const { driver } = conn;
       const instance = await driver.spaceInstance();
-      const api = await driver.describe(instance);
-      const method = api.exports.find((e) =>
-        e.kind === "verb" && e.name === verb
-      );
-      if (!method) throw new Error("Deployment cannot record delegations");
       committed(
         await driver.call(
-          method.id,
+          verb === "record-delegation"
+            ? spaceVerbs.recordDelegation
+            : spaceVerbs.revokeDelegation,
           spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
           { instance },
         ),
@@ -337,9 +345,7 @@ async function browserRuntime(
     recordFor(rootDevice, verb, bytes);
   let registration: Promise<boolean> | undefined;
 
-  /** A directory write can retire an engine. Finish registration before
-   * subscribing, while the target directory authenticates independently.
-   */
+  /** A directory write can retire an engine. Finish recording before subscribing. */
   async function register(statement: unknown) {
     if (statement instanceof Uint8Array) {
       try {
@@ -403,8 +409,8 @@ async function browserRuntime(
       async subscribeFresh() {
         if (!current) return;
         release();
-        const pending =
-          await (registration ?? register(await statements.read(statementKey)));
+        const recording = registration ??
+          register(await statements.read(statementKey));
         registration = undefined;
         const whenAllSettled = async () => {
           await pattern?.whenSettled();
@@ -438,6 +444,14 @@ async function browserRuntime(
             openExternalUrl(url, globalThis);
           },
         });
+        // On a direct navigation, the directory lookup and the engine
+        // handshake are independent. Wait for resolution before subscribing.
+        const { entity, tokens } = parseAddressStrict(current.address);
+        const direct = !current.panel && !tokens.length &&
+          entity?.kind !== "spaceInstance" &&
+          localSpace(current.address) !== principal;
+        if (!direct || rootDevice !== device) await recording;
+        const prepared = direct ? prepareEngine(server, device) : undefined;
         unmount = await displayPanels(
           current,
           device,
@@ -480,6 +494,7 @@ async function browserRuntime(
                 onCommit: history.changed,
                 ...viewCallbacks(showTitle),
               },
+              prepared,
             );
             if (stopped || ending || !root.isConnected) {
               await active?.close();
@@ -506,6 +521,7 @@ async function browserRuntime(
           },
           current.embed || self !== top ? undefined : {
             async listPersonas() {
+              await recording;
               const conn = rootDevice === device
                 ? await connect(rootDevice.principal)
                 : await connectRoot(rootDevice.principal);
@@ -615,8 +631,9 @@ async function browserRuntime(
               await active.close();
             };
           },
-        );
-        if (pending) {
+          recording,
+        ).finally(() => prepared?.close());
+        if (await recording) {
           document.body.append(
             element(
               "output",
@@ -693,7 +710,9 @@ export async function startRowShell(
   initialUrl = location.href,
   assets?: PatternAssets,
   initialDeviceLink: DeviceLinkFragment = { kind: "absent" },
-  initialDescription?: SignedDescription,
+  initialDescription?:
+    | SignedDescription
+    | Promise<SignedDescription | undefined>,
 ) {
   // The HTML bootstrap captures the URL before importing this module.
   if (looksLikeDeviceLink(new URL(initialUrl).hash)) initialUrl = location.href;
@@ -775,7 +794,7 @@ export async function startRowShell(
         }));
       },
     }, async () => {
-      const server = await deployment(initialDescription);
+      const server = await deployment(await initialDescription);
       const personal = ["/", "/index.html"].includes(
         location.pathname,
       );

@@ -7,7 +7,11 @@ import { directoryEndpoint } from "../host/transport.ts";
 import { SigningKey } from "../identity/mod.ts";
 import type { Bytes } from "../protocol/mod.ts";
 import { assetPath, buildManifest, loadBuild } from "./manifest.ts";
-import { DeploymentUnavailable, newestBuild } from "./reload.ts";
+import {
+  deploymentDescription,
+  DeploymentUnavailable,
+  newestBuild,
+} from "./reload.ts";
 
 const origin = new URL("https://server.invalid/");
 const encoder = new TextEncoder();
@@ -132,6 +136,33 @@ describe("manifest", () => {
     );
   });
 
+  it("refreshes expired descriptions while keeping the verified identity", async () => {
+    const signed = (key: SigningKey, socket: string) => {
+      const description = { identity: key.did, socket, validFor: 60_000 };
+      const signature = key.sign(encoder.encode(
+        "cf-row/description\0" + origin.host + "\0" +
+          JSON.stringify(description),
+      )).toHex();
+      return JSON.stringify({ ...description, signature });
+    };
+    const key = new SigningKey();
+    const initial = {
+      origin: origin.origin,
+      received: performance.now() - 60_000,
+      date: Date.now() - 60_000,
+      body: signed(key, "/expired"),
+    };
+    const refresh = (signer: SigningKey) =>
+      deploymentDescription(
+        origin,
+        undefined,
+        () => Promise.resolve(new Response(signed(signer, "/current"))),
+        initial,
+      );
+    expect((await refresh(key)).description.socket).toBe("/current");
+    await expect(refresh(new SigningKey())).rejects.toThrow("signature");
+  });
+
   it("takes the first signed manifest and verifies the pinned deployment", async () => {
     const { path, request, data } = build();
     const key = new SigningKey();
@@ -139,6 +170,7 @@ describe("manifest", () => {
       builds: [{ manifest: path }, { manifest: "/missing" }],
       identity: key.did,
       socket: "/socket",
+      validFor: 60_000,
     };
     const signature = key.sign(encoder.encode(
       "cf-row/description\0" + origin.host + "\0" + JSON.stringify(description),

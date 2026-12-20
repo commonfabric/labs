@@ -275,6 +275,18 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       shell's startup sessions when the server supports session release.
       Fetch the selected build's worker and WebAssembly during sign-in.
       Check the connection count and automatic recovery in Chrome.
+- [x] Share one directory session across Home, the target and inline
+      spaces for the active device. Start deployment discovery alongside
+      the shell module and open the renderer session during address
+      resolution on direct links.
+- [ ] Route shell reads and rendered subscriptions through one engine
+      session per active identity. Share request, subscription and signing
+      sequences, route replies to their owning views and distinguish
+      exported verbs from mounted handlers when their numeric IDs coincide.
+      Verify that closing one view leaves the others active and that one
+      reconnect restores every view with its own pending actions. Bound
+      retained deliveries and release detached inline views once all active
+      readers have advanced past their replies.
 - [ ] Reduce the work of the first subscription to a cold space. Measure
       full-space hydration separately from projection and check for
       repeated reads of external values. Keep the cache bounded and
