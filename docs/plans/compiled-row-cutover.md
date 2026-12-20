@@ -33,8 +33,9 @@ Checks on this revision do not cover follow-up patches.
       and verify public write permission. The destination was empty at
       verification. Preserve its address, signer and deployment identity.
 - [x] Complete the review pass on #10529. At `1d978b870d` all 115 threads
-      were resolved and 29 checks passed with two skipped. Recheck for
-      new threads and failing checks on the final candidate.
+      were resolved and 29 checks passed with two skipped.
+- [ ] Recheck the final candidate for new threads and failing checks.
+      Require zero unresolved threads before merging #10529.
 - [ ] Verify [chat extension publication](../../base/pattern-language/survey/chat-extensions/NEEDS.md#session-drafts-and-publication)
       through the signed server. Refuse any private-to-shared write
       without an approved release. The text entered for publication in
@@ -129,10 +130,11 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          ([#10675](https://github.com/commonfabric/labs/pull/10675)).
    - [x] Decode each retained executable and verify its stored hash
          before migrating formats 3, 4 and 5. Check that an unsupported
-         plan format or a mismatched hash leaves the schema, format and
-         journal mode unchanged. Check the same identities when reading
-         retained plans and declarations
-         ([sequencer tests](../../runtime/core/store/tests/sequencer.rs)).
+         plan format or a mismatched hash leaves the schema, format,
+         vacuum setting and journal mode unchanged. Check the same
+         identities when reading retained plans and declarations. The
+         [sequencer tests](https://github.com/commonfabric/labs/blob/e20b5c452a24ee46fc558eb7de8e8d83bbaa4fc2/runtime/core/store/tests/sequencer.rs)
+         passed at `e20b5c452a` in [#10679](https://github.com/commonfabric/labs/pull/10679).
    - [ ] Verify individual stored plan lookups in source history and
          follow publication (PLAN-58).
    - [ ] Check for missing plan references and unavailable execution
