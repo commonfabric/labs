@@ -20,7 +20,10 @@ and [the application](../../patterns/apps/topics/ui.tsx) against the
 disposable board with a representative distribution of replies, links and
 mentions. Check the selected heading and rendered replies when switching from
 one open discussion to another. Record network latency separately. The Rust
-Topics workload in CI measures engine operations.
+Topics workload in CI measures engine operations. The
+[fidelity board](../../base/pattern-language/topics/main.tsx) exercises a
+separate layout, schema and set of controls. Keep its results separate from
+the team board's timings.
 
 Run a local browser and wire smoke test with
 `deno task bench-row-demos --suite topics --quick --no-record`. For a

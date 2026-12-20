@@ -23,6 +23,7 @@ import {
   readHistory,
   type Samples,
   targetFor,
+  type TopicsFixture,
   writableDestination,
 } from "./bench-stats.ts";
 import { wire } from "./bench-wire.ts";
@@ -112,7 +113,7 @@ function report(
   browser: Metrics,
   history: Record<string, unknown>[],
   quick: boolean,
-  snapshot: { digest: string; count: number; pattern: string },
+  snapshot: TopicsFixture,
   iterations: number,
 ) {
   const regressions: string[] = [];

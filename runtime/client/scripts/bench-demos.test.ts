@@ -37,6 +37,7 @@ const canWrite = (await Deno.permissions.query({ name: "write" })).state ===
   "granted";
 
 describe("bench-demos", () => {
+  const pattern = "patterns/apps/topics/ui.tsx";
   describe("Topics discussions", () => {
     const author = { name: "Taylor" };
     function topic(numericId: number): SnapshotTopic {
@@ -324,7 +325,7 @@ describe("bench-demos", () => {
       schemaVersion: 1,
       layers: "both",
       quick: false,
-      snapshot: { digest: "a", count: 4222 },
+      snapshot: { digest: "a", count: 4222, pattern },
       rttMs: 0,
       resources: runResources({ home }),
     };
@@ -410,7 +411,7 @@ describe("bench-demos", () => {
       const old = { ...home, peakRssBytes: MiB };
       const prior = {
         ...full,
-        snapshot: { digest: "b", count: 4222 },
+        snapshot: { digest: "b", count: 4222, pattern },
         resources: runResources({
           topics: old,
           [generated]: old,
@@ -624,7 +625,7 @@ describe("bench-demos", () => {
   });
 
   describe("previous()", () => {
-    const snapshot = { digest: "a", count: 4222 };
+    const snapshot = { digest: "a", count: 4222, pattern };
     const full = { schemaVersion: 1, quick: false, snapshot };
     const timing = { medianMs: 20, p95Ms: 35 };
 
@@ -673,7 +674,7 @@ describe("bench-demos", () => {
         .toEqual(timing);
     });
 
-    it("finds every endpoint in the initial demo record across a partial stress run", async () => {
+    it("finds compatible endpoints in the initial record across a partial stress run", async () => {
       const [initial] = await readHistory(
         resolve(
           import.meta.dirname!,
@@ -685,7 +686,7 @@ describe("bench-demos", () => {
         !isObjectNotArray(board) || typeof board.digest !== "string" ||
         typeof board.count !== "number"
       ) throw new Error("Missing initial Topics snapshot");
-      const identity = { digest: board.digest, count: board.count };
+      const identity = { digest: board.digest, count: board.count, pattern };
       const stress = { ...full, server: { "chat.scale.10000.read": timing } };
       for (const layer of ["server", "browser"]) {
         const metrics = initial[layer];
@@ -696,6 +697,13 @@ describe("bench-demos", () => {
         for (const [name, value] of Object.entries(metrics)) {
           const key = layer + "." + name;
           const prior = previous([stress, initial], key, false, identity);
+          if (
+            key.startsWith("server.topics.") ||
+            (layer === "browser" && name.includes(".topics."))
+          ) {
+            expect(prior).toBeUndefined();
+            continue;
+          }
           expect(prior).toEqual(value);
           if (!isObjectNotArray(value) || typeof value.medianMs !== "number") {
             throw new Error("Missing median in the initial demo record");
@@ -715,14 +723,13 @@ describe("bench-demos", () => {
         .toBeUndefined();
     });
 
-    it("keeps navigation distinct from new references across the two legacy runs", async () => {
+    it("keeps navigation distinct from new references for matching patterns", async () => {
       const [initial, stress] = await readHistory(
         resolve(
           import.meta.dirname!,
           "../../core/workloads/demo-timings.jsonl",
         ),
       );
-      const history = [stress, initial];
       const board = stress.snapshot;
       if (
         !isObjectNotArray(board) || typeof board.digest !== "string" ||
@@ -730,7 +737,11 @@ describe("bench-demos", () => {
       ) {
         throw new Error("Missing stress snapshot");
       }
-      const identity = { digest: board.digest, count: board.count };
+      const identity = { digest: board.digest, count: board.count, pattern };
+      const history = [stress, initial].map((row) => {
+        if (!isObjectNotArray(row.snapshot)) throw new Error("Missing board");
+        return { ...row, snapshot: { ...row.snapshot, pattern } };
+      });
       for (
         const endpoint of [
           "crossref",
@@ -756,9 +767,9 @@ describe("bench-demos", () => {
     });
 
     it("separates Topics application timings for exports and generated boards", () => {
-      const current = { ...snapshot, pattern: "patterns/apps/topics/ui.tsx" };
       const run = {
         ...full,
+        snapshot: { digest: snapshot.digest, count: snapshot.count },
         browser: { "0ms.topics.switchWarm": timing },
         server: { "topics.scale.100.search": timing },
       };
@@ -768,8 +779,8 @@ describe("bench-demos", () => {
           "server.topics.scale.100.search",
         ]
       ) {
-        expect(previous([run], key, false, current)).toBeUndefined();
-        expect(previous([{ ...run, snapshot: current }], key, false, current))
+        expect(previous([run], key, false, snapshot)).toBeUndefined();
+        expect(previous([{ ...run, snapshot }], key, false, snapshot))
           .toEqual(timing);
       }
     });
@@ -780,7 +791,7 @@ describe("bench-demos", () => {
         server: { "topics.scale.10000.search": timing },
         browser: { "0ms.topics.scale.10000.cold": timing },
       };
-      const other = { digest: "b", count: 100 };
+      const other = { digest: "b", count: 100, pattern };
       for (
         const key of [
           "server.topics.scale.10000.search",
@@ -981,7 +992,7 @@ describe("bench-demos", () => {
   });
 
   describe("readHistory()", () => {
-    it("compares every endpoint in the four timing-only benchmark records", async () => {
+    it("skips unmarked Topics endpoints in the four timing-only benchmark records", async () => {
       const history = await readHistory(
         resolve(
           import.meta.dirname!,
@@ -997,7 +1008,7 @@ describe("bench-demos", () => {
           !isObjectNotArray(board) || typeof board.digest !== "string" ||
           typeof board.count !== "number"
         ) throw new Error("Missing Topics snapshot");
-        const identity = { digest: board.digest, count: board.count };
+        const identity = { digest: board.digest, count: board.count, pattern };
         for (const layer of ["server", "browser"]) {
           const metrics = row[layer];
           if (!isObjectNotArray(metrics)) throw new Error("Missing metrics");
@@ -1010,6 +1021,13 @@ describe("bench-demos", () => {
               identity,
               row.chatScale10000 ? chatLayout : undefined,
             );
+            if (
+              key.startsWith("server.topics.") ||
+              (layer === "browser" && name.includes(".topics."))
+            ) {
+              expect(prior).toBeUndefined();
+              continue;
+            }
             expect(prior).toEqual(metric);
             if (!prior) throw new Error("Missing timing baseline");
             expect(compare(key, prior, prior).regression).toBe(false);

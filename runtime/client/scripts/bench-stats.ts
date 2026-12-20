@@ -130,12 +130,18 @@ export function formatTable(lines: string[][]) {
   ).join("\n");
 }
 
+export interface TopicsFixture {
+  digest: string;
+  count: number;
+  pattern: string;
+}
+
 /** Checks run mode and fixture identity for both timings and resource deltas. */
 export function matchesFixture(
   row: Record<string, unknown>,
   fixture: string | undefined,
   quick: boolean,
-  snapshot: { digest: string; count: number; pattern?: string },
+  snapshot: TopicsFixture,
   layout?: { history: number[]; recent: number },
 ) {
   // Historical builds can be measured after the run that sets the baseline.
@@ -174,7 +180,7 @@ export function previous(
   history: Record<string, unknown>[],
   key: string,
   quick: boolean,
-  snapshot: { digest: string; count: number; pattern?: string },
+  snapshot: TopicsFixture,
   layout?: { history: number[]; recent: number },
 ): Timing | undefined {
   const fixture = key.includes(".chat.scale.10000.")
