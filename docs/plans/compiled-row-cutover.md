@@ -231,6 +231,10 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       activity key and defaults (#10507) and the Message@1 tag reservation
       (#10572). Evaluate sign-in and recovery beyond key files and device
       linking.
+- [x] Report live Rust and SQLite allocation deltas separately from
+      space arena and process RSS growth. See the
+      [T-TGT-15 viewer memory record](../history/development/performance/2026-12-20-viewer-memory.md)
+      for the test configuration, measurements and limits.
 - [ ] Rerun the [mail workload](../../runtime/core/workloads/mail/README.md)
       on Watershed at 215,000 and one million messages. At one million,
       improve bulk writes from 120 toward 400 rows/s and restart reads

@@ -4,10 +4,9 @@
 #![allow(unsafe_code)]
 
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
+    alloc::System,
     fs,
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -25,30 +24,11 @@ use super::{
     fixture::{RELATION, admit, columns, id, lifecycle, plan, submit, wake, wake_writer},
 };
 
-// The test executable uses the system allocator. Count live Rust allocations
-// outside the store so process-wide allocator bookkeeping has its own measure.
-struct ObservedSystem;
+#[path = "../../../tests/live_heap.rs"]
+mod live_heap;
 
 #[global_allocator]
-static ALLOCATOR: ObservedSystem = ObservedSystem;
-
-static RUST_HEAP: AtomicUsize = AtomicUsize::new(0);
-
-// Each operation forwards its pointer and layout to the same allocator.
-unsafe impl GlobalAlloc for ObservedSystem {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let allocation = unsafe { System.alloc(layout) };
-        if !allocation.is_null() {
-            RUST_HEAP.fetch_add(layout.size(), Ordering::Relaxed);
-        }
-        allocation
-    }
-
-    unsafe fn dealloc(&self, allocation: *mut u8, layout: Layout) {
-        RUST_HEAP.fetch_sub(layout.size(), Ordering::Relaxed);
-        unsafe { System.dealloc(allocation, layout) };
-    }
-}
+static ALLOCATOR: live_heap::LiveHeap<System> = live_heap::LiveHeap::new(System);
 
 #[derive(Clone, Copy, Debug)]
 struct Heap {
@@ -61,7 +41,7 @@ impl Heap {
     fn read() -> Self {
         Self {
             process: live_heap_bytes(),
-            rust: RUST_HEAP.load(Ordering::Relaxed),
+            rust: ALLOCATOR.bytes(),
             // SQLite's allocator reports all live allocations across connections.
             sqlite: unsafe { rusqlite::ffi::sqlite3_memory_used() },
         }
