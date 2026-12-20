@@ -123,6 +123,9 @@ fixtures and agreement across Rust, the browser and the authoring tools.
        on upgrade. Check optional and nullable declarations independently
        through compilation, the wire, SQLite, identity keys and replay.
        Include the lazy fallback in the plain evaluator and compiled tests.
+   - [x] Preserve missing optional fields when promoting packed values
+         to indexed columns. The scan and window checks in item 8
+         distinguish missing fields from present values after restart.
 3. [ ] Specify extensible value encoding and content identity, including
        policy digests (PLAN-56, STORE-76). Share vectors.
    - [x] Preserve retained plan and blob addresses across a format 4
@@ -191,8 +194,13 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          and both forms of same-space row reference.
 7. [ ] Complete the value inventory in module 05 with per-type encodings,
        limits and handling of unknown types.
-8. [ ] Cover every admitted order key with comparisons across scans,
-       indexes and windows, including ties and missing fields (CORE-91).
+8. [x] Compare all nine orderable field types across store scans, indexes
+       and windows (CORE-91). At [`346b32e177`](https://github.com/commonfabric/labs/commit/346b32e17725e9a8b5b6ec43bdea92789472ba18),
+       the store tests promote packed fields, reopen SQLite and compare
+       full rows from SQLite and in-memory windows against a scan.
+       Both sort directions put missing fields last and break ties by
+       ascending row ID. The checks cover a limit inside a tie and
+       lookups by value and by absence.
 9. [ ] Specify mixed sends, verb failure details and result checking for
        `once<Result>` across patterns (CORE-102, LANG-136).
 

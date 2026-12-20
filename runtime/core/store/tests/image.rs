@@ -946,6 +946,212 @@ mod server {
     }
 
     #[test]
+    fn promoted_order_keys_agree_in_scans_and_windows_after_restart() {
+        use commonfabric_core_ir::plan::Text;
+
+        let decimal = |coefficient| Value::Decimal {
+            coefficient,
+            scale: 2,
+        };
+        let text = |s: &str| Value::text(&Text::from(s));
+        let tags = TypeDef::Enum {
+            cases: [(1, "z".into()), (256, "a".into())].into(),
+        };
+        // CORE-91. Each pair is in ascending order, independent of the key encoder.
+        for (ty, kind, low, high) in [
+            (
+                TypeDef::Bool,
+                Kind::Bool,
+                Value::Bool(false),
+                Value::Bool(true),
+            ),
+            (
+                TypeDef::Int,
+                Kind::Int,
+                Value::Int(i64::MIN),
+                Value::Int(i64::MAX),
+            ),
+            (
+                TypeDef::Decimal { scale: 2 },
+                Kind::Decimal(2),
+                decimal(-10),
+                decimal(1),
+            ),
+            (
+                TypeDef::Number,
+                Kind::Number,
+                Value::number(-0.0),
+                Value::number(f64::NAN),
+            ),
+            (
+                TypeDef::String,
+                Kind::Text,
+                text("\u{e000}"),
+                text("\u{10000}"),
+            ),
+            (TypeDef::Time, Kind::Int, Value::Int(255), Value::Int(256)),
+            (TypeDef::Date, Kind::Int, Value::Int(-1), Value::Int(0)),
+            (tags, Kind::Enum, Value::Enum(1), Value::Enum(256)),
+            (
+                TypeDef::Opaque,
+                Kind::Opaque,
+                Value::Opaque(vec![]),
+                Value::Opaque(vec![0]),
+            ),
+        ] {
+            let tied = if kind == Kind::Number {
+                Value::number(0.0)
+            } else {
+                low.clone()
+            };
+            check_promoted_order(ty, kind, low, tied, high);
+        }
+    }
+
+    fn check_promoted_order(ty: TypeDef, kind: Kind, low: Value, tied: Value, high: Value) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("space.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        let mut indexed = plan();
+        indexed.types[0] = ty;
+        const DESCENDING: Index = Index::Declared(2);
+        // Verified plans end each order with an explicit row identity.
+        // Reversing a whole index would reverse that key too.
+        let indexes = &mut indexed
+            .relations
+            .get_mut(&RELATION.relation)
+            .unwrap()
+            .indexes;
+        for (id, direction) in [(1, Direction::Ascending), (2, Direction::Descending)] {
+            indexes.insert(
+                SearchIndexId(id),
+                IndexDef::Ordered {
+                    keys: vec![
+                        PlanOrderKey {
+                            column: PlanColumn::Field {
+                                field: FieldId(SCORE),
+                            },
+                            direction,
+                        },
+                        PlanOrderKey {
+                            column: PlanColumn::RowIdentity,
+                            direction: Direction::Ascending,
+                        },
+                    ],
+                },
+            );
+        }
+        let mut packed = indexed.clone();
+        let relation = packed.relations.get_mut(&RELATION.relation).unwrap();
+        relation.indexes.clear();
+        relation.fields.get_mut(&FieldId(SCORE)).unwrap().storage = StorageClass::Packed;
+        store.install_plan(&packed).unwrap();
+
+        let scores = [
+            None,
+            Some(high.clone()),
+            Some(low.clone()),
+            Some(tied),
+            None,
+            Some(high),
+        ];
+        let rows = scores
+            .iter()
+            .enumerate()
+            .map(|(n, score)| {
+                let mut row = sql_row(n as u32, 0.0, 0);
+                row.visibility.remove(&ORDERED);
+                if let Some(value) = score {
+                    row.fields.insert(SCORE, value.clone());
+                } else {
+                    row.fields.remove(&SCORE);
+                    row.field_labels.remove(&SCORE);
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        store
+            .write(|writer| {
+                for row in rows.iter().rev() {
+                    writer.upsert(RELATION, row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+            .install_plan_with_visibility(&indexed, |_, index, _| {
+                assert!(matches!(index, ORDERED | DESCENDING));
+                Ok(CLASS)
+            })
+            .unwrap();
+        store.park().unwrap();
+
+        let store = Store::open(&path).unwrap();
+        let mut columns = spec();
+        columns.fields.insert(SCORE, FieldKind::Value(kind));
+        columns.indexes = store.image_indexes(RELATION).unwrap();
+        let arena = MemoryImage::new(positions(0)).accounting();
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                let scan = snapshot.scan_relation(RELATION)?;
+                let ty = &indexed.types[0];
+                assert_eq!(scan.len(), rows.len(), "{ty:?}");
+                for (actual, expected) in scan.iter().zip(&rows) {
+                    assert_eq!(actual.id, expected.id, "{ty:?}");
+                    assert_eq!(actual.fields, expected.fields, "{ty:?}");
+                    assert_eq!(actual.field_labels, expected.field_labels, "{ty:?}");
+                }
+                let (_, image) = arena.load_relation_from_snapshot(snapshot, RELATION, &columns)?;
+                // Ties keep row ID order and absence stays last in both directions.
+                for (index, prefix, limit, expected) in [
+                    (ORDERED, &[][..], 10, &[2, 3, 1, 5, 0, 4][..]),
+                    (DESCENDING, &[], 10, &[1, 5, 2, 3, 0, 4]),
+                    (DESCENDING, &[], 3, &[1, 5, 2]),
+                    (ORDERED, &[Some(low)], 10, &[2, 3]),
+                    (DESCENDING, &[None], 10, &[0, 4]),
+                ] {
+                    let expected = expected
+                        .iter()
+                        .map(|&n| scan[n].clone())
+                        .collect::<Vec<_>>();
+                    let sql = snapshot.window(
+                        RELATION,
+                        binding::Window {
+                            index,
+                            class: CLASS,
+                            prefix,
+                            reverse: false,
+                            limit,
+                        },
+                    )?;
+                    let slots = image
+                        .window(Window {
+                            index,
+                            class: CLASS,
+                            prefix,
+                            reverse: false,
+                            limit,
+                        })
+                        .unwrap();
+                    assert_eq!(sql, expected, "{ty:?}, index={index:?}, prefix={prefix:?}");
+                    let loaded = slots
+                        .into_iter()
+                        .map(|slot| image.row(slot).unwrap())
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        loaded,
+                        expected.into_iter().map(Row::from).collect::<Vec<_>>(),
+                        "{ty:?}, index={index:?}, prefix={prefix:?}"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn store_38_loads_one_sqlite_snapshot_and_applies_intervening_durable_deltas() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("space.sqlite");
