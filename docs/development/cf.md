@@ -352,6 +352,13 @@ For example, a negative zero in a read or receipt appears as
 binding. Its only field takes one of `"-0"`, `"NaN"`, `"+Infinity"` or
 `"-Infinity"`.
 
+For an `int` argument, use a JSON integer. The native client preserves
+all signed 64-bit integers. When passing a result back through JavaScript,
+use a parser that preserves integers outside the safe range of `Number`.
+For `bytes`, use a hex string such as `"0080ff"` or `""` for empty bytes.
+On the main line, use a row address from a read or creation receipt in
+the same space for a row reference.
+
 Use JSON strings for text. If the text contains an unpaired UTF-16
 surrogate, use `{"utf16":[55296,97]}` for a lone high surrogate followed
 by `a`, for example. The array holds every code unit of the string as an
@@ -403,7 +410,7 @@ can be sent back unchanged. The Rust client returns such text as
 - `call VERB [JSON]` sends an argument record, defaulting to `{}`. Match
   the field names or numeric IDs from `describe`. For example, for a verb
   whose text field has ID 1, use `cf call "$app/add" '{"1":"milk"}'`.
-  Bytes use hex and decimals use `{"coefficient":125,"scale":2}`. On the
+  Decimals use `{"coefficient":125,"scale":2}`. On the
   main line, pass a full same-space row address from a view or creation
   receipt for a row reference. This works both for top-level fields and
   for references nested in records and arrays. The directory resolves

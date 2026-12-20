@@ -739,6 +739,125 @@ async fn json_numbers_reproduce_the_typed_event_and_query_bytes() -> Result<()> 
 }
 
 #[tokio::test]
+async fn receipt_integers_bytes_and_rows_survive_native_json_and_typed_conversion() -> Result<()> {
+    use crate::TypedValue;
+    use commonfabric_core_ir::plan::{Bytes, PlanHash};
+    use commonfabric_core_protocol::{
+        argument::{Argument, encode_arguments},
+        describe::{ExportKind, Field, Type},
+        outcome::{Disposition, Outcome, Positions, Response, Shown, Value},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (mut client, _peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let address = client.home_address()?;
+    let row = std::array::from_fn(|i| i as u8);
+    let target = crate::at(&address, crate::Entity::Row(row), vec![])?.to_string();
+    let field = |id, name: &str, ty| Field {
+        id,
+        name: name.into(),
+        optional: false,
+        label: String::new(),
+        ty,
+    };
+    let mut verb = items_query();
+    verb.kind = ExportKind::Verb;
+    verb.event = Some(Type::Record(vec![
+        field(1, "count", Type::Scalar("int".into())),
+        field(2, "data", Type::Scalar("bytes".into())),
+        field(3, "target", Type::Reference(19)),
+    ]));
+    let mut encode = async |args: &Json| {
+        crate::values::event(
+            &mut client,
+            &address,
+            [1; 32],
+            PlanHash([2; 32]),
+            &verb,
+            [3; 32],
+            args,
+        )
+        .await
+        .map(|(event, _)| event.arguments)
+    };
+
+    for (n, data, hex) in [
+        (i64::MIN, vec![], ""),
+        (-9_007_199_254_740_993, vec![0], "00"),
+        (9_007_199_254_740_993, vec![0, 128, 255], "0080ff"),
+        (i64::MAX, vec![255, 0], "ff00"),
+    ] {
+        let result = Value::Record(
+            [
+                (1, Value::Int(n)),
+                (2, Value::Bytes(data.clone())),
+                (3, Value::Ref(row)),
+            ]
+            .into(),
+        );
+        let wire = Response::Settled(Outcome {
+            event: None,
+            request: None,
+            generation: 1,
+            observation: None,
+            disposition: Disposition::Committed {
+                positions: Positions::default(),
+                result: Shown::Value(result),
+                minted: vec![],
+            },
+        })
+        .encode()
+        .unwrap();
+        let Response::Settled(receipt) = Response::decode(None, &wire).unwrap() else {
+            panic!("Expected a receipt")
+        };
+        let json = serde_json::to_vec(&crate::values::receipt(&receipt, &address)?)?;
+        let mut reply: Json = serde_json::from_slice(&json)?;
+        let mut args = reply["result"].take();
+        assert_eq!(args, json!({"1":n, "2":hex, "3":target}));
+
+        let Disposition::Committed {
+            result: Shown::Value(value),
+            ..
+        } = receipt.disposition
+        else {
+            panic!("Expected a visible value")
+        };
+        assert_eq!(crate::values::reference_paths(&value), ["/3"]);
+        assert_eq!(
+            TypedValue::try_from(value)?,
+            TypedValue::Record(
+                [
+                    (1, TypedValue::Int(n)),
+                    (2, TypedValue::Bytes(data.clone())),
+                    (3, TypedValue::Ref(row))
+                ]
+                .into()
+            )
+        );
+
+        let expected = |reference| {
+            encode_arguments(
+                &[
+                    (1, Argument::Int(n)),
+                    (2, Argument::Bytes(Bytes(data.clone()))),
+                    (3, reference),
+                ]
+                .into(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            encode(&args).await?,
+            expected(Argument::Text(target.as_str().into()))
+        );
+        args["3"] = json!({"address": target, "relation": 7});
+        assert_eq!(encode(&args).await?, expected(Argument::Row(7, row)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<()> {
     use commonfabric_core_protocol::describe::{Field, Type};
     let dir = tempfile::tempdir()?;
