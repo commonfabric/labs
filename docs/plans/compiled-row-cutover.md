@@ -231,6 +231,15 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       activity key and defaults (#10507) and the Message@1 tag reservation
       (#10572). Evaluate sign-in and recovery beyond key files and device
       linking.
+- [x] Measure live Rust and SQLite bytes alongside the space arena and
+      process RSS in the [F42 viewer test](https://github.com/commonfabric/labs/blob/ef00f2305354aa63b41878a18ac851ab116043ce/runtime/core/server/tests/t_tgt_15.rs#L1282).
+      Five macOS runs at `ef00f23053` with 16 additional viewer classes
+      measured a median increase per class of 46,175 bytes on the Rust
+      heap and 44,032 bytes in RSS. SQLite and the arena stayed flat.
+      The counters overlap. The test shares the server's Rust allocator
+      (mimalloc on Linux, system on macOS), keeps SQLite accounting
+      enabled and skips the server's glibc startup tuning. The 64 KiB
+      limits apply independently to the arena and RSS.
 - [ ] Rerun the [mail workload](../../runtime/core/workloads/mail/README.md)
       on Watershed at 215,000 and one million messages. At one million,
       improve bulk writes from 120 toward 400 rows/s and restart reads
