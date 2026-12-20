@@ -500,10 +500,7 @@ fn merge_release(delegated: bool) {
             panic!("Expected one rehearsal")
         };
         assert_eq!(apply.provenance, expected);
-        assert_eq!(
-            apply.signature.as_ref().unwrap().len(),
-            commonfabric_core_identity::SIGNATURE_LEN
-        );
+        assert!(apply.signature.as_ref().unwrap().signature().is_some());
         assert_eq!(
             store
                 .read(|s| signers::by_id(s, apply.signer_id.unwrap()))

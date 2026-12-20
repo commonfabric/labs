@@ -36,7 +36,18 @@ pub struct Genesis {
 impl Genesis {
     /// Excludes transport correlation and unknown extensions from the signature.
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut bytes = b"cf-space-genesis/v2\0".to_vec();
+        self.terms(b"cf-space-genesis/v2\0")
+    }
+
+    /// Returns the same terms under the purpose of the earlier version. A
+    /// server that registered a space under that version knows the space by
+    /// the digest of these bytes. No signature over them is accepted.
+    pub fn earlier_signing_bytes(&self) -> Vec<u8> {
+        self.terms(b"cf-space-genesis/v1\0")
+    }
+
+    fn terms(&self, purpose: &[u8]) -> Vec<u8> {
+        let mut bytes = purpose.to_vec();
         bytes.extend(self.space_id);
         bytes.extend(self.first_owner);
         bytes.push(u8::from(self.root.is_some()));

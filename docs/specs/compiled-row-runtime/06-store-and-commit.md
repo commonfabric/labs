@@ -470,7 +470,9 @@ keeps.
   for a sealed micro-frame chain), never repeating the 1,952-byte public
   key per event;
   an event that no session sent (LABEL-99) records no `signer_id` and no
-  client signature.
+  client signature. An entry that holds a signature alone, outside a
+  `COSE_Sign1`, keeps its bytes: its record reads as the bytes it was
+  written as, a replay copies it unchanged, and nothing verifies it.
 - **STORE-87.** Each space persists its monotonic per-export `export_rev`
   in `meta` when a batch commits (never on a read). When a batch under
   sustained demand updates a local `interface_relation` row (VIEW-86) or a

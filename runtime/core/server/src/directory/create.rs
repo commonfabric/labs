@@ -1636,7 +1636,14 @@ impl Shared {
         let slot = &mut turn.slot;
         slot.discover(&self.root, id)?;
         let result = if !matches!(slot.record, Registration::Unknown) {
-            slot.retry(id, digest)?
+            let known = slot.retry(id, digest)?;
+            if known == Refused {
+                // A build of the earlier genesis version registered the
+                // space by the digest of the same terms under its purpose.
+                slot.retry(id, content_hash(&g.earlier_signing_bytes()))?
+            } else {
+                known
+            }
         } else {
             self.create_new(actor, g, digest, slot, reviews)?
         };

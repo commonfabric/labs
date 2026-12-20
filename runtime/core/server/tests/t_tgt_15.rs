@@ -3170,7 +3170,7 @@ async fn reviewed_slice_survives_history_trim_and_missing_claim_blocks_recovery(
         session.session_slot,
         session.session_slot,
         payload,
-        &event.signature.unwrap(),
+        event.signature.unwrap().signature().unwrap(),
     )?;
     assert_eq!(
         sha256(slice),

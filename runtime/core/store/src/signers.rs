@@ -7,7 +7,8 @@ use commonfabric_core_identity::PublicKey;
 #[derive(Clone)]
 pub struct SignedBy {
     pub key: PublicKey,
-    pub signature: Vec<u8>,
+    /// The session signature, in the form a space's log holds one.
+    pub signature: crate::log::LoggedSignature,
 }
 
 fn exists(db: &Database) -> Result<bool> {
@@ -77,14 +78,10 @@ pub fn for_event(
     event: &crate::log::LoggedEvent,
 ) -> Result<Option<SignedBy>> {
     match (event.signer_id, &event.signature) {
-        (Some(id), Some(signature))
-            if signature.len() == commonfabric_core_identity::SIGNATURE_LEN =>
-        {
-            Ok(Some(SignedBy {
-                key: by_id(snapshot, id)?.ok_or(Error::Format("Missing event signer"))?,
-                signature: signature.clone(),
-            }))
-        }
+        (Some(id), Some(signature)) => Ok(Some(SignedBy {
+            key: by_id(snapshot, id)?.ok_or(Error::Format("Missing event signer"))?,
+            signature: signature.clone(),
+        })),
         (None, None) => Ok(None),
         _ => Err(Error::Format("Invalid invocation proof")),
     }

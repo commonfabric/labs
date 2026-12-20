@@ -4112,7 +4112,9 @@ fn review_expiring_in_the_writer_queue_requests_a_fresh_render() {
 
 /// The sequencer charges the detached signature and interns the key separately.
 fn submission_len(queued: usize, signed: Option<&SignedBy>) -> usize {
-    queued.saturating_add(signed.map_or(0, |proof| proof.signature.len()))
+    queued.saturating_add(signed.map_or(0, |_| {
+        commonfabric_core_store::log::LoggedSignature::CARRIED_BYTES
+    }))
 }
 
 /// The live caller authorizes the commit. On merge, the original branch

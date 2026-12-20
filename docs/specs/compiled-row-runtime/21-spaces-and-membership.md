@@ -85,7 +85,11 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   so a second `create` finds nothing in its way.
 - **SPACE-7.** `create` is idempotent by the space's identifier. The same
   genesis sent again, on any session of the first owner, returns `created`
-  with the same content and changes nothing. A different genesis for an
+  with the same content and changes nothing. A server knows a genesis by
+  the digest of its statement. A space registered under the purpose
+  `cf-space-genesis/v1` is known by the digest of the same parts under that
+  purpose, and a genesis with those parts returns `created` for it. A
+  different genesis for an
   identifier that has a space, and any genesis from a principal that is
   not its first owner, is refused with the refusal a principal with no
   role gets. Two `create` messages with one genesis that arrive together

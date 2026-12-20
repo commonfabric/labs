@@ -753,7 +753,13 @@ export class DeviceIdentity {
     await binaryRecords(storage).write(storageKey, undefined);
   }
 
-  /** Verifies the signed link before migrating a local storage record. */
+  /**
+   * Verifies the signed link before migrating a local storage record.
+   *
+   * @returns The device, or `undefined` where no link is saved, the saved
+   *   link has expired, or its statement is not one this build reads. The
+   *   last is forgotten, so the host starts again with a new key.
+   */
   static async restore(storage: StoragePort, now = () => BigInt(Date.now())) {
     const records = binaryRecords(storage);
     const saved = await records.read(storageKey);
@@ -777,7 +783,15 @@ export class DeviceIdentity {
       !recordBytes(statement)
     ) throw new Error("Invalid stored device");
     try {
-      const { expires } = decodeDelegation(statement);
+      let expires;
+      try {
+        ({ expires } = decodeDelegation(statement));
+      } catch {
+        // A build with another statement format saved this link. No server
+        // accepts it, and it never reads as expired.
+        await DeviceIdentity.unlink(storage);
+        return;
+      }
       if (expires !== undefined && expires <= now()) {
         if (text !== null) storage.removeItem(storageKey);
         return;

@@ -153,6 +153,28 @@ describe("DeviceIdentity", () => {
         .rejects.toThrow("already accepted");
     });
 
+    it("returns no device for a saved statement that does not decode, and forgets it", async () => {
+      const person = new SigningKey();
+      const port = storage();
+      const start = BigInt(Date.now());
+      const request = DeviceIdentity.request(port);
+      const signed = statement(person, request.did, start);
+      await request.accept(signed, person.did, { now: () => start });
+      const saved = await savedDevice(port);
+      // The statement without the head of its `COSE_Sign1`, which is how a
+      // build with another statement format would have saved one.
+      await binaryRecords(port).write("cf.row.device.v1", {
+        ...saved,
+        chain: [signed.slice(8)],
+      });
+
+      const restored = await DeviceIdentity.restore(port, () => start);
+
+      expect(restored).toBeUndefined();
+      expect(await binaryRecords(port).read("cf.row.device.v1"))
+        .toBeUndefined();
+    });
+
     it("refuses a statement whose kind, delegate, issuer, scope, times or signature differ", async () => {
       const person = new SigningKey();
       const other = new SigningKey();

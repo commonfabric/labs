@@ -162,61 +162,63 @@ pub struct LoggedEvent {
     /// The signing key is shared across acting principals in this space.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer_id: Option<u64>,
-    /// The session signature alone. The log stores it as a `COSE_Sign1` with
-    /// a detached payload (STORE-86), which names the algorithm that made
-    /// it.
-    #[serde(
-        default,
-        with = "logged_signature",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub signature: Option<Vec<u8>>,
+    /// The session signature, as the log holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<LoggedSignature>,
 }
 
-/// Writes a logged signature as a `COSE_Sign1` and reads one back.
-mod logged_signature {
-    use commonfabric_core_cose as cose;
-    use serde::{Deserialize, Deserializer, Serializer, ser::Error};
+/// A session signature as a space's log holds it (STORE-86): a `COSE_Sign1`
+/// with a detached payload, which names the algorithm that made it.
+///
+/// An earlier build logged the signature alone. Such an entry keeps its
+/// bytes, so its record reads as the same bytes it was written as, and a
+/// replay copies it unchanged. It covers other bytes than a signature made
+/// now, so [`LoggedSignature::signature`] returns none for it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoggedSignature(Vec<u8>);
 
-    pub fn serialize<S: Serializer>(
-        signature: &Option<Vec<u8>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let Some(signature) = signature else {
-            return serializer.serialize_none();
-        };
-        let signature = signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| S::Error::custom("Invalid logged signature"))?;
-        serde_bytes::serialize(&Some(cose::sign1(signature)), serializer)
+impl LoggedSignature {
+    /// Size of the signature a message carries, which is what a byte budget
+    /// for a queued event counts.
+    pub const CARRIED_BYTES: usize = commonfabric_core_cose::SIGNATURE_BYTES;
+
+    /// Wraps the signature a session made over the `Sig_structure` of its
+    /// statement. Returns none for bytes of another length.
+    pub fn new(signature: &[u8]) -> Option<Self> {
+        Some(Self(commonfabric_core_cose::sign1(
+            signature.try_into().ok()?,
+        )))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Vec<u8>>, D::Error> {
-        let stored = Option::<serde_bytes::ByteBuf>::deserialize(deserializer)?;
-        Ok(stored.map(|stored| match cose::read_sign1(&stored) {
-            Some(signature) => signature.to_vec(),
-            // An earlier build logged the signature alone. It covers other
-            // bytes than a signature made now, so nothing verifies it, and
-            // the log that holds it still reads.
-            None => {
-                earlier();
-                stored.into_vec()
+    /// Returns the signature, or none for an entry of an earlier build.
+    pub fn signature(&self) -> Option<&[u8; commonfabric_core_cose::SIGNATURE_BYTES]> {
+        commonfabric_core_cose::read_sign1(&self.0)
+    }
+}
+
+impl Serialize for LoggedSignature {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for LoggedSignature {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let stored = serde_bytes::ByteBuf::deserialize(deserializer)?.into_vec();
+        if commonfabric_core_cose::read_sign1(&stored).is_none() {
+            if stored.len() != Self::CARRIED_BYTES {
+                return Err(D::Error::custom("Invalid logged signature"));
             }
-        }))
-    }
-
-    /// Says once that this process read a signature an earlier build logged.
-    fn earlier() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            eprintln!(
-                "warning: a space's log holds signatures that an earlier build wrote \
-                 outside a COSE_Sign1, and they no longer verify"
-            );
-        });
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                eprintln!(
+                    "warning: a space's log holds signatures that an earlier build wrote \
+                     outside a COSE_Sign1, and they no longer verify"
+                );
+            });
+        }
+        Ok(Self(stored))
     }
 }
 
@@ -444,23 +446,29 @@ mod logged_signature_tests {
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct Entry {
-        #[serde(
-            default,
-            with = "logged_signature",
-            skip_serializing_if = "Option::is_none"
-        )]
-        signature: Option<Vec<u8>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<LoggedSignature>,
     }
 
-    fn entry(signature: Vec<u8>) -> Entry {
-        Entry {
-            signature: Some(signature),
+    /// An entry as an earlier build wrote it, with the signature alone.
+    fn earlier() -> Vec<u8> {
+        #[derive(Serialize)]
+        struct Earlier {
+            #[serde(with = "serde_bytes")]
+            signature: Option<Vec<u8>>,
         }
+        rmp_serde::to_vec(&Earlier {
+            signature: Some(vec![7; 3309]),
+        })
+        .unwrap()
     }
 
     #[test]
     fn writes_a_signature_as_a_cose_sign1_and_reads_the_signature_back() {
-        let stored = rmp_serde::to_vec(&entry(vec![7; 3309])).unwrap();
+        let entry = Entry {
+            signature: LoggedSignature::new(&[7; 3309]),
+        };
+        let stored = rmp_serde::to_vec(&entry).unwrap();
         // One array member: a byte string of 3,321 bytes.
         assert_eq!(stored[..4], [0x91, 0xc5, 0x0c, 0xf9]);
         assert_eq!(
@@ -470,33 +478,41 @@ mod logged_signature_tests {
             ]
         );
         assert_eq!(stored[16..], [7; 3309]);
-        assert_eq!(
-            rmp_serde::from_slice::<Entry>(&stored).unwrap(),
-            entry(vec![7; 3309])
-        );
+        let read: Entry = rmp_serde::from_slice(&stored).unwrap();
+        assert_eq!(read, entry);
+        assert_eq!(read.signature.unwrap().signature(), Some(&[7; 3309]));
     }
 
     #[test]
-    fn writes_no_signature_of_another_length() {
-        assert!(rmp_serde::to_vec(&entry(vec![7; 3308])).is_err());
-        assert!(rmp_serde::to_vec(&entry(vec![])).is_err());
+    fn wraps_no_signature_of_another_length() {
+        assert_eq!(LoggedSignature::new(&[7; 3308]), None);
+        assert_eq!(LoggedSignature::new(&[]), None);
     }
 
     #[test]
-    fn reads_a_signature_that_an_earlier_build_logged_alone() {
+    fn writes_back_the_bytes_of_a_signature_that_an_earlier_build_logged_alone() {
+        let stored = earlier();
+        let read: Entry = rmp_serde::from_slice(&stored).unwrap();
+        // The entry holds no signature that verifies now, and its record
+        // reads as the bytes it was written as.
+        assert_eq!(read.signature.as_ref().unwrap().signature(), None);
+        assert_eq!(rmp_serde::to_vec(&read).unwrap(), stored);
+    }
+
+    #[test]
+    fn reads_no_other_bytes_as_a_signature() {
         #[derive(Serialize)]
-        struct Earlier {
+        struct Other {
             #[serde(with = "serde_bytes")]
             signature: Option<Vec<u8>>,
         }
-        let stored = rmp_serde::to_vec(&Earlier {
-            signature: Some(vec![7; 3309]),
-        })
-        .unwrap();
-        assert_eq!(
-            rmp_serde::from_slice::<Entry>(&stored).unwrap(),
-            entry(vec![7; 3309])
-        );
+        for len in [0, 3308, 3310, 3321] {
+            let stored = rmp_serde::to_vec(&Other {
+                signature: Some(vec![7; len]),
+            })
+            .unwrap();
+            assert!(rmp_serde::from_slice::<Entry>(&stored).is_err(), "{len}");
+        }
     }
 
     #[test]

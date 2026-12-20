@@ -1066,7 +1066,10 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
         .insert(3, Value::Bytes(input.arguments[0].value.clone()));
     let proof = SignedBy {
         key: [5; commonfabric_core_identity::PUBLIC_KEY_LEN],
-        signature: vec![6; commonfabric_core_identity::SIGNATURE_LEN],
+        signature: commonfabric_core_store::log::LoggedSignature::new(
+            &[6; commonfabric_core_identity::SIGNATURE_LEN],
+        )
+        .unwrap(),
     };
     let provenance = Provenance {
         delegate: PrincipalId([8; 32]),
