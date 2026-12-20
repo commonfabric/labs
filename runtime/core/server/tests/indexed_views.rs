@@ -2,7 +2,9 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
+};
 use commonfabric_core_exec::{
     Datum, Reference, RowKey, Value, World, client,
     eval::{EvalCounters, Evaluator, indexed},
@@ -16,7 +18,7 @@ use commonfabric_core_ir::{
         TypeId, ValueId, ViewId, decode_executable,
     },
 };
-use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
+use commonfabric_core_kernel::{Atom, Label, LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
     binding::{Row, Store},
     schema::{Index, RelationKey, Value as Stored},
@@ -62,9 +64,6 @@ fn empty(id: [u8; 32], owner: [u8; 32], partition: u32, indexes: &[Index]) -> Ro
 
 #[test]
 fn topics_board_and_detail_use_declared_indexes() {
-    // We supply SQLite access directly here. Scoped directory instances
-    // evaluate these views against their owner-filtered world instead.
-
     check_topics_views(Board::Topics);
 }
 
@@ -84,7 +83,7 @@ enum Board {
     Guard,
 }
 
-fn check_topics_views(board: Board) {
+fn compile_board(board: &Board) -> (ExecutablePlan, PlanLock) {
     let source = match board {
         Board::Topics => None,
         Board::Ascending => Some(
@@ -169,8 +168,57 @@ export const Topics = pattern((state: PatternState<Board>) => {
     else {
         panic!("{response:?}")
     };
-    let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    let lock = compiled.updated_lock;
+    (
+        decode_executable(&compiled.plan_bytes).unwrap(),
+        compiled.updated_lock,
+    )
+}
+
+/// Required fields shared by every row of a board.
+fn board_columns(
+    board: &Board,
+    lock: &PlanLock,
+    relation: RelationId,
+    public: &TimedLabel,
+) -> BTreeMap<FieldId, Datum> {
+    if matches!(board, Board::Guard) {
+        return BTreeMap::new();
+    }
+    let field = |name: &str| FieldId(lock.fields[&relation.0].active[name]);
+    let datum = |value| Datum::new(value, public.clone());
+    let text = datum(Value::Text("alpha".into()));
+    let author = datum(Value::Record(
+        [
+            (0, datum(Value::Text("agent".into()))),
+            (1, text.clone()),
+            (2, datum(Value::Principal("reader".into()))),
+        ]
+        .into(),
+    ));
+    let mut fields = BTreeMap::from([
+        (
+            field("commentCount"),
+            datum(Value::Number(Number::new(0.0))),
+        ),
+        (field("body"), text.clone()),
+        (field("title"), text.clone()),
+    ]);
+    if matches!(board, Board::Topics) {
+        let time = datum(Value::Number(Number::new(1.0)));
+        fields.insert(
+            field("filed"),
+            datum(Value::Record([(0, time), (1, author)].into())),
+        );
+        fields.insert(field("author"), text);
+        fields.insert(field("continuation"), datum(Value::Array(vec![])));
+    } else {
+        fields.insert(field("author"), author);
+    }
+    fields
+}
+
+fn check_topics_views(board: Board) {
+    let (plan, lock) = compile_board(&board);
     let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
     let relation = RelationId(lock.relations.active["entry#Topics.topics"]);
     let field = |name: &str| FieldId(lock.fields[&relation.0].active[name]);
@@ -189,15 +237,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
         world.field_labels.insert((relation, id), public.clone());
     }
     let text = datum(Value::Text("alpha".into()));
-    let author = datum(Value::Record(
-        [
-            (0, datum(Value::Text("agent".into()))),
-            (1, text.clone()),
-            (2, datum(Value::Principal("reader".into()))),
-        ]
-        .into(),
-    ));
-    let filed = datum(Value::Record([(0, number(1)), (1, author.clone())].into()));
+    let columns = board_columns(&board, &lock, relation, &public);
     // The nested audit and continuation columns admit a smaller working
     // set in the viewer cache. Exercise all queries at the full scale.
     let budget_rows = if matches!(board, Board::Topics) {
@@ -220,21 +260,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
                     } else {
                         n
                     };
-                    let mut fields = BTreeMap::from([(field("number"), number(topic))]);
+                    let mut fields = columns.clone();
+                    fields.insert(field("number"), number(topic));
                     if !matches!(board, Board::Guard) {
-                        fields.extend([
-                            (field("lastActivityAt"), number(n / 3)),
-                            (field("commentCount"), number(0)),
-                            (field("body"), text.clone()),
-                            (field("title"), text.clone()),
-                        ]);
-                        if matches!(board, Board::Topics) {
-                            fields.insert(field("filed"), filed.clone());
-                            fields.insert(field("author"), text.clone());
-                            fields.insert(field("continuation"), datum(Value::Array(vec![])));
-                        } else {
-                            fields.insert(field("author"), author.clone());
-                        }
+                        fields.insert(field("lastActivityAt"), number(n / 3));
                     }
                     for (column, value) in &fields {
                         row.fields.insert(
@@ -424,6 +453,216 @@ export const Topics = pattern((state: PatternState<Board>) => {
         result,
         Err(commonfabric_core_exec::Refusal::Refused)
     ));
+}
+
+#[test]
+fn topics_activity_filters_by_instance_before_limiting_the_prefix() {
+    use commonfabric_core_store::TimestampSecs;
+
+    let (plan, lock) = compile_board(&Board::Topics);
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let relation = RelationId(lock.relations.active["entry#Topics.topics"]);
+    let key = key(&plan, relation);
+    let field = |name: &str| FieldId(lock.fields[&relation.0].active[name]);
+    let view = ViewId(lock.views.active["entry#Topics.[UI]/list/0"]);
+    let query = plan.views[&view].query;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("db")).unwrap();
+    store.install_plan(&plan).unwrap();
+    let indexes = store.indexes(key).unwrap();
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let restricted = labels.intern(private("other")).unwrap();
+    let classes = [(0, public.clone()), (1, restricted.clone())].into();
+    let datum = |value| Datum::new(value, public.clone());
+    let number = |n: u8| datum(Value::Number(Number::new(f64::from(n))));
+    let columns = board_columns(&Board::Topics, &lock, relation, &public);
+    let mut board = World::default();
+    board.existence.insert(relation, public.clone());
+    for &id in plan.relations[&relation].fields.keys() {
+        board.field_labels.insert((relation, id), public.clone());
+    }
+    for p in &plan.queries[&query].parameters {
+        board.query_parameters.insert((query, p.id), number(50));
+    }
+    let detail = ViewId(lock.views.active["entry#Topics.[UI]/list/2"]);
+    let detail_query = plan.views[&detail].query;
+    for (i, parameter) in plan.queries[&detail_query].parameters.iter().enumerate() {
+        let value = match plan.types[parameter.ty.0 as usize] {
+            TypeDef::Number => number(if i == 0 { 99 } else { 0 }),
+            TypeDef::String => datum(Value::Text("alpha".into())),
+            _ => panic!("unexpected Topics detail parameter"),
+        };
+        board
+            .query_parameters
+            .insert((detail_query, parameter.id), value);
+    }
+    let mut boards = [([1; 32], board.clone()), ([2; 32], board)];
+    // Ties straddle the 50-row boundary. Identity order opposes input order.
+    let row_id = |owner: [u8; 32], n: u8| {
+        let mut id = owner;
+        id[0] = 100 - n;
+        id
+    };
+    store
+        .write(|writer| {
+            for n in 1..=83 {
+                for (owner, world) in &mut boards {
+                    let id = row_id(*owner, n);
+                    let mut row = empty(id, *owner, u32::from(n == 83), &indexes);
+                    row.occurrence = Some(u64::from(n).to_be_bytes().to_vec());
+                    row.expiry = match n {
+                        82 => Some(TimestampSecs(99)),
+                        81 => Some(TimestampSecs(100)),
+                        _ => None,
+                    };
+                    let mut fields = columns.clone();
+                    // Only the second board has a topic numbered 99.
+                    let topic = if n == 1 && owner[0] == 2 { 99 } else { n };
+                    fields.insert(field("number"), number(topic));
+                    fields.insert(field("lastActivityAt"), number(n / 5));
+                    for (column, value) in &fields {
+                        row.fields.insert(
+                            column.0,
+                            client::encode_field(
+                                &plan,
+                                plan.relations[&relation].fields[column].ty.ty,
+                                value,
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    writer.upsert(key, &row)?;
+                    // The host supplies only live rows in the instance's space partition.
+                    if n <= 81 {
+                        let key = RowKey {
+                            relation,
+                            id: Id::from_bytes(id),
+                        };
+                        world
+                            .row_order
+                            .insert(key.clone(), (u64::from(n), public.clone()));
+                        world.rows.insert(
+                            key,
+                            commonfabric_core_exec::Row {
+                                fields,
+                                existence: public.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let first = baseline(&plan);
+    let (session, display) = first.policy.session(&first.session, 100, &labels).unwrap();
+    let identity = SpaceIdentity::new(&[9; 32]);
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    for hidden in [false, true] {
+        if hidden {
+            // A private row outside the prefix invalidates only its own board.
+            let (owner, world) = &mut boards[0];
+            let id = row_id(*owner, 1);
+            let mut row = store.read(|s| s.get(key, &id)).unwrap().unwrap();
+            row.labels.existence = 1;
+            row.visibility.values_mut().for_each(|class| *class = 1);
+            store.write(|w| w.upsert(key, &row)).unwrap();
+            world
+                .rows
+                .get_mut(&RowKey {
+                    relation,
+                    id: Id::from_bytes(id),
+                })
+                .unwrap()
+                .existence = restricted.clone();
+        }
+        for (owner, world) in &boards {
+            let evaluator =
+                Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
+            let found = usize::from(owner[0] == 2);
+            for (view, query, expected) in [(view, query, 50), (detail, detail_query, found)] {
+                let mut counts = EvalCounters::default();
+                store.take_work();
+                let result = store
+                    .read(|snapshot| {
+                        Ok(evaluator
+                            .with_instance_prefix(query, snapshot, key, &classes, *owner)
+                            .read_display(
+                                view,
+                                &display,
+                                &[],
+                                &mut labels,
+                                16_777_216,
+                                &mut counts,
+                            ))
+                    })
+                    .unwrap();
+                assert_eq!(store.take_work().rows_decoded, 0);
+                let reference = evaluator.read_display(
+                    view,
+                    &display,
+                    &[],
+                    &mut labels,
+                    16_777_216,
+                    &mut EvalCounters::default(),
+                );
+                if hidden && owner == &boards[0].0 {
+                    if view != detail {
+                        assert_eq!(counts.index_rows, 0);
+                    }
+                    assert!(matches!(
+                        reference,
+                        Err(commonfabric_core_exec::Refusal::Refused)
+                    ));
+                    assert_eq!(result.err(), reference.err());
+                    continue;
+                }
+                let output = result.unwrap();
+                let reference = reference.unwrap();
+                // A caller supplying a global access cannot replace this mount.
+                let global = store
+                    .read(|snapshot| {
+                        let scoped =
+                            evaluator.with_instance_prefix(query, snapshot, key, &classes, *owner);
+                        let access = indexed::Access {
+                            source: indexed::Source::Sqlite(snapshot, key),
+                            classes: &classes,
+                        };
+                        let mut work = EvalCounters::default();
+                        let rows = scoped
+                            .read_view(view, &[], Some(access), &mut labels, 16_777_216, &mut work)
+                            .unwrap();
+                        assert_eq!(work.rows_scanned, 0);
+                        assert_eq!(work.index_rows, expected.max(1) as u64);
+                        Ok(rows.rows.into_iter().map(|row| row.id).collect::<Vec<_>>())
+                    })
+                    .unwrap();
+                assert_eq!(
+                    global,
+                    reference.rows.iter().map(|row| row.id).collect::<Vec<_>>()
+                );
+                assert_eq!(counts.rows_scanned, 0);
+                // A miss probes one local row to preserve predicate observations.
+                assert_eq!(counts.index_rows, expected.max(1) as u64);
+                assert_eq!(output.existence, reference.existence);
+                assert_eq!(output.rows.len(), expected);
+                if view != detail {
+                    // The two live leaders tie. Row 81 expires at this exact second.
+                    assert_eq!(output.rows[0].id, Id::from_bytes(row_id(*owner, 80)));
+                    assert_eq!(output.rows[1].id, Id::from_bytes(row_id(*owner, 81)));
+                    assert_eq!(output.rows[49].id, Id::from_bytes(row_id(*owner, 32)));
+                }
+                assert_eq!(output.rows.len(), reference.rows.len());
+                for (actual, full) in output.rows.iter().zip(reference.rows) {
+                    assert_eq!(actual.id, full.id);
+                    assert_eq!(actual.record, full.record);
+                }
+            }
+        }
+    }
 }
 
 #[test]

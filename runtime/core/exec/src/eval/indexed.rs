@@ -63,7 +63,8 @@ impl WindowRead<'_> {
     /// A single public stream already has the final order. An expired
     /// loaded slot requires a longer seek, so defer to the full evaluator.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn public_ids(&self, source: Source<'_>) -> Option<Vec<[u8; 32]>> {
+    pub(super) fn public_ids(&self, mount: Mount<'_>) -> Option<Vec<[u8; 32]>> {
+        let source = mount.access.source;
         let limit = self.count.try_into().ok()?;
         let index = self.index;
         let prefix = self.prefix;
@@ -85,7 +86,7 @@ impl WindowRead<'_> {
                 })
                 .collect(),
             Source::Sqlite(snapshot, relation) => snapshot
-                .window_ids(
+                .scoped_window_ids(
                     relation,
                     commonfabric_core_store::binding::Window {
                         index,
@@ -95,6 +96,7 @@ impl WindowRead<'_> {
                         limit,
                     },
                     self.now,
+                    mount.owner.as_ref(),
                 )
                 .ok()?
                 .into_iter()
@@ -465,6 +467,10 @@ impl Evaluator<'_> {
         counters: &mut EvalCounters,
     ) -> Result<Option<QueryOutput>, Refusal> {
         let query = self.plan.queries.get(&id).ok_or(Refusal::Missing)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.mounted.is_some_and(|mount| mount.owner.is_some()) {
+            return Ok(None);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if query
             .nodes
@@ -974,7 +980,54 @@ pub fn plain_columns(
     })
 }
 
+/// A directory instance may narrow the mounted scan, but must never pass a
+/// shared relation to whole-relation shortcuts such as grouped counts.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(crate) struct Mount<'a> {
+    pub(super) query: QueryId,
+    pub(super) access: Access<'a>,
+    owner: Option<[u8; 32]>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Mount<'_> {
+    pub(super) fn classes(&self, index: Index, now: i64) -> Option<Vec<u32>> {
+        match (self.access.source, self.owner) {
+            (Source::Sqlite(snapshot, relation), Some(owner)) => snapshot
+                .projection_classes(relation, index, now, &owner)
+                .ok(),
+            (source, None) => source.classes(index, now).ok(),
+            _ => None,
+        }
+    }
+}
+
 impl Evaluator<'_> {
+    /// The host must supply the same owner and snapshot used to project
+    /// this per-space collection. Only the verified prefix can use the index.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_instance_prefix<'a>(
+        &'a self,
+        query: QueryId,
+        snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
+        relation: RelationKey,
+        classes: &'a BTreeMap<u32, TimedLabel>,
+        owner: [u8; 32],
+    ) -> Evaluator<'a> {
+        Evaluator {
+            mounted: Some(Mount {
+                query,
+                access: Access {
+                    source: Source::Sqlite(snapshot, relation),
+                    classes,
+                },
+                owner: Some(owner),
+            }),
+            ..*self
+        }
+    }
+
     /// Reads a verified view at the caller's snapshot. Unsupported compositions
     /// use the complete world supplied to the evaluator.
     pub fn read_view(
@@ -987,6 +1040,12 @@ impl Evaluator<'_> {
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
         let id = self.plan.views.get(&view).ok_or(Refusal::Missing)?.query;
+        // An instance mount already carries the only eligible source. Passing a
+        // global access must neither run a whole-relation query nor replace it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.mounted.is_some_and(|mount| mount.owner.is_some()) {
+            return self.query(id, args, labels, budget, counters);
+        }
         if args.is_empty()
             && let Some(source) = access
             && let Some(output) = self.indexed_query(id, source, labels, budget, counters)?
@@ -996,7 +1055,11 @@ impl Evaluator<'_> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(access) = access {
             return Evaluator {
-                mounted: Some((id, access)),
+                mounted: Some(Mount {
+                    query: id,
+                    access,
+                    owner: None,
+                }),
                 ..*self
             }
             .query(id, args, labels, budget, counters);

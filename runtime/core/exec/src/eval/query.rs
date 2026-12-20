@@ -421,7 +421,9 @@ impl Read<'_, '_> {
         use commonfabric_core_store::schema::Index;
 
         let e = self.evaluator;
-        let (query, access) = e.mounted?;
+        let mount = e.mounted?;
+        let query = mount.query;
+        let access = mount.access;
         let source = access.source;
         if id != query
             || self.queries.len() != 1
@@ -529,7 +531,7 @@ impl Read<'_, '_> {
         }
         let index = Index::Declared(declared.index.0);
         let now = e.session.event_time();
-        let classes = source.classes(index, now).ok()?;
+        let classes = mount.classes(index, now)?;
         if classes != [0] {
             return None;
         }
@@ -543,19 +545,19 @@ impl Read<'_, '_> {
             let mut probe = WindowRead::new(index, 1);
             probe.now = now;
             probe.prefix = &unordered;
-            if !probe.public_ids(source)?.is_empty() {
+            if !probe.public_ids(mount)?.is_empty() {
                 return None;
             }
         }
         let mut seek = WindowRead::new(index, end as usize);
         seek.now = now;
         seek.prefix = &prefix;
-        let mut rows = seek.public_ids(source)?;
+        let mut rows = seek.public_ids(mount)?;
         if rows.is_empty() && !prefix.is_empty() {
             // A miss still evaluates the predicate and observes the bound.
             seek.prefix = &[];
             seek.count = 1;
-            rows = seek.public_ids(source)?;
+            rows = seek.public_ids(mount)?;
         }
         rows.iter()
             .map(|row| {

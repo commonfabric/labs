@@ -659,12 +659,28 @@ fn grouped_count_feeds_the_window_after_every_edit_restart_and_rebuild() {
                         &[viewer("a"), viewer("b")],
                         &mut labels,
                         |eval, view, labels| {
+                            let query = eval.plan().views[&view].query;
+                            let access = crate::eval::indexed::Access {
+                                source: Source::Sqlite(s, SOURCE),
+                                classes: &classes,
+                            };
+                            // Global counts cannot answer a single instance's query.
+                            let scoped =
+                                eval.with_instance_prefix(query, s, SOURCE, &classes, [1; 32]);
+                            assert!(
+                                scoped
+                                    .indexed_query(
+                                        query,
+                                        access,
+                                        labels,
+                                        100000,
+                                        &mut EvalCounters::default()
+                                    )?
+                                    .is_none()
+                            );
                             eval.indexed_query(
-                                eval.plan().views[&view].query,
-                                crate::eval::indexed::Access {
-                                    source: Source::Sqlite(s, SOURCE),
-                                    classes: &classes,
-                                },
+                                query,
+                                access,
                                 labels,
                                 100000,
                                 &mut EvalCounters::default(),
