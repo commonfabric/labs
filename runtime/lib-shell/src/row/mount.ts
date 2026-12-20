@@ -40,8 +40,8 @@ import { connectDevice } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
 import {
   type Deployment,
+  deviceSocket,
   RowSession,
-  sessionSocket,
   type VerifiedBuild,
 } from "./reload.ts";
 
@@ -77,7 +77,7 @@ async function engine(
   device: DeviceIdentity,
   end: (message: EndSession) => Promise<void>,
 ) {
-  const socket = await sessionSocket(server.base.href, server.identity);
+  const socket = await deviceSocket(server);
   socket.binaryType = "arraybuffer";
   const ready = Promise.withResolvers<Welcome>();
   let proof: ReturnType<DeviceIdentity["open"]> | undefined;

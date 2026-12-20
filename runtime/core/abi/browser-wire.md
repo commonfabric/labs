@@ -62,6 +62,18 @@ sequenced deliveries. A frame's deltas, refusals and outcomes share its session.
 The tag occurs at most once and follows the other known fields in canonical
 order. An explicit zero is invalid.
 
+A client lists `release-session` in `open.understands` and may require it in
+`open.requires`. When `welcome.offers` includes the feature, `release` (kind 44)
+ends one session. It carries only the route in its field list. For the first
+session the whole message is `43524142012c0400000000000000`. Rust callers use
+`session::release(number)`. The server processes earlier requests on the
+session, drops the lease and replies with a routed `closing` (`restart`, no
+retry delay). A client ending its last session has five seconds after the server
+sends the acknowledgment to request another challenge with `further`. A closed
+connection requires a fresh handshake. The server discards late messages for a
+retired slot. This keeps a late renewal on slot zero from producing a refusal
+during a new handshake.
+
 Rust callers use `session::Further` for the connection request and
 `session::Routing` to read or attach these fields alongside the payload codecs.
 The TypeScript codecs expose `session`, `maxSessions` and `readsFor` on the

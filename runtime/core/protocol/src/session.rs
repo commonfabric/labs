@@ -30,6 +30,19 @@ impl Further {
     }
 }
 
+/// Ends only the routed session on a shared connection.
+pub const RELEASE: u8 = 44;
+pub const RELEASE_SESSION: &str = "release-session";
+
+/// Encodes a release with just its session route.
+pub fn release(session: u32) -> Option<Vec<u8>> {
+    Routing {
+        session,
+        ..Default::default()
+    }
+    .attach(Writer::message(RELEASE).finish_message().ok()?)
+}
+
 /// Checks the envelope length even for a kind the receiver will skip.
 pub fn kind(bytes: &[u8]) -> Option<u8> {
     Reader::message(bytes).ok().map(|(kind, _)| kind)

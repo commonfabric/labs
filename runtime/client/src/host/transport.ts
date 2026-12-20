@@ -2,6 +2,10 @@
 
 import { parseAddressStrict } from "../address/mod.ts";
 import {
+  deploymentDescription,
+  type SignedDescription,
+} from "../boot/reload.ts";
+import {
   didFromDigest,
   didFromPublicKey,
   parseDid,
@@ -477,25 +481,20 @@ export function interactionSession(socket: WebSocket) {
 const welcomes = new WeakMap<WebSocket, Welcome>();
 const utf8 = new TextEncoder();
 
-/** Fetches a fresh description without credentials and verifies the pinned
- * deployment before following its same-authority socket location. */
-export async function directorySocket(base: string, identity: string) {
-  const origin = new URL(base);
-  const response = await fetch(new URL("/.well-known/cf-server", origin), {
-    credentials: "omit",
-    redirect: "error",
-    cache: "no-store",
-  });
-  if (!response.ok) throw new Error("Server description unavailable");
-  const { signature, ...description } = await response.json();
-  const bytes = utf8.encode(
-    "cf-row/description\0" + origin.host + "\0" + JSON.stringify(description),
+/** Resolves the signed endpoint and system lineages for one deployment. */
+export async function directoryEndpoint(
+  origin: URL,
+  identity?: string,
+  initial?: SignedDescription,
+) {
+  const { description, received, date } = await deploymentDescription(
+    origin,
+    identity,
+    fetch,
+    initial,
   );
-  if (
-    description.identity !== identity || typeof signature !== "string" ||
-    !verifyPrincipalSignature(identity, bytes, Uint8Array.fromHex(signature))
-  ) {
-    throw new Error("Invalid server description signature");
+  if (typeof description.socket !== "string") {
+    throw new Error("Missing deployment socket");
   }
   const socket = new URL(description.socket, origin);
   if (
@@ -520,10 +519,22 @@ export async function directorySocket(base: string, identity: string) {
     throw new Error("Invalid Profile lineage");
   }
   return {
-    socket: new WebSocket(socket, "cf-row-v1"),
+    socket,
+    identity: description.identity as string,
     homeRoot,
     profileRoot,
+    received,
+    date,
   };
+}
+
+/** Opens a standalone directory socket after checking the pinned deployment. */
+export async function directorySocket(base: string, identity: string) {
+  const { socket, homeRoot, profileRoot } = await directoryEndpoint(
+    new URL(base),
+    identity,
+  );
+  return { socket: new WebSocket(socket, "cf-row-v1"), homeRoot, profileRoot };
 }
 
 /** Opens the session endpoint from a verified deployment description. */

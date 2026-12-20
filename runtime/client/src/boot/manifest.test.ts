@@ -3,10 +3,11 @@ import { expect } from "@std/expect";
 import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { directoryEndpoint } from "../host/transport.ts";
 import { SigningKey } from "../identity/mod.ts";
 import type { Bytes } from "../protocol/mod.ts";
 import { assetPath, buildManifest, loadBuild } from "./manifest.ts";
-import { newestBuild } from "./reload.ts";
+import { DeploymentUnavailable, newestBuild } from "./reload.ts";
 
 const origin = new URL("https://server.invalid/");
 const encoder = new TextEncoder();
@@ -101,12 +102,43 @@ describe("manifest", () => {
     }
   });
 
+  it("marks only failed description transfers as retryable", async () => {
+    const respond = (status: number) => () =>
+      Promise.resolve(new Response(null, { status }));
+    const interrupted = () =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new TypeError("Interrupted"));
+            },
+          }),
+        ),
+      );
+    const offline = () => Promise.reject(new TypeError("offline"));
+    const malformed = () => Promise.resolve(new Response("!"));
+    for (const request of [respond(503), respond(429), offline, interrupted]) {
+      await expect(newestBuild(origin, undefined, request)).rejects.toThrow(
+        DeploymentUnavailable,
+      );
+    }
+    for (const code of [403, 404]) {
+      const failure = newestBuild(origin, undefined, respond(code));
+      await expect(failure).rejects.toThrow("HTTP " + code);
+      await expect(failure).rejects.not.toThrow(DeploymentUnavailable);
+    }
+    await expect(newestBuild(origin, undefined, malformed)).rejects.toThrow(
+      SyntaxError,
+    );
+  });
+
   it("takes the first signed manifest and verifies the pinned deployment", async () => {
     const { path, request, data } = build();
     const key = new SigningKey();
     const description = {
       builds: [{ manifest: path }, { manifest: "/missing" }],
       identity: key.did,
+      socket: "/socket",
     };
     const signature = key.sign(encoder.encode(
       "cf-row/description\0" + origin.host + "\0" + JSON.stringify(description),
@@ -121,6 +153,20 @@ describe("manifest", () => {
     data.delete(assetPath("map.js", sha256(build().files["map.js"]).toHex()));
     const host = await newestBuild(origin, key.did, request, "startup");
     expect(host.manifest).toEqual(build().manifest);
+    const signed = host.signedDescription;
+    const endpoint = await directoryEndpoint(origin, key.did, signed);
+    expect(endpoint.socket.href).toBe("wss://server.invalid/socket");
+    expect(endpoint.received).toBe(signed.received);
+    await expect(directoryEndpoint(origin, new SigningKey().did, signed))
+      .rejects.toThrow("signature");
+    await expect(
+      directoryEndpoint(new URL("http://server.invalid/"), key.did, signed),
+    )
+      .rejects.toThrow("origin");
+    await expect(directoryEndpoint(origin, key.did, {
+      ...signed,
+      body: signed.body.replace("/socket", "/different"),
+    })).rejects.toThrow("signature");
     await expect(newestBuild(origin, new SigningKey().did, request)).rejects
       .toThrow("signature");
     description.builds.reverse();

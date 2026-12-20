@@ -326,7 +326,13 @@ describe("row-auth-browser", () => {
   it("clears a deep link before confirmation and signs in on its exact route", async () => {
     await withOwner(async (page, route, seed, did) => {
       let sockets = 0;
+      let discoveries = 0;
       page.on("websocket", () => sockets++);
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/.well-known/cf-server") {
+          discoveries++;
+        }
+      });
       const beforeDiscovery = Promise.withResolvers<string>();
       await page.route("**/.well-known/cf-server", async (request) => {
         beforeDiscovery.resolve(await page.evaluate(() => location.href));
@@ -342,6 +348,8 @@ describe("row-auth-browser", () => {
       expect(sockets).toBe(0);
       await button(page, "Sign in").click();
       await home(page);
+      expect(sockets).toBe(1);
+      expect(discoveries).toBe(1);
       expect(await page.evaluate(() => Object.keys(localStorage))).toEqual([]);
       expect(page.url()).toBe(route.href);
       await checkDevice(page, did, seed);

@@ -24,7 +24,7 @@ import {
   verifyChain,
   verifyPrincipalSignature,
 } from "../../client/src/identity/mod.ts";
-import { sendRowAction } from "../src/row/entry.ts";
+import { sendRowAction, startRowShell } from "../src/row/entry.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
@@ -117,6 +117,9 @@ function browser(href = "https://shell.invalid/") {
     navigator: view.navigator,
     document: {
       body,
+      head: new Control(),
+      documentElement: { style: { removeProperty() {} } },
+      getElementById: () => null,
       hasFocus: () => true,
       createElement: () => new Control(),
       defaultView: view,
@@ -325,6 +328,56 @@ function invitations() {
 }
 
 describe("Row shell browser", () => {
+  it("checks the page pin on both sides of a build update before using a device link", async () => {
+    const key = new SigningKey();
+    const pin = new SigningKey().did;
+    const description = { identity: key.did, socket: "/socket" };
+    const signature = key.sign(new TextEncoder().encode(
+      "cf-row/description\0shell.invalid\0" + JSON.stringify(description),
+    )).toHex();
+    const body = JSON.stringify({ ...description, signature });
+    for (const update of [true, false]) {
+      using page = browser();
+      let requests = 0;
+      const restore = installGlobals({
+        document: {
+          ...document,
+          querySelector: () => ({ content: pin }),
+        },
+        history: { state: { cfUpdate: update } },
+        fetch: () => {
+          requests++;
+          return Promise.resolve(new Response(body));
+        },
+      });
+      try {
+        const entropy = new Uint8Array(16).fill(7);
+        await startRowShell(
+          page.location.href,
+          undefined,
+          {
+            kind: "entropy",
+            entropy,
+          },
+          update ? undefined : {
+            body,
+            origin: page.location.origin,
+            date: Date.now(),
+            received: performance.now(),
+          },
+        );
+        expect(page.body.children.map((node) => node.textContent))
+          .toEqual(["Invalid server description signature"]);
+        expect(entropy).toEqual(new Uint8Array(16));
+        expect(requests).toBe(update ? 1 : 0);
+        expect(page.requests).toEqual([]);
+      } finally {
+        globalThis.dispatchEvent(new Event("pagehide"));
+        restore();
+      }
+    }
+  });
+
   it("hands mail and telephone links to the device and opens web links in isolated tabs", () => {
     const tabs: string[][] = [];
     const device: string[] = [];
