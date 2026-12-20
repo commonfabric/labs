@@ -504,6 +504,12 @@ pub(crate) fn reads_response(plan: &ExecutablePlan, view: ViewId, rule: RuleId) 
     })
 }
 
+pub(super) fn needs_responses(plan: &ExecutablePlan, view: ViewId) -> bool {
+    plan.rules.iter().any(|(&id, rule)| {
+        matches!(rule.trigger, RuleTrigger::Demand { .. }) && reads_response(plan, view, id)
+    })
+}
+
 impl DeliveryKind {
     pub(crate) fn select(
         plan: &ExecutablePlan,
@@ -519,12 +525,14 @@ impl DeliveryKind {
         {
             return Self::Rows;
         }
-        // Even a configured root needs the directory to join the viewer's
-        // current response and activate demand for live subscriptions.
-        if plan.rules.iter().any(|(&id, rule)| {
-            matches!(rule.trigger, RuleTrigger::Demand { .. }) && reads_response(plan, view, id)
-        }) {
-            return Self::Demand;
+        // An editor stream needs its owning queue subscription. The queue
+        // joins the same responses as a directory projection for these roots.
+        if needs_responses(plan, view) {
+            return if plan.interface.text_editors.is_empty() {
+                Self::Demand
+            } else {
+                Self::Session
+            };
         }
         if plan.relations.len() == 1
             && plan

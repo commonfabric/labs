@@ -287,7 +287,10 @@ impl Read<'_> {
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
-        let world = &mut projection.world;
+        // A viewer's derived response must never enter a reusable projection.
+        let join = window::needs_responses(plan, demand.subscription.view);
+        let mut joined = join.then(|| projection.world.clone());
+        let world = joined.as_mut().unwrap_or(&mut projection.world);
         let homes = self.roots.attach(self.actor, plan, world);
         homes.track(self.roots, self.actor, plan, self.policy, demand, false);
         if !plan.interface.text_contracts.is_empty() {
@@ -320,6 +323,31 @@ impl Read<'_> {
                 dictionary,
                 Some(&demand.wishes),
             )?;
+            if join {
+                // Request and budget windows can advance without a row edit.
+                demand.cache.park();
+                let (_, mut missing) = crate::directory::application::Responses {
+                    identity: self.identity,
+                    effects: &self.host.effects,
+                    can_write: &|installer| {
+                        role(installer, &self.roots.roles).is_some_and(Role::can_write)
+                    },
+                }
+                .join_responses(
+                    verified,
+                    self.policy,
+                    self.labels,
+                    &session,
+                    world,
+                    dictionary,
+                )
+                .ok_or("Cannot resolve demand response")?;
+                if !historical {
+                    missing
+                        .retain(|&id| window::reads_response(plan, demand.subscription.view, id));
+                    demand.missing_requests = missing;
+                }
+            }
             let before_handles = demand.targets_read.len();
             let externals = provider::resolve_external_handles(
                 verified,
@@ -737,6 +765,7 @@ fn retained_image(
 
     let store = read.store();
     let mut relations = demand.relations.clone();
+    demand.include_responses(plan, &mut relations);
     if demand.project_children {
         relations.extend(&demand.captures);
     }

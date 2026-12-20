@@ -246,7 +246,12 @@ impl SpaceSlot {
         let directory = live.application.directory.clone();
         let id = live.core.space_id();
         match apply(*live) {
-            Ok(live) => self.live = Some(Box::new(live)),
+            Ok(mut live) => {
+                if let Some(engine) = &mut live.engine {
+                    engine.queue_missing_requests(&mut live.application);
+                }
+                self.live = Some(Box::new(live));
+            }
             Err(mut error) => {
                 self.readers.lock().unwrap().take();
                 if let Some(panic) = error.downcast_mut::<super::engine::EnginePanic>() {

@@ -6,6 +6,7 @@ pub use compose::Child;
 pub(crate) use compose::{Program, unavailable_instance};
 mod context;
 mod demand;
+pub(crate) use demand::Responses;
 pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
@@ -418,7 +419,7 @@ struct MountedSearch {
 
 /// Last whole second for which every input of a projection is current.
 #[derive(Clone, Copy, Default)]
-struct ProviderExpiry(Option<i64>);
+pub(crate) struct ProviderExpiry(Option<i64>);
 
 impl ProviderExpiry {
     fn include(&mut self, other: Self) {
@@ -1735,10 +1736,24 @@ impl Execution<'_> {
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
-            if !plan.rules.is_empty() && installed.branch.is_none() {
+            if installed.branch.is_none()
+                && plan.rules.iter().any(|(&id, rule)| {
+                    matches!(rule.trigger, RuleTrigger::Demand { .. })
+                        && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
+                })
+            {
                 let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-                let (expiry, missing) = self.join_responses(
-                    installed,
+                let (expiry, missing) = Responses {
+                    identity: &self.application.identity,
+                    effects: &self.application.effects,
+                    can_write: &|installer| {
+                        self.core
+                            .and_then(|core| core.role(installer))
+                            .is_some_and(|r| r.can_write())
+                    },
+                }
+                .join_responses(
+                    &commonfabric_core_verify::verify_plan(plan).ok()?,
                     &policy,
                     &store,
                     &caller,

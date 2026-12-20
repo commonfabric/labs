@@ -245,7 +245,7 @@ impl Peer {
     }
 
     pub(super) fn accepts_demand(&self) -> bool {
-        !self.closed.is_cancelled() && self.active()
+        !self.closed.is_cancelled() && !self.output.is_closed() && self.active()
     }
 
     pub(super) fn access(&self, live: &Live) -> Option<Role> {
@@ -4523,6 +4523,9 @@ pub(super) mod tests {
         let (_lease, peer, output) = connect(&host);
         assert!(peer.accepts_demand());
         drop(output);
+        assert!(peer.active());
+        assert!(!peer.closed.is_cancelled());
+        assert!(!peer.accepts_demand());
         peer.send(vec![1]);
         assert!(peer.closed.is_cancelled());
         assert!(peer.active());

@@ -1599,6 +1599,15 @@ fn has_text(rows: &[u8], text: &str) -> bool {
 
 #[tokio::test]
 async fn generation_follows_a_changed_question_only_while_subscribed() {
+    exercise_generation(false).await;
+}
+
+#[tokio::test]
+async fn editor_generation_follows_a_changed_question_only_while_subscribed() {
+    exercise_generation(true).await;
+}
+
+async fn exercise_generation(editor: bool) {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::protocol::{
@@ -1629,6 +1638,19 @@ export default pattern((s: PatternState<Chat>) => {
   };
 });
 "#;
+    let mixed;
+    let source = if editor {
+        mixed = source
+            .replace("type Default", "type Text,type Default")
+            .replace(
+                "type Chat = {",
+                r#"type Chat = {body: Default<Text, "abc">;"#,
+            )
+            .replace("<button", "<cf-code-editor $value={s.body}/><button");
+        &mixed
+    } else {
+        source
+    };
     let compiled = compile(source);
     let dir = tempfile::tempdir().unwrap();
     let DemandServer {
@@ -1662,6 +1684,33 @@ export default pattern((s: PatternState<Chat>) => {
     timeout(Duration::from_secs(15), async {
         let (mut browser, first) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
         assert!(has_text(&first.rows, "idle"));
+        if editor {
+            use commonfabric_core_abi::collaborative::{Action, Delivery, Editor, Request, Update};
+            use futures_util::StreamExt;
+
+            let plan = decode_executable(&compiled.plan_bytes).unwrap();
+            let (&view, holes) = plan.interface.text_editors.iter().next().unwrap();
+            let request = Request {
+                editor: Editor {
+                    sub_id: first.sub_id,
+                    view: view.0,
+                    hole: holes.keys().next().unwrap().0,
+                },
+                action: Action::Snapshot,
+            };
+            browser
+                .send(Message::Binary(request.encode().unwrap().into()))
+                .await
+                .unwrap();
+            let bytes = browser.next().await.unwrap().unwrap().into_data();
+            assert_eq!(
+                Delivery::decode(&bytes).unwrap().update,
+                Update::Snapshot {
+                    version: 0,
+                    value: "abc".encode_utf16().collect(),
+                }
+            );
+        }
         // The same question is visible in two mounted views.
         let second = ClientMessage::Subscribe(SubscribeMessage {
             sub_id: 2,
