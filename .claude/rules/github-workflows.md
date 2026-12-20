@@ -65,28 +65,6 @@ says by how much in its job log, rather than being stopped with its later
 batches unrun. Raising a lane bound in `policy.ts` past the lane step's bound
 means raising that anchor in the same change.
 
-## A compile cache is keyed on a resolved fingerprint, not on the compiler's inputs listed in `hashFiles`
-
-The `tests` job keeps the pattern compile byte cache under `.ci-cache/compile`.
-It resolves the compiler-input fingerprint first, in a setup step that uses the
-`./.github/actions/compile-cache-key` composite action under the step id
-`compile-cache-key`, and key that directory's `actions/cache` entry, and its
-restore prefix, on that step's `fingerprint` output. Enumerating the compiler's
-inputs in a `hashFiles(...)` call instead puts a second description of
-`COMPILE_FINGERPRINT_INPUTS` in this file, and the two drift. The key also
-carries a `hashFiles()` over the pattern sources, so that a lane that restored
-an older entry saves a fresher one. Each built Toolshed binary is kept under
-`.ci-cache/binaries/<name>`, keyed on what `tasks/binary-cache-key.ts` prints in
-a step of its own, under an exact key with no restore prefix. Each of those
-steps, and the step resolving its key, runs only where the `🗺️ Plan the lane`
-step's `capabilities` output holds the capability reading that cache.
-
-"a lane keeps each binary under an exact key and its compile cache by compiler"
-in `tasks/ci-workflow.test.ts` holds all of that, including the step order: a
-cache step ahead of the step that resolves the value gets an empty segment in
-its key, which collapses entries from different compilers onto one another. "The
-Pattern Compile Cache Key" in `docs/development/CI_PERFORMANCE.md` has the rest.
-
 ## Tests are suites of the topology, not jobs
 
 `deno.yml` names no test. Every test, and every repository gate a lane can run,
@@ -121,18 +99,14 @@ Linux distributions. The test-records relay
 (`.github/workflows/test-records-relay.yml`) follows neither workflow.
 
 A check that nothing can be asked to run records nothing either.
-`docs/specs/test-records.md` under "Recording" holds the criterion. Two checks
-are of that shape: the store half of the topology's drift guard, a step of
-`Status` in `deno.yml` that reads the records of every lane in its own run, and
-the CFC Property Suite's audit step, which reads the corpus the suite in the
-step before it has just written. The coverage gates are recorded although no
+`docs/specs/test-records.md` under "Recording" holds the criterion.
+The store half of the topology's drift guard is a step of `Status` in `deno.yml` that reads the records of
+every lane in its own run. The coverage gates are recorded although no
 lane runs them, because a plan runs one by choosing its measured set's units,
 and the topology's `coverage-gate` suite claims their identities. `Status`
 judges them and ships their records on every run, with the coverage
-measurements a push run writes beside them. A gate
-comparing against a base ref is not this: `check-baselines-append-only` and
-`check-test-aliases` each resolve a merge base, and both run in a lane and
-record.
+measurements a push run writes beside them. The alias gate
+`check-test-aliases` resolves a merge base and records in a lane.
 
 Outside the workflows, `deno task run-recorded` belongs on a command that is
 itself the check, and not on one whose own tests are the checks: a local
@@ -140,9 +114,7 @@ itself the check, and not on one whose own tests are the checks: a local
 it records a gate's exit from the identity the suite's invocation names in
 `exitStatus`. A wrapper records the command under it and passes recording
 through, so a wrapped test command files a summary of the invocation beside
-whatever its tests record. The CFC Property Suite's test step runs `deno test`
-directly and unwrapped, since `workspace-unit` records those tests; it and the
-audit step leave that workflow taking no part in test records at all.
+whatever its tests record.
 
 ## Before changing how the lanes are sized
 

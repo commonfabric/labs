@@ -1,0 +1,111 @@
+{
+  "about": "A message with a usage that reports cached and reasoning tokens. No price table is configured, so no cost is estimated.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-chat.test.ts, \"chat responses preserve cache and reasoning usage\"",
+  "format": "chat-completions",
+  "entry": {
+    "stream": false
+  },
+  "request": {
+    "session": "run-chat",
+    "model": {
+      "gateway": "main",
+      "model": "gemini-3.5-flash"
+    },
+    "instructions": "Be brief.",
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read the notes."
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/chat/completions",
+  "sent": {
+    "messages": [
+      {
+        "content": "Be brief.",
+        "role": "system"
+      },
+      {
+        "content": "Read the notes.",
+        "role": "user"
+      }
+    ],
+    "model": "gemini-3.5-flash",
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "function": {
+          "description": "Read a file",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "json": {
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "content": "Done.",
+            "role": "assistant"
+          }
+        }
+      ],
+      "usage": {
+        "completion_tokens": 100,
+        "completion_tokens_details": {
+          "reasoning_tokens": 40
+        },
+        "prompt_tokens": 1500,
+        "prompt_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 1024
+        },
+        "total_tokens": 1600
+      }
+    }
+  },
+  "expect": {
+    "text": "Done.",
+    "tokens": {
+      "input": 1500,
+      "output": 100,
+      "cache_read": 1024,
+      "cache_write": 0,
+      "reasoning": 40
+    },
+    "context_tokens": 1600
+  }
+}

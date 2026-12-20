@@ -1,0 +1,85 @@
+{
+  "about": "A status of 429 with a wait the gateway states: the request may be sent again after it.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/provider-error.test.ts, \"reads a top-level code and message, leaving out a `type` that names the event\", as the body of a 429; the `retry-after` header is added here",
+  "format": "chat-completions",
+  "entry": {
+    "stream": false
+  },
+  "request": {
+    "session": "run-chat",
+    "model": {
+      "gateway": "main",
+      "model": "gemini-3.5-flash"
+    },
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read the notes."
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/chat/completions",
+  "sent": {
+    "messages": [
+      {
+        "content": "Read the notes.",
+        "role": "user"
+      }
+    ],
+    "model": "gemini-3.5-flash",
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "function": {
+          "description": "Read a file",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 429,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "2"
+    },
+    "json": {
+      "code": "rate_limit_exceeded",
+      "message": "slow down",
+      "type": "error"
+    }
+  },
+  "expect": {
+    "failure": {
+      "class": "gateway",
+      "retried": true,
+      "retry_after_ms": 2000
+    }
+  }
+}

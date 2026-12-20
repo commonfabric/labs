@@ -1,0 +1,80 @@
+{
+  "title": "A model request the service refuses with status 400 is not sent again, and the run fails once",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-1"
+    ],
+    "requirements": [
+      "AGENT-17"
+    ],
+    "tests": [
+      "T-AGENT-16"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "status": {
+            "code": 400,
+            "body": {
+              "error": {
+                "message": "The request is malformed.",
+                "type": "invalid_request_error"
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 1
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "turn-started"
+          },
+          {
+            "kind": "run-failed"
+          }
+        ],
+        "lacks": [
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "failed"
+      }
+    }
+  ]
+}

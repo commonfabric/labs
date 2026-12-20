@@ -1,0 +1,88 @@
+{
+  "title": "A caller that holds a session's first events and reads from that position receives each later event once, in order",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "RUN-8",
+      "RUN-9"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {
+                  "word": "rye"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "That tool does not exist."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Use the bread tool."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "cursor": {
+        "after": 2
+      }
+    },
+    {
+      "cursor": {
+        "after": 0
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "turn-started"
+          },
+          {
+            "kind": "tool-call-outcome"
+          },
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

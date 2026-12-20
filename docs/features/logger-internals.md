@@ -1,11 +1,7 @@
 # Logger Internals (TypeScript API)
 
-The runtime uses a structured logging system (`@commonfabric/logger`)
-across all packages. Loggers are tagged by module name, support severity
-levels, and track call counts, timing stats, and flags — all accessible at
-runtime. This page covers the TypeScript API for *writing* runtime code. For
-inspecting loggers interactively from the browser console, see
-[debugging/console-commands](../development/debugging/console-commands.md).
+TypeScript packages use `@commonfabric/logger` to tag logs by module,
+set severity levels and track call counts, timings and flags at runtime.
 
 ## Creating a Logger
 
@@ -182,10 +178,8 @@ These operate across all registered loggers:
 | `resetAllCountBaselines()` | Set count baselines for all loggers |
 | `resetAllTimingBaselines()` | Set timing baselines for all loggers |
 
-All are importable from `@commonfabric/logger` and also registered on
-`globalThis.commonfabric` for browser console access. See
-[debugging/console-commands](../development/debugging/console-commands.md) for interactive
-usage.
+Import these functions from `@commonfabric/logger`. The console also exposes
+them on `globalThis.commonfabric` when the logger installs its global helpers.
 
 `setLoggerCountObserver()`, importable only, sets the process's one function
 told of every call a logger counts, with the logger's module name, the message

@@ -1,0 +1,17 @@
+{
+  "label_assumed": true,
+  "disposition": {
+    "state": "ok"
+  },
+  "view": {
+    "text": [
+      {
+        "text": "One note."
+      }
+    ]
+  },
+  "label": {
+    "confidentiality": [[{ "user": "did:key:z6MkAda" }]],
+    "integrity": []
+  }
+}

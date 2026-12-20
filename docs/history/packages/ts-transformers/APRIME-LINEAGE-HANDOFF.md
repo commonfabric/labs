@@ -3,7 +3,7 @@ status: historical
 created: 2026-07-07
 archived: 2026-08-25
 reason: "Executed handoff; the CT-1868/1869/1870 authored-lineage arc shipped."
-superseded-by: docs/specs/ts-transformer/ts_transformers_current_behavior_spec.md
+superseded-by: docs/history/specs/ts-transformer/ts_transformers_current_behavior_spec.md
 ---
 
 # A′ Master Handoff — transform-time authored source locations (2026-07-07)

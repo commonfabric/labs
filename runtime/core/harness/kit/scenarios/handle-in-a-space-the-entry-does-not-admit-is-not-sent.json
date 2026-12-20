@@ -1,0 +1,279 @@
+{
+  "title": "A handle whose referent is in a space the endpoint's entry does not admit is refused, and the endpoint receives no call",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "TOOL-43"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-TOOL-8"
+    ],
+    "requirements": [
+      "TOOL-43",
+      "TOOL-39"
+    ],
+    "tests": [
+      "T-TOOL-13"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "spaces": [
+                "did:key:z6MkShop"
+              ]
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "find_order"
+          ]
+        },
+        {
+          "name": "courier",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "spaces": [
+                "did:key:z6MkOther"
+              ]
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "post_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "find_order",
+            "title": "find_order",
+            "description": "The kit's tool find_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "find_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "order "
+                  },
+                  {
+                    "referent": 0
+                  },
+                  {
+                    "text": " found"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "referents": [
+                {
+                  "identity": "of:kit-order-7781",
+                  "space": "did:key:z6MkShop",
+                  "kind": "order",
+                  "shape": "an order of two loaves"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "courier",
+        "secret": "the-kits-secret-of-courier",
+        "tools": [
+          {
+            "name": "post_order",
+            "title": "post_order",
+            "description": "The kit's tool post_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "references": [
+              {
+                "pointer": "/order",
+                "kind": "order"
+              }
+            ],
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "post_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "posted"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "find_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "post_order",
+                "input": {
+                  "order": "{{capture.order}}"
+                }
+              }
+            ]
+          }
+        },
+        "capture": [
+          {
+            "name": "order",
+            "output_of": 0,
+            "after": "order ",
+            "until": " found"
+          }
+        ]
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I could not post it."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Post the order."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "endpoint": {
+        "name": "courier",
+        "effects": {
+          "post_order": 0
+        },
+        "lacks_text": [
+          "of:kit-order-7781"
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "post_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "space"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

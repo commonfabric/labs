@@ -1,0 +1,568 @@
+/** T-CONN-1 checks the same CRAB vectors as the Rust server and source codecs. */
+
+import { sha256 } from "@commonfabric/content-hash";
+import { describe, it } from "@commonfabric/test-support/test";
+import { expect } from "@std/expect";
+
+import corpus from "../../../core/abi/vectors/messages.json" with {
+  type: "json",
+};
+import {
+  type Bytes,
+  FrameReader,
+  FrameWriter,
+  MAX_FRAME_BYTES,
+  MAX_TEXT_UNITS,
+} from "./binary.ts";
+import {
+  decodeClientMessage,
+  decodeMessage,
+  decodeOutcomeQuery,
+  decodeServerMessage,
+  decodeSettled,
+  encodeMessage,
+  encodeOutcomeQuery,
+  encodeSettled,
+  outcomeQuery,
+  outcomeTarget,
+} from "./codec.ts";
+import { decodeTextEdit, encodeTextEdit } from "./collaborative.ts";
+import {
+  decodeMaterialMessage,
+  decodeMaterialResponse,
+  encodeMaterialMessage,
+} from "./material.ts";
+import type { RowMessage } from "./messages.ts";
+import {
+  decodeSpaceMessage,
+  encodeSpaceMessage,
+  genesisSigningBytes,
+  inviteArguments,
+  spaceReviewEvidence,
+  spaceReviewSigningBytes,
+} from "./space.ts";
+
+/** Snapshot, join, leave, resume, publish, edit, closure and peer list vectors. */
+const editorFrames = [
+  "435241420123110000000300000002000000010000000300000000",
+  "435241420123110000000300000002000000010000000000000000",
+  "435241420123110000000300000002000000010000000200000000",
+  "4352414201231f0000000300000002000000010000000402000000000000000101000000cd00000000",
+  "43524142012327000000030000000200000001000000010200000000000000000000000100000001000000410000000000",
+  "435241420122290000000100000000000000030000000200000001000000000100000000000000020000003dd800de00000000",
+  "4352414201223900000001000000000000000300000002000000010000000102000000000000000101000000ab01000000000000000100000001000000410000000000",
+  "4352414201221900000001000000000000000300000002000000010000000200000000",
+  "4352414201245b00000001000000000000000300000002000000010000000101000000070000000000000021212121212121212121212121212121212121212121212121212121212121210200000000000000000000000100000001000000410000000000",
+  "4352414201241d0000000100000000000000030000000200000001000000000000000000000000",
+];
+
+/** Reads complete CRAB frames shared by every session codec check. */
+function vectors(): Bytes[] {
+  const core = new URL("../../../core/", import.meta.url);
+  return ["server/tests/protocol-vectors.hex", "abi/tests/source.hex"]
+    .flatMap((file) =>
+      Deno.readTextFileSync(new URL(file, core)).trim().split("\n")
+    )
+    .concat(editorFrames)
+    .map((hex) => Uint8Array.fromHex(hex));
+}
+
+/** Replaces the empty field list and accounts for it in the body length. */
+function withFields(frame: Bytes, count: number, fields: number[]): Bytes {
+  const result = new Uint8Array(frame.length + fields.length);
+  result.set(frame);
+  const view = new DataView(result.buffer);
+  view.setUint32(6, result.length - 10, true);
+  view.setUint32(frame.length - 4, count, true);
+  result.set(fields, frame.length);
+  return result;
+}
+
+describe("codec", () => {
+  it("checks published material and skips unknown server fields", () => {
+    const { accepted, skipped, invalid } = corpus.material;
+    for (const hex of accepted) {
+      const m = decodeMaterialMessage(Uint8Array.fromHex(hex));
+      expect(encodeMaterialMessage(m).toHex()).toBe(hex);
+    }
+    const query = decodeMaterialMessage(Uint8Array.fromHex(skipped[0]));
+    if (query.kind !== "materialRequest") throw new Error("Expected request");
+    expect(query).toMatchObject({
+      sourceSpace: "61".repeat(32),
+      lineage: "62".repeat(32),
+      generation: (1n << 63n) + 1n,
+    });
+    expect(encodeMaterialMessage(query).toHex()).toBe(accepted[0]);
+    const reply = decodeMaterialResponse(Uint8Array.fromHex(skipped[1]), query);
+    expect(reply.material).toEqual(Uint8Array.of(1, 255, 0));
+    expect(encodeMaterialMessage(reply).toHex()).toBe(accepted[2]);
+    expect(
+      decodeMaterialResponse(Uint8Array.fromHex(accepted[3]), query).material,
+    ).toBeNull();
+    expect(() => decodeMaterialResponse(Uint8Array.fromHex(accepted[4]), query))
+      .toThrow();
+    expect(() =>
+      decodeMaterialResponse(Uint8Array.fromHex(accepted[2]), {
+        ...query,
+        generation: 1n,
+      })
+    ).toThrow();
+    for (const hex of invalid) {
+      expect(() => decodeMaterialMessage(Uint8Array.fromHex(hex))).toThrow();
+    }
+  });
+
+  it("preserves conditional saves, checks, receipts and invitation records", () => {
+    const v = corpus.administration;
+    const frames = v.frames.map((hex) => {
+      const message = decodeMessage(Uint8Array.fromHex(hex));
+      if (message.kind === "unknown") throw new Error("Missing decoder");
+      expect(encodeMessage(message).toHex()).toBe(hex);
+      return message;
+    });
+    expect(frames[0]).toMatchObject({ condition: { kind: "first" } });
+    expect(frames[1]).toMatchObject({
+      branch: 42n,
+      check: true,
+      condition: { kind: "expectedRevision", revision: 9n },
+    });
+    expect(frames[2]).toMatchObject({
+      condition: { kind: "expectedPlan", planHash: "08".repeat(32) },
+    });
+    expect(frames[3]).toMatchObject({ revision: 10n });
+    expect(frames[4]).toMatchObject({
+      report: { refusal: "guard", changes: ["field π"] },
+    });
+    expect(frames[5]).toMatchObject({
+      edits: [
+        { section: "fields/42", name: "profile", renameTo: "principal" },
+        { section: "exports", name: "output:π" },
+      ],
+    });
+    for (const hex of v.invalid) {
+      expect(() => decodeMessage(Uint8Array.fromHex(hex))).toThrow();
+    }
+    const invite = {
+      id: new Uint8Array(16).fill(7),
+      role: 1,
+      addressee: "02".repeat(32),
+      uses: 1,
+      expiresAtMs: 45000n,
+      note: "Join π",
+    } as const;
+    expect(inviteArguments(invite).toHex()).toBe(v.invite);
+    const named = inviteArguments({
+      ...invite,
+      spaceName: "Café",
+      inviterName: "Renée",
+    });
+    expect(named.toHex()).toBe(v.namedInvite);
+    expect(() => inviteArguments({ ...invite, spaceName: "🌻".repeat(201) }))
+      .toThrow();
+    const review = {
+      space: "09".repeat(32),
+      verbId: 5,
+      arguments: Uint8Array.fromHex(v.invite),
+      nonce: "08".repeat(32),
+      gestureTimeMs: 101n,
+      surface: "terminal",
+    } as const;
+    const signed = spaceReviewSigningBytes(review);
+    const offset = new TextEncoder().encode("cf-space-review/v1\0").length +
+      32 + 4;
+    expect(signed.subarray(offset, offset + 32).toHex()).toBe(v.inviteDigest);
+    const signedNames = spaceReviewSigningBytes({
+      ...review,
+      arguments: named,
+    });
+    expect(signedNames.subarray(offset, offset + 32).toHex()).toBe(
+      v.namedInviteDigest,
+    );
+  });
+  describe("space messages", () => {
+    it("round-trips a template review and both positions (T-CLIENT-24)", () => {
+      const { hex, value } = corpus.templateReview;
+      const request = {
+        ...value,
+        kind: "review",
+        action: { ...value.action, positions: { space: 31n, user: 42n } },
+      } as const;
+      expect(encodeSpaceMessage(request).toHex()).toEqual(hex);
+      expect(decodeSpaceMessage(Uint8Array.fromHex(hex))).toEqual(request);
+    });
+    it("binds a pattern review to the instance and full verb ID", () => {
+      const request = {
+        kind: "review",
+        space: "55".repeat(32),
+        instance: "42".repeat(32),
+        verbId: 0xf000_0001,
+        requestId: 31,
+      } as const;
+      expect(decodeSpaceMessage(encodeSpaceMessage(request))).toEqual(request);
+    });
+    it("preserves the signed facts and canonical tags across Rust and TypeScript", () => {
+      for (const v of [...corpus.spaces.accepted, ...corpus.spaces.skipped]) {
+        const m = decodeSpaceMessage(Uint8Array.fromHex(v.hex));
+        const tagged = { ...m, session: 42 };
+        expect(decodeSpaceMessage(encodeSpaceMessage(tagged))).toEqual(tagged);
+        expect(
+          JSON.parse(
+            JSON.stringify(m, (_, x) => typeof x === "bigint" ? String(x) : x),
+          ),
+        ).toEqual(v.value);
+        expect(encodeSpaceMessage(m).toHex()).toBe(
+          "canonical" in v ? v.canonical : v.hex,
+        );
+        if (m.kind === "create" && "signing" in v) {
+          expect(genesisSigningBytes(m.genesis).toHex()).toBe(v.signing);
+        }
+      }
+    });
+    it("binds each surface to the core grant signing domain (T-SPACE-12)", () => {
+      const grant = {
+        space: "09".repeat(32),
+        arguments: Uint8Array.fromHex(
+          "02000000010000000520000000" + "02".repeat(32) + "020000000701000000",
+        ),
+        nonce: "08".repeat(32),
+        gestureTimeMs: 101n,
+        verbId: 1 as const,
+      };
+      const signed = spaceReviewSigningBytes({ ...grant, surface: "terminal" });
+      expect(spaceReviewSigningBytes({ ...grant, surface: "shell" }).at(-1))
+        .toBe(1);
+      expect(spaceReviewSigningBytes({ ...grant, surface: "native" }).toHex())
+        .toBe(
+          corpus.spaces.nativeGrant,
+        );
+      expect(new Uint8Array(sha256(signed)).toHex()).toBe(
+        "28d2b4fa1a80d0ece1014705d3e2589b58e29137b409772e3e386869f29697de",
+      );
+      expect(
+        spaceReviewEvidence(signed, new Uint8Array(5261)).slice(
+          0,
+          signed.length,
+        ),
+      ).toEqual(signed);
+      expect(() => spaceReviewEvidence(signed, new Uint8Array(5260))).toThrow();
+    });
+    it("retains ended subscriptions alongside surviving deltas", () => {
+      for (const [count, hex] of corpus.spaces.batches.entries()) {
+        const frame = decodeServerMessage(Uint8Array.fromHex(hex));
+        if (frame.kind !== "frame") throw new Error("Expected a batch");
+        expect(frame.refusals).toEqual([{
+          subId: 3,
+          requestId: 9,
+          code: "not-found",
+        }]);
+        expect(frame.deltas.length).toBe(count);
+        expect(frame.deltas[0]?.positions.generation ?? frame.generation).toBe(
+          8n,
+        );
+        expect(encodeMessage(frame).toHex()).toBe(hex);
+        expect(() =>
+          encodeMessage({
+            ...frame,
+            refusals: [...frame.refusals!, ...frame.refusals!],
+          })
+        ).toThrow();
+      }
+    });
+    for (const v of corpus.spaces.refused) {
+      it("rejects " + v.name, () => {
+        expect(() => decodeSpaceMessage(Uint8Array.fromHex(v.hex))).toThrow();
+      });
+    }
+  });
+
+  describe("CALL-18", () => {
+    it("distinguishes a missing space from a missing record", () => {
+      const refusal = {
+        kind: "refusal",
+        seq: 2n,
+        requestId: 9,
+        subId: 0,
+        reason: "refused",
+        code: "not-found",
+      } as const;
+      expect(decodeServerMessage(encodeMessage(refusal))).toEqual(refusal);
+      const subscription = { ...refusal, subId: 1 };
+      const bytes = encodeMessage(subscription);
+      expect(decodeServerMessage(bytes)).toEqual(subscription);
+      // A request-scoped tag cannot close a subscription.
+      bytes[26] = 2;
+      expect(() => decodeServerMessage(bytes)).toThrow();
+    });
+
+    it("includes handler and owner in the target digest", () => {
+      const site = { instance: "22".repeat(32), handler: 7 };
+      const query = decodeOutcomeQuery(
+        Uint8Array.fromHex(corpus.outcomes.accepted[0].hex),
+      );
+      expect(outcomeTarget(site)).toBe(query.target);
+      expect(outcomeTarget({ ...site, handler: 8 })).not.toBe(query.target);
+      expect(outcomeTarget({ ...site, owningRow: new Uint8Array(32) })).not
+        .toBe(query.target);
+    });
+    it("matches browser gesture and provisional owner keys", async () => {
+      const owner = new FrameWriter("payload");
+      owner.identifier("42");
+      owner.bytes(new Uint8Array(32).fill(11));
+      owner.u64(17n);
+      const event = {
+        kind: "event",
+        space: "11".repeat(32),
+        instance: "22".repeat(32),
+        handler: 7,
+        createdAtMs: 1,
+        owningRow: owner.finish(),
+        dependencies: ["42"],
+        clientEventId: "33".repeat(40),
+        arguments: new Uint8Array(),
+        sessionValues: new Uint8Array(),
+      } as const;
+      const query = await outcomeQuery(9, event);
+      expect(await outcomeQuery(9, { ...event, session: 42 })).toEqual({
+        ...query,
+        session: 42,
+      });
+      expect(query.target).toBe(
+        "5bca61d3f5e4a179825691c11264072beb2aec6a766326d95e049e968c1bda65",
+      );
+      expect(query.clientEventId).toBe(
+        "e69e5e6f3541ea47026a711c50e1b0f79537e2898c0a72af9909c1702821ca6c",
+      );
+      const literal = await outcomeQuery(9, {
+        ...event,
+        clientEventId: query.clientEventId,
+      });
+      expect(literal.target).not.toBe(query.target);
+      await expect(outcomeQuery(9, { ...event, dependencies: [] })).rejects
+        .toThrow("Unknown allocation cause");
+    });
+
+    it("agrees with Rust on every query and settlement byte", () => {
+      for (
+        const v of [...corpus.outcomes.accepted, ...corpus.outcomes.skipped]
+      ) {
+        const bytes = Uint8Array.fromHex(v.hex);
+        const m = bytes[5] === 24
+          ? decodeOutcomeQuery(bytes)
+          : decodeSettled(bytes);
+        const tagged = { ...m, session: 42 };
+        expect(
+          tagged.kind === "outcome"
+            ? decodeOutcomeQuery(encodeOutcomeQuery(tagged))
+            : decodeSettled(encodeSettled(tagged)),
+        ).toEqual(tagged);
+        const encoded = m.kind === "outcome"
+          ? encodeOutcomeQuery(m)
+          : encodeSettled(m);
+        const text = JSON.stringify(
+          m,
+          (_, value) => typeof value === "bigint" ? String(value) : value,
+        );
+        expect(JSON.parse(text)).toEqual(v.value);
+        expect(encoded.toHex()).toBe("canonical" in v ? v.canonical : v.hex);
+      }
+    });
+    for (const v of corpus.outcomes.refused) {
+      it("rejects " + v.name, () => {
+        const bytes = Uint8Array.fromHex(v.hex);
+        expect(() =>
+          bytes[5] === 24 ? decodeOutcomeQuery(bytes) : decodeSettled(bytes)
+        ).toThrow();
+      });
+    }
+  });
+
+  it("preserves every UTF-16 code unit at the text limit", () => {
+    const text = "\ufeff\ud800\0\udc00😀A\uffff".repeat(1_048_576 / 8);
+    expect(text.length).toBe(MAX_TEXT_UNITS);
+    const writer = new FrameWriter("payload");
+    writer.text(text);
+    const bytes = writer.finish();
+    expect(bytes.length).toBe(4 + 2 * text.length);
+    const reader = new FrameReader(bytes, "payload");
+    expect(reader.text()).toBe(text);
+    reader.end();
+
+    expect(() => writer.text(text + "x")).toThrow(RangeError);
+    const oversized = new Uint8Array(bytes.length + 2);
+    oversized.set(bytes);
+    new DataView(oversized.buffer).setUint32(0, text.length + 1, true);
+    expect(() => new FrameReader(oversized, "payload").text()).toThrow(
+      "Oversized text field",
+    );
+  });
+
+  it("round-trips identifiers through the four-delegation open byte limit", () => {
+    for (const length of [5_261, 65_536]) {
+      const writer = new FrameWriter();
+      const id = "ab".repeat(length);
+      writer.identifier(id);
+      expect(new FrameReader(writer.finish()).identifier()).toBe(id);
+    }
+    const oversized = new Uint8Array(65_537);
+    const writer = new FrameWriter();
+    expect(() => writer.identifier(oversized.toHex())).toThrow(
+      "Invalid hex identifier",
+    );
+    writer.blob(oversized);
+    expect(() => new FrameReader(writer.finish()).identifier()).toThrow(
+      "Invalid identifier length",
+    );
+  });
+
+  it("preserves unpaired UTF-16 units and disjoint editor changes", () => {
+    const edit = {
+      view: 2,
+      subId: 3,
+      hole: 1,
+      base: 1n << 63n,
+      changes: [
+        { from: 0, to: 3, insert: "🦊" },
+        { from: 5, to: 6, insert: "\ud800" },
+      ],
+    };
+    const bytes = encodeTextEdit(edit);
+    expect(bytes[0]).toBe(33);
+    expect(decodeTextEdit(bytes)).toEqual(edit);
+    expect(() => decodeTextEdit(bytes.subarray(0, -1))).toThrow();
+    expect(() =>
+      encodeTextEdit({ ...edit, changes: [...edit.changes].reverse() })
+    ).toThrow();
+    expect(() => encodeTextEdit({ ...edit, changes: [] })).toThrow();
+  });
+
+  it("rejects sibling records after admission is lost", () => {
+    const bytes = Uint8Array.fromHex(editorFrames[8]);
+    bytes[30] = 0;
+    expect(() => decodeServerMessage(bytes)).toThrow("Unadmitted presence");
+  });
+
+  describe("T-CONN-1", () => {
+    it("round-trips every Rust kind and skips unknown tagged fields", () => {
+      const kinds = {
+        subscribe: 0,
+        window: 1,
+        unsubscribe: 2,
+        event: 3,
+        first: 4,
+        frame: 5,
+        refusal: 6,
+        stream: 7,
+        save: 8,
+        source: 9,
+        saved: 10,
+        bundle: 11,
+        designateRoot: 12,
+        snapshot: 34,
+        edit: 34,
+        editorClosed: 34,
+        editor: 35,
+        presence: 36,
+      } satisfies Record<RowMessage["kind"], number>;
+      const seen = new Set<string>();
+      for (const frame of vectors()) {
+        const message = decodeMessage(frame);
+        if (message.kind === "unknown") throw new Error("Missing decoder");
+        seen.add(message.kind);
+        expect(frame[5]).toBe(kinds[message.kind]);
+        expect(new DataView(frame.buffer).getUint32(6, true)).toBe(
+          frame.length - 10,
+        );
+        expect(encodeMessage(message)).toEqual(frame);
+        expect(encodeMessage({ ...message, session: 0 })).toEqual(frame);
+        const tagged = { ...message, session: 0xffff_ffff };
+        expect(decodeMessage(encodeMessage(tagged))).toEqual(tagged);
+        if (message.kind === "subscribe" || message.kind === "event") {
+          const scoped = { ...message, branch: 1n << 63n };
+          expect(decodeClientMessage(encodeMessage(scoped))).toEqual(scoped);
+        }
+        const decode = "seq" in message
+          ? decodeServerMessage
+          : decodeClientMessage;
+        const fields = [87, 0, 0, 0, 0, 255, 3, 0, 0, 0, 1, 0, 2];
+        const extended = withFields(frame, 2, fields);
+        expect(decode(extended)).toEqual(message);
+        expect(decode(frame)).toEqual(message);
+      }
+      expect(seen).toEqual(new Set(Object.keys(kinds)));
+    });
+
+    it("keeps the event plan separate from the instance and rejects ambiguous versions", () => {
+      const frame = vectors().find((bytes) => bytes[5] === 3)!;
+      const event = decodeClientMessage(frame);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const versioned = { ...event, planHash: "ab".repeat(32) };
+      const field = [1, 32, 0, 0, 0, ...new Array(32).fill(171)];
+      expect(encodeMessage(versioned)).toEqual(withFields(frame, 1, field));
+      expect(
+        decodeClientMessage(withFields(frame, 2, [87, 0, 0, 0, 0, ...field])),
+      ).toEqual(versioned);
+      expect(() =>
+        decodeClientMessage(withFields(frame, 2, [...field, ...field]))
+      ).toThrow();
+      expect(() => decodeClientMessage(withFields(frame, 1, [1, 0, 0, 0, 0])))
+        .toThrow();
+    });
+
+    it("skips one opaque frame without interpreting its body", () => {
+      const writer = new FrameWriter();
+      writer.u8(254);
+      writer.blob(Uint8Array.of(1, 255, 2));
+      const unknown = writer.finish();
+      const next = { kind: "unsubscribe", subId: 7 } as const;
+      const skipped = { kind: "unknown", tag: 254 };
+      expect(decodeServerMessage(unknown)).toEqual(skipped);
+      expect([unknown, encodeMessage(next)].map(decodeClientMessage)).toEqual([
+        skipped,
+        next,
+      ]);
+      for (const length of [0, 2, 4, 0xffff_ffff]) {
+        const invalid = unknown.slice();
+        new DataView(invalid.buffer).setUint32(6, length, true);
+        expect(() => decodeMessage(invalid)).toThrow();
+      }
+    });
+
+    it("rejects incomplete or overflowing lengths and unclaimed bytes", () => {
+      const malformed = [
+        [],
+        [87, 0],
+        [87, 1, 0, 0, 0],
+        [87, 255, 255, 255, 255, 0],
+      ];
+      for (const frame of vectors()) {
+        for (const fields of malformed) {
+          expect(() => decodeMessage(withFields(frame, 1, fields))).toThrow();
+        }
+        expect(() => decodeMessage(withFields(frame, 0xffff_ffff, [])))
+          .toThrow();
+        expect(() => decodeMessage(withFields(frame, 0, [1]))).toThrow();
+        const bad = frame.slice();
+        bad.fill(255, 6, 10);
+        expect(() => decodeMessage(bad)).toThrow();
+      }
+    });
+
+    it("counts the envelope and field list against the frame limit", () => {
+      const message = {
+        kind: "stream",
+        seq: 1n,
+        subId: 1,
+        text: "",
+        hole: new Uint8Array(),
+      } as const;
+      const capacity = MAX_FRAME_BYTES - encodeMessage(message).length;
+      const hole = new Uint8Array(capacity + 1);
+      const full = encodeMessage({ ...message, hole: hole.subarray(1) });
+      expect(full.length).toBe(MAX_FRAME_BYTES);
+      expect(decodeServerMessage(full).kind).toBe("stream");
+      expect(() => encodeMessage({ ...message, hole })).toThrow(
+        "Oversized frame",
+      );
+    });
+  });
+});

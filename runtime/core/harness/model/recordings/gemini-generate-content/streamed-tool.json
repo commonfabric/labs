@@ -1,0 +1,102 @@
+{
+  "origin": "constructed",
+  "source": "https://ai.google.dev/api/generate-content",
+  "path": "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+  "request": {
+    "contents": [
+      {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Read the notes."
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "functionDeclarations": [
+          {
+            "name": "read_file",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "events": [
+    {
+      "candidates": [
+        {
+          "index": 0,
+          "content": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Reading "
+              }
+            ]
+          }
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 2304,
+        "cachedContentTokenCount": 1280
+      }
+    },
+    {
+      "candidates": [
+        {
+          "index": 0,
+          "content": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "the notes."
+              }
+            ]
+          }
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 2304,
+        "cachedContentTokenCount": 1280
+      }
+    },
+    {
+      "candidates": [
+        {
+          "index": 0,
+          "content": {
+            "role": "model",
+            "parts": [
+              {
+                "functionCall": {
+                  "name": "read_file",
+                  "args": {
+                    "path": "notes.txt"
+                  }
+                }
+              }
+            ]
+          },
+          "finishReason": "STOP"
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 2304,
+        "cachedContentTokenCount": 1280,
+        "candidatesTokenCount": 26,
+        "thoughtsTokenCount": 91,
+        "totalTokenCount": 2421
+      }
+    }
+  ]
+}

@@ -1,0 +1,204 @@
+{
+  "schema": {
+    "name": "UsageLedger",
+    "revision": 2
+  },
+  "session": "ses_7f3a",
+  "runs": [
+    {
+      "run": "run_1",
+      "records": [
+        {
+          "source": {
+            "kind": "attempt",
+            "attempt": "att_2",
+            "adapter": "responses"
+          },
+          "usage": {
+            "model": "example-large",
+            "tokens": {
+              "input": 1840,
+              "output": 212,
+              "cache_read": 1024,
+              "cache_write": 96,
+              "reasoning": 64
+            },
+            "reported_cost": {
+              "amount": 0.0123,
+              "currency": "USD"
+            },
+            "estimated_cost": {
+              "amount": 0.0131,
+              "currency": "USD",
+              "price_table": "deployment-prices",
+              "price_table_version": "2026-12-01"
+            }
+          }
+        },
+        {
+          "source": {
+            "kind": "call",
+            "call": "run_1:resp_1:0",
+            "provider": "bakery"
+          },
+          "usage": {
+            "model": "example-small",
+            "tokens": {
+              "input": 310,
+              "output": 44
+            },
+            "estimate_gap": "unsupported-pricing"
+          }
+        },
+        {
+          "source": {
+            "kind": "attempt",
+            "attempt": "att_3",
+            "adapter": "responses"
+          },
+          "usage": {
+            "model": "example-large",
+            "tokens": {
+              "input": 2100,
+              "output": 90
+            },
+            "reported_cost": {
+              "amount": 0.01,
+              "currency": "USD"
+            },
+            "estimated_cost": {
+              "amount": 0.011,
+              "currency": "USD",
+              "price_table": "deployment-prices",
+              "price_table_version": "2026-12-01"
+            }
+          }
+        },
+        {
+          "source": {
+            "kind": "attempt",
+            "attempt": "att_4",
+            "adapter": "responses"
+          },
+          "usage": {
+            "model": "example-large",
+            "observed_model": "example-large-2026-11-02",
+            "tokens": {
+              "input": 2600,
+              "output": 120
+            },
+            "reported_cost": {
+              "amount": 0.012,
+              "currency": "USD"
+            },
+            "estimated_cost": {
+              "amount": 0.013,
+              "currency": "USD",
+              "price_table": "deployment-prices",
+              "price_table_version": "2026-12-01"
+            }
+          }
+        }
+      ],
+      "totals": {
+        "direct": {
+          "records": 3,
+          "tokens": [
+            {
+              "source": {
+                "adapter": "responses"
+              },
+              "records": 3,
+              "tokens": {
+                "input": 6540,
+                "output": 422,
+                "cache_read": 1024,
+                "cache_write": 96,
+                "reasoning": 64
+              }
+            }
+          ],
+          "reported_cost": {
+            "total": {
+              "amount": 0.0343,
+              "currency": "USD"
+            }
+          },
+          "estimated_cost": {
+            "total": {
+              "amount": 0.0371,
+              "currency": "USD",
+              "price_table": "deployment-prices",
+              "price_table_version": "2026-12-01"
+            }
+          }
+        },
+        "tool_calls": {
+          "records": 1,
+          "tokens": [
+            {
+              "source": {
+                "provider": "bakery"
+              },
+              "records": 1,
+              "tokens": {
+                "input": 310,
+                "output": 44
+              }
+            }
+          ],
+          "reported_cost": {
+            "absent": "incomplete-coverage"
+          },
+          "estimated_cost": {
+            "absent": "unsupported-pricing"
+          }
+        },
+        "with_children": {
+          "records": 5,
+          "tokens": [
+            {
+              "source": {
+                "adapter": "responses"
+              },
+              "records": 3,
+              "tokens": {
+                "input": 6540,
+                "output": 422,
+                "cache_read": 1024,
+                "cache_write": 96,
+                "reasoning": 64
+              }
+            },
+            {
+              "source": {
+                "provider": "bakery"
+              },
+              "records": 1,
+              "tokens": {
+                "input": 310,
+                "output": 44
+              }
+            },
+            {
+              "source": {
+                "adapter": "chat"
+              },
+              "records": 1,
+              "tokens": {
+                "input": 900,
+                "output": 60
+              }
+            }
+          ],
+          "reported_cost": {
+            "absent": "incomplete-coverage"
+          },
+          "estimated_cost": {
+            "absent": "unsupported-pricing"
+          }
+        }
+      }
+    }
+  ]
+}

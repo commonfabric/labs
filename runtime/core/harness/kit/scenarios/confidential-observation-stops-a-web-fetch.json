@@ -1,0 +1,226 @@
+{
+  "title": "A confidential observation stops a web fetch at the open internet destination check",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-56"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-56",
+      "TOOL-27"
+    ],
+    "tests": [
+      "T-TOOL-8"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "ceiling": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": []
+      },
+      "providers": [
+        {
+          "name": "mill",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "read_note"
+          ]
+        },
+        {
+          "name": "web",
+          "source": {
+            "built_in": {
+              "provider": "web"
+            }
+          },
+          "trust": "labeled-by-origin",
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
+          "destination": {
+            "kind": "open-internet"
+          },
+          "required": true,
+          "tools": [
+            "web_fetch"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "mill",
+        "secret": "the-kits-secret-of-mill",
+        "tools": [
+          {
+            "name": "read_note",
+            "title": "read_note",
+            "description": "The kit's tool read_note.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "read_note",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "Two loaves for Ada."
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [
+                  [
+                    {
+                      "user": "did:key:z6MkAda"
+                    }
+                  ]
+                ],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_note",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "web_fetch",
+                "input": {
+                  "url": "http://127.0.0.1/"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I could not."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Read the note and fetch the page."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "read_note"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "web_fetch"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "destination"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

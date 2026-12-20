@@ -3,7 +3,7 @@ status: historical
 created: 2026-11-01
 archived: 2026-11-02
 reason: "Executed plan; a serving loop reaches every other space through its owner, and the lease lives in the memory server's memory. Two removals remain, the flag and the execution_lease table, both under the flag's path to removal in docs/development/EXPERIMENTAL_OPTIONS.md."
-superseded-by: docs/specs/server-side-execution/serving-loop.md
+superseded-by: docs/history/specs/server-side-execution/v2/serving-loop.md
 ---
 
 # Serving each space from the process that owns it
@@ -11,14 +11,14 @@ superseded-by: docs/specs/server-side-execution/serving-loop.md
 A deployment can run several toolshed processes over one memory store. Rapids
 and Estuary run 21 of them, `toolshed-binary@8001` through `@8021`, with one
 `MEMORY_DIR` between them
-([`random-space-identities.md`](../../specs/random-space-identities.md),
+([`random-space-identities.md`](../specs/random-space-identities.md),
 "Deployment mappings"). Their nginx sends each space's memory WebSocket, by its
 `space=<did>` query parameter, to one process, and spreads ordinary API
 requests over five others. This plan calls the process a space's socket reaches
 that space's **owner**.
 
 The serving loop is written as though every space were served by one process.
-[`protocol.md`](../../specs/server-side-execution/protocol.md) §2b says so of
+[`protocol.md`](../specs/server-side-execution/v2/protocol.md) §2b says so of
 provisioning ("Same host, same process — this is store sequencing, not a
 network await") and puts the other case out of v2 scope. Whenever a serving
 loop acts on a space other than its home, it acts through its own process's
@@ -93,7 +93,7 @@ fence that agrees with the route; the route is what picks the owner.
 ## The memory protocol: `served`
 
 A session request, beside `pattern.lifecycle`
-([`04-protocol.md`](../../specs/memory-v2/04-protocol.md) §4.3.10):
+([`04-protocol.md`](../specs/memory-v2/04-protocol.md) §4.3.10):
 
 ```
 { type: "served", requestId, space, sessionId, kind, body }
@@ -256,7 +256,7 @@ the row, as R3 restated it (`#denyExplicitInstanceReads` and
   same trust, and this plan is what makes it a peer; the holder equality now
   decides only whether a session from this process is the space's serving
   session.
-  [`verification-coverage.md`](../../specs/server-side-execution/verification-coverage.md)
+  [`verification-coverage.md`](../specs/server-side-execution/v2/verification-coverage.md)
   records the Phase-1 acceptance that waited on that sharpening as closed.
 - **Kept:** the session's keyed delivery (`leaseHolderReads`, and the
   `scopeKey` field it puts on the wire). It is armed by the first admitted
@@ -279,7 +279,7 @@ the row, as R3 restated it (`#denyExplicitInstanceReads` and
   session registers none, as an in-process foreign read never did. The owner
   derives for its own clients' demand, and a sibling's read sees what the
   owner's loop last derived for the actor
-  ([`verification-coverage.md`](../../specs/server-side-execution/verification-coverage.md)
+  ([`verification-coverage.md`](../specs/server-side-execution/v2/verification-coverage.md)
   OW35).
 
 The ruling is recorded where `protocol.md` §2 records the 2026-08-03 ruling it
@@ -297,7 +297,7 @@ what the memory server admits for a space it does not own is limited to:
 
 Production clients always name the space. `sharedMemoryConnection`, which names
 none, stays off in these deployments until a router terminates client
-connections ([`random-space-identities.md`](../../specs/random-space-identities.md)).
+connections ([`random-space-identities.md`](../specs/random-space-identities.md)).
 `serving-loop.md` §1 states the invariant: a space is served only by its owner,
 because everything that activates it reaches the owner. A serving loop never
 activates a space it reached through the route.
@@ -413,7 +413,7 @@ With the lease in memory, nothing stored stops the old owner from serving a
 space its new owner starts to serve. A change to the set of processes behind
 the route drains and restarts them all. The deployment's mapping is a function
 of the space's DID and the process count
-([`random-space-identities.md`](../../specs/random-space-identities.md)), so a
+([`random-space-identities.md`](../specs/random-space-identities.md)), so a
 restart under an unchanged count keeps every space where it was.
 
 **What the lease becomes.**

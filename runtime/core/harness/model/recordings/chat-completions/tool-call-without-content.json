@@ -1,0 +1,107 @@
+{
+  "about": "A response whose message has a tool call and no `content` member at all.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-responses.test.ts, \"a chat turn with no content field is handled\"",
+  "format": "chat-completions",
+  "entry": {
+    "stream": false
+  },
+  "request": {
+    "session": "run-responses",
+    "model": {
+      "gateway": "main",
+      "model": "gemini-3.5-flash"
+    },
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read the notes."
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/chat/completions",
+  "sent": {
+    "messages": [
+      {
+        "content": "Read the notes.",
+        "role": "user"
+      }
+    ],
+    "model": "gemini-3.5-flash",
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "function": {
+          "description": "Read a file",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "json": {
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "thinking_blocks": [
+              {
+                "thinking": "...",
+                "type": "thinking"
+              }
+            ],
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{}",
+                  "name": "read_file"
+                },
+                "id": "call-1",
+                "type": "function"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "calls": [
+      {
+        "tool": "read_file",
+        "input": {}
+      }
+    ],
+    "continuation": true
+  }
+}

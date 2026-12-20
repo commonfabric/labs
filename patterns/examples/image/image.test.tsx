@@ -1,47 +1,47 @@
-/**
- * Test Pattern: Image
- *
- * An image with a caption is named after it and shows it beneath the image;
- * one without falls back to "Image" and shows no caption.
- *
- * Run: deno task cf test patterns/examples/image/image.test.tsx
- */
-import { assert, NAME, pattern, TESTS, UI } from "commonfabric";
-import {
-  findElement,
-  findNodeByText,
-  propValue,
-} from "../../tools/test-support/vnode-helpers.ts";
+/** Checks the image bindings with and without a visible caption. */
+
+import { test } from "@commonfabric/pattern-language/test";
+
 import Image from "./main.tsx";
 
-const URL = "https://example.com/harbor.jpg";
+/** The fallback describes only the picture and adds no caption. */
+export const captions =
+  test("names the picture and selects its caption", (t) => {
+    const owner = t.owner("Ada");
+    const reader = t.reader("Ben");
+    const captioned = Image({
+      url: "https://example.com/harbor.jpg",
+      caption: "Harbor at dawn",
+    });
+    const bare = Image({ url: "https://example.com/harbor.jpg", caption: "" });
+    return [
+      owner.sees(captioned.name, "Harbor at dawn"),
+      owner.sees(captioned.url, "https://example.com/harbor.jpg"),
+      owner.sees(captioned.caption, "Harbor at dawn"),
+      reader.sees(captioned.alt, "Harbor at dawn"),
+      reader.sees(captioned.hasCaption, true),
+      owner.sees(bare.name, "Image"),
+      reader.sees(bare.url, "https://example.com/harbor.jpg"),
+      reader.sees(bare.alt, "Image"),
+      reader.sees(bare.caption, ""),
+      reader.sees(bare.hasCaption, false),
+    ];
+  });
 
-export default pattern(() => {
-  const captioned = Image({ url: URL, caption: "Harbor at dawn" });
-  const bare = Image({ url: URL, caption: "" });
-
-  const assert_captioned = assert(() =>
-    captioned[NAME] === "Harbor at dawn" &&
-    captioned.url === URL && captioned.caption === "Harbor at dawn" &&
-    propValue(findElement(captioned[UI], "img"), "src") === URL &&
-    propValue(findElement(captioned[UI], "img"), "alt") === "Harbor at dawn" &&
-    findElement(findNodeByText(captioned[UI], "Harbor at dawn"), "div") !==
-      undefined
-  );
-
-  const assert_bare = assert(() =>
-    bare[NAME] === "Image" &&
-    propValue(findElement(bare[UI], "img"), "src") === URL &&
-    propValue(findElement(bare[UI], "img"), "alt") === "Image" &&
-    findElement(findElement(bare[UI], "cf-vstack"), "div") === undefined
-  );
-
-  return {
-    [TESTS]: [
-      { assertion: assert_captioned },
-      { assertion: assert_bare },
-    ],
-    captioned,
-    bare,
-  };
-});
+/** Only an empty caption falls back to the generic name. */
+export const defaults =
+  test("keeps whitespace and defaults omitted inputs", (t) => {
+    const owner = t.owner("Ada");
+    const blank = Image({});
+    const spaced = Image({ caption: " " });
+    return [
+      owner.sees(blank.url, ""),
+      owner.sees(blank.caption, ""),
+      owner.sees(blank.name, "Image"),
+      owner.sees(blank.alt, "Image"),
+      owner.sees(blank.hasCaption, false),
+      owner.sees(spaced.name, " "),
+      owner.sees(spaced.alt, " "),
+      owner.sees(spaced.hasCaption, true),
+    ];
+  });

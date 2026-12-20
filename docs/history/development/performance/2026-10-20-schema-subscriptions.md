@@ -38,7 +38,7 @@ loading rather than a redesign of all subscriptions.
   second. The diagnostic attributes both, distinguishing the direct root from
   the dependency. This is a functional check, not a performance measurement.
 
-The existing [content-addressed schema specification](../../../specs/content-addressed-schemas.md)
+The existing [content-addressed schema specification](../../specs/content-addressed-schemas.md)
 already lists fetch-once as deferred work. The missing piece is integrating a
 one-time result into the runner's replica with the right guarantees.
 

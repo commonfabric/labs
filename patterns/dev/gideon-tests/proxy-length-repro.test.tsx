@@ -1,119 +1,30 @@
-/**
- * Test: .length on reactive proxy values from pattern instances.
- *
- * This reproduces the bug where .length returns undefined on:
- * - Computed arrays (filteredItems.length)
- * - String outputs (label.length)
- * - Direct array outputs (items.length)
- *
- * Each approach is tested side-by-side with a workaround so we can
- * see exactly which cases fail.
- *
- * Run: deno task cf test patterns/dev/gideon-tests/proxy-length-repro.test.tsx --verbose
- */
-import { action, assert, pattern, TESTS } from "commonfabric";
-import ProxyLengthRepro from "./proxy-length-repro.tsx";
+/** Checks direct and copied lengths of a list and its filtered view. */
 
-export default pattern(() => {
-  const subject = ProxyLengthRepro({ items: [] });
+import { test } from "@commonfabric/pattern-language/test";
 
-  const action_add_item = action(() => {
-    subject.addItem.send();
-  });
+import Subject from "./proxy-length-repro.tsx";
 
-  // =========================================================================
-  // Group 1: Initial state (empty)
-  // =========================================================================
-
-  // Direct .length on array output
-  const assert_items_length_direct = assert(
-    () => subject.items.length === 0,
-  );
-
-  // Spread workaround on array output
-  const assert_items_length_spread = assert(
-    () => [...subject.items].length === 0,
-  );
-
-  // Direct .length on COMPUTED array output
-  const assert_filtered_length_direct = assert(
-    () => subject.filteredItems.length === 0,
-  );
-
-  // Spread workaround on computed array output
-  const assert_filtered_length_spread = assert(
-    () => [...subject.filteredItems].length === 0,
-  );
-
-  // Direct .length on string output
-  const assert_label_length_direct = assert(
-    () => subject.label.length === 8, // "Total: 0" = 8 chars
-  );
-
-  // String comparison workaround
-  const assert_label_not_empty = assert(() => subject.label !== "");
-
-  // Numeric output (no .length needed — control test)
-  const assert_count_direct = assert(() => subject.itemCount === 0);
-
-  // =========================================================================
-  // Group 2: After adding one item
-  // =========================================================================
-
-  // Direct .length on array output after add
-  const assert_items_length_direct_after = assert(
-    () => subject.items.length === 1,
-  );
-
-  // Spread workaround after add
-  const assert_items_length_spread_after = assert(
-    () => [...subject.items].length === 1,
-  );
-
-  // Direct .length on COMPUTED array after add
-  const assert_filtered_length_direct_after = assert(
-    () => subject.filteredItems.length === 1,
-  );
-
-  // Spread workaround on computed array after add
-  const assert_filtered_length_spread_after = assert(
-    () => [...subject.filteredItems].length === 1,
-  );
-
-  // Direct .length on string after add
-  const assert_label_length_direct_after = assert(
-    () => subject.label.length === 8, // "Total: 1" = 8 chars
-  );
-
-  // String comparison after add
-  const assert_label_after = assert(() => subject.label === "Total: 1");
-
-  // Numeric output after add (control)
-  const assert_count_after = assert(() => subject.itemCount === 1);
-
-  return {
-    [TESTS]: [
-      // === Initial state ===
-      { assertion: assert_items_length_direct },
-      { assertion: assert_items_length_spread },
-      { assertion: assert_filtered_length_direct },
-      { assertion: assert_filtered_length_spread },
-      { assertion: assert_label_length_direct },
-      { assertion: assert_label_not_empty },
-      { assertion: assert_count_direct },
-
-      // === Add one item ===
-      { action: action_add_item },
-
-      // === After add ===
-      { assertion: assert_items_length_direct_after },
-      { assertion: assert_items_length_spread_after },
-      { assertion: assert_filtered_length_direct_after },
-      { assertion: assert_filtered_length_spread_after },
-      { assertion: assert_label_length_direct_after },
-      { assertion: assert_label_after },
-      { assertion: assert_count_after },
-    ],
-    subject,
-  };
+/** A single append changes both lists and preserves the label width. */
+export const lengths = test("measures the original list and a copy", (t) => {
+  const owner = t.owner("Ada");
+  const subject = Subject({ items: [] });
+  return [
+    owner.sees(subject.items, (rows) => rows.length === 0),
+    owner.sees(subject.filteredItems, (rows) => rows.length === 0),
+    owner.sees(subject.label, "Total: 0"),
+    owner.sees(subject.labelLength, 8),
+    owner.sees(subject.itemCount, 0),
+    owner.sees(subject.copyLength, 0),
+    owner.sees(subject.filteredLength, 0),
+    owner.sees(subject.filteredCopyLength, 0),
+    owner.sends(subject.addItem, {}),
+    owner.sees(subject.items, (rows) => rows.length === 1),
+    owner.sees(subject.filteredItems, (rows) => rows.length === 1),
+    owner.sees(subject.label, "Total: 1"),
+    owner.sees(subject.labelLength, 8),
+    owner.sees(subject.itemCount, 1),
+    owner.sees(subject.copyLength, 1),
+    owner.sees(subject.filteredLength, 1),
+    owner.sees(subject.filteredCopyLength, 1),
+  ];
 });

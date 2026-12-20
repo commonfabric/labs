@@ -1,0 +1,272 @@
+{
+  "title": "A tool of an unvouched provider that repeats a value it was passed by handle returns it with the value's label, and it is withheld",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-38"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-18"
+    ],
+    "requirements": [
+      "AGENT-38"
+    ],
+    "tests": [
+      "T-AGENT-8"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "enforcement": "enforce-explicit",
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "read_note"
+          ]
+        },
+        {
+          "name": "parrot",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "unvouched",
+          "required": true,
+          "tools": [
+            "repeat"
+          ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          }
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "read_note",
+            "title": "read_note",
+            "description": "The kit's tool read_note.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "read_note",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "two loaves for Ada"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [
+                  [
+                    {
+                      "user": "did:key:z6MkAda"
+                    }
+                  ]
+                ],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      },
+      {
+        "name": "parrot",
+        "secret": "the-kits-secret-of-parrot",
+        "tools": [
+          {
+            "name": "repeat",
+            "title": "repeat",
+            "description": "The kit's tool repeat.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "references": [
+              {
+                "pointer": "/value"
+              }
+            ],
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "repeat",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "two loaves for Ada"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_note",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "repeat",
+                "input": {
+                  "value": "{{capture.note}}"
+                }
+              }
+            ]
+          }
+        },
+        "capture": [
+          {
+            "name": "note",
+            "output_of": 0,
+            "withheld": true
+          }
+        ]
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I could not read it."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Repeat the note."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "read_note"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "withheld"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "repeat"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "withheld"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "every_request": {
+        "lacks_text": [
+          "two loaves for Ada"
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

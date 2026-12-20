@@ -1,97 +1,83 @@
 // PATTERN TIER: fixture — scaffolding that pins a bug or drives the
-// runtime. Do not copy from this file. Tiers: patterns/index.md
-/**
- * Fixture: value bindings inside a plain-array `.map()` callback.
- *
- * A plain-array callback in a pattern body runs during pattern build, so each
- * of these bindings is a pattern-body binding and lowers to its own
- * per-iteration lift. The central one is `marker`: a bare comparison bound to
- * a name and read further down as the condition of a JSX ternary.
- *
- * `textContent` in the shared vnode helpers maps a boolean to "", so every
- * probe renders a distinct string in both branches and the test can tell the
- * two apart.
- */
+// runtime. Do not copy from this file. Tiers: patterns/README.md
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Recomputes locals captured by each index and separator. */
 
 import {
-  action,
-  computed,
-  Default,
-  NAME,
+  type Default,
+  handler,
   pattern,
-  Stream,
+  type PatternState,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
-const INDICES = [0, 1, 2];
-const SEPARATORS = ["-", "+"];
+// deno-lint-ignore ban-types -- Clicks carry no data.
+type Click = {};
 
-export interface Input {
-  letters: Writable<string[] | Default<[]>>;
-  selection: Writable<string | Default<"">>;
-  visible: Writable<number | Default<0>>;
+type State = {
+  letters: Default<string[], []>;
+  selection: Default<string, "">;
+  visible: Default<number, 0>;
+};
+
+const selectC = handler<Click, State>((_, s) => {
+  s.selection = "c";
+});
+
+const renameLast = handler<Click, State>((_, s) => {
+  s.letters = ["a", "b", "z"];
+});
+
+function matches(letter: string | undefined, target: string): boolean {
+  return letter === target;
 }
 
-export interface Output {
-  [NAME]: string;
-  [UI]: VNode;
-  selectC: Stream<void>;
-  renameLast: Stream<void>;
-}
-
-export default pattern<Input, Output>(({ letters, selection, visible }) => {
-  const items = letters.get();
-  const target = selection.get();
-
-  const selectC = action(() => {
-    selection.set("c");
-  });
-  const renameLast = action(() => {
-    letters.set(["a", "b", "z"]);
-  });
-
+export default pattern((s: PatternState<State>) => {
+  const items = s.letters;
+  const target = s.selection;
   return {
-    [NAME]: "Plain-array callback locals",
+    name: "Plain-array callback locals",
+    selectC: selectC(s),
+    renameLast: renameLast(s),
     [UI]: (
       <div>
-        {INDICES.map((idx) => {
-          // A bare comparison bound to a name, read further down as the
-          // condition of a JSX ternary.
-          const marker = items?.[idx] === target;
-          // The same comparison with the ternary inside the binding.
-          const inlineOptional = items?.[idx] === target ? "match" : "miss";
-          const inlineIndexed = items[idx] === target ? "match" : "miss";
-          // The comparison behind an explicit computed().
-          const wrapped = computed(() => items[idx] === target);
-          // A unary over the comparison, bound then read as a condition.
-          const negated = !(items?.[idx] === target);
-          // A comparison against an eager read of a writable.
-          const display = idx < visible.get() ? "flex" : "none";
-          // A falsy fallback over a dynamic element access.
-          const label = items[idx] || "(none)";
+        {[0, 1, 2].map((idx) => {
+          const marker = items.at(idx) === target;
+          const inlineOptional = idx < items.length && items.at(idx) === target
+            ? "match"
+            : "miss";
+          const inlineIndexed = items.at(idx) === target ? "match" : "miss";
+          const wrapped = matches(items.at(idx), target);
+          const negated = !(items.at(idx) === target);
+          const display = idx < s.visible ? "flex" : "none";
+          const label = items.at(idx) || "(none)";
           return (
-            <div>
+            <div role="group">
+              {idx}
+              {" | "}
               <span id={`marker-${idx}`}>{marker ? "here" : "away"}</span>
+              {" | "}
               <span id={`inline-optional-${idx}`}>{inlineOptional}</span>
+              {" | "}
               <span id={`inline-indexed-${idx}`}>{inlineIndexed}</span>
+              {" | "}
               <span id={`wrapped-${idx}`}>{wrapped ? "here" : "away"}</span>
+              {" | "}
               <span id={`negated-${idx}`}>{negated ? "off" : "on"}</span>
+              {" | "}
               <span id={`display-${idx}`}>{display}</span>
+              {" | "}
               <span id={`label-${idx}`}>{label}</span>
             </div>
           );
         })}
-        {SEPARATORS.map((sep) => {
-          // An eager read of a cell inside the callback; the binding site
-          // carries it into a per-separator lift.
-          const joined = letters.get().join(sep);
-          return <span id={`joined-${sep}`}>{joined}</span>;
+        {["-", "+"].map((sep) => {
+          const joined = s.letters.join(sep);
+          return <span role="note" id={`joined-${sep}`}>{joined}</span>;
         })}
       </div>
     ),
-    selectC,
-    renameLast,
   };
 });

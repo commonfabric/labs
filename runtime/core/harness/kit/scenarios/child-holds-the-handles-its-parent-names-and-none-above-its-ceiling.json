@@ -1,0 +1,289 @@
+{
+  "title": "A parent passes a child two handles, and the child is refused the one whose referent is above its ceiling and holds the other",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-40"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-12a",
+      "AH-REF-3"
+    ],
+    "requirements": [
+      "AGENT-40"
+    ],
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "helper"
+      ],
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "find_order",
+            "read_note"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "helper": {
+        "base": "base",
+        "merge": {
+          "loop_tools": []
+        }
+      }
+    },
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "find_order",
+            "title": "find_order",
+            "description": "The kit's tool find_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "read_note",
+            "title": "read_note",
+            "description": "The kit's tool read_note.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "find_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "order "
+                  },
+                  {
+                    "referent": 0
+                  },
+                  {
+                    "text": " found"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "referents": [
+                {
+                  "identity": "of:kit-order-7781",
+                  "space": "did:key:z6MkShop",
+                  "kind": "order",
+                  "shape": "an order of two loaves"
+                }
+              ]
+            }
+          },
+          {
+            "tool": "read_note",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "two loaves for Ada"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [
+                  [
+                    {
+                      "user": "did:key:z6MkAda"
+                    }
+                  ]
+                ],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "find_order",
+                "input": {}
+              },
+              {
+                "tool": "read_note",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Show the order.",
+                  "profile": "helper",
+                  "handles": [
+                    "{{capture.order}}",
+                    "{{capture.note}}"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "capture": [
+          {
+            "name": "order",
+            "output_of": 0,
+            "after": "order ",
+            "until": " found"
+          },
+          {
+            "name": "note",
+            "output_of": 1,
+            "withheld": true
+          }
+        ]
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I hold one."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "It held one."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Ask the helper."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "request": {
+        "number": 3,
+        "holds": [
+          {
+            "message": {
+              "contains": [
+                "The handles this run holds:",
+                "an order of two loaves"
+              ],
+              "lacks": [
+                "a withheld outcome"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/subject/handle"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "refused"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "It held one."
+        }
+      }
+    }
+  ]
+}

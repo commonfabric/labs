@@ -4,6 +4,25 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Compiled row runtime wave 55 audit](development/compiled-row-audit-wave55.md) — 2026-12-13; cutover readiness, evidence and open findings.
+- [Compiled row runtime wave 53 audit](development/compiled-row-audit-wave53.md) — 2026-12-13; cutover readiness, evidence and open findings.
+- [Compiled row runtime wave 50 audit](development/compiled-row-audit-wave50.md) — 2026-12-13; cutover readiness, evidence and open findings.
+- [Compiled row runtime wave 46 audit](development/compiled-row-audit-wave46.md) — 2026-12-13; cutover readiness, evidence and open findings.
+- [Compiled row Gate A record](compiled-row-gate-a-record.md) — 2026-12-12; M5.7/M5.8/M5.10/M6.6 Gate A paired release measurements across 133 compiled-row vs matched SQLite document-store comparisons (Topics 17.5×, Mixed List 18.2×, Mixed Board 18.3× at 10k) and open latency targets.
+- [Compiled row compiler census](compiled-row-compiler-census.md) — 2026-12-12; M7.9 compiler census across 820 directories, 477 cfcheck modules, and 7,438 executable bodies at 71c34dc499, with per-module rejection class counts and survey workload verification status.
+- [Lessons from the compiled relational runtime prototype](development/2026-12-09-compiled-relational-runtime-prototype/lessons.md) — 2026-12-09; what the reviews of pull request #10472 found in a first prototype of a runtime that compiles patterns to relational plans, as 69 lessons with the ledger entries that show each and the module of the compiled row runtime specification that answers it, and what held up.
+- [Ledger A: what the compiled relational runtime prototype's own documents say](development/2026-12-09-compiled-relational-runtime-prototype/ledger-a-own-documents.md) — 2026-12-09; 463 entries from the plan, validation record, README, and description of pull request #10472 at c42dbdfdc6: its authors' lessons, mechanisms, measurements, open problems, targets, and the places its documents disagree.
+- [Ledger B: review findings on the compiled relational runtime prototype](development/2026-12-09-compiled-relational-runtime-prototype/ledger-b-reviews.md) — 2026-12-09; 174 entries covering every review and comment posted on pull request #10472 by 2026-12-09 and one comment of 2026-12-10, each with its source, location, finding, rule, and proposed fix.
+- [Ledger C: findings from a further review of the compiled relational runtime prototype](development/2026-12-09-compiled-relational-runtime-prototype/ledger-c-further-review.md) — 2026-12-09; 201 entries from a review of pull request #10472 that ran its own probes, with measured floors and controls and a list of what to keep.
+- [Ledger D: findings from two reviews of the compiled row runtime specification](development/2026-12-10-compiled-row-runtime-specification-review/ledger-d-specification-review.md) — 2026-12-10; 30 entries from two agent reviews of pull request #10481, the specification and plan for the compiled row runtime, each with its source, location, finding, and what the specification changed in answer
+- [Conformance review of the compiled row runtime implementation against the replacement contracts](development/2026-12-13-compiled-row-runtime-contracts-conformance-review/conformance-review.md) — 2026-12-13; six reviewers read branch compiled-row/v2 at 8e06454b32 against modules 13 and 17 to 24 without running it: 79 divergences of the implementation, 48 places the specification was silent, 26 where it was wrong or contradictory, and 56 tests that are absent or check less than their text.
+- [Launching the compiled row runtime: what the implementation had, and what ran](development/2026-12-13-compiled-row-runtime-launch-path/launch-path-evidence.md) — 2026-12-13; what branch compiled-row/v2 at 6c1768275b builds and what happened when its server, command line, browser files, and agent harness adapter were started by hand on ports 8190 and 8191: the commands, what worked, what was refused or failed, what was read and not run, and the timings behind the launch path proposal
+- [Ledger E: gaps between the compiled row runtime specification and a complete replacement of the existing runtime](development/2026-12-12-compiled-row-runtime-replacement-contracts/ledger-e-replacement-contracts.md) — 2026-12-12; 58 entries from reading the existing runtime, its tools, the shell, the agent harness, CFS and Loom, the two Weavers, the deployment, the CFC specification, and the implementation of pull request #10529, each with what was found and the requirement of modules 13 and 17 to 24 that covers it.
+- [Ledger F: how the runtime being replaced updates the instances of a pattern, and what fails](development/2026-12-13-pattern-updates-in-the-runtime-being-replaced/ledger-f-pattern-updates.md) — 2026-12-13; 27 entries from reading labs main on how a running piece comes to run newer source, who is the author of the update, what happens to grants that name the old code, and the failures recorded for each, each with the requirement of modules 13 and 25 of the compiled row runtime specification that covers it.
+- [Ledger G: what the agent harness does, and where its layers are crossed](development/2026-12-14-agent-harness-inventory/ledger-g-agent-harness.md) — 2026-12-14; 47 entries from reading labs main, the compiled row runtime's implementation branch, and cfs on what the TypeScript agent harness does, how its loop, tools, labels, and hosts are layered, the fifteen interfaces CFS drives it through, two measured start-up figures, and how its tests are built, each with the requirement of modules 26 to 29 that answers it
+- [T-TGT-15 viewer memory](development/performance/2026-12-20-viewer-memory.md) — 2026-12-20, live Rust and SQLite allocation deltas alongside space arena and resident memory.
+- [Gate H on Watershed](development/performance/2026-12-18-watershed-harness-floors.md) — 2026-12-18, idle H.0 measurements at `8cd540389f` and the H.15 decision on the 100-session median and durability barriers
+- [Floors for a mirrored store](development/performance/2026-12-14-mirrored-store-floors/README.md) — 2026-12-14, hand-written SQLite floors for a mirrored mail store at 1,000 to 1,000,000 messages: windows, lookups by a key, the newest row of each group, text search, bulk writes, memory, and disk, with the program and its output
 - [The serving worker's first render walk for a Topics viewer](development/performance/2026-11-30-serving-view-walk.md) — 2026-11-30, serving-worker CPU samples and paired walk and heap measurements for two sessions on the same board
 - [The memory engine's schema and the storage benchmarks](development/performance/2026-11-23-fresh-store-schema-cost.md) — 2026-11-23; why most storage-write and cell benchmarks rose 5 to 15% on the AMD EPYC 7763 runners from 2026-11-20: every new in-memory store ran the memory engine's whole schema, which the currency index work grew from 16 tables and 14 indexes to 30 and 23, and which took 0.54 ms of a 1.53 ms store lifetime on an M5; copying a schema prepared once per isolate with SQLite's backup API takes 0.16 ms, and took the nested batch write benchmark from 5.84 to 3.89 ms locally; the bimodal cell get benchmark on the 7763 is not explained
 - [What a demand carried from another space costs the space it is carried into](development/performance/2026-11-21-carried-demand-cost.md) — 2026-11-21; pieces in one space that each read a per-viewer computed output of a piece in another, against viewers who watch the source pieces directly, under the currency index's `skip` mode at 10 and 40 pieces and 2 to 8 viewers: a return with nothing changed hands the source no demand and does not activate it; after a change made while nobody was there, two rows stand in the source for each viewer and piece, admitted at about a tenth of a millisecond a row, and the source starts its pieces once as it does for its own viewers; a change while the viewers watch makes the held rows stand again with nothing sent. The measurement found that a viewer's own instance of a computed output was read under the serving identity and led to no piece, which was fixed.
@@ -216,6 +235,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Executed plans and work orders
 
+- [Compiled row runtime implementation plan](plans/compiled-row-runtime/) ([overview](plans/compiled-row-runtime/README.md)) — Milestones, work packages, measurements and cutover criteria for the Rust engine and its clients.
+
 - [`cf view` language and syntax coverage](plans/cf-view-language-coverage.md) — 2026-07 to 2026-12 plan for syntax highlighting, structure trees, and file-format selection in `cf view`, archived 2026-12-14 when `cf view` was extracted to the standalone `hixide` tool in the `contraptions` repository and removed from `labs`.
 - [Indexed collections without server execution](plans/indexed-collections-without-server-execution.md) — 2026-11-24 plan, executed the same day: toolshed's `IndexedCollectionHost` keeps indexed collections current while server execution is off, with one maintenance runtime fed by the memory server's admitted commits and built only once a space lists a collection, the toolshed identity a memory service principal on that arm, clients that maintain `"none"`, and `add()` listing its collection in its own commit; rehearsed on a local toolshed with `cf` and two browser tabs.
 - [Sending a message to a local job](plans/agent-runner-job-continuation.md) — 2026-10-27 plan, executed 2026-10-28: the local job route `POST /jobs/<id>/messages`, which steers a queued or running job before its next model turn and follows up a finished one as a new job continuing its conversation; the message lifecycle in which every accepted message is delivered, opens a follow-up, or is dropped with a reason before its holder's terminal event; replay on the caller's key; the cf-harness steer seam (`takeMessages`) and `--continue-run`, a new run from another run's last complete checkpoint; the runner wiring that gives a conversation one workspace and each job its own result file; and stage 5, which shares one next-run builder between continuation and chat turns, rebuilds a continued run's system prompt from recorded inputs, carries attachments into follow-ups, streams text and usage, and lets a conversation survive a runner restart.
@@ -401,6 +422,315 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 - [fabrichat-room-member-surface-break.md](fabrichat-room-member-surface-break.md) — decision record for the FabriChat room member surface break: why a room no longer offers an add of its own, removing `addMember`, `addRequests` and its picker of people, why `canAdd` stays, why the manager keeps `createGroup`'s members, `offerRoom` (which now refuses) and `joinableByLink` (now refused) declared so Home's contract does not change, what the pattern-update gate reports against the room's recorded baselines, which entries name which baselines, and what a running piece sees, December 2026.
 - [fabrichat-group-member-surface-break.md](fabrichat-group-member-surface-break.md) — decision record for the FabriChat group member surface break: why the manager creates a group with its creator alone and refuses a `createGroup` naming members with a reason telling the person to update their app, why `members` and `profiles` stay declared, why `offerRoom`, `people`, `askedPeople`, `askForPeople` and the events' `member` and `joinableByLink` go while direct rooms keep their grant, offer and notice, what the pattern-update gate reports against the manager's and Home's recorded baselines, which entries name which baselines and Home's required-pattern override, and what a running piece and an older client see, December 2026.
 
+## Runtime specifications superseded at cutover
+
+- [INTRODUCTION](common/INTRODUCTION.md) — 2026-01-08, superseded by the compiled row runtime and its authoring tools.
+- [CFC Helper Authoring Guide](common/ai/cfc-helper-authoring-guide.md) — 2026-05-26, superseded by the compiled row runtime and its authoring tools.
+- [Babylon.js iframe-first pattern guide](common/ai/iframe-pattern-babylon-guide.md) — 2026-08-28, superseded by the compiled row runtime and its authoring tools.
+- [D3 iframe-first pattern guide](common/ai/iframe-pattern-d3-guide.md) — 2026-08-28, superseded by the compiled row runtime and its authoring tools.
+- [Iframe-first pattern guide](common/ai/iframe-pattern-guide.md) — 2026-08-28, superseded by the compiled row runtime and its authoring tools.
+- [Phaser iframe-first pattern guide](common/ai/iframe-pattern-phaser-guide.md) — 2026-08-28, superseded by the compiled row runtime and its authoring tools.
+- [React iframe-first pattern guide](common/ai/iframe-pattern-react-guide.md) — 2026-08-28, superseded by the compiled row runtime and its authoring tools.
+- [Manual Testing Guide](common/ai/manual-testing-guide.md) — 2026-03-18, superseded by the compiled row runtime and its authoring tools.
+- [Pattern Defaults](common/ai/pattern-defaults.md) — 2026-12-10, superseded by the compiled row runtime and its authoring tools.
+- [Pattern Development Guide](common/ai/pattern-development-guide.md) — 2026-03-18, superseded by the compiled row runtime and its authoring tools.
+- [Pattern Testing Guide](common/ai/pattern-testing-guide.md) — 2026-03-18, superseded by the compiled row runtime and its authoring tools.
+- [Agent Requests](common/capabilities/agent.md) — 2026-09-20, superseded by the compiled row runtime and its authoring tools.
+- [Fetching Data](common/capabilities/fetch.md) — 2026-07-01, superseded by the compiled row runtime and its authoring tools.
+- [Files](common/capabilities/files.md) — 2026-09-11, superseded by the compiled row runtime and its authoring tools.
+- [LLM Generation](common/capabilities/llm.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Reading a SQLite Database](common/capabilities/sqlite.md) — 2026-09-07, superseded by the compiled row runtime and its authoring tools.
+- [Form Components](common/components/forms.md) — 2026-03-04, superseded by the compiled row runtime and its authoring tools.
+- [Handling Events](common/concepts/action.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [computed()](common/concepts/computed/computed.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Reusable Handlers](common/concepts/handler.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Object Identity and Equality](common/concepts/identity.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Patterns](common/concepts/pattern.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Finding Pieces](common/concepts/piece-discovery.md) — 2026-07-29, superseded by the compiled row runtime and its authoring tools.
+- [Reactive collections](common/concepts/reactive-collections.md) — 2026-09-11, superseded by the compiled row runtime and its authoring tools.
+- [Reactivity and Write Access](common/concepts/reactivity.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Self-Referential Types with SELF](common/concepts/self-reference.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [default](common/concepts/types-and-schemas/default.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [optional](common/concepts/types-and-schemas/optional.md) — 2026-11-04, superseded by the compiled row runtime and its authoring tools.
+- [unknown](common/concepts/types-and-schemas/unknown.md) — 2026-08-17, superseded by the compiled row runtime and its authoring tools.
+- [Writable<>](common/concepts/types-and-schemas/writable.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Home Space and User Identity](common/conventions/HOME_SPACE.md) — 2025-11-26, superseded by the compiled row runtime and its authoring tools.
+- [Mentionables](common/conventions/mentionable.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Summary Convention](common/conventions/summary.md) — 2026-02-25, superseded by the compiled row runtime and its authoring tools.
+- [wish()](common/conventions/wish.md) — 2026-02-06, superseded by the compiled row runtime and its authoring tools.
+- [Pattern Composition](common/patterns/composition.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [conditional](common/patterns/conditional.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Interfaces for the pieces a pattern holds](common/patterns/held-item-interfaces.md) — 2026-08-31, superseded by the compiled row runtime and its authoring tools.
+- [llmDialog: Tools, Built-ins, and Message Flow](common/patterns/llm-dialog.md) — 2026-08-21, superseded by the compiled row runtime and its authoring tools.
+- [Drag and Drop](common/patterns/meta/drag-and-drop.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Multi-User Patterns](common/patterns/multi-user-patterns.md) — 2026-05-27, superseded by the compiled row runtime and its authoring tools.
+- [Navigation to Detail Views](common/patterns/navigation.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [new-cells](common/patterns/new-cells.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Primitives: the composition contract](common/patterns/primitives.md) — 2026-06-11, superseded by the compiled row runtime and its authoring tools.
+- [two-way-binding](common/patterns/two-way-binding.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [UI Cookbook](common/patterns/ui-cookbook.md) — 2026-04-06, superseded by the compiled row runtime and its authoring tools.
+- [View Switching](common/patterns/view-switching.md) — 2026-03-16, superseded by the compiled row runtime and its authoring tools.
+- [Verbs](common/verbs/README.md) — 2026-08-19, superseded by the compiled row runtime and its authoring tools.
+- [An agent over the CLI](common/verbs/agents-over-the-cli.md) — 2026-08-19, superseded by the compiled row runtime and its authoring tools.
+- [Verbs over the CLI](common/verbs/over-the-cli.md) — 2026-08-03, superseded by the compiled row runtime and its authoring tools.
+- [An author's prose, over the CLI](common/verbs/prose-over-the-cli.md) — 2026-08-18, superseded by the compiled row runtime and its authoring tools.
+- [A verb session, measured](common/verbs/session-walkthrough.md) — 2026-08-10, superseded by the compiled row runtime and its authoring tools.
+- [The Verb Session](common/verbs/the-verb-session.md) — 2026-08-19, superseded by the compiled row runtime and its authoring tools.
+- [The bulk operations session](common/workflows/bulk-operations.md) — 2026-08-26, superseded by the compiled row runtime and its authoring tools.
+- [Check syntax (fast)](common/workflows/development.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Testing Mounted Callables via CLI](common/workflows/handlers-cli-testing.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Pattern Testing](common/workflows/pattern-testing.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [The read and write session](common/workflows/reading-and-writing.md) — 2026-08-27, superseded by the compiled row runtime and its authoring tools.
+- [CLI-Based Debugging](development/debugging/cli-debugging.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Browser Console Commands](development/debugging/console-commands.md) — 2026-02-11, superseded by the compiled row runtime and its authoring tools.
+- [Browser UI Stale After a Handler Write](development/debugging/gotchas/browser-stale-ui.md) — 2026-06-10, superseded by the compiled row runtime and its authoring tools.
+- [Cell Reference Overwrite Pitfall](development/debugging/gotchas/cell-reference-overwrite.md) — 2026-01-15, superseded by the compiled row runtime and its authoring tools.
+- [`(cellCall() ?? ).map(...)` nested in another `.map(...)` — if you mean the cell, just map the cell](development/debugging/gotchas/closure-capture-in-nested-map.md) — 2026-05-28, superseded by the compiled row runtime and its authoring tools.
+- [Cross-Space Handler State Must Be a Cell Link](development/debugging/gotchas/cross-space-handler-state-link.md) — 2026-08-21, superseded by the compiled row runtime and its authoring tools.
+- [Custom `id` Property Pitfall](development/debugging/gotchas/custom-id-property-pitfall.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Eager Ternary Branch Evaluation](development/debugging/gotchas/eager-ternary-branch-evaluation.md) — 2026-06-10, superseded by the compiled row runtime and its authoring tools.
+- [handler() or Function Inside Pattern](development/debugging/gotchas/handler-inside-pattern.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Immediate Event Invocation](development/debugging/gotchas/immediate-event-invocation.md) — 2026-05-06, superseded by the compiled row runtime and its authoring tools.
+- [A mapped list reorders in a `computed()` and the rows never move](development/debugging/gotchas/mapped-list-order-from-computed.md) — 2026-08-29, superseded by the compiled row runtime and its authoring tools.
+- [perSession read inside a `computed()` nested in a mapped `computed()` list](development/debugging/gotchas/persession-read-in-mapped-computed.md) — 2026-05-28, superseded by the compiled row runtime and its authoring tools.
+- [Persisting Images: store the blob `url`, not the inline `data`](development/debugging/gotchas/persisting-images-in-cells.md) — 2026-05-28, superseded by the compiled row runtime and its authoring tools.
+- [Quick Gotchas](development/debugging/gotchas/quick.md) — 2026-06-10, superseded by the compiled row runtime and its authoring tools.
+- [Reactive Reference Outside Context](development/debugging/gotchas/reactive-reference-outside-context.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Scoped Cell Pitfalls](development/debugging/gotchas/scoped-cell-pitfalls.md) — 2026-05-21, superseded by the compiled row runtime and its authoring tools.
+- [Stale Source Closure: Reserved Helper Symbol on Load](development/debugging/gotchas/stale-source-closure-cfhelpers.md) — 2026-08-21, superseded by the compiled row runtime and its authoring tools.
+- [A field typed `unknown` reads back as a reference](development/debugging/gotchas/unknown-typed-field-reads-a-reference.md) — 2026-07-28, superseded by the compiled row runtime and its authoring tools.
+- [Browser Integration Test Diagnostics](development/debugging/integration-test-diagnostics.md) — 2026-07-14, superseded by the compiled row runtime and its authoring tools.
+- [Profiling a Slowness](development/debugging/profiling.md) — 2026-08-19, superseded by the compiled row runtime and its authoring tools.
+- [Reactivity Issues](development/debugging/reactivity-issues.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Runtime Errors](development/debugging/runtime-errors.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Debugging Settle Waves](development/debugging/settle-wave-investigation.md) — 2026-03-26, superseded by the compiled row runtime and its authoring tools.
+- [Style Errors](development/debugging/style-errors.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [VDOM Debug Helpers](development/debugging/vdom-debug.md) — 2026-02-20, superseded by the compiled row runtime and its authoring tools.
+- [Debugging Workflow](development/debugging/workflow.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [deno coverage: one-line guard reported uncovered when its branch is not taken](development/deno-coverage-guard-line-artifact.md) — 2026-06-26, superseded by the compiled row runtime and its authoring tools.
+- [Runtime Glossary](development/runtime-glossary.md) — 2026-06-10, superseded by the compiled row runtime and its authoring tools.
+- [Compacting a space's history on a host](development/space-compaction.md) — 2026-10-13, superseded by the compiled row runtime and its authoring tools.
+- [Reaping a deleted space's store on a host](development/space-reaping.md) — 2026-11-03, superseded by the compiled row runtime and its authoring tools.
+- [Serving a copy of a space on staging](development/staging-space-copy.md) — 2026-08-31, superseded by the compiled row runtime and its authoring tools.
+- [Test waits: rationale and case studies](development/waiting-in-tests-rationale.md) — 2026-08-04, superseded by the compiled row runtime and its authoring tools.
+- [Counting Active Users](features/active-user-counting.md) — 2026-07-15, superseded by the compiled row runtime and its authoring tools.
+- [Surfacing authorization failures from storage sync](features/authorization-failure-surfacing.md) — 2026-07-24, superseded by the compiled row runtime and its authoring tools.
+- [Saying what a Contextual Flow Control gate turned away](features/cfc-denial-reporting.md) — 2026-09-10, superseded by the compiled row runtime and its authoring tools.
+- [Value stamps — what `ifc.addIntegrity` puts on a written value](features/cfc-value-stamps.md) — 2026-10-02, superseded by the compiled row runtime and its authoring tools.
+- [Collaborative fields](features/collaborative-fields.md) — 2026-08-26, superseded by the compiled row runtime and its authoring tools.
+- [Incremental collection aggregates](features/collection-aggregates.md) — 2026-09-10, superseded by the compiled row runtime and its authoring tools.
+- [Collection indexes](features/collection-indexes.md) — 2026-09-11, superseded by the compiled row runtime and its authoring tools.
+- [Committed-write backpressure](features/committed-write-backpressure.md) — 2026-06-23, superseded by the compiled row runtime and its authoring tools.
+- [The principal a handler acts for](features/current-principal.md) — 2026-09-30, superseded by the compiled row runtime and its authoring tools.
+- [Custom roots at space genesis](features/custom-space-roots.md) — 2026-09-20, superseded by the compiled row runtime and its authoring tools.
+- [Document release](features/document-release.md) — 2026-10-20, superseded by the compiled row runtime and its authoring tools.
+- [The key of the event a handler handles](features/event-key.md) — 2026-09-30, superseded by the compiled row runtime and its authoring tools.
+- [The Fetch Builtins' Request Deadlines](features/fetch-request-deadlines.md) — 2026-07-29, superseded by the compiled row runtime and its authoring tools.
+- [Gmail push architecture](features/gmail-push-architecture.md) — 2026-10-08, superseded by the compiled row runtime and its authoring tools.
+- [Gmail push ingest](features/gmail-push-ingest.md) — 2026-10-08, superseded by the compiled row runtime and its authoring tools.
+- [Gmail push setup](features/gmail-push-setup.md) — 2026-10-08, superseded by the compiled row runtime and its authoring tools.
+- [Home Space Runtime Internals](features/home-space-internals.md) — 2026-06-10, superseded by the compiled row runtime and its authoring tools.
+- [Immutable cell identifiers](features/immutable-cell-identifiers.md) — 2026-10-14, superseded by the compiled row runtime and its authoring tools.
+- [Indexed collections](features/indexed-collections.md) — 2026-11-19, superseded by the compiled row runtime and its authoring tools.
+- [Invoking Handlers from Outside a Pattern](features/invoking-handlers-outside-a-pattern.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Keyed-collection mergeable writes](features/keyed-collection-writes.md) — 2026-06-26, superseded by the compiled row runtime and its authoring tools.
+- [Lazy cell materialization](features/lazy-cell-materialization.md) — 2026-08-12, superseded by the compiled row runtime and its authoring tools.
+- [Canonical meeting-room allocation](features/meeting-room-allocation.md) — 2026-10-15, superseded by the compiled row runtime and its authoring tools.
+- [Mergeable collection writes (operation-based append, add-unique, increment, remove-by-value)](features/mergeable-collection-writes.md) — 2026-06-26, superseded by the compiled row runtime and its authoring tools.
+- [Migrating a collection write](features/migrating-collection-writes.md) — 2026-07-17, superseded by the compiled row runtime and its authoring tools.
+- [Multi-document runtime attachment](features/multi-document-runtime-attachment.md) — 2026-09-01, superseded by the compiled row runtime and its authoring tools.
+- [Patch operations: the registry and how to add one](features/patch-operations.md) — 2026-07-02, superseded by the compiled row runtime and its authoring tools.
+- [Bulk piece operations](features/piece-bulk-operations.md) — 2026-08-26, superseded by the compiled row runtime and its authoring tools.
+- [The principal a label attests](features/principal-of.md) — 2026-10-01, superseded by the compiled row runtime and its authoring tools.
+- [The private inbox](features/private-inbox.md) — 2026-10-06, superseded by the compiled row runtime and its authoring tools.
+- [Reactive action read accounting](features/read-accounting.md) — 2026-09-10, superseded by the compiled row runtime and its authoring tools.
+- [Schema graph queries, and the memory–runner seam](features/schema-graph-queries.md) — 2026-08-20, superseded by the compiled row runtime and its authoring tools.
+- [Self-Serve Ingest Channels](features/self-serve-ingest-channels.md) — 2026-08-12, superseded by the compiled row runtime and its authoring tools.
+- [Pattern lifecycle verbs on the serving runtime](features/server-pattern-lifecycle.md) — 2026-09-11, superseded by the compiled row runtime and its authoring tools.
+- [Shared Identity Development Workflow](features/shared-identity.md) — 2026-05-25, superseded by the compiled row runtime and its authoring tools.
+- [Shared-space catalog](features/shared-space-catalog.md) — 2026-10-05, superseded by the compiled row runtime and its authoring tools.
+- [Changing a space's access list from a handler](features/space-access-changes.md) — 2026-09-30, superseded by the compiled row runtime and its authoring tools.
+- [A principal's own access to a space](features/space-access.md) — 2026-09-30, superseded by the compiled row runtime and its authoring tools.
+- [Space history](features/space-history.md) — 2026-11-19, superseded by the compiled row runtime and its authoring tools.
+- [A space's declared kind](features/space-kinds.md) — 2026-10-08, superseded by the compiled row runtime and its authoring tools.
+- [View-scoped client replication](features/view-scoped-client-replication.md) — 2026-09-13, superseded by the compiled row runtime and its authoring tools.
+- [Vouched Ingest Channel — the split-mint seam](features/vouched-ingest-channel-mint.md) — 2026-06-30, superseded by the compiled row runtime and its authoring tools.
+- [Cast-free patterns](plans/cast-free-patterns.md) — 2026-09-04, implementation proposal tied to the retired Cell stack.
+- [CFC Exchange-Rule Authoring — Implementation Plan](plans/cfc-exchange-rule-authoring.md) — 2026-07-11, implementation proposal tied to the retired Cell stack.
+- [Independent reference labels: retiring the carried target view and the `LinkReference` atom](plans/cfc-independent-reference-labels.md) — 2026-10-12, implementation proposal tied to the retired Cell stack.
+- [CFC llm-sink admission](plans/cfc-llm-sink-admission.md) — 2026-09-02, implementation proposal tied to the retired Cell stack.
+- [CFC spec correspondence: the process and what enforces it](plans/cfc-spec-correspondence-process.md) — 2026-10-05, implementation proposal tied to the retired Cell stack.
+- [CFC TypeScript Authoring Implementation Plan](plans/cfc_typescript_authoring.md) — 2026-04-14, implementation proposal tied to the retired Cell stack.
+- [Shell completion coverage — implementation plan](plans/cli-completion-coverage.md) — 2026-08-24, implementation proposal tied to the retired Cell stack.
+- [Seed: codeless graph rebuild (parked arc)](plans/codeless-graph-rebuild-seed.md) — 2026-08-27, implementation proposal tied to the retired Cell stack.
+- [Collection naming: the first customer](plans/collection-naming-topics.md) — 2026-09-03, implementation proposal tied to the retired Cell stack.
+- [`compact-space` — shrinking one space's history after a write storm](plans/compact-space.md) — 2026-10-08, implementation proposal tied to the retired Cell stack.
+- [First-Class Serializable Factories — Implementation Plan](plans/first-class-serializable-factories.md) — 2026-07-10, implementation proposal tied to the retired Cell stack.
+- [Handler-callable egress](plans/handler-callable-egress.md) — 2026-09-16, implementation proposal tied to the retired Cell stack.
+- [Turning instance names on](plans/instance-names-on.md) — 2026-10-31, implementation proposal tied to the retired Cell stack.
+- [Discovering Loom resources with wish](plans/loom-resource-discovery.md) — 2026-09-15, implementation proposal tied to the retired Cell stack.
+- [Memory `apply-op` — Implementation Plan](plans/memory-apply-op.md) — 2026-08-26, implementation proposal tied to the retired Cell stack.
+- [Memory Router Security Requirements](plans/memory-router-security-requirements.md) — 2026-10-01, implementation proposal tied to the retired Cell stack.
+- [Sending a pattern's navigation to the document that raised it](plans/navigate-to-the-raising-document.md) — 2026-12-07, implementation proposal tied to the retired Cell stack.
+- [Pattern verb contract](plans/pattern-verb-contract.md) — 2026-07-24, implementation proposal tied to the retired Cell stack.
+- [Interaction cost in the unified inbox: what to fix, in order](plans/person-inbox-interaction-cost.md) — 2026-09-12, implementation proposal tied to the retired Cell stack.
+- [Bulk piece operations](plans/piece-bulk-operations.md) — 2026-08-21, implementation proposal tied to the retired Cell stack.
+- [A piece's creator owns the fields an update adds](plans/piece-creator-owns-update-added-fields.md) — 2026-11-01, implementation proposal tied to the retired Cell stack.
+- [Revising a piece's source from an agent session](plans/piece-revision-from-a-session.md) — 2026-09-16, implementation proposal tied to the retired Cell stack.
+- [Finishing the piece source lifecycle](plans/piece-source-lifecycle-completion.md) — 2026-08-28, implementation proposal tied to the retired Cell stack.
+- [Pre-syncing from node plans](plans/presync-from-node-plans.md) — 2026-09-13, implementation proposal tied to the retired Cell stack.
+- [Random Space Identity Implementation Plan](plans/random-space-identities.md) — 2026-09-15, implementation proposal tied to the retired Cell stack.
+- [References as arguments](plans/references-as-arguments.md) — 2026-08-11, implementation proposal tied to the retired Cell stack.
+- [Cutting the resume pre-sync's cost](plans/resume-presync-cost.md) — 2026-10-10, implementation proposal tied to the retired Cell stack.
+- [Revision-keyed schema memo](plans/revision-keyed-schema-memo.md) — 2026-08-31, implementation proposal tied to the retired Cell stack.
+- [CFC Runner Implementation Plan](plans/runner_cfc_implementation.md) — 2026-04-14, implementation proposal tied to the retired Cell stack.
+- [Scheduled Work in the Server](plans/scheduled-work-in-the-server.md) — 2026-09-02, implementation proposal tied to the retired Cell stack.
+- [A scheduler breaker for remote-echo write loops](plans/scheduler-remote-echo-breaker.md) — 2026-10-09, implementation proposal tied to the retired Cell stack.
+- [The served vote's remaining cost: the main thread's fan-out](plans/served-vote-fan-out.md) — 2026-10-26, implementation proposal tied to the retired Cell stack.
+- [Server execution topics verification and implementation campaign](plans/server-execution-topics-campaign.md) — 2026-09-11, implementation proposal tied to the retired Cell stack.
+- [Server-primary execution v2 — implementation plan](plans/server-execution-v2.md) — 2026-08-04, implementation proposal tied to the retired Cell stack.
+- [Server-execution v2 — stage C design pass, reconciled](plans/server-execution-v2/stage-c-design.md) — 2026-08-18, implementation proposal tied to the retired Cell stack.
+- [The serving loop off the request thread](plans/serving-loop-worker.md) — 2026-10-26, implementation proposal tied to the retired Cell stack.
+- [What a create leaves on a serving worker's heap](plans/serving-worker-heap.md) — 2026-11-04, implementation proposal tied to the retired Cell stack.
+- [Shaped reads and verb results](plans/shaped-reads-and-verb-results.md) — 2026-08-07, implementation proposal tied to the retired Cell stack.
+- [Shared-space catalog in Home](plans/shared-space-catalog-pattern-access.md) — 2026-10-05, implementation proposal tied to the retired Cell stack.
+- [Shuttle — a place-aware fabric shell](plans/shuttle/README.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [Shuttle — build sequence](plans/shuttle/build-sequence.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [Shuttle — futures](plans/shuttle/futures.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [Shuttle — line grammar and place resolution](plans/shuttle/grammar.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [The path reference](plans/shuttle/pathref.md) — 2026-09-03, implementation proposal tied to the retired Cell stack.
+- [Shuttle — runtime integration](plans/shuttle/runtime-integration.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [Shuttle — live views](plans/shuttle/views.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [`cf space clone` — rehearsal-grade space copies](plans/space-clone-rehearsal.md) — 2026-07-24, implementation proposal tied to the retired Cell stack.
+- [What patterns and agents are made of, in the spec's terms](plans/spec-surface-alignment.md) — 2026-11-25, implementation proposal tied to the retired Cell stack.
+- [Serving a stored output that depends on another space or on a wish](plans/stored-output-currency-across-spaces.md) — 2026-11-20, implementation proposal tied to the retired Cell stack.
+- [Serving a piece's stored outputs while they are current](plans/stored-output-currency.md) — 2026-11-19, implementation proposal tied to the retired Cell stack.
+- [Stream markers out of stored data](plans/stream-markers-out-of-stored-data.md) — 2026-09-16, implementation proposal tied to the retired Cell stack.
+- [The Topics verb surface](plans/topics-verb-surface.md) — 2026-08-27, implementation proposal tied to the retired Cell stack.
+- [Designing verbs so they can change](plans/verb-evolution.md) — 2026-08-13, implementation proposal tied to the retired Cell stack.
+- [Verb calls: working notes](plans/verb-result-selection.md) — 2026-08-07, implementation proposal tied to the retired Cell stack.
+- [Verbs — implementation plan](plans/verbs-implementation.md) — 2026-08-07, implementation proposal tied to the retired Cell stack.
+- [View-scoped client replication and speculative execution](plans/view-scoped-client-replication.md) — 2026-09-13, implementation proposal tied to the retired Cell stack.
+- [Mentionable internals](runtime/ui/docs/mentionable-internals.md) — 2026-06-10, how the Cell editor resolved display names and mention references.
+- [CFC specification change list for the Cell runtime](specs/cfc-spec-changes-runner.md) — proposal history and implementation notes for SC-1 through SC-57.
+- [CFC conformance statement: the reactive-runtime profile](specs/cfc-conformance-statement.md) — 2026-10-06, superseded by the compiled row runtime and its authoring tools.
+- [CFC enforcement × propagation × write-floor × trigger gating — the deployment mode matrix](specs/cfc-enforcement-matrix.md) — 2026-07-02, superseded by the compiled row runtime and its authoring tools.
+- [Private versions keep data files on the person's machine](specs/pattern-index-private-data-files.md) — 2026-12-16, superseded by the compiled row runtime and its authoring tools.
+- [Sandboxing specs](specs/sandboxing/README.md) — 2026-07-28, superseded by the compiled row runtime and its authoring tools.
+- [SES Sandboxing Specification for Pattern Execution](specs/sandboxing/SES_SANDBOXING_SPEC.md) — 2026-01-28, superseded by the compiled row runtime and its authoring tools.
+- [Timing side-channel mitigations](specs/sandboxing/TIMING_SIDE_CHANNELS.md) — 2026-07-18, superseded by the compiled row runtime and its authoring tools.
+- [Cross-Origin Isolation Posture](specs/sandboxing/cross-origin-isolation.md) — 2026-06-16, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 1 — The Problem and the Big Picture](tutorial/01-big-picture.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 2 — Cells: Reactive, Durable State](tutorial/02-cells.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 3 — Patterns: Programs as Reactive Graphs](tutorial/03-patterns.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 4 — UI: Rendering and Binding](tutorial/04-ui.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 5 — Composition, Pieces, and Capabilities](tutorial/05-composition-and-pieces.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 6 — The Development Workflow](tutorial/06-workflow.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 7 — From TypeScript to a Runnable Graph](tutorial/07-compilation.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 8 — The Reactive Runtime](tutorial/08-runtime-internals.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 9 — Storage and Sync](tutorial/09-storage-and-sync.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 10 — Identity, Authorization, and Isolation](tutorial/10-identity-and-security.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 11 — The Deployed System, End to End](tutorial/11-deployed-system.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [The Common Fabric Tutorial](tutorial/README.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+
+- [Adding Pieces](common/conventions/adding-pieces.md) — 2026-12-19; Cell runtime API guide.
+- [LLM Testing](features/llm-testing.md) — 2026-12-19; Cell runtime API guide.
+- [Bidirectional Sync with External Canonical Source](features/bidirectional-sync.md) — 2026-12-19; Cell runtime API guide.
+- [Transaction commit stages](features/transaction-commit.md) — 2026-12-19; Cell runtime API guide.
+- [cfc-render-boundary-composition.md](specs/cfc-render-boundary-composition.md) — Browser worker and live Cell render boundaries.
+- [PATTERN_TESTING_SPEC.md](specs/PATTERN_TESTING_SPEC.md) — Pattern testing.
+- [cell-reference-grammar.md](specs/cell-reference-grammar.md) — The cell reference grammar.
+- [cfc-commit-preparation.md](specs/cfc-commit-preparation.md) — CFC commit preparation.
+- [cfc-cross-space-integrity.md](specs/cfc-cross-space-integrity.md) — Cross-space integrity.
+- [cfc-custody-seal.md](specs/cfc-custody-seal.md) — Sealed custody.
+- [cfc-exchange-rules-authoring-extensions.md](specs/cfc-exchange-rules-authoring-extensions.md) — Exchange-rule authoring extensions.
+- [cfc-exchange-rules-authoring.md](specs/cfc-exchange-rules-authoring.md) — Exchange-rule authoring.
+- [cfc-label-metadata-confidentiality.md](specs/cfc-label-metadata-confidentiality.md) — Label-metadata confidentiality.
+- [cfc-observation-classes.md](specs/cfc-observation-classes.md) — Observation classes.
+- [cfc-persisted-declassification.md](specs/cfc-persisted-declassification.md) — Persisted declassification.
+- [cfc-protected-initialization.md](specs/cfc-protected-initialization.md) — Protected initialization.
+- [cfc-range-scoped-integrity.md](specs/cfc-range-scoped-integrity.md) — Range-scoped integrity.
+- [cfc-runner-future-work.md](specs/cfc-runner-future-work.md) — Runner future work.
+- [cfc-stored-envelope.md](specs/cfc-stored-envelope.md) — The stored CFC envelope.
+- [cfc-template-population.md](specs/cfc-template-population.md) — Template population.
+- [cfc-transformed-by-input-witnesses.md](specs/cfc-transformed-by-input-witnesses.md) — Input-witnessed `TransformedBy`.
+- [cfc-value-level-provenance.md](specs/cfc-value-level-provenance.md) — Value-level provenance.
+- [cfc-write-destination-reads.md](specs/cfc-write-destination-reads.md) — Write-destination reads.
+- [cfc-write-prefix-provenance.md](specs/cfc-write-prefix-provenance.md) — Per-write read-prefix provenance.
+- [collection-naming.md](specs/collection-naming.md) — Naming in collections.
+- [computed-cell-identity.md](specs/computed-cell-identity.md) — Computed-cell identity.
+- [content-addressed-action-identity.md](specs/content-addressed-action-identity.md) — Content-addressed action identity.
+- [content-addressed-cfc-labels.md](specs/content-addressed-cfc-labels.md) — Content-addressed CFC labels.
+- [content-addressed-schemas.md](specs/content-addressed-schemas.md) — Content-addressed schemas.
+- [data-model/](specs/data-model/) — Sigil references between memory facts. Start at [sigil.md](specs/data-model/sigil.md).
+- [fabric-urls.md](specs/fabric-urls.md) — Common Fabric URLs.
+- [hosted-pattern-authoring.md](specs/hosted-pattern-authoring.md) — Hosted pattern authoring.
+- [iframe-static-assets.md](specs/iframe-static-assets.md) — Static assets for iframe guests.
+- [json_schema.md](specs/json_schema.md) — JSON Schema.
+- [link-schema-precedence.md](specs/link-schema-precedence.md) — Link-schema precedence.
+- [memory-v2/](specs/memory-v2/) — Memory v2 storage, transactions, queries and delivery models. Start at [README.md](specs/memory-v2/README.md).
+- [module-loading.md](specs/module-loading.md) — Content-addressed module loading.
+- [pattern-construction/](specs/pattern-construction/) — Construction of reactive patterns and their cell graphs. Start at [README.md](specs/pattern-construction/README.md).
+- [pattern-imports/](specs/pattern-imports/) — Pattern imports, resolution and updates. Start at [README.md](specs/pattern-imports/README.md).
+- [pattern-update-testing.md](specs/pattern-update-testing.md) — Pattern update testing.
+- [piece-source-lifecycle.md](specs/piece-source-lifecycle.md) — Piece source lifecycle.
+- [profile-delegation.md](specs/profile-delegation.md) — Profile delegation.
+- [random-space-identities.md](specs/random-space-identities.md) — Random space identities.
+- [runner-child-run-ownership.md](specs/runner-child-run-ownership.md) — Runner child-run ownership.
+- [scheduler-v2/](specs/scheduler-v2/) — Demand-driven transactional scheduling and rehydration. Start at [README.md](specs/scheduler-v2/README.md).
+- [schema-generator/](specs/schema-generator/) — TypeScript to JSON Schema mapping. Start at [README.md](specs/schema-generator/README.md).
+- [scoped-cell-instances.md](specs/scoped-cell-instances.md) — Scoped cell instances.
+- [server-side-execution/v2/](specs/server-side-execution/v2/) — Server-primary execution v2, its serving loop, protocol and verification. Start at [README.md](specs/server-side-execution/v2/README.md).
+- [shared-profile-rosters.md](specs/shared-profile-rosters.md) — Shared-profile participant rosters.
+- [shared-profile-space.md](specs/shared-profile-space.md) — Shared profile space.
+- [space-model/](specs/space-model/) — Spaces, cells, transactions and traversal. Start at [README.md](specs/space-model/README.md).
+- [space-model-formal-spec/](specs/space-model-formal-spec/) — Fabric values, hashing and wire encodings. Start at [README.md](specs/space-model-formal-spec/README.md).
+- [sparse-array-preservation.md](specs/sparse-array-preservation.md) — Sparse-array preservation.
+- [sqlite-builtin/](specs/sqlite-builtin/) — SQLite queries in patterns and their label propagation. Start at [README.md](specs/sqlite-builtin/README.md).
+- [toolshed-access-control.md](specs/toolshed-access-control.md) — Toolshed access control.
+- [ts-transformer/](specs/ts-transformer/) — TypeScript pattern language, lowering and transformation stages. Start at [README.md](specs/ts-transformer/README.md).
+- [verifiable-execution/](specs/verifiable-execution/) — Verifiable state updates, capabilities and receipts. Start at [README.md](specs/verifiable-execution/README.md).
+- [webhook-ingress/](specs/webhook-ingress/) — Webhook routing and ingestion. Start at [README.md](specs/webhook-ingress/README.md).
+
+- [non-idempotent-detection.md](development/debugging/non-idempotent-detection.md) — Detecting Non-Idempotent Computations.
+- [host-embedding.md](features/host-embedding.md) — Host Embedding Contract.
+- [ChatIndexEntry.md](specs/fabrichat/ChatIndexEntry.md) — ChatIndexEntry.
+- [ChatManagerOutput.md](specs/fabrichat/ChatManagerOutput.md) — ChatManagerOutput.
+- [ChatMessage.md](specs/fabrichat/ChatMessage.md) — ChatMessage.
+- [ChatMessageList.md](specs/fabrichat/ChatMessageList.md) — ChatMessageList.
+- [ChatMessageWindow-cutover.md](specs/fabrichat/ChatMessageWindow-cutover.md) — ChatMessageWindow.
+- [ChatProfile.md](specs/fabrichat/ChatProfile.md) — ChatProfile.
+- [ChatReaction.md](specs/fabrichat/ChatReaction.md) — ChatReaction.
+- [ChatReply.md](specs/fabrichat/ChatReply.md) — ChatReply.
+- [ChatRoomAbout.md](specs/fabrichat/ChatRoomAbout.md) — ChatRoomAbout.
+- [ChatRoomOutput.md](specs/fabrichat/ChatRoomOutput.md) — ChatRoomOutput.
+- [ChatRoomPolicy.md](specs/fabrichat/ChatRoomPolicy.md) — ChatRoomPolicy.
+- [ChatThreadSummary.md](specs/fabrichat/ChatThreadSummary.md) — ChatThreadSummary.
+- [FabriChatAdapter.md](specs/fabrichat/FabriChatAdapter.md) — FabriChatAdapter.
+- [FabriChatManager.md](specs/fabrichat/FabriChatManager.md) — FabriChatManager.
+- [FabriChatPlacement.md](specs/fabrichat/FabriChatPlacement.md) — FabriChatPlacement.
+- [FabriChatRoom.md](specs/fabrichat/FabriChatRoom.md) — FabriChatRoom.
+- [README.md](specs/fabrichat/README.md) — FabriChat.
+- [clients.md](specs/fabrichat/clients.md) — FabriChat: requirements on clients.
+- [FileEntry.md](specs/fabrifile/FileEntry.md) — FileEntry.
+- [FileStore.md](specs/fabrifile/FileStore.md) — FileStore.
+- [FileStoreOutput.md](specs/fabrifile/FileStoreOutput.md) — FileStoreOutput.
+- [FileStoreView.md](specs/fabrifile/FileStoreView.md) — FileStoreView.
+- [README.md](specs/fabrifile/README.md) — FabriFile.
+- [clients.md](specs/fabrifile/clients.md) — FabriFile: requirements on clients.
+- [1-overview.md](specs/fuse-filesystem/1-overview.md) — 1. Overview and Motivation.
+- [10-cfc-filesystem-api-semantics.md](specs/fuse-filesystem/10-cfc-filesystem-api-semantics.md) — 10. CFC Filesystem API Semantics.
+- [11-entity-lookup-enumeration.md](specs/fuse-filesystem/11-entity-lookup-enumeration.md) — 11. Entity Lookup, Enumeration, and Performance.
+- [2-path-scheme.md](specs/fuse-filesystem/2-path-scheme.md) — 2. Path Scheme and Filesystem Layout.
+- [3-json-mapping.md](specs/fuse-filesystem/3-json-mapping.md) — 3. JSON-to-Filesystem Mapping.
+- [4-read-write.md](specs/fuse-filesystem/4-read-write.md) — 4. Read/Write Semantics.
+- [5-architecture.md](specs/fuse-filesystem/5-architecture.md) — 5. Architecture.
+- [6-reactivity.md](specs/fuse-filesystem/6-reactivity.md) — 6. Reactivity and Caching.
+- [7-open-questions.md](specs/fuse-filesystem/7-open-questions.md) — 7. Open Questions.
+- [8-fs-projections.md](specs/fuse-filesystem/8-fs-projections.md) — 8. Filesystem Projections (`[FS]`).
+- [9-cfc-annotations.md](specs/fuse-filesystem/9-cfc-annotations.md) — CFC FUSE Annotation Slice.
+- [README.md](specs/fuse-filesystem/README.md) — FUSE Filesystem for Common Fabric Spaces.
+
 ## Investigations, journals, and working notes
 
 - [Offline verifier evidence reuse and indexed replay bounds](development/performance/2026-10-17-offline-verifier-pruning.md) — 2026-10-17; bounded paired-read/fingerprint work 1.82× faster, fixed-suffix replay independent of old-history length in the measured fixture, a 12% synthetic full-verifier improvement, and complete report/tamper parity without cross-store reconstruction shortcuts.
@@ -540,7 +870,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 - [07-pull-side-gate-no-go.md](specs/scheduler-v2/addenda/07-pull-side-gate-no-go.md) — scheduler-v2 addendum: the pull-side gate measured as a structural no-go.
 - [08-effect-defer-neutral.md](specs/scheduler-v2/addenda/08-effect-defer-neutral.md) — scheduler-v2 addendum: per-wave effect coalescing measured neutral.
 - [09-remediation-direction.md](specs/scheduler-v2/addenda/09-remediation-direction.md) — scheduler-v2 addendum: remediation direction — coalesce/dedup, not version-skip.
-- [specs/server-side-execution/](specs/server-side-execution/) — the v1 server-primary execution learning run (2026-07-07 to 2026-08-02): original design, implementation plan, context-lattice claims, client-passivity design, claim-deletion scoping, and the orchestration log carrying the full lesson record; start at its [README](specs/server-side-execution/README.md). Superseded by the live [server-primary execution v2 spec](../specs/server-side-execution/README.md).
+- [specs/server-side-execution/](specs/server-side-execution/) — the v1 server-primary execution learning run (2026-07-07 to 2026-08-02): original design, implementation plan, context-lattice claims, client-passivity design, claim-deletion scoping, and the orchestration log carrying the full lesson record; start at its [README](specs/server-side-execution/README.md).
 - [plans/server-execution-v2/](plans/server-execution-v2/) — the server-primary execution v2 arc's stage-C evidence and record (2026-08-16 to 2026-08-18), frozen at the 2026-08-18 handoff; start at its [stage-C closeout](plans/server-execution-v2/stage-c-closeout.md): the 21-PR train, the owner's landing posture (confidence verdict → land OFF → optimize on main), the two honest ON-vs-OFF benchmarks and the instrumented attribution (the per-demander demand walk and the client's whole-sidecar intent watch as the design-class terms; the tuning trio restored completion), the double-dispatch dossier summary, the design-pass state and open rulings, and the process rules; beside it the benchmark/attribution/re-benchmark reports with their result tables and JSON, the four stage-C review reports (#5991's second, independent round recovered on 2026-08-18), the OW31 write-authority scoping report behind the 2026-08-18 ruling, the three design-pass lens reports (the spec-only lens, the server demand-walk lens, the client intent-watch lens — the inputs the reconciled design in `docs/plans/server-execution-v2/stage-c-design.md` was built from), the W0 (d′) refutation-experiment report (`stage-c/w0-dprime-report.md`: demand = the tracked-ids closure with the demand walk deleted on a scratch branch — the demanded derivations still land, no dark value, server settle 15–35 ms p50 value-only and 0.2–0.5 s p50 on the structural-growth path, with its raw series under `stage-c/w0-dprime-raw/`), the W1 (d′) build report (`stage-c/w1-dprime-build-report.md`: (d′) proper — the walk deleted, the standing `demandedWriters` root kind, the push-growth demand notify; the files built, the flag-don't-fill decisions, the pins with their killing mutations, the six-suite counts, and the provisional chat smoke), the W1 (d′) independent-review report (`stage-c/w1-dprime-review-report.md`: LANDABLE-WITH-FIXES, 0 BLOCKER / 3 MAJOR / 9 MINOR / 6 NIT — the (d′) mechanism held; the MAJORs were vacuous pins) and its fix report (`stage-c/w1-dprime-fix-report.md`: every finding's disposition, fixing SHA, and red/green mutation evidence — P-arrival-closure/M-C, P-release/M-B, the growth landing/M-D, and the principal-filtered push-growth notify), the W2 (e) reports (`stage-c/w2-intent-build-report.md`: the client's whole-sidecar intent watch replaced by a non-reactive storage-notification listener keyed on the outstanding intent set — W0's (e) gate numbers, the seven-point contract as built, pins 1–11 with their mutations, the provisional flat per-note series; `stage-c/w2-intent-review-report.md`: the independent adversarial review at the build tip, LANDABLE-WITH-FIXES 0/1/7/6; `stage-c/w2-intent-fix-report.md`: every finding's disposition with red/green evidence, OW42 minted (as OW41; renumbered at the re-stack onto W1), the rebase onto the stated base; `stage-c/w2-1-cascade-echo-report.md`: the client cascade-echo stranding — W0 l3's 'duplicate join' as W3 root-caused it — fixed as shape (a), `retireIntent(P)` also retiring P's client cascade descendants, the flicker case counted, the pins with their mutations, the lunch gate on both configurations with loads, shape (b) recorded for the owner), the W3 (α) build report (`stage-c/w3-alpha-build-report.md`: events.md §4's one-durable-entry-one-completed-run sentence implemented at three seats — the deadline purge of queued LT1 leftovers, the late-seal refusal of in-flight copies, the orphan refusal; W0's l1 vote toggle and l3 "duplicate join" root-caused — the latter a client cascade-echo stranding handed to W2; the lunch gate 3/3 green at the tip with the ON skip kept for that residual), the W3 (α) independent-review report (`stage-c/w3-alpha-review-report.md`: LANDABLE-WITH-FIXES, 1 BLOCKER / 2 MAJOR / 3 MINOR / 4 NIT — the BLOCKER a lost delivery in the same-eventId-sibling corner, a regression vs the W1 base, with the validated fix) and its fix report (`stage-c/w3-alpha-fix-report.md`: every finding's disposition, fixing SHA, and red/green mutation evidence — the lt1-only marking with the sibling pins, the orphan sibling fold, the purge-discriminator pin extension, the register/spec honesty pass, and the 3/3 lunch ledger at the fixed tip), the swatch-stall root-cause report (`stage-c/swatch-stall-rootcause.md`: the W2.1 + (α) stall ROOT-CAUSED 2026-08-19 — under (α) the purged castVote child makes the lagging voter's click a mark-only commit, W2.1's cascade-echo retirement at that mark visibly regresses the client, and the regressed-base re-derivation seals a diverged speculation layer — a literal `splice remove@1` tombstone over the swatch VDOM doc — that the server's healed delivery cannot show through: no re-run (the swatch computed is an undemanded pull computation, a legal scheduler idle) and no retirement (the space-server's watermark freezes below the layer's floor on a quiet space until the next authored commit — probe-verified by a keystroke healing the stalled browser in one poll); 5/5 builder reds plus 8 instrumented reproductions ONE class, delivered-but-masked; F1 tested and orthogonal; fix seats S1–S4 for the owner with the coordinator's recommendation — S1, the watermark tail at drain-settle — on file), the W3.1 (S1) build report (`stage-c/w3-1-s1-build-report.md`: the drain-settle quiescence advance RULED 2026-08-19 and LANDED — protocol.md §4's amendment with the stated reading, the space-server seat with the once-per-transition latch and the fail-closed contiguity walk, `settleAdvances` counters, red-first pins with their killing mutations, OW43 CLOSED; the lunch ON skip LIFTED on 6/6 green with every swatch wall at 1 ms and consequence multiplicity {1:16} in all six stores; the chat n=20 smoke provisional at median 544 ms; the receipt-race pin's pre-existing flake attributed to the base and hardened), the combined W2.1+S1 independent-review report (`stage-c/combined-w21-s1-review-report.md`: read-only at the train tip, LANDABLE-WITH-FIXES 2 MAJOR / 5 MINOR / 8 notes — F1 the late-grandchild-of-a-silent-cascade-child seal-time stranding, probe-verified; F2 the once-per-transition latch consumed under a mid-seal content fold; OW43's closure verified justified and the skip lift corroborated with an independent 7th green lunch run) and its fix report (`stage-c/combined-w21-s1-fix-report.md`: every finding's disposition with red/green evidence — the seal-time jobless checks walking the cascade thread with pins W2.1-3-ext/6/7, the latch consume gated on bookkeeping-only advance waves with the deterministic mid-seal-fold pin 6, the push-half-honest pin 1, the F6 truncation counters, the F4 instrument-bias register note; the fix-tip lunch gate 3/3 at 1 ms swatch walls with {1:16} and the chat smoke at median 375 ms; a NEW pre-existing effect-channel flake attributed to the base by the ritual), the W4 acceptance report (`stage-c/w4-acceptance-report.md`: the acceptance measurement on the finished train, OW38 (i) — server settle all-inputs p50 18/15 ms chat and 17–20 ms lunch with the sub-second bar PASSING both journeys, the several-second sends gone (chat arrival median 421–520 ms vs the trio tip's 7.4–9.7 s; lunch 3/3 green at 254 ms joins, 1 ms swatch walls, {1:16} multiplicity), note createToView flat and below OFF at p50, lease.lost 0 with no walkRuns key and the OFF witness held, OW37 re-read at 1.55–2.22 advance-subtracted, and the one failed bar — the sender echo, not ms-class in either arm and ON 1.5–2.4× OFF on chat, attributed to the client (e) term and measured by the new sender-echo instrument; raw series under `stage-c/w4-raw/`), the first-ON-CI-gate record (`stage-c/first-on-ci-gate.md`: the stack's first-ever CI run, 2026-08-21 on the land-off PR #6096 — seven real ON red surfaces with the per-file failure table, NO demand hole, the multi-runtime-harness posture fix, the coverage re-baseline, and the skip-and-land disposition with owed rows OW45–OW53) with the ON render-stall root-cause report beside it (`stage-c/on-render-stall-rootcause.md`: the three rendered-value-never-appears surfaces classified with store/log/live-run evidence — every one a write-path defect under ON, none a demand hole, two converging on the owed OW31/§2b carriage build; fix seats S-A..S-J), and the fan-out run-supply design and its adversarial panel. The optimize-on-main phase's seat reports live under `optimize/` — first the served-wish-path seat (`optimize/ow48-50-wish-path-report.md`, 2026-08-21, PR #6157: OW48 refuted as stale-toolshed contamination, the OW49 /result envelope decoded for the CFC owner, OW50's wish-failure surfacing built red-first), then the name-draft own-write loss triage (`optimize/name-draft-loss-triage.md`, 2026-08-22: the profile-embed residual's death site caught on an instrumented client across three arms — speculation.md §6's export refusal firing on CFC prepare's internal-verifier read naming the standing startEditing seed-echo layer, the second per-doc layer-naming producer outside the OW47 fix's structural-read seam; the store-proven stale-seed amend; the §9 fork memo whose arm (b) — the verifier read and the value it verifies base on the non-speculative stack — the owner RULED 2026-08-21), and the OW33 family triage (`optimize/ow33-triage-report.md`, 2026-08-22: every member re-reproduced at the true ON topology — the CT-1606 PerUser render, the single-navigateTo dispatch, and derive_array_leak's counter HEALED with 12/12- and 5/5-run gates and both runtime-client STEP skips lifted; the demand question discharged — the ruled .pull-for-round-one flow works; the one persisting red root-caused to the speculation overlay's arrival-gate witness hole, its predicate choice flagged in `optimize/ow33-arrival-witness-fork.md` — RULED 2026-08-22 (owner: agreed with all the recommendations; candidate (B), strictly-above-floor with derived-class-only equality, seq-keyed (C) the ruled fallback) and BUILT the same day with red-first pins for both arms, the coverClass frame threading, and the runner skip lifted on a 10/10 true-ON gate — the memo's RULED block carries the build record; topics-navigation's recorded fail-fast myName red not reproducible, its residual 2/10 flake closed by a barriered fid capture — 10/10 with the echo-drop absorbed twice, skip lifted, the echo-drop smell minted as register row OW60). The flip-readiness dossier (`optimize/flip-readiness-dossier.md`, 2026-08-22: the five flip gates walked at main 0c0261df3 — the skip list at ONE step entry (OW45 arm B), OW31 built, OW45–OW53 walked closed with OW49's closure declaration outstanding, all 14 CI ON-lane jobs green at head — and the OW38 (ii) benchmark, the W4 protocol re-run: server settle all-inputs p50 22–37 ms, chat arrival ON/OFF 1.2–1.9× (was 1.9–2.4×), the W4-failed sender-echo bar AT PARITY on chat with the client churn counters reading zero conflicts under ON, note createToView below OFF at p50 and plateau-matched (both arms climb into the workload's list-size plateau), lease.lost 0, {1:16}, the OFF witness held in substance (lunch 407/407/405, all stores authored-only); plus the at-floor-derived instrument's first run — the resumed counter-click revert REACHABLE, 7/8 trials at a 9–11 ms loopback window, OFF control clean — moving the OW33 named residual from reachability-unproven to measured-real; raw series under `optimize/flip-dossier-raw/`; the ask to the owner is the one flip-bar deci, and the OW45 arm-B triage's client-start fork memo (`optimize/ow45-armb-client-start-fork.md`, 2026-08-22: the reload step's residual client read starvation caught LIVE on an instrumented client — the flag-ON client's navigate-deferred piece start dying terminally on a ConflictError whose basis read the served piece's computed docs at seq 0, pre-birth, with no retry arm, so the piece never starts client-side and every dependent read stays undefined on a quiet space; three dispositions for the owner with (a) retry-on-conflict recommended now and (b) adopt-not-start as the ON model's destination; beside it the two sibling defects the same triage FIXED red-first — the graph walk's absent link-hop targets now tracked so their birth re-fires the watch, and the event drain processing across sidecars in append order with deferral as a barrier, closing run b01's store-verified cross-stream inversion). The live coordination state is the plan's (`docs/plans/server-execution-v2.md`).
 - [OPTIMIZATION-JOURNAL.md](packages/runner/test/traverse-replay/OPTIMIZATION-JOURNAL.md) — traverse optimization log.
 - [SCHEMA_INJECTION_NOTES.md](packages/ts-transformers/SCHEMA_INJECTION_NOTES.md), [TEST_PLAN_schema_injection.md](packages/ts-transformers/TEST_PLAN_schema_injection.md), [FALLBACK_POLICY_EXAMPLES.md](packages/ts-transformers/docs/FALLBACK_POLICY_EXAMPLES.md), and [outstanding-questions-for-manager.md](packages/ts-transformers/docs/outstanding-questions-for-manager.md) — schema-injection working notes.
@@ -580,6 +910,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 - [2026-10-17-fabrichat-mutable-root-hashes.md](development/performance/2026-10-17-fabrichat-mutable-root-hashes.md) — a count of the 76,966 content hashes of mutable values the worker computes per cold load of a thirty-message FabriChat room, October 2026, by calling site and by whether the content had been hashed before: 27,253 derived internal cell ids, 24,436 watch ids and selector identities, 9,239 memo keys of the linked-cell sync walk and 3,353 write-gate comparisons, nearly all repeats; the four cuts that keyed the first two by content, interned the third's schema and walked the fourth in step, and the counts and profile shares before and after
 - [2026-11-02-cf-start-cost.md](development/performance/2026-11-02-cf-start-cost.md) — what starting `cf` and the Topics client reads, why a literal `import()` and an erased import both cost a module walk, and what `topics new` spends its time on once they are gone
 - [2026-11-11-immutable-cell-creation-cost.md](development/performance/2026-11-11-immutable-cell-creation-cost.md) — what `getImmutableCell()` costs per call after PR 8814 gave immutable cells content-hashed identifiers and PR 9561 made their snapshots owned by their cells, November 2026: the benchmark windows that place the two steps, interleaved CPU-time measurements of the creation and `anyOf` benchmark bodies before the steps, on `main`, and with four reductions (short inputs hashed in WASM, converted values recorded as checked, snapshot-store collections allocated on first use, per-runtime owner lookup), a profile breakdown of what remains, and why the content hash alone keeps creation above its pre-October cost
+- [Watershed compiled-row capacity](development/performance/2026-12-15-watershed-load-test/README.md) — December 15, 2026. Signed WebSocket subscriber, cold space, sharded write and single-room fan-out measurements on one c4-highcpu-32, with the replay matrix and JSONL results.
 
 ## The retired tutorial site
 

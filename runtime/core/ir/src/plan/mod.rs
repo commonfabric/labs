@@ -1,0 +1,1226 @@
+//! Portable typed plans and their canonical executable identity.
+
+use codec::{Reader, Wire, Writer};
+
+pub use commonfabric_core_oplib::text::Text;
+
+pub use crate::identity::SiteId;
+pub use codec::{
+    Bytes, CodecError, Component, DecodeError, FlowCheckLimits, Number, decode_executable,
+    decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
+    decode_hashed_executable, decode_plan, encode_executable, encode_flow_check, encode_plan,
+    executable_hash, plan_hash, template_hash, transformation_binding,
+};
+
+// A field can specify a reader that applies a tighter limit to its wire type.
+macro_rules! read_field {
+    ($reader:ident, $ty:ty) => {
+        <$ty>::read($reader)
+    };
+    ($reader:ident, $ty:ty, $read:ident) => {
+        $reader.$read()
+    };
+}
+
+// The declarations below are the wire schema. Field order and tags are part
+// of the format so the data types and both directions of the codec stay in sync.
+macro_rules! record {
+    ($(#[$meta:meta])* $name:ident { $($field:ident: $ty:ty $(=> $read:ident)?),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub struct $name { $(pub $field: $ty),* }
+
+        impl Wire for $name {
+            fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+                writer.nested(|writer| {
+                    $(self.$field.write(writer)?;)*
+                    Ok(())
+                })
+            }
+
+            fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
+                reader.nested(|reader| Ok(Self { $($field: read_field!(reader, $ty $(, $read)?)?),* }))
+            }
+        }
+    };
+}
+
+// A group of wire words can contain IDs from several namespaces. Convert
+// each word to its declared type only after the shared arity check.
+trait Operand<T> {
+    fn operand(value: T) -> Self;
+}
+
+impl<T> Operand<T> for T {
+    fn operand(value: T) -> Self {
+        value
+    }
+}
+
+// Word-sized discriminants let Wasm copy aligned payloads in one block.
+// The wire tag stays one byte.
+//
+// Brackets group the leading operands that use the same reader. The
+// number of names determines the arity, including zero for other tags.
+macro_rules! tagged {
+    ($(#[$meta:meta])* $name:ident {
+        $($tag:literal => $variant:ident $({
+            $([$($id:ident: $prefix:ty),+])?
+            $($field:ident: $ty:ty $(=> $read:ident)?),* $(,)?
+        })?),* $(,)?
+    } $(operands($init:expr))? $(validate $validate:ident)?) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        #[cfg_attr(target_arch = "wasm32", repr(u32))]
+        pub enum $name {
+            $($variant $({ $($($id: $prefix,)+)? $($field: $ty),* })?),*
+        }
+
+        impl Wire for $name {
+            fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+                writer.nested(|writer| {
+                    match self {
+                        $(Self::$variant $({ $($($id,)+)? $($field),* })? => {
+                            writer.tag($tag)?;
+                            $($($($id.write(writer)?;)+)? $($field.write(writer)?;)*)?
+                        }),*
+                    }
+                    $(self.$validate()?;)?
+                    Ok(())
+                })
+            }
+
+            fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
+                reader.nested(|reader| {
+                    let tag = reader.tag()?;
+                    let _arity: u8 = match tag {
+                        $($($($tag => [$(stringify!($id)),+].len() as u8,)?)?)*
+                        _ => 0,
+                    };
+                    $(let mut operands = $init;
+                    reader.operands(&mut operands[..usize::from(_arity)])?;)?
+                    let value = match tag {
+                        $($tag => {
+                            $($(let [$($id,)+ ..] = operands;)?)?
+                            Self::$variant $({
+                                $($($id: <$prefix as Operand<_>>::operand($id),)+)?
+                                $($field: read_field!(reader, $ty $(, $read)?)?),*
+                            })?
+                        },)*
+                        tag => return Err(reader.fail(CodecError::UnknownTag(codec::detail(tag)))),
+                    };
+                    $(value.$validate().map_err(|e| reader.fail(e))?;)?
+                    Ok(value)
+                })
+            }
+        }
+    };
+}
+
+macro_rules! identifiers {
+    ($ty:ty; $($(#[$meta:meta])* $name:ident),+ $(,)?) => {$(
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name(pub $ty);
+
+        impl Operand<$ty> for $name {
+            fn operand(value: $ty) -> Self { Self(value) }
+        }
+
+        impl Wire for $name {
+            fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+                self.0.write(writer)
+            }
+
+            #[cfg_attr(target_arch = "wasm32", inline(always))]
+            fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
+                Ok(Self(<$ty>::read(reader)?))
+            }
+        }
+    )+};
+}
+
+mod codec;
+mod exchange;
+mod function;
+mod map;
+mod policy;
+mod query;
+mod template;
+
+pub use exchange::*;
+pub use function::*;
+pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, first_duplicate, stable_sort_by};
+pub use policy::*;
+pub use query::*;
+pub use template::*;
+
+identifiers!(u32;
+    TypeId, RelationId, FieldId, InputId, QueryId, ViewId, ConstantId, FunctionId,
+    HandlerId, RuleId, EffectId, TemplateId, PolicyId, InterfaceId, VerbId,
+    SubPlanUseId, SearchIndexId, ExportQueryId, ExportFieldId, ParameterId,
+);
+
+identifiers!([u8; 32];
+    /// SHA-256 digest of the canonical executable frame.
+    PlanHash, LineageId, ProfileHash,
+);
+
+/// SHA-256 of the versioned profile name `commonfabric.compiled-row.bootstrap.v1`.
+pub const BOOTSTRAP_EXECUTION_PROFILE: ProfileHash = ProfileHash([
+    0xda, 0xf0, 0x7a, 0xfa, 0x2a, 0x35, 0x4e, 0x67, 0xbf, 0xcd, 0xc6, 0x48, 0x70, 0x3a, 0x7c, 0x00,
+    0x0d, 0x24, 0xe0, 0xa5, 0xac, 0xef, 0x4d, 0xa9, 0x9a, 0x78, 0x3c, 0xc0, 0xab, 0x9e, 0x49, 0xef,
+]);
+
+impl ProfileHash {
+    /// The verifier and the store upgrade check share the core's supported profiles.
+    pub fn is_supported(self) -> bool {
+        self == BOOTSTRAP_EXECUTION_PROFILE
+    }
+}
+
+impl Wire for SiteId {
+    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+        self.0.write(writer)
+    }
+
+    fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
+        Ok(Self(Wire::read(reader)?))
+    }
+}
+
+/// A compiled plan and its optional diagnostic attachment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Plan {
+    pub executable: ExecutablePlan,
+    pub debug: Option<DebugInfo>,
+}
+
+record! {
+    /// All sections that determine plan identity, in wire order.
+    ExecutablePlan {
+        header: Header,
+        types: Vec<TypeDef>,
+        relations: PlanTable<RelationId, RelationDef>,
+        inputs: PlanTable<InputId, InputDef>,
+        queries: PlanTable<QueryId, QueryDef>,
+        views: PlanTable<ViewId, ViewDef>,
+        constants: Vec<Constant>,
+        functions: Vec<Function>,
+        handlers: PlanTable<HandlerId, HandlerDef>,
+        rules: PlanTable<RuleId, RuleDef>,
+        effects: PlanTable<EffectId, EffectDef>,
+        templates: PlanTable<TemplateId, PlanTemplate>,
+        sub_plans: PlanTable<SubPlanUseId, SubPlanUse>,
+        policies: PlanTable<PolicyId, PolicyDef>,
+        labels: PlanTable<LabelTarget, LabelExpr>,
+        interface: InterfaceDef,
+    }
+}
+
+record! {
+    Header {
+        format_version: u32,
+        language_version: u32,
+        execution_profile: ProfileHash,
+        lineage: LineageId,
+    }
+}
+
+tagged! {
+    TypeDef {
+        0 => Unit,
+        1 => Bool,
+        2 => Number,
+        3 => Int,
+        4 => Decimal { scale: u32 },
+        5 => String,
+        6 => Bytes,
+        7 => Principal,
+        8 => Time,
+        9 => Date,
+        10 => Opaque,
+        11 => Enum { cases: PlanTable<u32, Text> },
+        12 => Record { fields: PlanTable<u32, FieldType> },
+        13 => Union { cases: PlanTable<u32, TypeId> },
+        14 => Array { element: TypeId },
+        15 => Optional { value: TypeId },
+        16 => Row { fields: PlanTable<FieldId, FieldType> },
+        17 => Reference { kind: RefKind },
+        18 => Signature { parameters: Vec<TypeId>, result: TypeId },
+        19 => Map { key: TypeId, value: TypeId },
+        20 => Set { element: TypeId },
+        21 => Available { value: TypeId },
+        22 => UnavailableReason,
+        23 => Vector { source: VectorSource },
+        // Tag 24 is reserved.
+        25 => FunctionLocal { ty: FunctionType },
+        26 => Blob,
+    }
+}
+
+tagged! {
+    RefKind {
+        0 => RowRef { [row_type: TypeId] },
+        1 => FieldRef { [row_type: TypeId, field: FieldId] },
+        2 => Writable { [row_type: TypeId, field: FieldId] },
+        3 => Collection { [row_type: TypeId] },
+        4 => Output { [row_type: TypeId] },
+        5 => Query { [signature: TypeId] },
+        6 => Members { [interface: InterfaceId] },
+        7 => PerRowRef { [interface: InterfaceId, owner: TypeId] },
+        8 => PatternRef { [interface: InterfaceId] },
+        9 => Verb { [signature: TypeId] },
+        10 => Instance { [interface: InterfaceId] },
+    } operands([0u32; 2])
+}
+
+tagged! {
+    VectorSource {
+        0 => Numbers,
+        1 => Effect { sink: EffectId },
+        // Derived requests declare a repeatable sink. The installation binds its model.
+        2 => Embedding { sink: String, repeatable: bool },
+    }
+}
+
+tagged! {
+    #[derive(Copy)]
+    UnavailableReason {
+        0 => Pending,
+        1 => Syncing,
+        2 => Refused,
+        3 => Error,
+        4 => Obsolete,
+    }
+}
+
+record! {
+    FieldType {
+        ty: TypeId,
+        optional: bool,
+        requires_integrity: Option<PolicyId>,
+    }
+}
+
+tagged! {
+    #[derive(Copy)]
+    Scope {
+        0 => PerSpace,
+        1 => PerUser,
+        2 => PerSession,
+    }
+}
+
+tagged! {
+    RowKind {
+        0 => Record,
+        1 => Statement { subject: FieldId },
+    }
+}
+
+tagged! {
+    StorageClass {
+        0 => Packed,
+        1 => Column,
+        2 => CollaborativeText,
+        3 => Presence,
+    }
+}
+
+record! {
+    /// A stable field slot. The store assigns positions within each layout.
+    FieldDef {
+        ty: FieldType,
+        nested_path: Option<NestedPath>,
+        storage: StorageClass,
+        default: Option<ConstantId>,
+        floor: Option<PolicyId>,
+        write_ceiling: Option<PolicyId>,
+    }
+}
+
+impl FieldDef {
+    /// Selects the write policy whose integrity requirement accompanies the ceiling.
+    pub fn write_policy(&self, policies: &RelationPolicies) -> Option<PolicyId> {
+        self.write_ceiling
+            .or(policies.write_ceiling)
+            .or(self.floor)
+            .or(policies.declared_floor)
+    }
+
+    /// An explicit field requirement takes precedence over the write policy.
+    pub fn write_requirement(&self, policies: &RelationPolicies) -> Option<PolicyId> {
+        self.ty
+            .requires_integrity
+            .or_else(|| self.write_policy(policies))
+    }
+}
+
+record! {
+    NestedPath {
+        root: FieldId,
+        members: Vec<NestedMember>,
+    }
+}
+
+tagged! {
+    NestedMember {
+        0 => RecordField { slot: u32 },
+        1 => UnionCase { tag: u32 },
+    }
+}
+
+record! {
+    RelationDef {
+        row_type: TypeId,
+        kind: RowKind,
+        scope: Scope,
+        fields: PlanTable<FieldId, FieldDef>,
+        owner_column: Option<FieldId>,
+        policies: RelationPolicies,
+        allow_skip: bool,
+        indexes: PlanTable<SearchIndexId, IndexDef>,
+        source: RelationSource,
+    }
+}
+
+impl RelationDef {
+    /// Scope suffix used by the schema lock and singleton input bindings.
+    pub fn scope_name(&self) -> &'static str {
+        match self.scope {
+            Scope::PerSpace => "PerSpace",
+            Scope::PerUser => "PerUser",
+            Scope::PerSession if self.presence() => "Presence",
+            Scope::PerSession => "PerSession",
+        }
+    }
+
+    /// Physical session partitions carry ephemeral fields in the client only.
+    pub fn presence(&self) -> bool {
+        self.scope == Scope::PerSession
+            && !self.fields.is_empty()
+            && self
+                .fields
+                .values()
+                .all(|f| f.storage == StorageClass::Presence)
+    }
+
+    /// A local event has no server to establish authority or attest writes,
+    /// while pure confidentiality floors are enforced locally against the
+    /// server-delivered browser policy.
+    pub fn session_local(&self, policies: &PlanTable<PolicyId, PolicyDef>) -> bool {
+        let local_floor = |id: Option<PolicyId>| {
+            id.is_none_or(|id| {
+                policies.get(&id).is_some_and(|def| {
+                    def.integrity == IntegrityExpr::None
+                        && def.authorship.is_none()
+                        && def.represented_principal.is_none()
+                        && def.authorized_writers.is_none()
+                        && def.confidentiality.clauses.iter().all(|clause| {
+                            clause
+                                .alternatives
+                                .iter()
+                                .all(|atom| atom.kind != atom_kind::MODULE_POLICY)
+                        })
+                })
+            })
+        };
+        self.presence()
+            || self.scope == Scope::PerSession
+                && self.policies.write_ceiling.is_none()
+                && self.policies.authorized_writers.is_none()
+                && local_floor(self.policies.declared_floor)
+                && local_floor(self.policies.existence)
+                && self.fields.values().all(|field| {
+                    local_floor(field.floor)
+                        && field.write_ceiling.is_none()
+                        && field.ty.requires_integrity.is_none()
+                })
+    }
+}
+
+tagged! {
+    RelationSource {
+        0 => Stored,
+        1 => Derived { query: QueryId, key: Vec<FieldId>, kind: DerivedKind },
+        2 => Interface { collection: CollectionSource, interface: InterfaceId,
+                         fields: PlanMap<FieldId, ExportFieldId> },
+        3 => Occurrences { member: FieldId, order: FieldId },
+    }
+}
+
+tagged! {
+    DerivedKind {
+        0 => Grouped,
+        1 => PerRow,
+        2 => Kept,
+    }
+}
+
+tagged! {
+    IndexDef {
+        0 => Ordered { keys: Vec<OrderKey> },
+        1 => Text { site: SiteId, fields: Vec<TextSearchField>, filter: Option<FunctionId> },
+        2 => Vector { site: SiteId, key: FieldId, metric: Metric, filter: Option<FunctionId> },
+        3 => Inverse { reference: FieldId },
+        4 => Owner,
+        5 => Search { site: SiteId, key: FunctionId, filter: Option<FunctionId>,
+                      parts: Vec<FunctionId>, spec: SearchSpec },
+    }
+}
+
+record! {
+    TextSearchField {
+        column: FieldId,
+        weight: Number,
+    }
+}
+
+tagged! {
+    Metric {
+        0 => Cosine,
+        1 => Euclidean,
+    }
+}
+
+tagged! {
+    #[derive(Copy)]
+    WishSource { 0 => Space, 1 => Home }
+}
+
+record! {
+    WishSpec { source: WishSource, name: Text }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InputDef {
+    pub ty: TypeId,
+    pub kind: InputKind,
+    pub default: Option<ConstantId>,
+    pub requires_integrity: Option<PolicyId>,
+    pub wish: Option<WishSpec>,
+    pub scope: Option<Scope>,
+}
+
+// The extension precedes the input kind, whose tags are disjoint. Inputs
+// without a scope or wish use the short encoding.
+impl Wire for InputDef {
+    fn write(&self, w: &mut Writer) -> Result<(), CodecError> {
+        w.nested(|w| {
+            self.ty.write(w)?;
+            if self.wish.is_some() || self.scope.is_some() {
+                w.tag(0xfe)?;
+                self.wish.write(w)?;
+                self.scope.write(w)?;
+            }
+            self.kind.write(w)?;
+            self.default.write(w)?;
+            self.requires_integrity.write(w)
+        })
+    }
+    fn read(r: &mut Reader<'_>) -> codec::Read<Self> {
+        r.nested(|r| {
+            let ty = Wire::read(r)?;
+            let (wish, scope) = if r.peek_tag() == Some(0xfe) {
+                r.tag()?;
+                let pair = (Option::<WishSpec>::read(r)?, Option::<Scope>::read(r)?);
+                if pair == (None, None) {
+                    return Err(r.fail(CodecError::InvalidInteger));
+                }
+                pair
+            } else {
+                (None, None)
+            };
+            Ok(Self {
+                ty,
+                wish,
+                scope,
+                kind: Wire::read(r)?,
+                default: Wire::read(r)?,
+                requires_integrity: Wire::read(r)?,
+            })
+        })
+    }
+}
+
+tagged! {
+    InputKind {
+        0 => Value,
+        1 => Reference { reads: PlanKeys<FieldId>, writes: PlanKeys<FieldId> },
+        2 => Query { parameters: Vec<Parameter> },
+    }
+}
+
+tagged! {
+    Constant {
+        0 => Value { ty: TypeId, value: Literal },
+        1 => Regex { source: Text, global: bool, ignore_case: bool, multiline: bool,
+                      dot_all: bool, unicode: bool },
+        2 => RegexSets { source: Text, global: bool, ignore_case: bool, multiline: bool,
+                          dot_all: bool },
+    }
+}
+
+impl Constant {
+    /// Returns the literal and its canonical ECMAScript flags. The two wire
+    /// tags make Unicode and Unicode sets mutually exclusive.
+    pub fn regexp(&self) -> Option<(&Text, Vec<u16>)> {
+        let (source, global, ignore_case, multiline, dot_all, unicode, sets) = match self {
+            Self::Regex {
+                source,
+                global,
+                ignore_case,
+                multiline,
+                dot_all,
+                unicode,
+            } => (
+                source,
+                global,
+                ignore_case,
+                multiline,
+                dot_all,
+                *unicode,
+                false,
+            ),
+            Self::RegexSets {
+                source,
+                global,
+                ignore_case,
+                multiline,
+                dot_all,
+            } => (source, global, ignore_case, multiline, dot_all, false, true),
+            Self::Value { .. } => return None,
+        };
+        let flags = [
+            (b'g', *global),
+            (b'i', *ignore_case),
+            (b'm', *multiline),
+            (b's', *dot_all),
+            (b'u', unicode),
+            (b'v', sets),
+        ]
+        .into_iter()
+        .filter_map(|(flag, on)| on.then_some(u16::from(flag)))
+        .collect();
+        Some((source, flags))
+    }
+}
+
+tagged! {
+    /// Data literals, including the values used as stored defaults.
+    Literal {
+        0 => Unit,
+        1 => Bool { value: bool },
+        2 => Number { value: Number },
+        3 => Int { value: i64 },
+        4 => Decimal { coefficient: i64, scale: u32 },
+        5 => String { value: Text },
+        6 => Bytes { value: Bytes },
+        8 => Time { ticks: i64 },
+        9 => Date { days: i64 },
+        10 => Opaque { value: Bytes },
+        11 => Enum { tag: u32 },
+        12 => Record { fields: Vec<LiteralField> },
+        13 => Union { tag: u32, payload: Box<Literal> },
+        14 => Array { elements: Vec<Literal> },
+        15 => None,
+        16 => Some { value: Box<Literal> },
+        17 => Vector { origin: VectorOrigin, components: Vec<Component> },
+        // Tag 18 is reserved.
+    } validate validate_record_fields
+}
+
+impl Literal {
+    fn validate_record_fields(&self) -> Result<(), CodecError> {
+        if let Self::Record { fields } = self
+            && let Some(index) = first_duplicate(fields.iter().map(|field| field.field))
+        {
+            return Err(CodecError::DuplicateField(codec::detail(
+                fields[index].field,
+            )));
+        }
+        Ok(())
+    }
+}
+
+record! {
+    LiteralField {
+        field: u32,
+        value: Literal,
+    }
+}
+
+tagged! {
+    VectorOrigin {
+        0 => Numbers,
+        1 => Model { digest: [u8; 32] },
+    }
+}
+
+record! {
+    HandlerDef {
+        function: FunctionId,
+        argument_row_type: TypeId,
+        result: TypeId,
+        state: PlanTable<ParameterId, InputId>,
+        exported_verb: Option<VerbId>,
+        bound: bool,
+        effects: EffectSummary,
+    }
+}
+
+record! {
+    EffectDef {
+        sink: Text,
+        request: FunctionId,
+        response: TypeId,
+        repeatable: bool,
+        receiver: HandlerId,
+        request_label: LabelExpr,
+    }
+}
+
+record! {
+    SubPlanUse {
+        site: SiteId,
+        target: SubPlanTarget,
+        bindings: PlanTable<InputId, Binding>,
+        mode: SubPlanMode,
+    }
+}
+
+tagged! {
+    SubPlanTarget {
+        0 => Plan { hash: PlanHash },
+        1 => Reference { interface: InterfaceId },
+    }
+}
+
+tagged! {
+    SubPlanMode {
+        0 => Once,
+        1 => PerRow { query: QueryId },
+    }
+}
+
+tagged! {
+    Binding {
+        0 => Input { input: InputId },
+        1 => Constant { constant: ConstantId },
+        2 => Compute { function: FunctionId },
+        3 => Query { query: QueryId, captured: PlanMap<ParameterId, Binding> },
+        4 => Column { field: FieldId },
+        5 => FieldRef { row: FieldId, field: FieldId },
+        6 => Collection { relation: RelationId },
+        7 => Verb { handler: HandlerId, state: PlanMap<ParameterId, Binding> },
+        8 => Output { instance: SubPlanUseId, view: ViewId },
+    }
+}
+
+record! {
+    /// The physical key for a query expression in the interface (PLAN-101).
+    IndexRead {
+        relation: RelationId,
+        index: SearchIndexId,
+    }
+}
+
+/// Portable exports and work by relation, handler input, and expression site.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct InterfaceDef {
+    /// Each query ID names the complete expression, including its filter,
+    /// comparator and bounds. Several expressions may use one index.
+    pub index_reads: PlanMap<QueryId, IndexRead>,
+    pub module_policies: PlanMap<[u8; 32], ModulePolicy>,
+    pub transformations: PlanMap<FunctionId, Transformation>,
+    pub outputs: PlanTable<ViewId, ExportOutput>,
+    pub queries: PlanMap<ExportQueryId, ExportQuery>,
+    pub verbs: PlanTable<VerbId, ExportVerb>,
+    /// Handlers that require ownership at admission and commit (SHARE-23).
+    pub owner_handlers: PlanKeys<HandlerId>,
+    /// Handlers returning Opened<T>. Their runtime result is the reference T.
+    pub opened_handlers: PlanKeys<HandlerId>,
+    /// Handlers that admit the `sender` role (SHARE-14).
+    pub sender_handlers: PlanKeys<HandlerId>,
+    /// A stored field behind a scalar output. Writable exports bind the
+    /// checked writable input, read-only exports bind the read reference.
+    pub text_exports: PlanMap<ViewId, InputId>,
+    /// Instance arguments that bind a verb to the captured occurrence.
+    pub verb_captures: PlanMap<SubPlanUseId, PlanMap<InputId, VerbCapture>>,
+    /// Integrity checks on referenced event data, before dispatch.
+    pub member_requirements: PlanMap<HandlerId, PlanMap<FieldId, MemberRequirement>>,
+    /// Trusted gestures required for the exact event at handler admission.
+    pub trusted_actions: PlanMap<HandlerId, PolicyId>,
+    /// Handlers named by a trusted-action writer clause, including exported verbs.
+    pub reviewed_writers: PlanKeys<HandlerId>,
+    /// Direct reads at a pattern application site.
+    pub ref_sites: PlanMap<SubPlanUseId, Binding>,
+    /// A call can select a named text export instead of mounting the UI.
+    pub ref_outputs: PlanMap<SubPlanUseId, ExportFieldId>,
+    /// Local value inputs for a provider's public pattern input names.
+    pub ref_inputs: PlanMap<ExportFieldId, InputId>,
+    /// Write-through dispatch is distinct from a provider's named verbs.
+    pub member_setters: PlanMap<InterfaceId, PlanMap<VerbId, MemberSetter>>,
+    /// Local rows with listing-only omission permission.
+    pub listing_relations: PlanKeys<RelationId>,
+    /// Exports whose provider permits omission in a listing only.
+    pub listing_exports: PlanKeys<ViewId>,
+    /// The source edge after which a listing requests omission.
+    pub listing_reads: PlanMap<QueryId, NodeId>,
+    /// Required confidentiality on incoming event fields.
+    pub event_floors: PlanMap<HandlerId, PlanMap<FieldId, PolicyId>>,
+    /// Bound editors within conditional templates.
+    pub region_editors: PlanMap<TemplateId, PlanMap<HoleId, InputId>>,
+    /// Scope overrides keyed by the owning row and column.
+    pub field_scopes: PlanMap<FieldUse, Scope>,
+    /// Bound editor holes on the main template.
+    pub text_editors: PlanMap<ViewId, PlanMap<HoleId, InputId>>,
+    /// Text members of each minimum interface, with their write requirement.
+    pub text_contracts: PlanMap<InterfaceId, PlanMap<ExportFieldId, bool>>,
+    pub provides: PlanTable<InterfaceId, MinimumInterface>,
+    pub requires: PlanTable<InterfaceId, MinimumInterface>,
+    pub relation_work: PlanMap<RelationId, WorkCounts>,
+    pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
+    pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
+    pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
+}
+
+impl Wire for InterfaceDef {
+    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+        writer.nested(|writer| {
+            self.outputs.write(writer)?;
+            self.queries.write(writer)?;
+            self.verbs.write(writer)?;
+            self.provides.write(writer)?;
+            self.requires.write(writer)?;
+            self.relation_work.write(writer)?;
+            self.collection_reads.write(writer)
+        })?;
+        if !self.collection_read_sites.is_empty() || !self.relation_work_sites.is_empty() {
+            writer.tag(0xfe)?;
+            self.collection_read_sites.write(writer)?;
+            self.relation_work_sites.write(writer)?;
+        }
+        if !self.sender_handlers.is_empty() {
+            writer.tag(0xfd)?;
+            self.sender_handlers.write(writer)?;
+        }
+        if !self.text_exports.is_empty()
+            || !self.text_editors.is_empty()
+            || !self.text_contracts.is_empty()
+        {
+            writer.tag(0xfc)?;
+            self.text_exports.write(writer)?;
+            self.text_editors.write(writer)?;
+            self.text_contracts.write(writer)?;
+        }
+        if !self.listing_relations.is_empty()
+            || !self.listing_exports.is_empty()
+            || !self.listing_reads.is_empty()
+            || !self.member_setters.is_empty()
+            || !self.trusted_actions.is_empty()
+            || !self.member_requirements.is_empty()
+            || !self.verb_captures.is_empty()
+            || !self.event_floors.is_empty()
+            || !self.region_editors.is_empty()
+            || !self.field_scopes.is_empty()
+        {
+            writer.tag(0xfb)?;
+            self.listing_relations.write(writer)?;
+            self.listing_exports.write(writer)?;
+            self.listing_reads.write(writer)?;
+            self.member_setters.write(writer)?;
+            self.trusted_actions.write(writer)?;
+            self.member_requirements.write(writer)?;
+            self.verb_captures.write(writer)?;
+            self.event_floors.write(writer)?;
+            self.region_editors.write(writer)?;
+            self.field_scopes.write(writer)?;
+        }
+        if !self.module_policies.is_empty() {
+            writer.tag(0xfa)?;
+            self.module_policies.write(writer)?;
+            self.transformations.write(writer)?;
+        } else if !self.transformations.is_empty() {
+            return Err(CodecError::InvalidInteger);
+        }
+        if !self.reviewed_writers.is_empty()
+            || !self.ref_sites.is_empty()
+            || !self.ref_inputs.is_empty()
+        {
+            writer.tag(0xf9)?;
+            self.reviewed_writers.write(writer)?;
+            self.ref_sites.write(writer)?;
+            self.ref_outputs.write(writer)?;
+            self.ref_inputs.write(writer)?;
+        }
+        if !self.owner_handlers.is_empty() {
+            writer.tag(0xf8)?;
+            self.owner_handlers.write(writer)?;
+        }
+        if !self.index_reads.is_empty() {
+            writer.tag(0xf7)?;
+            self.index_reads.write(writer)?;
+        }
+        if !self.opened_handlers.is_empty() {
+            writer.tag(0xf6)?;
+            self.opened_handlers.write(writer)?;
+        }
+        Ok(())
+    }
+
+    fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
+        let mut interface = reader.nested(|reader| {
+            Ok(Self {
+                outputs: Wire::read(reader)?,
+                queries: Wire::read(reader)?,
+                verbs: Wire::read(reader)?,
+                provides: Wire::read(reader)?,
+                requires: Wire::read(reader)?,
+                relation_work: Wire::read(reader)?,
+                collection_reads: Wire::read(reader)?,
+                ..Self::default()
+            })
+        })?;
+        // A complete plan's debug suffix starts with 0 or 1.
+        if reader.peek_tag() == Some(0xfe) {
+            reader.tag()?;
+            interface.collection_read_sites = Wire::read(reader)?;
+            interface.relation_work_sites = Wire::read(reader)?;
+            if interface.collection_read_sites.is_empty()
+                && interface.relation_work_sites.is_empty()
+            {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xfd) {
+            reader.tag()?;
+            interface.sender_handlers = Wire::read(reader)?;
+            if interface.sender_handlers.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xfc) {
+            reader.tag()?;
+            interface.text_exports = Wire::read(reader)?;
+            interface.text_editors = Wire::read(reader)?;
+            interface.text_contracts = Wire::read(reader)?;
+            if interface.text_exports.is_empty()
+                && interface.text_editors.is_empty()
+                && interface.text_contracts.is_empty()
+            {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xfb) {
+            reader.tag()?;
+            interface.listing_relations = Wire::read(reader)?;
+            interface.listing_exports = Wire::read(reader)?;
+            interface.listing_reads = Wire::read(reader)?;
+            interface.member_setters = Wire::read(reader)?;
+            interface.trusted_actions = Wire::read(reader)?;
+            interface.member_requirements = Wire::read(reader)?;
+            interface.verb_captures = Wire::read(reader)?;
+            interface.event_floors = Wire::read(reader)?;
+            interface.region_editors = Wire::read(reader)?;
+            interface.field_scopes = Wire::read(reader)?;
+            if interface.listing_relations.is_empty()
+                && interface.listing_exports.is_empty()
+                && interface.listing_reads.is_empty()
+                && interface.member_setters.is_empty()
+                && interface.trusted_actions.is_empty()
+                && interface.member_requirements.is_empty()
+                && interface.verb_captures.is_empty()
+                && interface.event_floors.is_empty()
+                && interface.region_editors.is_empty()
+                && interface.field_scopes.is_empty()
+            {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xfa) {
+            reader.tag()?;
+            interface.module_policies = Wire::read(reader)?;
+            interface.transformations = Wire::read(reader)?;
+            if interface.module_policies.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf9) {
+            reader.tag()?;
+            interface.reviewed_writers = Wire::read(reader)?;
+            interface.ref_sites = Wire::read(reader)?;
+            interface.ref_outputs = Wire::read(reader)?;
+            interface.ref_inputs = Wire::read(reader)?;
+            if interface.reviewed_writers.is_empty()
+                && interface.ref_sites.is_empty()
+                && interface.ref_inputs.is_empty()
+            {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf8) {
+            reader.tag()?;
+            interface.owner_handlers = Wire::read(reader)?;
+            if interface.owner_handlers.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf7) {
+            reader.tag()?;
+            interface.index_reads = Wire::read(reader)?;
+            if interface.index_reads.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf6) {
+            reader.tag()?;
+            interface.opened_handlers = Wire::read(reader)?;
+            if interface.opened_handlers.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        Ok(interface)
+    }
+}
+
+record! {
+    MemberSetter {
+        field: ExportFieldId,
+        verb: ContractVerb,
+    }
+}
+
+record! {
+    MemberRequirement {
+        via: FieldId,
+        interface: InterfaceId,
+        export: ExportFieldId,
+        policy: PolicyId,
+    }
+}
+
+record! {
+    VerbCapture {
+        handler: HandlerId,
+        input: InputId,
+    }
+}
+
+record! {
+    ExportOutput {
+        name: ExportName,
+        row_type: TypeId,
+        fields: PlanTable<ExportFieldId, ExportField>,
+        label: LabelExpr,
+    }
+}
+
+/// The reserved title symbol is part of the stable export name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputKind {
+    Value,
+    Title,
+}
+
+impl ExportOutput {
+    pub fn kind(&self) -> OutputKind {
+        if self.name.current.index_key() == b"[TITLE]" {
+            OutputKind::Title
+        } else {
+            OutputKind::Value
+        }
+    }
+}
+
+record! {
+    ExportField {
+        name: ExportName,
+        field: FieldId,
+        ty: FieldType,
+    }
+}
+
+record! {
+    ExportName {
+        current: Text,
+        former: PlanKeys<Text>,
+    }
+}
+
+impl ExportName {
+    /// A provider can retain a reader's name as a declared alias (DATA-34).
+    pub fn accepts(&self, reader: &Self) -> bool {
+        self.current == reader.current || self.former.contains(&reader.current)
+    }
+}
+
+record! {
+    ExportQuery {
+        name: ExportName,
+        query: QueryId,
+        parameters: Vec<Parameter>,
+        row_type: TypeId,
+        work: WorkCounts,
+    }
+}
+
+record! {
+    ExportVerb {
+        name: ExportName,
+        handler: HandlerId,
+        argument_row_type: TypeId,
+        result: TypeId,
+        effects: EffectSummary,
+        caller_requirements: Option<PolicyId>,
+        work: WorkCounts,
+    }
+}
+
+record! {
+    MinimumInterface {
+        inputs: PlanTable<ExportFieldId, ContractField>,
+        outputs: PlanTable<ExportFieldId, ContractField>,
+        queries: PlanTable<ExportQueryId, ContractQuery>,
+        verbs: PlanTable<VerbId, ContractVerb>,
+        allow_skip: bool,
+    }
+}
+
+record! {
+    ContractField {
+        name: ExportName,
+        ty: FieldType,
+    }
+}
+
+record! {
+    ContractQuery {
+        name: ExportName,
+        parameters: Vec<Parameter>,
+        row_type: TypeId,
+    }
+}
+
+record! {
+    ContractVerb {
+        name: ExportName,
+        argument_row_type: TypeId,
+        result: TypeId,
+        caller_requirements: Option<PolicyId>,
+    }
+}
+
+record! {
+    WorkCounts {
+        rows_returned: bool,
+        changes_since_read: bool,
+        relations_scanned: PlanKeys<RelationId>,
+        reference_hops: u32,
+        other_spaces: u32,
+        first_result_round_trips: u32,
+    }
+}
+
+tagged! {
+    CollectionRead {
+        0 => None,
+        1 => Point,
+        2 => Set,
+        3 => TextSearch { relations: PlanKeys<RelationId>, indexed: bool },
+        4 => VectorSearch { relations: PlanKeys<RelationId>, indexed: bool },
+    }
+}
+
+record! {
+    DebugInfo {
+        compiler_version: String,
+        files: Vec<String>,
+        spans: Vec<SourceSpan>,
+        diagnostics: Vec<Diagnostic>,
+        author_names: PlanMap<DebugEntity, String>,
+        influences: PlanMap<InstructionSite, Vec<Influence>>,
+    }
+}
+
+record! {
+    SourceSpan {
+        file: u32,
+        start: u32,
+        length: u32,
+    }
+}
+
+record! {
+    Diagnostic {
+        severity: DiagnosticSeverity,
+        message: String,
+        span: Option<u32>,
+        related: Vec<u32>,
+    }
+}
+
+tagged! {
+    DiagnosticSeverity {
+        0 => Error,
+        1 => Notice,
+    }
+}
+
+tagged! {
+    #[derive(Ord, PartialOrd)]
+    DebugEntity {
+        0 => Type { ty: TypeId },
+        1 => Relation { relation: RelationId },
+        2 => Field { relation: RelationId, field: FieldId },
+        3 => Function { function: FunctionId },
+        4 => Input { input: InputId },
+        5 => View { view: ViewId },
+        6 => Verb { verb: VerbId },
+        7 => Policy { policy: PolicyId },
+    }
+}
+
+record! {
+    Influence {
+        span: u32,
+        kind: InfluenceKind,
+        call_chain: Vec<InstructionSite>,
+    }
+}
+
+tagged! {
+    InfluenceKind {
+        0 => Value,
+        1 => Destination,
+        2 => Branch,
+    }
+}
+
+record! {
+    /// RULING-PENDING(LABEL-97). A principal's claim about one LIFE-62 upgrade.
+    /// A present bundle hash identifies the bundle shared by both plans.
+    Succession {
+        lineage: LineageId,
+        predecessor_plan_hash: PlanHash,
+        successor_plan_hash: PlanHash,
+        bundle_hash: Option<[u8; 32]>,
+        signer: [u8; 32],
+    }
+}
+
+/// ML-DSA-65 public key and signature on the portable succession wire.
+pub type SuccessionSignature = [u8; 5_261];
+
+record! {
+    /// RULING-PENDING(LABEL-97). The signature covers the canonical claim
+    /// including its domain. Decoding alone establishes no trust.
+    SuccessionStatement {
+        claim: Succession,
+        signature: SuccessionSignature,
+    }
+}
+
+#[cfg(test)]
+mod tests;

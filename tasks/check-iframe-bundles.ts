@@ -1,11 +1,9 @@
 #!/usr/bin/env -S deno run --allow-read --allow-run
 /**
  * Holds every committed iframe guest bundle to the bundle its guest source
- * builds now. A `guest.js` is build output the pattern reads as a data file,
- * and it inlines everything the guest imports: `@commonfabric/iframe-sandbox`,
- * part of the data model's codec, and pinned `npm:` modules. A change to any of
- * those leaves the committed bundle running the guest as it was, and no other
- * check sees it, because nothing compiles the bundle again.
+ * builds now. A compiled pattern's script includes the guest module in
+ * its build. Check the emitted sources as well as the committed bytes
+ * so a type-only import cannot stand in for the bridge.
  *
  * Each bundle is built with `iframe-guest-bundles.ts`, the one command every
  * guest bundle is built with, and compared byte for byte with the committed
@@ -23,14 +21,28 @@
  * output, and is held to the lockfile as it stands.
  */
 
-import { basename } from "@std/path";
+import { walk } from "@std/fs/walk";
+import {
+  basename,
+  dirname,
+  fromFileUrl,
+  join,
+  relative,
+  resolve,
+} from "@std/path";
 
-import { runOnRoot } from "./root-argument.ts";
-import { PATTERNS_DIR } from "./pattern-files.ts";
 import {
   bundleIframeGuest,
-  collectGuestBundles,
+  GUEST_BUNDLE_ARGS,
+  type GuestBundle,
 } from "./iframe-guest-bundles.ts";
+import {
+  isIframeGuestBundle,
+  normalizePatternPath,
+  PATTERNS_DIR,
+  REPO_ROOT,
+} from "./pattern-files.ts";
+import { runOnRoot } from "./root-argument.ts";
 
 /** One bundle the check found wrong, and what is wrong with it. */
 export interface Problem {
@@ -50,6 +62,79 @@ export interface BundleReport {
   problems: Problem[];
 }
 
+/** Finds guest bundles under any pattern name, excluding baselines. */
+export async function collectBundles(dir: string) {
+  const bundles: GuestBundle[] = [];
+  for await (
+    const entry of walk(dir, {
+      includeDirs: false,
+      match: [/(^|[\\/])guest\.js$/],
+      skip: [/(^|[\\/])baselines([\\/]|$)/],
+    })
+  ) {
+    if (!entry.isFile || entry.name !== "guest.js") continue;
+    const sources = [];
+    for await (const sibling of Deno.readDir(dirname(entry.path))) {
+      if (sibling.isFile && /^guest\.tsx?$/.test(sibling.name)) {
+        sources.push(join(dirname(entry.path), sibling.name));
+      }
+    }
+    bundles.push({
+      bundle: entry.path,
+      source: sources.length === 1 ? sources[0] : undefined,
+    });
+  }
+  return bundles.sort((a, b) =>
+    a.bundle < b.bundle ? -1 : a.bundle > b.bundle ? 1 : 0
+  );
+}
+
+/**
+ * Checks the sources that actually contributed code. Type imports and
+ * unused value imports can both disappear from the emitted guest.
+ */
+async function usesGuestModule(
+  source: string,
+  frozen: boolean,
+): Promise<boolean> {
+  const cwd = dirname(source);
+  const result = await new Deno.Command(Deno.execPath(), {
+    cwd,
+    stdin: "null",
+    args: [
+      ...GUEST_BUNDLE_ARGS,
+      ...(frozen ? ["--frozen"] : []),
+      "--sourcemap=inline",
+      basename(source),
+    ],
+  }).output();
+  const decoder = new TextDecoder();
+  if (!result.success) throw new Error(decoder.decode(result.stderr));
+  const marker = "//# sourceMappingURL=data:application/json;base64,";
+  const comment = decoder.decode(result.stdout).trimEnd().split("\n").at(-1)!;
+  if (!comment.startsWith(marker)) throw new Error("Missing guest source map");
+  const map: { sources: string[] } = JSON.parse(decoder.decode(
+    Uint8Array.fromBase64(comment.slice(marker.length)),
+  ));
+  const connect = join(
+    REPO_ROOT,
+    "base",
+    "pattern-language",
+    "guest",
+    "connect.ts",
+  );
+  return map.sources.some((sourcePath) => {
+    if (sourcePath.startsWith("file://")) {
+      return fromFileUrl(sourcePath) === connect;
+    }
+    try {
+      return resolve(cwd, decodeURIComponent(sourcePath)) === connect;
+    } catch {
+      return resolve(cwd, sourcePath) === connect;
+    }
+  });
+}
+
 /**
  * Checks every guest bundle under `dir`, rebuilding the stale ones in place
  * when `write` is set, and reports what was found.
@@ -58,7 +143,7 @@ export async function runBundleCheck(
   dir: string,
   write: boolean,
 ): Promise<BundleReport> {
-  const bundles = await collectGuestBundles(dir);
+  const bundles = await collectBundles(dir);
   const problems: Problem[] = [];
   const written: string[] = [];
 
@@ -73,7 +158,23 @@ export async function runBundleCheck(
     }
     let built: Uint8Array;
     try {
-      built = await bundleIframeGuest(source, { frozen: !write });
+      const frozen = !write;
+      built = await bundleIframeGuest(source, { frozen });
+      // External trees can still hold Cell iframe patterns. All guests in
+      // this repository's compiled tree use the row bridge, whatever the name.
+      const path = normalizePatternPath(relative(REPO_ROOT, bundle));
+      if (
+        (path.startsWith(`${PATTERNS_DIR}/`) ||
+          !isIframeGuestBundle(bundle, dir)) &&
+        !await usesGuestModule(source, frozen)
+      ) {
+        problems.push({
+          bundle,
+          detail:
+            "Must include `@commonfabric/pattern-language/guest` in the guest build.",
+        });
+        continue;
+      }
     } catch (error) {
       // A source that does not build is reported with the build's own
       // diagnostics, and the walk goes on to the remaining bundles.
@@ -133,9 +234,7 @@ export async function main(
     console.error(`  ${bundle}\n    ${detail}`);
   }
   console.error(
-    `\nA guest bundle is build output, and inlines everything its guest ` +
-      `imports, so a change to the guest, to \`@commonfabric/iframe-sandbox\`, ` +
-      `or to the data model leaves it stale until it is rebuilt. Run ` +
+    `\nCheck each guest's imports and source. To rebuild stale bundles, run ` +
       `\`deno task bundle-iframe-guests\` and commit the bundles it rewrites.`,
   );
   return 1;

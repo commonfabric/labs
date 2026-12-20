@@ -1,105 +1,112 @@
-/**
- * A checklist of projects whose items can be checked off or removed. Its add
- * buttons append a new numbered project to the list.
- */
-import {
-  action,
-  Default,
-  handler,
-  NAME,
-  pattern,
-  UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
 
-interface ProjectItem {
-  id: string;
+/** A shared checklist with numbered additions and row-specific actions. */
+
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+/** A project's row reference stays stable when its completion changes. */
+export interface ProjectItem {
+  /** Label shown beside the checkbox. */
   title: string;
+
+  /** Whether the project is complete. */
   done: boolean;
 }
 
-interface ProjectListInput {
-  items?: Writable<
-    ProjectItem[] | Default<[]>
-  >;
-}
+/** The ordered projects a parent can supply. */
+export type ProjectListInput = { items: Default<ProjectItem[], []> };
 
-export interface ProjectListOutput {
-  [NAME]: string;
-  [UI]: VNode;
-  items: Writable<ProjectItem[]>;
-}
+/** Appends a supplied title or numbers a new project by list length. */
+export const addItem = handler<{ title?: string }, ProjectListInput>((e, s) => {
+  const title = e.title ?? `Project ${s.items.length + 1}`;
+  s.items.push({ title, done: false });
+});
 
-// Exported for tests. Writes through the element's cell (`.key(index)`) —
-// rebuilding the array with a fresh object literal for the toggled item would
-// re-mint its entity identity and orphan previously-held references (see
-// patterns/product/primitives/editable-list.tsx).
-export const toggleItem = handler<
-  void,
-  { index: number; items: Writable<ProjectItem[]> }
->(
-  (_, { index, items }) => {
-    const list = items.get();
-    if (index < 0 || index >= list.length) return;
-    items.key(index).key("done").set(!list[index].done);
+/** Toggles a project by position, ignoring an index outside the list. */
+export const toggleItem = handler<{ index: number }, ProjectListInput>(
+  ({ index }, s) => {
+    if (index < 0 || index >= s.items.length) return;
+    const item = s.items.find((_, position) => position === index);
+    if (item !== undefined) item.done = !item.done;
   },
 );
 
-const removeItem = handler<
-  void,
-  { index: number; items: Writable<ProjectItem[]> }
->(
-  (_, { index, items }) => {
-    const list = items.get();
-    items.set(list.filter((_, i) => i !== index));
+/** Acts on the rendered project even when another row moves. */
+export const toggleRow = handler<{ item: ProjectItem }, ProjectListInput>(
+  ({ item }, s) => {
+    if (s.items.includes(item)) item.done = !item.done;
   },
 );
 
-export default pattern<ProjectListInput, ProjectListOutput>(({ items }) => {
-  const addItem = action(() => {
-    const id = Math.random().toString(36).slice(2, 8);
-    items.set([
-      ...items.get(),
-      { id, title: `Project ${items.get().length + 1}`, done: false },
-    ]);
-  });
+const removeItem = handler<{ item: ProjectItem }, ProjectListInput>(
+  ({ item }, s) => {
+    if (s.items.includes(item)) s.items.remove(item);
+  },
+);
 
+/** Shows the list in insertion order and addresses each control by row. */
+export const ProjectList = pattern((s: PatternState<ProjectListInput>) => {
+  const add = addItem(s);
+  const toggle = toggleRow(s);
+  const remove = removeItem(s);
   return {
-    [NAME]: "Project List",
+    name: "Project List",
+    items: s.items,
+    titles: s.items.map((item) => item.title),
+    completed: s.items.map((item) => item.done),
+    add,
+    toggle,
+    toggleItem: toggleItem(s),
+    remove,
     [UI]: (
-      <cf-vstack gap="1" style={{ maxWidth: "400px" }}>
-        {items.map((item, index) => (
-          <cf-list-item label={item.title}>
+      <section style="max-width:25rem;display:grid;gap:0.5rem">
+        {s.items.map((item) => (
+          <div style="display:flex;align-items:center;gap:0.5rem">
             <cf-checkbox
-              slot="icon"
-              $checked={item.done}
-              oncf-change={toggleItem({ index, items })}
+              role="checkbox"
+              aria-label={item.done
+                ? `Reopen ${item.title}`
+                : `Complete ${item.title}`}
+              checked={item.done}
+              onClick={() => toggle({ item })}
             />
-            <cf-button
-              slot="action"
-              color="neutral"
-              variant="ghost"
-              size="icon"
-              onClick={removeItem({ index, items })}
+            <span style="flex:1">{item.title}</span>
+            <button
+              type="button"
+              aria-label={`Remove ${item.title}`}
+              onClick={() => remove({ item })}
             >
-              x
-            </cf-button>
-          </cf-list-item>
+              ×
+            </button>
+          </div>
         ))}
-        <div style={{ display: "flex", gap: "9px", paddingTop: "8px" }}>
-          <cf-button color="neutral" variant="outline" onClick={addItem}>
+        <div style="display:flex;gap:9px;padding-top:8px">
+          <button type="button" onClick={() => add({})}>+ Label</button>
+          <button
+            type="button"
+            aria-label="Add second label"
+            onClick={() => add({})}
+          >
             + Label
-          </cf-button>
-          <cf-button color="neutral" variant="outline" onClick={addItem}>
+          </button>
+          <button
+            type="button"
+            aria-label="Add third label"
+            onClick={() => add({})}
+          >
             + Label
-          </cf-button>
-          <cf-button color="neutral" variant="outline" onClick={addItem}>
-            + Label
-          </cf-button>
+          </button>
         </div>
-      </cf-vstack>
+      </section>
     ),
-    items,
   };
 });
+
+export default ProjectList;

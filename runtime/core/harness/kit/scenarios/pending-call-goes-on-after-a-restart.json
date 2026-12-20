@@ -1,0 +1,199 @@
+{
+  "title": "A run whose call is pending on a person goes on with the endpoint's later outcome after the harness was restarted",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "TOOL-12"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "TOOL-12",
+      "TOOL-40",
+      "TOOL-45",
+      "AGENT-47"
+    ],
+    "tests": [
+      "T-TOOL-9"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "spaces": [
+                "did:key:z6MkShop"
+              ]
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "confirm_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "confirm_order",
+            "title": "confirm_order",
+            "description": "The kit's tool confirm_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "confirm_order",
+            "outcome": {
+              "disposition": {
+                "state": "pending",
+                "on": "person"
+              }
+            },
+            "then": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "confirmed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "confirm_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Confirmed."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Order two loaves.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "await_call": {
+        "endpoint": "bakery",
+        "call": 1
+      }
+    },
+    {
+      "kill": {}
+    },
+    {
+      "resolve": {
+        "endpoint": "bakery",
+        "call": 1
+      }
+    },
+    {
+      "await_run_end": {}
+    }
+  ],
+  "expect": [
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "confirm_order": 1
+        },
+        "sends": [
+          1
+        ],
+        "all_authorized": true
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "confirm_order",
+              "contains": [
+                "confirmed"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Confirmed."
+        }
+      }
+    }
+  ]
+}

@@ -6,10 +6,6 @@ name: Benchmarks
 # cadence. Scheduled runs use the 32-core hosted runner; use the manual
 # trigger to measure a specific commit.
 #
-# The browser benchmarks drive a browser against a running toolshed; the steps
-# that build and start that server are part of this job for their sake. See
-# docs/development/BENCHMARKS.md.
-#
 # A hosted runner is not a machine. A 32-core hosted runner has served six
 # processor models over a forty-five day stretch, and two runs on one model
 # can be a fifth apart on work that touches no repository code at all,
@@ -25,6 +21,9 @@ on:
     - cron: "0 */4 * * *" # Every 4 hours
   workflow_dispatch: {} # Allow manual trigger
 
+permissions:
+  contents: read
+
 jobs:
   benchmarks:
     name: "Run Benchmarks"
@@ -39,84 +38,14 @@ jobs:
       - name: 🔍 Verify lock file & install dependencies
         uses: ./.github/actions/deno-install
 
-      # The browser benchmark loads the shell the way a person does, so it needs
-      # the server that serves it. The compiled binary carries the built shell;
-      # a toolshed run from source serves nothing without one.
-      - name: 🏗️ Build toolshed binary
-        run: deno task build-binaries toolshed
-        env:
-          COMMIT_SHA: ${{ github.sha }}
-          EXPERIMENTAL_SERVER_EXECUTION: "false"
-          # A benchmark's binary is not a release: the compiler-input
-          # fingerprint spares it the corpus compile a shipped build pays for.
-          CF_COMPILE_CACHE_VERSION: inputs
-
-      - name: 🔌 Start Toolshed server for the browser benchmark
-        env:
-          EXPERIMENTAL_SERVER_EXECUTION: "false"
-        run: |
-          chmod +x ./dist/toolshed
-          # --background returns once the server has bound its port, so the
-          # benchmark step never races a not-yet-listening server.
-          CFTS_AI_GATEWAY_URL="" \
-          CFTS_AI_LLM_ANTHROPIC_API_KEY=fake \
-          ./dist/toolshed \
-            --background --log-file="$RUNNER_TEMP/toolshed.log"
-
-      # For Astral
-      # https://github.com/lino-levan/astral/blob/f5ef833b2c5bde3783564a6b925073d5d46bb4b8/README.md#no-usable-sandbox-with-user-namespace-cloning-enabled
-      - name: 🛡️ Disable AppArmor restriction for the browser benchmark
-        shell: bash
-        run: |
-          sysctl_path=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-          if [[ -e "$sysctl_path" ]]; then
-            printf '0\n' | sudo tee "$sysctl_path" >/dev/null
-          else
-            echo "AppArmor unprivileged-userns sysctl is unavailable; no change required."
-          fi
-
-      # The order files are listed in is not the order they run in. `deno bench`
-      # picks its own, and holds to it: listing these same files in the reverse
-      # order produces the identical report, and repeated runs of one order agree
-      # with each other. What it picks puts the two browser files first and the
-      # machine calibration near the end. That is stable enough for the
-      # calibration to measure the same point of the job every time, which is
-      # what makes it comparable across runs, but it is not something this list
-      # chooses. Adding a file here does not place it.
       - name: 🏋️ Run benchmarks
-        env:
-          CF_LOG_LEVEL: silent
-          API_URL: http://localhost:8000/
-          EXPERIMENTAL_SERVER_EXECUTION: "false"
         run: |
           mkdir -p bench-results
           deno bench --json -A --v8-flags=--expose-gc \
-            runtime/runner/test/*.bench.ts \
             base/collections/src/cache.bench.ts \
             base/collections/test/string-tuple-key.bench.ts \
             base/js-values/test/deep-equal.bench.ts \
-            runtime/fuse/entity-projection.bench.ts \
-            runtime/memory/test/v2-entity-id-list.bench.ts \
-            runtime/memory/test/v2-cached-patch-replay.bench.ts \
-            runtime/memory/test/v2-engine-read.bench.ts \
-            runtime/memory/test/v2-path.bench.ts \
-            runtime/memory/test/v2-refresh-schema-closure.bench.ts \
-            runtime/memory/test/v2-refresh-shared-record.bench.ts \
-            runtime/memory/test/v2-query-coverage.bench.ts \
-            runtime/memory/test/v2-query-churn.bench.ts \
-            base/data-model/bench/hashing.bench.ts \
-            base/data-model/bench/codec-json.bench.ts \
-            runtime/piece/test/piece-cold-runtime.bench.ts \
             dashboard/machine-calibration.bench.ts \
-            patterns/integration/topic-board-navigation.bench.ts \
-            patterns/integration/topic-board-scale.bench.ts \
-            patterns/integration/lunch-poll-vote-burst.bench.ts \
-            patterns/integration/lunch-poll-read-scale.bench.ts \
-            patterns/integration/fabrichat-room.bench.ts \
-            patterns/integration/fabrichat-room-scale.bench.ts \
-            patterns/integration/fabrichat-send-burst.bench.ts \
-            patterns/integration/fabrichat-setup.bench.ts \
-            patterns/integration/piece-grid-stopped.bench.ts \
             > bench-results/results.json \
             2> >(tee bench-results/diagnostics.log >&2)
 
@@ -148,13 +77,26 @@ jobs:
           retention-days: 90
           if-no-files-found: ignore
 
-      # A separate artifact: the dashboard reads the first JSON file in
-      # bench-results, so nothing else belongs beside results.json.
-      - name: 📋 Upload toolshed log
-        if: always()
+  compiled-row:
+    name: "Measure compiled row Topics workloads"
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🏋️ Measure release builds
+        working-directory: runtime/core
+        run: |
+          cargo test --release --locked -p commonfabric-core-workloads \
+            --test topics-figures -- --measure > "$RUNNER_TEMP/topics-figures.jsonl"
+          jq -es '.[0].mode == "release" and any(.[]; .kind == "figure")' "$RUNNER_TEMP/topics-figures.jsonl"
+
+      - name: 📤 Upload compiled row measurements
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: bench-toolshed-log
-          path: ${{ runner.temp }}/toolshed.log
-          retention-days: 14
-          if-no-files-found: ignore
+          name: compiled-row-bench-results
+          path: ${{ runner.temp }}/topics-figures.jsonl
+          retention-days: 90
+          if-no-files-found: error

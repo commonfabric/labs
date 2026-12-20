@@ -1,0 +1,113 @@
+{
+  "title": "A later turn of a session sends the model the earlier turns, in order, before its own prompt",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-49"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "The word is rye."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "It was rye."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Pick a word."
+          }
+        ]
+      }
+    },
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Which word was it?"
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "equals": "Pick a word."
+            }
+          },
+          {
+            "message": {
+              "role": "assistant",
+              "equals": "The word is rye."
+            }
+          },
+          {
+            "message": {
+              "role": "user",
+              "equals": "Which word was it?"
+            }
+          }
+        ],
+        "ends_with": [
+          {
+            "message": {
+              "role": "user",
+              "equals": "Which word was it?"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "number": 1,
+        "state": "completed"
+      }
+    },
+    {
+      "run": {
+        "number": 2,
+        "state": "completed",
+        "message": {
+          "equals": "It was rye."
+        }
+      }
+    }
+  ]
+}

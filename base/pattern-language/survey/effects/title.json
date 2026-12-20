@@ -1,0 +1,12 @@
+{
+  "model": "small",
+  "prompt": "Call the plumber on Monday.",
+  "schema": {
+    "properties": {
+      "title": { "description": "The title of the chat", "type": "string" }
+    },
+    "required": ["title"],
+    "type": "object"
+  },
+  "system": "Return a JSON object with a title field containing one to three words about the following content."
+}

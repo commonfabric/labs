@@ -1,0 +1,6054 @@
+//! Live directory sessions exercise administration, sharing and scope.
+#![cfg(not(target_arch = "wasm32"))]
+#![forbid(unsafe_code)]
+
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[path = "support/release_cli.rs"]
+mod release_cli;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
+
+use commonfabric_core_abi::{
+    administration::{Condition, Options},
+    session::{ClientKind, Control, Open},
+    source::{LockMode, SourceBundle, SourceMessage},
+    space::{arguments, invitation_arguments},
+};
+use commonfabric_core_exec::space_instance::{
+    self as core, PrincipalId, ReviewSurface, Role, SpaceVerb, SpaceVerbId, Subject,
+    space_review_signing_bytes,
+};
+use commonfabric_core_identity::{Delegation, DelegationId, Kind, MlDsa65Did, Scope, Target};
+use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_server::directory::sharded_path;
+use commonfabric_core_server::{
+    HostResult,
+    auth::{Auth, PROTOCOL, did},
+    directory::CreationPolicy,
+    http::serve_directory,
+    lifecycle::{
+        SessionConfig,
+        chain::{Policy, Revocations},
+        open_bytes,
+    },
+    protocol::*,
+};
+
+use futures_util::{SinkExt, StreamExt};
+use socket::{LIMIT, Socket, key};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+include!("support/directory.rs");
+use call::Value;
+use commonfabric_core_abi::source::SaveResult;
+use commonfabric_core_identity::Role as Ceiling;
+
+const SOURCE: &str = r#"
+import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Item = {title:string; priority:Default<number,1>};
+type State = {items:Default<Item[],[]>};
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.items.length}));
+"#;
+
+async fn save(
+    s: &mut Socket,
+    target: Space,
+    text: &str,
+    lock: Option<Vec<u8>>,
+    o: Options,
+) -> (SaveResult, Options) {
+    let msg = SourceMessage::SavePattern {
+        request_id: 4,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: if lock.is_some() {
+            LockMode::Check
+        } else {
+            LockMode::Init
+        },
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), text.into())].into(),
+            lock,
+        },
+    };
+    save_message(s, msg, o).await
+}
+
+async fn save_message(s: &mut Socket, msg: SourceMessage, o: Options) -> (SaveResult, Options) {
+    let bytes = exchange(s, msg.encode_with(&o).unwrap()).await;
+    let (
+        SourceMessage::SavePatternResult {
+            result, outcome, ..
+        },
+        options,
+    ) = SourceMessage::decode_with(&bytes).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        outcome.is_some(),
+        matches!(result, SaveResult::Accepted { .. })
+    );
+    (result, options)
+}
+
+fn options(n: u8, condition: Condition) -> Options {
+    Options {
+        condition: Some(condition),
+        client_event_id: Some(vec![n; 32]),
+        ..Default::default()
+    }
+}
+
+async fn install(s: &mut Socket, target: Space) -> (Vec<u8>, [u8; 32]) {
+    let (result, o) = save(s, target, SOURCE, None, options(1, Condition::First)).await;
+    let SaveResult::Accepted {
+        lock, plan_hash, ..
+    } = result
+    else {
+        panic!("{result:?} {o:?}")
+    };
+    assert_eq!(o.revision, Some(1));
+    (lock, plan_hash)
+}
+
+#[tokio::test]
+async fn conditional_save_check_and_redelivery_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut s = server.socket(1).await;
+    let target = (id(10), create(&mut s, &genesis(10, 1, 7)).await);
+    let (lock, hash) = install(&mut s, target).await;
+    let text = format!("// edited\n{SOURCE}");
+    let mut check = options(2, Condition::ExpectedRevision(1));
+    check.check = true;
+    let (_, o) = save(&mut s, target, &text, Some(lock.clone()), check).await;
+    assert!(o.check);
+    assert_eq!(o.report.unwrap().refusal, None);
+    let (result, o) = save(
+        &mut s,
+        target,
+        &text,
+        Some(lock.clone()),
+        options(2, Condition::ExpectedRevision(1)),
+    )
+    .await;
+    assert!(
+        matches!(result,SaveResult::Accepted{plan_hash,..} if plan_hash==hash),
+        "{result:?} {o:?}"
+    );
+    assert_eq!(o.revision, Some(2));
+    for (n, c) in [
+        (3, Condition::First),
+        (4, Condition::ExpectedRevision(1)),
+        (6, Condition::ExpectedPlan([0; 32])),
+    ] {
+        let (_, o) = save(&mut s, target, SOURCE, Some(lock.clone()), options(n, c)).await;
+        assert_eq!(o.revision, Some(2));
+        assert_eq!(o.report.unwrap().refusal.as_deref(), Some("guard"));
+    }
+    drop(server);
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut s = server.socket(1).await;
+    let replay = save(
+        &mut s,
+        target,
+        "invalid source",
+        None,
+        options(2, Condition::ExpectedRevision(1)),
+    )
+    .await;
+    assert_eq!(replay, (result, o));
+    let (_, o) = save(
+        &mut s,
+        target,
+        SOURCE,
+        Some(lock.clone()),
+        options(5, Condition::ExpectedPlan(hash)),
+    )
+    .await;
+    assert_eq!(o.report.unwrap().refusal.as_deref(), Some("guard"));
+    let (_, o) = save(
+        &mut s,
+        target,
+        SOURCE,
+        Some(lock),
+        options(7, Condition::ExpectedRevision(2)),
+    )
+    .await;
+    assert_eq!(o.revision, Some(3));
+    drop(server);
+}
+
+fn one(value: impl Into<Vec<u8>>) -> Vec<u8> {
+    arguments(&[(1, Value::Bytes(value.into()))].into()).unwrap()
+}
+
+fn result(f: &FrameMessage) -> &Value {
+    let Outcome::Receipt(o) = &f.replies[0].kind else {
+        panic!("{f:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(v),
+        ..
+    } = &o.disposition
+    else {
+        panic!("{o:?}")
+    };
+    v
+}
+
+async fn read(
+    s: &mut Socket,
+    target: Space,
+    view: u32,
+    parameters: Vec<u8>,
+    branch: Option<u64>,
+) -> ServerMessage {
+    ServerMessage::decode(&read_bytes(s, target, view, parameters, branch).await).unwrap()
+}
+
+async fn read_bytes(
+    s: &mut Socket,
+    target: Space,
+    view: u32,
+    parameters: Vec<u8>,
+    branch: Option<u64>,
+) -> Vec<u8> {
+    let ClientMessage::Subscribe(mut m) =
+        ClientMessage::decode(&subscription(target.0, target.1, view)).unwrap()
+    else {
+        panic!()
+    };
+    m.parameters = parameters;
+    let bytes = m
+        .encode_scoped(
+            &ReadOptions {
+                once: true,
+                ..Default::default()
+            },
+            branch,
+        )
+        .unwrap();
+    exchange(s, bytes).await
+}
+
+// A fresh socket puts every refusal at the same sequence number (T-SHARE-4).
+async fn refused_preview(
+    server: &Server,
+    target: Space,
+    id: [u8; 16],
+    secret: Option<[u8; 32]>,
+) -> Vec<u8> {
+    let mut parameters = one(id);
+    parameters.drain(4..8);
+    if let Some(secret) = secret {
+        parameters[..4].copy_from_slice(&2u32.to_le_bytes());
+        parameters.extend_from_slice(&one(secret)[8..]);
+    }
+    let mut outsider = server.connect(5).await;
+    let bytes = read_bytes(&mut outsider, target, 5, parameters, None).await;
+    assert!(matches!(
+        ServerMessage::decode(&bytes),
+        Ok(ServerMessage::Refusal(_))
+    ));
+    bytes
+}
+
+#[tokio::test]
+async fn t_space_12_native_client_requires_confirmation_and_records_membership_across_restart() {
+    use commonfabric_core_client::{Client, Credentials, Journal, Surface, parse_lenient};
+    use commonfabric_core_store::binding::Store;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (owner, target) = setup(&server).await;
+    drop(owner);
+    let journal = dir.path().join("journal");
+    let mut client = Client::connect(
+        &format!("ws://{}", server.addr),
+        Arc::new(Credentials {
+            signer: key(1),
+            chain: vec![],
+            scope: None,
+            deployment: Some(key(99).did().clone()),
+        }),
+        Journal(journal.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    let verb = |name: &str| {
+        parse_lenient(
+            &format!("cf://{}/{}/~space/{name}", server.addr, did(&target.0)),
+            None,
+        )
+        .unwrap()
+    };
+    let grant = json!({"subject":hex::encode(id(3)), "role":Role::Reader as u8});
+    let revoke = json!({"subject":hex::encode(id(3))});
+    let declined = client
+        .call_reviewed(
+            &verb("grant"),
+            grant.clone(),
+            [1; 32],
+            Surface::Native,
+            &mut |terms| {
+                assert_eq!(
+                    terms["arguments"],
+                    json!({"subject":did(&id(3)),"role":"reader"})
+                );
+                Ok(false)
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(declined.to_string().contains("evidence"));
+    assert!(
+        client
+            .call_reviewed(
+                &verb("leave"),
+                json!({}),
+                [1; 32],
+                Surface::Native,
+                &mut |_| panic!("Unexpected review")
+            )
+            .await
+            .is_err()
+    );
+    assert!(!journal.exists());
+    for (name, args, n) in [("grant", grant, 2), ("revoke", revoke, 3)] {
+        let mut confirmed = false;
+        let reply = client
+            .call_reviewed(&verb(name), args, [n; 32], Surface::Native, &mut |terms| {
+                assert_eq!(terms["principal"], did(&id(1)));
+                assert_eq!(terms["verb"], name);
+                assert_eq!(terms["arguments"]["subject"], did(&id(3)));
+                assert!(terms["expires_at_ms"].as_u64().unwrap() > now());
+                confirmed = true;
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        assert!(confirmed);
+        assert_eq!(reply.json["status"], "committed", "{:?}", reply.json);
+    }
+    drop(client);
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    assert_eq!(subscribe(&mut owner, target, 4).await.positions.space, 3);
+    server.stop().await;
+    let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    let space = core::SpaceInstance::open(Store::open(path).unwrap(), true).unwrap();
+    let changes = space.changes(PrincipalId(id(1))).unwrap();
+    assert_eq!(changes.len(), 3);
+    for (change, cause) in changes[1..]
+        .iter()
+        .zip([core::ChangeCause::Grant, core::ChangeCause::Revoke])
+    {
+        assert_eq!(change.subject, person(3));
+        assert_eq!(change.cause, cause);
+        assert_eq!(change.surface, Some(Surface::Native));
+        assert!(change.evidence_digest.is_some());
+    }
+}
+
+#[tokio::test]
+async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let mut guest = server.connect(3).await;
+    let invitation = [7; 16];
+    let gift = SpaceVerb::Invite(core::Invite {
+        id: invitation,
+        role: Role::Reader,
+        addressee: Some(PrincipalId(id(3))),
+        max_uses: 1,
+        expires_at_ms: now() as i64 + 50000,
+        note: "Join",
+        space_name: Some("Café"),
+        inviter_name: Some("Renée"),
+        secret: None,
+    });
+    let challenge = nonce(&mut owner, target.0, gift.id()).await;
+    let SpaceVerb::Invite(terms) = gift else {
+        unreachable!()
+    };
+    let expired = SpaceVerb::Invite(core::Invite {
+        expires_at_ms: 1,
+        ..terms
+    });
+    let bad_proof = evidence(1, target.0, gift.id(), &expired.arguments(), challenge);
+    let bad_issue = event(
+        target,
+        8,
+        gift.id(),
+        invitation_arguments(expired).unwrap(),
+        Some(bad_proof),
+    );
+    assert!(matches!(
+        invoke(&mut owner, bad_issue).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    let proof = evidence(1, target.0, gift.id(), &gift.arguments(), challenge);
+    let mut issue = event(
+        target,
+        1,
+        gift.id(),
+        invitation_arguments(gift).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(
+        result(&invoke(&mut owner, issue.clone()).await),
+        &Value::Unit
+    );
+    issue.client_event_id = vec![9; 32];
+    assert!(matches!(
+        invoke(&mut owner, issue).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    let mut preview = one(invitation);
+    preview.drain(4..8);
+    let ServerMessage::First(first) = read(&mut guest, target, 5, preview, None).await else {
+        panic!("Expected a preview")
+    };
+    for bytes in [id(1).as_slice(), "Café".as_bytes(), "Renée".as_bytes()] {
+        assert!(first.rows.windows(bytes.len()).any(|part| part == bytes));
+    }
+    let expected = refused_preview(&server, (id(44), target.1), invitation, None).await;
+    for id in [[8; 16], invitation] {
+        assert_eq!(refused_preview(&server, target, id, None).await, expected);
+    }
+    let join = event(target, 2, SpaceVerbId::Redeem, one(invitation), None);
+    let mut missing = join.clone();
+    missing.space = id(44).to_vec();
+    let mut wrong = join.clone();
+    wrong.arguments = one([8; 16]);
+    let miss = exchange(&mut guest, ClientMessage::Event(missing).encode().unwrap()).await;
+    let bad = exchange(&mut guest, ClientMessage::Event(wrong).encode().unwrap()).await;
+    assert_eq!(&miss[18..], &bad[18..]);
+    assert!(matches!(
+        result(&invoke(&mut guest, join).await),
+        Value::Record(_)
+    ));
+    assert!(matches!(
+        read(&mut guest, target, 2, vec![], None).await,
+        ServerMessage::First(_)
+    ));
+    for view in [6, 7] {
+        assert!(matches!(
+            read(&mut owner, target, view, vec![], None).await,
+            ServerMessage::First(_)
+        ));
+        assert!(matches!(
+            read(&mut guest, target, view, vec![], None).await,
+            ServerMessage::Refusal(_)
+        ));
+    }
+    let secret = [88; 32];
+    let by_secret = SpaceVerb::Invite(core::Invite {
+        id: [12; 16],
+        addressee: None,
+        secret: Some(&secret),
+        ..terms
+    });
+    let challenge = nonce(&mut owner, target.0, by_secret.id()).await;
+    let proof = evidence(
+        1,
+        target.0,
+        by_secret.id(),
+        &by_secret.arguments(),
+        challenge,
+    );
+    let issue = event(
+        target,
+        10,
+        by_secret.id(),
+        invitation_arguments(by_secret).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    assert_eq!(
+        refused_preview(&server, target, [12; 16], Some([42; 32])).await,
+        expected
+    );
+    let mut stranger = server.connect(4).await;
+    for offered in [None, Some([42; 32])] {
+        let args = invitation_arguments(SpaceVerb::Redeem(
+            [12; 16],
+            offered.as_ref().map(|a| a.as_slice()),
+        ))
+        .unwrap();
+        let invalid = event(target, 2, SpaceVerbId::Redeem, args, None);
+        let bytes = exchange(
+            &mut stranger,
+            ClientMessage::Event(invalid).encode().unwrap(),
+        )
+        .await;
+        assert_eq!(&miss[18..], &bytes[18..]);
+    }
+    let args = invitation_arguments(SpaceVerb::Redeem([12; 16], Some(&secret))).unwrap();
+    assert!(matches!(
+        result(
+            &invoke(
+                &mut stranger,
+                event(target, 11, SpaceVerbId::Redeem, args, None)
+            )
+            .await
+        ),
+        Value::Record(_)
+    ));
+    assert_eq!(
+        refused_preview(&server, target, [12; 16], Some(secret)).await,
+        expected
+    );
+    let spare = SpaceVerb::Invite(core::Invite {
+        id: [13; 16],
+        addressee: Some(PrincipalId(id(5))),
+        ..terms
+    });
+    let challenge = nonce(&mut owner, target.0, spare.id()).await;
+    let proof = evidence(1, target.0, spare.id(), &spare.arguments(), challenge);
+    let issue = event(
+        target,
+        12,
+        spare.id(),
+        invitation_arguments(spare).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    let withdraw = event(target, 3, SpaceVerbId::Withdraw, one([13; 16]), None);
+    assert_eq!(result(&invoke(&mut owner, withdraw).await), &Value::Unit);
+    assert_eq!(
+        refused_preview(&server, target, [13; 16], None).await,
+        expected
+    );
+    commit(&mut owner, target, 4, SpaceVerb::Revoke(person(3))).await;
+    assert!(matches!(
+        read(&mut guest, target, 2, vec![], None).await,
+        ServerMessage::Refusal(_)
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn administration_branch_and_reviewed_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let (lock, _) = install(&mut owner, target).await;
+    let lineage = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
+        .unwrap()
+        .lineage;
+    let lineage = hex::decode(&lineage).unwrap();
+    let create = arguments(
+        &[
+            (1, Value::Bytes(lineage.to_vec())),
+            (2, Value::Record(Default::default())),
+            (3, Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let instance = result(
+        &invoke(
+            &mut owner,
+            event(target, 2, SpaceVerbId::Instantiate, create, None),
+        )
+        .await,
+    )
+    .clone();
+    let Value::Bytes(instance) = instance else {
+        panic!()
+    };
+    let branch = invoke(
+        &mut owner,
+        event(
+            target,
+            3,
+            SpaceVerbId::Branch,
+            one(2u64.to_le_bytes()),
+            None,
+        ),
+    )
+    .await;
+    let Value::Bytes(b) = result(&branch) else {
+        panic!()
+    };
+    let branch_id = u64::from_le_bytes(b.as_slice().try_into().unwrap());
+    let scoped =
+        |frame| commonfabric_core_abi::administration::on_branch(frame, branch_id).unwrap();
+    let describe = Describe {
+        request_id: 7,
+        space: target.0,
+        instance: instance.as_slice().try_into().unwrap(),
+    }
+    .encode()
+    .unwrap();
+    assert!(Described::decode(&exchange(&mut owner, scoped(describe.clone())).await).is_some());
+    let resolve = Resolve {
+        request_id: 8,
+        address: format!("cf://{}/{}/~space", server.1, did(&target.0)),
+    }
+    .encode()
+    .unwrap();
+    assert!(matches!(
+        ResolvedMessage::decode(&exchange(&mut owner, scoped(resolve)).await)
+            .unwrap()
+            .result,
+        Resolved::Found { .. }
+    ));
+    for view in 8..=11 {
+        assert!(matches!(
+            read(&mut owner, target, view, vec![], None).await,
+            ServerMessage::First(_)
+        ));
+    }
+    let sub = ClientMessage::decode(&subscription(target.0, target.1, 11)).unwrap();
+    let first = exchange(&mut owner, sub.encode_scoped(Some(branch_id)).unwrap()).await;
+    assert!(matches!(
+        ServerMessage::decode(&first),
+        Ok(ServerMessage::First(_))
+    ));
+    let remove = ClientMessage::Event(event(
+        target,
+        4,
+        SpaceVerbId::Remove,
+        one(instance.clone()),
+        None,
+    ));
+    let reply = exchange(&mut owner, remove.encode_scoped(Some(branch_id)).unwrap()).await;
+    let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert_eq!(result(&frame), &Value::Unit);
+    assert_eq!(frame.deltas[0].positions.space, 1);
+    owner
+        .send(Message::Binary(
+            ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 11 })
+                .encode()
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let ServerMessage::First(main) = read(&mut owner, target, 9, vec![], None).await else {
+        panic!()
+    };
+    assert!(main.rows.windows(32).any(|v| v == instance));
+    let ServerMessage::First(private) = read(&mut owner, target, 9, vec![], Some(branch_id)).await
+    else {
+        panic!()
+    };
+    assert!(!private.rows.windows(32).any(|v| v == instance));
+    assert!(Described::decode(&exchange(&mut owner, scoped(describe)).await).is_none());
+    let mut o = options(5, Condition::ExpectedRevision(1));
+    o.branch = Some(branch_id);
+    let (_, reply) = save(&mut owner, target, SOURCE, Some(lock.clone()), o).await;
+    assert_eq!(reply.revision, Some(2));
+    let mut check = options(7, Condition::ExpectedRevision(2));
+    check.branch = Some(branch_id);
+    check.check = true;
+    let (_, o) = save(&mut owner, target, SOURCE, Some(lock), check).await;
+    assert_eq!(o.report.unwrap().refusal, None);
+    let merge = event(
+        target,
+        8,
+        SpaceVerbId::Merge,
+        one(branch_id.to_le_bytes()),
+        None,
+    );
+    let merged = invoke(&mut owner, merge).await;
+    assert_merge(result(&merged), &[None, None]);
+    let args = one(2u64.to_le_bytes());
+    let challenge = nonce(&mut owner, target.0, SpaceVerbId::Recover).await;
+    let invalid = one(u64::MAX.to_le_bytes());
+    let proof = evidence(1, target.0, SpaceVerbId::Recover, &invalid, challenge);
+    let denied = event(target, 12, SpaceVerbId::Recover, invalid, Some(proof));
+    assert!(matches!(
+        invoke(&mut owner, denied).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    let proof = evidence_on(
+        ReviewSurface::Native,
+        1,
+        target.0,
+        SpaceVerbId::Recover,
+        &args,
+        challenge,
+    );
+    let mut recover = event(target, 6, SpaceVerbId::Recover, args, Some(proof));
+    let recovered = invoke(&mut owner, recover.clone()).await;
+    assert!(
+        matches!(result(&recovered),Value::Record(fields) if matches!(fields[&1],Value::Bytes(_)) && fields[&2]==Value::Int(0) && fields[&3]==Value::Int(0) && fields[&4]==Value::Array(vec![]))
+    );
+    assert_eq!(
+        recovered.replies,
+        invoke(&mut owner, recover.clone()).await.replies
+    );
+    recover.client_event_id = vec![13; 32];
+    assert!(matches!(
+        invoke(&mut owner, recover).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    drop(server);
+}
+
+#[tokio::test]
+async fn authority_is_rechecked_for_every_directory_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
+    for kind in [Kind::Represents, Kind::ActsFor] {
+        let start = now() / 1000 * 1000;
+        let link = Delegation::issue(
+            &key(1),
+            key(2).did().clone(),
+            kind,
+            Scope::ALL,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap();
+        let (mut device, control) = server.open(2, vec![link.encode().unwrap()]).await;
+        assert!(matches!(control, Control::Welcome { .. }));
+        subscribe(&mut device, target, 1).await;
+        if kind == Kind::ActsFor {
+            assert!(matches!(
+                ServerMessage::decode(
+                    &exchange(&mut device, review(target.0, SpaceVerbId::Invite)).await
+                ),
+                Ok(ServerMessage::Refusal(_))
+            ));
+            let invite = event(target, 1, SpaceVerbId::Invite, vec![], None);
+            assert!(!matches!(
+                invoke(&mut device, invite).await.outcomes[0].kind,
+                Outcome::Committed { .. }
+            ));
+        }
+        if kind == Kind::ActsFor {
+            let redeem = event(target, 23, SpaceVerbId::Redeem, one([2; 16]), None);
+            assert!(matches!(
+                invoke(&mut device, redeem).await.outcomes[0].kind,
+                Outcome::Refused { .. }
+            ));
+            install(&mut device, target).await;
+            let data = sharded_path(&dir.path().join("directory/data"), target.0);
+            assert!(
+                !fs::read_dir(data)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.path().extension().is_some_and(|v| v == "provenance"))
+            );
+        }
+        let revoke = commonfabric_core_identity::Revocation::sign(
+            &key(1),
+            key(1).did().clone(),
+            Target::Id(link.id),
+        )
+        .unwrap();
+        let revoke = event(
+            home,
+            10 + kind as u8,
+            SpaceVerbId::RevokeDelegation,
+            one(revoke.encode().unwrap()),
+            None,
+        );
+        assert_eq!(result(&invoke(&mut owner, revoke).await), &Value::Unit);
+        assert!(matches!(
+            Control::decode(&receive(&mut device).await),
+            Some(Control::Closing {
+                reason: commonfabric_core_abi::session::Closing::Authority,
+                ..
+            })
+        ));
+    }
+    for scope in [
+        Scope {
+            role: Ceiling::Reader,
+            ..Scope::ALL
+        },
+        Scope {
+            reads: Some(vec![]),
+            ..Scope::ALL
+        },
+    ] {
+        let (mut s, control) = server
+            .scoped(1, vec![], Some(scope.encode().unwrap()))
+            .await;
+        assert!(matches!(control, Control::Welcome { .. }));
+        subscribe(&mut s, target, 1).await;
+        if scope.reads.is_some() {
+            assert!(matches!(
+                read(&mut s, target, 3, vec![], None).await,
+                ServerMessage::Refusal(_)
+            ));
+        } else {
+            subscribe(&mut s, target, 3).await;
+        }
+        assert!(matches!(
+            read(&mut s, target, 4, vec![], None).await,
+            ServerMessage::Refusal(_)
+        ));
+        if scope.role == Ceiling::Reader {
+            let m = event(target, 1, SpaceVerbId::Leave, vec![0; 4], None);
+            assert!(!matches!(
+                invoke(&mut s, m).await.outcomes[0].kind,
+                Outcome::Committed { .. }
+            ));
+        }
+    }
+    assert!(matches!(
+        server.scoped(1, vec![], Some(vec![255])).await.1,
+        Control::Refused { .. }
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn installed_verbs_use_their_declared_roles() {
+    const DECLARED: &str = r#"
+import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string}[],[]>};
+import type {AdmitsSender,RequiresOwner} from '@commonfabric/pattern-language';
+const manage = handler<RequiresOwner<{}>,State>((_,s)=>{s.items.push({title:"managed"});});
+const add = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"sent"});});
+const edit = handler<{},State>((_,s)=>{s.items.push({title:"edited"});});
+export const List = pattern((s:PatternState<State>)=>({
+  manage:manage(s),edit:edit(s),add:add(s),count:s.items.length
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        DECLARED,
+        None,
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted {
+        lock, plan_hash, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let lineage = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
+        .unwrap()
+        .lineage;
+    let create = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(lineage).unwrap())),
+            (2, Value::Record(Default::default())),
+            (3, Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let created = invoke(
+        &mut owner,
+        event(target, 2, SpaceVerbId::Instantiate, create, None),
+    )
+    .await;
+    let Value::Bytes(id) = result(&created) else {
+        panic!()
+    };
+    let app = (target.0, id.as_slice().try_into().unwrap());
+    let describe = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let d = Described::decode(&exchange(&mut owner, describe.clone()).await).unwrap();
+    let export = |name: &str| d.exports.iter().find(|v| v.name == name).unwrap();
+    assert_eq!(export("edit").requirements, ["writer"]);
+    assert_eq!(export("add").requirements, ["sender"]);
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    let mut sender = server.connect(2).await;
+    let visible = Described::decode(&exchange(&mut sender, describe.clone()).await).unwrap();
+    assert_eq!(visible.exports, [export("add").clone()]);
+    assert!(matches!(
+        read(&mut sender, app, export("count").id, vec![], None).await,
+        ServerMessage::Refusal(_)
+    ));
+    let call = |n, name| {
+        let mut m = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
+        m.plan = Some(plan_hash);
+        m.handler = export(name).id;
+        m
+    };
+    // T-SHARE-13. Description and admission use the same installed requirement.
+    assert_eq!(export("manage").requirements, ["owner"]);
+    commit(
+        &mut owner,
+        target,
+        7,
+        SpaceVerb::Grant(person(3), Role::Writer),
+    )
+    .await;
+    let mut writer = server.connect(3).await;
+    let description = Described::decode(&exchange(&mut writer, describe.clone()).await).unwrap();
+    let verb = description
+        .exports
+        .iter()
+        .find(|v| v.name == "manage")
+        .unwrap();
+    assert_eq!(
+        verb.callable,
+        Some(commonfabric_core_abi::describe::Callable::DoesNotMeet)
+    );
+    assert!(
+        matches!(&invoke(&mut writer, call(8,"manage")).await.outcomes[0].kind,
+        Outcome::Refused{reason} if reason.class() == ReasonClass::Policy)
+    );
+    assert!(matches!(
+        invoke(&mut owner, call(9, "manage")).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let scope = Scope {
+        role: Ceiling::Reader,
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    let (mut limited, control) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }));
+    let limited_desc = Described::decode(&exchange(&mut limited, describe).await).unwrap();
+    assert!(
+        limited_desc
+            .exports
+            .iter()
+            .filter_map(|e| e.callable.as_ref())
+            .all(|c| *c == commonfabric_core_abi::describe::Callable::DoesNotMeet)
+    );
+    assert!(matches!(
+        read(&mut limited, app, export("count").id, vec![], None).await,
+        ServerMessage::First(_)
+    ));
+    assert!(matches!(
+        invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    let refused = invoke(&mut sender, call(4, "edit")).await;
+    assert!(!matches!(
+        refused.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let accepted = invoke(&mut sender, call(5, "add")).await;
+    assert!(
+        matches!(accepted.outcomes[0].kind, Outcome::Committed { .. }),
+        "{accepted:?}"
+    );
+    assert!(matches!(
+        read(&mut owner, app, export("count").id, vec![], None).await,
+        ServerMessage::First(_)
+    ));
+    server.stop().await;
+}
+
+// LIFE-15 and the `instantiate` verb let a space hold many unowned instances
+// of one lineage. Each one keeps its own rows, takes its own events, and
+// serves its own UI view to a browser. A write to one sends nothing to a held
+// view of the other, although both share the lineage's relation tables.
+#[tokio::test]
+async fn two_instances_of_one_lineage_are_independent() {
+    const LIST: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string}[],[]>};
+const add = handler<{},State>((_,s)=>{s.items.push({title:"added"});});
+export const List = pattern((s:PatternState<State>)=>({
+  add:add(s),count:s.items.length,[UI]:<div>{s.items.length}</div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (saved, _) = save(&mut owner, target, LIST, None, options(1, Condition::First)).await;
+    let SaveResult::Accepted {
+        lock, plan_hash, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let mut apps = Vec::new();
+    for n in [2, 3] {
+        let mut m = instantiate(target, &lock, Default::default());
+        m.client_event_id = vec![n; 32];
+        let created = invoke(&mut owner, m).await;
+        let Value::Bytes(id) = result(&created) else {
+            panic!("{created:?}")
+        };
+        apps.push((target.0, <[u8; 32]>::try_from(id.as_slice()).unwrap()));
+    }
+    assert_ne!(apps[0].1, apps[1].1);
+    let describe = Describe {
+        space: apps[0].0,
+        instance: apps[0].1,
+        request_id: 10,
+    }
+    .encode()
+    .unwrap();
+    let described = Described::decode(&exchange(&mut owner, describe).await).unwrap();
+    let export = |name: &str| {
+        described
+            .exports
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .id
+    };
+    let (add, count) = (export("add"), export("count"));
+
+    let before = [
+        rows(&mut owner, apps[0], count, None).await,
+        rows(&mut owner, apps[1], count, None).await,
+    ];
+    let mut m = event(apps[0], 20, SpaceVerbId::Leave, vec![0; 4], None);
+    m.plan = Some(plan_hash);
+    m.handler = add;
+    let frame = invoke(&mut owner, m).await;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    let after = [
+        rows(&mut owner, apps[0], count, None).await,
+        rows(&mut owner, apps[1], count, None).await,
+    ];
+    assert_ne!(before[0], after[0], "the written instance changed");
+    assert_eq!(before[1], after[1], "the other instance did not");
+
+    let ui = *lock
+        .views
+        .active
+        .iter()
+        .find(|(name, _)| name.ends_with(".[UI]"))
+        .unwrap()
+        .1;
+    let mut browsers = Vec::new();
+    for app in &apps {
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        let (browser, _) =
+            socket::subscription(browser, app.0.to_vec(), app.1.to_vec(), false, ui).await;
+        browsers.push(browser);
+    }
+
+    // A write to one instance sends nothing to a held view of the other.
+    let add_to = |app: Space, n: u8| {
+        let mut m = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
+        m.plan = Some(plan_hash);
+        m.handler = add;
+        m
+    };
+    invoke(&mut owner, add_to(apps[0], 21)).await;
+    let delivered = timeout(
+        std::time::Duration::from_millis(300),
+        socket::receive(&mut browsers[0]),
+    )
+    .await;
+    assert!(
+        matches!(&delivered, Ok(ServerMessage::Frame(f)) if !f.deltas.is_empty()),
+        "{delivered:?}"
+    );
+    let quiet = timeout(
+        std::time::Duration::from_millis(300),
+        socket::receive(&mut browsers[1]),
+    )
+    .await;
+    assert!(quiet.is_err(), "the other instance's view woke: {quiet:?}");
+
+    // The same view does hear a write to its own instance.
+    invoke(&mut owner, add_to(apps[1], 22)).await;
+    let delivered = timeout(
+        std::time::Duration::from_secs(5),
+        socket::receive(&mut browsers[1]),
+    )
+    .await;
+    assert!(
+        matches!(&delivered, Ok(ServerMessage::Frame(f)) if !f.deltas.is_empty()),
+        "{delivered:?}"
+    );
+    server.stop().await;
+}
+
+fn instantiate(
+    target: Space,
+    lock: &commonfabric_core_compiler::PlanLock,
+    inputs: std::collections::BTreeMap<u32, Value>,
+) -> EventMessage {
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
+            (2, Value::Record(inputs)),
+            (3, Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    event(target, 2, SpaceVerbId::Instantiate, args, None)
+}
+
+async fn rows(s: &mut Socket, app: Space, view: u32, branch: Option<u64>) -> Vec<u8> {
+    let response = read(s, app, view, vec![], branch).await;
+    let ServerMessage::First(first) = response else {
+        panic!("{response:?}")
+    };
+    first.rows
+}
+
+fn ids(rows: &[u8]) -> Vec<[u8; 32]> {
+    // The wire carries a placement and a field update for the same row.
+    let mut ids = commonfabric_core_abi::resolve::released_rows(rows, false).unwrap();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+async fn instantiate_root(
+    server: &Server,
+    entry: &str,
+    modules: &[(&str, &str)],
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock) {
+    let (frame, lock, _) =
+        instantiate_bound_root(server, entry, modules, |_| Default::default()).await;
+    (frame, lock)
+}
+
+async fn instantiate_bound_root(
+    server: &Server,
+    entry: &str,
+    modules: &[(&str, &str)],
+    bindings: impl FnOnce(
+        &commonfabric_core_compiler::PlanLock,
+    ) -> std::collections::BTreeMap<u32, Value>,
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    install_instance(server, 10, entry, modules, bindings, true).await
+}
+
+async fn install_instance(
+    server: &Server,
+    number: u8,
+    entry: &str,
+    modules: &[(&str, &str)],
+    bindings: impl FnOnce(
+        &commonfabric_core_compiler::PlanLock,
+    ) -> std::collections::BTreeMap<u32, Value>,
+    rooted: bool,
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    use commonfabric_core_compiler::PlanLock;
+    use commonfabric_core_ir::plan::LineageId;
+
+    let mut owner = server.connect(1).await;
+    let lineage = LineageId([42; 32]);
+    let mut space = genesis(number, 1, 7);
+    space.genesis.root = rooted.then_some(lineage);
+    space.genesis.signature = key(number)
+        .try_sign(&space.genesis.signing_bytes())
+        .unwrap()
+        .to_vec();
+    let target = (id(number), create(&mut owner, &space).await);
+    if number != 1 {
+        commit(
+            &mut owner,
+            target,
+            3,
+            SpaceVerb::Grant(person(2), Role::Writer),
+        )
+        .await;
+    }
+    let lock = PlanLock::new(hex::encode(lineage.0)).unwrap();
+    let save = SourceMessage::SavePattern {
+        request_id: 4,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: entry.into(),
+            modules: modules
+                .iter()
+                .map(|&(path, text)| (path.into(), text.into()))
+                .collect(),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let (response, _) = save_message(&mut owner, save, options(1, Condition::First)).await;
+    let SaveResult::Accepted { lock, .. } = response else {
+        panic!("{response:?}")
+    };
+    let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let args = arguments(
+        &[
+            (1, Value::Bytes(lineage.0.to_vec())),
+            (2, Value::Record(bindings(&lock))),
+            (3, Value::Bool(rooted)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let frame = invoke(
+        &mut owner,
+        event(target, 2, SpaceVerbId::Instantiate, args, None),
+    )
+    .await;
+    (frame, lock, target)
+}
+
+async fn fresh_ui(entry: &str, modules: &[(&str, &str)]) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock) = instantiate_root(&server, entry, modules).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock
+        .views
+        .active
+        .iter()
+        .find(|(name, _)| name.starts_with("entry#") && name.ends_with(".[UI]"))
+        .unwrap()
+        .1;
+    for viewer in [1, 2] {
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+        socket::subscription(browser, id(10).to_vec(), instance.clone(), false, *view).await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn bound_root_counter_releases_the_current_value_after_rebind_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let input = |lock: &commonfabric_core_compiler::PlanLock| {
+        *lock
+            .exports
+            .active
+            .iter()
+            .find(|(name, _)| name.starts_with("input:") && name.ends_with(".value"))
+            .unwrap()
+            .1
+    };
+    let (frame, lock, target) = instantiate_bound_root(
+        &server,
+        "main.tsx",
+        &[(
+            "main.tsx",
+            include_str!("../../../../patterns/examples/counter/main.tsx"),
+        )],
+        |lock| [(input(lock), Value::Number(0))].into(),
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Counter.[UI]"];
+    let app: Space = (id(10), instance.as_slice().try_into().unwrap());
+    let subscribe_ui = |addr, value| async move {
+        let browser = socket::authenticate_url(format!("ws://{addr}/ws"), 1).await;
+        let (_, first) =
+            socket::subscription(browser, app.0.to_vec(), app.1.to_vec(), true, view).await;
+        assert_value(&first.rows, Value::Number(value));
+    };
+    subscribe_ui(server.addr, 0).await;
+    let mut owner = server.connect(1).await;
+    let next = Value::Number(42f64.to_bits());
+    let args = arguments(
+        &[
+            (1, Value::Bytes(instance.clone())),
+            (2, Value::Int(input(&lock).into())),
+            (3, next.clone()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let rebound = invoke(&mut owner, event(target, 5, SpaceVerbId::Bind, args, None)).await;
+    result(&rebound);
+    assert_value(
+        &rows(
+            &mut owner,
+            app,
+            lock.views.active["entry#Counter.value"],
+            None,
+        )
+        .await,
+        next,
+    );
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    subscribe_ui(server.addr, 42f64.to_bits()).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn fresh_root_lunch_poll() {
+    fresh_ui(
+        "main.tsx",
+        &[(
+            "main.tsx",
+            include_str!("../../../../patterns/apps/lunch-poll/main.tsx"),
+        )],
+    )
+    .await;
+}
+
+fn fabrichat_modules() -> &'static [(&'static str, &'static str)] {
+    &[
+        (
+            "fabrichat/main.tsx",
+            include_str!("../../../../patterns/system/fabrichat/main.tsx"),
+        ),
+        (
+            "fabrichat/logic.ts",
+            include_str!("../../../../patterns/system/fabrichat/logic.ts"),
+        ),
+        (
+            "fabrifile/main.tsx",
+            include_str!("../../../../patterns/system/fabrifile/main.tsx"),
+        ),
+        (
+            "fabrichat/rows.tsx",
+            include_str!("../../../../patterns/system/fabrichat/rows.tsx"),
+        ),
+        (
+            "fabrichat/profile-view.ts",
+            include_str!("../../../../patterns/system/fabrichat/profile-view.ts"),
+        ),
+        (
+            "fabrichat/pieces.tsx",
+            include_str!("../../../../patterns/system/fabrichat/pieces.tsx"),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn fresh_root_fabrichat() {
+    fresh_ui("fabrichat/main.tsx", fabrichat_modules()).await;
+}
+
+#[tokio::test]
+async fn explicit_empty_attachments_allocate_a_private_member_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock, _) =
+        instantiate_bound_root(&server, "fabrichat/main.tsx", fabrichat_modules(), |lock| {
+            [(
+                lock.exports.active["input:entry#FabriChat.attachments"],
+                Value::Array(vec![]),
+            )]
+            .into()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    socket::subscription(
+        browser,
+        id(10).to_vec(),
+        instance.clone(),
+        false,
+        lock.views.active["entry#FabriChat.[UI]"],
+    )
+    .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn fresh_root_topics() {
+    fresh_ui(
+        "ui.tsx",
+        &[
+            (
+                "ui.tsx",
+                include_str!("../../../../patterns/apps/topics/ui.tsx"),
+            ),
+            (
+                "board.ts",
+                include_str!("../../../../patterns/apps/topics/board.ts"),
+            ),
+            (
+                "audit.ts",
+                include_str!("../../../../patterns/apps/topics/audit.ts"),
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fresh_root_shared_note() {
+    fresh_ui(
+        "main.tsx",
+        &[(
+            "main.tsx",
+            include_str!("../../../../patterns/apps/shared-note/main.tsx"),
+        )],
+    )
+    .await;
+}
+
+const SEARCH_MAP: &str = r#"
+import {pattern,handler,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string}[],[]>; suffix:Default<string,"bound">};
+const add = handler<{},State>((_,s)=>{s.items.push({title:"alpha"});});
+export const List = pattern((s:PatternState<State>)=>({
+  add:add(s),
+  scores:searchText(s.items,"alpha",{fields:r=>[r.title]}).map(hit=>hit.score),
+  hits:searchText(s.items,"alpha",{fields:r=>[r.title]}).map(hit=>s.suffix),
+  empty:searchText(s.items,"alpha",{fields:r=>[r.title]}).slice(0,0).map(hit=>s.suffix)
+}));
+"#;
+
+#[test]
+fn search_map_with_external_reads_requires_full_evaluation() {
+    use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
+    use commonfabric_core_exec::eval::postings::Site;
+    use commonfabric_core_ir::plan::{FieldUse, Operator, ViewId, decode_executable};
+
+    let compiled = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), SEARCH_MAP.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: commonfabric_core_compiler::LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        ..
+    } = compiled
+    else {
+        panic!("{compiled:?}")
+    };
+    let mut executable = decode_executable(&plan.plan_bytes).unwrap();
+    for name in ["hits", "empty"] {
+        let view = ViewId(plan.updated_lock.views.active[&format!("entry#List.{name}")]);
+        let query = &executable.queries[&executable.views[&view].query];
+        assert!(Site::windowed(&executable, query).is_none(), "{query:?}");
+    }
+    // Isolate each effect on an otherwise eligible trailing Map. A captured
+    // binding can also lower to a Project with explicit arguments.
+    let view = ViewId(plan.updated_lock.views.active["entry#List.scores"]);
+    let query = &executable.queries[&executable.views[&view].query];
+    let site = Site::windowed(&executable, query).expect("score-only map");
+    let Operator::Map { function, .. } = query.nodes.last().unwrap().operator else {
+        panic!("{query:?}")
+    };
+    let i = function.0 as usize;
+    let input = *executable.inputs.keys().next().unwrap();
+    executable.functions[i].effects.reads.inputs.insert(input);
+    assert!(Site::windowed(&executable, query).is_none());
+    executable.functions[i].effects.reads.inputs.clear();
+    executable.functions[i]
+        .effects
+        .reads
+        .fields
+        .insert(FieldUse {
+            relation: site.relation,
+            field: site.fields[0],
+        });
+    assert!(Site::windowed(&executable, query).is_none());
+}
+
+#[tokio::test]
+async fn search_map_reads_a_binding_on_truncated_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", SEARCH_MAP)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "add", 5).await;
+    invoke_unit(&mut owner, app, "add", 6).await;
+    for (name, count, expected) in [("hits", 0, 0), ("hits", 1, 1), ("empty", 2, 0)] {
+        let view = lock.views.active[&format!("entry#List.{name}")];
+        let ClientMessage::Subscribe(mut m) =
+            ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap()
+        else {
+            panic!()
+        };
+        m.window.count = count;
+        let bytes = m
+            .encode_scoped(
+                &ReadOptions {
+                    once: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let response = ServerMessage::decode(&exchange(&mut owner, bytes).await).unwrap();
+        let ServerMessage::First(first) = response else {
+            panic!("{response:?}")
+        };
+        assert_eq!(ids(&first.rows).len(), expected);
+        if expected > 0 {
+            assert_value(&first.rows, Value::text(&"bound".into()));
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn fresh_root_reads_undefined_and_defaults_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+type State = {title?: string; fallback: Default<string,"No title">};
+export const Page = pattern((s: PatternState<State>) => ({
+    message: s.title === undefined ? s.fallback : "Defined"
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Page.message"];
+    assert_value(
+        &rows(&mut owner, app, view, None).await,
+        Value::text(&"No title".into()),
+    );
+    server.stop().await;
+}
+
+async fn unit_event(socket: &mut Socket, target: Space, name: &str, nonce: u8) -> EventMessage {
+    let describe = Describe {
+        space: target.0,
+        instance: target.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let d = Described::decode(&exchange(socket, describe).await).unwrap();
+    let mut verb = event(target, nonce, SpaceVerbId::Leave, vec![0; 4], None);
+    verb.handler = d.exports.iter().find(|e| e.name == name).unwrap().id;
+    verb.plan = Some(d.plan_hash.0);
+    verb
+}
+
+async fn invoke_unit(socket: &mut Socket, target: Space, name: &str, nonce: u8) {
+    let verb = unit_event(socket, target, name, nonce).await;
+    assert_eq!(result(&invoke(socket, verb).await), &Value::Unit);
+}
+
+async fn assert_hidden(socket: &mut Socket, app: Space, view: u32) {
+    assert!(matches!(
+        read(socket, app, view, vec![], None).await,
+        ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::NotFound,
+            ..
+        })
+    ));
+}
+
+async fn public_profile(scope: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, type PatternState, type Default, type Confidential, type CurrentPrincipal, type SCOPE, type JSX, UI}
+    from '@commonfabric/pattern-language';
+type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type State = {
+    displayName: Default<string,"Ada">;
+    draft: SCOPE<Confidential<Default<string,"unpublished">, Owner>>;
+    preference: SCOPE<Confidential<Default<boolean,false>, readonly [{
+        type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+    }]>>;
+};
+export const Profile = pattern((s: PatternState<State>): {
+    name: string; privateDraft: Confidential<string, Owner>; [UI]: JSX.Element;
+} => ({name: s.displayName, privateDraft: s.draft, [UI]: <p>{s.displayName}</p>}));
+"#.replace("SCOPE", scope).replace("OWNER", &did(&id(1)));
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let name = lock.views.active["entry#Profile.name"];
+    let draft = lock.views.active["entry#Profile.privateDraft"];
+    let mut owner = server.connect(1).await;
+    commit(
+        &mut owner,
+        target,
+        4,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let scope = Scope {
+        role: Ceiling::Reader,
+        ..Scope::ALL
+    };
+    let (mut capped, welcome) = server
+        .scoped(3, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(welcome, Control::Welcome { .. }));
+    assert_value(
+        &rows(&mut capped, app, name, None).await,
+        Value::text(&"Ada".into()),
+    );
+    assert_hidden(&mut capped, app, draft).await;
+    for actor in [2, 3] {
+        let mut member = server.connect(actor).await;
+        assert_value(
+            &rows(&mut member, app, name, None).await,
+            Value::text(&"Ada".into()),
+        );
+        assert_value(
+            &subscribe(&mut member, app, name).await.rows,
+            Value::text(&"Ada".into()),
+        );
+        let public_view = lock.views.active["entry#Profile.[UI]"];
+        assert_value(
+            &rows(&mut member, app, public_view, None).await,
+            Value::text(&"Ada".into()),
+        );
+        assert_hidden(&mut member, app, draft).await;
+        let denied = exchange(&mut member, subscription(app.0, app.1, draft)).await;
+        assert!(matches!(
+            ServerMessage::decode(&denied).unwrap(),
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::NotFound,
+                ..
+            })
+        ));
+    }
+    assert_value(
+        &rows(&mut owner, app, draft, None).await,
+        Value::text(&"unpublished".into()),
+    );
+    for actor in [1, 2] {
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), actor).await;
+        socket::subscription(
+            browser,
+            app.0.to_vec(),
+            instance.clone(),
+            false,
+            lock.views.active["entry#Profile.[UI]"],
+        )
+        .await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn public_profile_with_confidential_user_draft() {
+    public_profile("PerUser").await;
+}
+
+#[tokio::test]
+async fn public_profile_with_confidential_session_draft() {
+    public_profile("PerSession").await;
+}
+
+#[tokio::test]
+async fn confidential_drafts_follow_the_authenticated_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Confidential,
+    type CurrentPrincipal, type PerUser} from '@commonfabric/pattern-language';
+type State = {draft: PerUser<Confidential<Default<string,"empty">, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}]>>};
+const edit = handler<void,State>((_,s)=>{s.draft="unpublished";});
+export const Profile = pattern((s: PatternState<State>) => ({
+    edit: edit(s), draft: s.draft
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let draft = lock.views.active["entry#Profile.draft"];
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "edit", 5).await;
+    assert_value(
+        &rows(&mut server.connect(2).await, app, draft, None).await,
+        Value::text(&"empty".into()),
+    );
+    assert_value(
+        &rows(&mut owner, app, draft, None).await,
+        Value::text(&"unpublished".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn browser_keeps_user_drafts_separate_after_a_directory_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Confidential,
+    type CurrentPrincipal, type PerUser, UI} from '@commonfabric/pattern-language';
+type Draft = {body: Confidential<string, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}]>};
+type State = {title: Default<string,"Drafts">; drafts: PerUser<Default<Draft[],[]>>};
+const edit = handler<void,State>((_,s)=>{s.drafts.push({body:"unpublished"});});
+export const Profile = pattern((s: PatternState<State>) => ({
+    edit: edit(s), draft: s.drafts.map(d => d.body), [UI]: <p>{s.title}{s.drafts.length}</p>
+}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let draft = lock.views.active["entry#Profile.draft"];
+    let view = lock.views.active["entry#Profile.[UI]"];
+    // Only named members get their principal labels at engine startup.
+    commit(
+        &mut server.connect(1).await,
+        target,
+        4,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
+    let browser = |actor| socket::authenticate_url(format!("ws://{}/ws", server.addr), actor);
+    let (mut owner, first) = socket::subscription(
+        browser(1).await,
+        app.0.to_vec(),
+        instance.clone(),
+        true,
+        view,
+    )
+    .await;
+    assert_value(&first.rows, Value::text(&"Drafts".into()));
+    let database = sharded_path(&dir.path().join("directory/data"), app.0).join("space.sqlite");
+    let db =
+        rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let classes = || {
+        db.query_row("SELECT count(*) FROM label_dict", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    let before = classes();
+    let mut reader = server.connect(3).await;
+    assert!(ids(&rows(&mut reader, app, draft, None).await).is_empty());
+    assert!(classes() > before);
+    let mut edit = event(app, 5, SpaceVerbId::Leave, vec![0; 4], None);
+    edit.plan = Some(first.dictionaries.plans[4..36].try_into().unwrap());
+    assert_eq!(lock.handlers.active.len(), 1);
+    edit.handler = *lock.handlers.active.values().next().unwrap();
+    let frame = invoke(&mut owner, edit).await;
+    assert_eq!(result(&frame), &Value::Unit);
+    assert_value(&frame.deltas[0].delta, Value::Number(1f64.to_bits()));
+    let (_, first) = socket::subscription(
+        browser(3).await,
+        app.0.to_vec(),
+        instance.clone(),
+        false,
+        view,
+    )
+    .await;
+    assert_value(&first.rows, Value::Number(0));
+    assert!(ids(&rows(&mut reader, app, draft, None).await).is_empty());
+    assert_value(
+        &rows(&mut server.connect(1).await, app, draft, None).await,
+        Value::text(&"unpublished".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sole_representation_policy_attests_the_issuer() {
+    representation_policy("RepresentsCurrentUser<Principal>", false).await;
+}
+
+#[tokio::test]
+async fn representation_floor_requires_the_readers_own_principal() {
+    representation_policy(
+        r#"RequiresIntegrity<RepresentsCurrentUser<Principal>, readonly [{
+            kind: "represents-principal"; subject: CurrentPrincipal
+        }]>"#,
+        true,
+    )
+    .await;
+}
+
+async fn representation_policy(field: &str, requires_reader: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Principal,
+    type RepresentsCurrentUser, type RequiresIntegrity, type CurrentPrincipal} from '@commonfabric/pattern-language';
+type State = {profiles: Default<{principal: FIELD}[], []>};
+const add = handler<void,State>((_,s,{issuer})=>{s.profiles.push({principal:issuer});});
+export const Profile = pattern((s: PatternState<State>) => ({
+    add: add(s), people: s.profiles.map(p => p.principal)
+}));
+"#.replace("FIELD", field);
+    let (frame, lock, _) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", &source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let people = lock.views.active["entry#Profile.people"];
+    let mut owner = server.connect(1).await;
+    assert!(ids(&rows(&mut owner, app, people, None).await).is_empty());
+    invoke_unit(&mut owner, app, "add", 5).await;
+    assert_value(&rows(&mut owner, app, people, None).await, principal(1));
+    if requires_reader {
+        assert_hidden(&mut server.connect(2).await, app, people).await;
+    } else {
+        assert_value(
+            &rows(&mut server.connect(2).await, app, people, None).await,
+            principal(1),
+        );
+    }
+    let mut stranger = server.connect(3).await;
+    assert_hidden(&mut stranger, app, people).await;
+    let start = now() / 1000 * 1000;
+    let scope = Scope {
+        spaces: commonfabric_core_identity::Covered::Only(vec![key(11).did().clone()]),
+        ..Scope::ALL
+    };
+    let link = Delegation::issue(
+        &key(1),
+        key(4).did().clone(),
+        Kind::ActsFor,
+        scope,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let (mut delegate, welcome) = server.open(4, vec![link.encode().unwrap()]).await;
+    assert!(matches!(welcome, Control::Welcome { .. }));
+    assert_hidden(&mut delegate, app, people).await;
+    server.stop().await;
+}
+
+/// LABEL-98 and LABEL-104 preserve both the private reader and the attested identity.
+#[tokio::test]
+async fn private_home_profile_attests_only_its_owner_across_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Principal,
+    type Confidential, type CurrentPrincipal, type WriteAuthorizedBy, type RepresentsCurrentUser,
+    type AuthoredByCurrentUser} from '@commonfabric/pattern-language';
+type Private<T> = Confidential<T, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}]>;
+type State = {
+    profiles: Private<Default<{principal: RepresentsCurrentUser<Principal>}[], []>>;
+    name: Private<AuthoredByCurrentUser<WriteAuthorizedBy<Default<string, "">, typeof add>>>;
+};
+const add = handler<void,State>((_,s,{issuer})=>{
+    if (s.profiles.length === 0) s.profiles.push({principal: issuer});
+    s.name = "Ada";
+});
+export const Home = pattern((s: PatternState<State>) => {
+    const profile = s.profiles.at(0);
+    // A direct field copy keeps authorship. Selecting the name by index would drop it.
+    return {add: add(s), name: s.name,
+        profile: profile === undefined ? undefined : {principal: profile.principal}};
+});
+"#;
+    let (home, _, _) = install_instance(
+        &server,
+        1,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&home) else {
+        panic!("{home:?}")
+    };
+    let mut owner = server.connect(1).await;
+    let target = (id(1), instance.as_slice().try_into().unwrap());
+    invoke_unit(&mut owner, target, "add", 5).await;
+
+    let consumer = r#"
+import {pattern, handler, principalOf, type PatternState, type Principal,
+    type Default, type PerUser, type Wish} from '@commonfabric/pattern-language';
+type State = {
+    profile?: Wish<{principal:Principal}, "home", "profile">;
+    name?: Wish<string, "home", "name">;
+    selected: PerUser<Default<boolean,false>>;
+};
+const select = handler<void,State>((_,s)=>{s.selected=true;});
+export const Chat = pattern((s: PatternState<State>, {viewer}) => ({
+    select: select(s), selected: s.selected,
+    name: principalOf(s.name, "authored-by") === viewer && s.profile !== undefined &&
+        principalOf(s.profile.principal, "represents-principal") === viewer ? s.name : "Unavailable"
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", consumer)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Chat.name"];
+    assert_value(
+        &rows(&mut owner, app, view, None).await,
+        Value::text(&"Ada".into()),
+    );
+    let mut other = server.connect(2).await;
+    assert_value(
+        &rows(&mut other, app, view, None).await,
+        Value::text(&"Unavailable".into()),
+    );
+    // LANG-12 and LANG-113 bind the verb and read to the same user partition.
+    let selected = lock.views.active["entry#Chat.selected"];
+    assert_value(
+        &rows(&mut other, app, selected, None).await,
+        Value::Bool(false),
+    );
+    invoke_unit(&mut other, app, "select", 6).await;
+    assert_value(
+        &rows(&mut other, app, selected, None).await,
+        Value::Bool(true),
+    );
+    assert_value(
+        &rows(&mut owner, app, selected, None).await,
+        Value::Bool(false),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn optional_wish_is_absent_before_and_after_installing_home_without_the_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, type PatternState, UI, type Wish} from '@commonfabric/pattern-language';
+type State = {title?: Wish<string,"home","title">};
+export const Page = pattern((s: PatternState<State>) => ({
+    message: s.title ?? "No title",
+    [UI]: <p>{s.title ?? "No title"}</p>
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let open = || socket::authenticate_url(format!("ws://{}/ws", server.addr), 1);
+    socket::subscription(open().await, id(10).to_vec(), instance.clone(), false, view).await;
+    let mut owner = server.connect(1).await;
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let message = lock.views.active["entry#Page.message"];
+    assert_value(
+        &rows(&mut owner, app, message, None).await,
+        Value::text(&"No title".into()),
+    );
+    let (home, _, _) = install_instance(
+        &server,
+        1,
+        "main.tsx",
+        &[("main.tsx", SOURCE)],
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    assert!(matches!(result(&home), Value::Bytes(_)));
+    socket::subscription(open().await, id(10).to_vec(), instance.clone(), false, view).await;
+    assert_value(
+        &rows(&mut owner, app, message, None).await,
+        Value::text(&"No title".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn outside_link_in_a_role_view_requires_public_read_access() {
+    let source = r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{}>) => ({
+    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
+}));
+"#;
+    check_role_link(source, false).await;
+}
+
+#[tokio::test]
+async fn mounted_role_link_tracks_public_read_access_through_its_parent() {
+    check_role_link(
+        r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Badge = pattern((s: PatternState<{}>) => ({
+    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}));
+"#,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mounted_constant_link_in_a_role_region_tracks_public_read_access() {
+    check_role_link(
+        r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Badge = pattern((s: PatternState<{}>) => ({
+    [UI]:<a href="https://example.com">Site</a>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
+const Gate = pattern((s: PatternState<{}>) => ({
+    [UI]:<div>{myRole()==="writer"?"Writer":"Other"}{myRole()==="writer" && <Panel/>}</div>
+}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Gate/></div>}));
+"#,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mounted_members_follow_grants_and_revocations_through_a_plain_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {members,myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Roster = pattern((s: PatternState<{}>) => ({
+    [UI]:<div>{myRole()==="writer"?"Writer":"Other"} {members().length}
+        {members().map(m=><p>{m.role==="reader"?"Guest":"Member"}</p>)}</div>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Roster/></section>}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut writer, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    let rows = &first.dictionaries.identifiers;
+    assert_value(rows, Value::text(&"Writer".into()));
+    assert_value(rows, Value::Number(2.0_f64.to_bits()));
+    assert_value(rows, Value::text(&"Member".into()));
+    for (nonce, change, count) in [
+        (11, SpaceVerb::Grant(person(3), Role::Reader), 3.0_f64),
+        (12, SpaceVerb::Revoke(person(3)), 2.0),
+    ] {
+        commit(&mut owner, target, nonce, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        let rows = &frame.dictionaries.identifiers;
+        assert_value(rows, Value::text(&"Writer".into()));
+        assert_value(rows, Value::Number(count.to_bits()));
+        assert_eq!(
+            contains_value(rows, Value::text(&"Guest".into())),
+            count == 3.0
+        );
+    }
+    drop((writer, owner));
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (reader, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    assert!(!contains_value(
+        &first.dictionaries.identifiers,
+        Value::text(&"Guest".into())
+    ));
+    drop(reader);
+    server.stop().await;
+
+    // An authority projection advances the roster without an application
+    // write. The reconnect still names the last durable row positions.
+    let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    commonfabric_core_store::binding::Store::open(path)
+        .unwrap()
+        .set_member(person(3), Some(Role::Reader))
+        .unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let resume = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 1,
+        request_id: 43,
+        space: target.0.to_vec(),
+        instance: instance.clone(),
+        view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: Some(first.positions),
+        include_changes: false,
+    });
+    reader
+        .send(Message::Binary(resume.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let ServerMessage::First(fresh) = socket::receive(&mut reader).await else {
+        panic!("Expected a new checked child projection");
+    };
+    assert_eq!(fresh.positions, first.positions);
+    assert_value(
+        &fresh.dictionaries.identifiers,
+        Value::text(&"Guest".into()),
+    );
+    drop(reader);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn live_presence_survives_mounted_membership_changes() {
+    use commonfabric_core_abi::session::CoreSupport;
+    use commonfabric_core_protocol::{
+        payload::{evidence::Binary, server::values},
+        presence::{Channel, FEATURE, Owner, Presence, PresenceLimits, Present, Room, Update},
+        wire::Writer,
+    };
+
+    let mut config = SessionConfig {
+        presence: Some(PresenceLimits {
+            max_presence_bytes: 64,
+            max_presence_rate_per_sec: 30,
+            max_room_entries: 8,
+            max_principal_room_entries: 2,
+            presence_flush_interval_ms: 16,
+        }),
+        ..Default::default()
+    };
+    config.features.offers.push(FEATURE.into());
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start_with(dir.path(), 99, config).await;
+    let source = r#"
+import {handler,members,pattern,present,UI,type PatternState,type Presence} from "@commonfabric/pattern-language";
+type State = {pointer:Presence<number>};
+const move = handler<void,State>((_,s)=>{s.pointer=3;});
+const Roster = pattern((s: PatternState<{}>) => ({[UI]:<p>{members().length}</p>}));
+export const Page = pattern((s: PatternState<State>) => ({
+    [UI]:<div><button onClick={move(s)}>Move</button><Roster/>
+        {present(s.pointer).map(e=><span>{e.value}</span>)}</div>
+}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let relation = lock.relations.active["entry#Page/Presence"];
+    let room = Room {
+        space: target.0,
+        owner: Owner::Instance(instance.as_slice().try_into().unwrap()),
+        field: lock.fields[&relation].active["pointer"],
+        channel: Channel::Field,
+    };
+    let join = |signer| async move {
+        let (browser, _) = socket::open_with_features(
+            format!("ws://{}/ws", server.addr),
+            signer,
+            ClientKind::Engine(CoreSupport {
+                formats: vec![1],
+                profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+            }),
+            None,
+            vec!["base".into(), FEATURE.into()],
+        )
+        .await;
+        let (mut tab, first) =
+            socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+        assert_value(&first.dictionaries.identifiers, Value::number(2.));
+        let initial = Presence::decode(&receive(&mut tab).await).unwrap();
+        assert_eq!(initial.room, room);
+        assert_eq!(
+            initial.update,
+            Update::Delta {
+                changed: vec![],
+                removed: vec![]
+            }
+        );
+        tab
+    };
+    let mut owner = join(1).await;
+    let mut writer = join(2).await;
+    for (n, change, count) in [
+        (11, SpaceVerb::Grant(person(3), Role::Reader), 3.),
+        (12, SpaceVerb::Revoke(person(3)), 2.),
+    ] {
+        commit(&mut owner, target, n, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        assert_value(&frame.dictionaries.identifiers, Value::number(count));
+
+        let mut label = Writer::payload();
+        commonfabric_core_kernel::Label::default()
+            .write(&mut label)
+            .unwrap();
+        let mut value = Writer::payload();
+        values(&mut value, &Value::number(f64::from(n)), 0).unwrap();
+        let publication = Present {
+            room,
+            sub_id: 1,
+            label: label.finish(),
+            value: Some(value.finish()),
+        };
+        owner
+            .send(Message::Binary(publication.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let presence = Presence::decode(&receive(&mut writer).await).unwrap();
+        assert_eq!(presence.room, room);
+        let Update::Delta { changed, removed } = presence.update else {
+            panic!("{presence:?}")
+        };
+        assert!(removed.is_empty());
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].principal, id(1));
+        assert_eq!(changed[0].value, publication.value.unwrap());
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+async fn check_role_link(source: &str, mounted: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    let url = b"https://example.com";
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut writer, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    // The browser policy carries child window edits in the identifier table.
+    let rows = if mounted {
+        &first.dictionaries.identifiers
+    } else {
+        &first.rows
+    };
+    assert_value(rows, Value::text(&"Writer".into()));
+    assert_value(rows, Value::Opaque(vec![]));
+    assert!(!rows.windows(url.len()).any(|bytes| bytes == url));
+
+    // The writer's own role stays the same across both changes.
+    for (nonce, change, expected) in [
+        (
+            11,
+            SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+            url.to_vec(),
+        ),
+        (12, SpaceVerb::Revoke(Subject::Everyone), vec![]),
+    ] {
+        commit(&mut owner, target, nonce, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        let rows = if mounted {
+            &frame.dictionaries.identifiers
+        } else {
+            &frame.deltas[0].delta
+        };
+        assert_eq!(
+            rows.windows(url.len()).any(|bytes| bytes == url),
+            !expected.is_empty()
+        );
+        assert_value(rows, Value::Opaque(expected));
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_label_42_branch_and_main_withhold_a_composed_url_from_browser_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {handler, pattern, type PatternState, type Default, UI} from '@commonfabric/pattern-language';
+type State = {query:Default<string,"orchid">; url:Default<string,"">};
+const search = handler<{},State>((_,s) => {s.url="https://search.test/?q="+s.query;});
+export const Page = pattern((s: PatternState<State>) => ({
+    search:search(s), length:s.url.length,
+    [UI]:<div><a href="tel:+15550123">Call</a><a href={s.url}>Search ({s.url.length})</a></div>
+}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let position = subscribe(&mut owner, target, 9).await.positions.space;
+    let fork = event(
+        target,
+        5,
+        SpaceVerbId::Branch,
+        one(position.to_le_bytes()),
+        None,
+    );
+    let frame = invoke(&mut owner, fork).await;
+    let Value::Bytes(id) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let branch = u64::from_le_bytes(id.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Page.[UI]"];
+    let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
+    let search = ClientMessage::Event(unit_event(&mut owner, app, "search", 6).await);
+    for scope in [None, Some(branch)] {
+        let reply = exchange(&mut owner, search.encode_scoped(scope).unwrap()).await;
+        assert_eq!(
+            result(&FrameMessage::decode_batch(&reply).unwrap().0),
+            &Value::Unit
+        );
+        let mut browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        let bytes = exchange(&mut browser, request.encode_scoped(scope).unwrap()).await;
+        let ServerMessage::First(first) = ServerMessage::decode(&bytes).unwrap() else {
+            panic!("Expected first on {scope:?}")
+        };
+        let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(b"tel:+15550123"));
+        let url = "https://search.test/?q=orchid";
+        assert_value(&first.rows, Value::Number((url.len() as f64).to_bits()));
+        let plain = ClientMessage::decode(&subscription(
+            app.0,
+            app.1,
+            lock.views.active["entry#Page.length"],
+        ))
+        .unwrap();
+        let mut other = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        let plain = exchange(&mut other, plain.encode_scoped(scope).unwrap()).await;
+        assert!(matches!(
+            ServerMessage::decode(&plain),
+            Ok(ServerMessage::First(_))
+        ));
+        let contains =
+            |needle: &[u8]| contains(needle) || plain.windows(needle.len()).any(|w| w == needle);
+        assert!(!contains(url.as_bytes()));
+        assert!(!contains(
+            &url.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        ));
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn attached_browser_receives_its_committed_space_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, UI, type PatternState, type Default} from '@commonfabric/pattern-language';
+export const Page = pattern((s: PatternState<{title:Default<string,"Page">}>) => ({ [UI]: <div>{s.title}</div> }));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let mount = || async {
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        socket::subscription(
+            browser,
+            target.0.to_vec(),
+            instance.clone(),
+            false,
+            lock.views.active["entry#Page.[UI]"],
+        )
+        .await
+        .0
+    };
+    let mut browser = mount().await;
+    let mut observer = mount().await;
+    let reply = commit(&mut browser, target, 9, SpaceVerb::Delete(target.0)).await;
+    assert!(
+        matches!(&reply.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition, Disposition::Committed { .. }))
+    );
+    let (frame, ended) = FrameMessage::decode_batch(&receive(&mut observer).await).unwrap();
+    assert!(frame.replies.is_empty());
+    assert_eq!(ended.len(), 1);
+    assert_eq!((ended[0].sub_id, ended[0].request_id), (1, 42));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn rootless_browser_event_updates_the_addressed_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {handler, pattern, type PatternState, type Default, UI, type Wish} from '@commonfabric/pattern-language';
+type State = {title?: Wish<string,"space","missing">, status: Default<string,"waiting">};
+const update = handler<{},State>((_,s) => {s.status = "done";});
+export const Page = pattern((s: PatternState<State>) => ({
+    status: s.status,
+    [UI]: <button onClick={update(s)}>{s.title ?? s.status}</button>
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let request = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let desc = Described::decode(&exchange(&mut owner, request).await).unwrap();
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let (mut browser, _) = socket::subscription(
+        browser,
+        app.0.to_vec(),
+        instance.clone(),
+        false,
+        lock.views.active["entry#Page.[UI]"],
+    )
+    .await;
+    let mut action = event(app, 8, SpaceVerbId::Leave, vec![0; 4], None);
+    action.plan = Some(desc.plan_hash.0);
+    assert_eq!(lock.handlers.active.len(), 1);
+    action.handler = *lock.handlers.active.values().next().unwrap();
+    let reply = invoke(&mut browser, action).await;
+    assert_eq!(result(&reply), &Value::Unit);
+    assert_eq!(reply.deltas.len(), 1);
+    assert_value(
+        &rows(
+            &mut owner,
+            app,
+            lock.views.active["entry#Page.status"],
+            None,
+        )
+        .await,
+        Value::text(&"done".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn rootless_directory_releases_explicit_browser_instances() {
+    type Case = (&'static str, &'static [(&'static str, &'static str)]);
+    let cases: &[Case] = &[
+        (
+            "Topics",
+            &[
+                (
+                    "main.tsx",
+                    include_str!("../../../../patterns/apps/topics/ui.tsx"),
+                ),
+                (
+                    "board.ts",
+                    include_str!("../../../../patterns/apps/topics/board.ts"),
+                ),
+                (
+                    "audit.ts",
+                    include_str!("../../../../patterns/apps/topics/audit.ts"),
+                ),
+            ],
+        ),
+        (
+            "LunchPoll",
+            &[(
+                "main.tsx",
+                include_str!("../../../../patterns/apps/lunch-poll/main.tsx"),
+            )],
+        ),
+        ("FabriChat", fabrichat_modules()),
+    ];
+    for (name, modules) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (frame, lock, target) = install_instance(
+            &server,
+            10,
+            modules[0].0,
+            modules,
+            |lock| {
+                if *name == "FabriChat" {
+                    [(
+                        lock.exports.active["input:entry#FabriChat.attachments"],
+                        Value::Array(vec![]),
+                    )]
+                    .into()
+                } else {
+                    Default::default()
+                }
+            },
+            false,
+        )
+        .await;
+        let Value::Bytes(instance) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        let view = lock
+            .views
+            .active
+            .iter()
+            .find(|(k, _)| k.starts_with("entry#") && k.ends_with(".[UI]"))
+            .unwrap()
+            .1;
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, *view).await;
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn fresh_root_rejects_omitted_required_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+export const Page = pattern((s: PatternState<{title: string}>) => ({[UI]: <p>{s.title}</p>}));
+"#;
+    let (frame, _) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    assert!(
+        matches!(&frame.replies[0].kind, Outcome::Rejected {reason} if reason.class() == ReasonClass::Invalid),
+        "{frame:?}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instantiate_recovers_one_instance_after_interrupted_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (lock, _) = install(&mut owner, target).await;
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let m = instantiate(target, &lock, Default::default());
+    let site = m.outcome_target().unwrap();
+    let digest = content_hash(&[id(1), site, [2; 32]].concat());
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
+    let record = data.join(format!("receipt-{}", hex::encode(digest)));
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let (mut device, control) = server.open(2, vec![link.encode().unwrap()]).await;
+    assert!(matches!(control, Control::Welcome { .. }));
+    let first = invoke(&mut device, m.clone()).await;
+    assert!(matches!(first.outcomes[0].kind, Outcome::Committed { .. }));
+    server.stop().await;
+    assert!(!record.exists());
+    let committed = {
+        let store =
+            commonfabric_core_store::binding::Store::open(data.join("space.sqlite")).unwrap();
+        let ingress = store
+            .reader()
+            .unwrap()
+            .read(|s| {
+                let head = s.image_positions()?;
+                Ok(
+                    commonfabric_core_store::log::read_batch(s, head.generation, head.batch)?
+                        .unwrap()
+                        .events[0]
+                        .ingress,
+                )
+            })
+            .unwrap();
+        let provenance = store.event_provenance(ingress).unwrap().unwrap();
+        assert_eq!(provenance.delegate, PrincipalId(id(2)));
+        assert_eq!(provenance.delegation_ids, [link.id]);
+        let space = core::SpaceInstance::open(store, true).unwrap();
+        let instances = space.instances(PrincipalId(id(1))).unwrap();
+        assert_eq!(instances.len(), 1);
+        *instances[0].instance_id.as_bytes()
+    };
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: target.0,
+        target: site,
+        client_event_id: [2; 32],
+    };
+    let found = exchange(&mut owner, query.encode().unwrap()).await;
+    let SettledState::Found(receipt) = Settled::decode(&found).unwrap().state else {
+        panic!()
+    };
+    assert!(!record.with_extension("provenance").exists());
+    let retry = invoke(&mut owner, m).await;
+    assert_eq!(retry.replies[0].kind, Outcome::Receipt(Box::new(receipt)));
+    assert_eq!(result(&retry), &Value::Bytes(committed.to_vec()));
+    assert_eq!(ids(&rows(&mut owner, target, 9, None).await), [committed]);
+    server.stop().await;
+}
+
+const INBOX: &str = r#"
+import {pattern,handler,type PatternState,type Default,type Principal} from '@commonfabric/pattern-language';
+type State = {owner:Principal; items:Default<{title:string}[],[]>};
+import type {AdmitsSender} from '@commonfabric/pattern-language';
+/// @description deliver Deliver an item.
+const deliver = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"delivered"});});
+const record = handler<{},State>((_,s,{issuer})=>{
+  if (issuer !== s.owner) throw new Error("Owner required");
+  s.items.push({title:"recorded"});
+});
+export const Inbox = pattern((s:PatternState<State>,{viewer})=>{
+  const items = s.items.filter((_)=>viewer===s.owner);
+  return {items:items.map((row)=>row.title),summary:items.length,deliver:deliver(s),record:record(s)};
+});
+"#;
+
+fn principal(n: u8) -> Value {
+    Value::text(&commonfabric_core_ir::plan::Text::from(
+        did(&id(n)).as_str(),
+    ))
+}
+
+struct Inbox {
+    app: Space,
+    input: u32,
+    description: Described,
+}
+
+impl Inbox {
+    async fn install(owner: &mut Socket, target: Space) -> Self {
+        Self::install_source(owner, target, INBOX).await
+    }
+
+    async fn install_source(owner: &mut Socket, target: Space, source: &str) -> Self {
+        let (saved, o) = save(owner, target, source, None, options(1, Condition::First)).await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?} {o:?}")
+        };
+        let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
+            .unwrap();
+        Self::bind(owner, target, &lock).await
+    }
+
+    async fn bind(
+        owner: &mut Socket,
+        target: Space,
+        lock: &commonfabric_core_compiler::PlanLock,
+    ) -> Self {
+        let input = *lock
+            .exports
+            .active
+            .iter()
+            .find(|(name, _)| name.starts_with("input:") && name.ends_with(".owner"))
+            .unwrap()
+            .1;
+        let created = invoke(
+            owner,
+            instantiate(
+                target,
+                lock,
+                [(
+                    input,
+                    Value::Record([(1, principal(1)), (2, Value::Int(0))].into()),
+                )]
+                .into(),
+            ),
+        )
+        .await;
+        let Value::Bytes(id) = result(&created) else {
+            panic!()
+        };
+        let app = (target.0, id.as_slice().try_into().unwrap());
+        let describe = Describe {
+            space: app.0,
+            instance: app.1,
+            request_id: 1,
+        }
+        .encode()
+        .unwrap();
+        let description = Described::decode(&exchange(owner, describe).await).unwrap();
+        Self {
+            app,
+            input,
+            description,
+        }
+    }
+
+    fn rebind(&self, target: Space, n: u8, value: Value) -> EventMessage {
+        let args = arguments(
+            &[
+                (1, Value::Bytes(self.app.1.to_vec())),
+                (2, Value::Int(self.input.into())),
+                (3, value),
+            ]
+            .into(),
+        )
+        .unwrap();
+        event(target, n, SpaceVerbId::Bind, args, None)
+    }
+
+    fn export(&self, name: &str) -> u32 {
+        self.description
+            .exports
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .id
+    }
+
+    fn call(&self, n: u8, name: &str) -> EventMessage {
+        let mut m = event(self.app, n, SpaceVerbId::Leave, vec![0; 4], None);
+        m.handler = self.export(name);
+        m.plan = Some(self.description.plan_hash.0);
+        m
+    }
+
+    async fn assert_items(&self, s: &mut Socket, branch: Option<u64>, expected: &[&str]) {
+        let value = rows(s, self.app, self.export("items"), branch).await;
+        assert_value(
+            &value,
+            Value::Array(
+                expected
+                    .iter()
+                    .map(|t| Some(Value::text(&commonfabric_core_ir::plan::Text::from(*t))))
+                    .collect(),
+            ),
+        );
+    }
+}
+
+fn contains_value(rows: &[u8], value: Value) -> bool {
+    // Skip the single-field argument count and ID to match the typed value.
+    let encoded = arguments(&[(1, value)].into()).unwrap();
+    rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
+}
+
+fn assert_value(rows: &[u8], value: Value) {
+    assert!(contains_value(rows, value), "{rows:?}");
+}
+
+#[tokio::test]
+async fn sender_and_delegated_exports_keep_their_callers_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let inbox = Inbox::install(&mut owner, target).await;
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    let mut sender = server.connect(2).await;
+    assert!(matches!(
+        invoke(&mut sender, inbox.call(4, "record")).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    assert_eq!(
+        result(&invoke(&mut sender, inbox.call(5, "deliver")).await),
+        &Value::Unit
+    );
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(3).did().clone(),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let (mut delegate, control) = server.open(3, vec![link.encode().unwrap()]).await;
+    assert!(matches!(control, Control::Welcome { .. }));
+    assert_eq!(
+        result(&invoke(&mut delegate, inbox.call(6, "record")).await),
+        &Value::Unit
+    );
+    inbox
+        .assert_items(&mut owner, None, &["delivered", "recorded"])
+        .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn bound_owner_receives_offline_delivery_and_rebind_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let inbox = Inbox::install(&mut owner, target).await;
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        4,
+        SpaceVerb::Grant(person(3), Role::Writer),
+    )
+    .await;
+    drop(owner);
+    let mut sender = server.socket(2).await;
+    assert_eq!(
+        result(&invoke(&mut sender, inbox.call(5, "deliver")).await),
+        &Value::Unit
+    );
+    let mut owner = server.socket(1).await;
+    inbox.assert_items(&mut owner, None, &["delivered"]).await;
+    let summary = rows(&mut owner, inbox.app, inbox.export("summary"), None).await;
+    assert_value(&summary, Value::Number(1f64.to_bits()));
+    assert_eq!(
+        result(&invoke(&mut owner, inbox.call(6, "record")).await),
+        &Value::Unit
+    );
+    let invalid = invoke(&mut owner, inbox.rebind(target, 10, Value::Bool(false))).await;
+    assert!(matches!(invalid.outcomes[0].kind, Outcome::Refused { .. }));
+    inbox
+        .assert_items(&mut owner, None, &["delivered", "recorded"])
+        .await;
+    let mut next = server.socket(3).await;
+    inbox.assert_items(&mut next, None, &[]).await;
+    subscribe(&mut owner, inbox.app, inbox.export("items")).await;
+    let rebound = invoke(
+        &mut owner,
+        inbox.rebind(
+            target,
+            7,
+            Value::Record([(1, principal(3)), (2, Value::Int(0))].into()),
+        ),
+    )
+    .await;
+    assert_eq!(result(&rebound), &Value::Unit);
+    assert_value(&rebound.deltas[0].delta, Value::Array(vec![]));
+    inbox
+        .assert_items(&mut next, None, &["delivered", "recorded"])
+        .await;
+    drop(server);
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let mut next = server.socket(3).await;
+    inbox.assert_items(&mut owner, None, &[]).await;
+    assert!(matches!(
+        invoke(&mut owner, inbox.call(8, "record")).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    assert_eq!(
+        result(&invoke(&mut next, inbox.call(9, "record")).await),
+        &Value::Unit
+    );
+    inbox
+        .assert_items(&mut next, None, &["delivered", "recorded", "recorded"])
+        .await;
+    drop(server);
+}
+
+#[tokio::test]
+async fn merge_reports_a_removal_already_committed_on_main_and_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (lock, _) = install(&mut owner, target).await;
+    let plan =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let create = instantiate(target, &plan, Default::default());
+    let Value::Bytes(instance) = result(&invoke(&mut owner, create).await).clone() else {
+        panic!()
+    };
+    let fork = event(
+        target,
+        3,
+        SpaceVerbId::Branch,
+        one(2u64.to_le_bytes()),
+        None,
+    );
+    let Value::Bytes(bytes) = result(&invoke(&mut owner, fork).await).clone() else {
+        panic!()
+    };
+    let branch = u64::from_le_bytes(bytes.as_slice().try_into().unwrap());
+    let remove = event(target, 4, SpaceVerbId::Remove, one(instance), None);
+    let scoped = ClientMessage::Event(remove.clone())
+        .encode_scoped(Some(branch))
+        .unwrap();
+    let reply = exchange(&mut owner, scoped).await;
+    assert_eq!(
+        result(&FrameMessage::decode_batch(&reply).unwrap().0),
+        &Value::Unit
+    );
+    let mut edit = options(5, Condition::ExpectedRevision(1));
+    edit.branch = Some(branch);
+    let (_, reply) = save(&mut owner, target, SOURCE, Some(lock), edit).await;
+    assert_eq!(reply.revision, Some(2));
+    assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+    let merge = event(target, 6, SpaceVerbId::Merge, one(bytes), None);
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
+    assert!(!data.join("cursor").exists());
+    let merged = invoke(&mut owner, merge.clone()).await;
+    assert_merge(result(&merged), &[Some(ReasonClass::NotFound), None]);
+    server.stop().await;
+
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    assert_eq!(invoke(&mut owner, merge).await.replies, merged.replies);
+    server.stop().await;
+    let store = commonfabric_core_store::binding::Store::open(data.join("space.sqlite")).unwrap();
+    let space = core::SpaceInstance::open(store, true).unwrap();
+    assert_eq!(space.history(PrincipalId(id(1))).unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn mixed_merge_recovers_ordered_receipt_after_discard() {
+    mixed_merge(false).await;
+}
+
+#[tokio::test]
+async fn mixed_merge_resumes_after_removal_and_application_batches() {
+    mixed_merge(true).await;
+}
+
+async fn mixed_merge(interrupt_replay: bool) {
+    use commonfabric_core_store::{binding::Store, history::Branch, log::read_batch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        INBOX,
+        None,
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted { lock, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    let plan =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let inbox = Inbox::bind(&mut owner, target, &plan).await;
+    let mut spare = instantiate(target, &plan, [(inbox.input, principal(1))].into());
+    spare.client_event_id = vec![3; 32];
+    let Value::Bytes(removed) = result(&invoke(&mut owner, spare).await).clone() else {
+        panic!()
+    };
+    let fork = event(
+        target,
+        4,
+        SpaceVerbId::Branch,
+        one(3u64.to_le_bytes()),
+        None,
+    );
+    let frame = invoke(&mut owner, fork).await;
+    let Value::Bytes(bytes) = result(&frame) else {
+        panic!()
+    };
+    let branch = u64::from_le_bytes(bytes.as_slice().try_into().unwrap());
+    let scoped = |m| ClientMessage::Event(m).encode_scoped(Some(branch)).unwrap();
+    let remove = event(target, 5, SpaceVerbId::Remove, one(removed.clone()), None);
+    let reply = exchange(&mut owner, scoped(remove)).await;
+    assert_eq!(
+        result(&FrameMessage::decode_batch(&reply).unwrap().0),
+        &Value::Unit
+    );
+    let mut edit = options(6, Condition::ExpectedRevision(1));
+    edit.branch = Some(branch);
+    let (_, reply) = save(&mut owner, target, INBOX, Some(lock), edit).await;
+    assert_eq!(reply.revision, Some(2));
+    for m in [inbox.call(7, "deliver"), inbox.call(8, "record")] {
+        let reply = exchange(&mut owner, scoped(m)).await;
+        assert_eq!(
+            result(&FrameMessage::decode_batch(&reply).unwrap().0),
+            &Value::Unit
+        );
+    }
+    // The second application event now fails its handler check on main.
+    assert_eq!(
+        result(&invoke(&mut owner, inbox.rebind(target, 9, principal(3))).await),
+        &Value::Unit
+    );
+    let merge = event(
+        target,
+        10,
+        SpaceVerbId::Merge,
+        one(branch.to_le_bytes()),
+        None,
+    );
+    let site = merge.outcome_target().unwrap();
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
+    let actor = PrincipalId(id(1));
+    let database = data.join("space.sqlite");
+    server.stop().await;
+    let original_ingresses = {
+        let store = Store::open(&database).unwrap();
+        Branch::open(&store, actor, branch)
+            .unwrap()
+            .events()
+            .iter()
+            .map(|e| e.ingress)
+            .collect::<Vec<_>>()
+    };
+    let server = if interrupt_replay {
+        let mut space = core::SpaceInstance::open(Store::open(&database).unwrap(), true).unwrap();
+        let session = core::Session {
+            principal: actor,
+            session_signing_key: [0; 32],
+            acts_for: false,
+        };
+        let stopped = space.merge_branch(session, branch, now() as i64, |input| {
+            assert!(matches!(input, core::Replay::Save(_)));
+            Err(commonfabric_core_store::binding::Error::CommitOutcomeIndeterminate.into())
+        });
+        assert!(matches!(stopped, Err(core::AdminError::Store(_))));
+        drop(space);
+        Server::start(dir.path(), 99).await
+    } else {
+        Server::start(dir.path(), 99).await
+    };
+    let digest = content_hash(&[id(1), site, [10; 32]].concat());
+    let record = data.join(format!("receipt-{}", hex::encode(digest)));
+
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let (mut device, control) = server.open(2, vec![link.encode().unwrap()]).await;
+    assert!(matches!(control, Control::Welcome { .. }));
+    let first = invoke(&mut device, merge.clone()).await;
+    assert_merge(
+        result(&first),
+        &[None, None, None, Some(ReasonClass::Handler)],
+    );
+    server.stop().await;
+    assert!(!record.exists());
+    let ingresses = {
+        let store = Store::open(&database).unwrap();
+        let ingresses = original_ingresses;
+        let mut reader = store.reader().unwrap();
+        reader
+            .read(|s| {
+                let head = s.image_positions()?;
+                assert_eq!(head.batch, 10);
+                let batch = |n| read_batch(s, head.generation, n).unwrap().unwrap();
+                let removal = batch(head.batch - 4);
+                let [event] = removal.events.as_slice() else {
+                    panic!()
+                };
+                assert_eq!(
+                    &event.target[32..],
+                    &(SpaceVerbId::Remove as u32).to_le_bytes()
+                );
+                assert!(event.outcome.applied());
+                assert!(batch(head.batch - 3).is_source_install());
+                for (n, name, applied) in [
+                    (head.batch - 2, "deliver", true),
+                    (head.batch - 1, "record", false),
+                ] {
+                    let application = batch(n);
+                    let [event] = application.events.as_slice() else {
+                        panic!()
+                    };
+                    assert_eq!(&event.target[..32], &inbox.app.1);
+                    assert_eq!(event.target[32..], inbox.export(name).to_le_bytes());
+                    assert_eq!(event.outcome.applied(), applied);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let space = core::SpaceInstance::open(store, true).unwrap();
+        assert!(space.branches(actor).unwrap().is_empty());
+        assert_eq!(space.instances(actor).unwrap().len(), 1);
+        ingresses
+    };
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let query = OutcomeQuery {
+        request_id: 11,
+        space_id: target.0,
+        target: site,
+        client_event_id: [10; 32],
+    };
+    let answer = exchange(&mut owner, query.encode().unwrap()).await;
+    let state = Settled::decode(&answer).unwrap().state;
+    let retry = invoke(&mut owner, merge.clone()).await;
+    {
+        let SettledState::Found(receipt) = state else {
+            panic!()
+        };
+        assert!(!record.with_extension("provenance").exists());
+        assert_eq!(retry.replies[0].kind, Outcome::Receipt(Box::new(receipt)));
+    }
+    assert_merge(
+        result(&retry),
+        &[None, None, None, Some(ReasonClass::Handler)],
+    );
+    let Value::Array(entries) = result(&retry) else {
+        panic!()
+    };
+    for (entry, ingress) in entries.iter().zip(ingresses) {
+        let Some(Value::Record(fields)) = entry else {
+            panic!()
+        };
+        assert_eq!(fields[&1], Value::Bytes(ingress.to_le_bytes().to_vec()));
+    }
+    assert_eq!(invoke(&mut owner, merge).await.replies, retry.replies);
+    assert_eq!(ids(&rows(&mut owner, target, 9, None).await), [inbox.app.1]);
+    assert_eq!(
+        result(&invoke(&mut owner, inbox.rebind(target, 12, principal(1))).await),
+        &Value::Unit
+    );
+    inbox.assert_items(&mut owner, None, &["delivered"]).await;
+    server.stop().await;
+    let space = core::SpaceInstance::open(Store::open(database).unwrap(), true).unwrap();
+    assert_eq!(space.history(actor).unwrap().len(), 11);
+    assert_eq!(space.lineages(actor).unwrap()[0].revision, 2);
+    assert!(space.branches(actor).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn branch_refuses_an_uninstalled_index_visibility_join() {
+    use commonfabric_core_ir::plan::{LineageId, RelationId};
+    use commonfabric_core_kernel::{Atom, Clearance, IntegrityAtom, Label, make_principal};
+    use commonfabric_core_store::{
+        binding::Store,
+        history::Branch,
+        labels::LabelStore,
+        schema::{Index, RelationKey},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default} from '@commonfabric/pattern-language';
+type State = {items: Default<{rank: number; done: boolean}[], []>};
+const add = handler<void, State>((_, s) => { s.items.push({rank: 1, done: false}); });
+const edit = handler<void, State>((_, s) => {
+    const item = s.items.at(0);
+    if (item !== undefined) item.done = true;
+});
+export const List = pattern((s: PatternState<State>) => ({
+    // A suffix keeps the ordered index whose visibility the branch must recompute.
+    add: add(s), edit: edit(s), last: s.items.toSorted((a,b) => a.rank-b.rank).slice(-1)
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!()
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "add", 4).await;
+    let edit = unit_event(&mut owner, app, "edit", 5).await;
+    server.stop().await;
+
+    let database = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    let mut store = Store::open(&database).unwrap();
+    let number = lock.relations.active["entry#List.items"];
+    let relation = RelationKey {
+        lineage: LineageId(hex::decode(&lock.lineage).unwrap().try_into().unwrap()),
+        relation: RelationId(number),
+    };
+    let rank = lock.fields[&number].active["rank"];
+    let (batch, mut row) = store
+        .read(|s| {
+            Ok((
+                s.image_positions()?.batch,
+                s.scan_relation(relation)?.pop().unwrap(),
+            ))
+        })
+        .unwrap();
+    let index = *row
+        .visibility
+        .keys()
+        .find(|i| matches!(i, Index::Declared(_)))
+        .unwrap();
+    let user = |n| Atom::User(did(&id(n)));
+    let authored = Label {
+        integrity: vec![IntegrityAtom::AuthoredBy {
+            sender: did(&id(1)),
+            message_id: None,
+        }],
+        ..Default::default()
+    };
+    // Start with a conservative owner-only index. Recomputing its visibility
+    // joins existence and rank, dropping the value-bound authorship claim.
+    let mut labels = LabelStore::open(&store).unwrap();
+    labels
+        .write(&mut store, |tx| {
+            row.labels.existence = tx.intern_class(authored.clone())?;
+            let key = tx.intern_class(Label {
+                confidentiality: vec![vec![user(1), user(3)]],
+                ..authored
+            })?;
+            row.field_labels.insert(rank, key);
+            row.visibility.insert(Index::Owner, row.labels.existence);
+            row.visibility.insert(
+                index,
+                tx.intern_class(Label {
+                    confidentiality: vec![vec![user(1)]],
+                    ..Default::default()
+                })?,
+            );
+            tx.upsert_row(relation, &row)
+        })
+        .unwrap();
+    let joined = labels
+        .class_shape(row.labels.existence)
+        .unwrap()
+        .join(labels.class_shape(row.field_labels[&rank]).unwrap());
+    assert_eq!(labels.find_class(&joined), None);
+    drop(store);
+
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let fork = event(
+        target,
+        6,
+        SpaceVerbId::Branch,
+        one(batch.to_le_bytes()),
+        None,
+    );
+    let frame = invoke(&mut owner, fork).await;
+    let Value::Bytes(bytes) = result(&frame) else {
+        panic!()
+    };
+    let branch = u64::from_le_bytes(bytes.as_slice().try_into().unwrap());
+    let request = ClientMessage::Event(edit.clone())
+        .encode_scoped(Some(branch))
+        .unwrap();
+    let (reply, _) = FrameMessage::decode_batch(&exchange(&mut owner, request).await).unwrap();
+    let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(
+        receipt.disposition,
+        Disposition::Refused {
+            reason: call::Reason::new(ReasonClass::Policy)
+        }
+    );
+    assert_eq!(result(&invoke(&mut owner, edit).await), &Value::Unit);
+    server.stop().await;
+
+    let store = Store::open(&database).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let main = store.read(|s| s.get(relation, &row.id)).unwrap().unwrap();
+    assert_eq!(labels.class_shape(main.visibility[&index]), Some(&joined));
+    let actor = PrincipalId(id(1));
+    let reopened = Branch::open(&store, actor, branch).unwrap();
+    let clearance = Clearance::new(&make_principal(0, &[user(1)]), &[], labels.position());
+    let saved = reopened
+        .get(&store, actor, &clearance, relation, &row.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.visibility, row.visibility);
+    assert_eq!(saved.fields, row.fields);
+}
+
+#[tokio::test]
+async fn branch_application_replays_in_order_against_the_current_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let inbox = Inbox::install(&mut owner, target).await;
+    assert_eq!(
+        result(&invoke(&mut owner, inbox.call(3, "deliver")).await),
+        &Value::Unit
+    );
+    let fork = event(
+        target,
+        4,
+        SpaceVerbId::Branch,
+        one(3u64.to_le_bytes()),
+        None,
+    );
+    let frame = invoke(&mut owner, fork).await;
+    let Value::Bytes(id) = result(&frame) else {
+        panic!()
+    };
+    let branch_id = u64::from_le_bytes(id.as_slice().try_into().unwrap());
+    let branch = Some(branch_id);
+    let edit = inbox.call(5, "record");
+    // The same gesture on main has an independent retry scope.
+    assert_eq!(
+        result(&invoke(&mut owner, edit.clone()).await),
+        &Value::Unit
+    );
+    inbox
+        .assert_items(&mut owner, None, &["delivered", "recorded"])
+        .await;
+    inbox.assert_items(&mut owner, branch, &["delivered"]).await;
+    let view = inbox.export("items");
+    let main = rows(&mut owner, inbox.app, view, None).await;
+    let request = ClientMessage::decode(&subscription(target.0, inbox.app.1, view)).unwrap();
+    let first = exchange(&mut owner, request.encode_scoped(branch).unwrap()).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&first).unwrap() else {
+        panic!()
+    };
+    assert_value(
+        &first.rows,
+        Value::Array(vec![Some(Value::text(&"delivered".into()))]),
+    );
+    let scoped = |m| ClientMessage::Event(m).encode_scoped(branch).unwrap();
+    let (reply, _) =
+        FrameMessage::decode_batch(&exchange(&mut owner, scoped(edit.clone())).await).unwrap();
+    assert_eq!(result(&reply), &Value::Unit);
+    assert_eq!(reply.deltas.len(), 1);
+    assert_eq!(reply.deltas[0].sub_id, view);
+    assert_value(
+        &reply.deltas[0].delta,
+        Value::Array(vec![
+            Some(Value::text(&"delivered".into())),
+            Some(Value::text(&"recorded".into())),
+        ]),
+    );
+    let add = inbox.call(6, "deliver");
+    let (reply, _) =
+        FrameMessage::decode_batch(&exchange(&mut owner, scoped(add.clone())).await).unwrap();
+    assert_eq!(result(&reply), &Value::Unit);
+    let mut reader = server.connect(1).await;
+    inbox
+        .assert_items(&mut reader, branch, &["delivered", "recorded", "delivered"])
+        .await;
+    assert_eq!(rows(&mut reader, inbox.app, view, None).await, main);
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: target.0,
+        target: add.outcome_target().unwrap(),
+        client_event_id: [6; 32],
+    };
+    let answer = exchange(&mut reader, query.encode().unwrap()).await;
+    assert!(matches!(
+        Settled::decode(&answer).unwrap().state,
+        SettledState::NotRecorded { .. }
+    ));
+    assert_eq!(
+        result(
+            &invoke(
+                &mut reader,
+                inbox.rebind(
+                    target,
+                    7,
+                    Value::Record([(1, principal(3)), (2, Value::Int(0))].into())
+                )
+            )
+            .await
+        ),
+        &Value::Unit
+    );
+    inbox.assert_items(&mut reader, None, &[]).await;
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let (retry, _) = FrameMessage::decode_batch(&exchange(&mut owner, scoped(add)).await).unwrap();
+    assert_eq!(retry.replies, reply.replies);
+    let merge = event(
+        target,
+        8,
+        SpaceVerbId::Merge,
+        one(branch_id.to_le_bytes()),
+        None,
+    );
+    let (last, _) =
+        FrameMessage::decode_batch(&exchange(&mut owner, scoped(inbox.call(9, "record"))).await)
+            .unwrap();
+    assert_eq!(result(&last), &Value::Unit);
+    let merged = invoke(&mut owner, merge.clone()).await;
+    assert_merge(
+        result(&merged),
+        &[Some(ReasonClass::Handler), None, Some(ReasonClass::Handler)],
+    );
+    assert_eq!(invoke(&mut owner, merge).await.replies, merged.replies);
+    assert!(matches!(
+        read(&mut owner, inbox.app, view, vec![], branch).await,
+        ServerMessage::Refusal(_)
+    ));
+    inbox.assert_items(&mut owner, None, &[]).await;
+    assert_eq!(
+        result(&invoke(&mut owner, inbox.rebind(target, 10, principal(1))).await),
+        &Value::Unit
+    );
+    inbox
+        .assert_items(&mut owner, None, &["delivered", "recorded", "delivered"])
+        .await;
+    server.stop().await;
+}
+
+#[test]
+fn a_template_query_requires_its_view_template_and_export_reservations() {
+    use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
+    use commonfabric_core_verify::upgrade::{
+        LockUpgradeInput, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
+    };
+
+    let source = r#"
+import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));
+"#;
+    let compiled = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: commonfabric_core_compiler::LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        ..
+    } = compiled
+    else {
+        panic!("{compiled:?}")
+    };
+    let executable = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes).unwrap();
+    let verified = commonfabric_core_verify::verify_plan(&executable).unwrap();
+    let check = |lock: &commonfabric_core_compiler::PlanLock| {
+        let snapshot = lock.upgrade_snapshot().unwrap();
+        verify_upgrade(&UpgradeCheckInput::new(
+            &verified,
+            &verified,
+            LockUpgradeInput {
+                current: &snapshot,
+                candidate: &snapshot,
+            },
+        ))
+    };
+    check(&plan.updated_lock).unwrap();
+    for scope in ["views", "templates", "exports"] {
+        let mut lock = plan.updated_lock.clone();
+        let namespace = match scope {
+            "views" => &mut lock.views,
+            "templates" => &mut lock.templates,
+            _ => &mut lock.exports,
+        };
+        let id = namespace.active.values_mut().next().unwrap();
+        *id = id.wrapping_add(1);
+        assert_eq!(check(&lock), Err(UpgradeRejection::InvalidLock), "{scope}");
+    }
+}
+
+#[tokio::test]
+async fn sender_annotated_home_releases_offline_offers_and_spaces_only_to_the_bound_owner() {
+    use commonfabric_core_compiler::PlanLock;
+    use commonfabric_core_store::binding::Store;
+
+    let source = include_str!("../../../../patterns/system/home-protocols/main.tsx");
+    let source=source.replace("const deliverOffer = handler<\n  { targetSpace: string; invitationId: string; note: string },","import type {AdmitsSender} from '@commonfabric/pattern-language';\nconst deliverOffer = handler<\n  AdmitsSender<{ targetSpace: string; invitationId: string; note: string }>,");
+    let shipped = include_bytes!("../../../../patterns/system/home-protocols/root.lock");
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (saved, options) = save(
+        &mut owner,
+        target,
+        &source,
+        Some(shipped.to_vec()),
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted {
+        lock, plan_hash, ..
+    } = saved
+    else {
+        panic!("{saved:?} {options:?}")
+    };
+    assert_eq!(options.revision, Some(1));
+    assert_eq!(lock, shipped);
+    let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let home = Inbox::bind(&mut owner, target, &lock).await;
+    assert_eq!(home.description.plan_hash.0, plan_hash);
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        4,
+        SpaceVerb::Grant(person(3), Role::Owner),
+    )
+    .await;
+    drop(owner);
+
+    let text = |s: &str| Value::text(&s.into());
+    // Handler arguments have zero-based field IDs in lexical name order.
+    let call = |n, name, fields: &[&str]| {
+        let mut message = home.call(n, name);
+        message.arguments = arguments(
+            &fields
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i as u32, text(v)))
+                .collect(),
+        )
+        .unwrap();
+        message
+    };
+    let record = |n| {
+        call(
+            n,
+            "recordSpace",
+            &["writer", "cf://example/root", "garden", "Garden"],
+        )
+    };
+    let mut sender = server.connect(2).await;
+    let offer = call(5, "deliverOffer", &["invite-1", "Join me", "garden"]);
+    assert_eq!(result(&invoke(&mut sender, offer).await), &Value::Unit);
+    assert!(matches!(
+        invoke(&mut sender, record(6)).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+
+    let mut owner = server.connect(1).await;
+    let summary = home.export("inboxSummary");
+    let offers = home.export("activeOffers");
+    let spaces = home.export("spaces");
+    assert_value(
+        &rows(&mut owner, home.app, summary, None).await,
+        Value::Number(1f64.to_bits()),
+    );
+    let pending = rows(&mut owner, home.app, offers, None).await;
+    assert_eq!(result(&invoke(&mut owner, record(7)).await), &Value::Unit);
+    let recorded = rows(&mut owner, home.app, spaces, None).await;
+
+    let mut next = server.connect(3).await;
+    assert!(matches!(
+        invoke(&mut next, record(8)).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    assert_eq!(
+        result(&invoke(&mut owner, home.rebind(target, 9, principal(3))).await),
+        &Value::Unit
+    );
+    assert_value(
+        &rows(&mut owner, home.app, summary, None).await,
+        Value::Number(0),
+    );
+    assert_eq!(rows(&mut next, home.app, offers, None).await, pending);
+    server.stop().await;
+
+    // Both collection exports carry row references. Match each released
+    // identity to its persisted record, including the authenticated issuer.
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
+    let store = Store::open(data.join("space.sqlite")).unwrap();
+    let check = |name: &str, released: &[u8], expected: &[(&str, Value)]| {
+        let number = lock.relations.active[name];
+        let key = commonfabric_core_store::schema::RelationKey {
+            lineage: home.description.lineage,
+            relation: commonfabric_core_ir::plan::RelationId(number),
+        };
+        let rows = store
+            .reader()
+            .unwrap()
+            .read(|s| s.scan_relation(key))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(released.windows(32).any(|id| id == rows[0].id));
+        for (name, value) in expected {
+            let field = lock.fields[&number].active[*name];
+            assert_eq!(&rows[0].fields[&field], value);
+        }
+    };
+    check(
+        "entry#Home.offers",
+        &pending,
+        &[
+            ("fromPrincipal", Value::Opaque(did(&id(2)).into_bytes())),
+            ("invitationId", text("invite-1")),
+            ("note", text("Join me")),
+            ("status", text("pending")),
+            ("targetSpace", text("garden")),
+        ],
+    );
+    check(
+        "entry#Home.spaces",
+        &recorded,
+        &[
+            ("title", text("Garden")),
+            ("spaceId", text("garden")),
+            ("role", text("writer")),
+        ],
+    );
+    store.park().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let mut next = server.connect(3).await;
+    assert!(matches!(
+        invoke(&mut owner, record(10)).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    assert_eq!(rows(&mut next, home.app, offers, None).await, pending);
+    assert_eq!(rows(&mut next, home.app, spaces, None).await, recorded);
+    assert_eq!(result(&invoke(&mut next, record(11)).await), &Value::Unit);
+    server.stop().await;
+}
+
+fn assert_merge(value: &Value, reasons: &[Option<ReasonClass>]) {
+    let Value::Array(outcomes) = value else {
+        panic!("{value:?}")
+    };
+    assert_eq!(outcomes.len(), reasons.len());
+    for (entry, reason) in outcomes.iter().zip(reasons) {
+        let Some(Value::Record(fields)) = entry else {
+            panic!("{entry:?}")
+        };
+        assert!(matches!(&fields[&1], Value::Bytes(v) if v.len() == 8));
+        let status = if reason.is_some() {
+            "refused"
+        } else {
+            "committed"
+        };
+        assert_eq!(fields[&2], Value::text(&status.into()), "{value:?}");
+        assert_eq!(
+            fields.get(&3).cloned(),
+            reason.map(|r| Value::Enum(r as u32))
+        );
+    }
+}
+
+/// T-CONN-13 exercises the shipping entry point and its actual configuration.
+#[tokio::test]
+async fn t_conn_13_one_form() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+    };
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let public = data.join("public");
+    fs::create_dir(&public).unwrap();
+    let file = data.join("server.json");
+    let seed = data.join("seed");
+    fs::write(&seed, [99; 32]).unwrap();
+    let config = json!({"listen":"127.0.0.1:0","static_dir":public,"data_dir":data});
+    fs::write(
+        data.join("creation.json"),
+        json!({"creators":{(did(&id(1))):4},"invitation_lifetime_ms":60000}).to_string(),
+    )
+    .unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"));
+        cmd.arg("--compile-mode")
+            .arg("in-process")
+            .arg(&file)
+            .env_remove("CF_SIGNING_SEED_FILE");
+        cmd
+    };
+    for field in [
+        "principals",
+        "members",
+        "owners",
+        "pattern_owners",
+        "roles",
+        "spaces",
+        "space",
+        "plans",
+        "plans_dir",
+        "root",
+        "instances",
+        "root_instances",
+        "home_plan_hash",
+    ] {
+        let mut invalid = config.clone();
+        invalid[field] = json!([]);
+        fs::write(&file, invalid.to_string()).unwrap();
+        let out = command().output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unknown field"),
+            "{field}"
+        );
+    }
+    fs::write(&file, config.to_string()).unwrap();
+    let out = command().output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CF_SIGNING_SEED_FILE"));
+    let mut child = Process(
+        command()
+            .env("CF_SIGNING_SEED_FILE", seed)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut log = BufReader::new(child.0.stderr.take().unwrap());
+    let mut line = String::new();
+    log.read_line(&mut line).unwrap();
+    let addr: SocketAddr = line
+        .trim()
+        .strip_prefix("Compiled-row server listening on ")
+        .unwrap_or_else(|| panic!("{line}"))
+        .parse()
+        .unwrap();
+    let health = socket::get(addr, "/health").await;
+    assert_eq!(health, (200, br#"{"status":"ready"}"#.to_vec()));
+    assert_eq!(socket::get(addr, "/.well-known/cf-server").await.0, 200);
+    let (mut owner, Control::Welcome { .. }) = open_at(addr, 1, vec![], None).await else {
+        panic!()
+    };
+    let (mut guest, Control::Welcome { .. }) = open_at(addr, 3, vec![], None).await else {
+        panic!()
+    };
+    assert!(matches!(
+        Created::decode(&exchange(&mut guest, genesis(9, 3, 1).encode().unwrap()).await)
+            .unwrap()
+            .result,
+        CreateResult::Refused
+    ));
+    create(&mut owner, &genesis(1, 1, 7)).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let invitation = [7; 16];
+    let gift = SpaceVerb::Invite(core::Invite {
+        id: invitation,
+        role: Role::Reader,
+        addressee: Some(PrincipalId(id(3))),
+        max_uses: 1,
+        expires_at_ms: now() as i64 + 50000,
+        note: "Join",
+        space_name: None,
+        inviter_name: None,
+        secret: None,
+    });
+    let challenge = nonce(&mut owner, target.0, gift.id()).await;
+    let proof = evidence(1, target.0, gift.id(), &gift.arguments(), challenge);
+    let issue = event(
+        target,
+        2,
+        gift.id(),
+        invitation_arguments(gift).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    let redeem = event(target, 3, SpaceVerbId::Redeem, one(invitation), None);
+    assert!(matches!(
+        result(&invoke(&mut guest, redeem).await),
+        Value::Record(_)
+    ));
+    subscribe(&mut guest, target, 1).await;
+    let shared = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    commit(
+        &mut owner,
+        shared,
+        4,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
+    assert!(matches!(
+        read(&mut guest, shared, 2, vec![], None).await,
+        ServerMessage::First(_)
+    ));
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Kind::Represents,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let scope = Scope {
+        role: Ceiling::Reader,
+        ..Scope::ALL
+    };
+    let (mut device, Control::Welcome { .. }) = open_at(
+        addr,
+        2,
+        vec![link.encode().unwrap()],
+        Some(scope.encode().unwrap()),
+    )
+    .await
+    else {
+        panic!()
+    };
+    subscribe(&mut device, target, 1).await;
+    let (lock, hash) = install(&mut owner, target).await;
+    // Reserve the lineage in a new genesis before that space has any plan.
+    let known: commonfabric_core_compiler::PlanLock = serde_json::from_slice(&lock).unwrap();
+    let lineage: [u8; 32] = hex::decode(known.lineage).unwrap().try_into().unwrap();
+    let mut new = genesis(12, 1, 9);
+    new.genesis.root = Some(commonfabric_core_ir::plan::LineageId(lineage));
+    new.genesis.signature = key(12)
+        .try_sign(&new.genesis.signing_bytes())
+        .unwrap()
+        .to_vec();
+    let app = (id(12), create(&mut owner, &new).await);
+    let (saved, _) = save(
+        &mut owner,
+        app,
+        SOURCE,
+        Some(lock),
+        options(1, Condition::First),
+    )
+    .await;
+    assert!(matches!(saved,SaveResult::Accepted{plan_hash,..} if plan_hash==hash));
+    let inputs = arguments(
+        &[
+            (1, Value::Bytes(lineage.to_vec())),
+            (2, Value::Record(Default::default())),
+            (3, Value::Bool(true)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let instantiated = invoke(
+        &mut owner,
+        event(app, 2, SpaceVerbId::Instantiate, inputs, None),
+    )
+    .await;
+    assert!(matches!(result(&instantiated),Value::Bytes(instance) if instance.len()==32));
+    assert_eq!(socket::get(addr, "/health").await, health);
+    fs::write(
+        public.join(format!("{}.plan", socket::hex(&hash))),
+        b"private",
+    )
+    .unwrap();
+    for path in [
+        "/api/bootstrap",
+        "/api/members",
+        "/api/delegations",
+        "/api/revocations",
+        "/api/rows",
+        "/dev/sign",
+        &format!("/plans/{}.plan", socket::hex(&hash)),
+        &format!("/{}.plan", socket::hex(&hash)),
+        &format!("/spaces/{}/api/bootstrap", socket::hex(&target.0)),
+    ] {
+        assert_ne!(socket::get(addr, path).await.0, 200, "{path}");
+    }
+
+    let space = socket::hex(&target.0);
+    let member = socket::hex(&id(3));
+    for (method, path) in [
+        ("DELETE", format!("/exports/{space}/members/{member}")),
+        ("DELETE", format!("/exports/{space}/grants/{member}")),
+        ("POST", format!("/peers/{member}/revocations/1")),
+        ("POST", format!("/spaces/{space}/peers/{member}/stage")),
+    ] {
+        assert!(matches!(
+            socket::request(addr, method, &path, None).await.0,
+            404 | 405
+        ));
+    }
+    assert!(matches!(
+        read(&mut guest, target, 2, vec![], None).await,
+        ServerMessage::First(_)
+    ));
+    #[cfg(unix)]
+    {
+        let mut changed = config;
+        changed["features"] = json!({"offers":["base","next"],"requires":["base","next"]});
+        fs::write(&file, changed.to_string()).unwrap();
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &child.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(matches!(
+            Control::decode(&receive(&mut device).await),
+            Some(Control::Closing {
+                reason: commonfabric_core_abi::session::Closing::Features,
+                ..
+            })
+        ));
+    }
+}
+
+struct Binary(std::process::Child, SocketAddr);
+
+impl Drop for Binary {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[path = "support/multiplex.rs"]
+mod multiplex;
+#[path = "support/observations.rs"]
+mod observations;
+
+impl Binary {
+    fn launch(data: &Path, settings: serde_json::Value) -> Self {
+        Self::configured(data, settings, serde_json::json!({}))
+    }
+    fn configured(
+        data: &Path,
+        mut settings: serde_json::Value,
+        mut config: serde_json::Value,
+    ) -> Self {
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+        };
+        let public = data.join("public");
+        fs::create_dir_all(&public).unwrap();
+        let seed = data.join("seed");
+        fs::write(&seed, [99; 32]).unwrap();
+        let file = data.join("server.json");
+        config["listen"] = "127.0.0.1:0".into();
+        config["static_dir"] = serde_json::json!(public);
+        config["data_dir"] = serde_json::json!(data);
+        fs::write(&file, config.to_string()).unwrap();
+        if settings.get("creators").is_none() {
+            settings["creators"] = serde_json::json!({(did(&id(1))):3});
+        }
+        settings["sender_role"] = true.into();
+        settings["invitation_lifetime_ms"] = 60000.into();
+        fs::write(data.join("creation.json"), settings.to_string()).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"));
+        if data.join("work.jsonl").exists() {
+            command.env("CF_WORK_LOG", data.join("work.jsonl"));
+        }
+        let mut child = command
+            .args(["--compile-mode", "in-process"])
+            .arg(file)
+            .env("CF_SIGNING_SEED_FILE", seed)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut stream = BufReader::new(child.stderr.take().unwrap());
+        stream.read_line(&mut line).unwrap();
+        std::thread::spawn(move || std::io::copy(&mut stream, &mut std::io::stderr()));
+        let addr = line
+            .trim()
+            .strip_prefix("Compiled-row server listening on ")
+            .unwrap_or_else(|| panic!("{line}"))
+            .parse()
+            .unwrap();
+        Self(child, addr)
+    }
+    async fn socket(&self, n: u8) -> Socket {
+        let (socket, control) = open_at(self.1, n, vec![], None).await;
+        assert!(matches!(control, Control::Welcome { .. }));
+        socket
+    }
+}
+
+async fn lookup_address(s: &mut Socket, address: String) -> Resolved {
+    let request = Resolve {
+        request_id: 5,
+        address,
+    }
+    .encode()
+    .unwrap();
+    ResolvedMessage::decode(&exchange(s, request).await)
+        .unwrap()
+        .result
+}
+
+#[test]
+fn t_share_10_creation_policy_accepts_zero_and_rejects_invalid_sender_bounds() {
+    use serde_json::json;
+
+    let policy: CreationPolicy = serde_json::from_value(json!({
+        "sender_rows":0, "sender_rows_per_principal":0,
+        "sender_bytes":0, "sender_bytes_per_principal":0,
+    }))
+    .unwrap();
+    assert_eq!(policy.sender_rows, Some(0));
+    assert_eq!(policy.sender_rows_per_principal, Some(0));
+    assert_eq!(policy.sender_bytes, Some(0));
+    assert_eq!(policy.sender_bytes_per_principal, Some(0));
+    for key in [
+        "sender_rows",
+        "sender_rows_per_principal",
+        "sender_bytes",
+        "sender_bytes_per_principal",
+    ] {
+        for invalid in [json!(-1), json!(0.5), json!("64")] {
+            assert!(serde_json::from_value::<CreationPolicy>(json!({(key):invalid})).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn t_share_10_sender_storage_survives_restart_and_owner_pruning_returns_capacity() {
+    use serde_json::json;
+
+    // A constant payload larger than the blob threshold makes the byte
+    // limit independent of request size and physical blob deduplication.
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Principal,
+  type AdmitsSender} from '@commonfabric/pattern-language';
+type State = {owner:Principal; items:Default<{title:string}[],[]>};
+const deliver = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"FIRST"});});
+const other = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"SECOND"});});
+const prune = handler<{},State>((_,s)=>{
+  for (const item of s.items.filter((item)=>item.title==="FIRST")) s.items.remove(item);
+});
+const record = handler<{},State>((_,s)=>{s.items.push({title:"recorded"});});
+export const Inbox = pattern((s:PatternState<State>,{viewer})=>{
+  const items = s.items.filter((_)=>viewer===s.owner);
+  return {summary:items.length,deliver:deliver(s),other:other(s),prune:prune(s),record:record(s)};
+});
+"#
+    .replace("FIRST", &"a".repeat(1024))
+    .replace("SECOND", &"b".repeat(1024));
+    let budget = |frame: FrameMessage| {
+        assert!(
+            matches!(&frame.replies[0].kind, Outcome::Receipt(r)
+            if matches!(&r.disposition, Disposition::Refused {reason} if reason.class()==ReasonClass::Budget)),
+            "{frame:?}"
+        );
+    };
+    let accepted = |frame: FrameMessage| assert_eq!(result(&frame), &Value::Unit);
+    for policy in [
+        json!({"sender_rows_per_principal":2,"sender_rows":3}),
+        json!({"sender_bytes_per_principal":2500,"sender_bytes":3700}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Binary::launch(dir.path(), policy.clone());
+        let mut owner = server.socket(1).await;
+        let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+        let app = Inbox::install_source(&mut owner, target, &source).await;
+        for n in [2, 3] {
+            commit(
+                &mut owner,
+                target,
+                n + 2,
+                SpaceVerb::Grant(person(n), Role::Sender),
+            )
+            .await;
+        }
+        let mut first = server.socket(2).await;
+        let mut second = server.socket(3).await;
+        accepted(invoke(&mut first, app.call(10, "deliver")).await);
+        accepted(invoke(&mut first, app.call(11, "deliver")).await);
+        budget(invoke(&mut first, app.call(12, "deliver")).await);
+        accepted(invoke(&mut second, app.call(13, "other")).await);
+        budget(invoke(&mut second, app.call(14, "other")).await);
+        accepted(invoke(&mut owner, app.call(15, "record")).await);
+        drop(server);
+
+        let server = Binary::launch(dir.path(), policy);
+        let mut owner = server.socket(1).await;
+        let mut first = server.socket(2).await;
+        let mut second = server.socket(3).await;
+        budget(invoke(&mut second, app.call(16, "other")).await);
+        let summary = rows(&mut owner, app.app, app.export("summary"), None).await;
+        assert_value(&summary, Value::Number(4f64.to_bits()));
+        accepted(invoke(&mut owner, app.call(17, "prune")).await);
+        accepted(invoke(&mut first, app.call(18, "deliver")).await);
+        accepted(invoke(&mut second, app.call(19, "other")).await);
+        budget(invoke(&mut first, app.call(20, "deliver")).await);
+        accepted(invoke(&mut owner, app.call(21, "deliver")).await);
+        let summary = rows(&mut owner, app.app, app.export("summary"), None).await;
+        assert_value(&summary, Value::Number(5f64.to_bits()));
+    }
+}
+
+#[tokio::test]
+async fn binary_names_rows_sender_admission_and_delivery() {
+    use commonfabric_core_abi::resolve::Kind as ResolvedKind;
+    use commonfabric_core_address::{Address, Entity, parse_strict};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), json!({"sender_rate":1,"clock_lead_ms":1000}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let app = Inbox::install(&mut owner, target).await;
+    assert_eq!(
+        app.description
+            .exports
+            .iter()
+            .find(|e| e.name == "deliver")
+            .unwrap()
+            .description
+            .as_deref(),
+        Some("Deliver an item.")
+    );
+    let address = |entity, tokens: Vec<String>| {
+        Address::new(
+            parse_strict(&format!("cf://{}", server.1))
+                .unwrap()
+                .authority()
+                .clone(),
+            Some(did(&target.0)),
+            Some(entity),
+            tokens,
+        )
+        .unwrap()
+        .to_string()
+    };
+    let named = Entity::Name("inbox".into());
+    let name = Value::text(&"inbox".into());
+    let bind = event(
+        target,
+        6,
+        SpaceVerbId::Name,
+        arguments(&[(1, name.clone()), (2, Value::Bytes(app.app.1.to_vec()))].into()).unwrap(),
+        None,
+    );
+    let first = invoke(&mut owner, bind.clone()).await;
+    assert_eq!(result(&first), &Value::Unit);
+    assert_eq!(first.replies, invoke(&mut owner, bind).await.replies);
+    assert!(
+        matches!(lookup_address(&mut owner,address(named.clone(),vec![])).await,Resolved::Found{entity,..} if entity==app.app.1)
+    );
+    assert_eq!(ids(&rows(&mut owner, target, 12, None).await).len(), 1);
+    let unname = event(
+        target,
+        7,
+        SpaceVerbId::Unname,
+        arguments(&[(1, name)].into()).unwrap(),
+        None,
+    );
+    assert_eq!(result(&invoke(&mut owner, unname).await), &Value::Unit);
+    assert_eq!(
+        lookup_address(&mut owner, address(named, vec![])).await,
+        Resolved::NotFound
+    );
+    for created in [1., now() as f64 + 120000.] {
+        let mut old = app.call(9, "deliver");
+        old.created_at_ms = created;
+        assert!(
+            matches!(&invoke(&mut owner,old).await.replies[0].kind,Outcome::Rejected{reason} if reason.class()==ReasonClass::Expired)
+        );
+    }
+    let accepted = invoke(&mut owner, app.call(9, "deliver")).await;
+    let Outcome::Receipt(receipt) = &accepted.replies[0].kind else {
+        panic!("{accepted:?}")
+    };
+    let Disposition::Committed { minted, .. } = &receipt.disposition else {
+        panic!("{receipt:?}")
+    };
+    let row = minted[0].id;
+    assert!(matches!(
+        lookup_address(&mut owner, address(Entity::Row(row), vec![])).await,
+        Resolved::Found {
+            kind: ResolvedKind::OwnedRow { .. },
+            ..
+        }
+    ));
+    let field = lookup_address(&mut owner, address(Entity::Row(row), vec!["title".into()])).await;
+    assert!(
+        matches!(
+            field,
+            Resolved::Found {
+                kind: ResolvedKind::Field { .. },
+                ..
+            }
+        ),
+        "{field:?}"
+    );
+    let mut params = one(row);
+    params.drain(4..8);
+    let ServerMessage::First(f) = read(&mut owner, target, 13, params, None).await else {
+        panic!()
+    };
+    assert_eq!(ids(&f.rows), [row]);
+    commit(
+        &mut owner,
+        target,
+        10,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    let mut sender = server.socket(2).await;
+    let me = rows(&mut sender, target, 1, None).await;
+    let send = app.call(11, "deliver");
+    assert_eq!(
+        result(&invoke(&mut sender, send.clone()).await),
+        &Value::Unit
+    );
+    // A pair can straddle the per-second quota boundary.
+    let mut limited = false;
+    for n in 12..=14 {
+        if matches!(
+            invoke(&mut sender, app.call(n, "deliver")).await.outcomes[0].kind,
+            Outcome::Busy { .. }
+        ) {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited);
+    assert_eq!(
+        result(&invoke(&mut owner, app.call(12, "deliver")).await),
+        &Value::Unit
+    );
+    let site = send.outcome_target().unwrap();
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: target.0,
+        target: site,
+        client_event_id: [11; 32],
+    }
+    .encode()
+    .unwrap();
+    assert!(matches!(
+        Settled::decode(&exchange(&mut sender, query.clone()).await)
+            .unwrap()
+            .state,
+        SettledState::Found(_)
+    ));
+    drop(server);
+    let data = sharded_path(&dir.path().join("spaces/data"), target.0);
+    for file in fs::read_dir(&data).unwrap() {
+        let name = file.unwrap().file_name();
+        assert!(
+            matches!(
+                name.to_str().unwrap(),
+                "space.sqlite" | "space.sqlite-wal" | "space.sqlite-shm"
+            ),
+            "{name:?}"
+        );
+    }
+    let store = commonfabric_core_store::binding::Store::open(data.join("space.sqlite")).unwrap();
+    let entry = store
+        .members()
+        .me(PrincipalId(id(2)))
+        .unwrap()
+        .personal
+        .unwrap()
+        .id;
+    assert!(me.windows(16).any(|v| v == entry));
+    store.park().unwrap();
+    let server = Binary::launch(
+        dir.path(),
+        json!({"outcome_policies":{(hex::encode(site)):{"detail":{"grant":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}}}),
+    );
+    let mut sender = server.socket(2).await;
+    assert_eq!(rows(&mut sender, target, 1, None).await, me);
+    let settled = Settled::decode(&exchange(&mut sender, query).await).unwrap();
+    assert!(matches!(
+        settled.state,
+        SettledState::Found(call::Outcome {
+            observation: None,
+            disposition: Disposition::Committed {
+                result: Shown::Withheld,
+                ..
+            },
+            ..
+        })
+    ));
+    let denied = invoke(&mut sender, app.call(13, "record")).await;
+    assert!(
+        matches!(&denied.replies[0].kind,Outcome::Rejected{reason} if reason.class()==ReasonClass::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let app = Inbox::install(&mut owner, target).await;
+    let verb = app.export("deliver");
+    let plan = hex::encode(app.description.plan_hash.0);
+    let template = hex::encode([9; 32]);
+    drop(server);
+    let server = Binary::launch(
+        dir.path(),
+        json!({"reviewed_actions":[{"plan":plan,"verb":verb,"template":template,"action":"confirm","purpose":"delivery","inputs":{}}]}),
+    );
+    let mut owner = server.socket(1).await;
+    let mut request = review(target.0, SpaceVerbId::Grant);
+    request[6..10].copy_from_slice(&96u32.to_le_bytes());
+    request[10..14].copy_from_slice(&4u32.to_le_bytes());
+    request[65..69].copy_from_slice(&verb.to_le_bytes());
+    request.extend([4, 32, 0, 0, 0]);
+    request.extend(app.app.1);
+    let challenge = Nonce::decode(&exchange(&mut owner, request).await).unwrap();
+    let instance = hex::encode(app.app.1);
+    let payload=json!({"plan_hash":plan,"template_hash":template,"action_node":"confirm","instance":instance,"owning_row":instance,"positions":{"space":1},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(challenge.nonce),"gesture_time":now()}).to_string();
+    let proof = |signer| {
+        let signature = key(signer)
+            .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+            .unwrap()
+            .to_vec();
+        commonfabric_core_kernel::trusted::SignedGesture {
+            payload: payload.clone(),
+            signature,
+        }
+        .encode_evidence()
+    };
+    for (n, signer) in [(4, None), (5, Some(2)), (6, Some(1)), (7, Some(1))] {
+        let mut m = app.call(n, "deliver");
+        m.evidence = signer.map(proof);
+        let response = invoke(&mut owner, m).await;
+        if n == 6 {
+            assert_eq!(result(&response), &Value::Unit)
+        } else {
+            assert!(
+                matches!(&response.outcomes[0].kind,Outcome::Refused{reason} if reason.class()==ReasonClass::Evidence),
+                "{response:?}"
+            )
+        }
+    }
+}
+
+#[tokio::test]
+async fn binary_t_share_5_preview_and_redeem_retain_only_the_digest() {
+    use commonfabric_core_store::{
+        binding::Store,
+        invitations::digest,
+        log::{read_batch, rebuild_at_batch},
+    };
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = json!({"invitation_by_secret":true,"preview_rate":1});
+    let server = Binary::launch(dir.path(), settings.clone());
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let secret = [88; 32];
+    let invitation = [12; 16];
+    let gift = SpaceVerb::Invite(core::Invite {
+        id: invitation,
+        role: Role::Reader,
+        addressee: None,
+        secret: Some(&secret),
+        max_uses: 3,
+        expires_at_ms: now() as i64 + 50000,
+        note: "Join",
+        space_name: Some("Open space"),
+        inviter_name: Some("Jules"),
+    });
+    let challenge = nonce(&mut owner, target.0, gift.id()).await;
+    let proof = evidence(1, target.0, gift.id(), &gift.arguments(), challenge);
+    let issue = event(
+        target,
+        10,
+        gift.id(),
+        invitation_arguments(gift).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    let mut guest = server.socket(2).await;
+    let mut params = 2u32.to_le_bytes().to_vec();
+    for bytes in [&invitation[..], &secret[..]] {
+        params.push(5);
+        params.extend((bytes.len() as u32).to_le_bytes());
+        params.extend(bytes);
+    }
+    assert!(matches!(
+        read(&mut guest, target, 5, params.clone(), None).await,
+        ServerMessage::First(_)
+    ));
+    let mut limited = false;
+    for _ in 0..3 {
+        if matches!(
+            read(&mut guest, target, 5, params.clone(), None).await,
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::Busy { .. },
+                ..
+            })
+        ) {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited);
+    let redeem = |bytes: &[u8]| {
+        event(
+            target,
+            11,
+            SpaceVerbId::Redeem,
+            invitation_arguments(SpaceVerb::Redeem(invitation, Some(bytes))).unwrap(),
+            None,
+        )
+    };
+    let original = redeem(&secret);
+    let committed = invoke(&mut guest, original.clone()).await;
+    assert!(matches!(result(&committed), Value::Record(_)));
+    drop(server);
+    let database = sharded_path(&dir.path().join("spaces/data"), target.0).join("space.sqlite");
+    let store = Store::open(&database).unwrap();
+    let logged = digest(target.0, invitation, &secret);
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let head = snapshot.image_positions()?;
+            for n in 1..=head.batch {
+                let record = read_batch(snapshot, head.generation, n)?.unwrap();
+                for event in record.events {
+                    assert!(
+                        event
+                            .arguments
+                            .iter()
+                            .all(|a| !a.value.windows(32).any(|w| w == secret))
+                    );
+                    if n == head.batch {
+                        assert_eq!(event.arguments[0].value, logged)
+                    }
+                }
+            }
+            rebuild_at_batch(snapshot, head.generation, 0, &[])?;
+            Ok(())
+        })
+        .unwrap();
+    store.park().unwrap();
+    assert!(!fs::read(database).unwrap().windows(32).any(|w| w == secret));
+    let server = Binary::launch(dir.path(), settings);
+    let mut guest = server.socket(2).await;
+    assert_eq!(
+        result(&invoke(&mut guest, original).await),
+        result(&committed)
+    );
+    let mut stranger = server.socket(3).await;
+    let miss = invoke(&mut stranger, redeem(&logged)).await;
+    assert!(
+        matches!(
+            miss.outcomes[0].kind,
+            Outcome::Refused { .. } | Outcome::Rejected { .. }
+        ),
+        "{miss:?}"
+    );
+    drop(server);
+    let server = Binary::launch(dir.path(), json!({}));
+    let mut stranger = server.socket(3).await;
+    let disabled = invoke(&mut stranger, redeem(&secret)).await;
+    assert_eq!(disabled.outcomes, miss.outcomes);
+    let mut malformed = review(target.0, SpaceVerbId::Grant);
+    malformed.pop();
+    let closing = exchange(&mut stranger, malformed).await;
+    assert_eq!(closing[5], 19);
+    assert_eq!(closing.last(), Some(&4));
+}
+
+#[tokio::test]
+async fn binary_source_and_previous_verb_without_live_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let (initial, _) = save(
+        &mut owner,
+        target,
+        INBOX,
+        None,
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted {
+        lock, plan_hash, ..
+    } = initial
+    else {
+        panic!("{initial:?}")
+    };
+    let request = SourceMessage::FetchSource {
+        request_id: 9,
+        space: target.0.to_vec(),
+        plan_hash,
+    }
+    .encode()
+    .unwrap();
+    let (
+        SourceMessage::SourceReply {
+            result: commonfabric_core_abi::source::SourceResult::Found { bundle, .. },
+            ..
+        },
+        reply,
+    ) = SourceMessage::decode_with(&exchange(&mut owner, request).await).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(reply.revision, Some(1));
+    assert_eq!(bundle.modules["main.tsx"], INBOX);
+    let installed =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let app = Inbox::bind(&mut owner, target, &installed).await;
+    let stale = app.call(7, "deliver");
+    let changed = INBOX.replace("delivered", "updated");
+    let (result2, _) = save(
+        &mut owner,
+        target,
+        &changed,
+        Some(lock),
+        options(5, Condition::ExpectedRevision(1)),
+    )
+    .await;
+    assert!(
+        matches!(result2,SaveResult::Accepted{plan_hash:new,..} if new!=plan_hash),
+        "{result2:?}"
+    );
+    assert_eq!(result(&invoke(&mut owner, stale).await), &Value::Unit);
+    app.assert_items(&mut owner, None, &["updated"]).await;
+    let undo = event(target, 8, SpaceVerbId::Undo, one([7; 32]), None);
+    let undone = invoke(&mut owner, undo.clone()).await;
+    assert!(
+        matches!(result(&undone),Value::Record(fields) if matches!(&fields[&2],Value::Array(restored) if !restored.is_empty()) && fields[&3]==Value::Array(vec![]))
+    );
+    assert_eq!(undone.replies, invoke(&mut owner, undo).await.replies);
+    let remove = event(target, 9, SpaceVerbId::Remove, one(app.app.1), None);
+    assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+    let forget = event(
+        target,
+        10,
+        SpaceVerbId::Forget,
+        one(hex::decode(installed.lineage).unwrap()),
+        None,
+    );
+    assert_eq!(
+        result(&invoke(&mut owner, forget.clone()).await),
+        &Value::Unit
+    );
+    drop(server);
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    assert_eq!(result(&invoke(&mut owner, forget).await), &Value::Unit);
+    let request = SourceMessage::FetchSource {
+        request_id: 11,
+        space: target.0.to_vec(),
+        plan_hash,
+    }
+    .encode()
+    .unwrap();
+    assert!(matches!(
+        SourceMessage::decode(&exchange(&mut owner, request).await),
+        Some(SourceMessage::SourceReply {
+            result: commonfabric_core_abi::source::SourceResult::Refused,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_ones() {
+    use commonfabric_core_store::{binding::Store, events::EventTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    drop(server);
+    // Seed both sides of the production retention horizon without sleeping
+    // for the full retry window or replacing the binary's clock.
+    let database = sharded_path(&dir.path().join("spaces/data"), target.0).join("space.sqlite");
+    let actor = PrincipalId(id(1));
+    let verb = SpaceVerbId::Unname;
+    let site = EventTarget {
+        instance: target.1,
+        handler: verb as u32,
+        owning_row: None,
+    };
+    let mut core = core::SpaceInstance::open(Store::open(&database).unwrap(), true).unwrap();
+    let ancient = now() as i64 - 2 * 86_400_000;
+    for (n, time) in [(1, ancient), (2, now() as i64)] {
+        core.set_call(Some(core::Call {
+            instance: target.1,
+            key: vec![n; 32],
+            digest: [7; 32],
+            created: time,
+            provenance: None,
+        }));
+        core.refuse(actor, verb, ReasonClass::Guard, time).unwrap();
+        assert!(
+            core.store()
+                .space_receipt(actor, site, &[n; 32])
+                .unwrap()
+                .is_some()
+        );
+    }
+    core.into_store().unwrap().park().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let query = |n| {
+        OutcomeQuery {
+            request_id: 9,
+            space_id: target.0,
+            target: content_hash(&site.encode()),
+            client_event_id: [n; 32],
+        }
+        .encode()
+        .unwrap()
+    };
+    let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+    assert!(
+        matches!(old.state,SettledState::NotRecorded{trimmed_before_ms} if trimmed_before_ms>ancient),
+        "{old:?}"
+    );
+    let current = Settled::decode(&exchange(&mut owner, query(2)).await).unwrap();
+    assert!(matches!(current.state, SettledState::Found(_)));
+}
+
+#[path = "support/harness.rs"]
+mod harness;
+
+#[tokio::test]
+async fn t_xspace_15_revoked_unknown_and_deleted_spaces_refuse_in_equal_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let mut reader = server.connect(2).await;
+    commit(
+        &mut owner,
+        target,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    subscribe(&mut reader, target, 2).await;
+    commit(&mut owner, target, 2, SpaceVerb::Revoke(person(2))).await;
+    let _ended = receive(&mut reader).await;
+    // Compare the same session sequence number for each first request.
+    let mut reader = server.connect(2).await;
+    let revoked = exchange(&mut reader, subscription(target.0, target.1, 2)).await;
+    assert!(matches!(
+        ServerMessage::decode(&revoked),
+        Ok(ServerMessage::Refusal(_))
+    ));
+    assert_eq!(
+        revoked,
+        exchange(
+            &mut server.connect(2).await,
+            subscription(id(11), target.1, 2)
+        )
+        .await
+    );
+    commit(&mut owner, target, 3, SpaceVerb::Delete(target.0)).await;
+    assert_eq!(
+        revoked,
+        exchange(
+            &mut server.connect(2).await,
+            subscription(target.0, target.1, 2)
+        )
+        .await
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_space_13_members_visible_to_readers_only_without_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let mut reader = server.connect(2).await;
+    let mut outsider = server.connect(3).await;
+    let denied = exchange(&mut outsider, subscription(target.0, target.1, 3)).await;
+    assert!(matches!(
+        ServerMessage::decode(&denied).unwrap(),
+        ServerMessage::Refusal(_)
+    ));
+    assert_eq!(
+        denied,
+        exchange(
+            &mut server.connect(3).await,
+            subscription(id(11), target.1, 3)
+        )
+        .await
+    );
+    commit(
+        &mut owner,
+        target,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        2,
+        SpaceVerb::Grant(person(3), Role::Sender),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(Subject::Everyone, Role::Sender),
+    )
+    .await;
+    assert!(matches!(
+        read(&mut outsider, target, 3, vec![], None).await,
+        ServerMessage::Refusal(_)
+    ));
+    for view in [4, 6, 7] {
+        assert!(matches!(
+            read(&mut reader, target, view, vec![], None).await,
+            ServerMessage::Refusal(_)
+        ));
+    }
+    let first = subscribe(&mut reader, target, 3).await;
+    assert_eq!(ids(&first.rows).len(), 4);
+    for subject in [id(1).to_vec(), id(2).to_vec(), id(3).to_vec(), vec![]] {
+        assert_value(&first.rows, Value::Bytes(subject));
+    }
+    for role in [Role::Owner, Role::Reader, Role::Sender] {
+        assert_value(&first.rows, Value::Enum(role as u32));
+    }
+    commit(
+        &mut owner,
+        target,
+        4,
+        SpaceVerb::Grant(person(3), Role::Writer),
+    )
+    .await;
+    let next = rows(&mut owner, target, 3, None).await;
+    assert_eq!(ids(&first.rows), ids(&next));
+    commit(&mut owner, target, 5, SpaceVerb::Revoke(person(3))).await;
+    commit(
+        &mut owner,
+        target,
+        6,
+        SpaceVerb::Grant(person(3), Role::Writer),
+    )
+    .await;
+    assert_ne!(ids(&next), ids(&rows(&mut owner, target, 3, None).await));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_space_13_room_members_advance_and_end_in_the_revoking_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"import {members,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+    export const Page=pattern((s:PatternState<{name:Default<string,"">}>)=>({
+        people:members().map(m=>m.role),count:members().length
+    }));"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!()
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Page.people"];
+    let mut owner = server.connect(1).await;
+    let mut writer = server.connect(2).await;
+    let mut newcomer = server.connect(3).await;
+    let first = subscribe(&mut writer, app, view).await;
+    assert_eq!(ids(&first.rows).len(), 2);
+    assert_value(&first.rows, Value::Enum(0));
+    assert_value(&first.rows, Value::Enum(3));
+    commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let (added, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+    assert!(ended.is_empty());
+    assert_value(&added.deltas[0].delta, Value::Enum(1));
+    let mut keys =
+        commonfabric_core_abi::resolve::released_rows(&added.deltas[0].delta, true).unwrap();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), 1);
+    assert!(!ids(&first.rows).contains(&keys[0]));
+    let snapshot = subscribe(&mut newcomer, app, view).await;
+    assert_eq!(ids(&snapshot.rows).len(), 3);
+    assert!(ids(&snapshot.rows).contains(&keys[0]));
+    commit(&mut owner, target, 6, SpaceVerb::Revoke(person(3))).await;
+    let (removed, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+    assert!(ended.is_empty());
+    assert!(removed.deltas[0].delta.windows(32).any(|w| w == keys[0]));
+    let (batch, ended) = FrameMessage::decode_batch(&receive(&mut newcomer).await).unwrap();
+    assert!(batch.deltas.is_empty());
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].sub_id, view);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn membership_receipt_and_roster_precede_the_insertion_handler_delta() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"import {members,onInsert,handler,pattern,UI,type Principal,type PatternState,type Default} from '@commonfabric/pattern-language';
+    type State={notice:Default<string,"waiting">};
+    type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+    const record=handler<Entry,State>((_,s)=>{s.notice="recorded";});
+    export const Page=pattern((s:PatternState<State>)=>{
+        onInsert(members(),record(s));
+        return {[UI]:<div>{members().length} {s.notice}</div>};
+    });"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!()
+    };
+    let socket = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let (mut owner, first) = socket::subscription(
+        socket,
+        target.0.to_vec(),
+        instance.clone(),
+        false,
+        lock.views.active["entry#Page.[UI]"],
+    )
+    .await;
+    let grant = commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let [roster] = grant.deltas.as_slice() else {
+        panic!("{grant:?}")
+    };
+    assert_eq!(roster.sub_id, first.sub_id);
+    assert!(roster.positions.space > first.positions.space);
+    let (follow, ended) = FrameMessage::decode_batch(&receive(&mut owner).await).unwrap();
+    assert!(ended.is_empty() && follow.replies.is_empty());
+    let [notice] = follow.deltas.as_slice() else {
+        panic!("{follow:?}")
+    };
+    assert_eq!(notice.sub_id, first.sub_id);
+    assert!(notice.positions.space > roster.positions.space);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_space_13_member_rule_runs_without_a_subscription() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"import {members,onInsert,handler,pattern,type Principal,type PatternState,type Default} from '@commonfabric/pattern-language';
+    type State={history:Default<{count:number}[],[]>};
+    type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+    const record=handler<Entry,State>((entry,s)=>{s.history.push({count:members().length});});
+    export const Page=pattern((s:PatternState<State>)=>{
+        onInsert(members(),record(s));
+        return {counts:s.history.map(row=>row.count)};
+    });"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!()
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        6,
+        SpaceVerb::Grant(person(3), Role::Writer),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        7,
+        SpaceVerb::Grant(person(4), Role::Reader),
+    )
+    .await;
+    drop(owner);
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut reader = server.connect(4).await;
+    let rows = rows(
+        &mut reader,
+        app,
+        lock.views.active["entry#Page.counts"],
+        None,
+    )
+    .await;
+    assert_eq!(ids(&rows).len(), 2);
+    for count in [3.0f64, 4.0] {
+        assert_value(&rows, Value::Number(count.to_bits()));
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_arguments_check_each_provider_as_the_current_reader() {
+    use commonfabric_core_client::{Client, Credentials, Journal, Read, parse_lenient};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let note = include_str!("../../../../patterns/system/loom/note.tsx");
+    let loom = include_str!("../../../../patterns/system/loom/main.tsx");
+    let (frame, _, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", loom), ("note.tsx", note)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let address = |space, frame: &FrameMessage| {
+        let Value::Bytes(instance) = result(frame) else {
+            panic!("{frame:?}")
+        };
+        format!(
+            "cf://{}/{}/cfrow1:{}",
+            server.addr,
+            did(&space),
+            hex::encode(instance)
+        )
+    };
+    let app = address(target.0, &frame);
+    let mut owner = server.connect(1).await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        note,
+        None,
+        options(11, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted { lock, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let mut event = instantiate(target, &lock, Default::default());
+    event.client_event_id = vec![12; 32];
+    let local = address(target.0, &invoke(&mut owner, event).await);
+
+    let (remote, _, other) = install_instance(
+        &server,
+        11,
+        "profile.tsx",
+        &[(
+            "profile.tsx",
+            include_str!("../../cf/tests/fixtures/instance-refs/profile.tsx"),
+        )],
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    commit(&mut owner, other, 49, SpaceVerb::Revoke(person(2))).await;
+    let profile = address(other.0, &remote);
+    let endpoint = format!("ws://{}", server.addr);
+    let connect = |n| {
+        Client::connect(
+            &endpoint,
+            Arc::new(Credentials {
+                signer: key(n),
+                chain: vec![],
+                scope: None,
+                deployment: Some(key(99).did().clone()),
+            }),
+            Journal(dir.path().join(format!("journal-{n}"))),
+            None,
+        )
+    };
+    let mut ada = connect(1).await.unwrap();
+    let mut ben = connect(2).await.unwrap();
+    let verb = |app: &str, name: &str| parse_lenient(&format!("{app}/{name}"), None).unwrap();
+    let add = verb(&app, "addPanel");
+    let panel = |piece: &str| json!({"piece":piece,"label":"Notebook"});
+    let mut confirm = |_: &serde_json::Value| Ok(false);
+    let reply = ada
+        .call(&add, panel(&local), [21; 32], &mut confirm)
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    // Loom panels accept any readable instance regardless of its exports.
+    let reply = ada
+        .call(&add, panel(&profile), [22; 32], &mut confirm)
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let join = verb(&app, "join");
+    let reply = ada
+        .call(
+            &join,
+            json!({"displayName":"Copy","profile":&local}),
+            [26; 32],
+            &mut confirm,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["class"], "handler", "{reply}");
+    let reply = ada
+        .call(
+            &verb(&profile, "publish"),
+            json!({"name":"Ada Lovelace"}),
+            [23; 32],
+            &mut confirm,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let args = json!({"displayName":"Copy","profile":profile});
+    // SPACE-10: checking the private profile controls the public append.
+    let denied = ada
+        .call(&join, args.clone(), [27; 32], &mut confirm)
+        .await
+        .unwrap();
+    assert_eq!(denied["class"], "policy", "{denied}");
+    commit(
+        &mut owner,
+        other,
+        47,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
+    let reply = ada
+        .call(&join, args.clone(), [24; 32], &mut confirm)
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let roster = verb(&app, "roster");
+    let read = ada.read(&roster, Read::default()).await.unwrap();
+    assert!(read["edits"].to_string().contains("Ada Lovelace"), "{read}");
+    let read = ben.read(&roster, Read::default()).await.unwrap();
+    assert!(read["edits"].to_string().contains("Ada Lovelace"), "{read}");
+    commit(&mut owner, other, 48, SpaceVerb::Revoke(Subject::Everyone)).await;
+    let read = ben.read(&roster, Read::default()).await.unwrap();
+    assert!(read["edits"].to_string().contains("Copy"), "{read}");
+    let mut replay = connect(1).await.unwrap();
+    let receipt = replay.replay([24; 32]).await.unwrap();
+    assert_eq!(receipt["status"], "committed", "{receipt}");
+    drop(replay);
+
+    let observer = connect(2).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let updates = observer.follow(&roster, Read::default(), |v| {
+        tx.send(v)?;
+        Ok(())
+    });
+    let changes = async {
+        assert!(
+            rx.recv().await.unwrap()["edits"]
+                .to_string()
+                .contains("Copy")
+        );
+        commit(
+            &mut owner,
+            other,
+            50,
+            SpaceVerb::Grant(person(2), Role::Reader),
+        )
+        .await;
+        assert!(
+            rx.recv().await.unwrap()["edits"]
+                .to_string()
+                .contains("Ada Lovelace")
+        );
+        // Remember both IDs on the same socket. Submit the well-formed
+        // join after revocation without going through the client's lookup.
+        let mut stale = server.connect(2).await;
+        for address in [&app, &profile] {
+            assert!(matches!(
+                lookup_address(&mut stale, address.clone()).await,
+                Resolved::Found { .. }
+            ));
+        }
+        commit(&mut owner, other, 51, SpaceVerb::Revoke(person(2))).await;
+        let path = dir
+            .path()
+            .join("journal-1")
+            .join(format!("{}.entry", hex::encode([24; 32])));
+        let entry = fs::read(path).unwrap();
+        let mut payload =
+            commonfabric_core_protocol::wire::Reader::payload(entry.strip_prefix(b"CFJR").unwrap());
+        let bytes = commonfabric_core_protocol::payload::blob(&mut payload).unwrap();
+        let ClientMessage::Event(mut message) = ClientMessage::decode(bytes).unwrap() else {
+            panic!()
+        };
+        message.client_event_id = vec![52; 32];
+        let refused = invoke(&mut stale, message).await;
+        assert!(
+            matches!(&refused.outcomes[0].kind,Outcome::Refused{reason} if reason.class()==ReasonClass::NotFound),
+            "{refused:?}"
+        );
+        assert!(
+            rx.recv().await.unwrap()["edits"]
+                .to_string()
+                .contains("Copy")
+        );
+    };
+    tokio::select! {
+        result=updates => panic!("subscription ended: {result:?}"),
+        result=tokio::time::timeout(std::time::Duration::from_secs(10),changes) => result.unwrap(),
+    }
+    for piece in [
+        profile,
+        format!("cfrow1:{}", "ab".repeat(32)),
+        format!("cf://{}/{}", server.addr, did(&id(70))),
+    ] {
+        let err = ben
+            .call(&add, panel(&piece), [25; 32], &mut confirm)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<commonfabric_core_client::Failure>()
+                .unwrap()
+                .0["status"],
+            "not-found"
+        );
+    }
+    let err = ada
+        .call(&add, panel("cfrow1:abc"), [26; 32], &mut confirm)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<commonfabric_core_client::Failure>()
+            .unwrap()
+            .0["status"],
+        "usage"
+    );
+    drop((ada, ben, owner));
+    server.stop().await;
+}
+
+const BOOK: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default,
+    type AdmitsSender, type PerUser, type Confidential, type CurrentPrincipal}
+    from "@commonfabric/pattern-language";
+type Card = {title:string};
+type Entry = {piece:InstanceRef<Card>};
+type Private = PerUser<Confidential<Default<Entry[], []>, readonly [{
+    type:"https://commonfabric.org/cfc/atom/User"; subject:CurrentPrincipal
+}]>>;
+type State = {shared:Default<Entry[], []>; personal:Private; names:Default<{name:string}[],[]>};
+const append = handler<AdmitsSender<{piece:InstanceRef<Card>}>, Pick<State,"shared">>(
+    ({piece},s)=>{s.shared.push({piece});});
+const keep = handler<{piece:InstanceRef<Card>}, Pick<State,"personal">>(
+    ({piece},s)=>{s.personal.push({piece});});
+const copy = handler<{piece:InstanceRef<Card>}, Pick<State,"names">>(
+    ({piece},s)=>{s.names.push({name:piece.title});});
+export const Book = pattern((s:PatternState<State>)=>({
+    append:append(s), keep:keep(s), copy:copy(s),
+    titles:s.shared.map(row=>row.piece.title),
+    count:s.shared.length, saved:s.personal.length, copied:s.names.length
+}));
+"#;
+
+struct Book {
+    target: Space,
+    source: Space,
+    app: Space,
+    note: Space,
+    base: String,
+    piece: String,
+    description: Described,
+}
+
+impl Book {
+    async fn install(server: &Server, owner: &mut Socket) -> Self {
+        let (book, _, target) = install_instance(
+            server,
+            10,
+            "main.tsx",
+            &[("main.tsx", BOOK)],
+            |_| Default::default(),
+            false,
+        )
+        .await;
+        let (note, _, source) = install_instance(
+            server,
+            11,
+            "note.tsx",
+            &[(
+                "note.tsx",
+                include_str!("../../../../patterns/system/loom/note.tsx"),
+            )],
+            |_| Default::default(),
+            false,
+        )
+        .await;
+        let instance = |space, f: &FrameMessage| -> Space {
+            let Value::Bytes(bytes) = result(f) else {
+                panic!("{f:?}")
+            };
+            (space, bytes.as_slice().try_into().unwrap())
+        };
+        let address = |(space, id): Space| {
+            format!(
+                "cf://{}/{}/cfrow1:{}",
+                server.addr,
+                did(&space),
+                hex::encode(id)
+            )
+        };
+        let app = instance(target.0, &book);
+        let note = instance(source.0, &note);
+        let describe = Describe {
+            request_id: 1,
+            space: app.0,
+            instance: app.1,
+        }
+        .encode()
+        .unwrap();
+        let description = Described::decode(&exchange(owner, describe).await).unwrap();
+        Self {
+            target,
+            source,
+            app,
+            note,
+            base: address(app),
+            piece: address(note),
+            description,
+        }
+    }
+
+    fn export(&self, name: &str) -> &commonfabric_core_abi::describe::Export {
+        self.description
+            .exports
+            .iter()
+            .find(|v| v.name == name)
+            .unwrap()
+    }
+
+    fn call(
+        &self,
+        name: &str,
+        n: u8,
+        piece: commonfabric_core_protocol::argument::Argument,
+    ) -> EventMessage {
+        use commonfabric_core_protocol::{argument::encode_arguments, describe::Type};
+        let verb = self.export(name);
+        let Some(Type::Record(fields)) = &verb.event else {
+            panic!()
+        };
+        let bytes = encode_arguments(&[(fields[0].id, piece)].into()).unwrap();
+        let mut m = event(self.app, n, SpaceVerbId::Leave, bytes, None);
+        m.handler = verb.id;
+        m.plan = Some(self.description.plan_hash.0);
+        m
+    }
+
+    fn external(&self) -> commonfabric_core_protocol::argument::Argument {
+        commonfabric_core_protocol::argument::Argument::ExternalInstance {
+            space: self.note.0,
+            instance: self.note.1,
+        }
+    }
+}
+
+#[tokio::test]
+async fn instance_exports_protect_private_reads_and_public_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let book = Book::install(&server, &mut owner).await;
+    commit(&mut owner, book.source, 4, SpaceVerb::Revoke(person(2))).await;
+    assert!(matches!(
+        lookup_address(&mut owner, book.piece.clone()).await,
+        Resolved::Found { .. }
+    ));
+    let denied = invoke(&mut owner, book.call("copy", 5, book.external())).await;
+    assert!(
+        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+        "{denied:?}"
+    );
+    assert_value(
+        &rows(&mut owner, book.app, book.export("copied").id, None).await,
+        Value::Number(0f64.to_bits()),
+    );
+    assert_eq!(
+        result(&invoke(&mut owner, book.call("append", 6, book.external())).await),
+        &Value::Unit
+    );
+    let titles = book.export("titles").id;
+    assert_value(
+        &rows(&mut owner, book.app, titles, None).await,
+        Value::text(&"Note".into()),
+    );
+    let scope = Scope {
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    let (mut limited, control) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }));
+    assert_hidden(&mut limited, book.app, titles).await;
+    commit(
+        &mut owner,
+        book.source,
+        7,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
+    assert_value(
+        &rows(&mut limited, book.app, titles, None).await,
+        Value::text(&"Note".into()),
+    );
+    assert_eq!(
+        result(&invoke(&mut owner, book.call("copy", 8, book.external())).await),
+        &Value::Unit
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_arguments_require_session_delivery_and_respect_the_acts_for_floor() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_protocol::argument::Argument;
+    use commonfabric_core_store::instances::ExternalInstance;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let book = Book::install(&server, &mut owner).await;
+    let digest = ExternalInstance {
+        space: book.note.0,
+        instance: Id::from_bytes(book.note.1),
+    }
+    .handle();
+    let mut fresh = server.connect(1).await;
+    assert!(matches!(
+        lookup_address(&mut fresh, book.base.clone()).await,
+        Resolved::Found { .. }
+    ));
+    for (n, argument) in [
+        (5, book.external()),
+        (
+            6,
+            Argument::ExternalInstance {
+                space: book.app.0,
+                instance: book.app.1,
+            },
+        ),
+        (7, Argument::Handle(*digest.as_bytes())),
+    ] {
+        let denied = invoke(&mut fresh, book.call("append", n, argument)).await;
+        assert!(
+            matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::NotFound),
+            "{denied:?}"
+        );
+    }
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(3).did().clone(),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let scope = Scope {
+        reads: Some(vec![key(1).did().clone()]),
+        ..Scope::ALL
+    };
+    let (mut agent, control) = server
+        .scoped(
+            3,
+            vec![link.encode().unwrap()],
+            Some(scope.encode().unwrap()),
+        )
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+    assert!(matches!(
+        lookup_address(&mut agent, book.piece.clone()).await,
+        Resolved::Found { .. }
+    ));
+    let denied = invoke(&mut agent, book.call("append", 8, book.external())).await;
+    assert!(
+        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+        "{denied:?}"
+    );
+    let kept = invoke(&mut agent, book.call("keep", 9, book.external())).await;
+    assert!(
+        matches!(kept.outcomes[0].kind, Outcome::Committed { .. }),
+        "{kept:?}"
+    );
+    for (view, expected) in [("count", 0f64), ("saved", 1f64)] {
+        assert_value(
+            &rows(&mut owner, book.app, book.export(view).id, None).await,
+            Value::Number(expected.to_bits()),
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_sender_replays_after_reconnect_and_provider_revocation() {
+    use commonfabric_core_client::{Client, Credentials, Journal, parse_lenient};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let book = Book::install(&server, &mut owner).await;
+    commit(&mut owner, book.target, 4, SpaceVerb::Revoke(person(2))).await;
+    commit(
+        &mut owner,
+        book.target,
+        5,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    let endpoint = format!("ws://{}", server.addr);
+    let connect = || {
+        Client::connect(
+            &endpoint,
+            Arc::new(Credentials {
+                signer: key(2),
+                chain: vec![],
+                scope: None,
+                deployment: Some(key(99).did().clone()),
+            }),
+            Journal(dir.path().join("sender")),
+            None,
+        )
+    };
+    let mut sender = connect().await.unwrap();
+    let address = parse_lenient(&format!("{}/append", book.base), None).unwrap();
+    let receipt = sender
+        .call(&address, json!({"piece":book.piece}), [8; 32], &mut |_| {
+            Ok(false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt["status"], "committed", "{receipt}");
+    drop(sender);
+    assert_eq!(
+        connect().await.unwrap().replay([8; 32]).await.unwrap(),
+        receipt
+    );
+    commit(&mut owner, book.source, 9, SpaceVerb::Revoke(person(2))).await;
+    assert_eq!(
+        connect().await.unwrap().replay([8; 32]).await.unwrap(),
+        receipt
+    );
+    assert_value(
+        &rows(&mut owner, book.app, book.export("count").id, None).await,
+        Value::Number(1f64.to_bits()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_receipt_alone_allows_the_next_event_to_reference_its_row() {
+    use commonfabric_core_exec::{Datum, Reference, RowKey, Value as V};
+    use commonfabric_core_ir::{identity::Id, plan::RelationId};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type Principal} from '@commonfabric/pattern-language';
+interface Item {title:string}
+type State = {owner:Principal; items:Default<Item[],[]>};
+const record=handler<{},State>((_,s,{issuer})=>{
+  if (issuer !== s.owner) throw new Error("Owner required");
+  s.items.push({title:"recorded"});
+});
+const mark=handler<{item:Item},State>(({item},s)=>{
+  const row=s.items.find(r=>r===item);
+  if(row!==undefined) row.title="marked";
+});
+export const Inbox=pattern((s:PatternState<State>,{viewer})=>{
+  const items=s.items.filter((_)=>viewer===s.owner);
+  return {items:items.map(row=>row.title),record:record(s),mark:mark(s)};
+});
+"#;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        source,
+        None,
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted { lock, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let app = Inbox::bind(&mut owner, target, &lock).await;
+    let first = invoke(&mut owner, app.call(9, "record")).await;
+    assert!(first.deltas.is_empty());
+    let Outcome::Receipt(receipt) = &first.replies[0].kind else {
+        panic!("{first:?}")
+    };
+    let Disposition::Committed { minted, .. } = &receipt.disposition else {
+        panic!("{receipt:?}")
+    };
+    let row = RowKey {
+        relation: RelationId(lock.relations.active["entry#Inbox.items"]),
+        id: Id::from_bytes(minted[0].id),
+    };
+    let mut mark = app.call(10, "mark");
+    let mut input = socket::browser_event(&owner, 10, app.description.plan_hash, &[10; 32]);
+    input.arguments = [(
+        0,
+        Datum::new(
+            V::Reference(Reference::Row(row)),
+            commonfabric_core_kernel::LabelDictionary::new().public(),
+        ),
+    )]
+    .into();
+    let ClientMessage::Event(encoded) =
+        ClientMessage::decode(&commonfabric_core_abi::Core::encode_event(&input).unwrap()).unwrap()
+    else {
+        panic!()
+    };
+    mark.arguments = encoded.arguments;
+    let second = invoke(&mut owner, mark).await;
+    assert!(
+        matches!(second.outcomes[0].kind, Outcome::Committed { .. }),
+        "{second:?}"
+    );
+    app.assert_items(&mut owner, None, &["marked"]).await;
+}
+
+#[tokio::test]
+async fn concurrent_socket_writers_share_syncs_and_receive_their_own_counter_outcomes() {
+    concurrent_counter(false).await;
+}
+
+#[tokio::test]
+async fn group_callers_receive_their_own_outcomes_when_a_middle_socket_disconnects() {
+    concurrent_counter(true).await;
+}
+
+async fn concurrent_counter(disconnect: bool) {
+    const COUNTER: &str = r#"
+import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {value:Default<number,0>};
+const increment=handler<void,State>((_,s)=>{s.value=s.value+1;return s.value;});
+export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),value:s.value}));
+"#;
+    const N: u8 = 12;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("work.jsonl"), "").unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        COUNTER,
+        None,
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted {
+        lock, plan_hash, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let created = invoke(&mut owner, instantiate(target, &lock, Default::default())).await;
+    let Value::Bytes(instance) = result(&created) else {
+        panic!()
+    };
+    let app: Space = (target.0, instance.as_slice().try_into().unwrap());
+    let describe = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let mut senders = Vec::new();
+    for n in 0..=N {
+        let mut socket = server.socket(1).await;
+        let desc = Described::decode(&exchange(&mut socket, describe.clone()).await).unwrap();
+        let mut m = event(app, 10 + n, SpaceVerbId::Leave, vec![0; 4], None);
+        m.handler = desc
+            .exports
+            .iter()
+            .find(|e| e.name == "increment")
+            .unwrap()
+            .id;
+        m.plan = Some(plan_hash);
+        senders.push((socket, m));
+    }
+    let (mut warm, m) = senders.pop().unwrap();
+    assert_eq!(
+        result(&invoke(&mut warm, m).await),
+        &Value::Number(1f64.to_bits())
+    );
+    let path = dir.path().join("work.jsonl");
+    fs::write(&path, "").unwrap();
+    let retry = senders[0].1.clone();
+    let middle = usize::from(N / 2);
+    let interrupted = senders[middle].1.clone();
+    let replies = futures_util::future::join_all(senders.into_iter().enumerate().map(
+        |(index, (mut socket, m))| async move {
+            if disconnect && index == middle {
+                let request = ClientMessage::Event(m).encode().unwrap();
+                socket.send(Message::Binary(request.into())).await.unwrap();
+                drop(socket);
+                return None;
+            }
+            let reply = invoke(&mut socket, m.clone()).await;
+            assert_eq!(reply.replies.len(), 1);
+            assert_eq!(reply.replies[0].client_event_id, m.client_event_id);
+            let Value::Number(bits) = result(&reply) else {
+                panic!("{reply:?}")
+            };
+            Some(f64::from_bits(*bits) as u8)
+        },
+    ))
+    .await;
+    let mut values = replies.into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!(values.len(), usize::from(N) - usize::from(disconnect));
+    let work = fs::read_to_string(path).unwrap();
+    if disconnect {
+        // Replay covers both disconnects before admission and lost replies.
+        // In either case every increment must appear exactly once.
+        let reply = invoke(&mut warm, interrupted).await;
+        let Value::Number(bits) = result(&reply) else {
+            panic!("{reply:?}")
+        };
+        values.push(f64::from_bits(*bits) as u8);
+    }
+    let expected = values[0];
+    values.sort();
+    assert_eq!(values, (2..=N + 1).collect::<Vec<_>>());
+    let syncs = work
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["writer"]["syncs"]
+                .as_u64()
+                .unwrap()
+        })
+        .sum::<u64>();
+    eprintln!("{N} concurrent calls used {syncs} writer syncs");
+    assert!(syncs > 0 && syncs < u64::from(N), "{work}");
+    assert_eq!(
+        result(&invoke(&mut warm, retry).await),
+        &Value::Number(f64::from(expected).to_bits())
+    );
+}
+
+#[path = "support/instance_bindings.rs"]
+mod instance_bindings;
+
+#[tokio::test]
+async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {
+    use commonfabric_core_compiler::PlanLock;
+    let provider = r#"
+import {pattern,handler,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {title:Default<string,"initial">};
+const set = handler<{},State>((_,s)=>{s.title="first";});
+export const Note = pattern((s:PatternState<State>)=>({set:set(s),title:s.title,[UI]:<span>Note</span>}));
+"#;
+    let caller = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+interface Note { set:Verb<{}> }
+type State = {note:InstanceRef<Note>};
+const send = handler<{},State>((_,s)=>{s.note.set({});});
+export const Caller = pattern((s:PatternState<State>)=>({send:send(s)}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", provider)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let note = (target.0, instance.as_slice().try_into().unwrap());
+    let title = lock.views.active["entry#Note.title"];
+    let mut owner = server.connect(1).await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        caller,
+        None,
+        options(4, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted {
+        lock: caller_lock, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let caller_lock = PlanLock::parse(std::str::from_utf8(&caller_lock).unwrap()).unwrap();
+    let input = caller_lock.exports.active["input:entry#Caller.note"];
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(caller_lock.lineage).unwrap())),
+            (2, Value::Record([(input, Value::Ref(note.1))].into())),
+            (3, Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let created = invoke(
+        &mut owner,
+        event(target, 5, SpaceVerbId::Instantiate, args, None),
+    )
+    .await;
+    let Value::Bytes(instance) = result(&created) else {
+        panic!("{created:?}")
+    };
+    let sender = (target.0, instance.as_slice().try_into().unwrap());
+    invoke_unit(&mut owner, sender, "send", 6).await;
+    assert_value(
+        &rows(&mut owner, note, title, None).await,
+        Value::text(&"first".into()),
+    );
+    let next = provider.replace(
+        "handler<{},State>((_,s)=>{s.title=\"first\"",
+        "handler<{name?:string},State>(({name},s)=>{s.title=name ?? \"absent\"",
+    );
+    let msg = SourceMessage::SavePattern {
+        request_id: 7,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), next)].into(),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let (updated, _) =
+        save_message(&mut owner, msg, options(7, Condition::ExpectedRevision(1))).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    invoke_unit(&mut owner, sender, "send", 8).await;
+    assert_value(
+        &rows(&mut owner, note, title, None).await,
+        Value::text(&"absent".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn branch_rehearsals_resolve_private_followed_imports_after_reopen() {
+    use commonfabric_core_client::{Entity, parse_lenient};
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, PlanLock, compile_in_process,
+    };
+    use release_cli::{Server, did};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = release_cli::setup(root);
+    let s = Server::start(root, &cli);
+    let publisher = s.call(1, &["create"]);
+    let source = publisher["address"].as_str().unwrap();
+    let destination = s.call(1, &["create"]);
+    let space = destination["address"].as_str().unwrap();
+    let list = r#"
+import {pattern,handler,type PatternState,type Default,UI} from '@commonfabric/pattern-language';
+type Item = {title:string};
+type State = {items:Default<Item[],[]>};
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List = pattern((s:PatternState<State>)=>({
+    add:append(s), count:s.items.length, [UI]:<section>List</section>
+}));
+"#;
+    let reader = r#"
+import {pattern,type PatternState,type InstanceRef} from '@commonfabric/pattern-language';
+interface List {count:number}
+export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s.list.count}));
+"#;
+    fs::write(root.join("list.tsx"), list).unwrap();
+    fs::write(root.join("reader.ts"), reader).unwrap();
+    let first = s.call(1, &["save", space, "list.tsx", "--first"]);
+    let lineage = first["lineage"].as_str().unwrap();
+    let app = s.call(1, &["instantiate", space, lineage]);
+    let saved = s.call(1, &["save", space, "reader.ts", "--first"]);
+    let consumer = saved["lineage"].as_str().unwrap();
+    let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+    let row = |value: &serde_json::Value| {
+        let address = parse_lenient(value.as_str().unwrap(), None).unwrap();
+        let Some(Entity::Row(id)) = address.entity() else {
+            panic!("{address}")
+        };
+        (commonfabric_core_client::space(&address).unwrap(), *id)
+    };
+    let target = row(&destination["space_instance"]);
+    let mut socket = socket::authenticate_url(format!("{}/ws", s.origin), 1).await;
+    let binding = [(
+        lock.exports.active["input:entry#Reader.list"],
+        Value::Ref(row(&app["instance"]).1),
+    )]
+    .into();
+    let frame = invoke(&mut socket, instantiate(target, &lock, binding)).await;
+    assert!(matches!(result(&frame), Value::Bytes(_)));
+    drop(socket);
+
+    fs::write(root.join("list.lock"), first["lock"].as_str().unwrap()).unwrap();
+    fs::write(root.join("reader.lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(
+        root.join("heading.tsx"),
+        r#"
+import {pattern,type PatternState,UI} from '@commonfabric/pattern-language';
+export interface Item { title:string }
+export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item.title}</h1>}));
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("list.tsx"),
+        format!(
+            "import {{type Item, Heading}} from './heading';\n{}",
+            list.replace("type Item = {title:string};", "")
+                .replace(
+                    "count:s.items.length",
+                    "count:s.items.length,total:s.items.length"
+                )
+                .replace(">List<", ">{s.items.map(item => <Heading item={item}/>)}<")
+        ),
+    )
+    .unwrap();
+    let next = s.call(
+        1,
+        &[
+            "save",
+            source,
+            "list.tsx",
+            "--first",
+            "--lock",
+            "list.lock",
+            "--update-lock",
+        ],
+    );
+    assert_ne!(first["sub_plans"], next["sub_plans"]);
+    s.call(1, &["publish", source, lineage, "--audience", "everyone"]);
+    let follow = |s: &Server<'_>, space: &str, source: &str, lineage: &str| {
+        s.call(
+            1,
+            &[
+                "follow",
+                space,
+                lineage,
+                "--source",
+                source,
+                "--publisher",
+                &did(1),
+                "--mode",
+                "review",
+                "--hold-ms",
+                "0",
+            ],
+        )
+    };
+    let start = follow(&s, space, source, lineage);
+    s.call(1, &["wake-followers", source, lineage]);
+    let branch = |s: &Server<'_>, space: &str, start: &serde_json::Value| {
+        let id =
+            s.call(1, &["branch", space, &start["position"].to_string()])["branch"].to_string();
+        s.call(1, &["apply", space, lineage, "1", "--branch", &id]);
+        id
+    };
+    let save_branch = branch(&s, space, &start);
+    drop(s);
+    {
+        let path = release_cli::database(root, space);
+        let store = commonfabric_core_store::binding::Store::open(path).unwrap();
+        let [import] = next["sub_plans"].as_array().unwrap().as_slice() else {
+            panic!()
+        };
+        let hash = commonfabric_core_ir::plan::PlanHash(
+            hex::decode(import.as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert!(store.read(|db| db.plan_bytes(hash)).unwrap().is_none());
+        assert!(
+            core::following::release_bytes(&store, hash)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let s = Server::start(root, &cli);
+    let space = s.address(space);
+    let source = s.address(source);
+    let reader = reader
+        .replace("count:number", "count:number;total:number")
+        .replace("size:s.list.count", "size:s.list.total");
+    fs::write(root.join("reader.ts"), &reader).unwrap();
+
+    // A change to the interface shape changes its lock key. Keep the
+    // original input identity when adding the required output.
+    let compiled = compile_in_process(&CompileRequest {
+        entry: "reader.ts".into(),
+        modules: [("reader.ts".into(), reader)].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: commonfabric_core_compiler::LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        ..
+    } = compiled
+    else {
+        panic!("{compiled:?}")
+    };
+    fn interface(lock: &PlanLock) -> &str {
+        lock.exports
+            .active
+            .keys()
+            .find(|k| k.starts_with("interface:"))
+            .unwrap()
+    }
+    let rename = format!(
+        "exports:{}={}",
+        interface(&lock),
+        interface(&plan.updated_lock)
+    );
+
+    // Only the branch provider exports total. The same edit on main
+    // would break the reader's binding.
+    let save = [
+        "save",
+        &space,
+        "reader.ts",
+        "--revision",
+        "1",
+        "--lock",
+        "reader.lock",
+        "--update-lock",
+        "--rename",
+        &rename,
+    ];
+    let refused = s.command(1, &save).output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(report["class"], "incompatible", "{report}");
+    let rehearsed = s.call(1, &[&save[..], &["--branch", &save_branch]].concat());
+    assert_eq!(rehearsed["revision"], 2, "{rehearsed}");
+    s.call(
+        1,
+        &[
+            "save",
+            &source,
+            "reader.ts",
+            "--first",
+            "--lock",
+            "reader.lock",
+            "--update-lock",
+        ],
+    );
+    s.call(1, &["publish", &source, consumer, "--audience", "everyone"]);
+    let start = follow(&s, &space, &source, consumer);
+    let apply_branch = branch(&s, &space, &start);
+    drop(s);
+
+    let s = Server::start(root, &cli);
+    let space = s.address(&space);
+    s.call(1, &["wake-followers", &s.address(&source), consumer]);
+    s.call(
+        1,
+        &["apply", &space, consumer, "1", "--branch", &apply_branch],
+    );
+    assert!(
+        s.call(1, &["lineages", &space])
+            .to_string()
+            .contains(first["plan_hash"].as_str().unwrap())
+    );
+}

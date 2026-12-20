@@ -1,0 +1,859 @@
+//! A staged release carries its verified executable, the complete signed
+//! prefix, and the lock and optional files selected by the follow.
+
+use super::*;
+use crate::exec_core::{PatternSpace, UpgradeOffer};
+use api::{Apply, Event, Stage, State, Target};
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::space_instance::SpaceInstance;
+use commonfabric_core_exec::{
+    roles::SpaceRoles,
+    upgrade::follow::{self, Occasion, Publication, reach},
+};
+use commonfabric_core_ir::{
+    bundle::{SourceBundle, SourceManifest},
+    plan::ExecutablePlan,
+};
+use commonfabric_core_store::schema::outcome::{Disposition, Outcome, ReasonClass};
+use commonfabric_core_verify::upgrade::{LockUpgradeInput, UpgradeCheckInput, verify_upgrade};
+use exchange::Source;
+
+struct Release {
+    number: u64,
+    time: u64,
+    plan: Hash,
+    lock: Hash,
+    imports: Vec<Hash>,
+    bundle: Option<Hash>,
+    base: u64,
+    digest: Hash,
+    publisher: Hash,
+}
+
+struct History {
+    publication: Publication,
+    releases: Vec<Release>,
+    retracted: BTreeSet<u64>,
+    publisher: Hash,
+    deprecation: Option<Vec<u8>>,
+}
+
+mod migration;
+pub(super) use migration::Destination;
+mod replacement;
+mod replay;
+
+impl History {
+    fn read(records: &[RecordedStatement], key: Key) -> Option<Self> {
+        let publication = commonfabric_core_exec::verify_publication!(records)?;
+        let mut history = Self {
+            publication,
+            releases: vec![],
+            retracted: BTreeSet::new(),
+            publisher: [0; 32],
+            deprecation: None,
+        };
+        for record in records {
+            let signed = SignedStatement::decode(&record.bytes).ok()?;
+            let digest = signed.digest().ok()?;
+            let Statement::Publication(p) = signed.statement else {
+                return None;
+            };
+            if p.lineage != key.lineage || p.source_space.digest() != key.source {
+                return None;
+            }
+            history.publisher = p.next_publisher().digest();
+            match p.action {
+                Action::Release {
+                    plan,
+                    lock,
+                    subplans,
+                    bundle,
+                    base,
+                    ..
+                } => history.releases.push(Release {
+                    number: p.number,
+                    time: record.recorded_at_ms.try_into().ok()?,
+                    plan,
+                    lock,
+                    imports: subplans,
+                    bundle,
+                    base,
+                    digest,
+                    publisher: p.publisher.digest(),
+                }),
+                Action::Retract { target, .. } => {
+                    history.retracted.insert(target);
+                }
+                Action::Deprecate { .. } => history.deprecation = Some(record.bytes.clone()),
+                Action::HandOver { .. } => {}
+            }
+        }
+        Some(history)
+    }
+
+    fn observation(&self, f: Follow) -> Stage {
+        let digest = self
+            .releases
+            .iter()
+            .find(|r| r.number == f.installed_number)
+            .map(|r| r.digest);
+        Stage {
+            publisher: PrincipalId(self.publisher),
+            observed_digest: digest,
+            state: State::Current,
+            number: None,
+            changes: None,
+            difference: None,
+            deprecation: self.deprecation.clone(),
+            refusal: None,
+        }
+    }
+
+    fn target(&self, f: Follow, number: Option<u64>) -> Option<&Release> {
+        let stage = self.observation(f);
+        if !f.holds(stage.publisher) || f.conflicts(stage.observed_digest) {
+            return None;
+        }
+        self.releases.iter().rev().find(|r| {
+            number.is_none_or(|n| r.number == n)
+                && r.publisher == f.target.publisher.0
+                && r.number > f.installed_number
+                && r.base <= f.installed_number
+                && !self.retracted.contains(&r.number)
+        })
+    }
+}
+
+struct Material {
+    plan: Arc<InstalledPlan>,
+    lock: Vec<u8>,
+    imports: Vec<(Hash, Vec<u8>)>,
+    bundle: Option<SourceBundle>,
+}
+
+impl Material {
+    fn fetch(
+        service: &Service,
+        source: &Source<'_>,
+        release: &Release,
+        keep: bool,
+    ) -> Option<Self> {
+        let mut imports = vec![];
+        let mut checked: Vec<Arc<InstalledPlan>> = vec![];
+        for hash in release.imports.iter().chain([&release.plan]) {
+            let bytes = source.read(*hash)?;
+            let mut cache = service.plans.lock().unwrap();
+            let plan = match cache.get(hash) {
+                Some(p) => p.clone(),
+                None => {
+                    let dependencies = checked.iter().map(Arc::as_ref).collect::<Vec<_>>();
+                    let plan = Arc::new(
+                        InstalledPlan::install_with_imports(&bytes, PlanHash(*hash), &dependencies)
+                            .ok()?,
+                    );
+                    cache.insert(*hash, plan.clone());
+                    plan
+                }
+            };
+            checked.push(plan);
+            if *hash != release.plan {
+                imports.push((*hash, bytes));
+            }
+        }
+        let plan = checked.pop()?;
+        let lock = source.read(release.lock)?;
+        let bundle = if let Some(id) = release.bundle.filter(|_| keep) {
+            let manifest = SourceManifest::decode(&source.read(id)?).ok()?;
+            if manifest.lock_hash != Some(release.lock) {
+                return None;
+            }
+            let modules = manifest
+                .modules
+                .into_iter()
+                .map(|(path, h)| {
+                    Some((
+                        path.clone(),
+                        commonfabric_core_ir::bundle::source_text(&path, &source.read(h)?).ok()?,
+                    ))
+                })
+                .collect::<Option<_>>()?;
+            let bundle = SourceBundle {
+                entry: manifest.entry,
+                modules,
+                lock: Some(lock.clone()),
+                debug_hash: None,
+            };
+            if bundle.hash().ok()?.0 != id {
+                return None;
+            }
+            Some(bundle)
+        } else {
+            None
+        };
+        Some(Self {
+            plan,
+            lock,
+            imports,
+            bundle,
+        })
+    }
+}
+
+struct Prepared<'a> {
+    history: &'a History,
+    source: &'a Source<'a>,
+    release: &'a Release,
+    material: Material,
+    follow: Follow,
+    revision: u64,
+}
+
+fn lock(bytes: &[u8]) -> HostResult<PlanLock> {
+    PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| "Invalid release lock".into())
+}
+
+struct Prior {
+    plan: ExecutablePlan,
+    hash: PlanHash,
+    imports: Vec<InstalledPlan>,
+}
+
+impl Prior {
+    fn schema(&self) -> HostResult<commonfabric_core_verify::PlanSchema<'_>> {
+        Ok(commonfabric_core_verify::PlanSchema::stored_with_imports(
+            &self.plan,
+            self.hash,
+            &self.imports.iter().collect::<Vec<_>>(),
+        )?)
+    }
+}
+
+fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> {
+    let Some(saved) = core.running(lineage) else {
+        return Ok(None);
+    };
+    let mut imports = Vec::new();
+    for hash in core.lineage_imports(saved)? {
+        let bytes = core
+            .executable_bytes(PlanHash(hash))?
+            .ok_or("Missing prior import")?;
+        imports.push(
+            InstalledPlan::install_with_imports(
+                &bytes,
+                PlanHash(hash),
+                &imports.iter().collect::<Vec<_>>(),
+            )
+            .map_err(|_| "Invalid prior import")?,
+        );
+    }
+    let bytes = core
+        .executable_bytes(saved.plan_hash)?
+        .ok_or("Missing prior executable")?;
+    let plan = commonfabric_core_ir::plan::decode_executable(&bytes)?;
+    if plan.header.lineage != lineage {
+        return Err("Wrong prior lineage".into());
+    }
+    Ok(Some(Prior {
+        plan,
+        hash: saved.plan_hash,
+        imports,
+    }))
+}
+
+impl Prepared<'_> {
+    fn rehearse(
+        &self,
+        live: &mut Live,
+        id: u64,
+        event: Event<'_>,
+        arguments: &[u8],
+        input: &UpgradeCheckInput<'_>,
+    ) -> HostResult<Outcome> {
+        use commonfabric_core_store::{
+            events::EventTarget,
+            log::{EventOutcome, LoggedArgument},
+            schema::{
+                Value,
+                outcome::{Positions, Shown},
+            },
+            sequencer::{EventOverlay, QueuedEvent},
+        };
+        let actor = event.session.principal;
+        let view = live
+            .core
+            .branches(actor)
+            .map_err(|_| "Not a branch owner")?
+            .into_iter()
+            .find(|v| v.branch_id == id)
+            .ok_or("Unknown branch")?;
+        let image =
+            crate::directory::branch::Image::load(live, view).map_err(|_| "Unknown image")?;
+        let current = image.version(LineageId(self.follow.target.lineage));
+        if current.map_or(0, |v| v.revision) != self.revision
+            || current.is_some_and(|v| PlanHash(v.hash) != input.current.hash())
+        {
+            return Err("Stale rehearsal".into());
+        }
+        if !commonfabric_core_exec::upgrade::rehearsal_bindings_fit(
+            &live.core,
+            view.base_batch,
+            &image.removed,
+            input,
+            |lineage| image.version(lineage).map(|v| v.binding_plan()),
+        )? {
+            return Err("guard: incompatible branch binding".into());
+        }
+        let ingress = live.core.branch_ingress(actor)?;
+        let target = EventTarget {
+            instance: live.instance,
+            handler: api::Verb::Apply as u32,
+            owning_row: None,
+        };
+        let position = view.event_count as u64 + 1;
+        let receipt = Outcome {
+            observation: None,
+            event: Some(event.key.to_vec()),
+            request: None,
+            generation: live.generation,
+            disposition: Disposition::Committed {
+                positions: Positions {
+                    space: position,
+                    user: None,
+                },
+                minted: vec![],
+                result: Shown::Value(Value::Unit),
+            },
+        };
+        let arguments = [
+            commonfabric_core_ir::plan::encode_executable(
+                self.material.plan.verified().executable(),
+            )?,
+            self.material.lock.clone(),
+            exchange::encode(&self.source.records),
+            arguments.to_vec(),
+            self.release.digest.to_vec(),
+            // Replay checks this marker against the branch proof to detect a missing chain.
+            vec![event.session.acts_for.into()],
+        ]
+        .into_iter()
+        .chain(self.material.imports.iter().map(|(_, bytes)| bytes.clone()))
+        .map(|value| LoggedArgument { value, label: 0 })
+        .collect();
+        let queued = QueuedEvent {
+            ingress,
+            principal: actor.0,
+            target: target.encode(),
+            retry_key: None,
+            arguments,
+            plan_hash: self.release.plan,
+            evidence: None,
+            admitted_at_ms: event.now_ms,
+            random_seed: [0; 32],
+        };
+        let overlay = EventOverlay::new(EventOutcome::Invocation {
+            receipt: Box::new(receipt),
+            applied: true,
+        });
+        live.core
+            .branch_event(event.session, id, queued, overlay)
+            .map_err(|_| "Branch apply failed")?;
+        Ok(*live
+            .core
+            .branch_receipt(actor, id, target, event.key)
+            .map_err(|_| "Missing branch")?
+            .ok_or("Missing branch receipt")?)
+    }
+
+    fn install(
+        &self,
+        dir: &Shared,
+        dest: &mut Destination<'_>,
+        view: &mut Stage,
+        owner: Option<Event<'_>>,
+        branch: Option<(u64, &[u8])>,
+    ) -> HostResult<Option<Outcome>> {
+        let core = dest.core()?;
+        let f = self.follow;
+        let lineage = LineageId(f.target.lineage);
+        let current = core.running(lineage).map_or(0, |v| v.revision);
+        let at = Occasion {
+            space: core.space_id(),
+            staged_revision: self.revision,
+            current_revision: current,
+            now_ms: now(),
+        };
+        if at.now_ms >= self.source.expires || current != self.revision {
+            return Err(migration::Restage.into());
+        }
+        let old = prior(core, lineage)?;
+        let before = old.as_ref().map(Prior::schema).transpose()?;
+        let plan = self.material.plan.verified();
+        if plan.header.lineage != lineage {
+            return Err("Wrong release lineage".into());
+        }
+        let prior_reach = before
+            .as_ref()
+            .map(|p| reach(p))
+            .transpose()?
+            .unwrap_or_default();
+        view.difference = Some(prior_reach.difference(&reach(&plan)?).encode());
+        let next_lock = lock(&self.material.lock)?;
+        let old_lock = core
+            .lineage_lock(lineage)?
+            .map(|bytes| lock(&bytes))
+            .transpose()?;
+        if old.is_some() && old_lock.is_none() {
+            return Err("Missing prior lock".into());
+        }
+        let candidate = next_lock
+            .upgrade_snapshot()
+            .map_err(|_| "Invalid candidate lock")?;
+        let previous = old_lock
+            .as_ref()
+            .map(PlanLock::upgrade_snapshot)
+            .transpose()
+            .map_err(|_| "Invalid prior lock")?;
+        let input = UpgradeCheckInput::new(
+            before.as_ref().unwrap_or(&plan),
+            &plan,
+            LockUpgradeInput {
+                current: previous.as_ref().unwrap_or(&candidate),
+                candidate: &candidate,
+            },
+        );
+        let changes = verify_upgrade(&input)
+            .map_err(|e| format!("guard: {e:?}"))?
+            .changes;
+        view.changes = Some(format!("{changes:?}").into_bytes());
+        let number = self.release.number;
+        let hold = self.release.time.saturating_add(f.settings.hold_ms);
+        if owner.is_none() && (f.settings.mode == api::Mode::Review || now() < hold) {
+            view.state = if f.settings.mode == api::Mode::Review {
+                State::Staged
+            } else {
+                State::Waiting
+            };
+            return Ok(None);
+        }
+        let hashes = self
+            .release
+            .imports
+            .iter()
+            .copied()
+            .map(PlanHash)
+            .collect::<Vec<_>>();
+        let material = follow::Material {
+            plan: &plan,
+            subplans: &hashes,
+            lock: &self.material.lock,
+            bundle: self.material.bundle.as_ref().and(self.release.bundle),
+        };
+        let publication = &self.history.publication;
+        let proof = if owner.is_some() {
+            publication.for_owner(f, at, before.as_ref(), material, number)
+        } else {
+            publication.admit(f, at, before.as_ref(), material)
+        }
+        .ok_or("guard: release admission")?;
+        let space = PatternSpace {
+            id: at.space,
+            roles: SpaceRoles::new(core.store().members()),
+        };
+        let (actor, offer) = match owner {
+            None => (proof.actor(), UpgradeOffer::Follow(&proof)),
+            Some(event) => (
+                event.session.principal,
+                UpgradeOffer::Direct(Some(plan.hash())),
+            ),
+        };
+        space
+            .decide(actor, Some(lineage), offer)
+            .map_err(|_| "policy: release refused")?;
+        if let (Some((id, arguments)), Some(e)) = (branch, owner) {
+            return self
+                .rehearse(dest.live()?, id, e, arguments, &input)
+                .map(Some);
+        }
+        let migration = dest.migrate(dir, f, current, &input, Some(self.source))?;
+        let core = dest.core()?;
+        let key = &dir.following.runtime().key;
+        let cutover = api::Cutover {
+            evidence: proof.evidence(),
+            previous: before.as_ref(),
+            migration,
+            number,
+            replacement: None,
+            plan: &plan,
+            imports: &self.material.imports,
+            lock: &self.material.lock,
+            bundle: self.material.bundle.as_ref(),
+            follow: f,
+            ingress: proof.ingress(),
+            now_ms: at.now_ms as i64,
+            input: replay::encode(&self.source.records, &self.material)?,
+            restored_position: None,
+        };
+        replay::retain(dir, f, proof.digest(), &cutover.input)?;
+        let receipt =
+            core.cutover_release(cutover, owner.map(|e| (e, Apply::Release(number))), |tx| {
+                let position = tx.positions.space_position;
+                let signed =
+                    commonfabric_core_exec::follow_upgrade_statement!(&proof, key.did(), position)
+                        .sign(key)
+                        .map_err(|_| api::Failure::Refused(ReasonClass::Guard))?;
+                tx.writer
+                    .advance_follow_installed(key.did(), &signed, proof.observation())?;
+                signed
+                    .digest()
+                    .map_err(|_| api::Failure::Refused(ReasonClass::Guard))
+            })?;
+        Ok(Some(receipt))
+    }
+}
+
+fn refused(view: &mut Stage, reason: String) {
+    view.state = State::Refused;
+    view.refusal = Some(reason);
+}
+
+fn acquire_turn(dir: &Shared, id: SpaceId) -> HostResult<crate::directory::create::Turn> {
+    dir.following.runtime().handle.block_on(async {
+        tokio::select! {
+            _=dir.stop.cancelled()=> Err("Directory stopped".into()),
+            turn=dir.turn(id)=> Ok(turn),
+        }
+    })
+}
+
+pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Duration> {
+    let key = mirror.key;
+    let ids = mirror.spaces.lock().unwrap().clone();
+    // A wake ticket completes after its destination has had a turn.
+    // Never hold another space's writer while waiting for that turn.
+    for &id in &ids {
+        let mut turn = acquire_turn(dir, id)?;
+        if let Some(live) = turn.slot.live.as_mut() {
+            let position = live.position;
+            replay::restore(dir, live, key)?;
+            if live.position != position {
+                dir.invalidate_home(id);
+            }
+        }
+    }
+    let source = Source::open(dir, key);
+    let history = source.as_ref().and_then(|s| History::read(&s.records, key));
+    let mut delay = if source.as_ref().is_none_or(|s| s.expires != u64::MAX) {
+        Duration::from_secs(2)
+    } else {
+        Duration::MAX
+    };
+    for id in ids {
+        let turn = acquire_turn(dir, id)?;
+        let Some(live) = turn.slot.live.as_ref() else {
+            continue;
+        };
+        let Some(f) = live
+            .core
+            .store()
+            .list_follows()?
+            .into_iter()
+            .find(|f| f.status == Status::Active && Key::from(f) == key)
+        else {
+            continue;
+        };
+        let revision = live
+            .core
+            .running(LineageId(key.lineage))
+            .map_or(0, |v| v.revision);
+        let target = history.as_ref().and_then(|h| h.target(f, None));
+        let previous = target
+            .map(|r| live.core.store().release_refusal(f.follow_id, r.digest))
+            .transpose()?
+            .flatten();
+        drop(turn);
+        let mut view = history.as_ref().map(|h| h.observation(f));
+        let prepared = if let (Some(h), Some(s), Some(v)) = (&history, &source, &mut view)
+            && let Some(r) = target
+        {
+            v.number = Some(r.number);
+            // Recheck a cached predecessor rejection against the stored schema.
+            // Other refusals still bind this release to the same decision.
+            if let Some(refusal) = previous.filter(|r| r.reason != "Invalid prior executable") {
+                v.changes = refusal.changes;
+                v.difference = refusal.difference;
+                refused(v, refusal.reason);
+                None
+            } else {
+                let due = r.time.saturating_add(f.settings.hold_ms);
+                if due > now() && f.settings.mode == api::Mode::Auto {
+                    delay = delay.min(Duration::from_millis(due.saturating_sub(now())))
+                }
+                match Material::fetch(&dir.following, s, r, f.settings.keeps_source) {
+                    Some(material) => Some(Prepared {
+                        history: h,
+                        source: s,
+                        release: r,
+                        material,
+                        follow: f,
+                        revision,
+                    }),
+                    None => {
+                        v.state = State::Unavailable;
+                        delay = delay.min(Duration::from_secs(2));
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        let turn = acquire_turn(dir, id)?;
+        let mut dest = Destination::Automatic(Some(turn));
+        let Ok(live) = dest.live() else {
+            continue;
+        };
+        if !live.core.store().list_follows()?.contains(&f) {
+            continue;
+        }
+        let mut installed = false;
+        if let (Some(p), Some(v)) = (prepared, &mut view) {
+            let result = p.install(dir, &mut dest, v, None, None);
+            let Ok(live) = dest.live() else { continue };
+            if result.is_err() && !live.core.store().list_follows()?.contains(&f) {
+                continue;
+            }
+            match result {
+                Ok(Some(out)) if matches!(out.disposition, Disposition::Committed { .. }) => {
+                    installed = true;
+                    checkpoint(&dir.root, id, live.core.store())?;
+                    live.position = live
+                        .core
+                        .store()
+                        .reader()?
+                        .read(|s| Ok(s.image_positions()?.space_position + 1))?;
+                    v.observed_digest = Some(p.release.digest);
+                    v.number = None;
+                    mirror.changed.notify_one();
+                }
+                Ok(Some(_)) => refused(v, "guard".into()),
+                Err(err) if err.is::<migration::Restage>() => {
+                    delay = delay.min(Duration::from_millis(25));
+                    dest.reclaim(dir, LineageId(key.lineage))?;
+                    continue;
+                }
+                Err(err) => refused(v, err.to_string()),
+                Ok(None) => {}
+            }
+            if v.state == State::Refused {
+                dest.live()?
+                    .core
+                    .refuse_release(f.follow_id, p.release.digest, v)?;
+            }
+        }
+        let Ok(live) = dest.live() else { continue };
+        if !installed
+            && !f.replacement_applied
+            && let (Some(s), Some(h)) = (&source, &history)
+            && h.deprecation.is_some()
+        {
+            match replacement::install(dir, live, f, s, h, None) {
+                Ok(Some(out)) if matches!(out.disposition, Disposition::Committed { .. }) => {
+                    installed = true;
+                    dir.refresh_following(live)?;
+                    live.position = live
+                        .core
+                        .store()
+                        .reader()?
+                        .read(|s| Ok(s.image_positions()?.space_position + 1))?;
+                }
+                Err(e) => {
+                    if let Some(v) = &mut view {
+                        refused(v, e.to_string())
+                    }
+                }
+                _ => {}
+            }
+        }
+        let prior = live.stages.remove(&f.follow_id);
+        let changed = prior != view;
+        if let Some(v) = view {
+            live.stages.insert(f.follow_id, v);
+        }
+        if changed || installed {
+            live.publication_changed(installed)?;
+        }
+        if installed && matches!(&dest, Destination::Automatic(Some(_))) {
+            dir.invalidate_home(id);
+        }
+        dest.reclaim(dir, LineageId(key.lineage))?;
+    }
+    Ok(delay)
+}
+
+pub(super) fn apply(
+    dir: &Shared,
+    live: &mut Live,
+    event: Event<'_>,
+    lineage: LineageId,
+    target: Apply,
+    branch: Option<(u64, &[u8])>,
+) -> HostResult<Outcome> {
+    if branch.is_none()
+        && let Apply::Replacement(digest) = target
+        && let Some(f) = live
+            .core
+            .store()
+            .list_follows()?
+            .into_iter()
+            .find(|f| f.status == Status::Active && f.target.lineage == lineage.0)
+        && let Some(s) = Source::open_for(dir, Key::from(&f), Some(live.core.space_id()))
+        && let Some(h) = History::read(&s.records, Key::from(&f))
+        && let Ok(Some(out)) = replacement::install(dir, live, f, &s, &h, Some((event, digest)))
+    {
+        return Ok(out);
+    }
+    apply_release(
+        dir,
+        &mut Destination::Held(live),
+        event,
+        lineage,
+        target,
+        branch,
+        None,
+    )
+}
+
+pub(super) fn apply_release(
+    dir: &Shared,
+    dest: &mut Destination<'_>,
+    event: Event<'_>,
+    lineage: LineageId,
+    target: Apply,
+    branch: Option<(u64, &[u8])>,
+    expected: Option<Hash>,
+) -> HostResult<Outcome> {
+    let core = dest.core()?;
+    if let Apply::Release(n) = target
+        && let Some(f) = core
+            .store()
+            .list_follows()?
+            .into_iter()
+            .find(|f| f.status == Status::Active && f.target.lineage == lineage.0)
+    {
+        let key = Key::from(&f);
+        if let Some(source) = Source::open_for(dir, key, Some(core.space_id()))
+            && let Some(history) = History::read(&source.records, key)
+            && let Some(release) = history.target(f, Some(n))
+            && expected.is_none_or(|digest| digest == release.digest)
+            && let Some(material) =
+                Material::fetch(&dir.following, &source, release, f.settings.keeps_source)
+        {
+            let revision = core.running(lineage).map_or(0, |s| s.revision);
+            let p = Prepared {
+                history: &history,
+                source: &source,
+                release,
+                material,
+                follow: f,
+                revision,
+            };
+            if let Ok(Some(out)) =
+                p.install(dir, dest, &mut history.observation(f), Some(event), branch)
+            {
+                if branch.is_none() && matches!(out.disposition, Disposition::Committed { .. }) {
+                    // Publish the verified digest with the cutover. The next
+                    // mirror turn may already have another release to stage.
+                    let mut view = history.observation(f);
+                    view.observed_digest = Some(release.digest);
+                    let stages = match dest {
+                        Destination::Replay(_, stages) => &mut **stages,
+                        _ => &mut dest.live()?.stages,
+                    };
+                    stages.insert(f.follow_id, view);
+                }
+                return Ok(out);
+            }
+        }
+    }
+    if branch.is_some() {
+        return Ok(Outcome {
+            observation: None,
+            event: Some(event.key.to_vec()),
+            request: None,
+            generation: dest.live()?.generation,
+            disposition: Disposition::Refused {
+                reason: commonfabric_core_store::schema::outcome::Reason::new(ReasonClass::Guard),
+            },
+        });
+    }
+    Ok(dest.core()?.apply(event, lineage, target, |_, _| {
+        Err(api::Failure::Refused(ReasonClass::Guard))
+    })?)
+}
+
+pub(super) fn replacement_plan(
+    dir: &Shared,
+    live: &Live,
+    actor: PrincipalId,
+    bytes: &[u8],
+) -> Option<(Target, u64, ExecutablePlan)> {
+    let Statement::Publication(p) = SignedStatement::decode(bytes).ok()?.statement else {
+        return None;
+    };
+    let Action::Deprecate {
+        replacement: Some(r),
+        ..
+    } = p.action
+    else {
+        return None;
+    };
+    let map = r.map?;
+    let key = Key {
+        source: r.source_space.digest(),
+        lineage: r.lineage,
+        issuer: actor.0,
+    };
+    let target = Target {
+        source_space: key.source,
+        lineage: r.lineage,
+        publisher: PrincipalId(map.publisher.digest()),
+    };
+    let (records, remote) = if key.source == live.core.space_id() {
+        (live.core.releases(actor, LineageId(r.lineage)).ok()?, None)
+    } else {
+        let s = Source::open_for(dir, key, Some(live.core.space_id()))?;
+        (s.records.clone(), Some(s))
+    };
+    let h = History::read(&records, key)?;
+    let release = h.releases.iter().find(|v| {
+        v.number == map.number
+            && v.publisher == target.publisher.0
+            && v.publisher == h.publisher
+            && !h.retracted.contains(&v.number)
+    })?;
+    let bytes = if let Some(s) = remote {
+        s.read(release.plan)?
+    } else {
+        live.core.executable_bytes(PlanHash(release.plan)).ok()??
+    };
+    let plan = InstalledPlan::install(&bytes, PlanHash(release.plan)).ok()?;
+    Some((target, map.number, plan.verified().executable().clone()))
+}
+
+/// Only a readable and verified home publication can supply a publisher.
+pub(super) fn publisher(
+    dir: &Shared,
+    source: Hash,
+    lineage: Hash,
+    issuer: PrincipalId,
+    held: Option<SpaceId>,
+) -> Option<PrincipalId> {
+    let key = Key {
+        source,
+        lineage,
+        issuer: issuer.0,
+    };
+    let view = Source::open_for(dir, key, held)?;
+    Some(PrincipalId(History::read(&view.records, key)?.publisher))
+}

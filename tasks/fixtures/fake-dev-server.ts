@@ -5,8 +5,7 @@
  * makes each launch start one of these in place of the real server.
  * It answers every request on the port the real server would take, prints the
  * line the script waits for, and exits as the real server does when that port
- * is already in use: with code 3 as the shell or the toolshed, and code 1 as
- * the console.
+ * is already in use. Both servers exit with code 3.
  *
  * While it runs, it holds a shared lock on the file `FAKE_DEV_SERVER_LOCK`
  * names, so a test taking an exclusive lock on that file gets it once every
@@ -15,8 +14,7 @@
  * connection, so a test that accepts a connection there for each server knows
  * every server holds the lock. A server that answers a request therefore
  * holds the lock, and has started its child process if it starts one.
- * `FAKE_DEV_SERVER_SILENT` names one server (`shell`, `toolshed`, or
- * `console`) that serves without printing its line, so that the script waits
+ * `FAKE_DEV_SERVER_SILENT` names one server (`shell` or `toolshed`) that serves without printing its line, so that the script waits
  * on it until something stops the script. That server also answers 503, so
  * that a script waiting for HTTP 200 waits too. `FAKE_DEV_SERVER_QUITS` names
  * one server that exits with status 0 once it has given notice, without
@@ -59,17 +57,13 @@ const PORT_IN_USE_EXIT = 3;
 const CHILD_ARGUMENT = "--fake-dev-server-child";
 
 const args = Deno.args;
-function commandName(): "child" | "shell" | "console" | "toolshed" | "cf" {
+function commandName(): "child" | "shell" | "toolshed" | "cf" {
   if (args[0] === CHILD_ARGUMENT) return "child";
-  if (
-    (args[0] === "task" && args[1] === "cf") ||
-    args.includes("runtime/cli/mod.ts")
-  ) return "cf";
+  if (args[0] === "id" || args[0] === "piece") return "cf";
   if (
     args.includes("dev-local") ||
     args.some((arg) => arg.endsWith("felt/cli.ts"))
   ) return "shell";
-  if (args.includes("console:launch")) return "console";
   if (args.includes("index.ts")) return "toolshed";
   throw new Error(`no stand-in for deno ${args.join(" ")}`);
 }
@@ -130,7 +124,6 @@ const port = name === "shell"
 const readyLine = {
   shell: `Dev server listening on http://localhost:${port}`,
   toolshed: `Server running on http://localhost:${port}`,
-  console: `\n  cf-harness console: http://127.0.0.1:${port}`,
 }[name];
 
 if (Deno.env.get("FAKE_DEV_SERVER_CHILD")) await startChild();
@@ -153,7 +146,7 @@ try {
   }, () => new Response("ok", { status: unhealthy ? 503 : 200 }));
 } catch (error) {
   if (error instanceof Deno.errors.AddrInUse) {
-    Deno.exit(name === "console" ? 1 : PORT_IN_USE_EXIT);
+    Deno.exit(PORT_IN_USE_EXIT);
   }
   throw error;
 }

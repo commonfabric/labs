@@ -1,0 +1,790 @@
+//! Contract tests for structural reads over durable spaces and signed sockets.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
+
+use commonfabric_core_abi::{
+    Core,
+    describe::{Callable, Describe, Described, ExportKind, Type},
+    session::{ClientKind, Control, CoreSupport, Open},
+};
+use commonfabric_core_address::Authority;
+use commonfabric_core_exec::roles::{Role, SpaceRoles, Subject};
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_server::{
+    auth::{Auth, PROTOCOL, did},
+    http::serve_directory,
+    lifecycle::open_bytes,
+    protocol::{
+        ClientMessage, Positions, ReadOptions, ServerMessage, SubscribeMessage, UnsubscribeMessage,
+        ViewWindow, WindowMessage,
+    },
+    resolve::{Resolver, SessionIds, space_instance},
+};
+use commonfabric_core_store::{
+    binding::{Row, RowLabels, Store},
+    events::PrincipalId,
+    instances::Instance,
+    labels::LabelStore,
+    schema::{RelationKey, Value},
+};
+use futures_util::{SinkExt, StreamExt};
+use socket::{LIMIT, Socket, key};
+use std::net::SocketAddr;
+use tokio::{net::TcpListener, sync::oneshot};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+const SPACE: [u8; 32] = [1; 32];
+const REL: RelationKey = RelationKey {
+    lineage: LineageId([1; 32]),
+    relation: fixture::REL,
+};
+
+#[test]
+fn shared_subscribe_vectors() {
+    let file: serde_json::Value =
+        serde_json::from_str(include_str!("../../abi/vectors/messages.json")).unwrap();
+    for group in ["accepted", "skipped", "refused"] {
+        for v in file["reads"][group].as_array().unwrap() {
+            let bytes = hex::decode(v["hex"].as_str().unwrap()).unwrap();
+            if bytes[5] != 0 {
+                continue;
+            }
+            let decoded = ClientMessage::decode_read(&bytes);
+            if group == "refused" {
+                assert!(decoded.is_err(), "{v}");
+                continue;
+            }
+            let (ClientMessage::Subscribe(m), o) = decoded.unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                o,
+                ReadOptions {
+                    generation: Some(8),
+                    once: true,
+                    projection: Some(vec![0, 4])
+                }
+            );
+            assert_eq!(
+                hex::encode(m.encode_read(&o).unwrap()),
+                v.get("canonical").unwrap_or(&v["hex"]).as_str().unwrap()
+            );
+        }
+    }
+}
+
+fn plan() -> ExecutablePlan {
+    let mut p = fixture::fixture();
+    fixture::scan_template(&mut p, fixture::REL, fixture::ROW);
+    p
+}
+
+fn install(store: &mut Store, p: &ExecutablePlan) -> Instance {
+    store.prepare_instances().unwrap();
+    store.install_plan(p).unwrap();
+    let root = Instance {
+        id: store.configured_instance(p.header.lineage).unwrap(),
+        owner: None,
+        plan: executable_hash(p).unwrap(),
+        lineage: p.header.lineage,
+    };
+    store
+        .write(|w| {
+            w.initialize_root(Some(PrincipalId([1; 32])))?;
+            w.install_root_candidate(root)?;
+            w.set_root(Some(root.id))
+        })
+        .unwrap();
+    root
+}
+
+fn seed(store: &mut Store, n: u32, private: Option<i64>) -> u32 {
+    let mut labels = LabelStore::open(store).unwrap();
+    let indexes = store.indexes(REL).unwrap();
+    let owner = *store
+        .reader()
+        .unwrap()
+        .read(|s| s.root_instance())
+        .unwrap()
+        .unwrap()
+        .id
+        .as_bytes();
+    let end = n + u32::from(private.is_some());
+    let mut class = 0;
+    for start in (0..end).step_by(250) {
+        class = labels
+            .write(store, |tx| {
+                let public = tx.intern_class(Label::default())?;
+                let secret = tx.intern_class(Label {
+                    confidentiality: vec![vec![Atom::User(did(&[55; 32]))]],
+                    ..Default::default()
+                })?;
+                for i in start..(start + 250).min(end) {
+                    let mut id = [7; 32];
+                    id[..4].copy_from_slice(&i.to_be_bytes());
+                    let existence = if i == n { secret } else { public };
+                    let value = if i == n {
+                        private.unwrap()
+                    } else {
+                        i64::from(i)
+                    };
+                    tx.upsert_row(
+                        REL,
+                        &Row {
+                            id,
+                            owner,
+                            partition: 0,
+                            issuer: None,
+                            labels: RowLabels {
+                                existence,
+                                ..Default::default()
+                            },
+                            expiry: None,
+                            version: 1,
+                            occurrence: None,
+                            fields: [(0, Value::Int(value))].into(),
+                            field_labels: Default::default(),
+                            reference_labels: Default::default(),
+                            visibility: indexes.iter().map(|&i| (i, existence)).collect(),
+                        },
+                    )?;
+                }
+                Ok(secret)
+            })
+            .unwrap();
+    }
+    class
+}
+
+#[test]
+fn t_read_2_role_and_existence_gate_the_interface_without_consulting_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("world")).unwrap();
+    let mut p = plan();
+    let mut ui = p.handlers[&fixture::HANDLER].clone();
+    ui.exported_verb = None;
+    p.handlers.insert(HandlerId(12), ui);
+    let root = install(&mut store, &p);
+    let request = Describe {
+        request_id: 9,
+        space: SPACE,
+        instance: *root.id.as_bytes(),
+    };
+    let mut ids = SessionIds::default();
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::new(store.members());
+    let reader = |n| Resolver {
+        verified: None,
+        authority: &authority,
+        roles: &roles,
+        actor: PrincipalId([n; 32]),
+        space: SPACE,
+    };
+    for (n, role) in [
+        (1, Role::Owner),
+        (2, Role::Writer),
+        (3, Role::Reader),
+        (4, Role::Sender),
+    ] {
+        store
+            .set_member(Subject::Principal(reader(n).actor), Some(role))
+            .unwrap();
+    }
+    assert!(
+        reader(1)
+            .describe(&store, &ids, &request, |_| true)
+            .is_none()
+    );
+    ids.sent(SPACE, request.instance);
+    assert!(
+        reader(1)
+            .describe(&store, &ids, &request, |_| false)
+            .is_none()
+    );
+    assert!(
+        reader(5)
+            .describe(&store, &ids, &request, |_| true)
+            .is_none()
+    );
+    let describe =
+        |store: &Store, n| reader(n).describe(store, &ids, &request, |hash| hash == root.plan);
+    for n in 1..=3 {
+        let m = describe(&store, n).unwrap();
+        assert_eq!(m.plan_hash, root.plan);
+        assert_eq!(m.exports.len(), 2);
+        let verb = m
+            .exports
+            .iter()
+            .find(|e| e.kind == ExportKind::Verb)
+            .unwrap();
+        assert_eq!(verb.id, 0);
+        assert_eq!(verb.name, "add");
+        assert_eq!(
+            verb.callable,
+            Some(if n == 3 {
+                Callable::DoesNotMeet
+            } else {
+                Callable::Meets
+            })
+        );
+        assert!(matches!(verb.event, Some(Type::Record(_))));
+    }
+    assert!(describe(&store, 4).unwrap().exports.is_empty());
+    let before = describe(&store, 2).unwrap().encode();
+    let hidden = seed(&mut store, 3, Some(99));
+    assert_eq!(before, describe(&store, 2).unwrap().encode());
+    store.write(|w| w.label_instance(root.id, hidden)).unwrap();
+    assert!(describe(&store, 2).is_none());
+}
+
+#[test]
+fn t_read_1_row_is_a_scoped_reference_and_unreadable_equals_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("world")).unwrap();
+    let root = install(&mut store, &plan());
+    seed(&mut store, 1, Some(99));
+    let actor = PrincipalId([2; 32]);
+    use commonfabric_core_store::members::{Role, Subject};
+    store
+        .set_member(Subject::Principal(actor), Some(Role::Owner))
+        .unwrap();
+    let roles = SpaceRoles::new(store.members());
+    let r = Resolver {
+        verified: None,
+        authority: &Authority::new("host", None).unwrap(),
+        space: SPACE,
+        actor,
+        roles: &roles,
+    };
+    let mut ids = SessionIds::default();
+    let instance = *space_instance(&store).unwrap().as_bytes();
+    ids.sent(SPACE, instance);
+    let id = |n: u32| {
+        let mut id = [7; 32];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        id
+    };
+    assert!(r.row(&store, &ids, instance, id(0)).is_none());
+    for n in 0..3 {
+        ids.sent(SPACE, id(n));
+    }
+    let row = r.row(&store, &ids, instance, id(0)).unwrap();
+    assert_eq!(row.plan_hash, root.plan);
+    assert_eq!(row.fields[&0].0, Value::Int(0));
+    assert_eq!(r.row(&store, &ids, instance, id(1)), None);
+    assert_eq!(r.row(&store, &ids, instance, id(2)), None);
+    let mut request = SubscribeMessage {
+        sub_id: 1,
+        request_id: 1,
+        space: SPACE.to_vec(),
+        instance: instance.to_vec(),
+        view: commonfabric_core_server::describe::ROW,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 1,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    };
+    let reference = |n| {
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.push(5);
+        bytes.extend(32u32.to_le_bytes());
+        bytes.extend(id(n));
+        bytes
+    };
+    request.parameters = reference(0);
+    let (ClientMessage::Subscribe(mut query), options) =
+        ClientMessage::decode_read(&request.encode_read(&once(Some(vec![0]))).unwrap()).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(r.read_row(&store, &ids, &query, &options), Some(row));
+    assert_eq!(
+        r.read_row(&store, &ids, &query, &once(Some(vec![99]))),
+        None
+    );
+    for parameter in [reference(1), reference(2), b"items".to_vec()] {
+        query.parameters = parameter;
+        assert_eq!(r.read_row(&store, &ids, &query, &options), None);
+    }
+    assert!(r.row(&store, &ids, *root.id.as_bytes(), id(0)).is_none());
+}
+
+struct Server {
+    dir: tempfile::TempDir,
+    addr: SocketAddr,
+    instance: [u8; 32],
+    hash: PlanHash,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+}
+
+impl Server {
+    async fn start(p: ExecutablePlan, n: u32, private: Option<i64>) -> Self {
+        Self::run(tempfile::tempdir().unwrap(), p, n, private).await
+    }
+
+    async fn run(dir: tempfile::TempDir, p: ExecutablePlan, n: u32, private: Option<i64>) -> Self {
+        let public = dir.path().join("public");
+        std::fs::create_dir_all(&public).unwrap();
+        let auth = Auth::new(key(99), Default::default()).unwrap();
+        let instance = installed::root(dir.path(), 1, &key(1), &p);
+        {
+            let mut store = Store::open(installed::path(dir.path(), 1)).unwrap();
+            seed(&mut store, n, private);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, done) = oneshot::channel();
+        let task = tokio::spawn(serve_directory(
+            listener,
+            public,
+            auth,
+            dir.path().join("spaces"),
+            Default::default(),
+            commonfabric_core_server::compile::CompileConfig {
+                mode: commonfabric_core_server::compile::CompileMode::InProcess,
+                ..Default::default()
+            },
+            async {
+                let _ = done.await;
+            },
+        ));
+        Self {
+            addr,
+            instance,
+            stop,
+            task,
+            dir,
+            hash: executable_hash(&p).unwrap(),
+        }
+    }
+    async fn connect(&self) -> Socket {
+        self.connect_kind(ClientKind::Row).await
+    }
+
+    async fn connect_kind(&self, kind: ClientKind) -> Socket {
+        self.connect_as(kind, 1).await
+    }
+    async fn connect_as(&self, kind: ClientKind, signer: u8) -> Socket {
+        let mut request = format!("ws://{}/ws", self.addr)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+        let (inner, _) = connect_async(request).await.unwrap();
+        let mut s = Socket {
+            inner,
+            instance: self.instance,
+        };
+        let Some(Control::Challenge {
+            identity,
+            nonce,
+            requires,
+            ..
+        }) = Control::decode(&s.next().await.unwrap().unwrap().into_data())
+        else {
+            panic!()
+        };
+        let signature = key(signer)
+            .try_sign(&open_bytes(&nonce, &identity, &self.addr.to_string()))
+            .unwrap()
+            .to_vec();
+        let open = Control::Open(Open {
+            kind,
+            understands: requires,
+            requires: vec!["base".into()],
+            client_nonce: [1; 16],
+            signing_key: key(signer).did().to_string(),
+            signature,
+            chain: vec![],
+            scope: None,
+            client: None,
+        });
+        assert!(matches!(
+            Control::decode(&exchange(&mut s, open.encode().unwrap()).await),
+            Some(Control::Welcome { .. })
+        ));
+        s
+    }
+    async fn stop(self) -> tempfile::TempDir {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+        self.dir
+    }
+    fn describe(&self) -> Vec<u8> {
+        Describe {
+            space: installed::id(1),
+            instance: self.instance,
+            request_id: 11,
+        }
+        .encode()
+        .unwrap()
+    }
+    fn request(&self, sub_id: u32) -> SubscribeMessage {
+        SubscribeMessage {
+            sub_id,
+            request_id: 7,
+            space: installed::id(1).to_vec(),
+            instance: self.instance.to_vec(),
+            view: 0,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 5,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        }
+    }
+}
+
+async fn exchange(s: &mut Socket, bytes: Vec<u8>) -> Vec<u8> {
+    s.send(Message::Binary(bytes.into())).await.unwrap();
+    tokio::time::timeout(LIMIT, s.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .to_vec()
+}
+
+fn once(fields: Option<Vec<u32>>) -> ReadOptions {
+    ReadOptions {
+        once: true,
+        projection: fields,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
+    let server = Server::start(plan(), 1, None).await;
+    let mut s = server.connect().await;
+    let before = Described::decode(&exchange(&mut s, server.describe()).await).unwrap();
+    assert_eq!(before.plan_hash, server.hash);
+    let request = server.request(1);
+    let bytes = exchange(&mut s, request.encode_read(&Default::default()).unwrap()).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&bytes).unwrap() else {
+        panic!()
+    };
+    let interface = Described::decode(&exchange(&mut s, server.describe()).await).unwrap();
+    assert_eq!(interface.plan_hash, server.hash);
+    assert_eq!(first.dictionaries.plans, [0; 4]);
+    assert_eq!(&first.dictionaries.identifiers[36..68], &server.hash.0);
+    assert!(first.support_rows.is_empty() && first.changes.is_none());
+    assert!(first.positions.user.is_none());
+    let mut browser = server
+        .connect_kind(ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        }))
+        .await;
+    let engine = exchange(
+        &mut browser,
+        request.encode_read(&Default::default()).unwrap(),
+    )
+    .await;
+    let ServerMessage::First(engine) = ServerMessage::decode(&engine).unwrap() else {
+        panic!()
+    };
+    assert_ne!(engine.dictionaries.plans, [0; 4]);
+    // Engine deliveries also carry prediction rows. Compare the exported
+    // scan at the same window size for first delivery, update and resume.
+    let exported = |rows: &[u8], delta| {
+        commonfabric_core_abi::describe::project_rows(
+            rows,
+            delta,
+            fixture::VIEW.0,
+            &[fixture::KEY.0].into(),
+            request.window.count,
+        )
+        .unwrap()
+        .0
+    };
+    assert_eq!(first.rows, exported(&engine.rows, false));
+    let event = Core::encode_event(&socket::browser_event(&s, 1, server.hash, &[42; 32])).unwrap();
+    let packet = exchange(&mut s, event).await;
+    let ServerMessage::Frame(frame) = ServerMessage::decode(&packet).unwrap() else {
+        panic!()
+    };
+    assert_eq!(&frame.dictionaries.identifiers[36..68], &server.hash.0);
+    assert_eq!(frame.dictionaries.plans, [0; 4]);
+    let ServerMessage::Frame(peer) = tokio::time::timeout(LIMIT, socket::receive(&mut browser))
+        .await
+        .unwrap()
+    else {
+        panic!("Expected the attached browser to receive the row write")
+    };
+    assert_eq!(peer.deltas.len(), 1);
+    assert_eq!(
+        peer.deltas[0].positions.space,
+        frame.deltas[0].positions.space
+    );
+    assert_eq!(frame.deltas[0].delta, exported(&peer.deltas[0].delta, true));
+    drop(browser);
+    let mut browser = server
+        .connect_kind(ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        }))
+        .await;
+    let bytes = exchange(
+        &mut browser,
+        request.encode_read(&Default::default()).unwrap(),
+    )
+    .await;
+    let ServerMessage::First(refreshed) = ServerMessage::decode(&bytes).unwrap() else {
+        panic!()
+    };
+    drop(browser);
+    drop(s);
+    let mut peer = server.connect().await;
+    let mut resume = server.request(1);
+    resume.positions = Some(first.positions);
+    let bytes = exchange(
+        &mut peer,
+        resume
+            .encode_read(&ReadOptions {
+                generation: Some(0),
+                ..Default::default()
+            })
+            .unwrap(),
+    )
+    .await;
+    let ServerMessage::First(caught) = ServerMessage::decode(&bytes).unwrap() else {
+        panic!()
+    };
+    assert_eq!(caught.rows, exported(&refreshed.rows, false));
+    assert_eq!(caught.positions, frame.deltas[0].positions);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_read_2_missing_and_unauthorized_descriptions_have_equal_bytes() {
+    let server = Server::start(plan(), 1, None).await;
+    let mut unknown = server.connect().await;
+    let mut stranger = server.connect_as(ClientKind::Row, 2).await;
+    let mut existing = server.connect().await;
+    let mut missing = Describe::decode(&server.describe()).unwrap();
+    missing.instance = [99; 32];
+    let absent = exchange(&mut unknown, missing.encode().unwrap()).await;
+    let denied = exchange(&mut stranger, server.describe()).await;
+    assert_eq!(absent, denied);
+    assert!(matches!(
+        ServerMessage::decode(&denied),
+        Ok(ServerMessage::Refusal(_))
+    ));
+    let subscribe = server
+        .request(1)
+        .encode_read(&ReadOptions::default())
+        .unwrap();
+    exchange(&mut existing, subscribe).await;
+    assert!(Described::decode(&exchange(&mut existing, server.describe()).await).is_some());
+    let unsubscribe = ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 1 });
+    existing
+        .send(Message::Binary(unsubscribe.encode().unwrap().into()))
+        .await
+        .unwrap();
+    assert!(Described::decode(&exchange(&mut existing, server.describe()).await).is_some());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_read_3_one_thousand_ephemeral_reads_leave_no_subscription() {
+    let server = Server::start(plan(), 2, None).await;
+    let mut s = server.connect().await;
+    let first = exchange(
+        &mut s,
+        server.request(1).encode_read(&Default::default()).unwrap(),
+    )
+    .await;
+    let ServerMessage::First(first) = ServerMessage::decode(&first).unwrap() else {
+        panic!()
+    };
+    let mut baseline = None;
+    for i in 2..1002 {
+        let mut desc = Described::decode(&exchange(&mut s, server.describe()).await).unwrap();
+        desc.seq = 1;
+        assert_eq!(baseline.get_or_insert_with(|| desc.clone()), &desc);
+        let bytes = exchange(&mut s, server.request(i).encode_read(&once(None)).unwrap()).await;
+        let ServerMessage::First(read) = ServerMessage::decode(&bytes).unwrap() else {
+            panic!()
+        };
+        assert_eq!(read.positions, first.positions);
+    }
+    let window = ClientMessage::Window(WindowMessage {
+        sub_id: 1001,
+        request_id: 12,
+        window: server.request(1).window,
+    });
+    assert!(matches!(
+        ServerMessage::decode(&exchange(&mut s, window.encode().unwrap()).await),
+        Ok(ServerMessage::Refusal(_))
+    ));
+    let dir = server.stop().await;
+    let store = Store::open(installed::path(dir.path(), 1)).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snap| {
+            assert_eq!(snap.image_positions()?.batch, 1);
+            assert_eq!(snap.scan_relation(REL)?.len(), 2);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn t_read_4_narrows_ten_thousand_rows_and_refuses_unknown_columns() {
+    let mut p = plan();
+    let limit = ConstantId(p.constants.len() as u32);
+    p.constants.push(Constant::Value {
+        ty: fixture::INT,
+        value: Literal::Int { value: 64 },
+    });
+    let query = p.queries.get_mut(&QueryId(1)).unwrap();
+    query.nodes.push(QueryNode {
+        row_type: fixture::ROW,
+        operator: Operator::Window {
+            from: query.output.clone(),
+            spec: Window {
+                order: vec![OrderKey {
+                    column: OrderColumn::RowIdentity,
+                    direction: Direction::Ascending,
+                }],
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: None,
+                count: QueryArgument::Constant { id: limit },
+            },
+        },
+    });
+    query.output.node = NodeId(1);
+    let server = Server::start(p, 10_000, None).await;
+    let mut s = server.connect().await;
+    let request = server.request(1);
+    let mut sizes = vec![];
+    for fields in [None, Some(vec![]), Some(vec![0]), Some(vec![99])] {
+        let bytes = exchange(&mut s, request.encode_read(&once(fields.clone())).unwrap()).await;
+        if fields == Some(vec![99]) {
+            assert!(matches!(
+                ServerMessage::decode(&bytes),
+                Ok(ServerMessage::Refusal(_))
+            ));
+            continue;
+        }
+        let ServerMessage::First(read) = ServerMessage::decode(&bytes).unwrap() else {
+            panic!()
+        };
+        assert_eq!(read.dictionaries.identifiers.last(), Some(&1));
+        assert_eq!(
+            commonfabric_core_abi::resolve::released_rows(&read.rows, false)
+                .unwrap()
+                .len(),
+            10
+        );
+        sizes.push(bytes.len());
+    }
+    assert_eq!(sizes[0], sizes[2]);
+    assert_eq!(sizes[0] - sizes[1], 5 * 28);
+    assert!(sizes[0] < 1024);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_read_5_listings_are_indistinguishable_across_hidden_values() {
+    for skip in [false, true] {
+        let mut p = plan();
+        if skip {
+            p.relations.get_mut(&fixture::REL).unwrap().allow_skip = true;
+            p.queries.get_mut(&QueryId(1)).unwrap().row_set_mode = RowSetMode::Skip;
+        }
+        let mut worlds = vec![];
+        let mut dir = tempfile::tempdir().unwrap();
+        for secret in [None, Some(17), Some(91)] {
+            if secret.is_none() && !skip {
+                continue;
+            }
+            let server = Server::run(dir, p.clone(), 6, secret).await;
+            let mut s = server.connect().await;
+            let bytes = exchange(&mut s, server.request(1).encode_read(&once(None)).unwrap()).await;
+            match ServerMessage::decode(&bytes).unwrap() {
+                ServerMessage::First(read) if skip => {
+                    assert_eq!(read.dictionaries.identifiers.last(), Some(&1));
+                    assert_eq!(read.positions, Positions::default());
+                }
+                ServerMessage::Refusal(_) if !skip => {}
+                result => panic!("Unexpected listing {result:?} skip={skip} private={secret:?}"),
+            }
+            worlds.push(bytes);
+            dir = server.stop().await;
+        }
+        assert!(worlds.iter().all(|bytes| bytes == &worlds[0]));
+    }
+}
+
+#[tokio::test]
+async fn t_read_7_no_identifier_selects_a_table_or_expression() {
+    let server = Server::start(plan(), 2, None).await;
+    let mut s = server.connect().await;
+    for invalid in ["items", "sqlite_master", "1 + 2", "history", "events"] {
+        let mut m = server.request(2);
+        m.instance = invalid.as_bytes().to_vec();
+        assert!(matches!(
+            ServerMessage::decode(&exchange(&mut s, m.encode_read(&once(None)).unwrap()).await),
+            Ok(ServerMessage::Refusal(_))
+        ));
+        let mut m = server.request(3);
+        m.view = u32::MAX;
+        m.parameters = invalid.as_bytes().to_vec();
+        assert!(matches!(
+            ServerMessage::decode(&exchange(&mut s, m.encode_read(&once(None)).unwrap()).await),
+            Ok(ServerMessage::Refusal(_))
+        ));
+    }
+    server.stop().await;
+}
+
+#[test]
+fn t_read_8_debug_attachments_do_not_change_executable_identity() {
+    let with_debug = |text: &str| Plan {
+        executable: plan(),
+        debug: Some(DebugInfo {
+            compiler_version: "test".into(),
+            files: vec![],
+            spans: vec![],
+            diagnostics: vec![Diagnostic {
+                severity: DiagnosticSeverity::Notice,
+                message: text.into(),
+                span: None,
+                related: vec![],
+            }],
+            author_names: Default::default(),
+            influences: Default::default(),
+        }),
+    };
+    let (a, b) = (with_debug("old"), with_debug("new"));
+    assert_ne!(encode_plan(&a).unwrap(), encode_plan(&b).unwrap());
+    assert_eq!(plan_hash(&a).unwrap(), plan_hash(&b).unwrap());
+}

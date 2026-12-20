@@ -1,19 +1,12 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { expandGlob } from "@std/fs";
-import { dirname, fromFileUrl, normalize, relative, resolve } from "@std/path";
+import { fromFileUrl, normalize, relative, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { getBinary } from "@astral/astral";
 import { COVERAGE_ARTIFACT } from "@commonfabric/test-support/records";
 import { test } from "@commonfabric/test-support/test";
-import { BuildConfig } from "./build-binaries.ts";
 import { commandWords, withoutComments } from "./ci-workflow.ts";
 import { phaseOf } from "./ci-step-phases.ts";
-import {
-  BINARY_CACHE_DIR,
-  cachedBinaries,
-  CAPABILITIES,
-  COMPILE_CACHE_FILE,
-} from "./ci-capabilities.ts";
 import {
   COVERAGE_REPORT_DIR,
   COVERAGE_REPORT_FILE,
@@ -26,6 +19,8 @@ import {
 } from "@commonfabric/ci/lane";
 import { measuredSetDirectory } from "@commonfabric/ci/coverage-gates";
 import { LABS_DIALS } from "./ci-repository.ts";
+import { repositoryFiles } from "./repository-files.ts";
+import { compiledRowTest } from "./test-topology/compiled-row.ts";
 import { ORDER_JOB_NAME } from "./test-records-config.ts";
 
 function jobBlock(workflow: string, jobId: string): string {
@@ -162,24 +157,14 @@ test("cache-only binary builders install their entrypoint graphs", async () => {
   const installAction = await Deno.readTextFile(
     new URL("../.github/actions/deno-install/action.yml", import.meta.url),
   );
-  const toolshedDockerfile = await Deno.readTextFile(
-    new URL("../runtime/toolshed/Dockerfile", import.meta.url),
-  );
-  const root = fromFileUrl(new URL("../", import.meta.url));
-  const config = new BuildConfig({ root, toolshedFlags: [] });
   const expectedEntrypoints = [
-    config.toolshedEntryPath(),
-    config.cliEntryPath(),
-  ].map((entrypoint) => relative(root, entrypoint).replaceAll("\\", "/"));
+    "runtime/shell/scripts/row-assets.ts",
+    "runtime/shell/src/row/start.ts",
+    "runtime/client/src/worker/core-worker.ts",
+  ];
   const listedEntrypoints = installAction.match(
     /binary_entrypoints=\(\n(?<paths>(?: +\S+\n)+) +\)/,
   )?.groups?.paths.trim().split(/\s+/);
-  const dockerEntrypoints = toolshedDockerfile.match(
-    /deno install --entrypoint --frozen (?<entrypoints>\S+(?: +\S+)*)/,
-  )?.groups?.entrypoints.split(/ +/);
-  const dockerBuilds = toolshedDockerfile.match(
-    /deno task build-binaries (?<binaries>\S+(?: +\S+)*)/,
-  )?.groups?.binaries.split(/ +/);
 
   assertEquals(listedEntrypoints, expectedEntrypoints);
   assertStringIncludes(
@@ -190,8 +175,6 @@ test("cache-only binary builders install their entrypoint graphs", async () => {
     installAction,
     'deno install --entrypoint "${frozen_arg[@]}"',
   );
-  assertEquals(dockerEntrypoints, [expectedEntrypoints[0]]);
-  assertEquals(dockerBuilds, ["toolshed"]);
 });
 
 test("the test-selection publisher installs only what it runs", async () => {
@@ -574,7 +557,7 @@ test("every work step is bounded before its job is", async () => {
 
   // The shell deploy hands the work to Cloud Storage, and how long that takes
   // is not this workflow's to say. It carries no bound here.
-  const unboundedJobs = new Set(["deploy-shell-staging"]);
+  const unboundedJobs = new Set([] as string[]);
   const ci = await parsedWorkflow("deno.yml");
   for (const [jobId, job] of Object.entries(ci.jobs)) {
     if (unboundedJobs.has(jobId)) continue;
@@ -696,6 +679,8 @@ interface Step {
 }
 
 interface Job {
+  "runs-on"?: string;
+  "continue-on-error"?: string | boolean;
   name?: string;
   if?: string;
   needs?: string | string[];
@@ -1215,99 +1200,19 @@ test("the plan reaches the lanes as a count, a list of lanes, and arguments", as
   );
 });
 
-test("a lane keeps each binary under an exact key and its compile cache by compiler", async () => {
-  // A lane runs a binary it restores without asking what it was built from,
-  // so each binary's key names everything it is built from and has no
-  // prefix to fall back on. A lane builds only the binaries it needs, so
-  // each has an entry of its own: one entry holding both would keep
-  // whichever the first lane to save happened to build. A compiled pattern
-  // is reused only where its source is unchanged, so the compile cache may
-  // fall back to another lane's, as long as the same compiler wrote it, and
-  // its key moves with the pattern sources so that a fallback is saved
-  // fresh.
-  const job = (await parsedWorkflow("deno.yml")).jobs.tests;
-  const steps = job.steps ?? [];
-  const at = (id: string) => steps.findIndex((step) => step.id === id);
-  const cacheOf = (path: string) => {
-    const index = steps.findIndex((step) =>
-      step.uses?.startsWith("actions/cache@") && step.with?.path === path
-    );
-    assert(index >= 0, `nothing caches ${path}`);
-    return { index, step: steps[index]! };
-  };
-
-  // Each runs only in a lane opening the capability that reads what it
-  // restores, as the plan's dry run names them.
+test("a lane plans its capabilities before execution", async () => {
+  const steps = (await parsedWorkflow("deno.yml")).jobs.tests.steps ?? [];
   const plan = steps.find((step) => step.id === "plan");
   assertStringIncludes(plan?.run ?? "", " --dry-run");
-  assertEquals(plan?.name, "🗺️ Plan the lane");
   assertEquals(LANE_CAPABILITIES_OUTPUT, "capabilities");
-  const opens = (capability: string) =>
-    `contains(fromJSON(steps.plan.outputs.capabilities), '${capability}')`;
-  const names = Object.keys(cachedBinaries());
-  assert(names.length > 0, "no cached binary is declared");
-  const compileCache = "compile-cache";
-  assert(CAPABILITIES.has(compileCache), "no capability opens the cache");
-  const building = (name: string) => {
-    const builders = [...CAPABILITIES.values()].filter((capability) =>
-      capability.builds === name
-    );
-    assertEquals(builders.length, 1, `one capability builds ${name}`);
-    return builders[0]!.id;
-  };
-  assertEquals(
-    steps[at("binary-cache-key")]?.if,
-    names.map((name) => opens(building(name))).join(" || "),
-  );
-  assertEquals(steps[at("compile-cache-key")]?.if, opens(compileCache));
-  for (const name of names) {
-    const binary = cacheOf(`${BINARY_CACHE_DIR}/${name}`);
-    assertEquals(binary.step.if, opens(building(name)));
-    assert(
-      at("binary-cache-key") >= 0 && at("binary-cache-key") < binary.index,
-    );
-    assertEquals(
-      binary.step.with?.key,
-      `lane-binary-${name}-\${{ steps.binary-cache-key.outputs.key }}`,
-    );
-    assertEquals(binary.step.with?.["restore-keys"], undefined);
-  }
-
-  const fingerprint = "${{ steps.compile-cache-key.outputs.fingerprint }}";
-  const compile = cacheOf(dirname(COMPILE_CACHE_FILE));
-  assertEquals(compile.step.if, opens(compileCache));
-  assert(
-    at("compile-cache-key") >= 0 && at("compile-cache-key") < compile.index,
-  );
-  assert(
-    String(compile.step.with?.key).startsWith(`cc-lane-${fingerprint}-`),
-    "the compile cache's key does not open with the compiler's fingerprint",
-  );
-  assertStringIncludes(String(compile.step.with?.key), "hashFiles(");
-  assertEquals(
-    String(compile.step.with?.["restore-keys"]).trim(),
-    `cc-lane-${fingerprint}-`,
-  );
-
-  // An empty key would name every build alike, so the step that resolves it
-  // fails rather than handing on nothing.
-  const resolve = steps[at("binary-cache-key")]!.run ?? "";
-  assertStringIncludes(resolve, "tasks/binary-cache-key.ts");
-  const resolving = (body: string) => runStep(resolve, {}, { deno: body });
-  const found = await resolving("echo abc123");
-  assertStepCode(found, 0, "a key fails");
-  assertEquals(found.output, "key=abc123\n", withStderr("a key", found));
-  assertStepFailed(await resolving("true"), "an empty key passes");
-  assertStepFailed(await resolving("exit 1"), "a failed key passes");
 });
 
 test("a lane uploads what Status and a reader of a failure need", async () => {
   const ci = await parsedWorkflow("deno.yml");
   const job = ci.jobs.tests;
 
-  // The whole of what the lane converted, so a marker beside a report and
-  // the compile cache's state travel with the reports. The raw profiles
-  // are outside it, because the upload walks every directory under the
+  // Upload reports with their markers. Keep raw profiles outside the
+  // upload directory because the upload walks every directory under the
   // path it is given, and one directory of them can hold more entries
   // than the walk can take in one call.
   const coverage = namedStep(job, "📤 Upload the lane's coverage reports");
@@ -1380,7 +1285,7 @@ test("a lane uploads what Status and a reader of a failure need", async () => {
   assertEquals(namedStep(job, "🧪 Run the lane").id, "run-lane");
   assertEquals(
     failure.with?.path,
-    "${{ runner.temp }}/ci-lane-*\n!${{ runner.temp }}/ci-lane-*/toolshed-*/\n",
+    "${{ runner.temp }}/ci-lane-*\n",
   );
   const lane = namedStep(job, "🧪 Run the lane").run ?? "";
   assertStringIncludes(lane, "ulimit -c unlimited");
@@ -1443,7 +1348,7 @@ test("Status waits for every job that runs a test", async () => {
 
 test("nothing is released that the full run has not passed", async () => {
   const ci = await parsedWorkflow("deno.yml");
-  for (const id of ["attest-binaries", "deploy-shell-staging"]) {
+  for (const id of ["attest-binaries"]) {
     assert(
       needsOf(ci.jobs[id]).includes("tests"),
       `${id} does not wait for the full run`,
@@ -1900,51 +1805,223 @@ test("the Dashboard workflow records no tests", async () => {
   );
 });
 
-test("the CFC Property Suite workflow records no tests", async () => {
-  const suite = withoutComments(await workflow("cfc-properties.yml"));
-  const relay = withoutComments(await workflow("test-records-relay.yml"));
-
-  // Both of the job's steps fall outside what a record is for, and for the
-  // two different reasons `docs/specs/test-records.md` gives under
-  // "Recording". The suite step runs `deno test` directly, with no spool
-  // for its tests to write into, so nothing under it records; a wrapper
-  // passes recording through to what it runs, so one
-  // here would file a line summarizing the invocation and nothing else.
-  // Those tests are units of `workspace-unit` and record when CI runs
-  // them. The audit step reads the corpus the step before it wrote, so no
-  // lane can be asked to run it. The workflow therefore takes no part in
-  // test records at either end: it spools nothing, and the relay does not
-  // follow it. Spooling again without the relay produces a run whose
-  // records are gathered and never shipped, and the relay assertion is
-  // what keeps its follow list honest about which workflows record.
-  assert(
-    !suite.includes("CF_TEST_RECORDS_DIR"),
-    "the workflow spools test records",
-  );
-  assert(
-    !suite.includes("run-recorded"),
-    "the workflow wraps a command in run-recorded",
-  );
-  assert(
-    !suite.includes("test-records-ship"),
-    "the workflow ships test records",
-  );
-  const name = suite.match(/^name: (.+)$/m);
-  assert(name, "the workflow has no name");
+test("the browser lanes run each native client and shell file once", async () => {
+  const core = await parsedWorkflow("compiled-row-core.yml");
+  const job = core.jobs["browser-tests"];
+  assertEquals(job.needs, ["browser-tools", "client-tools", "wasm-budget"]);
+  const early = core.jobs["client-tools"];
+  assertEquals(early.needs, undefined);
+  const helpers = early.steps!.map((step) => step.run).join("\n");
+  for (
+    const target of [
+      "target/debug/space_admin_wire",
+      "target/debug/commonfabric-row-server",
+      "row-review",
+      "browser_vectors",
+      "console-browser-test",
+      "runtime/state-inspector/row/",
+    ]
+  ) {
+    assertStringIncludes(helpers, target);
+  }
+  const browser = job.steps!;
+  const wire = browser.find((step) => step.run?.includes("wire.tar"));
+  assertEquals(wire?.["working-directory"], "runtime/core");
   assertEquals(
-    workflowTriggers(relay).includes(name[1]),
-    false,
-    `the relay follows ${name[1]}, whose records nothing gathers`,
+    wire?.if,
+    "steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'client-and-patterns'",
   );
-
-  // Both checks themselves still run.
-  const job = jobBlock(suite, "cfc-properties");
+  const producer = core.jobs["browser-tools"].steps!.map((step) => step.run)
+    .join("\n");
+  assertStringIncludes(producer, "runtime/client/scripts/native-fixture.ts");
+  assert(!producer.includes("deno task row-assets"));
+  const assets = core.jobs["wasm-budget"].steps!.map((step) => step.run).join(
+    "\n",
+  );
   assertStringIncludes(
-    job,
-    "run: deno test --shuffle=$(deno task -q test-seed) --no-check -A " +
-      "test/cfc-properties/\n",
+    assets,
+    'CF_TEST_BROWSER_WASM="$RUNNER_TEMP/row-browser.wasm" deno task row-assets',
   );
-  assertStringIncludes(job, "deno task cfc-audit ");
+  assertStringIncludes(
+    assets,
+    'cmp "$RUNNER_TEMP/row-browser.wasm" "$RUNNER_TEMP/rebuilt.wasm"',
+  );
+  const end = browser.findIndex((step) =>
+    step.run?.includes("CF_TEST_BIN_DIR=")
+  );
+  assert(end >= 0);
+  const files = (await repositoryFiles(resolve(import.meta.dirname!, "..")))
+    .filter((file) =>
+      (file.startsWith("runtime/client/") ||
+        file.startsWith("runtime/shell/")) &&
+      compiledRowTest(file)
+    );
+  const assigned: string[] = [];
+  const lanes = [
+    "client-and-patterns",
+    "client-integration",
+    "client-screen",
+    "shell",
+    "scale-and-compiler",
+  ];
+  assertEquals(job.strategy?.["fail-fast"], false);
+  assertEquals(job.strategy?.matrix?.lane, lanes);
+  const webkit = browser.filter((step) =>
+    step.run?.includes("install --with-deps webkit")
+  );
+  assertEquals(webkit.map((step) => step.if), [
+    "steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'shell'",
+  ]);
+  for (const step of [...early.steps!, ...browser.slice(end + 1)]) {
+    if (!step.run?.includes("deno test")) continue;
+    assert(
+      early.steps!.includes(step)
+        ? step.if === "steps.changes.outputs.skip_browser != 'true'"
+        : lanes.some((lane) =>
+          step.if ===
+            `steps.changes.outputs.skip_browser != 'true' && matrix.lane == '${lane}'`
+        ),
+    );
+    const words = commandWords(step.run);
+    for (const file of files) {
+      if (
+        words.some((word) =>
+          word.endsWith("/") ? file.startsWith(word) : file === word
+        ) &&
+        !words.some((word) =>
+          word.startsWith("--ignore=") && file.startsWith(word.slice(9))
+        )
+      ) assigned.push(file);
+    }
+  }
+  assertEquals(assigned.sort(), files);
+  for (const step of core.jobs["wasm-budget"].steps!) {
+    assertEquals(step.env?.CF_TEST_BROWSER_WASM, undefined);
+  }
+  const commands = browser.slice(end + 1).map((step) => step.run).join("\n");
+  for (
+    const command of [
+      "deno task check-iframe-bundles",
+      "deno task check-row-patterns",
+      '"$CF_TEST_BIN_DIR/cf" test patterns/',
+      '"$CF_TEST_BIN_DIR/cf" test runtime/core/workloads/mail/main.test.ts',
+    ]
+  ) assertStringIncludes(commands, command);
+
+  const kit = core.jobs["harness-kit"].steps!.map((step) => step.run).join(
+    "\n",
+  );
+  assertStringIncludes(
+    kit,
+    "cargo test --locked -p harness-binary --test scenarios",
+  );
+  assertStringIncludes(
+    kit,
+    "cargo build --locked -p commonfabric-core-cf --bin cf",
+  );
+  assertStringIncludes(kit, "--test fabric -- --include-ignored");
+
+  const push = core.on.push as { paths: string[] };
+  const changes = browser.find((step) => step.id === "changes")!.run!;
+  for (
+    const directory of [
+      "patterns",
+      "runtime/core",
+      "runtime/client",
+      "runtime/shell",
+      "runtime/lib-shell",
+      "runtime/ui",
+      "runtime/fuse",
+      "runtime/state-inspector",
+      "runtime/integration",
+      "runtime/navigation",
+    ]
+  ) {
+    assert(push.paths.includes(`${directory}/**`));
+    assert(commandWords(changes).includes(directory), directory);
+  }
+});
+
+test("compiled row releases pin both binaries while Watershed consumes Linux", async () => {
+  const release = await parsedWorkflow("compiled-row-publish.yml");
+  const { build, publish, "build-macos-arm64": mac } = release.jobs;
+  assertEquals((release.on.push as { branches: string[] }).branches, [
+    "compiled-row/v2",
+    "main",
+  ]);
+  assertEquals(build["runs-on"], "ubuntu-24.04");
+  assertEquals(release.jobs.test.needs, "build");
+  assertEquals(release.jobs.test["continue-on-error"], undefined);
+  assertEquals(publish.needs, ["build", "test"]);
+  assertEquals(mac.needs, undefined);
+  assertEquals(
+    mac["continue-on-error"],
+    "${{ github.ref == 'refs/heads/compiled-row/v2' }}",
+  );
+  assertEquals(mac["runs-on"], "macos-latest");
+  assertEquals(mac.env?.MACOSX_DEPLOYMENT_TARGET, "14.0");
+  assert(mac.steps!.some((step) => step.run?.includes("aarch64-apple-darwin")));
+  for (const job of [build, mac, publish]) {
+    assertEquals(
+      job.if,
+      "github.ref == 'refs/heads/compiled-row/v2' || github.ref == 'refs/heads/main'",
+    );
+  }
+  for (
+    const [job, artifact] of [[build, "cf"], [mac, "cf-macos-arm64"]] as const
+  ) {
+    const upload = job.steps!.find((step) =>
+      step.uses?.startsWith("actions/upload-artifact@")
+    );
+    assertEquals(upload?.with?.name, artifact);
+    const commands = job.steps!.map((step) => step.run).join("\n");
+    for (
+      const command of [
+        "deno task row-assets",
+        "cargo build --locked --release -p commonfabric-core-cf --features embed-assets",
+        "SOURCE_COMMIT",
+        "shasum -a 256 cf",
+        "SHA256SUMS",
+      ]
+    ) assertStringIncludes(commands, command);
+  }
+  assertEquals(publish.steps![0].with?.name, "cf");
+  assert(
+    publish.steps!.some((step) =>
+      step.uses?.startsWith("actions/attest-build-provenance@") &&
+      step.with?.["subject-path"] === "publication/cf"
+    ),
+  );
+  for (const job of [publish, mac]) {
+    const summary = job.steps!.find((step) =>
+      step.run?.includes("GITHUB_STEP_SUMMARY")
+    )!;
+    assertStringIncludes(summary.run!, "ref: $ENV.GITHUB_REF");
+    assertStringIncludes(summary.run!, "binary_sha256");
+  }
+});
+
+test("the release workload uploads JSON Lines separately from the dashboard report", async () => {
+  const { jobs } = await parsedWorkflow("benchmarks.yml");
+  const row = jobs["compiled-row"].steps!;
+  const measurement = row.find((step) => step.run?.includes("topics-figures"))!;
+  assertEquals(measurement["working-directory"], "runtime/core");
+  assertStringIncludes(measurement.run!, "cargo test --release --locked");
+  assertStringIncludes(
+    measurement.run!,
+    '--test topics-figures -- --measure > "$RUNNER_TEMP/topics-figures.jsonl"',
+  );
+  const upload = row.find((step) =>
+    step.uses?.startsWith("actions/upload-artifact@")
+  )!;
+  assertEquals(upload.with?.path, "${{ runner.temp }}/topics-figures.jsonl");
+  assertEquals(upload.with?.name, "compiled-row-bench-results");
+  const deno = jobs.benchmarks.steps!.find((step) =>
+    step.run?.includes("deno bench")
+  )!;
+  assert(
+    !/runtime\/(runner|piece|memory)\/|base\/data-model\//.test(deno.run!),
+  );
 });
 
 test("the FUSE on Linux workflow runs its tests and records none of them", async () => {
@@ -2560,7 +2637,6 @@ test("the run in tomorrow's order runs the CI suites and ships nothing", async (
   );
   assertEquals(shipping.sort(), [
     "attest-binaries",
-    "deploy-shell-staging",
   ]);
   for (const id of shipping) {
     assertEquals(

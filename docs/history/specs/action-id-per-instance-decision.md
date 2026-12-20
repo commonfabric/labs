@@ -9,7 +9,7 @@ reason: "Decision record; the per-instance action-id choice shipped."
 
 **Status:** implemented in this PR (content-addressed action identity), pending
 author confirmation of the durable-key granularity. Companion to
-[`content-addressed-action-identity.md`](../../specs/content-addressed-action-identity.md).
+[`content-addressed-action-identity.md`](content-addressed-action-identity.md).
 
 ## Issue
 

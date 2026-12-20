@@ -1,0 +1,13 @@
+{
+  "follow": "req_3",
+  "event": {
+    "id": "evt_0019",
+    "session": "ses_7f3a",
+    "position": 19,
+    "time": 1797238819000,
+    "turn": "turn_1",
+    "run": "run_1",
+    "kind": "tool-call-outcome",
+    "withheld": true
+  }
+}

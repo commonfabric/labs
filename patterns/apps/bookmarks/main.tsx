@@ -1,140 +1,108 @@
-/**
- * Bookmarks - A pattern for collecting and browsing URLs/bookmarks.
- *
- * Displays saved links in a searchable grid with rich previews using
- * cf-link-preview. Users can add URLs, search across titles/descriptions/URLs,
- * and remove bookmarks.
- *
- * Keywords: bookmarks, links, collection, urls, grid, preview, search
- */
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Collects shared links and filters their preview cards for each session. */
+
 import {
-  action,
-  computed,
-  Default,
+  type Default,
   handler,
-  NAME,
   pattern,
+  type PatternState,
+  type PerSession,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
-// ===== Types =====
-interface Bookmark {
+/** Saved link with optional search metadata. */
+export interface Bookmark {
   url: string;
-  title: string | Default<"">;
-  description: string | Default<"">;
+  title?: string;
+  description?: string;
 }
 
-interface BookmarksInput {
-  bookmarks?: Writable<Bookmark[] | Default<[]>>;
-}
+/** Search text stays local to the viewer's current session. */
+export type BookmarksInput = {
+  bookmarks: Default<Bookmark[], []>;
+  search: PerSession<Default<string, "">>;
+};
 
-export interface BookmarksOutput {
-  [NAME]: string;
-  [UI]: VNode;
-  bookmarks: Bookmark[];
-  count: number;
-}
+const add = handler<{ message: string }, BookmarksInput>(({ message }, s) => {
+  const url = message.trim();
+  if (url !== "") s.bookmarks.push({ url, title: "", description: "" });
+});
 
-/** Whether a bookmark's URL, title, or description contains `query`. */
-function matchesQuery(bookmark: Bookmark, query: string): boolean {
-  const needle = query.toLowerCase();
-  return [bookmark.url, bookmark.title, bookmark.description].some((field) =>
-    (field ?? "").toLowerCase().includes(needle)
-  );
-}
+const save = handler<
+  { url: string; title: string; description: string },
+  BookmarksInput
+>((e, s) => {
+  const url = e.url.trim();
+  if (url !== "") {
+    s.bookmarks.push({ url, title: e.title, description: e.description });
+  }
+});
 
-// Removes the bookmark itself, by its cell, as an element-level operation: a
-// search hiding others cannot redirect it, and it merges with another user's
-// concurrent edits to the list instead of rewriting it.
-const removeBookmark = handler<
-  unknown,
-  { bookmarks: Writable<Bookmark[]>; bookmark: Writable<Bookmark> }
->((_event, { bookmarks, bookmark }) => bookmarks.removeByValue(bookmark));
+const search = handler<{ value: string }, BookmarksInput>(({ value }, s) => {
+  s.search = value;
+});
 
-// ===== The Pattern =====
-export const Bookmarks = pattern<BookmarksInput, BookmarksOutput>(
-  ({ bookmarks }) => {
-    const searchQuery = new Writable("");
-
-    const count = computed(() => (bookmarks.get() ?? []).length);
-
-    const addBookmark = action(({ url }: { url: string }) => {
-      const trimmed = url.trim();
-      if (!trimmed) return;
-      bookmarks.push({ url: trimmed, title: "", description: "" });
-    });
-
-    return {
-      [NAME]: computed(() => `🔖 Bookmarks (${count})`),
-      [UI]: (
-        <cf-vstack gap="4">
-          {/* Add URL input */}
-          <cf-message-input
-            placeholder="Add a URL..."
-            buttonText="Add"
-            oncf-send={(e: { detail?: { message?: string } }) => {
-              const url = e.detail?.message;
-              if (url) addBookmark.send({ url });
-            }}
-          />
-
-          {/* Search */}
-          <cf-input
-            $value={searchQuery}
-            placeholder="Search bookmarks..."
-            style={{ fontSize: "14px" }}
-          />
-
-          {/* Grid of link previews */}
-          <cf-grid columns="3" gap="4">
-            {bookmarks.map((bookmark) =>
-              computed(() => matchesQuery(bookmark, searchQuery.get()))
-                ? (
-                  <cf-vstack
-                    gap="1"
-                    style={{
-                      position: "relative",
-                      borderRadius: "8px",
-                      overflow: "hidden",
-                    }}
-                  >
-                    <cf-link-preview url={bookmark.url} />
-                    <button
-                      type="button"
-                      onClick={removeBookmark({ bookmarks, bookmark })}
-                      style={{
-                        position: "absolute",
-                        top: "4px",
-                        right: "4px",
-                        background: "rgba(0,0,0,0.5)",
-                        color: "white",
-                        border: "none",
-                        borderRadius: "50%",
-                        width: "24px",
-                        height: "24px",
-                        cursor: "pointer",
-                        fontSize: "12px",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                      title="Remove bookmark"
-                    >
-                      ✕
-                    </button>
-                  </cf-vstack>
-                )
-                : null
-            )}
-          </cf-grid>
-        </cf-vstack>
-      ),
-      bookmarks,
-      count,
-    };
+const remove = handler<{ bookmark: Bookmark }, BookmarksInput>(
+  ({ bookmark }, s) => {
+    if (s.bookmarks.includes(bookmark)) s.bookmarks.remove(bookmark);
   },
 );
+
+/** Removes the selected row by identity even when other cards are hidden. */
+export const Bookmarks = pattern((s: PatternState<BookmarksInput>) => {
+  const submit = add(s);
+  const discard = remove(s);
+  const needle = s.search.toLowerCase();
+  return {
+    name: `🔖 Bookmarks (${s.bookmarks.length})`,
+    count: s.bookmarks.length,
+    bookmarks: s.bookmarks.map((b) => ({
+      url: b.url,
+      title: b.title ?? "",
+      description: b.description ?? "",
+    })),
+    save: save(s),
+    [UI]: (
+      <section style="display:grid;gap:1rem">
+        <cf-message-input
+          placeholder="Add a URL..."
+          aria-label="Add a URL..."
+          buttonText="Add"
+          oncf-send={(event: { detail: { message: string } }) =>
+            submit(event.detail)}
+        />
+        <cf-input
+          aria-label="Search bookmarks..."
+          placeholder="Search bookmarks..."
+          value={s.search}
+          oncf-input={search(s)}
+          style="font-size:14px"
+        />
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1rem">
+          {s.bookmarks.filter((b) =>
+            b.url.toLowerCase().includes(needle) ||
+            (b.title ?? "").toLowerCase().includes(needle) ||
+            (b.description ?? "").toLowerCase().includes(needle)
+          ).map((b) => (
+            <div style="position:relative;border-radius:8px;overflow:hidden">
+              <cf-link-preview url={b.url} />
+              <button
+                type="button"
+                title="Remove bookmark"
+                aria-label={`Remove ${b.url}`}
+                onClick={() => discard({ bookmark: b })}
+                style="position:absolute;top:4px;right:4px;background-color:rgba(0,0,0,0.5);color:white;border:none;border-radius:50%;width:24px;height:24px;cursor:pointer;font-size:12px"
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+    ),
+  };
+});
 
 export default Bookmarks;

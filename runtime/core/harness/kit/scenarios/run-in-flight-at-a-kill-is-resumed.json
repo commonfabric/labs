@@ -1,0 +1,111 @@
+{
+  "title": "A run whose process is killed during a model request is resumed after a restart, sends the request again, and completes",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-47",
+      "RUN-25"
+    ],
+    "does": "Marks a turn that was running when the process ended as failed, and resumes nothing."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-47",
+      "RUN-25",
+      "HTEST-15"
+    ],
+    "tests": [
+      "T-AGENT-12",
+      "T-HTEST-8"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {
+                  "n": 1
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        },
+        "hold": true
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Call once."
+          }
+        ]
+      }
+    },
+    {
+      "restart": {
+        "step": 2
+      }
+    },
+    {
+      "release": {
+        "step": 2
+      }
+    },
+    {
+      "await_run_end": {}
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "no_such_tool"
+            }
+          },
+          {
+            "output": {
+              "tool": "no_such_tool"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Done."
+        }
+      }
+    }
+  ]
+}

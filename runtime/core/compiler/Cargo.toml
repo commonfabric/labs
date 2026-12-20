@@ -1,0 +1,40 @@
+[package]
+name = "commonfabric-core-compiler"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "commonfabric-compiler"
+path = "src/main.rs"
+
+# Rust 1.93 is pinned by runtime/core. With Rust 1.97 or later select
+# --no-default-features --features oxc-0-158.
+[features]
+default = ["oxc-0-133"]
+oxc-0-133 = ["dep:compat_oxc_allocator", "dep:compat_oxc_ast", "dep:compat_oxc_parser", "dep:compat_oxc_semantic", "dep:compat_oxc_span", "dep:compat_oxc_syntax"]
+oxc-0-158 = ["dep:oxc_allocator", "dep:oxc_ast", "dep:oxc_parser", "dep:oxc_semantic", "dep:oxc_span", "dep:oxc_syntax"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonfabric-core-ir = { path = "../ir" }
+commonfabric-core-kernel = { path = "../kernel" }
+commonfabric-core-oplib = { path = "../oplib" }
+commonfabric-core-verify = { path = "../verify" }
+oxc_allocator = { version = "=0.158.0", optional = true }
+oxc_ast = { version = "=0.158.0", optional = true }
+oxc_parser = { version = "=0.158.0", optional = true }
+oxc_semantic = { version = "=0.158.0", optional = true }
+oxc_span = { version = "=0.158.0", optional = true }
+oxc_syntax = { version = "=0.158.0", optional = true }
+rmp-serde = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+libc = "0.2"
+
+compat_oxc_allocator = { package = "oxc_allocator", version = "=0.133.0", optional = true }
+compat_oxc_ast = { package = "oxc_ast", version = "=0.133.0", optional = true }
+compat_oxc_parser = { package = "oxc_parser", version = "=0.133.0", optional = true }
+compat_oxc_semantic = { package = "oxc_semantic", version = "=0.133.0", optional = true }
+compat_oxc_span = { package = "oxc_span", version = "=0.133.0", optional = true }
+compat_oxc_syntax = { package = "oxc_syntax", version = "=0.133.0", optional = true }

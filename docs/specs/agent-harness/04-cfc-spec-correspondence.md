@@ -10,7 +10,7 @@ derivation itself: which CFC section each `AH-CFC` clause rests on, which
 clauses go beyond the authority, which if any are narrower than it, and which CFC
 obligations no `AH-CFC` clause carries.
 
-It exists because the audit in `runtime/cf-harness/audit` cites `AH-CFC`
+It exists because the audit in `runtime/core/harness/audit` cites `AH-CFC`
 clauses as its authority. A reader following that citation should be able to
 reach the specification that actually governs, and should be able to tell when
 a finding rests on a CFC requirement and when it rests on a labs decision.
@@ -141,6 +141,31 @@ The two are not interchangeable: a child handed a read tool and a handle to a
 cell above the parent's intended scope satisfies `AH-CFC-12` on its own.
 `AH-CFC-13` closes the return direction, so the three together cover what a
 child receives, what it may observe, and what it may hand back.
+
+### Prompt declarations and browsing evidence
+
+The host supplies a prompt declaration under §14.2.2. An empty declaration
+means public. An absent one leaves a write incomplete. The loop includes the
+declaration in prompt admission and joins it with all observations and held
+inputs at a declared sink. Retries, messages and follow-ups cannot change
+that declaration ([specs#132](https://github.com/commonfabric/specs/pull/132)).
+Every delegated goal carries the parent's known confidentiality and any
+assumption mark, including goals sent to a checker or reader.
+
+Under §13.13.19.13 (BD34), the browser provider selects only from a view the
+loop admitted in the same run. A local selection sends no bytes to the site.
+The model receives a reference with the conversation's confidentiality.
+The private record binds the whole passage to its read by a `BrowserObserved`
+atom only if the session was unwritten then. Its digest covers the collapsed
+UTF-8 text. The separate address requires the site's bare `url-address`
+clause (BD24). Replay checks the record and resolves citations within their
+run and its children. Signature verification establishes the exporter, and
+the browser host remains trusted for the page, TLS and interventions.
+
+BD35 permits a later job of the same person to read the text and its atom
+only under its ceiling and observation policy. A display's access to the
+address confers no such access on that job. The Rust harness provides the
+private export projection and grants no cross-job model access.
 
 ## Where the derivation goes beyond
 

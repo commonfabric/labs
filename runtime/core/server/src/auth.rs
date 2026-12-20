@@ -1,0 +1,322 @@
+//! Deployment signing key, challenge budget, and the exact browser origins a
+//! deployment admits besides its own.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{Ipv4Addr, Ipv6Addr},
+    time::{Duration, Instant},
+};
+
+use crate::lifecycle::{Deployment, SessionConfig, Sessions};
+use axum::http::uri::Authority;
+use commonfabric_core_identity::{MlDsa65Did, SigningKey};
+use tokio::sync::Semaphore;
+
+/// WebSocket subprotocol for the binary handshake and all later frames.
+pub use commonfabric_core_protocol::lifecycle::PROTOCOL;
+
+/// One signed deployment. The session proves identity and each space
+/// resolves access independently through its current member relation.
+pub struct Auth {
+    pub(crate) dev_origins: BTreeMap<String, Authority>,
+    /// Pages on these origins reach the server directly from another origin.
+    pub(crate) host_origins: BTreeSet<String>,
+    pub(crate) deployment: Deployment,
+    pub(crate) dev_reload: bool,
+    pending: Semaphore,
+    lifetime: Duration,
+}
+
+impl Auth {
+    pub fn new(key: SigningKey, config: SessionConfig) -> crate::HostResult<Self> {
+        Ok(Self {
+            dev_origins: BTreeMap::new(),
+            host_origins: BTreeSet::new(),
+            deployment: Deployment::new(key, config)?,
+            dev_reload: false,
+            pending: Semaphore::new(1024),
+            lifetime: Duration::from_secs(30),
+        })
+    }
+
+    /// Advertises the signed identities of the deployment's published system patterns.
+    pub fn with_system_patterns(mut self) -> Self {
+        self.deployment.system_patterns = true;
+        self
+    }
+
+    pub fn with_challenge_limits(mut self, lifetime: Duration, slots: usize) -> Self {
+        self.lifetime = lifetime;
+        self.pending = Semaphore::new(slots);
+        self
+    }
+
+    pub fn identity(&self) -> &str {
+        self.deployment.key.did().as_str()
+    }
+
+    pub fn sessions(&self) -> Sessions {
+        self.deployment.sessions.clone()
+    }
+
+    /// Loads a private deployment seed before binding a listener.
+    pub(crate) fn from_file(
+        file: &std::path::Path,
+        static_dir: &std::path::Path,
+        config: SessionConfig,
+    ) -> crate::HostResult<Self> {
+        let path = std::fs::canonicalize(file)?;
+        if path.starts_with(static_dir) {
+            return Err("Deployment seed must be outside the static asset tree".into());
+        }
+        let seed: [u8; 32] = std::fs::read(path)?
+            .try_into()
+            .map_err(|_| "Expected a 32-byte deployment seed")?;
+        Self::new(SigningKey::from_seed(&seed), config)
+    }
+
+    /// Adds exact browser origins for loopback-proxied development sessions.
+    pub fn with_dev_origins(mut self, origins: Vec<String>) -> crate::HostResult<Self> {
+        for (index, origin) in origins.into_iter().enumerate() {
+            let authority = dev_authority(&origin).ok_or_else(|| {
+                format!(
+                    "Invalid development origin #{} in dev_origins or --dev-origin. \
+                     Expected http://host or https://host with an optional port and \
+                     no wildcard, credentials, path, query or fragment",
+                    index + 1
+                )
+            })?;
+            if self.host_origins.contains(&origin) {
+                return Err(
+                    format!("Development origin #{} is also a host origin", index + 1).into(),
+                );
+            }
+            self.dev_origins.insert(origin, authority);
+        }
+        Ok(self)
+    }
+
+    /// Adds the exact origins of pages that serve their own document and open
+    /// sessions with this server from there, on a listener of any address.
+    /// An origin is compared as a browser sends it, so an entry a browser
+    /// never sends, such as one in uppercase or with the scheme's default
+    /// port, is refused here rather than matching nothing.
+    pub fn with_host_origins(mut self, origins: Vec<String>) -> crate::HostResult<Self> {
+        for (index, origin) in origins.into_iter().enumerate() {
+            let number = index + 1;
+            if !dev_authority(&origin).is_some_and(|a| as_browsers_send(&origin, &a)) {
+                return Err(format!(
+                    "Invalid host origin #{number} in host_origins. Expected http://host \
+                     or https://host as a browser sends it: in lowercase, with a port only \
+                     when it is not the scheme's default, and with no wildcard, \
+                     credentials, path, query or fragment"
+                )
+                .into());
+            }
+            if self.dev_origins.contains_key(&origin) {
+                return Err(format!(
+                    "Host origin #{number} is also a development origin. A development \
+                     origin is a proxy for this server, and a host origin is another \
+                     server's page, so one origin cannot be both"
+                )
+                .into());
+            }
+            self.host_origins.insert(origin);
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn challenge(&self) -> Option<PendingChallenge<'_>> {
+        let permit = self.pending.try_acquire().ok()?;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).ok()?;
+        Some(PendingChallenge {
+            nonce,
+            expires: Instant::now().checked_add(self.lifetime)?,
+            _permit: permit,
+        })
+    }
+}
+
+/// Parses the authority alone so a trailing slash cannot become an implicit path.
+fn dev_authority(origin: &str) -> Option<Authority> {
+    let raw = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?;
+    if raw.contains(['@', '*']) {
+        return None;
+    }
+    let authority = raw.parse::<Authority>().ok()?;
+    let host = authority.host();
+    let suffix = raw.strip_prefix(host)?;
+    if !suffix.is_empty() {
+        let port = suffix.strip_prefix(':')?;
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        port.parse::<u16>().ok()?;
+    }
+    if let Some(ip) = host.strip_prefix('[') {
+        ip.strip_suffix(']')?.parse::<Ipv6Addr>().ok()?;
+    } else {
+        let name = host.strip_suffix('.').unwrap_or(host);
+        if name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            name.parse::<Ipv4Addr>().ok()?;
+        } else if name.len() > 253
+            || !name.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+    }
+    Some(authority)
+}
+
+/// Whether a page can have this origin, written as the URL standard
+/// serializes it: a lowercase scheme and host, a port in decimal without
+/// leading zeros that is neither zero nor the scheme's default, an IPv6
+/// address in the standard's hexadecimal form, and a name that ends in a
+/// number only as a dotted IPv4 address.
+fn as_browsers_send(origin: &str, authority: &Authority) -> bool {
+    let default = if origin.starts_with("https://") {
+        443
+    } else {
+        80
+    };
+    let host = authority.host();
+    let canonical = if let Some(ip) = host.strip_prefix('[') {
+        ip.strip_suffix(']')
+            .and_then(|ip| ip.parse::<Ipv6Addr>().ok())
+            .is_some_and(|a| format!("[{}]", ipv6_text(a)) == host)
+    } else {
+        let name = host.strip_suffix('.').unwrap_or(host);
+        let last = name.rsplit('.').next().unwrap_or(name);
+        let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
+        let numeric = last.bytes().all(|b| b.is_ascii_digit())
+            || hex.is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+        !numeric
+            || host
+                .parse::<Ipv4Addr>()
+                .is_ok_and(|a| a.to_string() == host)
+    };
+    canonical
+        && !origin.bytes().any(|b| b.is_ascii_uppercase())
+        && authority.port().is_none_or(|p| {
+            ![0, default].contains(&p.as_u16()) && p.as_str() == p.as_u16().to_string()
+        })
+}
+
+/// Writes an IPv6 address as the URL standard serializes one: lowercase hex
+/// pieces, the first longest run of two or more zero pieces as `::`, and no
+/// embedded IPv4 form.
+fn ipv6_text(address: Ipv6Addr) -> String {
+    let pieces = address.segments();
+    let (mut compress, mut longest, mut index) = (None, 1, 0);
+    while index < pieces.len() {
+        let start = index;
+        while index < pieces.len() && pieces[index] == 0 {
+            index += 1;
+        }
+        if index - start > longest {
+            (compress, longest) = (Some(start), index - start);
+        }
+        index = index.max(start + 1);
+    }
+    let mut text = String::new();
+    let mut index = 0;
+    while index < pieces.len() {
+        if compress == Some(index) {
+            text.push_str(if index == 0 { "::" } else { ":" });
+            index += longest;
+            continue;
+        }
+        text.push_str(&format!("{:x}", pieces[index]));
+        if index + 1 < pieces.len() {
+            text.push(':');
+        }
+        index += 1;
+    }
+    text
+}
+
+/// One pending authentication attempt and its bounded handshake slot.
+pub(crate) struct PendingChallenge<'a> {
+    pub nonce: [u8; 16],
+    pub expires: Instant,
+    _permit: tokio::sync::SemaphorePermit<'a>,
+}
+
+/// Formats the compact identifier retained in a principal row.
+pub fn did(digest: &[u8; 32]) -> String {
+    MlDsa65Did::from_digest(*digest).to_string()
+}
+
+/// Parses the canonical identifier of a signing key or server.
+pub fn parse_did(value: &str) -> Option<MlDsa65Did> {
+    value.parse().ok()
+}
+
+/// Accepts a canonical space DID or the storage configuration's hex digest.
+pub fn space_digest(value: &str) -> Option<[u8; 32]> {
+    parse_did(value)
+        .map(|id| id.digest())
+        .or_else(|| decode_hex(value))
+}
+
+/// Independent entropy for an ephemeral space or an identity seed.
+pub struct KeySeed([u8; 32]);
+
+impl KeySeed {
+    /// Consumes the seed for use as the space's local HMAC secret.
+    pub fn to_bytes(self) -> [u8; 32] {
+        self.0
+    }
+
+    /// Derives the public identifier of an ephemeral signer.
+    pub fn verifying_key(&self) -> MlDsa65Did {
+        SigningKey::from_seed(&self.0).did().clone()
+    }
+}
+
+/// Obtains a fresh seed from the operating system.
+pub fn random_key() -> Result<KeySeed, getrandom::Error> {
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed)?;
+    Ok(KeySeed(seed))
+}
+
+/// Encodes a storage digest or a challenge field as lowercase hex.
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
+        write!(&mut result, "{byte:02x}").expect("format into string");
+    }
+    result
+}
+
+pub(crate) fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 2 * N {
+        return None;
+    }
+    let mut output = [0; N];
+    for (pair, byte) in bytes.chunks_exact(2).zip(&mut output) {
+        *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(output)
+}
+
+fn digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}

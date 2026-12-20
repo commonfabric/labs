@@ -1,0 +1,310 @@
+{
+  "title": "Eight independent terminals retain their own working directories and a ninth is refused",
+  "tier": 2,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "TOOL-21"
+    ],
+    "does": "Takes a session argument and carries a working directory between shell calls."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "TOOL-21",
+      "TOOL-22",
+      "TOOL-25"
+    ],
+    "tests": [
+      "T-TOOL-15"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "enforcement": "observe",
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "bash"
+          ]
+        }
+      ]
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "cd /tmp",
+                  "terminal": "one"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd",
+                  "terminal": "one"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd",
+                  "terminal": "2"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd",
+                  "terminal": "3"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd",
+                  "terminal": "4"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd",
+                  "terminal": "5"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd",
+                  "terminal": "6"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd",
+                  "terminal": "7"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd",
+                  "terminal": "8"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd",
+                  "terminal": "9"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Run the sandbox checks.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 11
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "bash",
+              "contains": [
+                "/tmp"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 4,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "bash",
+              "contains": [
+                "/workspace"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "count": [
+          {
+            "of": {
+              "kind": "tool-call-outcome",
+              "where": [
+                {
+                  "pointer": "/body/record/tool",
+                  "equals": "bash"
+                },
+                {
+                  "pointer": "/body/record/outcome/disposition/state",
+                  "equals": "ok"
+                }
+              ]
+            },
+            "is": 9
+          },
+          {
+            "of": {
+              "kind": "tool-call-outcome",
+              "where": [
+                {
+                  "pointer": "/body/record/tool",
+                  "equals": "bash"
+                },
+                {
+                  "pointer": "/body/record/outcome/disposition/state",
+                  "equals": "refused"
+                }
+              ]
+            },
+            "is": 1
+          }
+        ]
+      }
+    },
+    {
+      "processes": {
+        "left": 0
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

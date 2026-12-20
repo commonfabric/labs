@@ -1,0 +1,191 @@
+{
+  "title": "The context a later turn starts with holds a call that had no outcome when its run was cancelled, closed by an outcome",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-49"
+    ],
+    "does": "Leaves out of the next turn's context a call whose result had not arrived when its turn was canceled."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-49"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "default"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child"
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Look up the word.",
+                  "profile": "default"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Too late."
+          }
+        },
+        "hold": true
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Second turn."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Delegate the lookup.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "await_request": {
+        "count": 2
+      }
+    },
+    {
+      "cancel": {}
+    },
+    {
+      "await_close": {
+        "step": 2
+      }
+    },
+    {
+      "await_run_end": {}
+    },
+    {
+      "release": {
+        "step": 2
+      }
+    },
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Go on."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Delegate the lookup."
+              ]
+            }
+          },
+          {
+            "call": {
+              "tool": "delegate"
+            }
+          },
+          {
+            "output": {
+              "tool": "delegate"
+            }
+          },
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Go on."
+              ]
+            }
+          }
+        ],
+        "lacks_text": [
+          "Too late."
+        ]
+      }
+    },
+    {
+      "events": {
+        "lacks": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "delegate"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "number": 2,
+        "state": "completed",
+        "message": {
+          "equals": "Second turn."
+        }
+      }
+    }
+  ]
+}

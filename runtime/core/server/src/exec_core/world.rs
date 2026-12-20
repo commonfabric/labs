@@ -1,0 +1,2086 @@
+//! Materialized execution state local to the single writer thread.
+
+use super::*;
+use commonfabric_core_exec::{RowKey, World};
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXPIRED_PER_BATCH: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DECODER_THREADS: Arc<DecoderThreads> = Default::default();
+    static READER_THREADS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
+#[cfg(test)]
+type DecoderThreads = std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>;
+
+#[cfg(test)]
+fn observe_decoder(
+    ids: &DecoderThreads,
+    loader: std::thread::ThreadId,
+    batch: &binding::ScanBatch<'_>,
+) {
+    let current = std::thread::current().id();
+    if current != loader && matches!(batch, binding::ScanBatch::Rows(_)) {
+        ids.lock().unwrap().insert(current);
+    }
+}
+
+// A dormant reader can outlive any number of inserts and deletes.
+const MAX_DIRTY_ROWS: usize = 1024;
+// All viewers share one allowance, including active subscriptions.
+const MAX_CACHED_PROJECTION_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_PROJECTION_ROWS: usize = 24_576;
+const MAX_CACHED_PROJECTIONS: usize = 8;
+
+type Viewer = (LineageId, [u8; 32], [u8; 32]);
+
+#[derive(Default)]
+pub struct Worlds {
+    pub(super) windows: std::collections::VecDeque<super::window::Page>,
+    pub(super) uploads: BTreeMap<u64, (commonfabric_core_exec::Datum, LabelDictionary)>,
+    pub(super) batch: collaborative::Batch,
+    pub(super) active: BTreeMap<(SessionId, u32), Viewer>,
+    entries: BTreeMap<Viewer, Box<Projection>>,
+    clock: u64,
+    touched: BTreeSet<StoredKey>,
+}
+
+#[derive(Default)]
+pub(super) struct Projection {
+    pub instance: [u8; 32],
+    session: Option<SessionId>,
+    last_use: u64,
+    retained_bytes: usize,
+    pub history: collaborative::History,
+    pub world: World,
+    pub dictionary: LabelDictionary,
+    pub classes: BTreeMap<u32, TimedLabel>,
+    loaded: BTreeSet<RelationId>,
+    references: BTreeMap<[u8; 32], RelationId>,
+    // A session edit can retain its whole class set even when other
+    // collections carry unrelated private labels.
+    local_classes: BTreeMap<[u8; 32], BTreeSet<u32>>,
+    dirty: BTreeSet<StoredKey>,
+    expiry: Option<i64>,
+    pub expired: BTreeSet<RelationId>,
+    pub head: (u64, u64),
+    position: Option<commonfabric_core_kernel::MemoPosition>,
+    pub(super) plan: Option<PlanHash>,
+    inputs: BrowserPolicy,
+    grants: (usize, usize),
+    time: u64,
+}
+
+pub(super) fn load(store: &Store) -> HostResult<MemoryImage> {
+    Ok(MemoryImage::new(store.read(|s| s.image_positions())?))
+}
+
+/// Promotes only relations required by the verified read or write set.
+pub(super) fn promote(
+    dependencies: &engine::Dependencies,
+    image: &mut MemoryImage,
+    store: &Store,
+    plan: &ExecutablePlan,
+    relations: BTreeSet<RelationId>,
+) -> HostResult<()> {
+    promote_with(dependencies, image, store, plan, relations, None, None).map(|_| ())
+}
+
+pub(super) fn promote_counted(
+    dependencies: &engine::Dependencies,
+    image: &mut MemoryImage,
+    store: &Store,
+    plan: &ExecutablePlan,
+    relations: BTreeSet<RelationId>,
+) -> HostResult<binding::Work> {
+    let mut work = binding::Work::default();
+    promote_with(
+        dependencies,
+        image,
+        store,
+        plan,
+        relations,
+        None,
+        Some(&mut work),
+    )?;
+    Ok(work)
+}
+
+pub(super) type Output = (
+    views::Image,
+    BTreeMap<Id, PlanHash>,
+    Option<Vec<views::Mount>>,
+);
+
+pub(super) struct Hydration<'a, 'plan> {
+    pub worlds: &'a mut Worlds,
+    pub query: &'a projection::Read<'a>,
+    pub verified: &'a commonfabric_core_exec::VerifiedPlan<'plan>,
+    pub demand: &'a mut Demand,
+}
+
+pub(super) fn promote_with(
+    dependencies: &engine::Dependencies,
+    image: &mut MemoryImage,
+    store: &Store,
+    plan: &ExecutablePlan,
+    mut relations: BTreeSet<RelationId>,
+    hydration: Option<Hydration<'_, '_>>,
+    mut record: Option<&mut binding::Work>,
+) -> HostResult<Option<Output>> {
+    demand::include_targets(plan, &mut relations);
+    relations.retain(|&r| image.sequenced().relation(key(plan, r)).is_none());
+    if relations.is_empty() {
+        return Ok(None);
+    }
+    let arena = image.accounting();
+
+    let mut account = |work| {
+        if let Some(target) = record.as_deref_mut() {
+            *target += work;
+        } else {
+            store.add_work(work);
+        }
+    };
+    let parallel = if relations.len() > 1 {
+        let (parallel, work) = store.read_counted(|s| {
+            for &r in &relations {
+                if !s.multiple_ranges(key(plan, r))? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        account(work);
+        parallel
+    } else {
+        false
+    };
+    let width = if parallel {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    } else {
+        1
+    };
+    let pending = relations.into_iter().collect::<Vec<_>>();
+    let mut hydration =
+        hydration.filter(|h| h.worlds.touched.is_empty() && (width == 1 || pending.len() <= width));
+    let principal = hydration.as_ref().map(|h| h.query.actor.principal);
+    let batch_size = if width == 1 && hydration.is_some() {
+        pending.len()
+    } else {
+        width
+    };
+    for batch in pending.chunks(batch_size) {
+        let mut scan = hydration
+            .as_ref()
+            .map(|h| h.begin(plan, image.sequenced(), batch.len()))
+            .transpose()?;
+        let loaded = if width == 1 || batch.len() == 1 {
+            let mut relations = Vec::with_capacity(batch.len());
+            for &r in batch {
+                let relation = key(plan, r);
+                let mut columns = checked(client::storage_columns(plan, r))?;
+                columns.indexes = store.image_indexes(relation)?;
+                let refs = std::sync::Mutex::new(Vec::new());
+                #[cfg(test)]
+                let loader = std::thread::current().id();
+                #[cfg(test)]
+                let decoders = DECODER_THREADS.with(Arc::clone);
+                let mut accepted = Ok(());
+                let (loaded, work) = store.read_counted(|s| {
+                    s.load_inline(&arena, relation, &columns, |batch| {
+                        #[cfg(test)]
+                        observe_decoder(&decoders, loader, &batch);
+                        collect_targets(&refs, &batch);
+                        #[cfg(test)]
+                        if matches!(batch, binding::ScanBatch::Rows(_)) {
+                            EXPIRED_PER_BATCH.with_borrow_mut(|counts| counts.push(0));
+                        }
+                        if let Some(scan) = &mut scan
+                            && accepted.is_ok()
+                        {
+                            let p = scan.query.actor.principal;
+                            accepted =
+                                scan.accept(Batch::visible(r, plan.relations[&r].scope, p, batch));
+                        }
+                    })
+                })?;
+                accepted?;
+                relations.push((
+                    relation,
+                    loaded,
+                    refs.into_inner().expect("load handles"),
+                    work,
+                ));
+            }
+            relations
+        } else {
+            std::thread::scope(|scope| -> HostResult<_> {
+                let mut tasks = Vec::new();
+                // Bound the backlog when the writer decodes visible values
+                // more slowly than the snapshot readers produce them.
+                let (tx, rx) = std::sync::mpsc::sync_channel(width);
+                for &r in batch {
+                    let relation = key(plan, r);
+                    let mut columns = checked(client::storage_columns(plan, r))?;
+                    columns.indexes = store.image_indexes(relation)?;
+                    let mut reader = store.relation_reader()?;
+                    let tx = tx.clone();
+                    let arena = &arena;
+                    let visibility = plan.relations[&r].scope;
+                    #[cfg(test)]
+                    READER_THREADS.set(READER_THREADS.get() + 1);
+                    #[cfg(test)]
+                    let decoders = DECODER_THREADS.with(Arc::clone);
+                    tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let refs = std::sync::Mutex::new(Vec::new());
+                        #[cfg(test)]
+                        let loader = std::thread::current().id();
+                        let loaded = reader.load_relation(arena, relation, &columns, |batch| {
+                            #[cfg(test)]
+                            observe_decoder(&decoders, loader, &batch);
+                            collect_targets(&refs, &batch);
+                            if let Some(p) = principal {
+                                let message = Batch::visible(r, visibility, p, batch);
+                                let _ = tx.send(message);
+                            }
+                        })?;
+                        Ok::<_, binding::Error>((
+                            relation,
+                            loaded,
+                            refs.into_inner().expect("load handles"),
+                            reader.take_work(),
+                        ))
+                    })?);
+                }
+                drop(tx);
+                let accepted = scan
+                    .as_mut()
+                    .map(|scan| rx.into_iter().try_for_each(|b| scan.accept(b)));
+                let mut loaded = Vec::with_capacity(batch.len());
+                for task in tasks {
+                    loaded.push(task.join().map_err(|_| "Relation loader failed")??);
+                }
+                accepted.transpose()?;
+                Ok(loaded)
+            })?
+        };
+        let prepared = match (scan, hydration.as_mut()) {
+            (Some(scan), Some(h)) => {
+                let mut projection = scan.finish()?;
+                let output = h
+                    .query
+                    .evaluate(h.verified, h.demand, &mut projection, h.worlds)?;
+                Some((projection, output))
+            }
+            _ => None,
+        };
+        // Only publish the projection after ordered installation validates
+        // every reader against the sequenced position.
+        for (key, relation, refs, work) in loaded {
+            account(work);
+            image.install_loaded_relation(relation, &[])?;
+            let mut handles = dependencies.lock().expect("handle table");
+            for (id, targets) in refs {
+                handles.replace(engine::Owner::Row((key, id)), targets);
+            }
+        }
+        if let (Some((projection, output)), Some(h)) = (prepared, hydration.as_mut()) {
+            let p = h.query.actor.principal;
+            h.worlds.retain_projection(
+                plan,
+                (plan.header.lineage, h.query.policy.instance, p.0),
+                Box::new(projection),
+            );
+            return Ok(Some(output));
+        }
+    }
+    Ok(None)
+}
+
+type RowTargets = Vec<([u8; 32], BTreeSet<Target>)>;
+
+fn collect_targets(refs: &std::sync::Mutex<RowTargets>, batch: &binding::ScanBatch<'_>) {
+    if let binding::ScanBatch::Rows(rows) = batch {
+        let mut refs = refs.lock().expect("load handles");
+        for row in *rows {
+            let targets = engine::targets(&row.fields);
+            if !targets.is_empty() {
+                refs.push((row.id, targets));
+            }
+        }
+    }
+}
+
+enum Batch {
+    Ids(RelationId, Vec<[u8; 32]>),
+    Rows(Vec<ConfirmedRow>),
+}
+
+impl Batch {
+    fn visible(
+        relation: RelationId,
+        scope: Scope,
+        p: PrincipalId,
+        batch: binding::ScanBatch<'_>,
+    ) -> Self {
+        match batch {
+            binding::ScanBatch::Headers(headers) => Self::Ids(
+                relation,
+                headers
+                    .filter_map(|(id, part, owner)| visible_to(scope, part, owner, p).then_some(id))
+                    .collect(),
+            ),
+            binding::ScanBatch::Rows(rows) => Self::Rows(
+                rows.iter()
+                    .filter(|row| visible_to(scope, row.partition, row.owner, p))
+                    .map(|row| confirmed_row(relation, row.clone().into()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+struct ProjectionScan<'a> {
+    plan: &'a ExecutablePlan,
+    query: &'a projection::Read<'a>,
+    projection: Projection,
+    pending: usize,
+    remaining: usize,
+    queued: Vec<Vec<ConfirmedRow>>,
+}
+
+impl<'a> Hydration<'a, '_> {
+    fn begin(
+        &self,
+        plan: &'a ExecutablePlan,
+        root: &image::Root,
+        pending: usize,
+    ) -> HostResult<ProjectionScan<'a>> {
+        let loaded = loaded_relations(plan, root);
+        let mut projection = Projection {
+            session: columns::session_local(plan).then_some(self.query.actor.id),
+            loaded,
+            head: (root.positions().generation, root.positions().batch),
+            ..Default::default()
+        };
+        projection
+            .dictionary
+            .advance_positions(self.query.policy.position)?;
+        projection.load(
+            plan,
+            self.query.policy,
+            self.query.labels,
+            root,
+            self.query.actor.principal.into(),
+            vec![],
+        )?;
+        projection.mark_current(self.verified.hash(), self.query.policy, self.query.labels);
+        Ok(ProjectionScan {
+            plan,
+            query: self.query,
+            projection,
+            pending,
+            remaining: 0,
+            queued: Vec::new(),
+        })
+    }
+}
+
+impl ProjectionScan<'_> {
+    // References can name later ranges or other relations. Once the final
+    // header arrives, each batch can be applied and dropped on the writer.
+    fn accept(&mut self, batch: Batch) -> HostResult<()> {
+        match batch {
+            Batch::Ids(relation, ids) => {
+                self.pending = self
+                    .pending
+                    .checked_sub(1)
+                    .ok_or("Unexpected relation headers")?;
+                self.projection.loaded.insert(relation);
+                self.remaining += ids.len();
+                let references = &mut self.projection.references;
+                let expected = references.len() + ids.len();
+                references.extend(ids.into_iter().map(|id| (id, relation)));
+                if references.len() != expected {
+                    return Err("Duplicate row identity".into());
+                }
+                if self.pending == 0 {
+                    for rows in std::mem::take(&mut self.queued) {
+                        self.apply(rows)?;
+                    }
+                }
+            }
+            Batch::Rows(mut rows) if self.pending != 0 => {
+                // Expired rows still count against the headers, but the
+                // executor skips their fields before resolving references.
+                let time = self.query.policy.time;
+                let expired = rows
+                    .extract_if(.., |r| {
+                        r.row
+                            .expiry
+                            .is_some_and(|end| end < 0 || (end as u64) < time)
+                    })
+                    .collect::<Vec<_>>();
+                if !expired.is_empty() {
+                    self.apply(expired)?;
+                }
+                if !rows.is_empty() {
+                    self.queued.push(rows);
+                }
+            }
+            Batch::Rows(rows) => self.apply(rows)?,
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, rows: Vec<ConfirmedRow>) -> HostResult<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(rows.len())
+            .ok_or("Unexpected row count")?;
+        self.projection
+            .update(self.plan, self.query.policy, self.query.labels, rows, true)
+    }
+
+    fn finish(self) -> HostResult<Projection> {
+        if self.pending != 0 || self.remaining != 0 {
+            return Err("Incomplete relation".into());
+        }
+        Ok(self.projection)
+    }
+}
+
+fn loaded_relations(plan: &ExecutablePlan, root: &image::Root) -> BTreeSet<RelationId> {
+    plan.relations
+        .keys()
+        .copied()
+        .filter(|&r| root.relation(key(plan, r)).is_some())
+        .collect()
+}
+
+pub(super) fn rows(
+    root: &image::Root,
+    plan: &ExecutablePlan,
+    reader: impl Into<Reader>,
+    relations: impl IntoIterator<Item = RelationId>,
+) -> HostResult<Vec<ConfirmedRow>> {
+    let reader = reader.into();
+    let mut rows = Vec::new();
+    for relation in relations {
+        let source = root
+            .relation(key(plan, relation))
+            .ok_or("Unloaded relation")?;
+        for slot in source.slots() {
+            if let Some(row) = source.unindexed_row(slot)
+                && reader.visible(plan, relation, &row)
+            {
+                rows.push(ConfirmedRow { relation, row });
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Return a projection to the cache only after the read has finished
+/// building its secondary indexes.
+pub(super) struct Projected<'a> {
+    cache: &'a mut Worlds,
+    plan: &'a ExecutablePlan,
+    key: Viewer,
+    projection: Option<Box<Projection>>,
+}
+
+impl std::ops::Deref for Projected<'_> {
+    type Target = Projection;
+
+    fn deref(&self) -> &Projection {
+        self.projection.as_deref().expect("live projection")
+    }
+}
+
+impl std::ops::DerefMut for Projected<'_> {
+    fn deref_mut(&mut self) -> &mut Projection {
+        self.projection.as_deref_mut().expect("live projection")
+    }
+}
+
+impl Projected<'_> {
+    /// A mounted member needs its own label dictionary throughout recursion.
+    pub(super) fn into_parts(mut self) -> (World, LabelDictionary) {
+        let projection = self.projection.take().expect("live projection");
+        (projection.world, projection.dictionary)
+    }
+
+    pub(super) fn split(&mut self) -> (&mut Projection, &mut Worlds) {
+        (
+            self.projection.as_deref_mut().expect("live projection"),
+            self.cache,
+        )
+    }
+}
+
+impl Drop for Projected<'_> {
+    fn drop(&mut self) {
+        if let Some(projection) = self.projection.take() {
+            self.cache
+                .retain_projection(self.plan, self.key, projection);
+        }
+    }
+}
+
+impl Worlds {
+    fn retain_projection(
+        &mut self,
+        plan: &ExecutablePlan,
+        key: Viewer,
+        mut projection: Box<Projection>,
+    ) {
+        // Composed arguments and refusal flags belong to this reader and cut.
+        if !projection.world.member_unavailable.is_empty() {
+            return;
+        }
+        projection.world.instance_roles = Default::default();
+        roots::Roots::detach(plan, &mut projection.world);
+        self.entries.remove(&key);
+        let mut rows = projection.world.rows.len();
+        projection.retained_bytes = projection.world.projection_bytes()
+            // Expired rows are still reference targets even though they
+            // have no decoded row in the world.
+            + projection.references.len() * size_of::<([u8; 32], RelationId)>()
+            + projection.expired.len() * size_of::<RelationId>()
+            + projection.classes.len() * 128
+            + projection.local_classes.len() * 128;
+        let mut bytes = projection.retained_bytes;
+        if rows > MAX_CACHED_PROJECTION_ROWS || bytes > MAX_CACHED_PROJECTION_BYTES {
+            return;
+        }
+        for entry in self.entries.values() {
+            rows += entry.world.rows.len();
+            bytes += entry.retained_bytes;
+        }
+        while self.entries.len() >= MAX_CACHED_PROJECTIONS
+            || rows > MAX_CACHED_PROJECTION_ROWS
+            || bytes > MAX_CACHED_PROJECTION_BYTES
+        {
+            let (&oldest, _) = self
+                .entries
+                .iter()
+                .min_by_key(|(key, p)| (self.active.values().any(|v| v == *key), p.last_use))
+                .expect("cache over budget");
+            let evicted = self.entries.remove(&oldest).unwrap();
+            rows -= evicted.world.rows.len();
+            bytes -= evicted.retained_bytes;
+        }
+        self.clock += 1;
+        projection.last_use = self.clock;
+        self.entries.insert(key, projection);
+    }
+
+    /// A binding change can replace seeded rows without a row edit.
+    pub(crate) fn invalidate_bindings(&mut self) {
+        self.windows.clear();
+        self.entries.clear();
+    }
+
+    pub(super) fn invalidate_instance(&mut self, instance: [u8; 32]) {
+        self.entries.retain(|(_, owner, _), _| *owner != instance);
+    }
+
+    pub(super) fn observe(&mut self, result: &EventOverlay) {
+        self.batch.decide(result.commit_decision.applied());
+        self.mark_changed(
+            result
+                .upserts
+                .iter()
+                .map(|(r, row)| (*r, row.id))
+                .chain(result.deletes.iter().copied()),
+        );
+    }
+
+    pub(super) fn mark_changed(&mut self, rows: impl Iterator<Item = StoredKey>) {
+        for k in rows {
+            self.touched.insert(k);
+            self.entries.retain(|(lineage, _, _), entry| {
+                if *lineage == k.0.lineage {
+                    entry.dirty.insert(k);
+                }
+                entry.dirty.len() <= MAX_DIRTY_ROWS
+            });
+        }
+    }
+
+    pub(super) fn committed(&mut self, report: &BatchReport) {
+        // A later handler can consume a predecessor's dirty keys even if
+        // it declines. WAL retries reuse overlays without rerunning those
+        // handlers, so the durable changes cannot identify stale entries.
+        if report.wal_retried {
+            self.entries.clear();
+        }
+        self.advance(report.durable.generation, report.durable.batch);
+    }
+
+    fn advance(&mut self, generation: u64, batch: u64) {
+        self.batch.finish();
+        // Only complete entries with a contiguous edit stream can advance.
+        // A failed rebuild may still hold the current batch's scratch rows.
+        self.entries.retain(|_, entry| {
+            if entry.position.is_none()
+                || entry.head.0 != generation
+                || entry.head.1.checked_add(1) != Some(batch)
+            {
+                return false;
+            }
+            entry.head = (generation, batch);
+            true
+        });
+        self.touched.clear();
+    }
+
+    pub(super) fn project<'a, 'r, 'store: 'r>(
+        &'a mut self,
+        verified: &commonfabric_core_exec::VerifiedPlan<'a>,
+        viewer: impl Into<columns::Viewer<'r, 'store>>,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        root: &image::Root,
+        overlay: Option<&OverlayView>,
+    ) -> HostResult<Projected<'a>> {
+        let plan = verified.executable();
+        let loaded = loaded_relations(plan, root);
+        let viewer = viewer.into();
+        let reader = &viewer.reader;
+        let cache_key = (plan.header.lineage, policy.instance, reader.principal.0);
+        let session = if columns::session_local(plan) {
+            viewer.session()
+        } else {
+            None
+        };
+        // Discard a different connection's scoped world before consulting
+        // even its dirty keys. All sessions share the cache allowance.
+        let mut projection = self
+            .entries
+            .remove(&cache_key)
+            .filter(|entry| entry.session == session)
+            .unwrap_or_default();
+        let entry = &mut *projection;
+        let head = (root.positions().generation, root.positions().batch);
+        let position = entry.position;
+        let mut changed_input = false;
+        // The clock and consumed-claim cursor feed clearance checks. All
+        // other authenticated inputs must still describe this exact image.
+        entry.inputs.time = policy.time;
+        entry.inputs.position.grants = policy.position.grants;
+        let mut rebuild = entry.head != head
+            || entry.loaded != loaded
+            || entry.plan != Some(verified.hash())
+            || entry.time > policy.time
+            || entry.inputs != *policy
+            || entry.grants != labels.grant_revision()
+            || position.is_none_or(|p| {
+                p.grants > policy.position.grants
+                    || (p != policy.position && policy.position != labels.position())
+            })
+            || entry.expiry.is_some_and(|t| t < policy.time as i64);
+        if rebuild {
+            entry.dirty.clear();
+            entry.dirty.extend(
+                self.touched
+                    .iter()
+                    .filter(|(r, _)| r.lineage == plan.header.lineage),
+            );
+        }
+        let mut changed = Vec::new();
+        for &(k, id) in &entry.dirty {
+            if !loaded.contains(&k.relation) {
+                continue;
+            }
+            let row_key = RowKey {
+                relation: k.relation,
+                id: Id::from_bytes(id),
+            };
+            let was_visible = entry.references.remove(&id).is_some();
+            entry.world.rows.remove(&row_key);
+            entry.world.row_order.remove(&row_key);
+            entry.world.partitions.remove(&row_key);
+            // A mutable borrow alone invalidates every cached predicate.
+            if entry.world.tombstones.contains_key(&row_key) {
+                entry.world.tombstones.remove(&row_key);
+            }
+            let current = if self.touched.contains(&(k, id)) {
+                overlay
+                    .ok_or("Uncommitted view read")?
+                    .get(k, &id)?
+                    .map(image::Row::from)
+            } else {
+                let source = root.relation(k).ok_or("Missing loaded relation")?;
+                source.slot(&id).and_then(|slot| source.row(slot))
+            };
+            let current = current.filter(|row| reader.visible(plan, k.relation, row));
+            // Other rows can still refer to a disappearing target. A replaced
+            // row can also be the last user of a class checked by check_local.
+            // Rehydrate when a row-level update cannot retire that state.
+            if was_visible
+                && (current.is_none()
+                    || (entry.classes.keys().any(|&class| class != 0)
+                        && !entry.local_classes.get(&id).is_some_and(|prior| {
+                            current
+                                .as_ref()
+                                .is_some_and(|row| prior.is_subset(&row_classes(row).collect()))
+                        }))
+                    || entry.expired.contains(&k.relation))
+            {
+                rebuild = true;
+            }
+            if let Some(row) = current {
+                if reader.selection.directory.is_some()
+                    && policy.inputs.values().any(|f| f.relation == k.relation)
+                {
+                    // Only an in-place replacement preserves the singleton
+                    // lookup, including its uniqueness and reference targets.
+                    if !was_visible
+                        || row
+                            .expiry
+                            .is_some_and(|end| end < 0 || (end as u64) < policy.time)
+                        || !entry.world.inputs.values().any(|(key, _)| *key == row_key)
+                    {
+                        rebuild = true;
+                    }
+                    changed_input = true;
+                }
+                changed.push(confirmed_row(k.relation, row));
+            }
+        }
+        if rebuild {
+            *entry = Projection {
+                plan: Some(verified.hash()),
+                session,
+                loaded,
+                head,
+                dirty: std::mem::take(&mut entry.dirty),
+                ..Default::default()
+            };
+        }
+        entry.dictionary.advance_positions(policy.position)?;
+        if rebuild {
+            entry.load(plan, policy, labels, root, viewer, changed)?;
+        } else {
+            if !entry.world.integrity.is_empty()
+                && (entry.time != policy.time || position != Some(policy.position))
+            {
+                // Write destinations also hold a copy of each resolved floor.
+                checked(commonfabric_core_exec::cfc::resolve(
+                    plan,
+                    policy,
+                    &entry.classes,
+                    &mut entry.dictionary,
+                    &mut entry.world,
+                ))?;
+            }
+            let directory = reader
+                .selection
+                .directory
+                .as_ref()
+                .filter(|_| changed_input);
+            if let Some(directory) = directory {
+                // Binding fills missing fields and appends synthetic defaults
+                // for absent singletons. Keep only the actual replacements.
+                let count = changed.len();
+                directory.bind(plan, policy, &mut changed)?;
+                changed.truncate(count);
+            }
+            viewer.restore(plan, Some(verified.hash()), policy.instance, &mut changed)?;
+            entry.register(&changed)?;
+            entry.update(plan, policy, labels, changed, true)?;
+            if let Some(directory) = directory {
+                directory.apply_references(plan, &mut entry.world, &mut entry.dictionary)?;
+                crate::directory::application::inputs::attach(plan, policy, &mut entry.world)
+                    .ok_or("Invalid collection binding")?;
+            }
+        }
+        entry.mark_current(verified.hash(), policy, labels);
+        if let Some(overlay) = overlay
+            && collaborative::enabled(plan)
+        {
+            self.batch
+                .project(entry, plan, labels, overlay.durable_snapshot())?;
+        }
+        Ok(Projected {
+            cache: self,
+            plan,
+            key: cache_key,
+            projection: Some(projection),
+        })
+    }
+}
+
+impl Projection {
+    fn mark_current(&mut self, hash: PlanHash, policy: &BrowserPolicy, labels: &LabelStore) {
+        self.instance = policy.instance;
+        self.dirty.clear();
+        self.position = Some(policy.position);
+        self.plan = Some(hash);
+        self.inputs.clone_from(policy);
+        self.grants = labels.grant_revision();
+        self.time = policy.time;
+    }
+
+    fn register(&mut self, rows: &[ConfirmedRow]) -> HostResult<()> {
+        for row in rows {
+            if self.references.insert(row.row.id, row.relation).is_some() {
+                return Err("Duplicate row identity".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers all visible targets before decoding any fields. Input
+    /// binding needs just the live singleton headers. Their fields, including
+    /// references into later batches, go through the same decoder as the rest.
+    fn load(
+        &mut self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        root: &image::Root,
+        viewer: columns::Viewer,
+        mut changed: Vec<ConfirmedRow>,
+    ) -> HostResult<()> {
+        let reader = &viewer.reader;
+        let hash = self.plan;
+        let restore = |rows: &mut [ConfirmedRow]| viewer.restore(plan, hash, policy.instance, rows);
+        restore(&mut changed)?;
+        const BATCH: usize = 256;
+        let inputs = policy
+            .inputs
+            .values()
+            .map(|f| f.relation)
+            .collect::<BTreeSet<_>>();
+        let mut headers = vec![];
+        let mut ranges = vec![];
+        for &relation in &self.loaded {
+            let key = key(plan, relation);
+            let source = root.relation(key).ok_or("Missing loaded relation")?;
+            let mut slots = vec![];
+            let input = inputs.contains(&relation);
+            for slot in source.slots() {
+                let row = source.row_header(slot).ok_or("Missing live row")?;
+                if !reader.visible(plan, relation, &row) || self.dirty.contains(&(key, row.id)) {
+                    continue;
+                }
+                if self.references.insert(row.id, relation).is_some() {
+                    return Err("Duplicate row identity".into());
+                }
+                if input {
+                    if reader.selection.directory.is_some() {
+                        headers.push(ConfirmedRow {
+                            relation,
+                            row: source.unindexed_row(slot).ok_or("Missing input")?,
+                        });
+                        continue;
+                    }
+                    headers.push(ConfirmedRow { relation, row });
+                }
+                slots.push(slot);
+            }
+            ranges.push((relation, source, slots));
+        }
+        self.register(&changed)?;
+        let header = |r: &ConfirmedRow| ConfirmedRow {
+            relation: r.relation,
+            row: image::Row {
+                id: r.row.id,
+                labels: r.row.labels,
+                expiry: r.row.expiry,
+                ..Default::default()
+            },
+        };
+        let singletons = changed.iter().filter(|r| inputs.contains(&r.relation));
+        if let Some(directory) = &reader.selection.directory {
+            headers.extend(singletons.cloned());
+            directory.bind(plan, policy, &mut headers)?;
+            headers.retain(|r| plan.relations[&r.relation].scope != Scope::PerSession);
+            restore(&mut headers)?;
+            // Bind the singleton keys first. Their fields can refer to rows
+            // in later batches, so decode them with the full visible index.
+            self.update(
+                plan,
+                policy,
+                labels,
+                headers.iter().map(header).collect(),
+                false,
+            )?;
+            self.update(plan, policy, labels, headers, true)?;
+            directory.apply_references(plan, &mut self.world, &mut self.dictionary)?;
+            crate::directory::application::inputs::attach(plan, policy, &mut self.world)
+                .ok_or("Invalid collection binding")?;
+        } else {
+            headers.extend(singletons.map(header));
+            restore(&mut headers)?;
+            self.update(plan, policy, labels, headers, false)?;
+        }
+        for (relation, source, slots) in ranges {
+            for chunk in slots.chunks(BATCH) {
+                let mut rows = Vec::with_capacity(chunk.len());
+                for &slot in chunk {
+                    let row = source.unindexed_row(slot).ok_or("Missing live row")?;
+                    rows.push(ConfirmedRow { relation, row });
+                }
+                restore(&mut rows)?;
+                self.update(plan, policy, labels, rows, true)?;
+            }
+        }
+        let mut changed = changed;
+        if reader.selection.directory.is_some() {
+            changed.retain(|r| !inputs.contains(&r.relation));
+        }
+        if !changed.is_empty() {
+            self.update(plan, policy, labels, changed, true)?;
+        }
+        if viewer.session().is_some() && !plan.interface.field_scopes.is_empty() {
+            // The VM requires evidence of an authenticated override lookup
+            // even when a collection is empty or every value is the default.
+            composition::Frame::prepare(plan, &mut self.world, &mut self.dictionary)?;
+        }
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        changed: Vec<ConfirmedRow>,
+        incremental: bool,
+    ) -> HostResult<()> {
+        for row in &changed {
+            if incremental && plan.relations[&row.relation].scope != Scope::PerSpace {
+                self.local_classes
+                    .insert(row.row.id, row_classes(&row.row).collect());
+            }
+            if let Some(t) = row.row.expiry {
+                if t >= policy.time as i64 {
+                    self.expiry = Some(self.expiry.map_or(t, |old| old.min(t)));
+                } else {
+                    #[cfg(test)]
+                    EXPIRED_PER_BATCH.with_borrow_mut(|counts| {
+                        if let Some(count) = counts.last_mut() {
+                            *count += 1;
+                        }
+                    });
+                    self.expired.insert(row.relation);
+                }
+            }
+        }
+        for (id, label) in table(labels, policy, &changed)? {
+            if let std::collections::btree_map::Entry::Vacant(e) = self.classes.entry(id) {
+                e.insert(self.dictionary.intern(label)?);
+            }
+        }
+        if !incremental {
+            self.world = checked(client::materialize(
+                policy,
+                plan,
+                changed,
+                &mut self.dictionary,
+                &self.classes,
+            ))?;
+        } else {
+            checked(client::update_rows(
+                &mut self.world,
+                policy,
+                plan,
+                changed,
+                &self.classes,
+                &self.dictionary.public(),
+                &self.references,
+            ))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_io_budget_one_relation_hydrates_on_the_caller() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let plan = fixture::fixture();
+        store.install_plan(&plan)?;
+        let mut image = load(&store)?;
+        let before = binding::thread_io();
+        let workers = READER_THREADS.get();
+        promote(
+            &Default::default(),
+            &mut image,
+            &store,
+            &plan,
+            [fixture::REL].into(),
+        )?;
+        assert!(
+            image
+                .sequenced()
+                .relation(key(&plan, fixture::REL))
+                .is_some()
+        );
+        assert_eq!(READER_THREADS.get(), workers);
+        assert_eq!(binding::thread_io().opens, before.opens);
+        Ok(())
+    }
+
+    #[test]
+    fn hydration_counts_probes_and_preserves_blobs_and_reference_labels() -> HostResult<()> {
+        for sizes in [&[512usize][..], &[1025], &[1025, 1], &[1025, 513]] {
+            let dir = tempfile::tempdir()?;
+            let mut store = Store::open(dir.path().join("db"))?;
+            let mut plan = fixture::fixture();
+            let text = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::String);
+            let mut def = plan.relations[&fixture::REL].clone();
+            let mut field = def.fields[&fixture::KEY].clone();
+            field.ty = fixture::field(text);
+            def.fields.insert(FieldId(1), field.clone());
+            field.ty = fixture::field(fixture::REF);
+            def.fields.insert(FieldId(2), field);
+            plan.types[fixture::ROW.0 as usize] = TypeDef::Row {
+                fields: def.fields.iter().map(|(&k, v)| (k, v.ty.clone())).collect(),
+            };
+            // A labeled row reference names a single target relation.
+            plan.relations.insert(fixture::REL, def.clone());
+            if sizes.len() == 2 {
+                def.row_type = TypeId(plan.types.len() as u32);
+                plan.types.push(plan.types[fixture::ROW.0 as usize].clone());
+                plan.relations.insert(RelationId(1), def);
+            }
+            store.install_plan(&plan)?;
+            let blob = Stored::Text(vec![b'x'; 2048]);
+            let target = [9; 32];
+            for (&r, &size) in plan.relations.keys().zip(sizes) {
+                let indexes = store.indexes(key(&plan, r))?;
+                let mut row = Row {
+                    version: 1,
+                    fields: [
+                        (0, Stored::Int(7)),
+                        (1, blob.clone()),
+                        (2, Stored::Ref(target)),
+                    ]
+                    .into(),
+                    reference_labels: [(
+                        2,
+                        binding::ReferenceLabels {
+                            link: 3,
+                            supplier: 4,
+                            requirement: 5,
+                        },
+                    )]
+                    .into(),
+                    ..empty([0; 32], [0; 32], 0, &indexes)
+                };
+                for start in (0..size).step_by(128) {
+                    store.write(|w| {
+                        for i in start..(start + 128).min(size) {
+                            row.id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                            w.upsert(key(&plan, r), &row)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            let mut image = load(&store)?;
+            let deps = engine::Dependencies::default();
+            let readers = READER_THREADS.get();
+            DECODER_THREADS.with(|ids| ids.lock().unwrap().clear());
+            let before = binding::thread_io();
+            let work = promote_counted(
+                &deps,
+                &mut image,
+                &store,
+                &plan,
+                plan.relations.keys().copied().collect(),
+            )?;
+            let parallel = sizes.len() > 1
+                && sizes.iter().all(|&n| n > 512)
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+            assert_eq!(READER_THREADS.get() - readers, if parallel { 2 } else { 0 });
+            assert_eq!(
+                DECODER_THREADS.with(|ids| ids.lock().unwrap().len()),
+                if parallel { 3 } else { 0 }
+            );
+            let total = sizes.iter().sum::<usize>();
+            assert_eq!(work.rows_decoded, total as u64);
+            if !parallel {
+                let after = binding::thread_io();
+                assert_eq!(after.opens, before.opens);
+                assert_eq!(work.bytes_read, after.bytes_read - before.bytes_read);
+            }
+            assert_eq!(deps.lock().unwrap().count(&Target::Handle(target)), total);
+            for (&r, &size) in plan.relations.keys().zip(sizes) {
+                let loaded = image.sequenced().relation(key(&plan, r)).unwrap();
+                assert_eq!(loaded.slots().count(), size);
+                for slot in loaded.slots() {
+                    assert_eq!(
+                        loaded.reference_labels(slot, 2),
+                        Some(image::ReferenceLabels {
+                            link: 3,
+                            supplier: 4,
+                            requirement: 5
+                        })
+                    );
+                    assert_eq!(loaded.field(slot, 2), Some(Stored::Ref(target)));
+                }
+                assert_eq!(
+                    loaded.field(loaded.slots().last().unwrap(), 1),
+                    Some(blob.clone())
+                );
+            }
+        }
+        Ok(())
+    }
+
+    impl Worlds {
+        pub(crate) fn mark_projection(&mut self) -> Option<bool> {
+            let projection = self.entries.values_mut().next()?;
+            Some(
+                projection
+                    .classes
+                    .insert(42, projection.dictionary.public())
+                    .is_some(),
+            )
+        }
+
+        /// Returns whether the projection retained its class table and how
+        /// many rows it exposes at this head, time and plan.
+        pub(crate) fn probe_projection(
+            &mut self,
+            batch: u64,
+            time: u64,
+            changed: bool,
+        ) -> HostResult<(bool, usize)> {
+            let labels = LabelStore::default();
+            let policy = BrowserPolicy {
+                time,
+                position: labels.position(),
+                ..Default::default()
+            };
+            let mut source = fixture::fixture();
+            if changed {
+                source.constants[0] = Constant::Value {
+                    ty: fixture::INT,
+                    value: Literal::Int { value: 99 },
+                };
+            }
+            let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+            let positions = image::Positions {
+                batch,
+                ..Default::default()
+            };
+            let mut image = MemoryImage::new(positions.clone());
+            let mut row = fixture::confirmed(1, 1).row;
+            row.expiry = Some(10);
+            let columns = client::storage_columns(&source, fixture::REL).unwrap();
+            let relation =
+                image
+                    .accounting()
+                    .build_relation(key(&source, fixture::REL), &columns, [row])?;
+            image.install_relation(relation, &positions, &[])?;
+            let projection = &mut *self.project(
+                &plan,
+                PrincipalId([9; 32]),
+                &policy,
+                &labels,
+                image.sequenced(),
+                None,
+            )?;
+            let reused = projection
+                .classes
+                .insert(42, projection.dictionary.public())
+                .is_some();
+            Ok((reused, projection.world.rows.len()))
+        }
+    }
+
+    #[test]
+    fn cached_integrity_clearances_follow_the_current_session_facts_and_time() -> HostResult<()> {
+        let mut source = fixture::fixture();
+        let id = PolicyId(1);
+        let integrity = IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind: atom_kind::AUTHORED_BY,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            },
+        };
+        let labels = LabelStore::default();
+        let mut policy = BrowserPolicy {
+            position: labels.position(),
+            floors: [(id, integrity_floor(&integrity, "reader")?)].into(),
+            ..Default::default()
+        };
+        source.policies.insert(
+            id,
+            PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: Default::default(),
+                },
+                integrity,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            },
+        );
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let image = MemoryImage::new(Default::default());
+        let fact = Atom::User("reader".into());
+        let label = FactoredLabel::new(
+            Label {
+                confidentiality: vec![vec![fact.clone()], vec![Atom::Expires(10)]],
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: "reader".into(),
+                    message_id: None,
+                }],
+            },
+            vec![],
+        )?;
+        let mut worlds = Worlds::default();
+        for (time, granted, expected) in [
+            (10, true, true),
+            (10, false, false),
+            (10, true, true),
+            (11, true, false),
+        ] {
+            policy.time = time;
+            policy.access.facts = granted.then(|| fact.clone()).into_iter().collect();
+            let read = |cache: &mut Worlds| -> HostResult<bool> {
+                let projection = &mut *cache.project(
+                    &plan,
+                    PrincipalId([9; 32]),
+                    &policy,
+                    &labels,
+                    image.sequenced(),
+                    None,
+                )?;
+                Ok(projection.world.integrity[&id].allows(&label))
+            };
+            assert_eq!(read(&mut Worlds::default())?, expected);
+            assert_eq!(read(&mut worlds)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_claim_consumption_preserves_the_viewers_dictionary() -> HostResult<()> {
+        use commonfabric_core_store::labels::{ConsumedClaim, Grant};
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let image = MemoryImage::new(Default::default());
+        let mut worlds = Worlds::default();
+        let mut project = |viewer, labels: &LabelStore, policy_revision| -> HostResult<_> {
+            let mut policy = BrowserPolicy {
+                position: labels.position(),
+                ..Default::default()
+            };
+            policy.position.policy += policy_revision;
+            let projection = worlds.project(
+                &plan,
+                PrincipalId([viewer; 32]),
+                &policy,
+                labels,
+                image.sequenced(),
+                None,
+            )?;
+            Ok(projection.dictionary.public())
+        };
+        let original = project(1, &labels, 0)?;
+        assert_ne!(original, project(2, &labels, 0)?);
+        labels.write(&mut store, |tx| {
+            tx.record_consumed_claim(ConsumedClaim {
+                class: 0,
+                id: [9; 32],
+            })
+        })?;
+        assert_eq!(original, project(1, &labels, 0)?);
+        labels.write(&mut store, |tx| {
+            tx.record_grant(Grant {
+                id: [1; 32],
+                kind: "read".into(),
+                resource: [8; 32],
+                grantee: Atom::User("reader".into()),
+                deadline: None,
+            })
+        })?;
+        let granted = project(1, &labels, 0)?;
+        assert_ne!(original, granted);
+        labels.write(&mut store, |tx| tx.record_revocation([1; 32]))?;
+        let revoked = project(1, &labels, 0)?;
+        assert_ne!(granted, revoked);
+        assert_ne!(revoked, project(1, &labels, 1)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_contiguous_relabel_drops_old_classes_and_a_grant_change_rebuilds() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let private = labels.write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                ..Default::default()
+            })
+        })?;
+        let mut policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let mut worlds = Worlds::default();
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let relation = key(&source, fixture::REL);
+        let columns = client::storage_columns(&source, fixture::REL).unwrap();
+        let mut row = Row {
+            id: [1; 32],
+            partition: 0,
+            owner: [0; 32],
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 1,
+            occurrence: None,
+            fields: [(fixture::KEY.0, Stored::Int(7))].into(),
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: Default::default(),
+        };
+        row.labels.existence = private;
+        for batch in [1, 2, 2] {
+            let head = image::Positions {
+                batch,
+                ..Default::default()
+            };
+            let mut image = MemoryImage::new(head.clone());
+            let data =
+                image
+                    .accounting()
+                    .build_relation(relation, &columns, [row.clone().into()])?;
+            image.install_relation(data, &head, &[])?;
+            let mut guard = worlds.project(
+                &plan,
+                PrincipalId([9; 32]),
+                &policy,
+                &labels,
+                image.sequenced(),
+                None,
+            )?;
+            let projection = &mut *guard;
+            assert_eq!(projection.world.rows.len(), 1);
+            assert_eq!(projection.classes.contains_key(&private), batch == 1);
+            if batch == 1 {
+                row.version += 1;
+                row.labels.existence = 0;
+                let mut event = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                event.upserts.push((relation, row.clone()));
+                drop(guard);
+                worlds.observe(&event);
+                worlds.advance(0, 2);
+            } else {
+                assert!(
+                    projection
+                        .classes
+                        .insert(private, projection.dictionary.public())
+                        .is_none()
+                );
+                policy.position.grants += 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_a_referenced_row_refuses_the_same_reads_as_cold_hydration() -> HostResult<()> {
+        let mut source = fixture::fixture();
+        let links = RelationId(1);
+        let mut relation = source.relations[&fixture::REL].clone();
+        relation.row_type = TypeId(source.types.len() as u32);
+        let reference = fixture::field(fixture::REF);
+        relation.fields.get_mut(&fixture::KEY).unwrap().ty = reference.clone();
+        source.types.push(TypeDef::Row {
+            fields: [(fixture::KEY, reference)].into(),
+        });
+        source.relations.insert(links, relation);
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let labels = LabelStore::default();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let mut cache = Worlds::default();
+        for batch in [1, 2] {
+            let head = image::Positions {
+                batch,
+                ..Default::default()
+            };
+            let mut image = MemoryImage::new(head.clone());
+            let target = fixture::confirmed(1, 1).row;
+            let link = image::Row {
+                id: [2; 32],
+                fields: [(fixture::KEY.0, Stored::Ref(target.id))].into(),
+                ..Default::default()
+            };
+            if batch == 2 {
+                let mut event = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                event.deletes.push((key(&source, fixture::REL), target.id));
+                cache.observe(&event);
+                cache.advance(0, batch);
+            }
+            for (r, row) in [
+                (fixture::REL, (batch == 1).then_some(target)),
+                (links, Some(link)),
+            ] {
+                let columns = client::storage_columns(&source, r).unwrap();
+                let data = image
+                    .accounting()
+                    .build_relation(key(&source, r), &columns, row)?;
+                image.install_relation(data, &head, &[])?;
+            }
+            let read = |worlds: &mut Worlds| {
+                worlds
+                    .project(
+                        &plan,
+                        PrincipalId([9; 32]),
+                        &policy,
+                        &labels,
+                        image.sequenced(),
+                        None,
+                    )
+                    .map(|p| p.world.rows.len())
+            };
+            let cold = read(&mut Worlds::default());
+            if batch == 1 {
+                assert_eq!(cold?, 2);
+                assert_eq!(read(&mut cache)?, 2);
+            } else {
+                assert!(cold.is_err());
+                assert!(read(&mut cache).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn projection_resolves_forward_references_only_to_visible_rows_across_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let labels = LabelStore::open(&store).unwrap();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let mut plan = fixture::fixture();
+        let relation = plan.relations.get_mut(&fixture::REL).unwrap();
+        relation.fields.get_mut(&fixture::KEY).unwrap().ty = fixture::field(fixture::REF);
+        let columns = client::storage_columns(&plan, fixture::REL).unwrap();
+        let id = |n: u32| {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&n.to_be_bytes());
+            bytes
+        };
+        for partition in [0, 1] {
+            let mut image = MemoryImage::new(Default::default());
+            let rows = (0..513).map(|n| image::Row {
+                id: id(n),
+                partition: if n == 512 { partition } else { 0 },
+                fields: [(fixture::KEY.0, Stored::Ref(id(512)))].into(),
+                ..Default::default()
+            });
+            let relation = image
+                .accounting()
+                .build_relation(key(&plan, fixture::REL), &columns, rows)
+                .unwrap();
+            image
+                .install_relation(relation, &Default::default(), &[])
+                .unwrap();
+            let principal = PrincipalId([9; 32]);
+            let mut projection = Projection {
+                loaded: [fixture::REL].into(),
+                ..Default::default()
+            };
+            projection
+                .dictionary
+                .advance_positions(policy.position)
+                .unwrap();
+            let result = projection.load(
+                &plan,
+                &policy,
+                &labels,
+                image.sequenced(),
+                principal.into(),
+                vec![],
+            );
+            if partition != 0 {
+                assert!(result.is_err());
+                continue;
+            }
+            result.unwrap();
+            let all = super::rows(image.sequenced(), &plan, principal, [fixture::REL]).unwrap();
+            let expected = client::materialize(
+                &policy,
+                &plan,
+                all,
+                &mut projection.dictionary,
+                &projection.classes,
+            )
+            .unwrap();
+            assert_eq!(projection.world.rows.len(), 513);
+            for (key, row) in &expected.rows {
+                assert_eq!(&projection.world.rows[key], row);
+            }
+        }
+    }
+
+    #[test]
+    fn reused_projections_respect_expiry_in_both_time_directions_and_retry_failed_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let labels = LabelStore::open(&store).unwrap();
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let mut image = MemoryImage::new(Default::default());
+        let mut row = fixture::confirmed(1, 1).row;
+        row.expiry = Some(10);
+        let columns = client::storage_columns(&source, fixture::REL).unwrap();
+        let relation = image
+            .accounting()
+            .build_relation(key(&source, fixture::REL), &columns, [row])
+            .unwrap();
+        image
+            .install_relation(relation, &Default::default(), &[])
+            .unwrap();
+        let mut cache = Worlds::default();
+        let principal = PrincipalId([9; 32]);
+        let mut policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        for (time, expected) in [(9, 1), (10, 1), (11, 0), (9, 1)] {
+            policy.time = time;
+            let projection = &mut *cache
+                .project(&plan, principal, &policy, &labels, image.sequenced(), None)
+                .unwrap();
+            assert_eq!(projection.world.rows.len(), expected);
+        }
+        // A missing class must not leave a half-built world for the retry.
+        policy.time = 8;
+        policy.bindings.insert(PolicyId(1), u32::MAX);
+        assert!(
+            cache
+                .project(&plan, principal, &policy, &labels, image.sequenced(), None)
+                .is_err()
+        );
+        policy.bindings.clear();
+        let retry = cache
+            .project(&plan, principal, &policy, &labels, image.sequenced(), None)
+            .unwrap();
+        assert_eq!(retry.world.rows.len(), 1);
+    }
+
+    #[test]
+    fn editing_a_private_control_reuses_the_other_rows_until_a_class_disappears() -> HostResult<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let private = labels.write(&mut store, |tx| tx.intern_class(private("reader")))?;
+        let mut source = fixture::fixture();
+        source.relations.get_mut(&fixture::REL).unwrap().scope = Scope::PerUser;
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let viewer = PrincipalId([9; 32]);
+        let relation = key(&source, fixture::REL);
+        let columns = client::storage_columns(&source, fixture::REL).unwrap();
+        let mut other = fixture::confirmed(1, 1).row;
+        other.owner = viewer.0;
+        other.partition = partition(viewer);
+        let id = RowKey {
+            relation: fixture::REL,
+            id: Id::from_bytes(other.id),
+        };
+        let mut cache = Worlds::default();
+        let mut saved = None;
+        for batch in 1..=3 {
+            let mut edited = other.clone();
+            edited.id = [2; 32];
+            edited.version = batch as i64;
+            if batch < 3 {
+                edited.labels.existence = private;
+            }
+            if batch > 1 {
+                cache.mark_changed(std::iter::once((relation, edited.id)));
+                cache.advance(0, batch);
+            }
+            let head = image::Positions {
+                batch,
+                ..Default::default()
+            };
+            let mut image = MemoryImage::new(head.clone());
+            let data =
+                image
+                    .accounting()
+                    .build_relation(relation, &columns, [other.clone(), edited])?;
+            image.install_relation(data, &head, &[])?;
+            let projection =
+                cache.project(&plan, viewer, &policy, &labels, image.sequenced(), None)?;
+            assert_eq!(projection.classes.contains_key(&private), batch < 3);
+            let value = &projection.world.rows[&id].fields[&fixture::KEY].value;
+            if let Some(prior) = &saved {
+                assert_eq!(std::rc::Rc::ptr_eq(value, prior), batch == 2);
+            }
+            saved = Some(value.clone());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wal_retry_discards_a_predecessor_materialized_by_a_declined_event() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let source = fixture::fixture();
+        store.install_plan(&source)?;
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let relation = key(&source, fixture::REL);
+        let mut row = empty([1; 32], [0; 32], 0, &store.indexes(relation)?);
+        row.fields.insert(fixture::KEY.0, Stored::Int(7));
+        let mut image = load(&store)?;
+        let head = image.sequenced().positions().clone();
+        let mut columns = client::storage_columns(&source, fixture::REL).unwrap();
+        columns.indexes = store.image_indexes(relation)?;
+        let data = image.accounting().build_relation(relation, &columns, [])?;
+        image.install_relation(data, &head, &[])?;
+        let root = image.sequenced().clone();
+        let labels = LabelStore::open(&store)?;
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let viewer = PrincipalId([9; 32]);
+        let mut cache = Worlds::default();
+        // Only the attempt containing the write exceeds the physical WAL budget.
+        rusqlite::Connection::open(store.path())?.execute_batch(&format!(
+            "CREATE TABLE padding(data BLOB);
+             CREATE TRIGGER oversized AFTER INSERT ON change_index BEGIN
+               INSERT INTO padding VALUES(zeroblob({}));
+             END;",
+            binding::COMMIT_PAGES * 4096,
+        ))?;
+        let event = |ingress| QueuedEvent {
+            ingress,
+            principal: viewer.0,
+            target: vec![1],
+            retry_key: None,
+            plan_hash: plan.hash().0,
+            arguments: vec![],
+            evidence: None,
+            admitted_at_ms: 1,
+            random_seed: [1; 32],
+        };
+        let report = Sequencer::open(&mut store, Default::default())?.submit_with_image(
+            vec![event(1), event(2)],
+            &mut |event: &QueuedEvent, view: &mut OverlayView<'_>| {
+                let outcome = if event.ingress == 1 {
+                    let mut write = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                    write.upserts.push((relation, row.clone()));
+                    write
+                } else {
+                    let projected = cache
+                        .project(&plan, viewer, &policy, &labels, &root, Some(view))
+                        .unwrap();
+                    assert_eq!(projected.world.rows.len(), 1);
+                    EventOverlay::new(EventOutcome::Refused(RefusalReason::Fault))
+                };
+                cache.observe(&outcome);
+                Ok(outcome)
+            },
+            BatchOptions::default(),
+            &mut image,
+        )?;
+        assert_eq!(
+            report.outcomes[0].1,
+            EventOutcome::Refused(RefusalReason::CommitPages)
+        );
+        assert_eq!(
+            report.outcomes[1].1,
+            EventOutcome::Refused(RefusalReason::Fault)
+        );
+        cache.committed(&report);
+        let after = cache.project(&plan, viewer, &policy, &labels, image.sequenced(), None)?;
+        assert!(after.world.rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn projection_cache_skips_oversized_collaborative_history() {
+        use commonfabric_core_ir::collaborative::{Change, Edit};
+        let mut projection = Projection::default();
+        let key = RowKey {
+            relation: fixture::REL,
+            id: Id::from_bytes([1; 32]),
+        };
+        let state = projection
+            .world
+            .text
+            .entry((key, fixture::KEY))
+            .or_default();
+        let change = Change {
+            from: 0,
+            to: 32 * 1024,
+            insert: vec![65; 32 * 1024],
+        };
+        for _ in 0..=MAX_CACHED_PROJECTION_BYTES / (64 * 1024) {
+            state
+                .edits
+                .push(Edit::new(change.to, vec![change.clone()]).unwrap());
+        }
+        let mut cache = Worlds::default();
+        cache.retain_projection(
+            &fixture::fixture(),
+            (LineageId([1; 32]), [0; 32], [1; 32]),
+            Box::new(projection),
+        );
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn projection_cache_skips_oversized_expired_row_references() {
+        let mut projection = Projection::default();
+        projection.expired.insert(fixture::REL);
+        for n in 0..=MAX_CACHED_PROJECTION_BYTES / size_of::<([u8; 32], RelationId)>() {
+            let mut id = [0; 32];
+            id[..size_of::<usize>()].copy_from_slice(&n.to_be_bytes());
+            projection.references.insert(id, fixture::REL);
+        }
+        assert!(projection.world.rows.is_empty());
+        let mut cache = Worlds::default();
+        cache.retain_projection(
+            &fixture::fixture(),
+            (LineageId([1; 32]), [0; 32], [1; 32]),
+            Box::new(projection),
+        );
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn projection_cache_skips_a_world_after_a_seek_duplicates_long_keys() {
+        use commonfabric_core_exec::Datum;
+        use fixture::{HANDLER, KEY};
+
+        let plan = fixture::seek_plan();
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let first = fixture::baseline(&plan);
+        let mut projection = Projection::default();
+        let rows = (1..=6)
+            .map(|n| {
+                let mut row = fixture::confirmed(n, 1);
+                let text = format!("{n}{}", "a".repeat(1024 * 1024 - 1));
+                row.row
+                    .fields
+                    .insert(KEY.0, Stored::text(&Text::from(text.as_str())));
+                row
+            })
+            .collect();
+        projection
+            .update(&plan, &first.policy, &LabelStore::default(), rows, false)
+            .unwrap();
+        assert!(projection.world.projection_bytes() < MAX_CACHED_PROJECTION_BYTES / 2);
+        let labels = &mut projection.dictionary;
+        let (session, _) = first.policy.session(&first.session, 0, labels).unwrap();
+        let needle = Datum::new(Value::Text("miss".into()), labels.public());
+        let arg = Datum::new(Value::Record([(KEY.0, needle)].into()), labels.public());
+        Evaluator::new(
+            &verified,
+            &projection.world,
+            &session,
+            &SpaceIdentity::new(&[1; 32]),
+            &Default::default(),
+            &Default::default(),
+        )
+        .run_handler(HANDLER, vec![arg], 1, labels, 100_000)
+        .unwrap();
+        let mut cache = Worlds::default();
+        cache.retain_projection(
+            &plan,
+            (plan.header.lineage, first.policy.instance, [1; 32]),
+            Box::new(projection),
+        );
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn projection_cache_evicts_by_bytes_and_rejects_oversized_payloads() {
+        let mut cache = Worlds::default();
+        let mut plan = fixture::fixture();
+        plan.types[fixture::INT.0 as usize] = TypeDef::String;
+        let labels = LabelStore::default();
+        let policy = BrowserPolicy::default();
+        for (viewer, count) in [(1, 800), (2, 800), (3, 1600)] {
+            let mut projection = Projection::default();
+            let payload = Stored::text(&Text::from("a".repeat(12 * 1024).as_str()));
+            let rows = (0..count as u32)
+                .map(|n| {
+                    let mut row = fixture::confirmed(viewer, 1);
+                    row.row.id[..4].copy_from_slice(&n.to_be_bytes());
+                    row.row.fields.insert(fixture::KEY.0, payload.clone());
+                    row
+                })
+                .collect();
+            projection
+                .update(&plan, &policy, &labels, rows, false)
+                .unwrap();
+            cache.retain_projection(
+                &plan,
+                (plan.header.lineage, policy.instance, [viewer; 32]),
+                Box::new(projection),
+            );
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.entries.keys().next().unwrap().2[0], viewer.min(2));
+        }
+    }
+
+    #[test]
+    fn projection_cache_bounds_total_rows_and_skips_oversized_worlds() -> HostResult<()> {
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let labels = LabelStore::default();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let columns = client::storage_columns(&source, fixture::REL).unwrap();
+        let mut cache = Worlds::default();
+        for (viewer, count) in [
+            (1, MAX_CACHED_PROJECTION_ROWS / 2),
+            (2, MAX_CACHED_PROJECTION_ROWS / 2),
+            (3, 1),
+            (4, MAX_CACHED_PROJECTION_ROWS + 1),
+        ] {
+            let mut image = MemoryImage::new(Default::default());
+            let rows = (0..count).map(|n| {
+                let mut row = fixture::confirmed(viewer, 1).row;
+                row.id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+                row
+            });
+            let relation =
+                image
+                    .accounting()
+                    .build_relation(key(&source, fixture::REL), &columns, rows)?;
+            image.install_relation(relation, &Default::default(), &[])?;
+            let p = PrincipalId([viewer; 32]);
+            cache.active.insert(
+                (SessionId(viewer.into()), 1),
+                (source.header.lineage, policy.instance, p.0),
+            );
+            assert_eq!(
+                cache
+                    .project(&plan, p, &policy, &labels, image.sequenced(), None)?
+                    .world
+                    .rows
+                    .len(),
+                count
+            );
+            if viewer == 2 {
+                assert_eq!(cache.entries.len(), 2);
+            }
+            assert!(
+                cache
+                    .entries
+                    .values()
+                    .map(|e| e.world.rows.len())
+                    .sum::<usize>()
+                    <= MAX_CACHED_PROJECTION_ROWS
+            );
+        }
+        assert_eq!(
+            cache.entries.keys().map(|key| key.2[0]).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_projection_retains_bounded_dirty_rows_during_churn() -> HostResult<()> {
+        let labels = LabelStore::default();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let relation = key(&source, fixture::REL);
+        let mut cache = Worlds::default();
+        let reader = PrincipalId([1; 32]);
+        let writer = PrincipalId([2; 32]);
+        let columns = client::storage_columns(&source, fixture::REL).unwrap();
+        let row = |id| Row {
+            id,
+            partition: 0,
+            owner: writer.0,
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 1,
+            occurrence: None,
+            fields: [(fixture::KEY.0, Stored::Int(7))].into(),
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: Default::default(),
+        };
+        let mut changed = row([255; 32]);
+        changed.version = 2;
+        changed.fields.insert(fixture::KEY.0, Stored::Int(42));
+        let at = |batch| -> HostResult<_> {
+            let head = image::Positions {
+                batch,
+                ..Default::default()
+            };
+            let mut image = MemoryImage::new(head.clone());
+            let visible = if batch == 0 {
+                row(changed.id)
+            } else {
+                changed.clone()
+            };
+            let data = image
+                .accounting()
+                .build_relation(relation, &columns, [visible.into()])?;
+            image.install_relation(data, &head, &[])?;
+            Ok(image)
+        };
+        let key = RowKey {
+            relation: fixture::REL,
+            id: Id::from_bytes(changed.id),
+        };
+        let initial = cache.project(&plan, reader, &policy, &labels, at(0)?.sequenced(), None)?;
+        assert_eq!(
+            *initial.world.rows[&key].fields[&fixture::KEY].value,
+            commonfabric_core_exec::Value::Int(7)
+        );
+        drop(initial);
+        for n in 0..2048u64 {
+            cache.project(
+                &plan,
+                writer,
+                &policy,
+                &labels,
+                at(2 * n)?.sequenced(),
+                None,
+            )?;
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&n.to_le_bytes());
+            let mut create = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            create.upserts.push((relation, row(id)));
+            if n == 0 {
+                create.upserts.push((relation, changed.clone()));
+            }
+            cache.observe(&create);
+            cache.advance(0, 2 * n + 1);
+            let mut delete = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            delete.deletes.push((relation, id));
+            cache.observe(&delete);
+            cache.advance(0, 2 * n + 2);
+            assert!(
+                cache
+                    .entries
+                    .values()
+                    .all(|entry| entry.dirty.len() <= MAX_DIRTY_ROWS)
+            );
+        }
+        assert!(
+            !cache
+                .entries
+                .contains_key(&(source.header.lineage, policy.instance, reader.0))
+        );
+        let rebuilt =
+            cache.project(&plan, reader, &policy, &labels, at(4096)?.sequenced(), None)?;
+        assert_eq!(rebuilt.world.rows.len(), 1);
+        assert_eq!(
+            *rebuilt.world.rows[&key].fields[&fixture::KEY].value,
+            commonfabric_core_exec::Value::Int(42)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn projections_survive_contiguous_turns_and_invalidate_on_position_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let labels = LabelStore::open(&store).unwrap();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let mut cache = Worlds::default();
+        let at = |batch| {
+            MemoryImage::new(image::Positions {
+                generation: 1,
+                batch,
+                ..Default::default()
+            })
+        };
+        let p = PrincipalId([9; 32]);
+        let mut first = cache
+            .project(&plan, p, &policy, &labels, at(1).sequenced(), None)
+            .unwrap();
+        let public = first.dictionary.public();
+        first.classes.insert(42, public.clone());
+        drop(first);
+        cache.advance(1, 2);
+        let next = cache
+            .project(&plan, p, &policy, &labels, at(2).sequenced(), None)
+            .unwrap();
+        assert!(next.classes.contains_key(&42));
+        drop(next);
+        let mut after_gap = cache
+            .project(&plan, p, &policy, &labels, at(4).sequenced(), None)
+            .unwrap();
+        assert!(!after_gap.classes.contains_key(&42));
+        after_gap.classes.insert(42, public);
+        drop(after_gap);
+        let mut replacement = source.clone();
+        replacement.constants[0] = Constant::Value {
+            ty: fixture::INT,
+            value: Literal::Int { value: 99 },
+        };
+        let replacement = commonfabric_core_verify::verify_plan(&replacement).unwrap();
+        let same_lineage = cache
+            .project(&replacement, p, &policy, &labels, at(4).sequenced(), None)
+            .unwrap();
+        assert!(!same_lineage.classes.contains_key(&42));
+        drop(same_lineage);
+        for id in 0..20 {
+            cache
+                .project(
+                    &plan,
+                    PrincipalId([id; 32]),
+                    &policy,
+                    &labels,
+                    at(4).sequenced(),
+                    None,
+                )
+                .unwrap();
+            assert!(cache.entries.len() <= 8);
+        }
+    }
+}

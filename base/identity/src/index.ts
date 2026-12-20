@@ -1,3 +1,4 @@
+export { isCanonicalEd25519DID } from "./ed25519/utils.ts";
 export { PassKey } from "./pass-key.ts";
 export {
   decodeDelegation,
@@ -38,6 +39,7 @@ export { legacySpaceDid } from "./legacy-space.ts";
 export { hasPrincipalDIDShape, isPrincipalDID } from "./principal.ts";
 export { isMldsa65Did } from "./principals/mldsa65-principal.ts";
 export {
+  bindingStatement,
   BOUND_SIGNATURE_LENGTH,
   ED25519_SIGNATURE_LENGTH,
   MLDSA65_PRINCIPAL_SIGNATURE_LENGTH,

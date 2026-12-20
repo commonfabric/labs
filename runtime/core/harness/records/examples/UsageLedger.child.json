@@ -1,0 +1,82 @@
+{
+  "schema": {
+    "name": "UsageLedger",
+    "revision": 2
+  },
+  "session": "ses_91c2",
+  "runs": [
+    {
+      "run": "run_c1",
+      "records": [
+        {
+          "source": {
+            "kind": "attempt",
+            "attempt": "att_c1",
+            "adapter": "chat"
+          },
+          "usage": {
+            "model": "example-small",
+            "tokens": {
+              "input": 900,
+              "output": 60
+            },
+            "estimate_gap": "unsupported-pricing"
+          }
+        }
+      ],
+      "totals": {
+        "direct": {
+          "records": 1,
+          "tokens": [
+            {
+              "source": {
+                "adapter": "chat"
+              },
+              "records": 1,
+              "tokens": {
+                "input": 900,
+                "output": 60
+              }
+            }
+          ],
+          "reported_cost": {
+            "absent": "incomplete-coverage"
+          },
+          "estimated_cost": {
+            "absent": "unsupported-pricing"
+          }
+        },
+        "tool_calls": {
+          "records": 0,
+          "reported_cost": {
+            "absent": "no-records"
+          },
+          "estimated_cost": {
+            "absent": "no-records"
+          }
+        },
+        "with_children": {
+          "records": 1,
+          "tokens": [
+            {
+              "source": {
+                "adapter": "chat"
+              },
+              "records": 1,
+              "tokens": {
+                "input": 900,
+                "output": 60
+              }
+            }
+          ],
+          "reported_cost": {
+            "absent": "incomplete-coverage"
+          },
+          "estimated_cost": {
+            "absent": "unsupported-pricing"
+          }
+        }
+      }
+    }
+  ]
+}

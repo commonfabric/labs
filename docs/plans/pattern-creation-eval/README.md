@@ -17,7 +17,7 @@ independently while sharing one calibrated judge:
 2. **Pattern language and builder pipeline (starts at the spec seam).** Holds
    specs fixed and evolves the builder's prompt, documentation, example
    patterns, compiler error messages, harness, and pattern language for the
-   [compiled row runtime](https://github.com/commonfabric/labs/pull/10529).
+   [runtime](https://github.com/commonfabric/labs/pull/10529).
    Builds up as a curriculum from basic native patterns to core framework
    primitives to elaborate occasions.
 
@@ -37,12 +37,11 @@ The spec is the output of phase 1 and the input to phase 2. It holds:
 
 A spec describes what people see, hear, do together, and ask an `agent()` for —
 never iframe, DOM, SVG, or framework mechanics. Keeping implementation choices
-out of the spec lets phase 1 improvements transfer intact to the compiled row
-runtime.
+out of the spec lets phase 1 improvements transfer intact to the runtime.
 
 ## Native views first
 
-In the compiled row runtime, a pattern's views are written in the pattern
+In the runtime, a pattern's views are written in the pattern
 language unless the interaction needs more. A guest frame is for games, audio,
 custom graphics, and other rich interaction, and for anything the language does
 not support yet. The two are combined freely: a native pattern may hold one
@@ -61,7 +60,8 @@ the build, and the situations themselves.
 - **Research happens in three places.** The agent that prepares the spec
   researches the domain and hands on what it found. The agent that builds the
   pattern researches remaining implementation details mid-build. The pattern then
-  offers its people more, through [`agent()`](../../common/capabilities/agent.md).
+  can request further research through an
+  [agent effect](../../specs/compiled-row-runtime/10-effects-and-agents.md).
   Use all three freely: keeping private data from leaking is the runtime's task,
   through Contextual Flow Control, and no reason to leave research out.
 - **Unscreened web content upgrades labels rather than blocking builds.** When a
@@ -85,6 +85,9 @@ the build, and the situations themselves.
   instance serves one group and nobody has to set up or manage groups.
 
 ## Curriculum (for the pattern language pipeline)
+
+The [curriculum](curriculum/README.md) defines the builder inputs and the
+holdout evaluation for each tier.
 
 The builder pipeline does not jump straight to elaborate occasions. Its specs
 stack into three tiers so failures isolate cleanly:
@@ -269,7 +272,7 @@ loop changes nothing on its own until all seven pass.
 
 1. **Unscreened label upgrade (infrastructure unblock).** Implement atomic
    monotone file-label upgrade and `--network=none` loopback exemption in
-   gVisor, emit `resultLabel` for all labeled jobs in `agent-runner`, admit web
+   gVisor, emit `resultLabel` for all labeled jobs in the job host, admit web
    caveats in `pattern_preview`, and persist `resultLabel` onto placed patterns
    in `looms/primary`.
 2. **Package and calibrate the judge.** Turn the separated sub-judges (including
@@ -283,7 +286,7 @@ loop changes nothing on its own until all seven pass.
    dark-occasion Warp styling and `[ACTIVITY]` contradictions in
    `pattern-build.md`, and clarifying in-pattern `agent()` web capability), then
    iterate spec generation over the 30 situations and a hidden holdout set.
-4. **Pattern-language and builder loop (Pipeline 2, compiled row runtime).**
+4. **Pattern-language and builder loop (Pipeline 2, runtime).**
    When the new compiler and its test runner are steady, start at the spec seam
    with Tier 1 → Tier 2 → Tier 3 curriculum specs in a plain file workspace over
    the prompt, documentation, examples, error messages, and language.

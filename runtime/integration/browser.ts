@@ -9,7 +9,6 @@ import { removeDirectory } from "@commonfabric/test-support/remove-directory";
 import { astralBinaryPath } from "./astral-adapter.ts";
 import { BrowserProcess } from "./browser-process.ts";
 import { Page } from "./page.ts";
-import { collectPatternCoverage } from "./pattern-coverage.ts";
 
 const DEFAULT_ASTRAL_TIMEOUT = 60_000;
 
@@ -53,9 +52,6 @@ export class Browser {
       await this.#process!.newPage(url, options),
       { timeout: this.#timeout },
     );
-    // The worker's pattern-coverage hits live in the page's realm and go with
-    // the document. A page that booted no runtime hands over nothing here.
-    page.addBeforeUnloadHook(() => collectPatternCoverage(page));
     return page;
   }
 

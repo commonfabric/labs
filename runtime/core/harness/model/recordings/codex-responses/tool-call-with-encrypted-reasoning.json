@@ -1,0 +1,89 @@
+{
+  "about": "A tool call beside encrypted reasoning, both in the last event's own output.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-codex-responses.test.ts, \"Codex Responses client normalizes tool calls and preserves encrypted continuation\"",
+  "format": "codex-responses",
+  "request": {
+    "session": "run-tools",
+    "model": {
+      "gateway": "main",
+      "model": "gpt-5.4"
+    },
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "read"
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/backend-api/codex/responses",
+  "sent": {
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "input": [
+      {
+        "content": [
+          {
+            "text": "read",
+            "type": "input_text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "instructions": "You are a helpful assistant.",
+    "model": "gpt-5.4",
+    "parallel_tool_calls": true,
+    "prompt_cache_key": "run-tools",
+    "reasoning": {
+      "summary": "auto"
+    },
+    "store": false,
+    "stream": true,
+    "tool_choice": "auto"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "response": {
+          "id": "resp_tools",
+          "output": [
+            {
+              "encrypted_content": "encrypted-state",
+              "id": "rs_1",
+              "summary": [],
+              "type": "reasoning"
+            },
+            {
+              "arguments": "{\"path\":\"README.md\"}",
+              "call_id": "call_1",
+              "id": "fc_1",
+              "name": "read_file",
+              "type": "function_call"
+            }
+          ],
+          "status": "completed"
+        },
+        "type": "response.completed"
+      }
+    ]
+  },
+  "expect": {
+    "calls": [
+      {
+        "tool": "read_file",
+        "input": {
+          "path": "README.md"
+        }
+      }
+    ],
+    "continuation": true
+  }
+}

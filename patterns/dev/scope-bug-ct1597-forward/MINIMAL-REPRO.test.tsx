@@ -1,49 +1,36 @@
-/**
- * Test: a per-user value read in a computed header block renders.
- *
- * The repro reads a `PerUser` input inside a `computed()` that sits in
- * `cf-screen`'s header slot, which once blanked the whole body. The test
- * checks the header shows the question and the value the computed read, and
- * that the body below it renders too, for an empty name and for a set one.
- */
-import { assert, NAME, pattern, TESTS, UI } from "commonfabric";
-import {
-  findNodeByProp,
-  hasText,
-} from "../../tools/test-support/vnode-helpers.ts";
-import MinimalRepro from "./MINIMAL-REPRO.tsx";
+/** Renders a per-user name in the question header. */
 
-export default pattern(() => {
-  const unnamed = MinimalRepro({});
-  const named = MinimalRepro({ question: "Lunch?", myName: "  Ada  " });
+import { control, test } from "@commonfabric/pattern-language/test";
 
-  const assert_named = assert(() => unnamed[NAME] === "ct1597-minimal-repro");
+import Subject from "./main.tsx";
 
-  const assert_header_reads_empty_name = assert(() =>
-    hasText(findNodeByProp(unnamed[UI], "slot", "header"), 'me is: ""') &&
-    hasText(
-      findNodeByProp(unnamed[UI], "slot", "header"),
-      "Where should we eat?",
-    )
-  );
-
-  // The computed trims the name it reads, so the header shows it without the
-  // padding it was given.
-  const assert_header_reads_name = assert(() =>
-    hasText(findNodeByProp(named[UI], "slot", "header"), 'me is: "Ada"') &&
-    hasText(findNodeByProp(named[UI], "slot", "header"), "Lunch?")
-  );
-
-  const assert_body_renders = assert(() =>
-    hasText(unnamed[UI], "(body") && hasText(named[UI], "(body")
-  );
-
-  return {
-    [TESTS]: [
-      { assertion: assert_named },
-      { assertion: assert_header_reads_empty_name },
-      { assertion: assert_header_reads_name },
-      { assertion: assert_body_renders },
-    ],
-  };
-});
+/** Both instances keep the body below the header. */
+export const header =
+  test("renders default and trimmed names with their questions", (t) => {
+    const owner = t.owner("Ada");
+    const reader = t.reader("Bea");
+    const empty = Subject({});
+    const named = Subject({ question: "Lunch?", myName: "  Ada  " });
+    return [
+      owner.sees(empty.name, "ct1597-minimal-repro"),
+      owner.fills(
+        control("banner", 'Where should we eat? me is: ""', empty),
+        "",
+      ),
+      owner.fills(control("banner", 'Lunch? me is: "Ada"', named), ""),
+      owner.fills(
+        control("main", "(body — renders below the header)", empty),
+        "",
+      ),
+      owner.fills(
+        control("main", "(body — renders below the header)", named),
+        "",
+      ),
+      // The creation input seeds every viewer's slot.
+      reader.fills(
+        control("banner", 'Where should we eat? me is: ""', empty),
+        "",
+      ),
+      reader.fills(control("banner", 'Lunch? me is: "Ada"', named), ""),
+    ];
+  });

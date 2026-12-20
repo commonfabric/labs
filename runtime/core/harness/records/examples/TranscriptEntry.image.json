@@ -1,0 +1,19 @@
+{
+  "schema": {
+    "name": "TranscriptEntry",
+    "revision": 2
+  },
+  "session": "ses_b20c",
+  "position": 13,
+  "time": 1797242413000,
+  "run": "run_q3",
+  "kind": "prompt",
+  "body": {
+    "role": "context",
+    "image": {
+      "digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "media_type": "image/png",
+      "bytes": 20480
+    }
+  }
+}

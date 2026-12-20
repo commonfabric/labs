@@ -1,52 +1,39 @@
-import { action, assert, pattern, TESTS, UI } from "commonfabric";
-import {
-  findElementByText,
-  findNodeById,
-  fireEvent,
-  hasText,
-} from "../../tools/test-support/vnode-helpers.ts";
+/** Compares two initial states and activates each checkbox in the rendered view. */
+
+import { control, test } from "@commonfabric/pattern-language/test";
+
 import CheckboxDemo from "./main.tsx";
 
-// What the tracked checkbox reports when it is toggled.
-const toggleTracked = (root: unknown, checked: boolean): void =>
-  fireEvent(
-    findElementByText(root, "cf-checkbox", "Enable Tracked Feature"),
-    "oncf-change",
-    { detail: { checked } },
-    "the tracked checkbox",
-  );
-
-export default pattern(() => {
-  const off = CheckboxDemo({ simpleEnabled: false, trackedEnabled: false });
-  const on = CheckboxDemo({ simpleEnabled: true, trackedEnabled: false });
-
-  const action_check_tracked = action(() => toggleTracked(off[UI], true));
-  const action_uncheck_tracked = action(() => toggleTracked(off[UI], false));
-
-  const assert_simple_status_follows_cell = assert(() =>
-    hasText(findNodeById(off[UI], "feature-status"), "Feature is disabled") &&
-    hasText(findNodeById(on[UI], "feature-status"), "Feature is enabled!")
-  );
-  const assert_tracked_starts_disabled = assert(() =>
-    off.trackedEnabled.get() === false && hasText(off[UI], "Value: ⚠ Disabled")
-  );
-  const assert_tracked_enabled = assert(() =>
-    off.trackedEnabled.get() === true && hasText(off[UI], "Value: ✓ Enabled")
-  );
-  const assert_tracked_disabled_again = assert(() =>
-    off.trackedEnabled.get() === false && off.simpleEnabled.get() === false
-  );
-
-  return {
-    [TESTS]: [
-      { assertion: assert_simple_status_follows_cell },
-      { assertion: assert_tracked_starts_disabled },
-      { action: action_check_tracked },
-      { assertion: assert_tracked_enabled },
-      { action: action_uncheck_tracked },
-      { assertion: assert_tracked_disabled_again },
-    ],
-    off,
-    on,
-  };
-});
+/** A fill with no input binding checks the exact text of the unique status node. */
+export const features =
+  test("toggles the tracked feature independently of the simple one", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const off = CheckboxDemo({ simpleEnabled: false, trackedEnabled: false });
+    const on = CheckboxDemo({ simpleEnabled: true, trackedEnabled: false });
+    return [
+      ada.sees(off.name, "Checkbox Demo"),
+      ada.fills(control("status", "⚠ Feature is disabled", off), ""),
+      ada.fills(control("status", "✓ Feature is enabled!", on), ""),
+      ada.sees(off.trackedEnabled, false),
+      ada.fills(control("status", "Value: ⚠ Disabled", off), ""),
+      ada.presses(control("checkbox", "Enable Tracked Feature", off)),
+      ada.sees(off.trackedEnabled, true),
+      ada.fills(control("status", "Value: ✓ Enabled", off), ""),
+      ada.fills(control("log", "Checkbox toggled to true", off), ""),
+      ben.sees(off.trackedEnabled, true),
+      ben.lacks(control("log", "Checkbox toggled to true", off)),
+      ada.presses(control("checkbox", "Enable Tracked Feature", off)),
+      ada.sees(off.trackedEnabled, false),
+      ada.sees(off.simpleEnabled, false),
+      ada.fills(control("status", "Value: ⚠ Disabled", off), ""),
+      ada.fills(control("log", "Checkbox toggled to false", off), ""),
+      ben.presses(control("checkbox", "Enable Simple Feature", off)),
+      ada.sees(off.simpleEnabled, true),
+      ada.sees(off.trackedEnabled, false),
+      ada.fills(control("status", "✓ Feature is enabled!", off), ""),
+      ben.presses(control("checkbox", "Enable Simple Feature", on)),
+      ada.sees(on.simpleEnabled, false),
+      ada.sees(off.simpleEnabled, true),
+    ];
+  });

@@ -1,0 +1,25 @@
+{
+  "rows": [
+    {
+      "relation": "/PerSpace",
+      "fields": {
+        "title": "Our garden notebook",
+        "content": "## Welcome to the garden!\n\nWhat should we plant together? Add an idea or leave a comment.\n\n- **Basil** for the sunny windowsill\n- Mint for iced tea",
+        "lastId": 1
+      }
+    },
+    {
+      "relation": "comments",
+      "singleton": false,
+      "fields": {
+        "id": 1,
+        "author": { "principal": true },
+        "authorName": "Garden host",
+        "quote": "Mint for iced tea",
+        "body": "I can bring a cutting. Does anyone have a spare pot?",
+        "status": { "enum": 0 },
+        "createdAt": 0
+      }
+    }
+  ]
+}

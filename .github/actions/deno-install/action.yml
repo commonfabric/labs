@@ -28,8 +28,9 @@ runs:
         fi
 
         binary_entrypoints=(
-          runtime/toolshed/index.ts
-          runtime/cli/mod.ts
+          runtime/shell/scripts/row-assets.ts
+          runtime/shell/src/row/start.ts
+          runtime/client/src/worker/core-worker.ts
         )
 
         if deno install --cached-only "${frozen_arg[@]}" &&

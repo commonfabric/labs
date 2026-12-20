@@ -1,0 +1,521 @@
+//! The connector owns bytes and pending charges outside space backups.
+//! All accesses run under the space writer turn, including collection.
+
+use super::{
+    CreationPolicy, Peer, SpaceId,
+    create::{Shared, Turn},
+    views::Demand,
+};
+use crate::{
+    HostResult,
+    auth::{did, hex},
+    lifecycle::now,
+    protocol::{Dictionaries, ReadOptions, SubscribeMessage},
+};
+use commonfabric_core_exec::{Datum, Value, space_instance::PrincipalId};
+use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary};
+use commonfabric_core_store::{
+    binding::Store,
+    schema::{BlobRef, Upload},
+};
+use hmac::Mac;
+use rusqlite::{Connection, params};
+use std::rc::Rc;
+
+pub(crate) struct Delivery {
+    pub request: SubscribeMessage,
+    pub file: BlobRef,
+    pub hash: commonfabric_core_ir::plan::PlanHash,
+    pub controls: super::application::Controls,
+}
+
+pub(crate) struct Location {
+    pub instance: SpaceId,
+    pub view: u32,
+    pub row: SpaceId,
+    pub column: u32,
+    pub path: Vec<u32>,
+}
+
+fn connector(store: &Store) -> HostResult<Connection> {
+    let db = Connection::open(store.path().with_file_name("files.sqlite"))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS files(hash BLOB PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS pending(id BLOB PRIMARY KEY, principal BLOB NOT NULL,
+        hash BLOB NOT NULL, size INTEGER NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS pending_actor ON pending(principal);
+        CREATE INDEX IF NOT EXISTS pending_hash ON pending(hash);")?;
+    Ok(db)
+}
+
+fn record(actor: PrincipalId, file: &BlobRef, dates: &[u8]) -> Vec<u8> {
+    [
+        file.space.as_slice(),
+        &actor.0,
+        &file.hash,
+        &file.size.to_le_bytes(),
+        dates,
+        file.media_type.as_bytes(),
+    ]
+    .concat()
+}
+
+fn store_file(
+    store: &Store,
+    policy: &CreationPolicy,
+    actor: PrincipalId,
+    file: &BlobRef,
+    bytes: &[u8],
+    time: u64,
+) -> HostResult<Option<Vec<u8>>> {
+    if policy.max_file_bytes == 0
+        || bytes.len() > policy.max_file_bytes
+        || policy.upload_lifetime_ms == 0
+    {
+        return Ok(None);
+    }
+    let expires = time
+        .checked_add(policy.upload_lifetime_ms)
+        .ok_or("Upload expiry overflow")?;
+    let mut code = [time.to_le_bytes(), expires.to_le_bytes()].concat();
+    let mac = store
+        .space_identity()?
+        .upload_code(&record(actor, file, &code));
+    code.extend(mac.finalize().into_bytes());
+    let id = content_hash(&code);
+    let mut db = connector(store)?;
+    let tx = db.transaction()?;
+    let mut total = file.size;
+    {
+        let mut query =
+            tx.prepare("SELECT id,size FROM pending WHERE principal=? AND expires>? AND id<>?")?;
+        for item in query.query_map(params![actor.0, time, id], |r| {
+            Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, u64>(1)?))
+        })? {
+            let (claim, size) = item?;
+            if !store.file_claimed(&claim)? {
+                total = total.saturating_add(size);
+            }
+        }
+    }
+    if total > policy.max_pending_file_bytes {
+        return Ok(None);
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO files VALUES(?,?)",
+        (file.hash, bytes),
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO pending VALUES(?,?,?,?,?)",
+        params![id, actor.0, file.hash, file.size, expires],
+    )?;
+    tx.commit()?;
+    Ok(Some(code))
+}
+
+fn verify(
+    store: &Store,
+    actor: PrincipalId,
+    file: &BlobRef,
+    receipt: &[u8],
+    time: u64,
+) -> Option<Upload> {
+    let (dates, code) = receipt.split_first_chunk::<16>()?;
+    let received_at = u64::from_le_bytes(dates[..8].try_into().ok()?);
+    let expires = u64::from_le_bytes(dates[8..].try_into().ok()?);
+    if time < received_at || time >= expires || file.space != store.space_genesis().ok()??.space_id
+    {
+        return None;
+    }
+    store
+        .space_identity()
+        .ok()?
+        .upload_code(&record(actor, file, dates))
+        .verify_slice(code)
+        .ok()?;
+    let id = content_hash(receipt);
+    if store.file_retired(&id).ok()? {
+        return None;
+    }
+    connector(store)
+        .ok()?
+        .query_row("SELECT 1 FROM files WHERE hash=?", [file.hash], |_| Ok(()))
+        .ok()?;
+    Some(Upload { id, received_at })
+}
+
+/// Only this transition turns untrusted event data into a storable file.
+/// RULING-PENDING(LABEL-105) The name keeps its ordinary argument label.
+pub(crate) fn admit(
+    datum: &mut Datum,
+    actor: PrincipalId,
+    store: Option<&Store>,
+    labels: &mut LabelDictionary,
+) -> Option<()> {
+    let child = |d: &mut Datum| admit(d, actor, store, labels);
+    match Rc::make_mut(&mut datum.value) {
+        Value::Record(fields) => fields.values_mut().try_for_each(child),
+        Value::Array(items) | Value::Set(items) => items.iter_mut().try_for_each(child),
+        Value::Map(items) => items
+            .iter_mut()
+            .flat_map(|(k, v)| [k, v])
+            .try_for_each(child),
+        Value::Some(d) | Value::Union { payload: d, .. } => admit(d, actor, store, labels),
+        Value::Upload(input) => {
+            let (mut file, code) = *input.clone();
+            file.upload = Some(Box::new(verify(store?, actor, &file, &code, now())?));
+            let mut label = Label {
+                confidentiality: labels
+                    .resolve(&datum.label)
+                    .ok()?
+                    .confidentiality()
+                    .to_vec(),
+                integrity: vec![
+                    IntegrityAtom::AuthoredBy {
+                        sender: did(&actor.0),
+                        message_id: None,
+                    },
+                    commonfabric_core_exec::runtime::file_evidence(&file)?,
+                ],
+            };
+            label.integrity.sort();
+            *datum = Datum::new(Value::Blob(Box::new(file)), labels.intern(label).ok()?);
+            Some(())
+        }
+        Value::Blob(_) => None,
+        _ => Some(()),
+    }
+}
+
+impl Shared {
+    pub(crate) fn upload(
+        &self,
+        mut turn: Turn,
+        peer: &Peer,
+        media_type: String,
+        bytes: &[u8],
+    ) -> Option<Result<serde_json::Value, ()>> {
+        turn.slot.wake(self, turn.id).ok()?;
+        let live = turn.slot.live.as_ref()?;
+        peer.verified.live(now()).ok()?;
+        if !peer.access(live)?.can_write() {
+            return None;
+        }
+        let file = BlobRef {
+            space: turn.id,
+            hash: content_hash(bytes),
+            size: bytes.len() as u64,
+            media_type,
+            upload: None,
+        };
+        let jobs = self.root.join("file-jobs");
+        std::fs::create_dir_all(&jobs).ok()?;
+        // The marker survives a restart. The live sweeper receives the
+        // deadline directly while the writer still owns this space.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(jobs.join(hex(&turn.id)))
+            .ok()?;
+        let staged = now();
+        let Some(code) = store_file(
+            live.core.store(),
+            &self.policy,
+            peer.session.principal,
+            &file,
+            bytes,
+            staged,
+        )
+        .ok()?
+        else {
+            return Some(Err(()));
+        };
+        self.schedule_file_collection(
+            turn.id,
+            staged
+                .saturating_add(self.policy.upload_lifetime_ms)
+                .saturating_add(self.policy.file_retention_ms),
+        );
+        Some(Ok(
+            serde_json::json!({"hash":hex(&file.hash),"mediaType":file.media_type,"size":file.size,"receipt":hex(&code)}),
+        ))
+    }
+
+    pub(crate) fn fetch(
+        &self,
+        mut turn: Turn,
+        peer: &Peer,
+        at: Location,
+    ) -> Option<(String, Vec<u8>)> {
+        turn.slot.wake(self, turn.id).ok()?;
+        let live = turn.slot.live.as_ref()?;
+        peer.verified.live(now()).ok()?;
+        if !peer.active() || !peer.read_access(live)?.can_read() {
+            return None;
+        }
+        let verify = |request: SubscribeMessage, branch, sent: &BlobRef, engine| {
+            let mut fresh =
+                Demand::new(live, peer, &request, &ReadOptions::default(), branch, None)?;
+            if let Some((hash, controls)) = engine {
+                fresh.application.as_mut()?.for_fetch(hash, controls)?;
+            }
+            fresh.release(
+                live,
+                peer,
+                request.sub_id,
+                &mut Dictionaries::default(),
+                false,
+            )?;
+            let current = fresh.application.as_ref()?.file(request.sub_id, &at)?;
+            (current == sent && current.space == turn.id).then(|| current.clone())
+        };
+        let file = live
+            .subscribers
+            .get(&peer.id)
+            .and_then(|watcher| {
+                watcher.demands.iter().find_map(|(&sub, demand)| {
+                    let sent = demand.application.as_ref()?.file(sub, &at)?;
+                    let request = SubscribeMessage {
+                        sub_id: sub,
+                        request_id: demand.request,
+                        space: turn.id.to_vec(),
+                        instance: at.instance.to_vec(),
+                        view: demand.view,
+                        parameters: demand.parameters.clone(),
+                        window: demand.window.clone(),
+                        held_plan_hashes: vec![],
+                        positions: None,
+                        include_changes: false,
+                    };
+                    verify(request, demand.branch, sent, None)
+                })
+            })
+            .or_else(|| {
+                let delivery = live.engine.as_ref()?.delivered_file(peer, &at)?;
+                verify(
+                    delivery.request,
+                    None,
+                    &delivery.file,
+                    Some((delivery.hash, delivery.controls)),
+                )
+            })?;
+        let db = connector(live.core.store()).ok()?;
+        let bytes = db
+            .query_row(
+                "SELECT bytes FROM files WHERE hash=? AND length(bytes)=?",
+                (file.hash, file.size),
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .ok()?;
+        (content_hash(&bytes) == file.hash).then_some((file.media_type, bytes))
+    }
+
+    fn schedule_file_collection(&self, id: SpaceId, deadline: u64) {
+        self.file_deadlines
+            .lock()
+            .unwrap()
+            .entry(id)
+            .and_modify(|at| *at = (*at).min(deadline))
+            .or_insert(deadline);
+        if let Some(signal) = self.parking_signal() {
+            let _ = signal.try_send(());
+        }
+    }
+
+    pub(super) fn collect_files(&self) -> HostResult<()> {
+        let root = self.root.join("file-jobs");
+        if !root.try_exists()? {
+            return Ok(());
+        }
+        for job in std::fs::read_dir(root)? {
+            let job = job?;
+            let Some(id) = crate::auth::decode_hex(&job.file_name().to_string_lossy()) else {
+                continue;
+            };
+            let Some(mut turn) = self.available(id) else {
+                continue;
+            };
+            let time = now();
+            if turn.slot.live.is_none()
+                && self
+                    .file_deadlines
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .is_some_and(|next| *next > time)
+            {
+                continue;
+            }
+            turn.slot.wake(self, id)?;
+            if let Some(live) = &turn.slot.live {
+                let next = collect(live.core.store(), self.policy.file_retention_ms, time)?;
+                self.file_deadlines.lock().unwrap().insert(id, next);
+            } else {
+                std::fs::remove_file(job.path())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn collect(store: &Store, retention: u64, time: u64) -> HostResult<u64> {
+    let mut db = connector(store)?;
+    let tx = db.transaction()?;
+    let cutoff = time.saturating_sub(retention);
+    {
+        let mut query = tx.prepare("SELECT id FROM pending")?;
+        let ids = query
+            .query_map([], |r| r.get::<_, [u8; 32]>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in ids {
+            if store.file_claimed(&id)? {
+                tx.execute("DELETE FROM pending WHERE id=?", [id])?;
+            }
+        }
+    }
+    tx.execute("DELETE FROM pending WHERE expires<=?", [cutoff])?;
+    let mut next = tx
+        .query_row("SELECT MIN(expires) FROM pending", [], |r| {
+            r.get::<_, Option<u64>>(0)
+        })?
+        .unwrap_or(u64::MAX);
+    {
+        let mut query = tx.prepare("SELECT hash FROM files WHERE NOT EXISTS (SELECT 1 FROM pending WHERE pending.hash=files.hash)")?;
+        let hashes = query
+            .query_map([], |r| r.get::<_, [u8; 32]>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for hash in hashes {
+            if let Some(removed) = store.file_unheld_since(&hash)? {
+                if removed <= cutoff {
+                    tx.execute("DELETE FROM files WHERE hash=?", [hash])?;
+                } else {
+                    next = next.min(removed);
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(next.saturating_add(retention))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_ir::{
+        identity::{Id, SiteId},
+        plan::LineageId,
+    };
+    use commonfabric_core_store::{
+        instances::{Labeled, StateKey},
+        schema::Value as Stored,
+        space::Genesis,
+    };
+
+    #[test]
+    fn t_effect_20_receipts_pending_budget_and_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        store.prepare_instances().unwrap();
+        let alice = PrincipalId([1; 32]);
+        let bob = PrincipalId([2; 32]);
+        let space = [3; 32];
+        store
+            .initialize_space(Genesis {
+                space_id: space,
+                first_owner: alice,
+                root_lineage: None,
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let policy = CreationPolicy {
+            max_file_bytes: 3,
+            max_pending_file_bytes: 3,
+            upload_lifetime_ms: 10,
+            ..Default::default()
+        };
+        let file = BlobRef {
+            space,
+            hash: content_hash(b"abc"),
+            size: 3,
+            media_type: "image/png".into(),
+            upload: None,
+        };
+        let upload = |who, at| store_file(&store, &policy, who, &file, b"abc", at).unwrap();
+        let db = connector(&store).unwrap();
+        let count = || {
+            db.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, usize>(0))
+                .unwrap()
+        };
+        let a = upload(alice, 100).unwrap();
+        assert!(upload(alice, 101).is_none());
+        let b = upload(bob, 100).unwrap();
+        assert_eq!(count(), 1);
+        assert_ne!(a, b);
+        assert!(verify(&store, bob, &file, &a, 109).is_none());
+        assert!(verify(&store, alice, &file, &a, 110).is_none());
+        for bad in [
+            BlobRef {
+                space: [9; 32],
+                ..file.clone()
+            },
+            BlobRef {
+                size: 2,
+                ..file.clone()
+            },
+            BlobRef {
+                media_type: "text/html".into(),
+                ..file.clone()
+            },
+            BlobRef {
+                hash: [0; 32],
+                ..file.clone()
+            },
+        ] {
+            assert!(verify(&store, alice, &bad, &a, 109).is_none());
+        }
+        collect(&store, 5, 114).unwrap();
+        assert_eq!(count(), 1);
+        collect(&store, 5, 115).unwrap();
+        assert_eq!(count(), 0);
+        // Replay the same clock and signing identity with the order reversed.
+        assert_eq!(upload(bob, 100).unwrap(), b);
+        assert_eq!(upload(alice, 100).unwrap(), a);
+        let mut held = file.clone();
+        held.upload = Some(Box::new(verify(&store, alice, &held, &a, 109).unwrap()));
+        let key = StateKey {
+            site: SiteId([1; 32]),
+            lineage: LineageId([2; 32]),
+            partition: &alice.0,
+        };
+        let owner = Id::from_bytes([3; 32]);
+        let empty = Labeled {
+            label: 0,
+            value: Stored::Array(vec![]),
+        };
+        let value = Stored::Blob(Box::new(held));
+        let pair = Labeled {
+            label: 0,
+            value: Stored::Array(vec![Some(value.clone()), Some(value)]),
+        };
+        store
+            .write(|w| w.handle_state(key, owner, &empty, |_, _| Ok(pair.clone())))
+            .unwrap();
+        assert!(store.file_unheld_since(&file.hash).unwrap().is_none());
+        store
+            .write(|w| w.handle_state(key, owner, &empty, |_, _| Ok(empty.clone())))
+            .unwrap();
+        assert!(verify(&store, alice, &file, &a, 109).is_none());
+        assert!(verify(&store, bob, &file, &b, 109).is_some());
+        store
+            .write(|w| w.handle_state(key, owner, &empty, |_, _| Ok(pair.clone())))
+            .unwrap();
+        collect(&store, 5, 115).unwrap();
+        assert_eq!(count(), 1);
+        store.write(|w| w.remove_owned(owner)).unwrap();
+        let removed = store.file_unheld_since(&file.hash).unwrap().unwrap();
+        collect(&store, 5, removed + 4).unwrap();
+        assert_eq!(count(), 1);
+        collect(&store, 5, removed + 5).unwrap();
+        assert_eq!(count(), 0);
+    }
+}

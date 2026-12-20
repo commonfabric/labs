@@ -1,0 +1,29 @@
+[package]
+name = "harness-store"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+# Faults a test injects: a writer that stops as a killed process does, and a
+# commit that takes long. Off in every release.
+faults = []
+
+# The records crate is empty on WebAssembly, so this crate is too and needs
+# nothing there.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom = "0.4"
+harness-records = { path = "../records" }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+
+# The store reads the user it runs as, to refuse a directory that belongs to
+# another (AGENT-37).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "sync"] }

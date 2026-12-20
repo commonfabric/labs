@@ -1,0 +1,13 @@
+{"id":"req_0","method":"connect","params":{"secret":"example-connection-secret","keys":["open-b20c"]}}
+{"id":"req_0","result":{"sessions":[{"key":"open-b20c","session":"ses_b20c"}]}}
+{"id":"req_1","method":"events.follow","params":{"session":"ses_b20c","from":8}}
+{"id":"req_1","result":{}}
+{"id":"req_2","method":"turn.start","params":{"session":"ses_b20c","parts":[{"role":"context","text":"Say which breads are left."}]}}
+{"id":"req_2","result":{"turn":"turn_x2","run":"run_x2"}}
+{"follow":"req_1","event":{"id":"evo_0008","session":"ses_b20c","position":8,"time":1797242408000,"turn":"turn_f1","run":"run_f1","kind":"run-failed","body":{"report":{"session":"ses_b20c","turn":"turn_f1","run":"run_f1","outcome":{"state":"failed","failure":{"class":"limit","boundary":"run","message":"The run reached its limit on model requests.","limit":"model-requests","owed":[{"result":{"schema":{"type":"object","properties":{"order":{"type":"string"}},"required":["order"]}}},{"receipt":{"name":"order_receipt"}}]}},"started":1797242401000,"ended":1797242407000,"mode":"disabled","reduced_assurance":[{"reason":"mode","mode":"disabled"}],"usage":{"direct":{"records":1,"tokens":[{"source":{"adapter":"chat"},"records":1,"tokens":{"input":420,"output":35}}],"reported_cost":{"total":{"amount":0.0004,"currency":"USD"}},"estimated_cost":{"total":{"amount":0.00042,"currency":"USD","price_table":"deployment-prices","price_table_version":"2026-12-01"}}},"tool_calls":{"records":0,"reported_cost":{"absent":"no-records"},"estimated_cost":{"absent":"no-records"}},"with_children":{"records":1,"tokens":[{"source":{"adapter":"chat"},"records":1,"tokens":{"input":420,"output":35}}],"reported_cost":{"total":{"amount":0.0004,"currency":"USD"}},"estimated_cost":{"total":{"amount":0.00042,"currency":"USD","price_table":"deployment-prices","price_table_version":"2026-12-01"}}}}}}}}
+{"id":"req_3","method":"turn.cancel","params":{"session":"ses_b20c"}}
+{"id":"req_3","result":{"turn":"turn_x2","run":"run_x2"}}
+{"follow":"req_1","event":{"id":"evo_0009","session":"ses_b20c","position":9,"time":1797242409000,"turn":"turn_x2","run":"run_x2","kind":"turn-started","body":{"turn":"turn_x2","run":"run_x2","parts":[{"role":"context","text":"Say which breads are left."}]}}}
+{"follow":"req_1","event":{"id":"evo_0010","session":"ses_b20c","position":10,"time":1797242410000,"turn":"turn_x2","run":"run_x2","kind":"cancel-requested","body":{}}}
+{"id":"req_4","method":"events.stop","params":{"follow":"req_1"}}
+{"id":"req_4","result":{"next":11}}

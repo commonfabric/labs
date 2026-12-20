@@ -3,9 +3,8 @@
  * Includes Leaflet core CSS and cf-* theme integration
  */
 
-import { css } from "lit";
-
-export const styles = css`
+/** Leaflet and control rules installed with the map layer. */
+export const styles = `
   /*
   ** Leaflet Core CSS (v1.9.4)
   **
@@ -437,7 +436,7 @@ export const styles = css`
   .leaflet-default-icon-path {
     /* used only in path-guessing heuristic, see L.Icon.Default */
     /* Disabled in Shadow DOM: the default marker icons cannot be resolved from relative paths.
-      The cf-map component uses custom emoji markers instead, so these icons are not needed. */
+      The cf-map component uses custom pins instead, so these icons are not needed. */
     /* background-image: url(images/marker-icon.png); */
   }
 
@@ -706,11 +705,11 @@ export const styles = css`
     isolation: isolate;
 
     /* Default color values if not provided */
-    --background: #ffffff;
-    --foreground: var(--cf-colors-gray-900, #16181d);
-    --border: var(--cf-colors-gray-300, #d5d7dd);
-    --primary: var(--cf-colors-primary-500, #4979fa);
-    --ring: var(--cf-colors-primary-500, #4979fa);
+    --background: var(--cf-theme-color-surface, #ffffff);
+    --foreground: var(--cf-theme-color-text, #16181d);
+    --border: var(--cf-theme-color-border, #d5d7dd);
+    --primary: var(--cf-theme-color-primary, #4979fa);
+    --ring: var(--cf-theme-color-primary, #4979fa);
   }
 
   .map-container {
@@ -723,11 +722,11 @@ export const styles = css`
   }
 
   /* Override Leaflet container background with theme */
-  .map-container .leaflet-container {
+  .map-container.leaflet-container {
     width: 100%;
     height: 100%;
     background: var(--cf-colors-gray-100, #f2f3f6);
-    font-family: var(--cf-font-family, inherit);
+    font-family: var(--cf-theme-font-family, inherit);
   }
 
   /*
@@ -757,7 +756,7 @@ export const styles = css`
     margin: var(--cf-spacing-3, 0.75rem) var(--cf-spacing-4, 1rem);
     font-size: var(--cf-font-size-sm, 0.875rem);
     line-height: var(--cf-line-height-normal, 1.5);
-    font-family: var(--cf-font-family, inherit);
+    font-family: var(--cf-theme-font-family, inherit);
   }
 
   /* Simple popup styling */
@@ -779,7 +778,7 @@ export const styles = css`
   }
 
   .popup-description {
-    color: var(--cf-colors-gray-600, #5b5f65);
+    color: var(--cf-theme-color-text-muted, #5b5f65);
     font-size: var(--cf-font-size-sm, 0.875rem);
     margin: 0;
   }
@@ -839,7 +838,7 @@ export const styles = css`
   /* Attribution theming */
   .leaflet-container .leaflet-control-attribution {
     background: var(--background, rgba(255, 255, 255, 0.9));
-    color: var(--cf-colors-gray-600, #5b5f65);
+    color: var(--cf-theme-color-text-muted, #5b5f65);
     font-size: var(--cf-font-size-xs, 0.75rem);
     border-top: 1px solid var(--border, #e2e8f0);
   }
@@ -854,32 +853,15 @@ export const styles = css`
     outline-offset: 2px;
   }
 
-  /*
-  ** Custom Marker Icon Styles
-  **
-  ** Styles for divIcon-based markers (emoji and default)
-  */
-
-  /* Default marker icon (SVG pin) */
-  .cf-map-default-marker {
-    background: transparent !important;
-    border: none !important;
+  .map-pin {
+    background: var(--cf-theme-color-primary, #4979fa);
+    border: 2px solid white;
+    border-radius: 50%;
+    box-shadow: 0 1px 4px #0008;
+    box-sizing: border-box;
   }
 
-  .cf-map-default-marker svg {
-    display: block;
-    filter: drop-shadow(0 2px 2px rgba(0, 0, 0, 0.3));
-  }
-
-  /* Emoji marker icon */
-  .cf-map-emoji-marker {
-    background: transparent !important;
-    border: none !important;
-  }
-
-  .cf-map-emoji-marker .emoji-marker {
-    font-size: 24px;
-    line-height: 1;
-    filter: drop-shadow(0 2px 2px rgba(0, 0, 0, 0.3));
+  .map-pin.selected {
+    outline: 4px solid var(--cf-theme-color-text, #16181d);
   }
 `;

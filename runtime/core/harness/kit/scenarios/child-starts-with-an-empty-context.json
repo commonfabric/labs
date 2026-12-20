@@ -1,0 +1,124 @@
+{
+  "title": "A child run's first request holds its goal and nothing of its parent's context",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-39"
+    ],
+    "does": "Starts a child's first message with the parent's prompt, as `Current user goal`, before the child's task."
+  },
+  "checks": {
+    "clauses": [
+      "AH-DEL-1"
+    ],
+    "requirements": [
+      "AGENT-39"
+    ],
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "default"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child"
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Look up the word.",
+                  "profile": "default"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The answer is rye."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The child says rye."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Delegate the lookup of pumpernickel.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Look up the word."
+              ]
+            }
+          }
+        ],
+        "lacks_text": [
+          "pumpernickel"
+        ],
+        "lacks": [
+          {
+            "call": {
+              "tool": "delegate"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

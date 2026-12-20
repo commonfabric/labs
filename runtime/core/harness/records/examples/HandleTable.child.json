@@ -1,0 +1,37 @@
+{
+  "schema": {
+    "name": "HandleTable",
+    "revision": 2
+  },
+  "session": "ses_91c2",
+  "entries": [
+    {
+      "handle": "h_p2m4",
+      "referent": {
+        "identity": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+        "kind": "order",
+        "space": "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV",
+        "label": {
+          "confidentiality": [
+            [
+              {
+                "user": "did:key:z6MkAda"
+              }
+            ]
+          ],
+          "integrity": [
+            {
+              "authored_by": {
+                "sender": "did:key:z6MkAda"
+              }
+            }
+          ]
+        },
+        "shape": "An order with two lines."
+      },
+      "source": {
+        "parent": "run_1:resp_3:0"
+      }
+    }
+  ]
+}

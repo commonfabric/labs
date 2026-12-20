@@ -1,0 +1,845 @@
+//! Executes one instance's demand rule against the sequencer and the durable
+//! outbox. Consumers are live subscriptions. Request and response rows survive
+//! the lifetime of those subscriptions.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
+
+use commonfabric_core_identity::MlDsa65Did;
+use commonfabric_core_ir::{
+    bundle::content_hash,
+    identity::{Cause, Derivation, IdentityKey, SiteId, SpaceIdentity, mint},
+    plan::{
+        Bytes, Constant, EffectId, FieldId, Literal, Operation, Operator, QueryArgument, QueryId,
+        RelationId, RelationSource, RuleBudget, RuleId, RuleTrigger,
+    },
+};
+use commonfabric_core_kernel::{
+    Atom, IntegrityAtom, Label, LabelDictionary, Principal, can_access,
+};
+use commonfabric_core_store::{
+    LabelClassId,
+    binding::{Error, Result, Row, RowLabels},
+    events::{EventTarget, PrincipalId},
+    labels::{GrantId, LabelStore},
+    log::EventOutcome,
+    outbox::Outbox,
+    schema::{RelationKey, Value},
+    sequencer::{
+        BatchLimits, BatchOptions, BatchReport, EventOverlay, OverlayView, QueuedEvent, Sequencer,
+    },
+};
+
+use super::{
+    Failure, OutboxCheck, OutboxRequest, OutboxResponse, RequestId, SinkId, State, current_labels,
+    idempotency_key, source_label,
+};
+use crate::{
+    Datum, VerifiedPlan,
+    demand::Consumer,
+    eval::{EvalCounters, Evaluator},
+    runtime::Read,
+};
+
+/// Canonical binding parameters for the runtime's embedding read.
+pub fn embedding_parameters(model: [u8; 32], dimension: usize) -> Vec<u8> {
+    [&model[..], &(dimension as u64).to_be_bytes()].concat()
+}
+
+/// The binding includes canonical model parameters, including vector dimension.
+/// Length framing separates the parameters from the connector's payload.
+pub fn request_digest(sink: SinkId, parameters: &[u8], payload: &[u8]) -> [u8; 32] {
+    content_hash(
+        &[
+            &sink[..],
+            &(parameters.len() as u64).to_be_bytes(),
+            parameters,
+            payload,
+        ]
+        .concat(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DerivedRequestKey {
+    pub instance: [u8; 32],
+    pub call_site: SiteId,
+    pub digest: [u8; 32],
+    pub label_class: LabelClassId,
+    pub freshness_bucket: u64,
+}
+
+impl DerivedRequestKey {
+    pub fn row_id(&self, space: &SpaceIdentity) -> [u8; 32] {
+        *mint(
+            space,
+            &Cause::Derived {
+                site: self.call_site,
+                from: Derivation::Group(IdentityKey::Tuple(&[
+                    IdentityKey::Bytes(&self.instance),
+                    IdentityKey::Bytes(&self.digest),
+                    IdentityKey::Integer(self.label_class.into()),
+                    IdentityKey::Bytes(&self.freshness_bucket.to_be_bytes()),
+                ])),
+            },
+        )
+        .as_bytes()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DerivedFailure {
+    MissingPayer,
+    Budget,
+    Unknown,
+    Sink(Failure),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DerivedState {
+    Pending {
+        request_id: RequestId,
+        started_at_ms: i64,
+    },
+    Ready {
+        payload_bytes: Vec<u8>,
+        response_label: Label,
+        received_at_ms: i64,
+    },
+    Failed {
+        failure: DerivedFailure,
+        received_at_ms: i64,
+    },
+}
+
+/// The host chooses a payer for each bound sink. The grant authorizing a send
+/// belongs to the rule principal independently of the billing account.
+#[derive(Clone, Copy, Debug)]
+pub enum PayerConfig {
+    Installer(PrincipalId),
+    Viewer,
+    SpaceBudget([u8; 32]),
+}
+
+#[derive(Clone, Debug)]
+pub struct Binding {
+    pub sink_id: SinkId,
+    pub parameters: Vec<u8>,
+    pub allow_demand: bool,
+    pub payer: Option<PayerConfig>,
+    pub grant: GrantId,
+    pub expires_at_ms: i64,
+    pub debounce_ms: u64,
+    pub max_requests: u32,
+    pub charge_per_request: u64,
+    pub charge_limit: u64,
+    pub interval_ms: NonZeroU64,
+}
+
+/// A compiler-generated rule installed for one instance.
+#[derive(Clone, Debug)]
+pub struct Site {
+    pub instance: [u8; 32],
+    pub call_site: SiteId,
+    pub relation: RelationKey,
+    pub receiver: u32,
+    pub handler: u32,
+    plan_hash: [u8; 32],
+    query: QueryId,
+    budget: RuleBudget,
+    sink: String,
+    pub freshness_interval_ms: Option<NonZeroU64>,
+}
+
+impl Site {
+    pub fn target(&self) -> EventTarget {
+        EventTarget {
+            instance: self.instance,
+            handler: self.handler,
+            owning_row: None,
+        }
+    }
+
+    /// Resolves the compiler's linked rule, effect and stored input. Demand
+    /// permission and repeatability are checked again against the live binding.
+    pub fn from_plan(
+        plan: &VerifiedPlan<'_>,
+        instance: [u8; 32],
+        rule: RuleId,
+        sink: &str,
+    ) -> Result<Self> {
+        let invalid = || Error::Format("Invalid derived request rule");
+        let p = plan.executable();
+        let relation = RelationId(rule.0);
+        let effect = EffectId(rule.0);
+        let def = p.effects.get(&effect).ok_or_else(invalid)?;
+        let rule = p.rules.get(&rule).ok_or_else(invalid)?;
+        let rows = p.relations.get(&relation).ok_or_else(invalid)?;
+        let RuleTrigger::Demand { view } = rule.trigger else {
+            return Err(invalid());
+        };
+        let dispatch = &p.functions[p.handlers[&rule.handler].function.0 as usize].body;
+        if !def.repeatable
+            || def.sink.index_key() != sink.as_bytes()
+            || rows.source != RelationSource::Stored
+            || rows.row_type != def.response
+            || p.views[&view].query != rule.query
+            || !matches!(dispatch.instructions.as_slice(), [i]
+                if matches!(i.operation, Operation::Enqueue { effect: e, .. } if e == effect))
+        {
+            return Err(invalid());
+        }
+        let [node] = p.queries[&rule.query].nodes.as_slice() else {
+            return Err(invalid());
+        };
+        let Operator::ApplyWithArguments {
+            site, arguments, ..
+        } = &node.operator
+        else {
+            return Err(invalid());
+        };
+        let Some(QueryArgument::Constant { id }) = arguments.last() else {
+            return Err(invalid());
+        };
+        let Constant::Value {
+            value: Literal::Int { value },
+            ..
+        } = p.constants[id.0 as usize]
+        else {
+            return Err(invalid());
+        };
+        Ok(Self {
+            instance,
+            call_site: *site,
+            relation: RelationKey {
+                lineage: p.header.lineage,
+                relation,
+            },
+            receiver: def.receiver.0,
+            handler: rule.handler.0,
+            plan_hash: plan.hash().0,
+            query: rule.query,
+            budget: rule.budget.clone(),
+            sink: sink.into(),
+            freshness_interval_ms: NonZeroU64::new(value.try_into().map_err(|_| invalid())?),
+        })
+    }
+}
+
+struct Input {
+    viewer: PrincipalId,
+    class: LabelClassId,
+    payload: Vec<u8>,
+    digest: [u8; 32],
+    changed: u64,
+    fuel: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    interval: u64,
+    requests: u32,
+    fuel: u64,
+}
+
+/// A consumer can contribute multiple rows at one site. Each row follows its
+/// own current digest, even when another consumer retains the old digest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Demand {
+    pub consumer: Consumer,
+    pub row: [u8; 32],
+}
+
+pub struct DerivedRequests {
+    site: Site,
+    binding: Binding,
+    inputs: BTreeMap<Demand, Input>,
+    previous: BTreeSet<DerivedRequestKey>,
+    usage: BTreeMap<LabelClassId, Usage>,
+    errors: BTreeMap<DerivedRequestKey, (DerivedFailure, i64)>,
+}
+
+// A browser presents both user facts for its subject. Other conditions,
+// such as expiry, can restrict access without naming another reader.
+fn sole_reader(label: &Label) -> Option<&str> {
+    let mut audiences = label.confidentiality.iter().filter_map(|clause| {
+        let users: BTreeSet<_> = clause
+            .iter()
+            .filter_map(|atom| match atom {
+                Atom::User(name) | Atom::DisplayableToUser(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        (!users.is_empty()).then_some(users)
+    });
+    let mut common = audiences.next()?;
+    for users in audiences {
+        common.retain(|name| users.contains(name));
+    }
+    if common.len() == 1 {
+        common.pop_first()
+    } else {
+        None
+    }
+}
+
+#[test]
+fn private_audience_counts_only_users_common_to_every_roster() {
+    let alice = Atom::User("Alice".into());
+    let bob = Atom::User("Bob".into());
+    let mut label = Label::default();
+    assert_eq!(sole_reader(&label), None);
+    label.confidentiality.push(vec![alice.clone(), bob.clone()]);
+    assert_eq!(sole_reader(&label), None);
+    label
+        .confidentiality
+        .push(vec![alice.clone(), Atom::DisplayableToUser("Bob".into())]);
+    assert_eq!(sole_reader(&label), None);
+    label
+        .confidentiality
+        .push(vec![alice.clone(), Atom::Service("model".into())]);
+    assert_eq!(sole_reader(&label), Some("Alice"));
+    label.confidentiality.push(vec![bob]);
+    assert_eq!(sole_reader(&label), None);
+}
+
+fn labels(class: LabelClassId) -> RowLabels {
+    RowLabels {
+        derived: class,
+        existence: class,
+        integrity: class,
+        ..Default::default()
+    }
+}
+
+fn invalid_row() -> Error {
+    Error::Format("Invalid derived response row")
+}
+
+fn number(row: &Row, field: u32) -> Result<i64> {
+    match row.fields.get(&field) {
+        Some(Value::Int(n)) => Ok(*n),
+        _ => Err(invalid_row()),
+    }
+}
+
+fn request_id(row: &Row) -> Result<RequestId> {
+    let Some(Value::Bytes(bytes)) = row.fields.get(&5) else {
+        return Err(invalid_row());
+    };
+    bytes.as_slice().try_into().map_err(|_| invalid_row())
+}
+
+impl DerivedRequests {
+    pub fn new(site: Site, binding: Binding) -> Self {
+        Self {
+            site,
+            binding,
+            inputs: Default::default(),
+            previous: Default::default(),
+            usage: Default::default(),
+            errors: Default::default(),
+        }
+    }
+
+    /// Evaluates the compiled request projection for an authenticated
+    /// embedding read. The query receives the binding-dependent digest only
+    /// after the evaluator has labeled the payload and its control flow.
+    pub fn demand_from_read(
+        &mut self,
+        demand: Demand,
+        viewer: PrincipalId,
+        read: Read,
+        evaluator: &Evaluator<'_>,
+        labels: &mut LabelDictionary,
+        classes: &LabelStore,
+    ) -> Result<()> {
+        let Read::Embedding {
+            sink,
+            model,
+            dimension,
+            text,
+        } = read
+        else {
+            return Err(invalid_row());
+        };
+        let crate::Value::Text(value) = &*text.value else {
+            return Err(invalid_row());
+        };
+        if evaluator.plan().hash().0 != self.site.plan_hash
+            || self.site.sink != sink
+            || dimension == 0
+            || self.binding.parameters != embedding_parameters(model, dimension)
+        {
+            return Err(Error::Format("Embedding binding does not match request"));
+        }
+        let source = text.label.clone();
+        let bytes = value.index_key().to_vec();
+        let digest = request_digest(self.binding.sink_id, &self.binding.parameters, &bytes);
+        let hash = Datum::new(
+            crate::Value::Bytes(Bytes(digest.to_vec())),
+            text.label.clone(),
+        );
+        let mut work = EvalCounters::default();
+        let output = evaluator
+            .query(
+                self.site.query,
+                &[text, hash],
+                labels,
+                self.site.budget.fuel,
+                &mut work,
+            )
+            .map_err(|_| Error::Format("Derived request projection refused"))?;
+        let [row] = output.rows.as_slice() else {
+            return Err(invalid_row());
+        };
+        let field = |id| row.field(FieldId(id)).map_err(|_| invalid_row());
+        if !matches!(&*field(0)?.value,crate::Value::Text(v) if v.index_key()==bytes)
+            || !matches!(&*field(1)?.value,crate::Value::Bytes(v) if v.0==digest)
+        {
+            return Err(invalid_row());
+        }
+        let joined = labels
+            .join_ids(&source, &row.record.label)
+            .map_err(|_| invalid_row())?;
+        let label = labels.resolve(&joined).map_err(|_| invalid_row())?;
+        let class = classes.find_class(label).ok_or_else(invalid_row)?;
+        let now_ms = evaluator
+            .session
+            .event_time()
+            .try_into()
+            .map_err(|_| invalid_row())?;
+        self.track(
+            demand,
+            Input {
+                viewer,
+                class,
+                payload: bytes,
+                digest,
+                changed: now_ms,
+                fuel: work.fuel_used,
+            },
+        );
+        Ok(())
+    }
+
+    /// Supplies the canonical payload and its authenticated class, including
+    /// the branch that selected the request.
+    pub fn demand(
+        &mut self,
+        demand: Demand,
+        viewer: PrincipalId,
+        class: LabelClassId,
+        payload: Vec<u8>,
+        now_ms: u64,
+    ) {
+        let digest = request_digest(self.binding.sink_id, &self.binding.parameters, &payload);
+        let fuel = 1 + payload.len() as u64;
+        self.track(
+            demand,
+            Input {
+                viewer,
+                class,
+                payload,
+                digest,
+                changed: now_ms,
+                fuel,
+            },
+        );
+    }
+
+    fn track(&mut self, demand: Demand, input: Input) {
+        if self.inputs.get(&demand).is_some_and(|v| {
+            v.class == input.class && v.digest == input.digest && v.viewer == input.viewer
+        }) {
+            return;
+        }
+        self.inputs.insert(demand, input);
+    }
+
+    pub fn release(&mut self, demand: Demand) {
+        self.inputs.remove(&demand);
+    }
+
+    fn key(&self, input: &Input, now: u64) -> DerivedRequestKey {
+        DerivedRequestKey {
+            instance: self.site.instance,
+            call_site: self.site.call_site,
+            digest: input.digest,
+            label_class: input.class,
+            freshness_bucket: self
+                .site
+                .freshness_interval_ms
+                .map_or(0, |interval| now / interval.get()),
+        }
+    }
+
+    /// Computes the key on every read, including between a clock tick and
+    /// the next firing. A missing row and a pending row both mean waiting.
+    pub fn read(
+        &self,
+        outbox: &Outbox,
+        demand: Demand,
+        class: LabelClassId,
+        principal: &Principal<'_>,
+        now_ms: u64,
+    ) -> Result<Option<DerivedState>> {
+        let Some(input) = self.inputs.get(&demand).filter(|v| v.class == class) else {
+            return Ok(None);
+        };
+        let key = self.key(input, now_ms);
+        let store = outbox.store();
+        let dictionary = current_labels(store)?;
+        let label = source_label(&dictionary, class).ok_or_else(invalid_row)?;
+        if !can_access(principal, &label) {
+            return Ok(None);
+        }
+        let id = key.row_id(&store.space_identity()?);
+        let Some(row) = store.reader()?.read(|s| s.get(self.site.relation, &id))? else {
+            return Ok(self
+                .errors
+                .get(&key)
+                .map(|(failure, time)| DerivedState::Failed {
+                    failure: failure.clone(),
+                    received_at_ms: *time,
+                }));
+        };
+        let response_label =
+            source_label(&dictionary, row.labels.derived).ok_or_else(invalid_row)?;
+        if !can_access(principal, &response_label) {
+            return Ok(None);
+        }
+        let state = match number(&row, 8)? {
+            0 => DerivedState::Pending {
+                request_id: request_id(&row)?,
+                started_at_ms: number(&row, 6)?,
+            },
+            1 => {
+                let Some(Value::Bytes(payload_bytes)) = row.fields.get(&10) else {
+                    return Err(invalid_row());
+                };
+                DerivedState::Ready {
+                    payload_bytes: payload_bytes.clone(),
+                    response_label,
+                    received_at_ms: number(&row, 9)?,
+                }
+            }
+            2 => {
+                let failure = match outbox
+                    .response(request_id(&row)?)?
+                    .ok_or_else(invalid_row)?
+                    .response
+                {
+                    OutboxResponse::Error(f) => DerivedFailure::Sink(f),
+                    OutboxResponse::Unknown => DerivedFailure::Unknown,
+                    _ => return Err(invalid_row()),
+                };
+                DerivedState::Failed {
+                    failure,
+                    received_at_ms: number(&row, 9)?,
+                }
+            }
+            _ => return Err(invalid_row()),
+        };
+        Ok(Some(state))
+    }
+
+    /// Runs on demand changes and clock ticks. A single event covers all
+    /// rows at the site. Only accepted overlays consume the rate budget.
+    pub fn fire(
+        &mut self,
+        outbox: &mut Outbox,
+        check: &OutboxCheck<'_>,
+        event: QueuedEvent,
+    ) -> Result<BatchReport> {
+        if event.plan_hash != self.site.plan_hash || event.target != self.site.target().encode() {
+            return Err(Error::Format("Invalid derived rule event"));
+        }
+        let time = event.admitted_at_ms;
+        let now = u64::try_from(time).map_err(|_| Error::Format("Negative request time"))?;
+        let space = outbox.store().space_identity()?;
+        let mut current = BTreeMap::new();
+        for input in self.inputs.values() {
+            let key = self.key(input, now);
+            let first = current.entry(key).or_insert(input);
+            if input.changed < first.changed {
+                *first = input;
+            }
+        }
+        let keys = current.keys().copied().collect();
+        let relation = self.site.relation;
+        let indexes = outbox.store().indexes(relation)?;
+        let mut deletes = vec![];
+        for key in self.previous.difference(&keys) {
+            let id = key.row_id(&space);
+            if let Some(row) = outbox.store().reader()?.read(|s| s.get(relation, &id))?
+                && number(&row, 8)? == 0
+                && let Some(request) = outbox.request(request_id(&row)?)?
+                && request.state == State::Pending
+                && request.attempt == 0
+            {
+                outbox.settle(&request, OutboxResponse::Error(Failure::Canceled))?;
+                deletes.push((relation, id));
+            }
+        }
+        let binding = &self.binding;
+        let sink = check.sinks.get(&binding.sink_id).filter(|s| {
+            s.repeatable
+                && binding.allow_demand
+                && !s
+                    .integrity
+                    .iter()
+                    .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+        });
+        let dictionary = current_labels(outbox.store())?;
+        let mut errors = BTreeMap::new();
+        let budget = &self.site.budget;
+        let interval = now
+            / binding
+                .interval_ms
+                .get()
+                .max(budget.interval_seconds.saturating_mul(1000));
+        let mut charges = BTreeMap::<LabelClassId, Usage>::new();
+        // A standing rule can create several readers' partitions in one batch.
+        // Resolve each class once so the row issuer and durable owner agree.
+        let mut partitions = BTreeMap::new();
+        let mut partition_principals = BTreeMap::new();
+        for class in current
+            .keys()
+            .map(|key| key.label_class)
+            .collect::<BTreeSet<_>>()
+        {
+            let Some(source) = source_label(&dictionary, class)
+                .filter(|label| sink.is_some_and(|s| s.fits(label)))
+            else {
+                continue;
+            };
+            let Some(reader) = sole_reader(&source) else {
+                partitions.insert(class, (0, None));
+                continue;
+            };
+            let Ok(reader) = reader.parse::<MlDsa65Did>() else {
+                continue;
+            };
+            let issuer = reader.digest();
+            let partition = u32::from_le_bytes(issuer[..4].try_into().unwrap()).max(1);
+            if partition_principals
+                .insert(partition, issuer)
+                .is_some_and(|owner| owner != issuer)
+            {
+                return Err(Error::Format("Conflicting derived partition owners"));
+            }
+            partitions.insert(class, (partition, Some(issuer)));
+        }
+        let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
+        let report = check.submit(
+            &mut seq,
+            vec![event],
+            BatchOptions {
+                coarse_time_ms: time,
+                partition_principals,
+                ..Default::default()
+            },
+            |event, view| {
+                let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                overlay.deletes = std::mem::take(&mut deletes);
+                let mut requests = vec![];
+                for (&key, &input) in &current {
+                    let id = key.row_id(&space);
+                    if view.get(relation, &id)?.is_some() {
+                        continue;
+                    }
+                    let Some(payer) = binding.payer else {
+                        errors.insert(key, DerivedFailure::MissingPayer);
+                        continue;
+                    };
+                    let Some(&(partition, issuer)) = partitions.get(&input.class) else {
+                        errors.insert(key, DerivedFailure::Sink(Failure::Denied));
+                        continue;
+                    };
+                    if now.saturating_sub(input.changed) < binding.debounce_ms {
+                        continue;
+                    }
+                    let used = charges.entry(input.class).or_insert_with(|| {
+                        self.usage
+                            .get(&input.class)
+                            .filter(|v| v.interval == interval)
+                            .copied()
+                            .unwrap_or(Usage {
+                                interval,
+                                ..Default::default()
+                            })
+                    });
+                    if used.requests >= binding.max_requests.min(budget.effects)
+                        || input.fuel > budget.fuel - used.fuel
+                        || binding
+                            .charge_per_request
+                            .checked_mul(u64::from(used.requests) + 1)
+                            .is_none_or(|cost| cost > binding.charge_limit)
+                    {
+                        errors.insert(key, DerivedFailure::Budget);
+                        continue;
+                    }
+                    used.requests += 1;
+                    used.fuel += input.fuel;
+                    let ordinal = requests.len() as u64;
+                    let request = idempotency_key(&space, event.ingress, key.call_site, ordinal);
+                    let payer = match payer {
+                        PayerConfig::Installer(p) => p.0,
+                        PayerConfig::Viewer => input.viewer.0,
+                        PayerConfig::SpaceBudget(account) => account,
+                    };
+                    overlay.upserts.push((
+                        relation,
+                        Row {
+                            id,
+                            owner: key.instance,
+                            partition,
+                            issuer,
+                            labels: labels(input.class),
+                            expiry: None,
+                            version: 0,
+                            occurrence: None,
+                            fields: BTreeMap::from([
+                                (0, Value::Bytes(key.instance.to_vec())),
+                                (1, Value::Bytes(key.call_site.0.to_vec())),
+                                (2, Value::Bytes(key.digest.to_vec())),
+                                (3, Value::Int(input.class.into())),
+                                (4, Value::Int(key.freshness_bucket as i64)),
+                                (5, Value::Bytes(request.to_vec())),
+                                (6, Value::Int(time)),
+                                (7, Value::Bytes(payer.to_vec())),
+                                (8, Value::Int(0)),
+                            ]),
+                            field_labels: Default::default(),
+                            reference_labels: Default::default(),
+                            visibility: indexes.iter().map(|&i| (i, input.class)).collect(),
+                        },
+                    ));
+                    requests.push(OutboxRequest {
+                        sink_id: binding.sink_id,
+                        site: key.call_site,
+                        ordinal,
+                        payload_bytes: input.payload.clone(),
+                        request_label: input.class,
+                        branch_label: input.class,
+                        grant: binding.grant,
+                        expires_at_ms: binding.expires_at_ms,
+                        response_target: EventTarget {
+                            instance: key.instance,
+                            handler: self.site.receiver,
+                            owning_row: Some(id),
+                        },
+                    });
+                }
+                Ok((overlay, requests))
+            },
+        )?;
+        if report.accepted == 1 {
+            self.previous = keys;
+            self.usage.extend(charges);
+        } else {
+            for &key in current.keys() {
+                errors.insert(key, DerivedFailure::Sink(Failure::Denied));
+            }
+        }
+        self.errors = errors
+            .into_iter()
+            .map(|(key, failure)| (key, (failure, time)))
+            .collect();
+        Ok(report)
+    }
+
+    /// A refused request has no outbox entry or response row.
+    pub fn refusal(&self, key: &DerivedRequestKey) -> Option<&DerivedFailure> {
+        self.errors.get(key).map(|e| &e.0)
+    }
+
+    /// Consumes the dispatcher's logged response by ingress. A late response
+    /// can settle only the row that still names its request ID.
+    pub fn receive(&self, outbox: &mut Outbox, event: QueuedEvent) -> Result<BatchReport> {
+        self.receive_with_firings(outbox, event, &[])
+    }
+
+    /// Queue dependent rules in the response batch only when the request
+    /// still owns the pending row.
+    pub fn receive_with_firings(
+        &self,
+        outbox: &mut Outbox,
+        mut event: QueuedEvent,
+        firings: &[commonfabric_core_store::sequencer::RuleFiring],
+    ) -> Result<BatchReport> {
+        let response = outbox
+            .response_for_ingress(event.ingress)?
+            .ok_or_else(invalid_row)?;
+        let request = outbox
+            .request(response.request_id)?
+            .ok_or_else(invalid_row)?;
+        let id = request.binding.owning_row.ok_or_else(invalid_row)?;
+        let target = EventTarget {
+            instance: self.site.instance,
+            handler: self.site.receiver,
+            owning_row: Some(id),
+        };
+        if event.plan_hash != self.site.plan_hash
+            || event.target != target.encode()
+            || request.binding.instance != target.instance
+            || request.binding.handler != target.handler
+            || request.sink_id != self.binding.sink_id
+            || request.principal.0 != event.principal
+        {
+            return Err(invalid_row());
+        }
+        event.arguments = vec![response.argument()?];
+        let time = event.admitted_at_ms;
+        let relation = self.site.relation;
+        let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
+        seq.submit(
+            vec![event],
+            &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+                let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                if let Some(mut row) = view.get(relation, &id)?
+                    && request_id(&row)? == response.request_id
+                    && number(&row, 8)? == 0
+                {
+                    overlay.rule_firings.extend_from_slice(firings);
+                    // Cancellation is logged before the demand turn deletes
+                    // the pending row. Finish the deletion after a restart
+                    // or a refusal of the replacement request.
+                    if request.attempt == 0
+                        && response.response == OutboxResponse::Error(Failure::Canceled)
+                    {
+                        overlay.deletes.push((relation, id));
+                        return Ok(overlay);
+                    }
+                    row.labels = labels(response.label);
+                    for class in row.visibility.values_mut() {
+                        *class = response.label;
+                    }
+                    let state = if let OutboxResponse::Ok(payload) = &response.response {
+                        row.fields.insert(10, Value::Bytes(payload.clone()));
+                        1
+                    } else {
+                        let error = match &response.response {
+                            OutboxResponse::Error(f) => format!("{f:?}"),
+                            OutboxResponse::Unknown => "Unknown".into(),
+                            _ => return Err(invalid_row()),
+                        };
+                        row.fields.insert(10, Value::Bytes(error.into_bytes()));
+                        2
+                    };
+                    row.fields.insert(8, Value::Int(state));
+                    row.fields.insert(9, Value::Int(time));
+                    overlay.upserts.push((relation, row));
+                }
+                Ok(overlay)
+            },
+            BatchOptions {
+                coarse_time_ms: time,
+                ..Default::default()
+            },
+        )
+    }
+}

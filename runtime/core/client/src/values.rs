@@ -1,0 +1,665 @@
+//! Maps structural interfaces to JSON and delegates event encoding to the ABI.
+
+use std::collections::BTreeMap;
+
+use commonfabric_core_identity::MlDsa65Did;
+use commonfabric_core_ir::plan::{Bytes, Number, PlanHash, Text};
+use commonfabric_core_protocol::argument::{Argument as Input, encode_arguments};
+use commonfabric_core_protocol::{
+    describe::{Export, Field, Type},
+    outcome::{self, Disposition, Shown, Value},
+    space::arguments,
+};
+
+use commonfabric_core_protocol::protocol::{EventMessage, Outcome};
+
+use crate::{Address, Entity, Id, Json, Result, at, json, now, space, usage};
+
+fn field(f: &Field) -> Json {
+    json!({"name":f.name,"id":f.id,"optional":f.optional,"label":f.label,"type":ty(&f.ty)})
+}
+
+fn ty(t: &Type) -> Json {
+    match t {
+        Type::Scalar(s) => json!(s),
+        Type::Array(t) => json!({"array":ty(t)}),
+        Type::Opened(t) => json!({"opened":ty(t)}),
+        Type::Optional(t) => json!({"optional":ty(t)}),
+        Type::Record(fs) => json!({"record":fs.iter().map(field).collect::<Vec<_>>()}),
+        Type::Union(fs) => json!({"union":fs.iter().map(field).collect::<Vec<_>>()}),
+        Type::Reference(n) => json!({"reference":n}),
+        Type::Instance(n) => json!({"instance":n,"scope":"same-or-cross-space"}),
+    }
+}
+
+pub fn export(e: &Export) -> Json {
+    json!({"id":e.id,"name":e.name,"kind":format!("{:?}",e.kind).to_lowercase(),
+        "description":e.description,"parameters":e.parameters.iter().map(field).collect::<Vec<_>>(),
+        "rows":e.rows.as_ref().map(ty),"event":e.event.as_ref().map(ty),"result":e.result.as_ref().map(ty),
+        "effects":e.effects,"requirements":e.requirements,"needs_person":e.needs_person,"callable":e.callable.map(|v|format!("{v:?}"))})
+}
+
+/// JSON Pointers to the references in a decoded result or field. Keys in
+/// the JSON encoding of records are decimal field identifiers.
+pub fn reference_paths(value: &Value) -> Vec<String> {
+    fn walk(value: &Value, path: &str, found: &mut Vec<String>) {
+        match value {
+            Value::Ref(_) => found.push(path.to_owned()),
+            Value::Record(fields) => {
+                for (key, value) in fields {
+                    walk(value, &format!("{path}/{key}"), found);
+                }
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(v) = item {
+                        walk(v, &format!("{path}/{i}"), found);
+                    }
+                }
+            }
+            Value::Union(_, Some(value)) => walk(value, &format!("{path}/value"), found),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(value, "", &mut found);
+    found
+}
+
+// Match the data model's SpecialNumberCodec. JSON.stringify loses the
+// sign of zero and maps all three nonfinite values to null.
+const SPECIAL_NUMBER: &str = "/SpecialNumber@1";
+const SPECIAL_NUMBERS: [(&str, f64); 4] = [
+    ("-0", -0.0),
+    ("NaN", f64::NAN),
+    ("+Infinity", f64::INFINITY),
+    ("-Infinity", f64::NEG_INFINITY),
+];
+
+fn number_output(value: f64) -> Json {
+    let number = Number::new(value);
+    for (name, special) in SPECIAL_NUMBERS {
+        if number == Number::new(special) {
+            return json!({(SPECIAL_NUMBER): name});
+        }
+    }
+    json!(value)
+}
+
+fn number_input(value: &Json) -> Option<f64> {
+    if let Some(number) = value.as_f64() {
+        return Some(number);
+    }
+    let fields = value.as_object()?;
+    if fields.len() != 1 {
+        return None;
+    }
+    let literal = fields.get(SPECIAL_NUMBER)?.as_str()?;
+    SPECIAL_NUMBERS
+        .into_iter()
+        .find_map(|(name, n)| (name == literal).then_some(n))
+}
+
+pub(crate) fn output(value: &Value, base: &Address) -> Result<Json> {
+    Ok(match value {
+        Value::Unit => Json::Null,
+        Value::Bool(v) => json!(v),
+        Value::Number(n) => number_output(f64::from_bits(*n)),
+        Value::Int(n) => json!(n),
+        Value::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => json!(text),
+            Err(_) => json!({"utf16": unpaired_units(bytes)?}),
+        },
+        Value::Bytes(bytes) | Value::Opaque(bytes) => json!(hex::encode(bytes)),
+        Value::Ref(id) => json!(at(base, Entity::Row(*id), vec![])?.to_string()),
+        Value::Enum(n) => json!(n),
+        Value::Decimal { coefficient, scale } => json!({"coefficient":coefficient,"scale":scale}),
+        Value::Array(a) => Json::Array(
+            a.iter()
+                .map(|v| {
+                    Ok(v.as_ref()
+                        .map(|v| output(v, base))
+                        .transpose()?
+                        .unwrap_or_default())
+                })
+                .collect::<Result<_>>()?,
+        ),
+        Value::Record(fields) => Json::Object(
+            fields
+                .iter()
+                .map(|(k, v)| Ok((k.to_string(), output(v, base)?)))
+                .collect::<Result<_>>()?,
+        ),
+        Value::Union(tag, value) => {
+            json!({"tag":tag,"value":value.as_ref().map(|v|output(v,base)).transpose()?})
+        }
+        Value::Vector(v) => json!(v),
+        Value::Blob(v) => {
+            json!({"hash":hex::encode(v.hash),"mediaType":v.media_type,"size":v.size})
+        }
+    })
+}
+
+pub(super) fn observation(entry: &outcome::ObservationLabel) -> Json {
+    json!({"id":entry.id,"label":entry.label})
+}
+
+pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
+    let mut reply = match &r.disposition {
+        Disposition::Committed {
+            positions,
+            result,
+            minted,
+        } => {
+            let rows = minted
+                .iter()
+                .map(|r| Ok(at(address, Entity::Row(r.id), vec![])?.to_string()))
+                .collect::<Result<Vec<_>>>()?;
+            let (status, value) = match result {
+                Shown::Withheld => ("withheld", json!("withheld")),
+                Shown::Value(v) => ("committed", output(v, address)?),
+            };
+            json!({"status":status,"result":value,"minted":rows,"position":positions.space,"user_position":positions.user})
+        }
+        Disposition::Refused { reason } => {
+            json!({"status":"refused","class":reason.class().name(),"detail":reason.detail()})
+        }
+        Disposition::Undisclosed => json!({"status":"undisclosed"}),
+        Disposition::PlanChanged => json!({"status":"plan-changed"}),
+        Disposition::Fault => json!({"status":"fault"}),
+    };
+    if let Some(entry) = r.observation.as_deref() {
+        let field = if matches!(r.disposition, Disposition::Committed { .. }) {
+            "result_label"
+        } else {
+            "detail_label"
+        };
+        reply[field] = observation(entry);
+    }
+    reply["generation"] = json!(r.generation);
+    Ok(reply)
+}
+
+pub fn outcome(reply: &Outcome, address: &Address) -> Result<Json> {
+    Ok(match reply {
+        Outcome::Receipt(r) => receipt(r, address)?,
+        Outcome::Rejected { reason } => {
+            json!({"status":"rejected","class":reason.class().name(),"detail":reason.detail()})
+        }
+        Outcome::Busy { retry_after_ms } => {
+            json!({"status":"busy","retry_after_ms":retry_after_ms})
+        }
+        _ => return Err("Expected full event reply".into()),
+    })
+}
+
+fn fields<'a>(fs: &'a [Field], args: &'a Json) -> Result<Vec<(&'a Field, &'a Json)>> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| usage("Expected JSON object"))?;
+    // A numeric source name takes precedence over another field's ID.
+    let names = fs
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut pairs = vec![];
+    for f in fs {
+        if let Some(v) = object.get(&f.name).or_else(|| {
+            let id = f.id.to_string();
+            object.get(&id).filter(|_| !names.contains(id.as_str()))
+        }) {
+            pairs.push((f, v))
+        } else if !f.optional {
+            return Err(usage(&format!("Missing argument {}", f.name)).into());
+        }
+    }
+    if pairs.len() != object.len() {
+        return Err(usage("Unknown or repeated argument. See describe for field IDs.").into());
+    }
+    Ok(pairs)
+}
+
+/// CORE-79 permits unpaired surrogates. Validate the extended UTF-8
+/// encoding before returning units that a Rust string cannot hold.
+pub(super) fn unpaired_units(bytes: &[u8]) -> Result<Vec<u16>> {
+    Ok(Text::from_index_key(bytes)
+        .map_err(|_| "Invalid text")?
+        .to_utf16())
+}
+
+fn text_input(v: &Json) -> Result<Text> {
+    if let Some(s) = v.as_str() {
+        return Ok(s.into());
+    }
+    let invalid = || usage("Expected a string or UTF-16 units containing an unpaired surrogate");
+    let fields = v.as_object().filter(|m| m.len() == 1).ok_or_else(invalid)?;
+    let units = fields
+        .get("utf16")
+        .and_then(Json::as_array)
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|u| u16::try_from(u.as_u64()?).ok())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    if char::decode_utf16(units.iter().copied()).all(|c| c.is_ok()) {
+        return Err(invalid().into());
+    }
+    Ok(Text::from_utf16(&units))
+}
+
+fn text(v: &Json) -> Result<&str> {
+    Ok(v.as_str().ok_or_else(|| usage("Expected string"))?)
+}
+
+fn instance_address(base: &Address, value: &str) -> Result<Address> {
+    let invalid = || usage("Expected an instance address on this deployment");
+    if !value.contains("://") {
+        let id = if value.starts_with("cfrow1:") {
+            *value
+                .parse::<commonfabric_core_ir::identity::Id>()
+                .map_err(|_| invalid())?
+                .as_bytes()
+        } else {
+            crate::fixed(value).map_err(|_| invalid())?
+        };
+        return at(base, Entity::Row(id), vec![]);
+    }
+    let target = crate::parse_lenient(value, None).map_err(|_| invalid())?;
+    if target.authority() != base.authority()
+        || target.space().is_none()
+        || !target.tokens().is_empty()
+    {
+        return Err(invalid().into());
+    }
+    match target.entity() {
+        None => at(&target, Entity::Root, vec![]),
+        Some(Entity::Row(_) | Entity::Root) => Ok(target),
+        _ => Err(invalid().into()),
+    }
+}
+
+async fn input(
+    client: &mut crate::Client,
+    instances: &mut Vec<String>,
+    t: &Type,
+    v: &Json,
+    base: &Address,
+) -> Result<Input> {
+    let invalid = || usage(&format!("Expected {}", ty(t)));
+
+    let value = match t {
+        Type::Scalar(s) => match s.as_str() {
+            "bool" | "boolean" => Input::Bool(v.as_bool().ok_or_else(invalid)?),
+            "number" => Input::Number(Number::new(number_input(v).ok_or_else(invalid)?)),
+            "int" => Input::Int(v.as_i64().ok_or_else(invalid)?),
+            "text" | "string" => Input::Text(text_input(v)?),
+            "bytes" => Input::Bytes(Bytes(hex::decode(text(v)?).map_err(|_| invalid())?)),
+            "blob" => Input::Blob(
+                Box::new(commonfabric_core_protocol::argument::BlobRef {
+                    space: space(base)?,
+                    upload: None,
+                    hash: hex::decode(text(&v["hash"])?)
+                        .map_err(|_| invalid())?
+                        .try_into()
+                        .map_err(|_| invalid())?,
+                    media_type: text(&v["mediaType"])?.to_owned(),
+                    size: v["size"].as_u64().ok_or_else(invalid)?,
+                }),
+                hex::decode(text(&v["receipt"])?).map_err(|_| invalid())?,
+            ),
+            "opaque" => Input::Opaque(Bytes(hex::decode(text(v)?).map_err(|_| invalid())?)),
+            d if d.starts_with("decimal(") => {
+                let scale = d
+                    .strip_prefix("decimal(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(invalid)?;
+                if v["scale"] != scale {
+                    return Err(invalid().into());
+                }
+                Input::Decimal {
+                    scale,
+                    coefficient: v["coefficient"].as_i64().ok_or_else(invalid)?,
+                }
+            }
+            "principal" => {
+                let principal = text(v)?.parse::<MlDsa65Did>().map_err(|_| invalid())?;
+                Input::Principal(principal.as_str().into())
+            }
+            "null" if v.is_null() => Input::Null,
+            "unit" if v.is_null() => Input::Unit,
+            "undefined" if v.is_null() => Input::Undefined,
+            "time" => Input::Time(v.as_i64().ok_or_else(invalid)?),
+            "date" => Input::Date(v.as_i64().ok_or_else(invalid)?),
+            _ => return Err(invalid().into()),
+        },
+        Type::Opened(_) => return Err(invalid().into()),
+        Type::Optional(t) => {
+            if v.is_null() {
+                Input::Undefined
+            } else {
+                Input::Some(Box::new(
+                    Box::pin(input(client, instances, t, v, base)).await?,
+                ))
+            }
+        }
+        Type::Array(t) => {
+            let mut items = vec![];
+            for item in v.as_array().ok_or_else(invalid)? {
+                items.push(Box::pin(input(client, instances, t, item, base)).await?);
+            }
+            Input::Array(items)
+        }
+        Type::Record(fs) => {
+            let mut record = BTreeMap::new();
+            for (field, item) in fields(fs, v)? {
+                record.insert(
+                    field.id,
+                    Box::pin(input(client, instances, &field.ty, item, base)).await?,
+                );
+            }
+            Input::Record(record)
+        }
+        Type::Instance(_) => {
+            let address = instance_address(base, text(v)?)?;
+            // Resolve on this session before submitting a literal identifier.
+            let (_, instance, kind) = client.lookup(&address).await?;
+            if !matches!(
+                kind,
+                commonfabric_core_protocol::resolve::Kind::Instance { .. }
+            ) {
+                return Err(crate::Failure(
+                    json!({"status":"not-found","address":address.to_string()}),
+                )
+                .into());
+            }
+            instances.push(at(&address, Entity::Row(instance), vec![])?.to_string());
+            if address.space() == base.space() {
+                Input::Handle(instance)
+            } else {
+                Input::ExternalInstance {
+                    space: space(&address)?,
+                    instance,
+                }
+            }
+        }
+        Type::Union(fs) => {
+            if v.as_object().is_some_and(|object| object.len() != 1) {
+                return Err(invalid().into());
+            }
+            let f = fs
+                .iter()
+                .find(|f| v.as_str() == Some(&f.name) || v.get(&f.name).is_some())
+                .ok_or_else(invalid)?;
+            if v.is_string() {
+                Input::Enum(f.id)
+            } else {
+                Input::Union {
+                    tag: f.id,
+                    payload: Box::new(
+                        Box::pin(input(client, instances, &f.ty, &v[&f.name], base)).await?,
+                    ),
+                }
+            }
+        }
+        Type::Reference(_) => {
+            let address = if v.is_string() { v } else { &v["address"] };
+            let row = crate::parse_lenient(text(address)?, None).map_err(|_| invalid())?;
+            let Some(Entity::Row(id)) = row.entity() else {
+                return Err(invalid().into());
+            };
+            if row.authority() != base.authority()
+                || row.space() != base.space()
+                || !row.tokens().is_empty()
+            {
+                return Err(usage("Expected a row in this space").into());
+            }
+            // The directory resolves textual row arguments against the installed
+            // declaration. A caller with a row address needs no private plan lock.
+            if v.is_string() {
+                return Ok(Input::Text(row.to_string().as_str().into()));
+            }
+            let relation = v["relation"]
+                .as_u64()
+                .and_then(|n| n.try_into().ok())
+                .ok_or_else(invalid)?;
+            Input::Row(relation, *id)
+        }
+    };
+    Ok(value)
+}
+
+impl crate::Client {
+    /// Encodes a described query's arguments in declaration order.
+    pub async fn parameters(
+        &mut self,
+        address: &Address,
+        export: &Export,
+        args: &Json,
+    ) -> Result<Vec<u8>> {
+        let mut values = Vec::new();
+        for (f, v) in fields(&export.parameters, args)? {
+            values.push(input(self, &mut Vec::new(), &f.ty, v, address).await?);
+        }
+        Ok(
+            commonfabric_core_protocol::argument::encode_parameters(&values)
+                .ok_or_else(|| usage("Invalid parameters"))?,
+        )
+    }
+}
+
+/// Uses the typed protocol event writer so numbers, text and nested records
+/// retain their declared types.
+pub async fn event(
+    client: &mut crate::Client,
+    address: &Address,
+    instance: Id,
+    plan: PlanHash,
+    export: &Export,
+    id: Id,
+    args: &Json,
+) -> Result<(EventMessage, Vec<String>)> {
+    let Some(Type::Record(fs)) = &export.event else {
+        return Err("Expected event record".into());
+    };
+    let mut record = BTreeMap::new();
+    let mut instances = Vec::new();
+    for (f, v) in fields(fs, args)? {
+        record.insert(
+            f.id,
+            input(client, &mut instances, &f.ty, v, address).await?,
+        );
+    }
+    Ok((
+        EventMessage {
+            client_event_id: id.to_vec(),
+            space: space(address)?.to_vec(),
+            instance: instance.to_vec(),
+            plan: Some(plan.0),
+            handler: export.id,
+            created_at_ms: now() as f64,
+            owning_row: None,
+            arguments: encode_arguments(&record).ok_or("Invalid event")?,
+            session_values: vec![],
+            dependencies: vec![],
+            evidence: None,
+        },
+        instances,
+    ))
+}
+
+fn binding(v: &Json) -> Result<Value> {
+    Ok(match v {
+        Json::Null => Value::Unit,
+        Json::Bool(b) => Value::Bool(*b),
+        Json::String(_) => Value::text(&text_input(v)?),
+        Json::Object(map) if map.contains_key("utf16") => Value::text(&text_input(v)?),
+        Json::Object(map) if map.len() == 1 && v["int"].is_i64() => {
+            Value::Int(v["int"].as_i64().unwrap())
+        }
+        Json::Number(_) | Json::Object(_) => Value::number(
+            number_input(v).ok_or_else(|| usage("Expected a number or integer binding"))?,
+        ),
+        Json::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| binding(item).map(Some))
+                .collect::<Result<_>>()?,
+        ),
+    })
+}
+
+pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {
+    let Some(Type::Record(fs)) = &export.event else {
+        return Err("Missing space verb type".into());
+    };
+    let mut record = BTreeMap::new();
+    for (f, v) in fields(fs, args)? {
+        let Type::Scalar(s) = &f.ty else {
+            return Err(usage("Expected scalar field").into());
+        };
+        record.insert(
+            f.id,
+            match s.as_str() {
+                "bool" => Value::Bool(v.as_bool().ok_or_else(|| usage("Expected boolean"))?),
+                "int" => Value::Int(v.as_i64().ok_or_else(|| usage("Expected integer"))?),
+                "enum" => Value::Enum(
+                    v.as_u64()
+                        .and_then(|n| n.try_into().ok())
+                        .ok_or_else(|| usage("Expected enum ID"))?,
+                ),
+                "bytes" => {
+                    Value::Bytes(hex::decode(text(v)?).map_err(|_| usage("Expected hex bytes"))?)
+                }
+                "value" => binding(v)?,
+                "record" => {
+                    let mut bindings = BTreeMap::new();
+                    for (key, value) in v
+                        .as_object()
+                        .ok_or_else(|| usage("Expected binding object"))?
+                    {
+                        let id = key.parse().map_err(|_| usage("Expected input ID"))?;
+                        if bindings.insert(id, binding(value)?).is_some() {
+                            return Err(usage(&format!("Repeated input {key}")).into());
+                        }
+                    }
+                    Value::Record(bindings)
+                }
+                "text" | "string" => Value::text(&text_input(v)?),
+                _ => return Err(usage("Unknown space verb field type").into()),
+            },
+        );
+    }
+    Ok(arguments(&record).ok_or("Invalid arguments")?)
+}
+
+/// Preview uses positional ABI byte values. The reserved argument writer
+/// supplies each full literal, including its exact byte count.
+pub fn preview(id: [u8; 16], secret: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    let mut values = vec![id.to_vec()];
+    values.extend(secret);
+    let mut bytes = (values.len() as u32).to_le_bytes().to_vec();
+    for value in values {
+        let record = arguments(&[(1, Value::Bytes(value))].into()).ok_or("Invalid parameter")?;
+        bytes.extend_from_slice(&record[8..]);
+    }
+    commonfabric_core_protocol::space::preview(&bytes).ok_or("Invalid preview")?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpaired_surrogates_round_trip_through_nested_json_bindings() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        let units = [0xd800, 0x61, 0xdc00, 0xd83d, 0xde00];
+        let value = Value::Array(vec![
+            Some(Value::text(&Text::from_utf16(&units))),
+            Some(Value::text(&"�a�😀".into())),
+        ]);
+        let encoded = output(&value, &base)?;
+        assert_eq!(encoded, json!([{"utf16":units}, "�a�😀"]));
+        assert_eq!(binding(&encoded)?, value);
+        assert!(output(&Value::Text(vec![0xff]), &base).is_err());
+        for invalid in [
+            json!({"utf16":[-1]}),
+            json!({"utf16":[65536]}),
+            json!({"utf16":[0.1]}),
+            json!({"utf16":[0xd800], "extra":1}),
+            json!({"utf16":[0xd83d, 0xde00]}),
+            json!({"utf16":"invalid"}),
+        ] {
+            assert!(binding(&invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn special_numbers_survive_json_and_nested_bindings() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        for (number, literal) in [
+            (-0.0, "-0"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "+Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ] {
+            let value = Value::Array(vec![Some(Value::number(number))]);
+            let encoded = serde_json::to_vec(&output(&value, &base)?)?;
+            let decoded: Json = serde_json::from_slice(&encoded)?;
+            assert_eq!(decoded, json!([{"/SpecialNumber@1": literal}]));
+            assert_eq!(binding(&decoded)?, value);
+        }
+        for number in [0.0, -7.25, 3.5] {
+            let value = Value::number(number);
+            let encoded = output(&value, &base)?;
+            assert_eq!(encoded, json!(number));
+            assert_eq!(binding(&encoded)?, value);
+        }
+        for invalid in [
+            json!("NaN"),
+            json!({"/SpecialNumber@1": "Infinity"}),
+            json!({"/SpecialNumber@1": 0}),
+            json!({"/SpecialNumber@1": "-0", "extra": true}),
+        ] {
+            assert!(number_input(&invalid).is_none());
+            if invalid.is_object() {
+                assert!(binding(&invalid).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bindings_preserve_nested_arrays_and_reject_unknown_objects() {
+        assert_eq!(
+            binding(&json!([[true, false], []])).unwrap(),
+            Value::Array(vec![
+                Some(Value::Array(vec![
+                    Some(Value::Bool(true)),
+                    Some(Value::Bool(false))
+                ])),
+                Some(Value::Array(vec![])),
+            ])
+        );
+        assert!(binding(&json!([{"unknown":1}])).is_err());
+    }
+
+    #[test]
+    fn numeric_field_name_cannot_supply_two_arguments() {
+        let field = |id, name: &str| Field {
+            id,
+            name: name.into(),
+            optional: false,
+            label: String::new(),
+            ty: Type::Scalar("string".into()),
+        };
+        let schema = [field(0, "1"), field(1, "title")];
+        assert!(fields(&schema, &json!({"1":"a","bogus":"b"})).is_err());
+        let args = json!({"1":"a","title":"b"});
+        let pairs = fields(&schema, &args).unwrap();
+        assert_eq!(pairs[0].1, "a");
+        assert_eq!(pairs[1].1, "b");
+    }
+}

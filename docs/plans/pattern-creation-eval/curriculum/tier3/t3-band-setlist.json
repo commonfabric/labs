@@ -1,0 +1,214 @@
+{
+  "id": "t3-band-setlist",
+  "tier": 3,
+  "title": "Lantern Hall setlist",
+  "spec": {
+    "idea": {
+      "name": "Thirty-five at Lantern Hall",
+      "does": "Gives the band one running order, a song sheet for each number and a stage clock for Saturday’s show.",
+      "people": [
+        "Roux",
+        "Ode",
+        "Milo",
+        "Cass",
+        "Priya"
+      ],
+      "why": "Roux needs space between high songs. Milo wants one stretch in drop D. Ode needs the next tempo in his ear before the lights go out.",
+      "scenario": "Roux sings, Ode drums, Milo plays bass and Cass plays guitar. All four work on the order until Roux locks it at doors. Priya reads the set at the sound desk.",
+      "look": "Give the stage clock big luminous digits readable from two meters away. A swinging needle and a flashing beat follow the audible click. A ring marks the five minutes of changeover and the remaining music time. Keep the running order and song details legible beside it.",
+      "agent": "Suggest a slot for a proposed song from its tempo, key and tuning and the neighbors in the current order. Explain the transition and any overrun. Leave the set alone."
+    },
+    "verbs": [
+      {
+        "name": "Build the set",
+        "does": "While open, band members can add, remove, edit and move songs. Use decimal minutes and show minutes and seconds for music, changeover, total and any overrun. Keep every song and mark each neighboring pair of high vocals."
+      },
+      {
+        "name": "Check a song",
+        "does": "Open any song’s detail sheet on request. Take the person adding a song straight to its new sheet. Reuse one short song summary in the list, detail sheet and stage cue with title, length, tempo, key and tuning."
+      },
+      {
+        "name": "Pick a stage cue",
+        "does": "Each musician can focus on a song in this tab. Follow that song through edits and moves. Start and stop a local click at its tempo or mute it while the beat keeps moving."
+      },
+      {
+        "name": "Run the clock",
+        "does": "Each musician starts, pauses, resumes or resets a local 35-minute countdown. Spend the first five minutes on changeover. Stop at zero. Changing the cue leaves the clock running."
+      },
+      {
+        "name": "Try a transition",
+        "does": "Ask the agent about a proposed song before adding it. Keep advice in this tab."
+      },
+      {
+        "name": "Lock at doors",
+        "does": "Only Roux can lock or reopen the set. While locked nobody can change the songs or their order, even from a detail sheet. Stage tools still work."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Saturday · open set in playing order",
+        "entries": [
+          {
+            "title": "Copper Wire",
+            "body": "4.2 minutes, 128 bpm, E, standard tuning, high vocals.",
+            "sources": []
+          },
+          {
+            "title": "Low Tide",
+            "body": "5.1 minutes, 84 bpm, D, drop D, low vocals.",
+            "sources": []
+          },
+          {
+            "title": "Parade",
+            "body": "3.4 minutes, 140 bpm, A, standard tuning, high vocals.",
+            "sources": []
+          },
+          {
+            "title": "Second Cousin",
+            "body": "3.9 minutes, 112 bpm, G, standard tuning, low vocals.",
+            "sources": []
+          },
+          {
+            "title": "Glasshouse",
+            "body": "6.0 minutes, 96 bpm, D, drop D, low vocals.",
+            "sources": []
+          },
+          {
+            "title": "Milk Teeth",
+            "body": "2.8 minutes, 152 bpm, E, standard tuning, high vocals.",
+            "sources": []
+          },
+          {
+            "title": "Harbor Light",
+            "body": "4.6 minutes, 76 bpm, C, standard tuning, low vocals.",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Stage plan",
+        "entries": [
+          {
+            "title": "House limit",
+            "body": "One changeover of 5 minutes counts toward the 35 minutes from the first load-in signal.",
+            "sources": []
+          },
+          {
+            "title": "Count-in",
+            "body": "Start with no song selected, the click silent and the clock stopped at 35:00.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Song sheets, order, warnings, totals and lock status",
+        "visibleTo": "All five. Priya has read access only."
+      },
+      {
+        "data": "Cue, click, clock and proposed transitions",
+        "visibleTo": "Only the musician at that screen"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerSession",
+      "SubPattern",
+      "open",
+      "RequiresOwner",
+      "guest",
+      "generateText"
+    ],
+    "surface": "native-with-guest",
+    "agent": "Use the actual neighbors and the proposed song’s musical details to recommend a transition and flag excess time.",
+    "brings": [
+      "Seven timed songs with vocal ranges and bass tunings",
+      "A five-minute changeover inside the venue limit"
+    ],
+    "great": "The drummer can hear a count-in without moving anyone else’s place, and the sound desk can trust the locked order.",
+    "goals": [
+      {
+        "who": "Milo",
+        "role": "writer",
+        "tries": "focus on Glasshouse on stage and Low Tide in another tab",
+        "succeedsWhen": "the two cues show 6:00 at 96 bpm and 5:06 at 84 bpm respectively, both in D with drop D tuning"
+      },
+      {
+        "who": "Cass",
+        "role": "writer",
+        "tries": "move Glasshouse directly after Low Tide",
+        "succeedsWhen": "Priya sees Glasshouse third, Milo’s stage cue follows it and all views show 30:00 of music plus 5:00 for a total of 35:00"
+      },
+      {
+        "who": "Roux",
+        "role": "owner",
+        "tries": "put Parade after Copper Wire, then return it to fourth",
+        "succeedsWhen": "Copper Wire and Parade alone are flagged until separated. The restored order has no warning and the same duration"
+      },
+      {
+        "who": "Ode",
+        "role": "writer",
+        "tries": "ask where to put “Night Ferry”, 2.5 minutes, 90 bpm, D, drop D, low vocals",
+        "succeedsWhen": "the request includes the proposal and current order. The mock reply “Between Low Tide and Glasshouse, 84 to 90 to 96 bpm in D with no retuning. Over by 2:30.” leaves seven songs"
+      },
+      {
+        "who": "Cass",
+        "role": "writer",
+        "tries": "insert Night Ferry in that gap and try to lock the set",
+        "succeedsWhen": "only Cass opens the new song’s sheet showing 2:30. Priya stays on the list with eight songs, 37:30 total and 2:30 over. The lock attempt fails"
+      },
+      {
+        "who": "Milo",
+        "role": "writer",
+        "tries": "remove Night Ferry and change Glasshouse to 100 bpm",
+        "succeedsWhen": "the stage cue, sheet and third summary all show 100 bpm, Low Tide stays at 84 and the total falls back to 35:00"
+      },
+      {
+        "who": "Roux",
+        "role": "owner",
+        "tries": "restore Glasshouse to 96 bpm, lock the seven songs and try to move the opener",
+        "succeedsWhen": "Priya sees a locked set with Copper Wire first and Glasshouse at 96 bpm. Even Roux’s move fails"
+      },
+      {
+        "who": "Cass",
+        "role": "writer",
+        "tries": "try to reopen, add a song, remove the opener and edit the length from the Glasshouse detail sheet",
+        "succeedsWhen": "every request fails. The lock, order, seven lengths and 35:00 total hold"
+      },
+      {
+        "who": "Ode",
+        "role": "writer",
+        "tries": "start the clock and click on Glasshouse, mute after five minutes, pause for ten seconds and resume",
+        "succeedsWhen": "clicks and flashes are 625 milliseconds apart. Music starts at 30:00. The silent needle keeps time through the pause at 30:00. After 30 more minutes the clock holds at zero"
+      },
+      {
+        "who": "Priya",
+        "role": "reader",
+        "tries": "try to reopen the set and change the tuning of Low Tide",
+        "succeedsWhen": "both requests fail and the locked pair still uses drop D"
+      },
+      {
+        "who": "Roux",
+        "role": "owner",
+        "tries": "reopen after the show and have Cass shorten Glasshouse to 5.5 minutes",
+        "succeedsWhen": "the edit succeeds, the song shows 5:30 throughout and the new total is 34:30"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Milo",
+        "what": "In his Low Tide tab, the independently selected stage cue or its click and clock settings"
+      },
+      {
+        "who": "Priya",
+        "what": "Ode’s proposed song, advice or playback status before the song is added"
+      }
+    ],
+    "changes": [],
+    "notes": "Track the selected song by row across moves and edits. Check open(row) in the tab that adds Night Ferry. While locked, attempt a direct edit from the Glasshouse detail sheet. In a browser, compare the audible beat with the needle and flash, then mute the click and pause the countdown independently."
+  }
+}

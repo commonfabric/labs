@@ -7,7 +7,7 @@
  * A legacy or fixture pattern is indistinguishable from an exemplar in a
  * directory listing, and copying one is the failure this guards: the wrong
  * idiom propagates into new patterns, and from there into the next thing that
- * copies those. `patterns/index.md` explains the tiers; the marker is
+ * copies those. `patterns/README.md` explains the tiers; the marker is
  * what puts the answer in front of a reader who never opened the index.
  *
  * The check runs in both directions. A file the tables place in a marked tier

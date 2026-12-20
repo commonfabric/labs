@@ -1,0 +1,468 @@
+# harness-binary
+
+The `cf-harness` binary: the commands of the agent harness, its control
+protocol, and the wiring of the loop, the store, the model gateway, and the tool
+providers
+([module 28](../../../../docs/specs/compiled-row-runtime/28-harness-runs-and-records.md)).
+
+| Part                                                          | File                       |
+| ------------------------------------------------------------- | -------------------------- |
+| The commands (RUN-1)                                          | `src/commands.rs`          |
+| The sessions of one store, and every method on them           | `src/service.rs`           |
+| One connection of the control protocol, its bounds            | `src/connection.rs`        |
+| The Unix socket, its lock, and the secrets beside it (RUN-12) | `src/socket.rs`            |
+| The static console and control WebSocket (RUN-22)             | `src/console.rs`           |
+| `run`, a client of the protocol                               | `src/run.rs`               |
+| The request worker (RUN-15, RUN-27, RUN-28)                   | `src/worker.rs`            |
+| Who may give a command (RUN-26)                               | `src/surfaces.rs`          |
+| The capability description (RUN-2)                            | `src/describe.rs`          |
+| The export (RUN-18)                                           | `src/export.rs`            |
+| The offline audit (RUN-19)                                    | `../audit/src/lib.rs`      |
+| Closed sessions (RUN-20)                                      | `src/service/retention.rs` |
+| The configuration                                             | `src/configuration.rs`     |
+| The harness's home (RUN-21)                                   | `src/home.rs`              |
+| What is said of a document that cannot be read                | `src/unread.rs`            |
+| Files that only the harness's user may reach                  | `src/private.rs`           |
+| The profiles that callers sent (RUN-13)                       | `src/inline.rs`            |
+| The model sign-in and API keys                                | `src/sign_in.rs`           |
+| Notices on their way to follows (RUN-8)                       | `src/hub.rs`               |
+| Profiles, destinations, providers, and the clock              | `src/wiring.rs`            |
+| Defects and faults, with the feature `faults` alone           | `src/faults.rs`            |
+
+`cf-harness help` prints the commands.
+
+## The harness's home
+
+The home is `--home`, or `CF_HARNESS_HOME`, or `.cf-harness` of the user's own
+directory. The home, the store, and the directory of the socket have the mode
+`0700` and belong to the user the harness runs as, and the harness refuses to
+start otherwise.
+
+| Path                        | Holds                                                                              |
+| --------------------------- | ---------------------------------------------------------------------------------- |
+| `configuration.json`        | The configuration. It holds no secret                                              |
+| `profiles.json`             | The named profiles, a `ProfileSet` of the records crate. The mode is `0600`        |
+| `model-credentials.json`    | The model credentials, which `auth` writes                                         |
+| `store/`                    | The store (RUN-16), unless `work_root` names another directory                     |
+| `sent-profiles/`            | The profile a caller sent, for each open session that has one. It can hold secrets |
+| `serve.sock`                | The socket, where `serve` is given no other                                        |
+| `serve.sock.<entry>.secret` | The secret of one entry of the socket, made anew by each `serve`                   |
+| `serve.sock.secret`         | The secret of the command `run`, made in the same way                              |
+| `serve.sock.lock`           | Which socket the last `serve` bound. The process that listens holds its lock       |
+
+A configuration:
+
+```json
+{
+  "gateways": {},
+  "surfaces": { "desktop": ["did:key:z6MkAda"] },
+  "command_line": { "surface": "desktop", "subject": "did:key:z6MkAda" },
+  "destinations": {
+    "open_internet": { "confidentiality": [], "integrity": [] }
+  },
+  "connections": {
+    "standard_io": { "inline_profiles": true },
+    "socket": {
+      "desktop": {
+        "commands": { "desktop": ["did:key:z6MkAda"] },
+        "credential_owners": ["ada"],
+        "export_roots": ["/var/harness/exports"]
+      },
+      "viewer": {}
+    }
+  },
+  "interrupted_runs": "resume",
+  "idle_ms": 300000
+}
+```
+
+`gateways` is as the README of `harness-model` shows it.
+
+## Requests from patterns
+
+`cf-harness serve --requests` runs the worker alongside the control protocol on
+the socket or with `--stdio`. Give `configuration.json` a `requests` array with
+one entry for each person and request pattern the worker serves. Each entry has
+these fields.
+
+| Field         | Meaning                                                                                                                                                                                                                                         |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory. |
+| `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                 |
+| `profile`     | The named profile for this queue. Its ceiling declares the read bound of the acts-for session. Any Fabric provider in the profile or its children uses the same deployment, key and delegation.                                                 |
+| `surface`     | The entry of `surfaces` that may give the requester's command. Only prompt text carrying that person's authorship can be a direct command. Other text is context.                                                                               |
+| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                       |
+| `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                              |
+
+The worker follows the instance's `requests` view using the chain's issuer as
+the requester. The engine checks the read bound against the response label on
+each write. The worker reserves session keys starting with `cf-request:`. On
+restart it reads the row before resuming an interrupted turn or replaying a
+result. A lost claim ends the run as `superseded`. A new claimant sees a warning
+about earlier effects and starts from the prompt.
+
+Each queue admits up to eight requests at a time. The worker checks local
+settings and paths before starting any queue. If a delegation expires or a
+connection fails, that queue retries independently with a delay that doubles
+from one second to at most one minute. The other queues and the control protocol
+stay available. A disconnect leaves a live lease in force until its committed
+deadline. The worker keeps a separate journal for each target and issuer, so
+renaming a profile preserves pending writes.
+
+The worker sends the value of `submit_result` to `recordResult`, or the final
+message for a completed turn without a submitted value. The stock pattern
+exposes `claim`, `renew`, `reportProgress` and `recordResult`. For a request
+with progress enabled, the worker sends the latest `report_progress` message in
+each interval. A refused progress write leaves the run in flight. The worker
+intersects the profile's read bound with the request's `readCeiling` before
+opening the run and writing to the queue. A structured request supplies the
+schema that `submit_result` must satisfy.
+
+## Who may give a command
+
+The right to give a direct command belongs to the connection (RUN-26).
+
+- The process that started `serve --stdio` may give the commands of every
+  surface and subject of `surfaces`. `run` gives its prompt as the command of
+  the person `command_line` names, and as context where it names nobody.
+- A connection of the socket presents a secret with `connect`, and the secret
+  says which entry of `connections.socket` it has. It may give the commands that
+  entry lists. An entry that states nothing lets a connection open sessions and
+  no more. With no entry stated there is one, `default`, that states nothing.
+
+A part whose evidence names any other surface or subject is context, and the
+turn runs. So is a part whose evidence holds the digest of other bytes, and one
+whose capture another turn used (AGENT-50).
+
+An entry also says whose stored model credentials the connection's sessions may
+use, in `credential_owners`. With none listed they use no stored credential: a
+session is refused when it is opened if it names another owner, if it names none
+and its gateway's entry would give it another's, or if a child of it would use
+another's. A key that a gateway takes from a variable is the deployment's, and
+every session at that gateway uses it. An entry also says whether a connection
+may send a profile with `session.open`, where it may export a session, and which
+label is joined with its prompt parts.
+
+A connection sees the sessions it opened, those whose keys it presents, and the
+children of both. It can read a child, follow it, and export it. It cannot
+start, add to, cancel, or close one: a child acts under what its parent's turn
+passed it.
+
+`run` is started by the user who owns the home and can read all of it. It
+presents a secret of its own, which lies beside the others, and may do what
+`serve --stdio` lets its caller do. It also sees every session of the store.
+
+## The console
+
+`cf-harness serve --console` serves the Unix socket and prints the console's
+loopback URL on standard error. Open that URL and enter the secret from
+`serve.sock.<entry>.secret` beside the socket. With no entries configured, the
+file is `serve.sock.default.secret`. The operator secret in `serve.sock.secret`
+works only on the Unix socket.
+
+The binary embeds the [static pages](../../../harness-console/README.md). The
+page connects to `/control` on the same origin and presents the entry secret and
+any session keys in its first request. A page has the same rights as a Unix
+socket caller of that entry.
+
+## A connection
+
+A message is one JSON object on a line or in one WebSocket text message. The
+requests that name one session are handled in the order they arrived, and those
+of different sessions at the same time. What one connection can make the process
+hold is bounded:
+
+| Bound                                        | Value               |
+| -------------------------------------------- | ------------------- |
+| A line                                       | 32 MiB              |
+| The first line of a connection of the socket | 64 KiB, within 10 s |
+| Requests handled at a time                   | 32                  |
+| Follows                                      | 64                  |
+| Messages that wait to be written             | 4 MiB               |
+| Notices that wait for one follow             | 256                 |
+| Events one response of `events.read` holds   | About 1 MiB         |
+| Connections served at a time per listener    | 128                 |
+
+A caller that reads slowly slows its own connection and no run. It loses notices
+and no event.
+
+A follow that states a ceiling is sent an event without its content where the
+event's label is above the ceiling. An event with no label of its own is tested
+by the conversation's label as it stood at the event. Such a follow is sent
+notices only where the session's ceiling is within its own.
+
+## Processes and sessions
+
+One process holds a store. `serve` resumes the runs that were in flight when the
+last process ended, while it serves connections; a run of a child is resumed by
+its parent. A session with no run in flight leaves the process's memory after
+its idle time, and the next request that needs it restores it. When the process
+is asked to end, or its standard input ends, runs in flight stay in flight in
+the store, and the next process resumes them. A process whose store has failed
+ends with the status 1.
+
+A session is restored only under what it was opened with (RUN-5). Where its
+profile, its gateway, its credential's owner, or its providers' tools differ
+from its snapshot, it is refused, and a run it had in flight fails with the
+class `interrupted` and the name of what differs. A provider that cannot be
+reached is no difference: the run stays in flight, and the next request that
+names the session tries again.
+
+## `run`
+
+`cf-harness run --profile NAME PROMPT` opens a session, runs one turn, prints
+the result, and closes the session, however the turn came out. `--keep-open`
+leaves it open, and so does `--session SESSION`, which resumes that session's
+run or starts its next turn. An interrupt of the terminal cancels the run and
+waits for its end, and a second one ends the wait. One that arrives while the
+session is being opened waits for at most ten seconds for the harness to open
+it, and closes it.
+
+| Status | Means                                                                                                  |
+| ------ | ------------------------------------------------------------------------------------------------------ |
+| 0      | The run completed                                                                                      |
+| 1      | The run failed, or the harness could not go on                                                         |
+| 2      | The arguments could not be used, or the harness refused the session or the turn, so no run was started |
+| 3      | The run was canceled, or the command was interrupted before its run started                            |
+
+## Export, audit, and retention
+
+An operator can check a session and its children without reopening the store.
+
+```sh
+cf-harness export --session "$session" --to "$directory"
+cf-harness audit "$directory" --signer "$expected_did"
+```
+
+Keep the export private. It contains the raw outcomes, handle table and decision
+evidence, including values withheld from the model. The exporter writes
+`seal.json` last. It signs the session identifier and a chain of the paths and
+SHA-256 digests of every other file, including the child directories. The
+signing key is derived separately for each session from its private salt.
+Without `--signer`, the audit verifies the signature with the public key in the
+export. To authenticate the source, obtain the expected DID independently, for
+example from a trusted earlier export of the same session.
+
+The audit replays the event log and checks the transcript, reports, decisions,
+usage, labels and handles against it. A failure names the clause on standard
+error and exits unsuccessfully. On success the JSON result reports the scope and
+signer. Check `reduced_assurance` for a weaker posture and `missing_parent` for
+a child exported alone. Export its parent to verify delegated authority. A
+session export cannot establish deployment-wide or corpus claims, the contents
+of a separate cell store, or the bytes a gateway actually received. The
+paired-world tests compare requests recorded at the gateway.
+
+Closed sessions stay in the store unless `configuration.json` sets `retention`.
+This example keeps them for a day and archives them before removal.
+
+```json
+{
+  "retention": {
+    "age_ms": 86400000,
+    "export_root": "/var/harness/archives"
+  }
+}
+```
+
+The age starts at the root session's close event. An age of zero removes the
+session and its children at close. Omit `export_root` to remove them without an
+archive. Where configured, the directory must already exist outside the store.
+The harness verifies the archive against the session's signer before removing
+the records. A failed archive leaves the records in place. Both `serve` and a
+local `run` catch up at startup. The store keeps the removal event and the
+identifiers of spent captures.
+
+## Tests
+
+Run each from `runtime/core`.
+
+```sh
+# Unit tests, the kit's scenarios, and the tests of several connections, the
+# socket, the commands, and a changed store.
+cargo test --locked -p harness-binary
+
+# A harness with each defect (T-HTEST-2) and the interruption sweep
+# (T-HTEST-8).
+cargo test --locked -p harness-binary --features faults --test faults
+
+# Harness time (T-HTEST-1). It needs a machine with little other work: the
+# figures of a busy one spread by more than the 5 ms a step it looks for, and
+# the test fails. Continuous integration does not run it.
+cargo test --locked -p harness-binary --features faults --test clock
+
+# A release has no defect. It builds one.
+cargo test --locked -p harness-binary --test release -- --ignored
+```
+
+The feature `faults` adds the option `--fault` to `serve` and `run`. A build
+without debug assertions refuses to compile with it, so no release has it.
+
+To look at one scenario by hand:
+
+```sh
+cargo build -p harness-binary -p harness-kit
+HARNESS_KIT_DUMP=dump target/debug/harness-kit run \
+  --binary target/debug/cf-harness finish-ends-the-turn-with-its-message
+```
+
+## Browsing
+
+Allow `delegate` and name a browsing task in `child_profiles`. Give the task and
+its reader or action roles their own profiles, result schemas and tool lists.
+The [browsing provider](../browsing/README.md) describes the profile entry, site
+release labels and the protocol a deployment's browser host implements. Search
+supplied by the model service is a gateway feature selected through
+`model.native_tools`.
+
+## Knowledge
+
+To give a research child read access to a manual and a pattern index, name the
+child's profile in the parent's `child_profiles`, allow `delegate` in the
+parent's `loop_tools`, and put these entries in the child's `providers`. Set the
+child's own request and tool limits. The searches make no model calls.
+
+```json
+[
+  {
+    "name": "manual",
+    "source": {
+      "built_in": {
+        "provider": "knowledge",
+        "settings": { "roots": ["/srv/bakery/docs"] }
+      }
+    },
+    "trust": "mediator",
+    "default_label": { "confidentiality": [], "integrity": [] },
+    "required": true,
+    "tools": ["search_docs"]
+  },
+  {
+    "name": "catalog",
+    "source": {
+      "built_in": {
+        "provider": "knowledge",
+        "settings": {
+          "endpoint": "https://index.example.org/index",
+          "identity": "/srv/bakery/keys/agent"
+        }
+      }
+    },
+    "trust": "labeled-by-origin",
+    "default_label": { "confidentiality": [], "integrity": [] },
+    "destination": { "kind": "tool-endpoint" },
+    "required": true,
+    "tools": ["search_patterns", "read_pattern_source"]
+  }
+]
+```
+
+Each entry may stand alone. Set its default confidentiality to cover all the
+content it can return and leave its default integrity empty.
+
+Documentation roots and the index identity must be absolute paths without
+symbolic links or parent traversal. A documentation root cannot be at or below
+the harness home or work root. Search skips those directories inside a broader
+root. A child's roots must also be disjoint from every host path hidden by a
+parent sandbox.
+
+Search returns up to ten quoted passages from UTF-8 `.md`, `.mdx` and `.txt`
+files of at most 1 MiB each. The first component of each result path numbers the
+root from one.
+
+The index uses the agent's 32-byte seed file (raw or hex) outside the corpus.
+Configure the destination's label in the harness home. Use HTTPS with a DNS
+hostname or IPv4 address. An `open-internet` index requires every resolved
+address to be public. A `tool-endpoint` index also allows HTTP on `127.0.0.1`
+and `[::1]`. The index client refuses redirects.
+
+Source and feedback take a pattern handle from a search. To allow
+`record_pattern_feedback`, an external effect, add it to the index entry's tools
+and name the mediator that bounds the change.
+
+The [kit index](../kit/src/pattern_index.rs) verifies the signature over the
+endpoint and request bytes. The index call takes at most 15 seconds and accepts
+at most 256 KiB, with a 64 KiB model view.
+
+## Sandbox
+
+A sandbox entry in `providers` names its runtime, even if the entry is optional.
+For example, this entry offers all five tools.
+
+```json
+{
+  "name": "sandbox",
+  "source": {
+    "built_in": {
+      "provider": "sandbox",
+      "settings": { "runtime": "runsc" }
+    }
+  },
+  "trust": "mediator",
+  "required": true,
+  "tools": ["bash", "read_file", "write_file", "edit_file", "view_image"]
+}
+```
+
+The profile supplies the mounts, working directory and network posture. Mount
+sources must be disjoint host directories. To give two subtrees different labels
+or write permissions, mount them separately and omit their common parent.
+
+`settings.hidden` lists absolute guest paths below mount roots. No component
+below the root may be a symbolic link. A child that mounts a directory
+containing a hidden path must hide that path or an ancestor under its own guest
+target. It cannot mount the hidden path or anything below it.
+
+The guest's directory listings omit hidden paths and the work root. Their
+parents expose only existing regular files and directories, with no creation of
+siblings there. Use a separate writable directory for new files.
+
+The harness uses the CFC fork of `runsc` and the kitchen-sink image. On Linux
+the store is `~/.local/share/runsc-cfc`. On Apple silicon the shim runs commands
+in the VM at `CFC_VM_HOME`, which defaults to
+`~/Library/Application Support/cfc-vm`. The operator can set
+`CF_HARNESS_RUNSC_BINARY`, `CF_HARNESS_SANDBOX_ROOTFS` and
+`CF_HARNESS_RUNSC_CFC_POLICY` to absolute paths. File tools use Python 3 inside
+the guest. The shell runs `/bin/sh`.
+
+With network posture `none` a command has its own loopback. Under `constrained`
+Linux uses pasta to forward only the named loopback destinations, each written
+as `127.0.0.1:PORT`. The macOS VM cannot isolate forwarded ports from its
+general network and refuses that posture. A general network requires the open
+internet destination. Named terminals are available under `observe` and
+`disabled` without pasta. Each keeps its own directory and ends when the
+provider closes.
+
+Descriptor 3 carries the conversation label and evidence. The shell can access
+every mount, so its initial confidentiality includes every mount's label, even
+for commands that leave those files untouched. A file tool takes the label of
+the mount it walks. The runtime tracks further reads and writes and reports the
+resulting label on descriptor 4. An enforcing session withholds an outcome with
+no readable record.
+
+## Declaring the prompt label
+
+An operator or connection authorized to supply profiles may declare
+`promptConfidentiality` on `session.open`. Repeat the declaration on each
+`turn.start` and `turn.message`. A fixed deployment profile can supply its own
+label for the conversation. A missing label is unknown. An empty array declares
+that the entire prompt is public. Only the host that assembled the prompt can
+make this claim. The harness cannot verify it from the text.
+
+For `run`, pass `--run-manifest PATH` on the opening command and on each
+follow-up. The runner's version 1 file holds only the declaration. Use the Rust
+kernel's array of clauses. Each clause is a nonempty array of alternative atoms.
+The reader rejects unknown atom types.
+
+```json
+{
+  "type": "cf-harness.loom-run-manifest",
+  "version": 1,
+  "source": "agent-runner",
+  "cfc": { "promptConfidentiality": [[{ "user": "baker" }]] }
+}
+```
+
+This source leaves credential selection, ceiling and enforcement with the
+deployment. A retry or resume under another declaration fails before the next
+model request. A sink must admit the declared confidentiality joined with the
+run's reads and any held inputs.

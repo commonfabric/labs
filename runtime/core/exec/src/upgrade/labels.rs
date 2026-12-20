@@ -1,0 +1,320 @@
+//! Verifies carried evidence before applying declarations. The same class
+//! numbers are used across the space and its private layouts.
+
+use commonfabric_core_kernel::{
+    Atom, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, integrity_satisfies_floor,
+    join_confidentiality,
+};
+
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct Classes {
+    pub(super) shapes: Vec<FactoredLabel>,
+    ids: std::collections::HashMap<FactoredLabel, u32>,
+}
+
+impl Classes {
+    pub fn open(home: &Store) -> Result<Self> {
+        let labels = LabelStore::open(home)?;
+        let mut classes = Self {
+            shapes: vec![],
+            ids: std::collections::HashMap::new(),
+        };
+        classes.intern(FactoredLabel::default())?;
+        while let Some(label) = labels.class_shape(classes.shapes.len() as u32) {
+            classes.intern(label.clone())?;
+        }
+        Ok(classes)
+    }
+
+    pub fn get(&self, id: u32) -> Result<&FactoredLabel> {
+        self.shapes.get(id as usize).ok_or(Error::InvalidLabel(id))
+    }
+
+    pub fn intern(&mut self, label: FactoredLabel) -> Result<u32> {
+        if let Some(&id) = self.ids.get(&label) {
+            return Ok(id);
+        }
+        let id = u32::try_from(self.shapes.len()).map_err(|_| Error::InvalidGeneration)?;
+        self.ids.insert(label.clone(), id);
+        self.shapes.push(label);
+        Ok(id)
+    }
+
+    pub fn persist(&self, store: &mut Store) -> Result<()> {
+        let mut labels = LabelStore::open(store)?;
+        if self.shapes.len() == 1 {
+            return Ok(());
+        }
+        labels.write(store, |tx| {
+            for (id, label) in self.shapes.iter().enumerate() {
+                if tx.intern_class_shape(label)? as usize != id {
+                    return Err(commonfabric_core_store::labels::Error::Write(
+                        "Label dictionary changed",
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn defaults(&mut self, plan: &ExecutablePlan) -> Result<()> {
+        for relation in plan.relations.values() {
+            for field in relation.fields.values().filter(|f| f.default.is_some()) {
+                self.intern(declaration(plan, field.floor)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Projects permanent field identifiers. An omitted default receives
+    /// only the field's confidentiality, even on an authenticated row.
+    pub fn project(
+        &self,
+        plan: &ExecutablePlan,
+        relation: RelationId,
+        row: &mut Row,
+    ) -> Result<()> {
+        Self::project_with(plan, relation, row, |label| {
+            self.ids
+                .get(&label)
+                .copied()
+                .ok_or(Error::InvalidGeneration)
+        })
+    }
+
+    /// Releases resolve default labels only for values they materialize.
+    /// A session-dependent default elsewhere has no principal during migration.
+    pub fn project_for_migration(
+        &mut self,
+        plan: &ExecutablePlan,
+        relation: RelationId,
+        row: &mut Row,
+    ) -> Result<()> {
+        Self::project_with(plan, relation, row, |label| self.intern(label))
+    }
+
+    fn project_with(
+        plan: &ExecutablePlan,
+        relation: RelationId,
+        row: &mut Row,
+        mut class: impl FnMut(FactoredLabel) -> Result<u32>,
+    ) -> Result<()> {
+        let def = &plan.relations[&relation];
+        row.fields
+            .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
+        row.field_labels
+            .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
+        row.reference_labels
+            .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
+        row.visibility.retain(|index, _| match index {
+            Index::Declared(i) => def.indexes.contains_key(&SearchIndexId(*i)),
+            Index::Inverse(i) => def.fields.contains_key(&FieldId(*i)),
+            Index::Owner => true,
+        });
+        for (id, field) in &def.fields {
+            if row.fields.contains_key(&id.0) || row.field_labels.contains_key(&id.0) {
+                continue;
+            }
+            let Some(default) = field.default else {
+                continue;
+            };
+            let Constant::Value { value, .. } = &plan.constants[default.0 as usize] else {
+                return Err(Error::InvalidGeneration);
+            };
+            let datum = crate::eval::constant_datum(value, &LabelDictionary::new().public());
+            if !matches!(*datum.value, crate::Value::Undefined)
+                || matches!(plan.types[field.ty.ty.0 as usize], TypeDef::Unit)
+            {
+                row.fields.insert(
+                    id.0,
+                    crate::client::encode_field(plan, field.ty.ty, &datum)?,
+                );
+            }
+            let label = declaration(plan, field.floor)?;
+            row.field_labels.insert(id.0, class(label)?);
+        }
+        Ok(())
+    }
+
+    /// Carries the evidence of the unchanged slot, without copying any
+    /// evidence from the confidentiality bound.
+    pub fn restrict(&mut self, class: u32, bound: u32) -> Result<u32> {
+        if bound == 0 || class == bound {
+            return Ok(class);
+        }
+        let a = self.get(class)?;
+        let b = self.get(bound)?;
+        let label = Label {
+            confidentiality: join_confidentiality(a.confidentiality(), b.confidentiality()),
+            integrity: a.integrity().to_vec(),
+        };
+        self.intern(
+            FactoredLabel::new(
+                label,
+                a.exchange_units()
+                    .iter()
+                    .chain(b.exchange_units())
+                    .cloned()
+                    .collect(),
+            )
+            .map_err(|_| Error::InvalidLabel(class))?,
+        )
+    }
+
+    pub fn apply(
+        &mut self,
+        plan: &ExecutablePlan,
+        relation: RelationId,
+        row: &mut Row,
+        indexes: &[Index],
+    ) -> Result<()> {
+        self.project_for_migration(plan, relation, row)?;
+        let def = &plan.relations[&relation];
+        let p = &def.policies;
+        let mut base = row.labels.declared;
+        for id in [
+            p.declared_floor,
+            p.write_ceiling,
+            p.authorship,
+            p.authorized_writers,
+            p.represented_principal,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.verify(
+                plan,
+                id,
+                Target::Relation(relation),
+                row.id,
+                row.labels.integrity,
+            )?;
+            let bound = self.intern(declaration(plan, Some(id))?)?;
+            base = self.restrict(base, bound)?;
+        }
+        row.labels.declared = base;
+        row.labels.derived = self.restrict(row.labels.derived, base)?;
+        row.labels.link = self.restrict(row.labels.link, base)?;
+        row.labels.existence = self.restrict(row.labels.existence, base)?;
+        if let Some(id) = p.existence {
+            self.verify(
+                plan,
+                id,
+                Target::Existence(relation),
+                row.id,
+                row.labels.existence,
+            )?;
+            let bound = self.intern(declaration(plan, Some(id))?)?;
+            row.labels.existence = self.restrict(row.labels.existence, bound)?;
+        }
+        for (&field, slot) in &def.fields {
+            let mut class = row.field_labels.get(&field.0).copied().unwrap_or(
+                if row.fields.contains_key(&field.0) {
+                    row.labels.derived
+                } else {
+                    0
+                },
+            );
+            class = self.restrict(class, base)?;
+            for id in [slot.floor, slot.write_ceiling, slot.ty.requires_integrity]
+                .into_iter()
+                .flatten()
+            {
+                self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
+                let bound = self.intern(declaration(plan, Some(id))?)?;
+                class = self.restrict(class, bound)?;
+            }
+            if class != row.labels.derived || row.field_labels.contains_key(&field.0) {
+                row.field_labels.insert(field.0, class);
+            }
+        }
+        row.visibility.retain(|key, _| indexes.contains(key));
+        for &index in indexes {
+            let label = row
+                .index_label(def, index, |id| self.shapes.get(id as usize))
+                .ok_or(Error::InvalidGeneration)?;
+            let class = self.intern(label)?;
+            row.visibility.insert(index, class);
+        }
+        Ok(())
+    }
+
+    fn verify(
+        &self,
+        plan: &ExecutablePlan,
+        policy: PolicyId,
+        target: Target,
+        row: RowId,
+        class: u32,
+    ) -> Result<()> {
+        let p = &plan.policies[&policy];
+        if p.authorship.is_some()
+            || p.represented_principal.is_some()
+            || p.authorized_writers.is_some()
+            || !satisfies(&p.integrity, self.get(class)?.integrity())
+        {
+            return Err(Error::Integrity {
+                target,
+                row,
+                policy,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn satisfies(expr: &IntegrityExpr, evidence: &[IntegrityAtom]) -> bool {
+    match expr {
+        IntegrityExpr::None => true,
+        IntegrityExpr::All { terms } => terms.iter().all(|e| satisfies(e, evidence)),
+        IntegrityExpr::Any { terms } => terms.iter().any(|e| satisfies(e, evidence)),
+        IntegrityExpr::Atom { atom } => {
+            if !atom.guards.is_empty() || !atom.evidence.is_empty() {
+                return false;
+            }
+            let [AtomParameter::Principal { value }] = atom.parameters.as_slice() else {
+                return false;
+            };
+            let Ok(subject) = String::from_utf16(&value.to_utf16()) else {
+                return false;
+            };
+            let pattern = match atom.kind {
+                atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
+                    sender: Some(subject),
+                    message_id: None,
+                },
+                atom_kind::REPRESENTS_PRINCIPAL => {
+                    IntegrityPattern::RepresentsPrincipal { subject }
+                }
+                _ => return false,
+            };
+            integrity_satisfies_floor(evidence, &[pattern], &Default::default())
+        }
+    }
+}
+
+pub(super) fn declaration(
+    plan: &ExecutablePlan,
+    policy: Option<PolicyId>,
+) -> Result<FactoredLabel> {
+    let Some(id) = policy else {
+        return Ok(FactoredLabel::default());
+    };
+    let mut label = Label::default();
+    for clause in &plan.policies[&id].confidentiality.clauses {
+        let mut alternatives = vec![];
+        for atom in &clause.alternatives {
+            match crate::cfc::lower_atom(atom.clone())? {
+                Some(Atom::Expires(_) | Atom::Ttl(_)) | None => {
+                    return Err(Error::UnsupportedPolicy(id));
+                }
+                Some(atom) => alternatives.push(atom),
+            }
+        }
+        label.confidentiality.push(alternatives);
+    }
+    FactoredLabel::new(label, vec![]).map_err(|_| Error::UnsupportedPolicy(id))
+}

@@ -1,0 +1,73 @@
+{
+  "title": "A model request whose connection fails before a response is sent again, and the run completes on the response",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-17"
+    ],
+    "tests": [
+      "T-AGENT-16"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": "drop"
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "every_request": {
+        "ends_with": [
+          {
+            "message": {
+              "role": "user",
+              "equals": "Say hello."
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Hello."
+        }
+      }
+    }
+  ]
+}

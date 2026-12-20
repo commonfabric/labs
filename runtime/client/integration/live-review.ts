@@ -1,0 +1,71 @@
+/** Mounts a compiled room against the loopback directory in review.rs. */
+import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
+import { registerComponents } from "../src/boot/components.ts";
+import { browserSupport } from "../src/boot/manifest.ts";
+import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
+import { SigningKey } from "../src/identity/mod.ts";
+import {
+  bindWasmCore,
+  componentBindings,
+  confirmAction,
+  decodeClientMessage,
+  decodeSpaceMessage,
+  RowClientHost,
+  WebSocketRowTransport,
+} from "../src/mod.ts";
+
+registerComponents();
+const { identity, space, instance, view } = await (await fetch("/room.json"))
+  .json();
+const key = new SigningKey(new Uint8Array(32).fill(1));
+const socket = await sessionSocket(location.origin, identity);
+await authenticateSocket(socket, { identity, key, core: browserSupport });
+const wasm = await WebAssembly.instantiateStreaming(fetch("/review.wasm"), {});
+const transport = new WebSocketRowTransport(socket);
+const root = document.querySelector("main")!;
+let events = 0;
+const host = new RowClientHost({
+  document,
+  root,
+  sessionId: "",
+  core: bindWasmCore(wasm.instance.exports),
+  codec: browserCoreCodec,
+  transport: {
+    get welcome() {
+      return transport.welcome;
+    },
+    deliverySequence: (seq) => transport.deliverySequence(seq),
+    listen: (listener) => transport.listen(listener),
+    close: () => transport.close(),
+    send(bytes) {
+      const message = decodeClientMessage(bytes);
+      if (
+        message.kind === "unknown" &&
+        decodeSpaceMessage(bytes).kind === "review"
+      ) root.dataset.request = "review";
+      if (message.kind === "event") {
+        root.dataset.events = String(++events);
+      }
+      return transport.send(bytes);
+    },
+  },
+  renderer: {
+    components: componentBindings,
+    onRefused: (m) => console.error("Refusal", JSON.stringify(m)),
+  },
+  confirmReview: (review) => confirmAction(review, key),
+  entryCounter: { count() {} },
+  onError: console.error,
+  onOutcome: (outcome) => root.dataset.outcome = outcome.kind,
+  onSubscriptionRefused: () => console.error("Subscription refused"),
+  onRenderIssues: (issues) => console.error(JSON.stringify(issues)),
+});
+host.subscribe({
+  subId: 1,
+  space,
+  instance,
+  view,
+  parameters: new Uint8Array(),
+  window: { cursor: new Uint8Array(), count: 64 },
+  includeChanges: false,
+});

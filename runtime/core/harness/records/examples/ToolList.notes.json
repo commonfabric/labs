@@ -1,0 +1,25 @@
+{
+  "tools": [
+    {
+      "name": "save_note",
+      "title": "Save note",
+      "description": "Saves a private note.",
+      "input_schema": {
+        "type": "object"
+      },
+      "effect": "change",
+      "concurrent": false,
+      "runs_in": "service",
+      "sink": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": []
+      }
+    }
+  ]
+}

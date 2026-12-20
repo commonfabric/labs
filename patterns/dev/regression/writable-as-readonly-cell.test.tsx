@@ -1,71 +1,24 @@
-/**
- * A `Writable` passes where a helper, a handler's state, or a pattern's input
- * declares a `ReadonlyCell`, and each reads the cell's current value through
- * it.
- *
- * `sizeOf()` declares the `ReadonlyCell` it reads. A `computed()` in the test
- * pattern and the `addRow` handler hand it a `Writable`; `Size` declares a
- * `ReadonlyCell` input and is given the same `Writable`; `recordSize` declares
- * a `ReadonlyCell` in its state and is bound to it too.
- *
- * Run: deno task cf test patterns/dev/regression/writable-as-readonly-cell.test.tsx
- */
-import {
-  assert,
-  computed,
-  handler,
-  pattern,
-  type ReadonlyCell,
-  TESTS,
-  Writable,
-} from "commonfabric";
+/** Reads the same writable list in a helper, a child and a handler. */
 
-/** How many rows `rows` holds. */
-function sizeOf(rows: ReadonlyCell<string[]>): number {
-  return rows.get().length;
-}
+import { test } from "@commonfabric/pattern-language/test";
 
-const Size = pattern<{ rows: ReadonlyCell<string[]> }, { size: number }>(
-  ({ rows }) => ({ size: computed(() => sizeOf(rows)) }),
-);
+import Subject from "./writable-as-readonly-cell.tsx";
 
-const addRow = handler<{ row: string }, { rows: Writable<string[]> }>(
-  ({ row }, { rows }) => {
-    if (sizeOf(rows) < 3) rows.set([...rows.get(), row]);
-  },
-);
-
-const recordSize = handler<
-  void,
-  { rows: ReadonlyCell<string[]>; recorded: Writable<number> }
->((_, { rows, recorded }) => {
-  recorded.set(sizeOf(rows));
-});
-
-export default pattern(() => {
-  const rows = new Writable<string[]>([]);
-  const recorded = new Writable(0);
-  const fromHelper = computed(() => sizeOf(rows));
-  const fromPattern = Size({ rows });
-  const add = addRow({ rows });
-  const record = recordSize({ rows, recorded });
-
-  const assertEmpty = assert(() => fromHelper === 0 && fromPattern.size === 0);
-  const assertTwo = assert(() => fromHelper === 2 && fromPattern.size === 2);
-  const assertRecorded = assert(() => recorded.get() === 2);
-  const assertCapped = assert(() => rows.get().length === 3);
-
-  return {
-    [TESTS]: [
-      { assertion: assertEmpty },
-      { action: add, event: { row: "a" } },
-      { action: add, event: { row: "b" } },
-      { assertion: assertTwo },
-      { action: record },
-      { assertion: assertRecorded },
-      { action: add, event: { row: "c" } },
-      { action: add, event: { row: "d" } },
-      { assertion: assertCapped },
-    ],
-  };
+/** Two appends reach both reads and the fourth append is refused. */
+export const sizes = test("reads shared sizes and caps the list", (t) => {
+  const owner = t.owner("Ada");
+  const subject = Subject({});
+  return [
+    owner.sees(subject.fromHelper, 0),
+    owner.sees(subject.fromPattern, 0),
+    owner.sends(subject.add, { row: "a" }),
+    owner.sends(subject.add, { row: "b" }),
+    owner.sees(subject.fromHelper, 2),
+    owner.sees(subject.fromPattern, 2),
+    owner.sends(subject.record, {}),
+    owner.sees(subject.recorded, 2),
+    owner.sends(subject.add, { row: "c" }),
+    owner.sends(subject.add, { row: "d" }),
+    owner.sees(subject.rows, ["a", "b", "c"]),
+  ];
 });

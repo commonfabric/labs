@@ -164,11 +164,9 @@ repository. That rule also accepts an issue reference in the tag position,
 which does not make one a good idea here: an issue number is exactly what this
 section says to leave out of a comment. Tag a person.
 
-Patterns the pattern index publishes are the exception: the source of every
-pattern under `patterns/` outside the trees the Pattern Index Sync excludes
-(`.github/workflows/pattern-index-sync.yml`) is public, and the index's privacy
-check holds source that names a developer. There, tag the subject the `TODO` is
-about instead, as in `TODO(strict-schema):`.
+In pattern source published to the public index, keep developer names out of
+comments. Only in that source, tag the subject of the `TODO` instead, as in
+`TODO(strict-schema):`.
 
 ### The check that finds these
 
@@ -668,7 +666,7 @@ first wins and the conflict is recorded in `$comment`.
 On such a type, then, a doc comment is program output, and a `#hashtag` written
 as an aside becomes a tag whether or not one was meant. Which comment attaches
 where is settled by section 12 of
-[the type mapping spec](../specs/schema-generator/ts_to_json_schema_mapping.md).
+[the type mapping spec](../history/specs/schema-generator/ts_to_json_schema_mapping.md).
 
 ### How one starts
 

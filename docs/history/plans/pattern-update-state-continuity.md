@@ -3,7 +3,7 @@ status: historical
 created: 2026-07-29
 archived: 2026-08-01
 reason: "Executed plan; stages 1-4 and stage 5's value comparison shipped. The live description of the resulting gates is docs/specs/pattern-update-testing.md."
-superseded-by: docs/specs/pattern-update-testing.md
+superseded-by: docs/history/specs/pattern-update-testing.md
 ---
 
 # Pattern update state continuity (Tier 2)
@@ -77,7 +77,7 @@ land or the plan is abandoned, archive this document under
 `home.tsx`, `default-app.tsx`, and the profile patterns auto-update: the runtime
 resolves a source pointer to a current identity and swaps the pattern in place
 onto the same result cell. The specification is
-[`docs/specs/pattern-imports/pattern-updates.md`](../../specs/pattern-imports/pattern-updates.md),
+[`docs/specs/pattern-imports/pattern-updates.md`](../specs/pattern-imports/pattern-updates.md),
 and it already names this tier as required work — "CI and golden replay tests
 must exercise representative prior state and verify that the proposed source
 still reads and preserves it".
@@ -890,7 +890,7 @@ Three further limits, all measured, all in the gate as shipped:
 
 ## References
 
-- [`docs/specs/pattern-imports/pattern-updates.md`](../../specs/pattern-imports/pattern-updates.md)
+- [`docs/specs/pattern-imports/pattern-updates.md`](../specs/pattern-imports/pattern-updates.md)
   — the updater this tier guards, and the § that requires this work
 - [`space-clone-rehearsal.md`](../../plans/space-clone-rehearsal.md) — same-DID reasoning
   and the rehearsal practice this shares mechanics with

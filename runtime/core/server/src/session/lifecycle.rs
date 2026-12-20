@@ -1,0 +1,578 @@
+//! Deployment-wide negotiation and mutually authenticated connection leases.
+
+#[path = "burst.rs"]
+pub mod burst;
+#[path = "chain.rs"]
+pub mod chain;
+#[path = "interaction.rs"]
+pub(crate) mod interaction;
+#[path = "../exec_core/live_root.rs"]
+pub mod live_root;
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use commonfabric_core_abi::session::{ClientKind, Closing, Control, Limits, Nonce, Open, Refused};
+
+use commonfabric_core_identity::{SigningKey, verify_principal_signature};
+use commonfabric_core_protocol::presence::{FEATURE, PresenceLimits};
+use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
+use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::{HostResult, auth::hex, protocol::MAX_FRAME_BYTES};
+
+pub use commonfabric_core_protocol::lifecycle::*;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Build {
+    pub identifier: String,
+    pub formats: Vec<u32>,
+    pub profiles: Vec<String>,
+    pub manifest: String,
+}
+
+/// Durations are in milliseconds. A reverse proxy supplies the configured
+/// public authority unchanged in Host.
+pub struct SessionConfig {
+    pub limits: crate::queue::Limits,
+    pub presence: Option<PresenceLimits>,
+    /// Delegated sessions require explicit caps and a home-space provider.
+    pub delegations: Option<chain::Policy>,
+    pub authority: Option<String>,
+    pub max_sessions: u32,
+    pub lifetime_ms: u64,
+    pub valid_for_ms: u64,
+    pub features: Features,
+    pub builds: Vec<Build>,
+    pub server_build: String,
+    pub events_per_second: u32,
+    /// Allow large signed test frames to finish verification in debug builds.
+    #[cfg(feature = "measure")]
+    pub seal_deadline_ms: u32,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            presence: None,
+            authority: None,
+            delegations: Some(chain::Policy::local()),
+            max_sessions: 8,
+            lifetime_ms: 3_600_000,
+            valid_for_ms: 60_000,
+            features: Features::default(),
+            limits: Default::default(),
+            builds: vec![],
+            server_build: env!("CARGO_PKG_VERSION").into(),
+            #[cfg(feature = "measure")]
+            seal_deadline_ms: 1000,
+            events_per_second: crate::queue::Limits::default()
+                .events_per_principal_instance_per_second as u32,
+        }
+    }
+}
+
+pub(crate) fn refuse(reason: Refused, features: Vec<String>) -> Control {
+    Control::Refused {
+        reason,
+        features,
+        retry_after_ms: (reason == Refused::Unavailable).then_some(1000),
+    }
+}
+
+#[derive(Clone)]
+struct Requirements {
+    understands: Vec<String>,
+    requires: Vec<String>,
+}
+
+impl Requirements {
+    fn check(&self, features: &Features) -> Result<(), Box<Control>> {
+        let mut unsupported = missing(&self.requires, &features.offers);
+        unsupported.retain(|name| {
+            !matches!(
+                name.as_str(),
+                "d52" | "live-edits" | "restore-gap" | "mount-reuse"
+            )
+        });
+        if !unsupported.is_empty() {
+            return Err(Box::new(refuse(Refused::Features, unsupported)));
+        }
+        let absent = missing(&features.requires, &self.understands);
+        if !absent.is_empty() {
+            return Err(Box::new(refuse(Refused::UpdateRequired, absent)));
+        }
+        Ok(())
+    }
+}
+
+struct Active {
+    verified: chain::Verified,
+    expires: u64,
+    requirements: Requirements,
+    end: watch::Sender<Option<Closing>>,
+    _client: Option<commonfabric_core_abi::session::ClientInfo>,
+}
+
+struct Registry {
+    presence_configured: bool,
+    features: Features,
+    sessions: BTreeMap<[u8; 32], Active>,
+}
+
+/// Operator handle for live policy changes and session accounting.
+#[derive(Clone)]
+pub struct Sessions(
+    Arc<Mutex<Registry>>,
+    Option<crate::presence::dispatch::Relay>,
+);
+
+impl Sessions {
+    /// Bound only for a deployment configured with presence limits.
+    pub fn relay(&self) -> Option<&crate::presence::dispatch::Relay> {
+        self.1.as_ref()
+    }
+
+    /// Revokes incompatible tokens before notifying their socket writers.
+    pub fn set_features(&self, features: Features) {
+        let mut registry = self.0.lock().expect("sessions");
+        if !registry.presence_configured && features.offers.iter().any(|f| f == FEATURE) {
+            eprintln!("Presence requires configured bounds at startup");
+            return;
+        }
+        registry.sessions.retain(|_, s| {
+            if s.requirements.check(&features).is_err() {
+                s.end.send_replace(Some(Closing::Features));
+                return false;
+            }
+            true
+        });
+        registry.features = features;
+    }
+
+    pub fn active(&self) -> usize {
+        self.0.lock().expect("sessions").sessions.len()
+    }
+
+    /// RULING-PENDING(IDENT-20) The home-space writer calls this after
+    /// publishing records made outside the local session registry.
+    pub fn refresh_authority(&self) {
+        self.0.lock().expect("sessions").refresh_authority(now());
+    }
+
+    pub(crate) fn principal(&self, token: &[u8; 32]) -> Option<PrincipalId> {
+        let (verified, end, expires) = {
+            let registry = self.0.lock().ok()?;
+            let session = registry.sessions.get(token)?;
+            (
+                session.verified.clone(),
+                session.end.clone(),
+                session.expires,
+            )
+        };
+        let time = now();
+        if end.borrow().is_some() || time >= expires {
+            return None;
+        }
+        if let Err(reason) = verified.live(time) {
+            end.send_replace(Some(reason));
+            return None;
+        }
+        let registry = self.0.lock().ok()?;
+        let current = registry.sessions.get(token)?;
+        (current.end.same_channel(&end) && end.borrow().is_none() && now() < current.expires)
+            .then(|| PrincipalId(verified.principal().digest()))
+    }
+}
+
+impl Active {
+    fn live(&self, time: u64) -> Result<(), Closing> {
+        if let Some(reason) = *self.end.borrow() {
+            return Err(reason);
+        }
+        if let Err(reason) = self.verified.live(time) {
+            self.end.send_replace(Some(reason));
+            return Err(reason);
+        }
+        if time >= self.expires {
+            return Err(Closing::Expired);
+        }
+        Ok(())
+    }
+}
+
+impl Registry {
+    fn refresh_authority(&mut self, time: u64) {
+        self.sessions.retain(|_, s| {
+            if s.verified.live(time).is_err() {
+                s.end.send_replace(Some(Closing::Authority));
+                return false;
+            }
+            true
+        });
+    }
+}
+
+pub(crate) struct Deployment {
+    pub(crate) system_patterns: bool,
+    pub(crate) key: Arc<SigningKey>,
+    pub config: SessionConfig,
+    pub sessions: Sessions,
+}
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64
+}
+
+fn random<const N: usize>() -> Result<[u8; N], Box<Control>> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| refuse(Refused::Unavailable, vec![]))?;
+    Ok(bytes)
+}
+
+impl Deployment {
+    pub fn new(key: SigningKey, config: SessionConfig) -> HostResult<Self> {
+        if config.presence.is_some_and(|p| !p.valid())
+            || (config.features.offers.iter().any(|f| f == FEATURE) && config.presence.is_none())
+        {
+            return Err("Invalid presence limits".into());
+        }
+        if config.max_sessions == 0
+            || config.lifetime_ms == 0
+            || config.lifetime_ms > u32::MAX as u64
+            || config.valid_for_ms == 0
+        {
+            return Err("Invalid session durations".into());
+        }
+        let sessions = Sessions(
+            Arc::new(Mutex::new(Registry {
+                presence_configured: config.presence.is_some(),
+                features: config.features.clone(),
+                sessions: BTreeMap::new(),
+            })),
+            config
+                .presence
+                .and_then(crate::presence::dispatch::Relay::new),
+        );
+        Ok(Self {
+            key: Arc::new(key),
+            system_patterns: false,
+            config,
+            sessions,
+        })
+    }
+
+    fn features(&self) -> Features {
+        self.sessions.0.lock().expect("sessions").features.clone()
+    }
+
+    pub fn description(&self, authority: &str) -> Option<Value> {
+        #[derive(Serialize)]
+        struct Plans {
+            formats: [u32; 1],
+            profiles: [String; 1],
+        }
+        let plans = Plans {
+            formats: [1],
+            profiles: [hex(&BOOTSTRAP_EXECUTION_PROFILE.0)],
+        };
+        let policy = self.features();
+        let mut body = json!({
+            "identity":self.key.did().as_str(),"socket":"/ws",
+            "offers":policy.offers,"requires":policy.requires,
+            "plans":plans,
+            "compiler":{"version":env!("CARGO_PKG_VERSION"),"languages":[1]},
+            "builds":self.config.builds,"serverBuild":self.config.server_build,
+            "validFor":self.config.valid_for_ms,
+        });
+        if self.system_patterns {
+            use crate::directory::system::{HOME_ROOT, PROFILE_ROOT, PROPOSALS};
+            body["system_patterns"] = json!({
+                "publisher":self.key.did().as_str(),
+                "space":self.key.did().as_str(),
+                "home_root":HOME_ROOT.compiled.updated_lock.lineage,
+                "profile_root":PROFILE_ROOT.compiled.updated_lock.lineage,
+                "harness_requests_plan":hex(&crate::directory::system::REQUESTS.hash().0),
+                "proposals":PROPOSALS.compiled.updated_lock.lineage,
+            });
+        }
+        let proof = self
+            .key
+            .try_sign(&description_bytes(authority, &body))
+            .ok()?;
+        body["signature"] = json!(hex(&proof));
+        Some(body)
+    }
+
+    pub fn challenge(&self, nonce: Nonce) -> Control {
+        let features = self.features();
+        Control::Challenge {
+            nonce,
+            identity: self.key.did().to_string(),
+            time: now(),
+            offers: features.offers,
+            requires: features.requires,
+        }
+    }
+
+    pub fn open(
+        &self,
+        nonce: &Nonce,
+        authority: &str,
+        m: Open,
+        reads_for: Option<&[u8]>,
+    ) -> Result<(Lease, Control), Box<Control>> {
+        let invalid = || Box::new(refuse(Refused::Authentication, vec![]));
+        let verified = chain::verify_session(
+            &m,
+            reads_for,
+            &open_bytes(nonce, self.key.did().as_str(), authority),
+            self.config.delegations.as_ref(),
+            now(),
+            *self.key.redaction_key(),
+        )
+        .map_err(|_| invalid())?;
+        let interaction = commonfabric_core_protocol::interaction::Session {
+            session_slot: 0,
+            session_anchor: commonfabric_core_identity::session_anchor(
+                self.key.did().as_str(),
+                nonce,
+                &m.client_nonce,
+                &verified.public_key,
+            ),
+            welcome: Some(commonfabric_core_protocol::interaction::Limits {
+                micro_mac_key: random()?,
+                seal_age_ms: 500,
+                max_unsealed_frames: 32,
+                max_unsealed_bytes: 65536,
+                #[cfg(not(feature = "measure"))]
+                seal_deadline_ms: 1000,
+                #[cfg(feature = "measure")]
+                seal_deadline_ms: self.config.seal_deadline_ms,
+                render_validity_ms: 60_000,
+            }),
+        };
+        let principal = verified.principal().digest();
+        let acting = verified.principal().to_string();
+
+        let supports = |name: &str| m.understands.iter().chain(&m.requires).any(|f| f == name);
+        let signed = supports(D52_COMPACT);
+        if supports("d52") && !signed {
+            return Err(Box::new(refuse(
+                Refused::UpdateRequired,
+                vec![D52_COMPACT.into()],
+            )));
+        }
+        let live_edits = supports("live-edits");
+        let restore_gap = supports("restore-gap");
+        let mount_reuse = supports("mount-reuse");
+        let mut requirements = Requirements {
+            understands: m.understands,
+            requires: m.requires,
+        };
+        // Selecting signed interactions makes compact evidence mandatory for the lease.
+        if signed && !requirements.requires.iter().any(|f| f == D52_COMPACT) {
+            requirements.requires.push(D52_COMPACT.into());
+        }
+        requirements.check(&self.features())?;
+        if let ClientKind::Engine(core) = &m.kind
+            && (!core.formats.contains(&1)
+                || !core.profiles.contains(&BOOTSTRAP_EXECUTION_PROFILE.0))
+        {
+            return Err(Box::new(refuse(Refused::UpdateRequired, vec![])));
+        }
+        let proof = self
+            .key
+            .try_sign(&welcome_bytes(&m.client_nonce, &acting))
+            .map_err(|_| refuse(Refused::Unavailable, vec![]))?;
+        let public_id = random()?;
+        let token = random()?;
+        let renewal_nonce = random()?;
+        let (end, ended) = watch::channel(None);
+        let mut registry = self.sessions.0.lock().expect("sessions");
+        requirements.check(&registry.features)?;
+        let time = now();
+        verified.live(time).map_err(|_| invalid())?;
+        let configured = time + self.config.lifetime_ms;
+        let deadline = verified.expires();
+        let expires = configured.min(deadline.unwrap_or(u64::MAX));
+        // RULING-PENDING(IDENT-20) Even an idle subscription must close
+        // with authority when the last link expires. Renewal cannot move it.
+        if let Some(at) = deadline {
+            let notify = end.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = notify.closed() => {},
+                    _ = tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))) => {
+                        notify.send_if_modified(|reason| {
+                            if reason.is_some() { return false; }
+                            *reason = Some(Closing::Authority);
+                            true
+                        });
+                    }
+                }
+            });
+        }
+        let presence = self.config.presence.filter(|_| {
+            requirements.understands.iter().any(|f| f == FEATURE)
+                && registry.features.offers.iter().any(|f| f == FEATURE)
+        });
+        registry.sessions.insert(
+            token,
+            Active {
+                verified,
+                expires,
+                requirements,
+                end,
+                _client: m.client,
+            },
+        );
+        let event_bytes = match m.kind {
+            ClientKind::Engine(_) => self.config.limits.batch_bytes(),
+            ClientKind::Row => commonfabric_core_store::sequencer::BatchLimits::default().max_bytes,
+        };
+        let welcome = Control::Welcome {
+            // Only a transport with a presence dispatcher can advertise it.
+            offers: registry
+                .features
+                .offers
+                .iter()
+                .filter(|f| *f != FEATURE)
+                .cloned()
+                .collect(),
+            principal: acting,
+            expires,
+            renewal_nonce,
+            retry_window_ms: AdmissionConfig::default().retry_window_ms,
+            limits: Limits {
+                message: MAX_FRAME_BYTES as u32,
+                max_event_bytes: Some(event_bytes.min(MAX_FRAME_BYTES) as u32),
+                max_value_bytes: Some(commonfabric_core_protocol::MAX_STRING_UNITS as u32),
+                window: 65536,
+                events_per_second: self.config.events_per_second,
+            },
+            token,
+            server_signature: proof.to_vec(),
+        };
+        drop(registry);
+        if presence.is_some()
+            && let Some(relay) = self.sessions.relay()
+        {
+            relay.connect(public_id, principal);
+        }
+        Ok((
+            Lease {
+                signed,
+                live_edits,
+                restore_gap,
+                mount_reuse,
+                interaction,
+                presence,
+                authority: authority.to_owned(),
+                sessions: self.sessions.clone(),
+                public_id,
+                engine: matches!(m.kind, ClientKind::Engine(_)),
+                signing_key: m.signing_key,
+                renewal_nonce,
+                configured,
+                deadline,
+                token,
+                ended,
+            },
+            welcome,
+        ))
+    }
+}
+
+pub(crate) struct Lease {
+    pub signed: bool,
+    pub live_edits: bool,
+    pub restore_gap: bool,
+    pub mount_reuse: bool,
+    pub interaction: commonfabric_core_protocol::interaction::Session,
+    pub presence: Option<PresenceLimits>,
+    pub authority: String,
+    sessions: Sessions,
+
+    pub public_id: [u8; 32],
+    pub engine: bool,
+    signing_key: String,
+    renewal_nonce: Nonce,
+    configured: u64,
+    deadline: Option<u64>,
+    pub token: [u8; 32],
+    pub ended: watch::Receiver<Option<Closing>>,
+}
+
+impl Lease {
+    pub fn remaining(&self) -> Duration {
+        // The authority timer owns ties, including after renewal.
+        if self.deadline.is_some_and(|at| at <= self.configured) {
+            return Duration::MAX;
+        }
+        Duration::from_millis(self.configured.saturating_sub(now()))
+    }
+
+    pub fn live(&self) -> Result<(), Closing> {
+        if let Some(reason) = *self.ended.borrow() {
+            return Err(reason);
+        }
+        let registry = self.sessions.0.lock().expect("sessions");
+        registry
+            .sessions
+            .get(&self.token)
+            .ok_or(Closing::Authority)?
+            .live(now())
+    }
+
+    pub fn renew(&mut self, signature: &[u8], lifetime: u64) -> Result<Control, Closing> {
+        verify_principal_signature(
+            &self.signing_key,
+            &renew_bytes(&self.renewal_nonce),
+            signature,
+        )
+        .map_err(|_| Closing::Authority)?;
+        let nonce = random().map_err(|_| Closing::Restart)?;
+        let mut registry = self.sessions.0.lock().expect("sessions");
+        let session = registry
+            .sessions
+            .get_mut(&self.token)
+            .ok_or_else(|| self.ended.borrow().unwrap_or(Closing::Authority))?;
+        let time = now();
+        session.live(time)?;
+        self.renewal_nonce = nonce;
+        self.configured = time + lifetime;
+        session.expires = self
+            .configured
+            .min(session.verified.expires().unwrap_or(u64::MAX));
+        Ok(Control::Renewed {
+            expires: session.expires,
+            renewal_nonce: nonce,
+        })
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.presence.is_some()
+            && let Some(relay) = self.sessions.relay()
+        {
+            relay.disconnect(self.public_id);
+        }
+        self.sessions
+            .0
+            .lock()
+            .expect("sessions")
+            .sessions
+            .remove(&self.token);
+    }
+}

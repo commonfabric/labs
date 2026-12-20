@@ -1,0 +1,699 @@
+//! Propagates source influences independently of the verifier. Static
+//! confidentiality decisions belong to the kernel, including public joins.
+
+use crate::{Diagnostic as Error, Severity};
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel as kernel;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Decision {
+    Allowed,
+    Refused,
+    DecidedAtRunTime,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct Influence {
+    pub file: String,
+    pub start: u32,
+    pub length: u32,
+    pub function: u32,
+    pub read: String,
+    pub location: String,
+    pub calls: Vec<String>,
+    pub input: Option<u32>,
+    pub policy: Option<u32>,
+    pub dynamic: bool,
+}
+
+// Branches share immutable read locations and call paths. The work
+// budget counts one 64-bit reference per copied entry on every target.
+// Verdict construction charges the full strings when it materializes them.
+pub(crate) const TRACE_ENTRY_WORK: usize = 8;
+
+pub(crate) type Trace = BTreeSet<Rc<Influence>>;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Verdict {
+    pub function: u32,
+    pub block_path: Vec<u32>,
+    pub instruction: u32,
+    pub sink: String,
+    pub location: String,
+    pub value: Vec<Influence>,
+    pub destination: Vec<Influence>,
+    pub branch: Vec<Influence>,
+    pub decision: Decision,
+}
+
+pub(crate) fn location(d: &Error) -> String {
+    format!("{}:{}:{}", d.file, d.line, d.column)
+}
+
+#[derive(Clone)]
+pub(crate) struct Sink {
+    pub write: bool,
+    pub site: InstructionSite,
+    pub name: String,
+    pub at: Error,
+    pub value: Trace,
+    pub destination: Trace,
+    pub branch: Trace,
+    pub ceiling: Vec<PolicyId>,
+    pub dynamic: bool,
+}
+
+fn label(policy: &PolicyDef) -> Option<kernel::Label> {
+    if policy.integrity != IntegrityExpr::None
+        || policy.authorized_writers.is_some()
+        || policy.authorship.is_some()
+        || policy.represented_principal.is_some()
+    {
+        return None;
+    }
+    confidentiality(policy)
+}
+
+fn confidentiality(policy: &PolicyDef) -> Option<kernel::Label> {
+    lower_bound(policy, false)
+}
+
+fn lower_bound(policy: &PolicyDef, public_guest_write: bool) -> Option<kernel::Label> {
+    let mut confidentiality = vec![];
+    for clause in &policy.confidentiality.clauses {
+        let mut alternatives = vec![];
+        for atom in &clause.alternatives {
+            let name = match atom.parameters.as_slice() {
+                [AtomParameter::Principal { value }] => {
+                    std::str::from_utf8(value.index_key()).ok()?.to_owned()
+                }
+                // For a public destination the choice of viewer cannot affect
+                // the kernel's verdict. A concrete identity is unnecessary.
+                [
+                    AtomParameter::Context {
+                        value: ContextValue::Principal,
+                    },
+                ] if public_guest_write => "viewer".to_owned(),
+                _ => return None,
+            };
+            alternatives.push(match atom.kind {
+                atom_kind::USER => kernel::Atom::User(name),
+                atom_kind::SERVICE => kernel::Atom::Service(name),
+                atom_kind::DISPLAYABLE_TO_USER => kernel::Atom::DisplayableToUser(name),
+                _ => return None,
+            });
+        }
+        confidentiality.push(alternatives);
+    }
+    Some(kernel::Label {
+        confidentiality,
+        integrity: vec![],
+    })
+}
+
+fn readers<'a>(labels: impl Iterator<Item = &'a kernel::Label>) -> String {
+    let clauses = labels
+        .flat_map(|l| &l.confidentiality)
+        .map(|clause| {
+            clause
+                .iter()
+                .map(|atom| format!("{atom:?}"))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        })
+        .collect::<BTreeSet<_>>();
+    if clauses.is_empty() {
+        "public".into()
+    } else {
+        clauses.into_iter().collect::<Vec<_>>().join(" and ")
+    }
+}
+
+/// The shared lock makes input IDs unique across the bundle. The caller
+/// already expanded its own inputs, so each binding needs one lookup.
+pub(crate) fn expand(
+    trace: &mut Trace,
+    bindings: &BTreeMap<InputId, Trace>,
+    budget: &mut crate::limits::Budget,
+) -> Result<(), Error> {
+    let mut inherited = Trace::new();
+    for read in trace.iter() {
+        if let Some(source) = read.input.and_then(|id| bindings.get(&InputId(id))) {
+            for origin in source {
+                budget.charge(
+                    &read.file,
+                    128 + origin.file.len() + origin.read.len() + origin.location.len(),
+                )?;
+                let mut origin = origin.as_ref().clone();
+                // Function IDs and instruction paths are local to the child.
+                origin.function = read.function;
+                origin.calls.clone_from(&read.calls);
+                inherited.insert(Rc::new(origin));
+            }
+        }
+    }
+    trace.extend(inherited);
+    Ok(())
+}
+
+pub(crate) fn check(
+    definitions: &PlanTable<PolicyId, PolicyDef>,
+    sinks: Vec<Sink>,
+    guest: bool,
+    bindings: &BTreeMap<InputId, Trace>,
+    budget: &mut crate::limits::Budget,
+) -> Result<Vec<Verdict>, Error> {
+    let mut out = vec![];
+    for mut sink in sinks {
+        let linked = sink
+            .value
+            .iter()
+            .chain(&sink.branch)
+            .chain(&sink.destination)
+            .any(|read| {
+                read.input
+                    .is_some_and(|id| bindings.contains_key(&InputId(id)))
+            });
+        if linked {
+            // A dynamic argument must never mask a forbidden local flow.
+            verdict(definitions, sink.clone(), guest, budget)?;
+            for trace in [&mut sink.value, &mut sink.branch, &mut sink.destination] {
+                expand(trace, bindings, budget)?;
+            }
+        }
+        out.push(verdict(definitions, sink, guest, budget)?);
+    }
+    Ok(out)
+}
+
+fn verdict(
+    definitions: &PlanTable<PolicyId, PolicyDef>,
+    sink: Sink,
+    guest: bool,
+    budget: &mut crate::limits::Budget,
+) -> Result<Verdict, Error> {
+    let mut at = sink.at;
+    let inputs = sink
+        .value
+        .iter()
+        .chain(&sink.branch)
+        .chain(&sink.destination);
+    let mut work = 0usize;
+    for read in inputs.clone() {
+        work = work.saturating_add(
+            128 + read.file.len()
+                + read.read.len()
+                + read.calls.iter().map(String::len).sum::<usize>(),
+        );
+    }
+    budget.charge(&at.file, work)?;
+    let dynamic = sink.dynamic || inputs.clone().any(|i| i.dynamic);
+    let labels = inputs
+        .clone()
+        .filter_map(|i| i.policy.map(PolicyId))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .chain(sink.ceiling.iter().copied())
+        .map(|id| label(&definitions[&id]))
+        .collect::<Vec<_>>();
+    let policies = labels
+        .iter()
+        .map(|l| {
+            l.as_ref().map_or(
+                kernel::DeclaredPolicy::Runtime,
+                kernel::DeclaredPolicy::ConfidentialityOnly,
+            )
+        })
+        .collect::<Vec<_>>();
+    let terms = (0..labels.len())
+        .map(|i| kernel::LabelExpr::Declared(i as u32))
+        .collect::<Vec<_>>();
+    let (src, dst) = terms.split_at(terms.len() - sink.ceiling.len());
+    let source = if dynamic {
+        kernel::LabelExpr::Dynamic
+    } else {
+        kernel::LabelExpr::Join(src)
+    };
+    let answer = kernel::check_flows(&policies, &[(&source, &kernel::LabelExpr::Join(dst))])
+        .map_err(|_| at.clone())?;
+    // Integrity and runtime-dependent inputs cannot relax a known lower
+    // bound on confidentiality. Only a fully known ceiling decides this.
+    let known_refusal = sink.write
+        && answer[0] == kernel::FlowVerdict::NotStatic
+        && labels[src.len()..].iter().all(Option::is_some)
+        && inputs
+            .clone()
+            .filter_map(|read| read.policy)
+            .filter_map(|id| {
+                lower_bound(
+                    &definitions[&PolicyId(id)],
+                    guest
+                        && labels[src.len()..]
+                            .iter()
+                            .flatten()
+                            .all(|l| l.confidentiality.is_empty()),
+                )
+            })
+            .any(|lower| {
+                let ceiling = labels[src.len()..]
+                    .iter()
+                    .flatten()
+                    .fold(kernel::Label::default(), |a, b| kernel::join_labels(&a, b));
+                !kernel::can_write(&lower, &ceiling)
+            });
+    let decision = match answer[0] {
+        _ if known_refusal => Decision::Refused,
+        kernel::FlowVerdict::Allowed => Decision::Allowed,
+        kernel::FlowVerdict::NotStatic => Decision::DecidedAtRunTime,
+        kernel::FlowVerdict::Refused => Decision::Refused,
+    };
+    if decision == Decision::Refused {
+        let mut message = format!(
+            "{} at {} refused by the kernel (destination readers {})",
+            sink.name,
+            location(&at),
+            readers(labels[src.len()..].iter().flatten())
+        );
+        for (kind, trace) in [
+            ("value", &sink.value),
+            ("branch", &sink.branch),
+            ("destination", &sink.destination),
+        ] {
+            for i in trace {
+                message.push_str(&format!(
+                    ". {kind} reads {} at {}{} (readers {})",
+                    i.read,
+                    i.location,
+                    if i.calls.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" via {}", i.calls.join(" → "))
+                    },
+                    readers(
+                        i.policy
+                            .and_then(|p| confidentiality(&definitions[&PolicyId(p)]))
+                            .iter()
+                    )
+                ));
+            }
+        }
+        at.message =
+            format!("{message}. Write to a destination with the same readers as the source.");
+        at.severity = Severity::Error;
+        return Err(at);
+    }
+    Ok(Verdict {
+        function: sink.site.function.0,
+        block_path: sink.site.block_path,
+        instruction: sink.site.instruction,
+        location: location(&at),
+        sink: sink.name,
+        value: sink.value.into_iter().map(Rc::unwrap_or_clone).collect(),
+        destination: sink
+            .destination
+            .into_iter()
+            .map(Rc::unwrap_or_clone)
+            .collect(),
+        branch: sink.branch.into_iter().map(Rc::unwrap_or_clone).collect(),
+        decision,
+    })
+}
+
+/// Computes the transitive contract in callee-first order. An arm forwards
+/// its parent's slots and a call remaps each reference to the caller's slot.
+pub(crate) fn derive(
+    plan: &ExecutablePlan,
+    block: &Block,
+) -> Result<(EffectSummary, PlanKeys<FunctionId>), Error> {
+    let mut effects = EffectSummary::default();
+    let mut calls = PlanKeys::new();
+    // Compaction renumbers an arm's arguments independently of its parent.
+    let mut blocks = vec![(
+        block,
+        (0..block.parameters.len() as u32)
+            .map(ValueId)
+            .collect::<Vec<_>>(),
+    )];
+    while let Some((b, origins)) = blocks.pop() {
+        let origin = |id: ValueId| origins.get(id.0 as usize).copied().unwrap_or(id);
+        let forward = |args: &[ValueId]| args.iter().copied().map(origin).collect::<Vec<_>>();
+        let mut types = b.parameters.clone();
+        for ins in &b.instructions {
+            if let Some(ty) = ins.result {
+                types.push(ty)
+            }
+            match &ins.operation {
+                Operation::Library { op, arguments, .. } if op.is_text_field() => {
+                    let reference = arguments[0];
+                    let TypeDef::Reference {
+                        kind: RefKind::FieldRef { field, .. } | RefKind::Writable { field, .. },
+                    } = plan.types[types[reference.0 as usize].0 as usize]
+                    else {
+                        return Err(Error::error(
+                            "",
+                            "PLAN-45",
+                            "expected a text field reference",
+                        ));
+                    };
+                    effects
+                        .reads
+                        .through_parameters
+                        .entry(ParameterId(origin(reference).0))
+                        .or_default()
+                        .insert(field);
+                }
+                Operation::FieldGet { reference } | Operation::FieldSet { reference, .. } => {
+                    let ty = types[reference.0 as usize];
+                    let TypeDef::Reference {
+                        kind: RefKind::Writable { field, .. } | RefKind::FieldRef { field, .. },
+                    } = plan.types[ty.0 as usize]
+                    else {
+                        return Err(Error::error("", "PLAN-45", "unresolved field parameter"));
+                    };
+                    let through = if matches!(ins.operation, Operation::FieldGet { .. }) {
+                        &mut effects.reads.through_parameters
+                    } else {
+                        &mut effects.writes_through_parameters
+                    };
+                    through
+                        .entry(ParameterId(origin(*reference).0))
+                        .or_default()
+                        .insert(field);
+                }
+                Operation::RowProbe { row, field, .. }
+                | Operation::RowGet { row, field }
+                | Operation::RowSet { row, field, .. } => {
+                    let ty = types[row.0 as usize];
+                    let row_type = match plan.types[ty.0 as usize] {
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { row_type },
+                        } => row_type,
+                        _ => ty,
+                    };
+                    if ty != row_type {
+                        for (i, &param) in block.parameters.iter().enumerate() {
+                            if param == ty {
+                                let through = if matches!(ins.operation, Operation::RowSet { .. }) {
+                                    &mut effects.writes_through_parameters
+                                } else {
+                                    &mut effects.reads.through_parameters
+                                };
+                                through
+                                    .entry(ParameterId(i as u32))
+                                    .or_default()
+                                    .insert(*field);
+                            }
+                        }
+                    }
+                    for (&relation, def) in &plan.relations {
+                        if def.row_type == row_type {
+                            let access = FieldUse {
+                                relation,
+                                field: *field,
+                            };
+                            if matches!(ins.operation, Operation::RowSet { .. }) {
+                                effects.writes.insert(access);
+                            } else {
+                                effects.reads.relations.insert(relation);
+                                effects.reads.fields.insert(access);
+                            }
+                        }
+                    }
+                }
+                Operation::RowRemove { row } | Operation::RowMoveAfter { row, .. } => {
+                    if let TypeDef::Reference {
+                        kind: RefKind::RowRef { row_type },
+                    } = plan.types[types[row.0 as usize].0 as usize]
+                    {
+                        effects.removes.extend(
+                            plan.relations
+                                .iter()
+                                .filter(|(_, def)| def.row_type == row_type)
+                                .map(|(&id, _)| id),
+                        );
+                    }
+                }
+                Operation::Loop { body, initial } => blocks.push((body, forward(initial))),
+                Operation::Switch { arms, default, .. } => {
+                    blocks.extend(arms.values().map(|a| (&a.body, forward(&a.arguments))));
+                    if let Some(a) = default {
+                        blocks.push((&a.body, forward(&a.arguments)))
+                    }
+                }
+                Operation::Query { query, .. } => {
+                    effects.reads.queries.insert(*query);
+                }
+                Operation::SendVerb { reference, .. } => {
+                    effects.sends.insert(EventTarget::VerbParameter {
+                        parameter: ParameterId(origin(*reference).0),
+                    });
+                }
+                Operation::InstanceCreate { sub_plan, .. }
+                | Operation::InstanceCreateRef { sub_plan, .. } => {
+                    effects.creates_instances.insert(*sub_plan);
+                }
+                Operation::SendMember {
+                    interface, verb, ..
+                } => {
+                    effects.sends.insert(EventTarget::Member {
+                        interface: *interface,
+                        verb: *verb,
+                    });
+                }
+                Operation::Send { handler, .. } => {
+                    effects
+                        .sends
+                        .insert(EventTarget::Handler { handler: *handler });
+                }
+                Operation::Enqueue { effect, .. } => {
+                    effects.effects.insert(*effect);
+                }
+                Operation::RowCreate { relation, .. } => {
+                    effects.creates.insert(*relation);
+                }
+                Operation::Context { value } => {
+                    effects.context.insert(value.clone());
+                }
+                Operation::RowSeek {
+                    relation, index, ..
+                } => {
+                    effects.reads.relations.insert(*relation);
+                    if let IndexDef::Ordered { keys } = &plan.relations[relation].indexes[index] {
+                        for key in keys {
+                            if let OrderColumn::Field { field } = key.column {
+                                effects.reads.fields.insert(FieldUse {
+                                    relation: *relation,
+                                    field,
+                                });
+                            }
+                        }
+                    }
+                }
+                Operation::RowResolve { relation, .. } | Operation::RowScan { relation } => {
+                    effects.reads.relations.insert(*relation);
+                }
+                Operation::If { yes, no, .. } => {
+                    blocks.extend([yes, no].map(|a| (&a.body, forward(&a.arguments))));
+                }
+                Operation::ArraySort {
+                    compare: function,
+                    captures: arguments,
+                    ..
+                }
+                | Operation::Call {
+                    function,
+                    arguments,
+                } => {
+                    calls.insert(*function);
+                    let e = &plan.functions[function.0 as usize].effects;
+                    effects.context.extend(e.context.iter().cloned());
+                    effects.creates.extend(&e.creates);
+                    effects.effects.extend(&e.effects);
+                    effects.sends.extend(e.sends.iter().cloned());
+                    effects.writes.extend(e.writes.iter().cloned());
+                    effects.removes.extend(&e.removes);
+                    effects.reads.queries.extend(&e.reads.queries);
+                    effects.reads.relations.extend(&e.reads.relations);
+                    effects.reads.fields.extend(e.reads.fields.iter().cloned());
+                    for (from, to) in [
+                        (
+                            &e.reads.through_parameters,
+                            &mut effects.reads.through_parameters,
+                        ),
+                        (
+                            &e.writes_through_parameters,
+                            &mut effects.writes_through_parameters,
+                        ),
+                    ] {
+                        for (p, fields) in from {
+                            let offset = if matches!(ins.operation, Operation::ArraySort { .. }) {
+                                2
+                            } else {
+                                0
+                            };
+                            let arg = (p.0 as usize)
+                                .checked_sub(offset)
+                                .and_then(|i| arguments.get(i))
+                                .ok_or_else(|| {
+                                    Error::error("", "PLAN-45", "missing reference argument")
+                                })?;
+                            // A resolved local handle has no parameter number. Its
+                            // stored fields are covered by the callee's relation
+                            // effects. Keep possible parameter origins as for RowGet.
+                            if (arg.0 as usize) < b.parameters.len()
+                                && (origin(*arg).0 as usize) < block.parameters.len()
+                            {
+                                to.entry(ParameterId(origin(*arg).0))
+                                    .or_default()
+                                    .extend(fields);
+                            } else {
+                                for (i, &ty) in block.parameters.iter().enumerate() {
+                                    if ty == types[arg.0 as usize] {
+                                        to.entry(ParameterId(i as u32)).or_default().extend(fields);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((effects, calls))
+}
+
+/// A scalar function depends on its parameters. Stored-row access, mutation
+/// and context can also introduce labels at run time.
+pub(crate) fn result(body: &Block, effects: &EffectSummary) -> LabelExpr {
+    if effects != &EffectSummary::default() {
+        return LabelExpr::Dynamic;
+    }
+    LabelExpr::Join {
+        terms: (0..body.parameters.len() as u32)
+            .map(|p| LabelExpr::Param {
+                parameter: ParameterId(p),
+            })
+            .collect(),
+    }
+}
+
+/// Helpers are specialized at each call. A shared projection can have
+/// multiple callers after column pruning, so resolve the outermost call
+/// against the function of the particular output.
+pub(crate) fn debug(plan: &ExecutablePlan, flows: &[Verdict], notices: &[Error]) -> DebugInfo {
+    let mut callers = BTreeMap::<FunctionId, Vec<InstructionSite>>::new();
+    for (index, f) in plan.functions.iter().enumerate() {
+        let mut todo = vec![(vec![], &f.body)];
+        while let Some((path, block)) = todo.pop() {
+            for (i, ins) in block.instructions.iter().enumerate() {
+                match &ins.operation {
+                    Operation::Loop { body, .. } => {
+                        let mut nested = path.clone();
+                        nested.extend([i as u32, 0]);
+                        todo.push((nested, body));
+                    }
+                    Operation::Switch { arms, default, .. } => {
+                        for (&tag, arm) in arms {
+                            let mut nested = path.clone();
+                            nested.extend([i as u32, tag]);
+                            todo.push((nested, &arm.body));
+                        }
+                        if let Some(arm) = default {
+                            let mut nested = path.clone();
+                            nested.extend([i as u32, arms.len() as u32]);
+                            todo.push((nested, &arm.body));
+                        }
+                    }
+                    Operation::Call { function, .. } => {
+                        callers.entry(*function).or_default().push(InstructionSite {
+                            function: FunctionId(index as u32),
+                            block_path: path.clone(),
+                            instruction: i as u32,
+                        })
+                    }
+                    Operation::If { yes, no, .. } => {
+                        for (arm, body) in [&yes.body, &no.body].into_iter().enumerate() {
+                            let mut nested = path.clone();
+                            nested.extend([i as u32, arm as u32]);
+                            todo.push((nested, body));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let mut spans = Vec::new();
+    let mut influences = PlanMap::new();
+    for v in flows {
+        let mut reads = vec![];
+        for (kind, trace) in [
+            (InfluenceKind::Value, &v.value),
+            (InfluenceKind::Branch, &v.branch),
+            (InfluenceKind::Destination, &v.destination),
+        ] {
+            for read in trace {
+                let file = files
+                    .iter()
+                    .position(|f| f == &read.file)
+                    .unwrap_or_else(|| {
+                        files.push(read.file.clone());
+                        files.len() - 1
+                    });
+                let mut function = FunctionId(read.function);
+                let mut call_chain = vec![];
+                for _ in &read.calls {
+                    let Some(sites) = callers.get(&function) else {
+                        break;
+                    };
+                    let site = sites
+                        .iter()
+                        .find(|site| site.function.0 == v.function)
+                        .unwrap_or(&sites[0]);
+                    call_chain.push(site.clone());
+                    function = site.function;
+                }
+                call_chain.reverse();
+                reads.push(commonfabric_core_ir::plan::Influence {
+                    span: spans.len() as u32,
+                    kind: kind.clone(),
+                    call_chain,
+                });
+                spans.push(SourceSpan {
+                    file: file as u32,
+                    start: read.start,
+                    length: read.length,
+                });
+            }
+        }
+        influences.insert(
+            InstructionSite {
+                function: FunctionId(v.function),
+                block_path: v.block_path.clone(),
+                instruction: v.instruction,
+            },
+            reads,
+        );
+    }
+    DebugInfo {
+        compiler_version: env!("CARGO_PKG_VERSION").into(),
+        files,
+        spans,
+        influences,
+        diagnostics: notices
+            .iter()
+            .map(|n| Diagnostic {
+                severity: DiagnosticSeverity::Notice,
+                message: format!("{} {} {}", location(n), n.rule, n.message),
+                span: None,
+                related: vec![],
+            })
+            .collect(),
+        author_names: PlanMap::new(),
+    }
+}

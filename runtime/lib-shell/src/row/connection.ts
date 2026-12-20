@@ -1,0 +1,579 @@
+/** A device-authenticated directory socket with out-of-band update handling. */
+
+import {
+  type Bytes,
+  decodeControl,
+  decodeRows,
+  encodeControl,
+  encodeSpaceMessage,
+  type EndSession,
+  FrameWriter,
+  type ResultValue,
+  spaceArguments,
+  type SpaceRequest,
+  spaceVerbs,
+} from "@commonfabric/client/protocol";
+
+import { directorySocket } from "../../../client/src/host/transport.ts";
+import {
+  encodeDelegation,
+  fullScope,
+  issueDelegation,
+  SigningKey,
+} from "../../../client/src/identity/mod.ts";
+import {
+  type DeviceIdentity,
+  didFromDigest,
+  newSpace,
+  type RootPrompt,
+  RowDriver,
+  signGenesis,
+  spaceDigest,
+} from "./device-identity.ts";
+import { type Deployment, sessionSocket } from "./reload.ts";
+
+/** Starts control handling before the first challenge and keeps it through renewal. */
+export async function connectDevice(
+  deployment: Deployment,
+  device: DeviceIdentity,
+  did: string,
+  end: (message: EndSession) => Promise<void>,
+) {
+  const { identity, base } = deployment;
+  const socket = await sessionSocket(base.href, identity);
+  socket.binaryType = "arraybuffer";
+  const ready = Promise.withResolvers<void>();
+  let proof: ReturnType<DeviceIdentity["open"]> | undefined;
+  let active = false;
+  let ending = false;
+  let renewal: ReturnType<typeof setTimeout> | undefined;
+  let started = 0;
+  let serverTime = 0n;
+  let expires = 0n;
+  socket.addEventListener("close", () => {
+    clearTimeout(renewal);
+    if (!ending) ready.reject(new Error("Connection closed"));
+  }, { once: true });
+  socket.addEventListener("message", (event) => {
+    try {
+      const bytes = new Uint8Array(event.data);
+      if (active && (bytes[5] < 13 || bytes[5] > 19)) return;
+      event.stopImmediatePropagation();
+      const message = decodeControl(bytes);
+      if (message.kind === "closing" || message.kind === "refused") {
+        ending = true;
+        socket.close();
+        end(message).then(
+          () =>
+            ready.reject(new Error("Session ended (" + message.reason + ")")),
+          ready.reject,
+        );
+        return;
+      }
+      if (message.kind === "challenge" && !proof) {
+        serverTime = message.time;
+        started = performance.now();
+        // The directory driver decodes projected rows, including panel baselines.
+        proof = device.open(base, identity, message);
+        socket.send(encodeControl(proof.message));
+        return;
+      }
+      if (message.kind === "welcome" && proof && !active) {
+        proof.accept(message, socket);
+        active = true;
+      } else if (!active || message.kind !== "renewed") {
+        throw new Error("Unexpected session message");
+      }
+      const remaining = Number(message.expires - serverTime) -
+        (performance.now() - started);
+      if (remaining <= 0) throw new Error("Session expired");
+      // A renewal capped by the delegation cannot extend the session.
+      // Let the server deliver the terminal message at that deadline.
+      if (message.kind === "renewed" && message.expires === expires) return;
+      expires = message.expires;
+      clearTimeout(renewal);
+      renewal = setTimeout(() => {
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(encodeControl(device.renew(message.renewalNonce)));
+        }
+      }, remaining / 2);
+      ready.resolve();
+    } catch (error) {
+      socket.close();
+      ready.reject(error);
+    }
+  });
+  await ready.promise;
+  const driver = device.driver(socket, did);
+  // Genesis has its own request IDs on the driver's sequence.
+  let requestId = 0xffff_ffff;
+  const exchange = (request: Extract<SpaceRequest, { kind: "create" }>) =>
+    exchangeGenesis(socket, driver, request);
+  return { socket, driver, exchange, nextRequest: () => requestId-- };
+}
+
+/** A connection owns one driver's subscription and request sequence. */
+export type DeviceConnection = Awaited<ReturnType<typeof connectDevice>>;
+
+/** Matches the creation result on a socket that can also carry view updates. */
+async function exchangeGenesis(
+  socket: WebSocket,
+  driver: RowDriver,
+  request: Extract<SpaceRequest, { kind: "create" }>,
+) {
+  let index = driver.messages.length;
+  socket.send(encodeSpaceMessage(request));
+  while (true) {
+    const reply = await driver.receive(index++);
+    if (!("requestId" in reply) || reply.requestId !== request.requestId) {
+      continue;
+    }
+    if (reply.kind === "created") return reply;
+    if (reply.kind === "refusal") throw new Error("Space operation refused");
+  }
+}
+
+/**
+ * Establishes the local revocation authority and its advertised Home root.
+ * Only this short-lived session signs as the principal.
+ */
+export async function registerHome(
+  { base, identity }: Deployment,
+  key: SigningKey,
+) {
+  const space = spaceDigest(key.did);
+  const { socket, homeRoot, profileRoot } = await directorySocket(
+    base.href,
+    identity,
+  );
+  let driver: RowDriver | undefined;
+  try {
+    driver = await RowDriver.authenticate(socket, space, key, identity);
+    const result = await driver.resolve(`cf://${base.host}/${key.did}/~space`);
+    if (result.kind === "notFound") {
+      await exchangeGenesis(socket, driver, {
+        kind: "create",
+        requestId: 2,
+        genesis: signGenesis(key, key.did, homeRoot),
+      });
+    }
+    // Another tab can win creation between resolution and genesis.
+    const instance = await driver.spaceInstance();
+    if (!homeRoot) return;
+    const address = `cf://${base.host}/${key.did}/~root`;
+    const root = await driver.resolve(address);
+    if (root.kind === "found") return;
+    if (root.kind === "unavailable") throw new Error("Home unavailable");
+    // A personal space can have a custom lineage or no declared root.
+    const metadata = await driver.read(2, { instance });
+    const declared = metadata.edits.find((e) => e.kind === "update")?.fields
+      .get(2)?.value;
+    if (declared?.kind !== "bytes" || declared.value.toHex() !== homeRoot) {
+      return;
+    }
+    await installHome(driver, instance, homeRoot, identity, profileRoot);
+    const installed = await driver.resolve(address);
+    if (
+      installed.kind !== "found" || installed.target.kind !== "instance" ||
+      installed.space !== space || installed.target.lineage !== homeRoot
+    ) {
+      throw new Error("Home installation failed");
+    }
+  } finally {
+    if (driver) await driver.close();
+    else socket.close();
+  }
+}
+
+/** Waits for a review follow row in view 17 to stage its release number. */
+export async function stagedFollowRelease(
+  driver: RowDriver,
+  instance: string,
+  target:
+    | { kind: "id"; follow: string }
+    | { kind: "match"; lineage: string; source: string; publisher: string },
+): Promise<{ readonly kind: "bytes"; readonly value: Bytes }> {
+  const description = await driver.describe(instance);
+  const sub = 1;
+  let index = driver.messages.length;
+  const first = await driver.subscribe(sub, undefined, { instance, view: 17 });
+  if (first.kind !== "first") throw new Error("Follows unavailable");
+  let followId = target.kind === "id" ? target.follow : undefined;
+  try {
+    while (true) {
+      const message = await driver.receive(index++);
+      if (
+        message.kind !== "first" &&
+        (message.kind !== "frame" ||
+          !message.deltas.some((d) => d.subId === sub))
+      ) continue;
+      const rows = decodeRows(message, sub, description);
+      if (rows.hasMore) throw new Error("Incomplete follows");
+      if (
+        target.kind === "id" && message.kind === "first" &&
+        !rows.edits.some((e) => e.kind === "update" && e.id === target.follow)
+      ) {
+        throw new Error("Missing follow");
+      }
+      for (const edit of rows.edits) {
+        if (edit.kind !== "update") continue;
+        if (!followId && target.kind === "match") {
+          const active = edit.fields.get(3)?.value;
+          const id = edit.fields.get(4)?.value;
+          const from = edit.fields.get(5)?.value;
+          const pub = edit.fields.get(6)?.value;
+          if (
+            active?.kind === "bool" && active.value &&
+            id?.kind === "bytes" && id.value.toHex() === target.lineage &&
+            from?.kind === "bytes" && from.value.toHex() === target.source &&
+            pub?.kind === "bytes" && pub.value.toHex() === target.publisher
+          ) {
+            followId = edit.id;
+          }
+        }
+        if (!followId || edit.id !== followId) continue;
+        // A staging delta carries only changed columns. The follow ID
+        // binds it to the publisher and lineage in the original event.
+        const active = edit.fields.get(3)?.value;
+        if (active?.kind === "bool" && !active.value) {
+          throw new Error("Follow withdrawn");
+        }
+        const state = edit.fields.get(17)?.value;
+        if (state?.kind !== "text" || state.value === "unavailable") continue;
+        const number = edit.fields.get(22)?.value;
+        if (state.value !== "staged" || number?.kind !== "bytes") {
+          throw new Error("Release unavailable");
+        }
+        return { kind: "bytes", value: number.value };
+      }
+      if (message.kind === "first" && !followId) {
+        throw new Error("Missing follow");
+      }
+    }
+  } finally {
+    driver.unsubscribe(sub);
+  }
+}
+
+/** A review follow stages the deployment's release without enabling automatic upgrades. */
+function stagedHome(
+  driver: RowDriver,
+  instance: string,
+  follow: string,
+) {
+  return stagedFollowRelease(driver, instance, { kind: "id", follow });
+}
+
+async function installHome(
+  driver: RowDriver,
+  instance: string,
+  lineage: string,
+  identity: string,
+  profileRoot?: string,
+) {
+  const bytes = (hex: string): ResultValue => ({
+    kind: "bytes",
+    value: Uint8Array.fromHex(hex),
+  });
+  const call = async (handler: number, ...args: [number, ResultValue][]) => {
+    const result = await driver.call(handler, spaceArguments(new Map(args)), {
+      instance,
+    });
+    if (result.kind !== "committed") {
+      throw new Error(
+        "Home setup refused " + handler + " " + result.kind +
+          ("reason" in result ? " " + result.reason.class : ""),
+      );
+    }
+    return result.result;
+  };
+  const installed = async () => {
+    const rows = await driver.read(8, { instance });
+    if (rows.hasMore) throw new Error("Incomplete Home catalog");
+    for (const row of rows.edits) {
+      if (row.kind !== "update") continue;
+      const id = row.fields.get(1)?.value, hash = row.fields.get(2)?.value;
+      if (
+        id?.kind === "bytes" && id.value.toHex() === lineage &&
+        hash?.kind === "bytes"
+      ) return hash.value.toHex();
+    }
+  };
+  let plan = await installed();
+  if (!plan) {
+    const publisher = spaceDigest(identity);
+    const follow = await call(
+      25,
+      [1, bytes(lineage)],
+      [2, bytes(publisher)],
+      [3, bytes(publisher)],
+      [4, { kind: "enum", value: 1 }],
+      [5, bytes("00".repeat(8))],
+      [6, { kind: "bool", value: true }],
+    );
+    if (follow.kind !== "value" || follow.value.kind !== "bytes") {
+      throw new Error("Missing Home follow");
+    }
+    const number = await stagedHome(
+      driver,
+      instance,
+      follow.value.value.toHex(),
+    );
+    await call(27, [1, bytes(lineage)], [2, number]);
+    plan = await installed();
+  }
+  if (!plan) throw new Error("Missing Home installation");
+  const { result } = await driver.source(plan);
+  if (result.kind !== "found" || !result.lock || result.planHash !== plan) {
+    throw new Error("Home source unavailable");
+  }
+  const lock = JSON.parse(new TextDecoder().decode(result.lock));
+  const owner = lock.exports.active["input:entry#Home.owner"];
+  if (lock.lineage !== lineage || !Number.isInteger(owner)) {
+    throw new Error("Missing Home owner input");
+  }
+  // An explicit empty seed materializes the authenticated owner binding.
+  const fields = new Map<number, ResultValue>([[owner, {
+    kind: "text",
+    value: driver.principal,
+  }]]);
+  const profileInput = lock.exports.active["input:entry#Home.profileRoot"];
+  if (profileRoot && Number.isInteger(profileInput)) {
+    fields.set(profileInput, { kind: "text", value: profileRoot });
+  }
+  await call(
+    spaceVerbs.instantiate,
+    [1, bytes(lineage)],
+    [2, { kind: "record", fields }],
+    [3, { kind: "bool", value: true }],
+    [4, { kind: "bytes", value: new TextEncoder().encode("[]") }],
+  );
+}
+
+/** Installs an advertised system pattern as the root of a freshly created space. */
+async function installSystemRoot(
+  driver: RowDriver,
+  instance: string,
+  lineage: string,
+  identity: string,
+) {
+  const bytes = (hex: string): ResultValue => ({
+    kind: "bytes",
+    value: Uint8Array.fromHex(hex),
+  });
+  const call = async (handler: number, ...args: [number, ResultValue][]) => {
+    const result = await driver.call(handler, spaceArguments(new Map(args)), {
+      instance,
+    });
+    if (result.kind !== "committed") {
+      throw new Error(
+        "System root setup refused " + handler + " " + result.kind,
+      );
+    }
+    return result.result;
+  };
+  const publisher = spaceDigest(identity);
+  const follow = await call(
+    25,
+    [1, bytes(lineage)],
+    [2, bytes(publisher)],
+    [3, bytes(publisher)],
+    [4, { kind: "enum", value: 1 }],
+    [5, bytes("00".repeat(8))],
+    [6, { kind: "bool", value: true }],
+  );
+  if (follow.kind !== "value" || follow.value.kind !== "bytes") {
+    throw new Error("Missing system follow");
+  }
+  const number = await stagedHome(driver, instance, follow.value.value.toHex());
+  await call(27, [1, bytes(lineage)], [2, number]);
+  await call(
+    spaceVerbs.instantiate,
+    [1, bytes(lineage)],
+    [2, { kind: "record", fields: new Map() }],
+    [3, { kind: "bool", value: true }],
+  );
+}
+
+/**
+ * Mints an `IDENT-11` persona principal controlled by `device.rootPrincipal`,
+ * sets up its Home and default-public Profile space, issues an `IDENT-24`
+ * `reads-for` delegation from the person's root key, and discards the persona key.
+ */
+export async function mintPersona(
+  deployment: Deployment,
+  device: DeviceIdentity,
+  prompt: RootPrompt,
+  label: string,
+) {
+  const personaKey = new SigningKey();
+  const principal = personaKey.did;
+  const control = encodeDelegation(issueDelegation(personaKey, {
+    delegate: device.rootPrincipal,
+    kind: "represents",
+    scope: fullScope,
+    notBefore: BigInt(Date.now()),
+  }));
+  // Create the persona's Home space with the persona key before discarding it.
+  await registerHome(deployment, personaKey);
+  // Record the control statement in the persona's Home space while the key exists.
+  const { socket: setupSocket, profileRoot } = await directorySocket(
+    deployment.base.href,
+    deployment.identity,
+  );
+  let setupDriver: RowDriver | undefined;
+  try {
+    setupDriver = await RowDriver.authenticate(
+      setupSocket,
+      spaceDigest(principal),
+      personaKey,
+      deployment.identity,
+    );
+    const spaceInst = await setupDriver.spaceInstance();
+    const api = await setupDriver.describe(spaceInst);
+    const recordVerb = api.exports.find((e) =>
+      e.kind === "verb" && e.name === "record-delegation"
+    );
+    if (recordVerb) {
+      const recorded = await setupDriver.call(
+        recordVerb.id,
+        spaceArguments(new Map([[1, { kind: "bytes", value: control }]])),
+        { instance: spaceInst },
+      );
+      if (recorded.kind !== "committed") {
+        throw new Error("Failed to record persona control statement");
+      }
+    }
+  } finally {
+    if (setupDriver) await setupDriver.close();
+    else setupSocket.close();
+  }
+  const readsFor = await device.issueReadsFor(principal, prompt);
+  // Verify delegated access through the control statement without the persona key.
+  const personaDevice = device.asPersona({ principal, control, readsFor });
+  let profileAddress = "";
+  if (profileRoot) {
+    const genesis = newSpace(principal, profileRoot);
+    const profileSpaceHex = genesis.space;
+    const profileDid = didFromDigest(Uint8Array.fromHex(profileSpaceHex));
+    const noopEnd = () => Promise.resolve();
+    const homeConn = await connectDevice(
+      deployment,
+      personaDevice,
+      principal,
+      noopEnd,
+    );
+    try {
+      const created = await homeConn.exchange({
+        kind: "create",
+        requestId: homeConn.nextRequest(),
+        genesis,
+      });
+      if (created.kind !== "created" || created.result.kind !== "created") {
+        throw new Error("Persona profile creation refused");
+      }
+      const profileConn = await connectDevice(
+        deployment,
+        personaDevice,
+        profileDid,
+        noopEnd,
+      );
+      try {
+        const profileInst = await profileConn.driver.spaceInstance();
+        await installSystemRoot(
+          profileConn.driver,
+          profileInst,
+          profileRoot,
+          deployment.identity,
+        );
+        const grantArgs = spaceArguments(
+          new Map<number, ResultValue>([
+            [1, { kind: "bytes", value: new Uint8Array() }],
+            [2, { kind: "enum", value: 1 }],
+          ]),
+        );
+        const [proof] = await personaDevice.reviewBatch(
+          [{
+            space: profileSpaceHex,
+            verbId: spaceVerbs.grant,
+            arguments: grantArgs,
+          }],
+          "Create public persona profile",
+          `Everyone (any authenticated user on this deployment) will have reader access to this profile space (${profileDid}).`,
+        );
+        try {
+          const granted = await profileConn.driver.invokeReviewed(
+            proof,
+            crypto.getRandomValues(new Uint8Array(16)).toHex(),
+          );
+          if (granted.kind !== "committed") {
+            throw new Error("Granting public read on persona profile failed");
+          }
+        } finally {
+          proof.dispose();
+        }
+      } finally {
+        profileConn.socket.close();
+      }
+      profileAddress = `cf://${deployment.base.host}/${profileDid}/~root`;
+      const resolvedProfile = await homeConn.driver.resolve(profileAddress);
+      const resolvedHome = await homeConn.driver.resolve(
+        `cf://${deployment.base.host}/${principal}/~root`,
+      );
+      if (
+        resolvedProfile.kind !== "found" ||
+        resolvedProfile.target.kind !== "instance" ||
+        resolvedHome.kind !== "found" ||
+        resolvedHome.target.kind !== "instance"
+      ) {
+        throw new Error("Could not resolve persona profile or Home root");
+      }
+      const homeApi = await homeConn.driver.describe(resolvedHome.entity);
+      const addProfile = homeApi.exports.find((e) =>
+        e.kind === "verb" && e.name === "addProfile"
+      );
+      if (addProfile?.kind !== "verb" || addProfile.event.kind !== "record") {
+        throw new Error("Home does not expose addProfile");
+      }
+      const targetField = addProfile.event.fields.find((f) =>
+        f.name === "target" && f.type.kind === "instance"
+      );
+      const rootField = addProfile.event.fields.find((f) => f.name === "root");
+      if (!targetField || !rootField) {
+        throw new Error("Home addProfile is missing required fields");
+      }
+      const w = new FrameWriter("payload");
+      w.u32(2);
+      w.u32(rootField.id);
+      w.u8(4);
+      w.text(profileAddress);
+      w.u32(targetField.id);
+      w.u8(29);
+      w.bytes(Uint8Array.fromHex(resolvedProfile.space));
+      w.bytes(Uint8Array.fromHex(resolvedProfile.entity));
+      const added = await homeConn.driver.invoke(
+        homeConn.driver.event(
+          addProfile.id,
+          w.finish(),
+          crypto.getRandomValues(new Uint8Array(16)).toHex(),
+          {
+            instance: resolvedHome.entity,
+            planHash: homeApi.planHash,
+          },
+        ),
+      );
+      if (added.kind !== "committed") {
+        throw new Error("Registering persona profile in Home failed");
+      }
+    } finally {
+      homeConn.socket.close();
+    }
+  }
+  return {
+    principal,
+    control: control.toBase64(),
+    readsFor: readsFor.toBase64(),
+    profileAddress,
+    label: label.trim(),
+  };
+}

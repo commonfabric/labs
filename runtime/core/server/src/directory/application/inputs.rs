@@ -1,0 +1,923 @@
+//! Resolves directory creation arguments against the installed executable and
+//! its compiler lock. Collection occurrences are minted inside the writer turn.
+
+use super::*;
+use crate::{exec_core, protocol::ReasonClass};
+use commonfabric_core_exec::space_instance::{AdminError, InitialState, PrincipalId};
+use commonfabric_core_ir::identity::{Cause, mint};
+use commonfabric_core_kernel::{Clearance, FactoredLabel};
+use commonfabric_core_store::{
+    instances::{Instance, InstanceSource},
+    schema::Value,
+};
+use std::collections::BTreeSet;
+
+type Result<T> = std::result::Result<T, AdminError>;
+
+pub(crate) fn has_reference(v: &Value) -> bool {
+    match v {
+        Value::Ref(_) => true,
+        Value::Blob(file) => file.upload.is_none(),
+        Value::Record(fields) => fields.values().any(has_reference),
+        Value::Array(values) => values.iter().flatten().any(has_reference),
+        Value::Union(_, Some(value)) => has_reference(value),
+        _ => false,
+    }
+}
+
+fn invalid() -> AdminError {
+    ReasonClass::Invalid.into()
+}
+
+#[derive(Default)]
+pub(in crate::directory) struct Inputs {
+    pub bindings: BTreeMap<InputId, Binding>,
+    pub derived: BTreeSet<InputId>,
+    pub empty_members: BTreeSet<InputId>,
+    pub floor: Option<commonfabric_core_kernel::Label>,
+    collections: BTreeMap<RelationId, Vec<BTreeMap<u32, Value>>>,
+}
+
+/// The directory presents an initially empty, instance-local member collection.
+/// A configured root instead loads the collection from its installation.
+pub(super) fn member_input(plan: &ExecutablePlan) -> Option<InputId> {
+    plan.inputs.iter().find_map(|(&id, def)| {
+        matches!(
+            plan.types[def.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Members { .. }
+            }
+        )
+        .then_some(id)
+    })
+}
+
+impl Inputs {
+    pub fn new(plan: &ExecutablePlan, lock: Option<&[u8]>) -> Result<Self> {
+        let mut result = Self::default();
+        let Some(bytes) = lock else { return Ok(result) };
+        let lock = PlanLock::parse(std::str::from_utf8(bytes).map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
+        for (path, &number) in &lock.exports.active {
+            let input = InputId(number);
+            let Some(def) = plan.inputs.get(&input) else {
+                continue;
+            };
+            if path.starts_with("member:")
+                || path.starts_with("capture:")
+                    && matches!(
+                        plan.types[def.ty.0 as usize],
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { .. }
+                        }
+                    )
+                || matches!(
+                    plan.types[def.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Collection { .. }
+                    }
+                )
+            {
+                result.derived.insert(input);
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn resolve(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+        input: InputId,
+        value: &Value,
+    ) -> Result<bool> {
+        let def = plan.inputs.get(&input).ok_or_else(invalid)?;
+        match plan.types[def.ty.0 as usize] {
+            // A fresh member collection has no scalar binding. The root
+            // installer resolves its own descriptors separately.
+            TypeDef::Reference {
+                kind: RefKind::Members { .. },
+            } => {
+                self.empty_members.insert(input);
+                if !matches!(value,Value::Array(items) if items.is_empty()) {
+                    return Err(invalid());
+                }
+            }
+            TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } => {
+                let Value::Ref(instance) = value else {
+                    return Err(invalid());
+                };
+                let provider = validate_handle(live, peer, hash, plan, interface, *instance)?;
+                self.bindings.insert(
+                    input,
+                    Binding {
+                        source: Source::Instance(InstanceSource {
+                            instance: *instance,
+                            provider: provider.0,
+                            consumer: hash.0,
+                            input: input.0,
+                            interface: interface.0,
+                            label: 0,
+                        }),
+                        fields: Default::default(),
+                        allow_skip: false,
+                    },
+                );
+            }
+            TypeDef::Reference {
+                kind: RefKind::Collection { row_type },
+            } => {
+                let (&relation, rel) = plan
+                    .relations
+                    .iter()
+                    .find(|(_, r)| r.row_type == row_type)
+                    .ok_or_else(invalid)?;
+                if !self.derived.contains(&input)
+                    || rel.scope != Scope::PerSpace
+                    || !matches!(rel.kind, RowKind::Record)
+                {
+                    return Err(invalid());
+                }
+                // An instance handle in a collection slot selects that same
+                // slot on an instance of this exact executable. Do not let
+                // the caller choose a relation, reinterpret roles, or forward
+                // another borrow as if it owned the underlying rows.
+                if let Value::Ref(instance) = value {
+                    if peer.session.acts_for
+                        || !peer.verified.unrestricted()
+                        || !peer.access(live).is_some_and(|role| role.can_read())
+                        || !matches!(&def.kind, InputKind::Reference{writes,..} if writes.is_empty())
+                        || rel.policies.authorship.is_some()
+                        || rel.policies.represented_principal.is_some()
+                        || rel.policies.authorized_writers.is_some()
+                        || rel.fields.values().any(|field| {
+                            field.floor.is_some()
+                                || field.write_ceiling.is_some()
+                                || field.ty.requires_integrity.is_some()
+                                || !matches!(
+                                    plan.types[field.ty.ty.0 as usize],
+                                    TypeDef::String | TypeDef::Bool | TypeDef::Number
+                                )
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    let target = live
+                        .instance_plan(peer, *instance, None)
+                        .ok_or(ReasonClass::NotFound)?;
+                    let owner = Id::from_bytes(*instance);
+                    if target.hash != hash
+                        || target.branch.is_some()
+                        || target.ui.as_ref().is_some_and(Ui::configured)
+                        || !live.core.store().read(|snapshot| {
+                            Ok(snapshot.instance_label(owner)?.unwrap_or(0) == 0
+                                && !snapshot.bindings(owner)?.contains_key(&input))
+                        })?
+                    {
+                        return Err(invalid());
+                    }
+                    self.derived.remove(&input);
+                    self.bindings.insert(
+                        input,
+                        Binding {
+                            source: Source::Instance(InstanceSource {
+                                instance: *instance,
+                                consumer: hash.0,
+                                provider: hash.0,
+                                input: input.0,
+                                interface: row_type.0,
+                                label: 0,
+                            }),
+                            fields: Default::default(),
+                            allow_skip: false,
+                        },
+                    );
+                    return Ok(true);
+                }
+                let Value::Array(items) = value else {
+                    return Err(invalid());
+                };
+                let mut rows = vec![];
+                for item in items {
+                    let Some(Value::Record(fields)) = item else {
+                        return Err(invalid());
+                    };
+                    if fields
+                        .keys()
+                        .any(|id| !rel.fields.contains_key(&FieldId(*id)))
+                    {
+                        return Err(invalid());
+                    }
+                    let mut fields = fields.clone();
+                    for (id, column) in &rel.fields {
+                        if column.ty.requires_integrity.is_some() {
+                            return Err(invalid());
+                        }
+                        if let Some(stored) = fields.get(&id.0) {
+                            if let TypeDef::Reference {
+                                kind: RefKind::Instance { interface },
+                            } = plan.types[column.ty.ty.0 as usize]
+                            {
+                                let Value::Ref(instance) = stored else {
+                                    return Err(invalid());
+                                };
+                                validate_handle(live, peer, hash, plan, interface, *instance)?;
+                            } else if has_reference(stored) {
+                                return Err(invalid());
+                            }
+                        } else if let Some(c) = column.default {
+                            let Constant::Value { value, .. } = &plan.constants[c.0 as usize]
+                            else {
+                                return Err(invalid());
+                            };
+                            let v = commonfabric_core_exec::eval::constant_datum(
+                                value,
+                                &LabelDictionary::new().public(),
+                            );
+                            fields.insert(
+                                id.0,
+                                client::encode_field(plan, column.ty.ty, &v)
+                                    .map_err(|_| invalid())?,
+                            );
+                        } else if !column.ty.optional {
+                            return Err(invalid());
+                        }
+                    }
+                    rows.push(fields);
+                }
+                self.collections.insert(relation, rows);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// SHARE-24 roots with scalar arguments or a shared state row need a
+    /// directory collection. A dedicated member-only row can use the root
+    /// installer's private collection descriptor.
+    pub fn directory_members(&self, plan: &ExecutablePlan) -> bool {
+        let Some(input) = member_input(plan) else {
+            return false;
+        };
+        !self.bindings.is_empty()
+            || plan.relations.values().any(|relation| {
+                relation.fields.len() > 1
+                    && relation
+                        .fields
+                        .values()
+                        .any(|field| field.ty.ty == plan.inputs[&input].ty)
+            })
+    }
+
+    pub fn prepare(
+        &self,
+        store: &mut Store,
+        instance: Instance,
+        plan: &ExecutablePlan,
+        actor: PrincipalId,
+    ) -> Result<InitialState> {
+        let identity = store.space_identity()?;
+        let roles = roles(plan, &self.bindings).ok_or_else(invalid)?;
+        // Compare authenticated role assignments after resolving all
+        // arguments, independent of their order on the wire.
+        for (&input, binding) in &self.bindings {
+            if let Source::Instance(edge) = &binding.source
+                && edge.consumer == edge.provider
+                && matches!(
+                    plan.types[plan.inputs[&input].ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Collection { .. }
+                    }
+                )
+            {
+                let owner = store.read(|s| s.bindings(Id::from_bytes(edge.instance)))?;
+                if self::roles(plan, &owner).as_ref() != Some(&roles) {
+                    return Err(invalid());
+                }
+            }
+        }
+        let mut users = BTreeSet::from([did(&actor.0)]);
+        users.extend(roles.values().flatten().cloned());
+        let mut shapes = Vec::new();
+        for name in users {
+            for def in plan.policies.values() {
+                shapes.push(exec_core::audience(def, &name, &roles).map_err(|_| invalid())?);
+            }
+        }
+        let mut classes = LabelStore::open(store).map_err(|_| invalid())?;
+        classes
+            .write(store, |tx| {
+                for label in shapes {
+                    tx.intern_class(label)?;
+                }
+                Ok(())
+            })
+            .map_err(|_| invalid())?;
+        let mut policy = BrowserPolicy::default();
+        bind_roles(plan, &self.bindings, &mut policy, &classes, actor).ok_or_else(invalid)?;
+        // RULING-PENDING(IDENT-26) Collection inputs materialize as
+        // rows. Preserve each declared restriction and add the floor to
+        // both membership and values before their first publication.
+        let mut raised = BTreeMap::new();
+        if let Some(floor) = &self.floor
+            && !self.collections.is_empty()
+        {
+            for class in policy.bindings.values().copied().chain([0]) {
+                let shape = classes
+                    .class_shape(class)
+                    .and_then(bindings::portable)
+                    .ok_or_else(invalid)?;
+                let mut label = floor.clone();
+                label.confidentiality.extend(shape.confidentiality);
+                let id = classes
+                    .write(store, |tx| tx.intern_class(label))
+                    .map_err(|_| ReasonClass::Policy)?;
+                raised.insert(class, id);
+            }
+        }
+        let stamp = |id| raised.get(&id).copied().unwrap_or(id);
+        let mut rows = vec![];
+        for (&relation, seeds) in &self.collections {
+            let key = RelationKey {
+                lineage: instance.lineage,
+                relation,
+            };
+            let indexes = store.indexes(key)?;
+            let rel = &plan.relations[&relation];
+            let label = stamp(rel.policies.existence.map_or(0, |p| policy.bindings[&p]));
+            for (i, fields) in seeds.iter().enumerate() {
+                let id = mint(
+                    &identity,
+                    &Cause::Occurrence {
+                        collection: instance.id,
+                        ingress: relation.0.into(),
+                        ordinal: i as u64,
+                    },
+                );
+                let mut row =
+                    exec_core::empty(*id.as_bytes(), *instance.id.as_bytes(), 0, &indexes);
+                row.occurrence = Some((i as u64).to_be_bytes().to_vec());
+                row.labels.existence = label;
+                row.fields = fields.clone();
+                for (&id, column) in &rel.fields {
+                    if let Some(p) = column.floor.or(rel.policies.declared_floor) {
+                        row.field_labels.insert(id.0, stamp(policy.bindings[&p]));
+                    } else if self.floor.is_some() {
+                        row.field_labels.insert(id.0, stamp(0));
+                    }
+                }
+                for &index in &indexes {
+                    let shape = row
+                        .index_label(rel, index, |id| classes.class_shape(id))
+                        .ok_or_else(invalid)?;
+                    let id = match classes.find_class(&shape) {
+                        Some(id) => id,
+                        None => classes
+                            .write(store, |tx| tx.intern_class_shape(&shape))
+                            .map_err(|_| ReasonClass::Policy)?,
+                    };
+                    row.visibility.insert(index, id);
+                }
+                rows.push((key, row));
+            }
+        }
+        let mut labels = LabelDictionary::new();
+        let mut map = BTreeMap::new();
+        for &class in policy.bindings.values().chain(raised.values()) {
+            let shape = classes
+                .class_shape(class)
+                .and_then(bindings::portable)
+                .ok_or_else(invalid)?;
+            map.insert(class, labels.intern(shape).map_err(|_| invalid())?);
+        }
+        let seeds = rows.iter().map(|(key, r)| ConfirmedRow {
+            relation: key.relation,
+            row: r.clone().into(),
+        });
+        client::materialize(&policy, plan, seeds, &mut labels, &map).map_err(|_| invalid())?;
+        Ok(InitialState {
+            descriptor: None,
+            members: member_input(plan).into_iter().collect(),
+            rows,
+        })
+    }
+}
+
+/// Checks mandatory outputs and verb names at binding. Dispatch verifies
+/// the selected handler's argument and result against its own declaration.
+pub(super) fn accepts(
+    reader: &commonfabric_core_exec::VerifiedPlan,
+    contract: &MinimumInterface,
+    provider: &commonfabric_core_exec::VerifiedPlan,
+) -> bool {
+    contract.outputs.values().all(|f| {
+        f.ty.optional
+            || matches!(reader.types[f.ty.ty.0 as usize], TypeDef::Optional { .. })
+            || provider.interface.outputs.values().any(|out| {
+                out.name.accepts(&f.name)
+                    && out.fields.values().any(|field| {
+                        field.name.accepts(&f.name)
+                            && reader.accepts_export(f.ty.ty, provider, field.ty.ty)
+                    })
+            })
+    }) && contract.verbs.values().all(|v| {
+        provider
+            .interface
+            .verbs
+            .values()
+            .any(|p| p.name.accepts(&v.name))
+    })
+}
+
+fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
+    plan.policies
+        .values()
+        .flat_map(|d| &d.confidentiality.clauses)
+        .flat_map(|c| &c.alternatives)
+        .flat_map(|a| &a.parameters)
+}
+
+pub(super) fn uses_principal(plan: &ExecutablePlan) -> bool {
+    parameters(plan).any(|p| {
+        matches!(
+            p,
+            AtomParameter::Context {
+                value: ContextValue::Principal
+            }
+        )
+    })
+}
+
+pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
+    parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
+}
+
+pub(crate) fn roles(
+    plan: &ExecutablePlan,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> Option<BTreeMap<InputId, Vec<String>>> {
+    roles_with_references(plan, bindings, &References::new())
+}
+
+pub(crate) fn roles_with_references(
+    plan: &ExecutablePlan,
+    bindings: &BTreeMap<InputId, Binding>,
+    references: &References,
+) -> Option<BTreeMap<InputId, Vec<String>>> {
+    let mut roles = BTreeMap::new();
+    let principal = |v: &Value| {
+        commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
+    };
+    for p in parameters(plan) {
+        let AtomParameter::Input { input } = p else {
+            continue;
+        };
+        let value = match &bindings.get(input)?.source {
+            Source::Value(v) if v.label == 0 => &v.value,
+            Source::Reference(_) => {
+                let reference = references.get(input)?;
+                if reference.label != FactoredLabel::default() {
+                    return None;
+                }
+                &reference.value
+            }
+            _ => return None,
+        };
+        let names = match value {
+            // An empty roster is a valid binding, but the instance has no
+            // resolvable audience until the role has a member again.
+            Value::Array(items) if items.is_empty() => return None,
+            Value::Array(items) => items
+                .iter()
+                .map(|v| principal(v.as_ref()?))
+                .collect::<Option<Vec<_>>>()?,
+            v => vec![principal(v)?],
+        };
+        roles.insert(*input, names);
+    }
+    Some(roles)
+}
+
+pub(crate) type References = BTreeMap<InputId, Reference>;
+
+/// The resolved label includes bound deadlines and can cross dictionaries.
+#[derive(Clone)]
+pub(crate) struct Reference {
+    value: Value,
+    pub label: FactoredLabel,
+    pub expiry: Option<i64>,
+}
+
+impl Reference {
+    pub fn readable(&self, clearance: &Clearance, time: u64) -> bool {
+        self.expiry.is_none_or(|t| t >= time as i64) && clearance.allows(&self.label)
+    }
+}
+
+/// Resolves the source at the reader's snapshot.
+pub(crate) fn reference(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    labels: &mut LabelStore,
+    binding: &Binding,
+    live: impl Fn(Id) -> bool,
+) -> commonfabric_core_store::binding::Result<Option<Reference>> {
+    use commonfabric_core_store::labels::LabelPosition;
+    let Source::Reference(edge) = &binding.source else {
+        return Ok(None);
+    };
+    let source = Id::from_bytes(edge.instance);
+    if edge.writable || !live(source) || binding.fields.values().any(|f| *f != edge.field) {
+        return Ok(None);
+    }
+    let Some(src) = snapshot.instance(source)? else {
+        return Ok(None);
+    };
+    let key = RelationKey {
+        lineage: src.lineage,
+        relation: RelationId(edge.relation),
+    };
+    let Some(stored) = snapshot.get(key, &edge.row)? else {
+        return Ok(None);
+    };
+    if stored.owner != edge.instance
+        || stored.partition != 0
+        || stored.reference_labels.contains_key(&edge.field)
+    {
+        return Ok(None);
+    }
+    Ok((|| {
+        let value = stored.fields.get(&edge.field)?;
+        if has_reference(value) {
+            return None;
+        }
+        let mut label = labels.label(edge.label)?.clone();
+        for position in [
+            LabelPosition::RowExistence,
+            LabelPosition::RowLink,
+            if stored.field_labels.contains_key(&edge.field) {
+                LabelPosition::Field(edge.field)
+            } else {
+                LabelPosition::RowDerived
+            },
+        ] {
+            let next = labels.row_label(snapshot, key, &stored, position).ok()?;
+            label = labels.join(&label, &next).ok()?;
+        }
+        let label = labels.dictionary().resolve(&label).ok()?.clone();
+        if !label.exchange_units().is_empty() {
+            return None;
+        }
+        Some(Reference {
+            value: value.clone(),
+            label,
+            expiry: stored.expiry.map(|t| t.0),
+        })
+    })())
+}
+
+/// An external field supersedes the singleton value in the reader's world.
+/// Its joined label belongs to this snapshot and may have no durable class.
+pub(crate) fn apply_references(
+    plan: &ExecutablePlan,
+    references: &References,
+    world: &mut World,
+    labels: &mut LabelDictionary,
+) -> Option<()> {
+    for (input, reference) in references {
+        let (row, field) = world.inputs.get(input)?;
+        let ty = plan.relations.get(&row.relation)?.fields.get(field)?.ty.ty;
+        let label = labels.intern(reference.label.clone()).ok()?;
+        let value = client::decode_field(plan, ty, reference.value.clone(), &label).ok()?;
+        world.rows.get_mut(row)?.fields.insert(*field, value);
+    }
+    Some(())
+}
+
+pub(crate) fn readable(
+    binding: &Binding,
+    labels: &LabelStore,
+    clearance: &commonfabric_core_kernel::Clearance,
+) -> Option<()> {
+    let class = match &binding.source {
+        Source::Value(value) => value.label,
+        Source::Instance(edge) => edge.label,
+        Source::Verb(edge) => edge.target.label,
+        _ => return None,
+    };
+    clearance
+        .allows(labels.dictionary().resolve(labels.label(class)?).ok()?)
+        .then_some(())
+}
+
+pub(super) fn bind_roles(
+    plan: &ExecutablePlan,
+    bindings: &BTreeMap<InputId, Binding>,
+    policy: &mut BrowserPolicy,
+    store: &LabelStore,
+    actor: PrincipalId,
+) -> Option<()> {
+    bind_roster(plan, &roles(plan, bindings)?, policy, store, actor)
+}
+
+pub(crate) fn bind_roster(
+    plan: &ExecutablePlan,
+    roles: &BTreeMap<InputId, Vec<String>>,
+    policy: &mut BrowserPolicy,
+    store: &LabelStore,
+    actor: PrincipalId,
+) -> Option<()> {
+    let name = did(&actor.0);
+    for (&id, def) in &plan.policies {
+        let shape = exec_core::audience(def, &name, roles).ok()?;
+        let class = store.find_class(&shape.try_into().ok()?)?;
+        policy.bindings.insert(id, class);
+        let floor = exec_core::integrity_floor(&def.integrity, &name).ok()?;
+        if !floor.is_empty() {
+            policy.floors.insert(id, floor);
+        }
+    }
+    Some(())
+}
+
+/// Checks the source and role assignments before lending a collection.
+pub(crate) fn collection_owner(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    bindings: &mut BTreeMap<InputId, Binding>,
+    live: impl Fn(Id) -> bool,
+) -> commonfabric_core_store::binding::Result<Option<[u8; 32]>> {
+    let def = &plan.relations[&relation];
+    let mut collection = None;
+    for (&input, slot) in &plan.inputs {
+        if let TypeDef::Reference {
+            kind: RefKind::Collection { row_type },
+        } = plan.types[slot.ty.0 as usize]
+            && row_type == def.row_type
+            && let Some(binding) = bindings.remove(&input)
+        {
+            let Source::Instance(edge) = binding.source else {
+                return Err(commonfabric_core_store::binding::Error::Format(
+                    "Invalid collection",
+                ));
+            };
+            let source = Id::from_bytes(edge.instance);
+            if edge.consumer == edge.provider {
+                let owner = snapshot.bindings(source)?;
+                if snapshot.instance_label(source)?.unwrap_or(0) != 0
+                    || owner.contains_key(&input)
+                    || inputs::roles(plan, &owner)
+                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings))
+                {
+                    return Err(commonfabric_core_store::binding::Error::Format(
+                        "Changed collection authority",
+                    ));
+                }
+            }
+            if edge.interface != row_type.0
+                || edge.label != 0
+                || def.scope != Scope::PerSpace
+                || !live(source)
+            {
+                return Err(commonfabric_core_store::binding::Error::Format(
+                    "Unavailable collection",
+                ));
+            }
+
+            collection = Some(edge.instance);
+        }
+    }
+    Ok(collection)
+}
+
+pub(crate) fn attach(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    world: &mut World,
+) -> Option<()> {
+    for (&input, def) in &plan.inputs {
+        if let TypeDef::Reference {
+            kind: RefKind::Collection { row_type },
+        } = plan.types[def.ty.0 as usize]
+        {
+            let (&relation, rel) = plan
+                .relations
+                .iter()
+                .find(|(_, r)| r.row_type == row_type)?;
+            let key = client::session_key(policy.instance, RelationId(row_type.0), input.0);
+            world.inputs.insert(
+                input,
+                (
+                    commonfabric_core_exec::RowKey {
+                        relation,
+                        id: key.id,
+                    },
+                    *rel.fields.keys().next()?,
+                ),
+            );
+        }
+    }
+    for (key, field) in world.inputs.values() {
+        if plan
+            .relations
+            .get(&key.relation)?
+            .fields
+            .get(field)?
+            .storage
+            == StorageClass::CollaborativeText
+        {
+            world.text.entry((key.clone(), *field)).or_default();
+        }
+    }
+    Some(())
+}
+
+/// Recheck every incoming handle against the active instance and the
+/// independently verified provider, including references inside event records.
+pub(super) fn validate_handle(
+    live: &Live,
+    peer: &Peer,
+    hash: PlanHash,
+    plan: &ExecutablePlan,
+    interface: InterfaceId,
+    instance: [u8; 32],
+) -> Result<PlanHash> {
+    let target = live
+        .instance_plan(peer, instance, None)
+        .ok_or(ReasonClass::NotFound)?;
+    if !peer.access(live).is_some_and(|r| r.can_read())
+        || live
+            .core
+            .store()
+            .read(|s| s.instance_label(Id::from_bytes(instance)))?
+            .is_some_and(|c| c != 0)
+    {
+        return Err(ReasonClass::Policy.into());
+    }
+    let expected = plan
+        .interface
+        .requires
+        .get(&interface)
+        .ok_or_else(invalid)?;
+    let assets =
+        crate::http::PlanAssets::from_store(live.core.store(), hash).map_err(|_| invalid())?;
+    let reader = assets.root(hash).ok_or_else(invalid)?.installed.verified();
+    let providers = crate::http::PlanAssets::from_store(live.core.store(), target.hash)
+        .map_err(|_| invalid())?;
+    let provider = providers
+        .root(target.hash)
+        .ok_or_else(invalid)?
+        .installed
+        .verified();
+    if !accepts(&reader, expected, &provider) {
+        return Err(invalid());
+    }
+    Ok(target.hash)
+}
+
+/// Replaces qualified wire addresses with their storage handles. Only
+/// declared instance slots can introduce a handle into a verb.
+pub(super) fn instance_arguments(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    value: &mut commonfabric_core_exec::Datum,
+    edges: &mut BTreeSet<(Id, InterfaceId)>,
+    external: &mut BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
+) -> Option<()> {
+    use commonfabric_core_exec::{Reference, Value as V};
+    let field = &plan.types[ty.0 as usize];
+    let mut child = |ty, item: &mut commonfabric_core_exec::Datum| {
+        instance_arguments(plan, ty, item, edges, external)
+    };
+    match std::rc::Rc::make_mut(&mut value.value) {
+        V::Reference(r @ (Reference::Handle(_) | Reference::ExternalInstance(_))) => {
+            let TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } = field
+            else {
+                return None;
+            };
+            let id = match r {
+                Reference::Handle(id) => *id,
+                Reference::ExternalInstance(target) => {
+                    let target = commonfabric_core_store::instances::ExternalInstance {
+                        space: target.0,
+                        instance: target.1,
+                    };
+                    let id = target.handle();
+                    external.insert(id, target);
+                    *r = Reference::Handle(id);
+                    id
+                }
+                _ => unreachable!(),
+            };
+            edges.insert((id, *interface));
+        }
+        V::Record(items) => {
+            for (&id, item) in items {
+                let ty = match field {
+                    TypeDef::Row { fields } => fields.get(&FieldId(id))?.ty,
+                    TypeDef::Record { fields } => fields.get(&id)?.ty,
+                    _ => return None,
+                };
+                child(ty, item)?;
+            }
+        }
+        V::Array(items) | V::Set(items) => {
+            let (TypeDef::Array { element } | TypeDef::Set { element }) = field else {
+                return None;
+            };
+            for item in items {
+                child(*element, item)?;
+            }
+        }
+        V::Map(entries) => {
+            let TypeDef::Map { key, value } = field else {
+                return None;
+            };
+            for (k, v) in entries {
+                child(*key, k)?;
+                child(*value, v)?;
+            }
+        }
+        V::Some(item) => {
+            let (TypeDef::Optional { value } | TypeDef::Available { value }) = field else {
+                return None;
+            };
+            child(*value, item)?;
+        }
+        V::Union { tag, payload } => {
+            let TypeDef::Union { cases } = field else {
+                return None;
+            };
+            child(*cases.get(tag)?, payload)?;
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+/// Find both possible materializations without touching unrelated fields.
+pub(in crate::directory) fn rebind(
+    live: &Live,
+    peer: &Peer,
+    instance: [u8; 32],
+    input: InputId,
+    binding: &Binding,
+) -> Result<Vec<(RelationKey, commonfabric_core_store::binding::Row)>> {
+    let mut result = vec![];
+    let Source::Value(value) = &binding.source else {
+        return Ok(result);
+    };
+    let installed = live
+        .instance_plan(peer, instance, None)
+        .ok_or(ReasonClass::NotFound)?;
+    let plan = &installed.plan;
+    let Some(bytes) = installed.lock.as_deref() else {
+        return Ok(result);
+    };
+    let lock = PlanLock::parse(std::str::from_utf8(bytes).map_err(|_| invalid())?)
+        .map_err(|_| invalid())?;
+    let Some((root, name)) = lock.exports.active.iter().find_map(|(k, &id)| {
+        if id == input.0 {
+            k.strip_prefix("input:")?.rsplit_once('.')
+        } else {
+            None
+        }
+    }) else {
+        return Ok(result);
+    };
+    let Some(&relation) = lock.relations.active.get(&format!("{root}/PerSpace")) else {
+        return Ok(result);
+    };
+    let Some(&field) = lock.fields.get(&relation).and_then(|f| f.active.get(name)) else {
+        return Ok(result);
+    };
+    let relation = RelationId(relation);
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation,
+    };
+    let owner = Id::from_bytes(instance);
+    for id in [
+        client::session_key(instance, relation, 0).id,
+        exec_core::install::space_state(&live.application.identity, owner, key.lineage, relation),
+    ] {
+        if let Some(mut row) = live.core.store().read(|s| s.get(key, id.as_bytes()))? {
+            if row.owner != instance || row.partition != 0 {
+                return Err(invalid());
+            }
+            row.fields.insert(field, value.value.clone());
+            row.field_labels.insert(field, value.label);
+            let labels = LabelStore::open(live.core.store()).map_err(|_| invalid())?;
+            exec_core::index_classes(&mut row, &plan.relations[&relation], &labels)
+                .map_err(|_| invalid())?;
+            result.push((key, row));
+        }
+    }
+    Ok(result)
+}

@@ -1,0 +1,111 @@
+{
+  "title": "A turn whose model response holds no tool call ends, and the run completes with the response as its message",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-1"
+    ],
+    "requirements": [
+      "AGENT-11"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 1
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "model": "gpt-kit",
+        "ends_with": [
+          {
+            "message": {
+              "role": "user",
+              "equals": "Say hello."
+            }
+          }
+        ],
+        "lacks": [
+          {
+            "message": {
+              "role": "assistant"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "session-opened"
+          },
+          {
+            "kind": "turn-started"
+          },
+          {
+            "kind": "model-message",
+            "where": [
+              {
+                "pointer": "/body/text",
+                "equals": "Hello."
+              }
+            ]
+          },
+          {
+            "kind": "run-completed"
+          }
+        ],
+        "lacks": [
+          {
+            "kind": "tool-call-outcome"
+          },
+          {
+            "kind": "run-failed"
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Hello."
+        }
+      }
+    }
+  ]
+}

@@ -71,7 +71,17 @@ describe("check-dependency-direction", () => {
       ).toEqual([]);
     });
 
-    it("returns a pattern's import from a later category", async () => {
+    it("ignores imports in the porting reference", async () => {
+      expect(
+        await violationsIn({
+          "patterns-legacy/system/home/home.tsx":
+            'import "../../apps/topics/topic.tsx";',
+          "patterns-legacy/apps/topics/topic.tsx": "export {};",
+        }),
+      ).toEqual([]);
+    });
+
+    it("returns a compiled row pattern's import from a later category", async () => {
       expect(
         await violationsIn({
           "patterns/system/home/home.tsx":

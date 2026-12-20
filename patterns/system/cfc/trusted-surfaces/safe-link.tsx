@@ -1,136 +1,125 @@
-import {
-  computed,
-  handler,
-  NAME,
-  pattern,
-  Stream,
-  type TrustedActionWrite,
-  UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
 
+/** Trusted Safe Link Surface with a signed action for each protected write. */
+
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type TrustedActionWriteWithIntegrity,
+  UI,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+import type { Click } from "./click.ts";
+
+/** Identity of the reviewed surface. */
 export const TRUSTED_SAFE_LINK_SURFACE = "TrustedSafeLinkSurface";
 
+/** Action signed for `prepareSafeLink`. */
 const PREPARE_SAFE_LINK_ACTION = "TrustedPrepareSafeLink";
+
+/** Action signed for `releaseSafeLink`. */
 const RELEASE_SAFE_LINK_ACTION = "TrustedReleaseSafeLink";
 
-export const prepareTrustedSafeLink = handler<
-  void,
-  {
-    sourceUrl: Writable<string>;
-    preparedSafeLink: Writable<string>;
-  }
->((_, { sourceUrl, preparedSafeLink }) => {
-  const [base] = sourceUrl.get().split("?");
-  preparedSafeLink.set(base ? `${base}?view=summary` : "");
-});
+/** Inputs and stored results for Trusted Safe Link Surface. */
+export type TrustedSafeLinkSurfaceInput = {
+  /** Source URL shown for review. */
+  sourceUrl: Default<string, "">;
 
-export const commitTrustedSafeLink = handler<
-  void,
-  {
-    preparedSafeLink: Writable<string>;
-    releasedSafeLink: Writable<string>;
-  }
->((_, { preparedSafeLink, releasedSafeLink }) => {
-  const prepared = preparedSafeLink.get().trim();
-  releasedSafeLink.set(prepared ? `Released safe link ${prepared}` : "");
-});
-
-export interface TrustedSafeLinkSurfaceInput {
-  sourceUrl: Writable<string>;
-  preparedSafeLink: Writable<string>;
-  releasedSafeLink: Writable<string>;
-}
-
-export interface TrustedSafeLinkSurfaceOutput {
-  [NAME]: string;
-  [UI]: VNode;
-  sourceUrl: string;
-  preparedSafeLink: TrustedActionWrite<
-    string,
+  /** Snapshot committed by `prepareSafeLink`. */
+  preparedSafeLink: TrustedActionWriteWithIntegrity<
+    Default<string, "">,
     typeof prepareTrustedSafeLink,
     typeof PREPARE_SAFE_LINK_ACTION,
-    typeof TRUSTED_SAFE_LINK_SURFACE
+    typeof TRUSTED_SAFE_LINK_SURFACE,
+    [typeof TRUSTED_SAFE_LINK_SURFACE]
   >;
-  releasedSafeLink: TrustedActionWrite<
-    string,
+
+  /** Snapshot committed by `releaseSafeLink`. */
+  releasedSafeLink: TrustedActionWriteWithIntegrity<
+    Default<string, "">,
     typeof commitTrustedSafeLink,
     typeof RELEASE_SAFE_LINK_ACTION,
-    typeof TRUSTED_SAFE_LINK_SURFACE
+    typeof TRUSTED_SAFE_LINK_SURFACE,
+    [typeof TRUSTED_SAFE_LINK_SURFACE]
   >;
-  prepareSafeLink: Stream<void>;
-  releaseSafeLink: Stream<void>;
-}
+};
 
-export const TrustedSafeLinkSurface = pattern<
-  TrustedSafeLinkSurfaceInput,
-  TrustedSafeLinkSurfaceOutput
->(({ sourceUrl, preparedSafeLink, releasedSafeLink }) => {
-  const prepareSafeLink = prepareTrustedSafeLink({
-    sourceUrl,
-    preparedSafeLink,
-  });
-  const releaseSafeLink = commitTrustedSafeLink({
-    preparedSafeLink,
-    releasedSafeLink,
-  });
+const editSourceUrl = handler<{ value: string }, TrustedSafeLinkSurfaceInput>(
+  (e, s) => {
+    s.sourceUrl = e.value;
+  },
+);
 
-  return {
-    [NAME]: computed(() => "Trusted Safe Link Surface"),
-    [UI]: (
-      <cf-card
-        id="trusted-safe-link-surface"
-        data-ui-pattern={TRUSTED_SAFE_LINK_SURFACE}
-        data-ui-event-integrity={TRUSTED_SAFE_LINK_SURFACE}
-      >
-        <cf-vstack slot="content" gap="3">
-          <cf-heading level={3}>Trusted safe-link release</cf-heading>
-          <cf-card data-ui-disclosure-kind="trusted-safe-link-disclosure">
-            <cf-vstack slot="content" gap="1">
-              <cf-label>
-                This reviewed surface strips risky query material and releases
-                only the safe summary link.
-              </cf-label>
-            </cf-vstack>
-          </cf-card>
-          <cf-vgroup gap="sm">
-            <cf-label for="trusted-safe-link-source">Source URL</cf-label>
-            <cf-input
-              id="trusted-safe-link-source"
-              $value={sourceUrl}
-              placeholder="https://source.example.com/private/report"
-            />
-          </cf-vgroup>
-          <cf-hstack gap="2" wrap>
-            <cf-button
-              data-ui-action={PREPARE_SAFE_LINK_ACTION}
-              onClick={prepareSafeLink}
-            >
-              Prepare safe link
-            </cf-button>
-            <cf-button
-              data-ui-action={RELEASE_SAFE_LINK_ACTION}
-              onClick={releaseSafeLink}
-            >
-              Release safe link
-            </cf-button>
-          </cf-hstack>
-          <cf-card>
-            <cf-vstack slot="content" gap="2">
-              <cf-label>Prepared safe derivative</cf-label>
-              <div id="trusted-safe-link-prepared">{preparedSafeLink}</div>
-              <cf-label>Committed release</cf-label>
-              <div id="trusted-safe-link-result">{releasedSafeLink}</div>
-            </cf-vstack>
-          </cf-card>
-        </cf-vstack>
-      </cf-card>
-    ),
-    sourceUrl,
-    preparedSafeLink,
-    releasedSafeLink,
-    prepareSafeLink,
-    releaseSafeLink,
-  };
+/** Replaces the query with the summary selector. */
+export const prepareTrustedSafeLink: (
+  state: TrustedSafeLinkSurfaceInput,
+) => Verb<Click> = handler<Click, TrustedSafeLinkSurfaceInput>((_, s) => {
+  const end = s.sourceUrl.indexOf("?");
+  const base = end < 0 ? s.sourceUrl : s.sourceUrl.slice(0, end);
+  s.preparedSafeLink = base !== "" ? `${base}?view=summary` : "";
 });
+
+/** Releases only the prepared summary link. */
+export const commitTrustedSafeLink: (
+  state: TrustedSafeLinkSurfaceInput,
+) => Verb<Click> = handler<Click, TrustedSafeLinkSurfaceInput>((_, s) => {
+  const prepared = s.preparedSafeLink.trim();
+  s.releasedSafeLink = prepared !== "" ? `Released safe link ${prepared}` : "";
+});
+
+/** Renders the disclosure and controls for Trusted Safe Link Surface. */
+export const TrustedSafeLinkSurface = pattern((
+  s: PatternState<TrustedSafeLinkSurfaceInput>,
+) => ({
+  name: "Trusted Safe Link Surface",
+  prepareSafeLink: prepareTrustedSafeLink(s),
+  releaseSafeLink: commitTrustedSafeLink(s),
+  sourceUrl: s.sourceUrl,
+  preparedSafeLink: s.preparedSafeLink,
+  releasedSafeLink: s.releasedSafeLink,
+  [UI]: (
+    <cf-card id="trusted-safe-link-surface">
+      <cf-vstack slot="content" gap="3">
+        <h3>Trusted safe-link release</h3>
+        <cf-card className="trusted-safe-link-disclosure">
+          <cf-vstack slot="content" gap="1">
+            <span>
+              This reviewed surface strips risky query material and releases
+              only the safe summary link.
+            </span>
+          </cf-vstack>
+        </cf-card>
+        <label>
+          <span>Source URL</span>
+          <input
+            id="trusted-safe-link-source"
+            aria-label="Source URL"
+            value={s.sourceUrl}
+            onChange={editSourceUrl(s)}
+            placeholder="https://source.example.com/private/report"
+          />
+        </label>
+        <cf-hstack gap="2" wrap>
+          <cf-button onClick={prepareTrustedSafeLink(s)}>
+            Prepare safe link
+          </cf-button>
+          <cf-button onClick={commitTrustedSafeLink(s)}>
+            Release safe link
+          </cf-button>
+        </cf-hstack>
+        <cf-card>
+          <cf-vstack slot="content" gap="2">
+            <span>Prepared safe derivative</span>
+            <div id="trusted-safe-link-prepared">{s.preparedSafeLink}</div>
+            <span>Committed release</span>
+            <div id="trusted-safe-link-result">{s.releasedSafeLink}</div>
+          </cf-vstack>
+        </cf-card>
+      </cf-vstack>
+    </cf-card>
+  ),
+}));

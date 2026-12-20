@@ -1,0 +1,84 @@
+{
+  "title": "A model request whose stream ends before its last event is sent again, and the run completes on the response",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-17",
+      "AGENT-21"
+    ],
+    "does": "Asks a gateway for a whole response and never for a stream, and sends Codex requests, whose responses are streams, to one fixed address and not to a gateway a configuration names."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-17"
+    ],
+    "tests": [
+      "T-AGENT-16"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "codex-responses",
+    "steps": [
+      {
+        "respond": {
+          "raw": {
+            "status": 200,
+            "content_type": "text/event-stream",
+            "body": "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut\",\"status\":\"in_progress\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"Hel\"}\n\n"
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "every_request": {
+        "ends_with": [
+          {
+            "message": {
+              "role": "user",
+              "equals": "Say hello."
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Hello."
+        }
+      }
+    }
+  ]
+}

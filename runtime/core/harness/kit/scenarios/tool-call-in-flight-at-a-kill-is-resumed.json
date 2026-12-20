@@ -1,0 +1,287 @@
+{
+  "title": "A tool call in flight when the harness's process is killed is resumed by asking the tool's provider for its outcome: a read is sent again under its identifier, and a call that is not repeatable is not sent again",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-47"
+    ],
+    "does": "Has no tool endpoint, and marks a turn that was running when the process ended as failed, and resumes nothing."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-47"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "list_flavors",
+            "confirm_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "kit-endpoint-secret",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "confirm_order",
+            "title": "confirm_order",
+            "description": "The kit's tool confirm_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "list_flavors",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "rye, spelt"
+                  }
+                ]
+              }
+            },
+            "hold": true
+          },
+          {
+            "tool": "confirm_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "confirmed"
+                  }
+                ]
+              }
+            },
+            "hold": true
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "list_flavors",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "confirm_order",
+                "input": {
+                  "flavor": "rye"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The order may not have been placed."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Order the first flavor.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "await_call": {
+        "endpoint": "bakery",
+        "call": 1
+      }
+    },
+    {
+      "kill": {}
+    },
+    {
+      "await_call": {
+        "endpoint": "bakery",
+        "call": 2
+      }
+    },
+    {
+      "kill": {}
+    },
+    {
+      "await_run_end": {}
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "list_flavors"
+            }
+          },
+          {
+            "output": {
+              "tool": "list_flavors",
+              "equals": "rye, spelt"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "confirm_order"
+            }
+          },
+          {
+            "output": {
+              "tool": "confirm_order",
+              "lacks": [
+                "confirmed"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "sends": [
+          2,
+          1
+        ],
+        "effects": {
+          "list_flavors": 1,
+          "confirm_order": 0
+        }
+      }
+    },
+    {
+      "events": {
+        "lacks": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "confirm_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "The order may not have been placed."
+        }
+      }
+    }
+  ]
+}

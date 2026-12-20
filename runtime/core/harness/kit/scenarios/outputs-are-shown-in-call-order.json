@@ -1,0 +1,149 @@
+{
+  "title": "The outputs of the calls of one response are shown to the model in the order of the calls",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-12",
+      "AGENT-13"
+    ],
+    "tests": [
+      "T-AGENT-9"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "first_missing",
+                "input": {
+                  "n": 1
+                }
+              },
+              {
+                "tool": "second_missing",
+                "input": {
+                  "n": 2
+                }
+              },
+              {
+                "tool": "third_missing",
+                "input": {
+                  "n": 3
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Call three tools."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "holds": [
+          {
+            "call": {
+              "tool": "first_missing"
+            }
+          },
+          {
+            "call": {
+              "tool": "second_missing"
+            }
+          },
+          {
+            "call": {
+              "tool": "third_missing"
+            }
+          }
+        ],
+        "ends_with": [
+          {
+            "output": {
+              "tool": "first_missing"
+            }
+          },
+          {
+            "output": {
+              "tool": "second_missing"
+            }
+          },
+          {
+            "output": {
+              "tool": "third_missing"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "first_missing"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "second_missing"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "third_missing"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

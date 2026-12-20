@@ -228,8 +228,7 @@ jobs:
       # long, which is what the lane's step becomes. The lane's step packs
       # the same plan again from the same tree and manifest, and names it in
       # one line. It also names, as its `capabilities` output, every
-      # capability the lane will open, and each cache step below runs only in
-      # a lane opening the capability that reads what it restores. The
+      # capability the lane will open. The
       # arguments are a list of words, and splitting them is the point.
       - name: 🗺️ Plan the lane
         id: plan
@@ -238,61 +237,6 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts lane $LANE_ARGS --dry-run
-
-      - name: 🧮 Resolve what the lanes' binaries are built from
-        id: binary-cache-key
-        if: >-
-          contains(fromJSON(steps.plan.outputs.capabilities), 'toolshed-baked') ||
-          contains(fromJSON(steps.plan.outputs.capabilities), 'toolshed-baked-opposite')
-        run: |
-          key=$(deno run --allow-read --allow-run=git tasks/binary-cache-key.ts)
-          # An empty key would name every build alike, and a lane would then
-          # run a binary built from other sources.
-          if [ -z "$key" ]; then
-            echo "::error::tasks/binary-cache-key.ts printed no key."
-            exit 1
-          fi
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-
-      - name: 🧮 Resolve the compiler fingerprint
-        id: compile-cache-key
-        if: contains(fromJSON(steps.plan.outputs.capabilities), 'compile-cache')
-        uses: ./.github/actions/compile-cache-key
-
-      # A lane uses a binary it finds here without asking what it was built
-      # from, so each key is exact and has no restore prefix: it names every
-      # source a binary is built from and every variable its build is given.
-      # A lane that finds nothing builds what it needs in place. Each binary
-      # is kept under a key of its own, because a lane builds only the ones
-      # it needs, and one entry holding both would keep whichever the first
-      # lane to save happened to build.
-      - name: ♻️ Restore/save the lanes' default-posture Toolshed binary
-        if: contains(fromJSON(steps.plan.outputs.capabilities), 'toolshed-baked')
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ci-cache/binaries/toolshed-baked-default
-          key: lane-binary-toolshed-baked-default-${{ steps.binary-cache-key.outputs.key }}
-
-      - name: ♻️ Restore/save the lanes' opposite-posture Toolshed binary
-        if: contains(fromJSON(steps.plan.outputs.capabilities), 'toolshed-baked-opposite')
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ci-cache/binaries/toolshed-baked-opposite
-          key: lane-binary-toolshed-baked-opposite-${{ steps.binary-cache-key.outputs.key }}
-
-      # A compiled pattern is reused only where its source is unchanged, so a
-      # cache left by another lane or an earlier commit costs nothing but the
-      # time to restore it. The key moves with the pattern sources, so that a
-      # lane restoring an older entry saves a fresher one; an entry an exact
-      # key hits is never saved again.
-      - name: ♻️ Restore/save the lanes' pattern compile byte cache
-        if: contains(fromJSON(steps.plan.outputs.capabilities), 'compile-cache')
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ci-cache/compile
-          key: cc-lane-${{ steps.compile-cache-key.outputs.fingerprint }}-${{ github.job }}-${{ matrix.lane }}-${{ hashFiles('patterns/**', 'runtime/generated-patterns/**') }}
-          restore-keys: |
-            cc-lane-${{ steps.compile-cache-key.outputs.fingerprint }}-
 
       - name: 🧪 Run the lane
         id: run-lane
@@ -331,7 +275,6 @@ jobs:
           # reach it; the store holds every space the suites made.
           path: |
             ${{ runner.temp }}/ci-lane-*
-            !${{ runner.temp }}/ci-lane-*/toolshed-*/
           retention-days: 14
           if-no-files-found: ignore
 
@@ -573,37 +516,6 @@ jobs:
   # way this does, as a test that it still compiles.
   # ---------------------------------------------------------------------------
 
-  build-toolshed:
-    name: "Build Binary (toolshed)"
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: *runner
-    timeout-minutes: *job-timeout
-    steps:
-      - name: 📥 Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: 🦕 Setup Deno
-        uses: ./.github/actions/deno-setup
-
-      - name: 🔍 Verify lock file & install dependencies
-        uses: ./.github/actions/deno-install
-
-      - name: 🏗️ Build toolshed binary
-        timeout-minutes: *work-timeout
-        run: |
-          deno task build-binaries toolshed
-        env:
-          COMMIT_SHA: ${{ github.sha }}
-
-      - name: 📤 Upload toolshed binary
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: binary-toolshed
-          path: ./dist/toolshed
-          if-no-files-found: error
-
-  # The `cf` binary a push releases. Only the Toolshed binary embeds a
-  # shell, so this build has none of the endpoint checks that one makes.
   build-cf:
     name: "Build Binary (cf)"
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -618,6 +530,12 @@ jobs:
 
       - name: 🔍 Verify lock file & install dependencies
         uses: ./.github/actions/deno-install
+
+      - name: 🔧 Install the Rust toolchain and browser build tools
+        run: |
+          (cd runtime/core && rustup show)
+          npm ci --ignore-scripts --prefix .github/row-binaryen
+          echo "$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: 🏗️ Build cf binary
         timeout-minutes: *work-timeout
@@ -635,16 +553,13 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: *runner
     timeout-minutes: *job-timeout
-    # A release artifact must not outlive a failing test, the
-    # `pattern-compat`, `pattern-vintage` and `deployed-topology` suites among
-    # them.
     # Production deploys consume this artifact without rerunning anything, so
     # this waits for the whole of the full run as well as for the builds.
     # The full run's servers are built by the lanes from the same sources and
     # the same build task, without the commit and the shell endpoints this
     # job's binaries carry; what these binaries add is checked by the steps
     # that build them.
-    needs: ["build-toolshed", "build-cf", "tests"]
+    needs: ["build-cf", "tests"]
     environment: ci
     permissions:
       id-token: write
@@ -654,12 +569,6 @@ jobs:
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: 📥 Download toolshed binary
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: binary-toolshed
-          path: common-binaries
 
       - name: 📥 Download cf binary
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -698,19 +607,6 @@ jobs:
 
           mv ./common-binaries ./dist
 
-          # Process toolshed binary
-          echo "Processing binary: toolshed"
-          sha256sum ./dist/toolshed > ./dist/toolshed.hash.txt
-          TOOLSHED_HASH=$(cat ./dist/toolshed.hash.txt | awk '{print $1}')
-          echo "toolshed hash: $TOOLSHED_HASH"
-          echo "toolshed_hash=$TOOLSHED_HASH" >> $GITHUB_OUTPUT
-
-          # Sign the toolshed binary
-          openssl dgst -sha256 -sign <(echo "${{ secrets.ARTIFACT_SIGNING_KEY }}") -out ./dist/toolshed.sig ./dist/toolshed
-
-          # Copy to signed directory
-          cp ./dist/toolshed ./signed/
-          cp ./dist/toolshed.sig ./signed/
 
           # Process cf binary
           echo "Processing binary: cf"
@@ -736,14 +632,6 @@ jobs:
           echo "tarball_hash=$TARBALL_HASH" >> $GITHUB_OUTPUT
         id: binary_processing
 
-      - name: 📝 Generate attestation for toolshed binary
-        id: attest_toolshed
-        timeout-minutes: *work-timeout
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-name: ./dist/toolshed
-          subject-digest: sha256:${{ steps.binary_processing.outputs.toolshed_hash }}
-
       - name: 📝 Generate attestation for cf binary
         id: attest_cf
         timeout-minutes: *work-timeout
@@ -766,7 +654,6 @@ jobs:
           name: binary_attestations
           if-no-files-found: error
           path: |
-            ${{ steps.attest_toolshed.outputs.bundle-path }}
             ${{ steps.attest_cf.outputs.bundle-path }}
             ${{ steps.attest_tarball.outputs.bundle-path }}
 
@@ -777,7 +664,7 @@ jobs:
         run: |
           # A subject whose attestation does not verify fails the step: the
           # command substitution hands `bash -e` the exit status of `gh`.
-          for subject in release/labs-${{ github.sha }}.tar.gz ./dist/toolshed ./dist/cf; do
+          for subject in release/labs-${{ github.sha }}.tar.gz ./dist/cf; do
             details=$(gh attestation verify "$subject" -R ${{ github.repository }} --format json)
             echo "::group::$subject attestation details"
             jq . <<< "$details"
@@ -832,83 +719,3 @@ jobs:
           echo "::endgroup::"
 
   # Deploy shell static assets to staging GCS bucket
-  deploy-shell-staging:
-    name: "Deploy Shell to Staging"
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: ["tests"]
-    runs-on: *runner
-    environment: ci
-    steps:
-      - name: 📥 Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: 🦕 Setup Deno
-        uses: ./.github/actions/deno-setup
-
-      - name: 🔍 Verify lock file & install dependencies
-        uses: ./.github/actions/deno-install
-
-      # STAGING_SHELL_API_URL names the API host this shell talks to, which is
-      # the server the coordinated Rapids release keeps current. It is a variable
-      # rather than a secret because it is served in plaintext inside the
-      # bundle, and because the checks below can then name it when they fail.
-      - name: 🔎 Validate staging shell endpoints
-        env:
-          API_URL: ${{ vars.STAGING_SHELL_API_URL }}
-        run: |
-          # An empty API_URL builds a shell that falls back to its own origin,
-          # which serves static assets and no API. Require a value up front, so
-          # the build never runs with nothing to point at.
-          if [ -z "$API_URL" ]; then
-            echo "::error::API_URL is empty: the STAGING_SHELL_API_URL variable is unset."
-            exit 1
-          fi
-
-      - name: 🏗️ Build shell with staging API URL
-        working-directory: runtime/shell
-        run: |
-          deno task production
-
-          # The build substitutes API_URL into the bundle in place of the
-          # `$API_URL` token. Confirm it landed before anything is uploaded.
-          if ! grep -rqF -e "$API_URL" dist/scripts; then
-            echo "::error::The built shell does not reference $API_URL."
-            exit 1
-          fi
-        env:
-          API_URL: ${{ vars.STAGING_SHELL_API_URL }}
-          COMMIT_SHA: ${{ github.sha }}
-
-      - name: 🔑 Authenticate to Google Cloud
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-
-      - name: ⚙️ Setup Google Cloud SDK
-        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
-
-      - name: 📤 Upload shell assets to Staging GCS
-        run: |
-          # Retain the complete immutable module graph for long-lived pages.
-          gsutil -m rsync -r runtime/shell/dist gs://staging-commontools-dev/builds/${{ github.sha }}/
-
-          # Upload to bucket root as "latest" (-d removes orphaned files)
-          gsutil -m rsync -r -d runtime/shell/dist gs://staging-commontools-dev/
-
-          echo "📦 Staging Shell deployed"
-          echo "https://staging.commontools.dev/"
-
-      - name: 🔎 Verify the published shell targets the staging API
-        env:
-          API_URL: ${{ vars.STAGING_SHELL_API_URL }}
-        run: |
-          # Read the scripts back out of the bucket, so this checks the uploaded
-          # objects rather than the local build directory. Going to the bucket
-          # rather than to the site's own URL also bypasses the CDN, which may
-          # still be serving the previous build.
-          gsutil cat "gs://staging-commontools-dev/scripts/*.js" > published-scripts.js
-          if ! grep -qF -e "$API_URL" published-scripts.js; then
-            echo "::error::The published shell does not reference $API_URL."
-            exit 1
-          fi
-          echo "Published shell targets $API_URL"

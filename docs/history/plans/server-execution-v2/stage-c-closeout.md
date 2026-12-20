@@ -15,7 +15,7 @@ It is FROZEN at the date above (a historical record per
 open rulings, ticks — is carried by the plan,
 [`docs/plans/server-execution-v2.md`](../../../plans/server-execution-v2.md)
 (its "Coordination state" section), and the owed rows by the register,
-[`verification-coverage.md`](../../../specs/server-side-execution/verification-coverage.md)
+[`verification-coverage.md`](../../specs/server-side-execution/v2/verification-coverage.md)
 §3. When those disagree with this record, they are newer; trust them.
 
 Why this document exists: the owner directed on 2026-08-18 that the

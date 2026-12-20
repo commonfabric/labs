@@ -1,0 +1,476 @@
+/// <reference path="./review-page.ts" />
+import { expect } from "@std/expect";
+import type { Page } from "playwright-core";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { decodeSigned } from "../src/trusted/interaction.ts";
+import { SigningKey } from "../src/identity/mod.ts";
+import {
+  type GuestEvent,
+  type Review,
+  ReviewBook,
+  type SignedGesture,
+} from "../src/trusted/mod.ts";
+import { fromFileUrl, join } from "@std/path";
+import { buildFixture } from "../scripts/native-fixture.ts";
+import {
+  browserWasm,
+  chrome,
+  root,
+  run,
+  serve,
+  unitOnly,
+  withServer,
+} from "./browser.ts";
+
+/** Loads a shell on loopback and records any guest network request. */
+async function open(
+  runPage: (page: Page, origin: string) => Promise<void>,
+  wasm?: Uint8Array<ArrayBuffer>,
+) {
+  const bundle = await run(Deno.execPath(), [
+    "bundle",
+    "--platform",
+    "browser",
+    "runtime/client/integration/review-page.ts",
+  ]);
+  const requests: string[] = [];
+  await serve((request) => {
+    const path = new URL(request.url).pathname;
+    requests.push(path);
+    if (path === "/guest.wasm" && wasm) {
+      return new Response(wasm, {
+        headers: { "content-type": "application/wasm" },
+      });
+    }
+    if (path === "/review.js") {
+      return new Response(bundle, {
+        headers: { "content-type": "text/javascript" },
+      });
+    }
+    return new Response(
+      '<!doctype html><link rel="icon" href="data:,"><main></main><script type=module src=/review.js></script>',
+      { headers: { "content-type": "text/html" } },
+    );
+  }, (origin) =>
+    chrome(async (page) => {
+      await page.goto(origin);
+      await page.locator("body[data-ready]").waitFor({ state: "attached" });
+      await runPage(page, origin);
+    }));
+  expect(requests).toEqual(
+    wasm ? ["/", "/review.js", "/guest.wasm"] : ["/", "/review.js"],
+  );
+}
+
+describe("shell boundaries", { ignore: unitOnly }, () => {
+  it("T-CLIENT-24 confirms a live template action by Enter and click", async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      await Deno.mkdir(join(dir, "public"));
+      const { fixture } = await buildFixture(
+        dir,
+        fromFileUrl(new URL("./review.rs", import.meta.url)),
+      );
+      const wasm = join(dir, "review.wasm");
+      await run(
+        "bash",
+        ["wasm/build-browser.sh", wasm],
+        new URL("runtime/core/", root),
+      );
+      const bundle = await run(Deno.execPath(), [
+        "bundle",
+        "--platform",
+        "browser",
+        "runtime/client/integration/live-review.ts",
+      ]);
+      await withServer(
+        fixture,
+        [dir],
+        async (addr) =>
+          await chrome(async (page) => {
+            const signed: ReturnType<typeof decodeSigned>[] = [];
+            page.on("websocket", (socket) =>
+              socket.on("framesent", ({ payload }) => {
+                if (typeof payload !== "string" && payload[5] === 41) {
+                  signed.push(decodeSigned(new Uint8Array(payload)));
+                }
+              }));
+            const origin = "http://" + addr;
+            page.on("console", (m) => {
+              if (m.type() === "error") {
+                console.error(m.text());
+              }
+            });
+            await page.route(
+              origin + "/review.js",
+              (route) =>
+                route.fulfill({ contentType: "text/javascript", body: bundle }),
+            );
+            await page.route(
+              origin + "/review.wasm",
+              (route) =>
+                route.fulfill({ contentType: "application/wasm", path: wasm }),
+            );
+            await page.route(
+              origin + "/room.json",
+              (route) =>
+                route.fulfill({
+                  contentType: "application/json",
+                  path: join(dir, "room.json"),
+                }),
+            );
+            // Establish the directory's loopback origin before loading the test bundle.
+            await page.goto(origin + "/.well-known/cf-server");
+            await page.setContent(
+              '<!doctype html><main></main><script type="module" src="/review.js"></script>',
+            );
+            const input = page.locator("cf-submit-input input");
+            const main = page.locator("main");
+            for (const [index, note] of ["Plant roses", "Sow peas"].entries()) {
+              await input.fill(note, { timeout: 10000 });
+              expect(await main.getAttribute("data-request")).toBeNull();
+              expect(await main.getAttribute("data-events")).toBe(
+                index === 0 ? null : "1",
+              );
+              if (index === 0) {
+                await input.press("Enter");
+              } else await page.locator("cf-submit-input button").click();
+              const dialog = page.locator("dialog");
+              expect(await dialog.innerText({ timeout: 5000 })).toContain(
+                "Garden room",
+              );
+              expect(await dialog.innerText()).toContain(note);
+              await dialog.getByText("Confirm").click();
+              await page.locator("main p", { hasText: note }).waitFor({
+                timeout: 5000,
+              });
+              expect(await main.getAttribute("data-events")).toBe(
+                String(index + 1),
+              );
+              expect(await main.getAttribute("data-outcome")).toBe("committed");
+              expect(signed).toHaveLength(index + 1);
+              expect(signed[index]).toMatchObject({
+                kind: "event",
+                authority: { kind: "review" },
+                eventSeq: BigInt(index + 1),
+              });
+              expect(await main.getAttribute("data-request")).toBeNull();
+            }
+            expect((await page.locator("main p").allTextContents()).sort())
+              .toEqual([
+                "Plant roses",
+                "Sow peas",
+              ]);
+          }),
+      );
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+  for (const trigger of ["blur", "expiry", "composition"]) {
+    it(
+      "discards a debounced change after an equal reset on " + trigger,
+      () =>
+        open(async (page) => {
+          const now = new Date("2026-01-01T00:00:00Z");
+          await page.clock.install({ time: now });
+          await page.clock.pauseAt(new Date(now.getTime() + 10000));
+          const editor = page.locator("cf-input input");
+          const composing = trigger === "composition";
+          const result = await editor.evaluate((input, composing) => {
+            if (!(input instanceof HTMLInputElement)) {
+              throw new Error("Missing editor");
+            }
+            input.focus();
+            const options = { bubbles: true, composed: true };
+            if (composing) {
+              input.dispatchEvent(
+                new CompositionEvent("compositionstart", options),
+              );
+            }
+            input.value = "unfinished";
+            input.dispatchEvent(
+              new InputEvent("input", { ...options, isComposing: composing }),
+            );
+            document.reviewApi.reset();
+            const after = input.value;
+            if (composing) {
+              input.dispatchEvent(
+                new CompositionEvent("compositionend", options),
+              );
+            }
+            return [after, input.value];
+          }, composing);
+          expect(result).toEqual([composing ? "unfinished" : "", ""]);
+          if (trigger === "blur") await editor.blur();
+          await page.clock.runFor(301);
+          expect(await page.evaluate(() => document.reviewApi.edits)).toEqual(
+            [],
+          );
+          await editor.fill("fresh");
+          await page.clock.runFor(299);
+          expect(await page.evaluate(() => document.reviewApi.edits)).toEqual(
+            [],
+          );
+          await page.clock.runFor(1);
+          expect(await page.evaluate(() => document.reviewApi.edits)).toEqual([
+            "fresh",
+          ]);
+        }),
+    );
+  }
+
+  it("delivers an opaque row handle once through the board controls", () =>
+    open(async (page) => {
+      await page.evaluate(() => {
+        const source = document.createElement("cf-drag-source");
+        Object.assign(source, {
+          cell: "item-7",
+          type: "board-card",
+          textContent: "Move",
+        });
+        const target = document.createElement("cf-drop-zone");
+        Object.assign(target, { accept: "board-card", textContent: "Here" });
+        for (const element of [source, target]) {
+          element.style.cssText = "display:block;width:120px;height:60px";
+        }
+        target.addEventListener("cf-drop", (event) => {
+          target.dataset.dropped = (target.dataset.dropped ?? "") +
+            (event as CustomEvent).detail.sourceCell;
+        });
+        document.querySelector("main")!.append(source, target);
+      });
+      await page.locator("cf-drag-source .drag-body").dragTo(
+        page.locator("cf-drop-zone"),
+      );
+      await page.locator('cf-drop-zone[data-dropped="item-7"]').waitFor();
+    }));
+
+  it("refuses invalid guest labels without changing the next event", async () =>
+    open(async (page) => {
+      const result = await page.evaluate(async () => {
+        const received: GuestEvent[] = [];
+        const refusals: string[] = [];
+        const done = Promise.withResolvers<void>();
+        const event = {
+          send(event: GuestEvent) {
+            received.push(event);
+          },
+        };
+        const first = "a".repeat(20_000);
+        const second = "b".repeat(13_000);
+        const guest = await document.reviewApi.openGuest(
+          `<script>
+            const values = [];
+            onmessage = ({data}) => {
+              values.push(data);
+              if (data !== "go") return;
+              for (const verb of ["oversized", "malformed", "valid", "done"]) {
+                parent.postMessage({verb, value: values}, "*");
+              }
+            };
+          </script>`,
+          new Map([
+            ["oversized", { requires: [first, second], event }],
+            ["malformed", { requires: ["\uD800"], event }],
+            ["valid", { requires: [first], event }],
+          ]),
+          (reason) => {
+            if (reason === "channel") done.resolve();
+            else refusals.push(reason);
+          },
+        );
+        try {
+          guest.deliver("first", [first]);
+          guest.deliver("overflow", ["team", second]);
+          guest.deliver("malformed", [["alice", "\uDC00"]]);
+          guest.deliver("go", [first]);
+          await done.promise;
+          return { received, refusals };
+        } finally {
+          guest.dispose();
+        }
+      });
+      expect(result.refusals).toEqual(["label", "label", "label", "label"]);
+      expect(result.received).toEqual([{
+        integrity: "guest",
+        value: ["first", "go"],
+        label: ["a".repeat(20_000)],
+      }]);
+    }, await browserWasm()));
+
+  it("T-CLIENT-16 blocks guest fetch, preserves taint and caps the whole frame", async () =>
+    open(async (page, origin) => {
+      const source = `<script>
+      onmessage = async e => {
+        if(e.data !== "go") return;
+        const blocked = new Promise(resolve => onsecuritypolicyviolation = e => resolve(e.effectiveDirective));
+        const result = await fetch("${origin}/blocked").then(()=> "fetched",()=>blocked);
+        parent.postMessage({verb:"private", value:result},"*");
+        parent.postMessage({verb:"public",value:"confidential"},"*");
+        for(let i=0;i<10;i++)parent.postMessage({verb:"private",value:i},"*");
+      };
+    </script>`;
+      const { events, refusals } = await page.evaluate(
+        (html) => document.reviewApi.guest(html),
+        source,
+      );
+      expect(events.map((e) => e.value)).toEqual(["connect-src", 0, 1]);
+      expect(
+        events.every((e) =>
+          e.integrity === "guest" && e.label.includes("alice")
+        ),
+      ).toBe(true);
+      expect(refusals).toEqual(["label", ...Array(8).fill("rate")]);
+    }, await browserWasm()));
+
+  it("T-CLIENT-12 checks real shell signatures and commits the nonce with the handler", async () => {
+    const cwd = new URL("runtime/core/", root);
+    const bin = Deno.env.get("CF_TEST_BIN_DIR");
+    if (!bin) {
+      await run("cargo", [
+        "build",
+        "--locked",
+        "--manifest-path",
+        "../client/integration/native/Cargo.toml",
+        "--target-dir",
+        "target",
+      ], cwd);
+    }
+    const dir = await Deno.makeTempDir();
+    try {
+      await open(async (page) => {
+        const principal_key = await page.evaluate(() =>
+          document.reviewApi.signingKey
+        );
+        const book = new ReviewBook({
+          session: "alice",
+          principal_key,
+          claim_class: 0,
+        });
+        const review = book.issue({
+          plan_hash: "plan",
+          template_hash: "template",
+          action_node: "Approve",
+          instance: "poll",
+          owning_row: "first",
+          positions: { space: 4 },
+          disclosed_bindings: { amount: "10" },
+          inputs: ["note"],
+        }, 60000);
+        const { inputs } = review;
+        const record = book.lookup(review.nonce)!;
+        const verify = async (
+          gesture?: SignedGesture,
+          scenario = "",
+          row = "first",
+          snapshot = record,
+        ) => {
+          const raw = await run(
+            bin ? join(bin, "row-review") : "target/debug/row-review",
+            [dir + "/claims"],
+            cwd,
+            {
+              server: { record: snapshot, scenario, now: Date.now() },
+              // The native transaction fixture reads a JSON object from stdin.
+              event: {
+                gesture: gesture && {
+                  payload: gesture.payload,
+                  signature: Array.from(gesture.signature),
+                },
+                row,
+                arguments: { total: "999" },
+              },
+            },
+          );
+          return JSON.parse(raw);
+        };
+        const sign = async (value: Review) => {
+          const response = page.evaluate(
+            (data) => document.reviewApi.confirm(data),
+            value,
+          );
+          const dialog = page.locator("body > dialog");
+          await dialog.getByRole("textbox").fill(inputs[0]);
+          await dialog.getByText("Confirm").click();
+          return await response;
+        };
+        const payload = JSON.stringify(review);
+        const forged = {
+          payload,
+          signature: new SigningKey().sign(
+            new TextEncoder().encode("cf-gesture\n" + payload),
+          ),
+        };
+        expect(await verify()).toBe("Missing");
+        expect(await verify(forged)).toBe("Signature");
+        const canceled = page.evaluate(
+          (data) =>
+            document.reviewApi.confirm(data).then(
+              () => "signed",
+              () => "aborted",
+            ),
+          review,
+        );
+        await page.locator("dialog button").first().evaluate((button) => {
+          (button as HTMLElement).click();
+          button.parentElement!.append(document.createElement("cf-iframe"));
+        });
+        expect(await canceled).toBe("aborted");
+        const signed = await sign(review);
+        expect(signed.signature).toHaveLength(5261);
+        for (const length of [64, 5325]) {
+          expect(await verify({ ...signed, signature: new Uint8Array(length) }))
+            .toBe("Signature");
+        }
+        expect(await verify({ ...signed, payload: signed.payload + " " })).toBe(
+          "Signature",
+        );
+        expect(await verify(signed, "", "first", { ...record, session: "bob" }))
+          .toBe("Session");
+        expect(
+          await verify(signed, "", "first", {
+            ...record,
+            expires_at: record.issued_at - 1,
+          }),
+        ).toBe("Time");
+        expect(
+          await verify(
+            await sign({ ...review, disclosed_bindings: { amount: "15" } }),
+          ),
+        ).toBe("Digest");
+        expect(await verify(signed, "", "second")).toBe("Target");
+        expect(await verify(await sign({ ...review, owning_row: "second" })))
+          .toBe("Target");
+        const future = { space: 6 };
+        expect(
+          await verify(
+            await sign({ ...review, positions: future }),
+            "",
+            "first",
+            { ...record, positions: future },
+          ),
+        ).toBe("Position");
+        expect(await verify(await sign({ ...review, inputs: ["total"] }))).toBe(
+          "Binding",
+        );
+        expect(await verify(signed, "presence")).toBe("Presence");
+        expect(await verify(signed, "unendorsed")).toBe("Endorsement");
+        expect(await verify(signed, "revoked")).toBe("Authorization");
+        expect(await verify(signed, "stale")).toEqual({
+          Stale: { amount: "12" },
+        });
+        expect(await verify(signed, "rollback")).toBe("Commit");
+        expect((await verify(signed, "sibling")).arguments).toEqual({
+          total: "10",
+          memo: "note",
+        });
+        expect(await verify(signed)).toBe("Replay");
+      });
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+});

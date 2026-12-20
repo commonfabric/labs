@@ -1,0 +1,245 @@
+[
+  {
+    "name": "public value to public",
+    "source": [],
+    "destination": [],
+    "writerFits": true,
+    "runnerFits": true
+  },
+  {
+    "name": "public value to one reader",
+    "source": [],
+    "destination": [
+      [
+        {
+          "user": "did:key:alice"
+        }
+      ]
+    ],
+    "writerFits": true,
+    "runnerFits": true
+  },
+  {
+    "name": "confidential branch to public",
+    "source": [
+      [
+        {
+          "user": "did:key:alice"
+        }
+      ]
+    ],
+    "destination": [],
+    "writerFits": false,
+    "runnerFits": false
+  },
+  {
+    "name": "same subject stays within ceiling",
+    "source": [
+      [
+        {
+          "user": "did:key:alice"
+        }
+      ]
+    ],
+    "destination": [
+      [
+        {
+          "user": "did:key:alice"
+        }
+      ]
+    ],
+    "writerFits": true,
+    "runnerFits": true
+  },
+  {
+    "name": "different subject is refused",
+    "source": [
+      [
+        {
+          "user": "did:key:alice"
+        }
+      ]
+    ],
+    "destination": [
+      [
+        {
+          "user": "did:key:bob"
+        }
+      ]
+    ],
+    "writerFits": false,
+    "runnerFits": false
+  },
+  {
+    "name": "reader from an OR clause can receive it",
+    "source": [
+      [
+        {
+          "user": "did:key:alice"
+        },
+        {
+          "user": "did:key:bob"
+        }
+      ]
+    ],
+    "destination": [
+      [
+        {
+          "user": "did:key:bob"
+        }
+      ]
+    ],
+    "writerFits": true,
+    "runnerFits": true
+  },
+  {
+    "name": "wider destination enumeration is refused",
+    "source": [
+      [
+        {
+          "user": "did:key:alice"
+        }
+      ]
+    ],
+    "destination": [
+      [
+        {
+          "user": "did:key:alice"
+        },
+        {
+          "user": "did:key:bob"
+        }
+      ]
+    ],
+    "writerFits": false,
+    "runnerFits": false
+  },
+  {
+    "name": "each enumerated reader must satisfy both clauses",
+    "source": [
+      [
+        {
+          "user": "did:key:alice"
+        }
+      ],
+      [
+        {
+          "user": "did:key:bob"
+        }
+      ]
+    ],
+    "destination": [
+      [
+        {
+          "user": "did:key:alice"
+        },
+        {
+          "user": "did:key:bob"
+        }
+      ]
+    ],
+    "writerFits": false,
+    "runnerFits": false
+  },
+  {
+    "name": "matching destination conjunction",
+    "source": [
+      [
+        {
+          "user": "did:key:alice"
+        }
+      ],
+      [
+        {
+          "user": "did:key:bob"
+        }
+      ]
+    ],
+    "destination": [
+      [
+        {
+          "user": "did:key:alice"
+        }
+      ],
+      [
+        {
+          "user": "did:key:bob"
+        }
+      ]
+    ],
+    "writerFits": true,
+    "runnerFits": true
+  },
+  {
+    "name": "display purpose does not supply reader authority",
+    "source": [
+      [
+        {
+          "user": "did:key:alice"
+        }
+      ]
+    ],
+    "destination": [
+      [
+        {
+          "displayable_to_user": "did:key:alice"
+        }
+      ]
+    ],
+    "writerFits": false,
+    "runnerFits": false
+  },
+  {
+    "name": "expires earlier entails later",
+    "source": [
+      [
+        {
+          "expires": 30
+        }
+      ]
+    ],
+    "destination": [
+      [
+        {
+          "expires": 20
+        }
+      ]
+    ],
+    "writerFits": true,
+    "runnerFits": true
+  },
+  {
+    "name": "expires later refuses earlier requirement",
+    "source": [
+      [
+        {
+          "expires": 20
+        }
+      ]
+    ],
+    "destination": [
+      [
+        {
+          "expires": 30
+        }
+      ]
+    ],
+    "writerFits": false,
+    "runnerFits": false
+  },
+  {
+    "name": "empty destination clause is fail-closed in runner",
+    "source": [
+      [
+        {
+          "user": "did:key:alice"
+        }
+      ]
+    ],
+    "destination": [
+      []
+    ],
+    "writerFits": true,
+    "runnerFits": false
+  }
+]

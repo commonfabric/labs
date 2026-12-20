@@ -1,0 +1,9 @@
+//! Run the signed stock fixture on the engine side of the process boundary.
+//! The paired worker targets build cf-harness and exercise it over the wire.
+#![cfg(not(target_arch = "wasm32"))]
+#![forbid(unsafe_code)]
+
+#[path = "../../harness/cf-harness/tests/worker/stock.rs"]
+mod stock;
+#[path = "../../harness/cf-harness/tests/support/mod.rs"]
+mod support;

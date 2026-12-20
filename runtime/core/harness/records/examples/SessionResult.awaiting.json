@@ -1,0 +1,62 @@
+{
+  "session": {
+    "session": "ses_7f3a",
+    "status": "open",
+    "opened": 1797238800000,
+    "profile": "assistant",
+    "ceiling": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          }
+        ]
+      ],
+      "integrity": []
+    },
+    "mode": "enforce-explicit",
+    "reduced_assurance": [
+      {
+        "reason": "unvouched-provider",
+        "provider": "bakery"
+      }
+    ],
+    "caller": {
+      "ticket": 4412,
+      "shop": "north"
+    },
+    "run": {
+      "turn": "turn_1",
+      "run": "run_1",
+      "status": {
+        "status": "awaiting",
+        "awaited": [
+          {
+            "call": "run_1:resp_2:0",
+            "on": "person"
+          }
+        ]
+      },
+      "parts": [
+        {
+          "role": "direct-command",
+          "text": "Order two sourdough loaves for Friday."
+        }
+      ],
+      "calls": [
+        {
+          "call": "run_1:resp_2:0",
+          "tool": "confirm_order",
+          "input": {
+            "text": "{\"order\":\"h_p2m4\",\"note\":\"Two loaves, Friday.\"}",
+            "bytes": 47,
+            "bound": 2048
+          },
+          "started": 1797238815400,
+          "pending": "person"
+        }
+      ]
+    },
+    "next_position": 21
+  }
+}

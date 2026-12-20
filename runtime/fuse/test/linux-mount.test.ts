@@ -82,7 +82,8 @@ describe("linux-mount", { ignore: !hasFuse() }, () => {
         fromFileUrl(new URL("./linux-mount-daemon.ts", import.meta.url)),
         `${dir}/mnt`,
         "--api-url=http://localhost",
-        "--cfc-mode=disabled",
+        "--identity=test",
+        "--row-deployment=test",
         `--supervisor-status=${dir}/status.json`,
       ],
       stdout: "piped",
@@ -151,24 +152,14 @@ describe("linux-mount", { ignore: !hasFuse() }, () => {
       );
   });
 
-  it("creates a file, and writes what it is given to the cell", async () => {
-    await Deno.writeTextFile(`${items}/third`, "three");
-
-    expect(await reported(({ value }) => value === "three")).toEqual({
-      jsonPath: ["items", "third"],
-      value: "three",
-    });
-    expect(await Deno.readTextFile(`${items}/third`)).toBe("three");
-    expect(await names(items)).toEqual(["first", "second", "third"]);
-  });
-
-  it("renames, removes, and makes entries", async () => {
-    await Deno.rename(`${items}/first`, `${items}/renamed`);
-    await Deno.remove(`${items}/second`);
-    await Deno.mkdir(`${items}/made`);
-
-    expect(await names(items)).toEqual(["made", "renamed"]);
-    expect(await Deno.readTextFile(`${items}/renamed`)).toBe("one");
+  it("refuses changes to the exported namespace", async () => {
+    await expect(Deno.writeTextFile(`${items}/third`, "three")).rejects
+      .toThrow();
+    await expect(Deno.rename(`${items}/first`, `${items}/renamed`)).rejects
+      .toThrow();
+    await expect(Deno.remove(`${items}/second`)).rejects.toThrow();
+    await expect(Deno.mkdir(`${items}/made`)).rejects.toThrow();
+    expect(await names(items)).toEqual(["first", "second"]);
   });
 
   it("leaves an empty directory once unmounted", async () => {

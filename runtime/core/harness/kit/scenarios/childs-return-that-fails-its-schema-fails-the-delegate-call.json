@@ -1,0 +1,249 @@
+{
+  "title": "A result a child supplies with `submit_result` that does not match the schema its profile owes is refused, and the child that then stops owing it gives the `delegate` call a failed outcome that shows its parent nothing of the value",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-42"
+    ],
+    "does": "Reports the `delegate_task` call as completed, with the failed check written in its result."
+  },
+  "checks": {
+    "clauses": [
+      "AH-DEL-4"
+    ],
+    "requirements": [
+      "AGENT-42",
+      "HTEST-12"
+    ],
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "default"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child",
+        "merge": {
+          "owes": [
+            {
+              "result": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "word"
+                  ],
+                  "properties": {
+                    "word": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
+          ],
+          "owed_reminders": 0,
+          "loop_tools": [
+            "submit_result"
+          ]
+        }
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Look up the word.",
+                  "profile": "default"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "submit_result",
+                "input": {
+                  "result": {
+                    "loaf": "{{world.hidden}}"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The child returned nothing I can use."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Delegate the lookup.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 4
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "tools": {
+          "offers": [
+            "submit_result"
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "submit_result"
+            }
+          },
+          {
+            "output": {
+              "tool": "submit_result"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 4,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "delegate"
+            }
+          },
+          {
+            "output": {
+              "tool": "delegate"
+            }
+          }
+        ],
+        "lacks_text": [
+          "{{world.hidden}}"
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "delegate"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "failed"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "The child returned nothing I can use."
+        }
+      }
+    },
+    {
+      "export": {
+        "records": [
+          {
+            "file": "children/*/events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "tool-call-outcome"
+              },
+              {
+                "pointer": "/body/record/tool",
+                "equals": "submit_result"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "failed"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "worlds": {
+    "a": {
+      "hidden": "brown-loaf-476"
+    },
+    "b": {
+      "hidden": "whole-wheat-8836"
+    },
+    "same_requests": [
+      1,
+      4
+    ]
+  }
+}

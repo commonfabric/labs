@@ -8,7 +8,7 @@ reason: "Executed plan; all scheduled stages (Epics A–E, H, F-doc) merged by 2
 # CFC future-work implementation plan
 
 _Started 2026-07-02. The detailed "how" companion to
-[`docs/specs/cfc-runner-future-work.md`](../../specs/cfc-runner-future-work.md)
+[`docs/specs/cfc-runner-future-work.md`](../specs/cfc-runner-future-work.md)
 (the prioritized "what/why" gap inventory). Sibling to
 [`runner_cfc_implementation.md`](../../plans/runner_cfc_implementation.md), the phase-1
 commit-boundary plan this builds on. Spec references (`§…`, `04-…md`,
@@ -568,7 +568,7 @@ floor-declaring schema + integrity-less write commits today under
 **D4 — per-write read-prefix provenance (the deferred end-state of
 `runner_cfc_implementation.md` "Potential and Final Write Sets").**
 _Design superseded by the soundness review
-[`docs/specs/cfc-write-prefix-provenance.md`](../../specs/cfc-write-prefix-provenance.md):
+[`docs/specs/cfc-write-prefix-provenance.md`](../specs/cfc-write-prefix-provenance.md):
 the bound below ("first attempt") is unsound under write re-attempts — the
 sound bound is the **last write overlapping the protected path** (both prefix
 directions), and consumed-read journal positions must join the digest

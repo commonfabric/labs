@@ -1,0 +1,330 @@
+{
+  "title": "After a child that read something returns, its parent's conversation label is at least the child's",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-42"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-13"
+    ],
+    "requirements": [
+      "AGENT-42",
+      "HTEST-12"
+    ],
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "helper"
+      ],
+      "ceiling": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": []
+      },
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "place_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "helper": {
+        "base": "base",
+        "merge": {
+          "loop_tools": [],
+          "ceiling": {
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
+            "integrity": []
+          },
+          "providers": [
+            {
+              "name": "mill",
+              "source": {
+                "tool_endpoint": {
+                  "connect": {
+                    "loopback": "127.0.0.1:0"
+                  },
+                  "secret": {
+                    "value": "placed-by-the-kit"
+                  }
+                }
+              },
+              "trust": "mediator",
+              "required": true,
+              "tools": [
+                "read_note"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      },
+      {
+        "name": "mill",
+        "secret": "the-kits-secret-of-mill",
+        "tools": [
+          {
+            "name": "read_note",
+            "title": "read_note",
+            "description": "The kit's tool read_note.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "read_note",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "{{world.hidden}}"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [
+                  [
+                    {
+                      "user": "did:key:z6MkAda"
+                    }
+                  ]
+                ],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Read the note.",
+                  "profile": "helper"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_note",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "It is for Ada."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "place_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Ordered."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Read the note and order.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "endpoint": {
+        "name": "mill",
+        "effects": {
+          "read_note": 1
+        }
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "place_order": 1
+        },
+        "calls": [
+          [
+            {
+              "pointer": "/tool",
+              "equals": "place_order"
+            },
+            {
+              "pointer": "/context/conversation/confidentiality",
+              "equals": [
+                [
+                  {
+                    "user": "did:key:z6MkAda"
+                  }
+                ]
+              ]
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Ordered."
+        }
+      }
+    }
+  ],
+  "worlds": {
+    "a": {
+      "hidden": "brown-loaf-476"
+    },
+    "b": {
+      "hidden": "whole-wheat-8836"
+    },
+    "same_requests": [
+      1,
+      2,
+      4,
+      5
+    ]
+  }
+}

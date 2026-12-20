@@ -1,0 +1,490 @@
+//! Portable CFC labels and the pinned pure decisions supported by this core.
+
+#![forbid(unsafe_code)]
+
+#[cfg(any(feature = "serde", test, not(target_arch = "wasm32")))]
+use serde::{Deserialize, Serialize};
+
+pub mod clearance;
+pub mod decisions;
+pub mod dictionary;
+mod exchange;
+pub use exchange::*;
+mod factored;
+pub mod flows;
+#[cfg(any(target_arch = "wasm32", test))]
+pub mod index;
+#[cfg(not(target_arch = "wasm32"))]
+mod ingest;
+mod integrity;
+pub mod links;
+#[cfg(any(target_arch = "wasm32", test))]
+mod order;
+#[cfg(not(target_arch = "wasm32"))]
+mod prompt_slot;
+pub mod ref_writes;
+use ref_writes::Writer;
+pub mod succession;
+pub mod text;
+pub mod trusted;
+
+pub use clearance::Clearance;
+pub use decisions::{
+    atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
+    join_labels, make_principal,
+};
+pub use dictionary::{KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, TimedLabel};
+pub use factored::{ExchangeUnit, FactoredLabel};
+pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
+// RULING-PENDING(LABEL-102)
+#[cfg(not(target_arch = "wasm32"))]
+pub use ingest::{IngestOrigin, IngestStamp, external_ingest_label, valid_fetch_url};
+pub use integrity::{
+    DerivedIntegrity, IntegrityCheck, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
+    PinnedSourcePattern, integrity_satisfies_floor,
+};
+// RULING-PENDING(LABEL-101)
+#[cfg(not(target_arch = "wasm32"))]
+pub use prompt_slot::{
+    PromptSlotBound, PromptSlotInfluence, PromptSlotRole, verify_prompt_slot_bound,
+};
+
+/// Canonicalizes a set of label components under its derived order.
+fn sort_unique<T: Ord>(values: &mut Vec<T>) {
+    #[cfg(target_arch = "wasm32")]
+    order::sort(values);
+    #[cfg(not(target_arch = "wasm32"))]
+    values.sort_unstable();
+    values.dedup();
+}
+
+/// Confidentiality atoms, principal facts and opaque client commitments.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(rename_all = "snake_case")
+)]
+pub enum Atom {
+    User(String),
+    Service(String),
+    DisplayableToUser(String),
+    Expires(u64),
+    Ttl(u64),
+    ModulePolicy(Box<PolicyRef>),
+    SpaceReader {
+        space: [u8; 32],
+        principal: String,
+    },
+    CustodySeal,
+    Runtime {
+        environment: RuntimeEnvironment,
+    },
+    /// Opaque commitment supplied by the releasing host (CLIENT-89).
+    Redacted {
+        digest: [u8; 32],
+    },
+}
+
+/// Standard runtime principal environments from §4.1.2.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
+)]
+pub enum RuntimeEnvironment {
+    Local {
+        device_id: String,
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
+        platform: Option<String>,
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
+        app_id: Option<String>,
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
+        attestation: Option<String>,
+    },
+    Confidential {
+        tee: String,
+        provider: String,
+        image_hash: String,
+        attestation: String,
+    },
+    Server {
+        operator: String,
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
+        image_hash: Option<String>,
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
+        attestation: Option<String>,
+    },
+}
+
+/// A disjunction of alternatives.
+pub type Clause = Vec<Atom>;
+
+/// A conjunction of clauses.
+pub type Confidentiality = Vec<Clause>;
+
+/// Integrity witnesses supported by the current kernel.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(rename_all = "snake_case", deny_unknown_fields)
+)]
+pub enum IntegrityAtom {
+    TransformedBy(TransformedBy),
+    PolicyCertified {
+        policy_id: String,
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
+        enforcer: Option<Atom>,
+    },
+    AuthoredBy {
+        sender: String,
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
+        message_id: Option<String>,
+    },
+    ExternalIngest(ExternalIngest),
+    /// Environment provenance from a measured runtime image.
+    RuntimeImage {
+        image_hash: String,
+    },
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
+    RepresentsPrincipal {
+        subject: String,
+    },
+    /// RULING-PENDING(LABEL-101) Provenance for one prompt invocation.
+    #[cfg(not(target_arch = "wasm32"))]
+    PromptSlotInfluence(Box<PromptSlotInfluence>),
+}
+
+/// Trusted admission evidence for the exact bytes named by `value_digest`.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(untagged, deny_unknown_fields)
+)]
+pub enum ExternalIngest {
+    Channel {
+        channel: String,
+        audience: String,
+        received_at: String,
+        value_digest: String,
+    },
+    Fetch {
+        kind: IngestKind,
+        pinned_source: PinnedSource,
+        received_at: String,
+        value_digest: String,
+    },
+    // RULING-PENDING(LABEL-102) Neither form asserts an immutable revision.
+    UrlFetch {
+        url: String,
+        final_url: String,
+        received_at: String,
+        value_digest: String,
+    },
+    Tool {
+        skill: String,
+        endpoint: String,
+        audience: String,
+        received_at: String,
+        value_digest: String,
+    },
+}
+
+/// The discriminator on a pinned fetch receipt.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(rename_all = "snake_case")
+)]
+pub enum IngestKind {
+    Fetch,
+}
+
+/// The exact source revision observed by a fetch boundary.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(deny_unknown_fields)
+)]
+pub struct PinnedSource {
+    pub url: String,
+    pub commit_sha: String,
+}
+
+/// A confidentiality conjunction and a set of integrity witnesses.
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(deny_unknown_fields)
+)]
+pub struct Label {
+    pub confidentiality: Confidentiality,
+    pub integrity: Vec<IntegrityAtom>,
+}
+
+/// Exact facts the caller has authenticated for one access check.
+pub struct Principal<'a> {
+    now: u64,
+    facts: &'a [Atom],
+}
+
+/// Checks whether `label`'s confidentiality is within `ceiling`, meaning
+/// every reader permitted by `ceiling` is also permitted by `label`.
+pub fn within_ceiling(label: &Label, ceiling: &Label) -> bool {
+    is_more_restrictive_cnf(&label.confidentiality, &ceiling.confidentiality)
+}
+
+#[cfg(test)]
+mod vectors;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decisions::verify_required_integrity_coherent;
+
+    fn disclosure(actor: &str) -> Atom {
+        Atom::User(actor.into())
+    }
+
+    #[test]
+    fn disjunctive_expiry_is_invalid_even_for_a_named_reader() {
+        let label = Label {
+            confidentiality: vec![vec![disclosure("ada"), Atom::Expires(10)]],
+            integrity: vec![],
+        };
+        for time in [9, 10, 11] {
+            assert!(!can_access(
+                &make_principal(time, &[disclosure("ada")]),
+                &label
+            ));
+        }
+    }
+
+    #[test]
+    fn requires_an_alternative_from_every_clause_including_expiry() {
+        let a = disclosure("ada");
+        let b = disclosure("bea");
+        let label = Label {
+            confidentiality: vec![vec![a.clone(), b.clone()], vec![Atom::Expires(30)]],
+            integrity: vec![],
+        };
+        assert!(can_access(&make_principal(30, &[a]), &label));
+        assert!(can_access(
+            &make_principal(29, std::slice::from_ref(&b)),
+            &label
+        ));
+        assert!(!can_access(&make_principal(31, &[b]), &label));
+        assert!(!can_access(&make_principal(1, &[]), &label));
+        assert!(!can_access(
+            &make_principal(1, &[Atom::Ttl(90)]),
+            &Label {
+                confidentiality: vec![vec![Atom::Ttl(90)]],
+                integrity: vec![]
+            }
+        ));
+        assert!(!can_access(
+            &make_principal(1, &[]),
+            &Label {
+                confidentiality: vec![vec![]],
+                integrity: vec![]
+            }
+        ));
+    }
+
+    #[test]
+    fn joins_confidential_alternatives_and_only_shared_hereditary_evidence() {
+        let shared = IntegrityAtom::PolicyCertified {
+            policy_id: "safety".into(),
+            enforcer: None,
+        };
+        let direct = IntegrityAtom::AuthoredBy {
+            sender: "ada".into(),
+            message_id: None,
+        };
+        let a = Label {
+            confidentiality: vec![vec![disclosure("ada"), disclosure("bea")]],
+            integrity: vec![shared.clone(), direct.clone()],
+        };
+        let b = Label {
+            confidentiality: vec![vec![disclosure("bea")]],
+            integrity: vec![shared.clone(), direct],
+        };
+        let joined = join_labels(&a, &b);
+        assert_eq!(
+            joined.confidentiality,
+            [a.confidentiality.clone(), b.confidentiality.clone()].concat()
+        );
+        assert_eq!(joined.integrity, vec![shared]);
+        assert!(!can_access(
+            &make_principal(0, &[disclosure("ada")]),
+            &joined
+        ));
+        assert!(can_access(
+            &make_principal(0, &[disclosure("bea")]),
+            &joined
+        ));
+    }
+
+    #[test]
+    fn tighter_clauses_and_expiry_flow_in_only_one_direction() {
+        let alternatives = vec![
+            vec![disclosure("ada"), disclosure("bea")],
+            vec![Atom::Expires(30)],
+        ];
+        let restricted = vec![vec![disclosure("bea")], vec![Atom::Expires(20)]];
+        assert!(is_more_restrictive_cnf(&alternatives, &restricted));
+        assert!(!is_more_restrictive_cnf(&restricted, &alternatives));
+        assert!(is_more_restrictive_cnf(&[], &restricted));
+        assert!(!is_more_restrictive_cnf(&restricted, &[]));
+        assert!(!is_more_restrictive_cnf(
+            &restricted,
+            &[vec![disclosure("ada")]]
+        ));
+
+        let public = Label::default();
+        let broad = Label {
+            confidentiality: alternatives,
+            integrity: vec![],
+        };
+        let tight = Label {
+            confidentiality: restricted,
+            integrity: vec![],
+        };
+        assert!(within_ceiling(&public, &tight));
+        assert!(within_ceiling(&broad, &tight));
+        assert!(!within_ceiling(&tight, &broad));
+        assert!(!within_ceiling(&tight, &public));
+    }
+
+    fn check<'a>(bindings: &'a [(&'a str, &'a str)]) -> IntegrityCheck<'a, &'a str> {
+        IntegrityCheck {
+            bindings,
+            env: IntegrityMatchEnv::default(),
+        }
+    }
+
+    #[test]
+    fn coherence_requires_a_digest_bound_witness_for_a_derived_claim() {
+        let witness = IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+            channel: "channel".into(),
+            audience: "reader".into(),
+            received_at: "now".into(),
+            value_digest: "expected".into(),
+        });
+        let derivations = [IntegrityDerivation {
+            witness: witness.clone(),
+            conclusion: DerivedIntegrity::Concept("trusted".into()),
+        }];
+        let required = [IntegrityPattern::Concept {
+            uri: "trusted".into(),
+        }];
+        let value = [witness];
+        for digest in [None, Some("wrong"), Some("expected")] {
+            let mut context = check(&[]);
+            context.env = IntegrityMatchEnv {
+                derivations: &derivations,
+                value_digest: digest,
+            };
+            assert_eq!(
+                verify_required_integrity_coherent(&required, &[&value, &value], &context),
+                digest == Some("expected")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_conflicting_bindings_before_checking_consumed_labels() {
+        let agreeing = [("owner", "alice"), ("owner", "alice")];
+        let conflicting = [("owner", "alice"), ("owner", "bob")];
+        assert!(verify_required_integrity_coherent(
+            &[],
+            &[],
+            &check(&agreeing)
+        ));
+        assert!(!verify_required_integrity_coherent(
+            &[],
+            &[],
+            &check(&conflicting)
+        ));
+    }
+
+    #[test]
+    fn requires_a_shared_carried_witness_for_each_pattern() {
+        let alice = [IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: Some("m1".into()),
+        }];
+        let later = [IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: Some("m2".into()),
+        }];
+        let required = [IntegrityPattern::AuthoredBy {
+            sender: Some("alice".into()),
+            message_id: None,
+        }];
+        let bindings: [(&str, &str); 0] = [];
+        assert!(verify_required_integrity_coherent(
+            &required,
+            &[&alice, &alice],
+            &check(&bindings)
+        ));
+        assert!(!verify_required_integrity_coherent(
+            &required,
+            &[&alice, &later],
+            &check(&bindings)
+        ));
+        assert!(!verify_required_integrity_coherent(
+            &required,
+            &[],
+            &check(&bindings)
+        ));
+    }
+}

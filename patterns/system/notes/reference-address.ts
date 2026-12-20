@@ -1,75 +1,64 @@
-/** Resolves note mentions to addresses rendered by the shared reference grammar. */
+/** Formats resolved cell links as Markdown text for note projections. */
 
-import { type CellScope, renderCellReference, Writable } from "commonfabric";
-import { type MentionRefMap } from "./schemas.tsx";
+import { pattern, type PatternState } from "@commonfabric/pattern-language";
 
-/** The shape `getAsNormalizedFullLink()` returns, as much of it as is used. */
-interface NormalizedLink {
+/** The printable fields of a normalized cell link. */
+export type NormalizedLink = {
+  /** Scheme and identifier of the destination. */
   id?: string;
-  path?: readonly PropertyKey[];
+
+  /** Defaults to the enclosing note's space. */
   space?: string;
-  scope?: CellScope;
+
+  /** One of `space`, `user` or `session`. */
+  scope?: string;
+
+  /** Property names in order from the destination root. */
+  path?: string[];
+};
+
+/** Escapes one JSON Pointer segment, including an empty segment. */
+function segment(value: string): string {
+  return value.replace(/~/g, "~0").replace(/\//g, "~1");
 }
 
-/** Renders a resolved mention destination against the note's space. */
-export const linkAddress = (
+/** A slash belongs to each component, including a final empty one. */
+function renderPath(path: string[]): string {
+  return path.map((part) => "/" + segment(part)).join("");
+}
+
+/** Formats a destination relative to the enclosing note's space. */
+export function linkAddress(
   link: NormalizedLink,
   contextSpace: string | undefined,
-): string | undefined => {
-  if (!link.id) return undefined;
-  const space = link.space ?? contextSpace;
-  return renderCellReference(
-    {
-      id: link.id,
-      ...(space !== undefined && { space }),
-      ...(link.scope !== undefined && { scope: link.scope }),
-      path: (link.path ?? []).map(String),
-    },
-    contextSpace === undefined ? {} : { space: contextSpace, scope: "space" },
-  );
-};
-
-/**
- * Every reference key the map resolves, paired with its destination's address.
- *
- * The scheme comes from the destination rather than being prepended. A
- * wiki-link's embedded id is bare and provably `of:`, because the embed format
- * rejects every other scheme, so the renderer can put `of:` back. A
- * reference's destination is a cell carrying whatever scheme it has, and
- * assuming `of:` for it would address a different entity than the one meant.
- *
- * `resolveAsCell` and `getAsNormalizedFullLink` are cell-runtime surface
- * rather than the pattern Writable type, hence the casts — the same one notes'
- * `appendLink` makes.
- */
-export const referenceAddresses = (
-  references: Writable<MentionRefMap> | undefined,
-): Record<string, string> => {
-  const addresses: Record<string, string> = {};
-  // `.get()` here is also what subscribes the caller to the map, which is why
-  // this runs in the computed's own body rather than inside the replacement
-  // callback below it: a read from a nested callback resolves the address
-  // correctly and registers no dependency, so the rendered content would be
-  // right once and then never again.
-  const map = references?.get?.();
-  if (!map) return addresses;
-
-  // The space the note itself lives in. A destination in the same space is
-  // addressed without one, which is what every mention made today looks like.
-  const contextSpace: string | undefined = (references as any)
-    ?.getAsNormalizedFullLink?.()?.space;
-
-  for (const key of Object.keys(map)) {
-    // `destination` is typed unknown and so reads back as a reference
-    // carrying nothing, but the ENTRY still materializes — `modifiedTitle` is
-    // a boolean — and the address comes from the path to the destination, not
-    // from its value.
-    const destination = (references as any).key(key).key("destination");
-    const link: NormalizedLink | undefined = destination?.resolveAsCell?.()
-      ?.getAsNormalizedFullLink?.();
-    const address = link ? linkAddress(link, contextSpace) : undefined;
-    if (address) addresses[key] = address;
+): string | undefined {
+  const id = link.id ?? "";
+  if (id === "") return undefined;
+  const space = link.space ?? contextSpace ?? "";
+  if (
+    (link.space !== undefined || contextSpace !== undefined) &&
+    (space === "" || space.includes("/") || space.includes("@") ||
+      space.includes("#") || (space.includes(":") && !space.startsWith("did:")))
+  ) {
+    throw new Error("Invalid reference space.");
   }
+  const scope = link.scope ?? "space";
+  if (scope !== "space" && scope !== "user" && scope !== "session") {
+    throw new Error("Invalid reference scope.");
+  }
+  const qualifier: string = contextSpace !== undefined && scope === "space"
+    ? ""
+    : "@" + scope;
+  const prefix = space === (contextSpace ?? "") ? "/" : "//" + space + "/";
+  const empty: string[] = [];
+  const tail = renderPath(link.path ?? empty);
+  return prefix + segment(id) + qualifier + tail;
+}
 
-  return addresses;
-};
+/** The rendering context supplies the note's space when known. */
+type Input = NormalizedLink & { contextSpace?: string };
+
+/** Produces display text only. A cell link cannot resolve to a row. */
+export default pattern((s: PatternState<Input>) => ({
+  address: linkAddress(s, s.contextSpace),
+}));

@@ -1,0 +1,240 @@
+{
+  "version": 1,
+  "lineage": "3df68e6cbcf11c13b42d18d7c0a2ba79fd9049391529535f83248e33745b0641",
+  "relations": {
+    "active": {
+      "entry#FabriChat.messages": 1475226556,
+      "entry#FabriChat.messages.reactions": 3881756330,
+      "entry#FabriChat.titles": 2506525199,
+      "entry#FabriChat/PerSession": 3845220898,
+      "entry#FabriChat/PerSpace": 1820680558,
+      "entry#FabriChat/PerUser": 2516561442,
+      "entry#FabriChatMessageRow/PerSpace": 145670297,
+      "entry#FabriChatMessageRow/PerUser": 821544165,
+      "entry#FabriChatThreadComposer/PerSpace": 196240184,
+      "entry#FabriChatThreadComposer/PerUser": 3908503053
+    },
+    "retired": []
+  },
+  "fields": {
+    "145670297": {
+      "active": {
+        "message": 169163064,
+        "replyCount": 2211904379
+      },
+      "retired": []
+    },
+    "196240184": {
+      "active": {
+        "root": 1756050872
+      },
+      "retired": []
+    },
+    "821544165": {
+      "active": {
+        "editDraft": 2360800107,
+        "expanded": 3927299226,
+        "reactionPicker": 1778948032
+      },
+      "retired": []
+    },
+    "1475226556": {
+      "active": {
+        "author": 2738314919,
+        "body": 1977933549,
+        "editedAt": 569545898,
+        "reactions": 3132061692,
+        "reply": 2739576965,
+        "sentAt": 2660392070
+      },
+      "retired": []
+    },
+    "1820680558": {
+      "active": {
+        "kind": 1669387469,
+        "ownersMayObliterate": 3365069567,
+        "title": 3311556448
+      },
+      "retired": []
+    },
+    "2506525199": {
+      "active": {
+        "root": 3949663849,
+        "text": 1511875399
+      },
+      "retired": []
+    },
+    "2516561442": {
+      "active": {
+        "activeThread": 3524072441,
+        "draft": 1309349710,
+        "quote": 1406356409
+      },
+      "retired": []
+    },
+    "3845220898": {
+      "active": {
+        "showComposer": 2701889157,
+        "windowCount": 4044950125
+      },
+      "retired": []
+    },
+    "3881756330": {
+      "active": {
+        "emoji": 3266306624,
+        "profile": 2744961904,
+        "sentAt": 1158143864
+      },
+      "retired": []
+    },
+    "3908503053": {
+      "active": {
+        "draft": 1399270904
+      },
+      "retired": []
+    }
+  },
+  "derivedSites": {
+    "active": {
+      "entry#FabriChat/@11/apply:0f54f98cb867539286f4655ba4277ea4470df295e8d6bc1426a4ca310041318e": 3960396383,
+      "entry#FabriChat/@11/slice:2c4437b95e04e5e68e100e34154610301e254027f298d00520030ccbc2aedda3": 2453012719,
+      "entry#FabriChat/@12/apply:53d8e1ee4938ff49662a0b6d7560a72beeebbcb4af5e940ffaad7f3e0bfb1f4e": 3755317038,
+      "entry#FabriChat/@12/scan:e8bca0ce22cee5bf2edcd54895af383b4169a227be8d40f379b4c07a828bc647": 2738044602,
+      "entry#FabriChat/@14/at:1a527ee5ad4a9196d2c19eda37dfa606b7f48a134a11fd3f282130e208d32f66": 1590322051,
+      "entry#FabriChat/@15/apply:ed8eefc35720f46807a6f43e2e115aa7c11d01d141b6d9b88f03572ead02359c": 2909521314,
+      "entry#FabriChat/@15/filter:ee9790eff5c7d8419c2ded101b1a6816f8568c99a8fb64533541cefb1daa4a0d": 736257462,
+      "entry#FabriChat/@15/scan:e8bca0ce22cee5bf2edcd54895af383b4169a227be8d40f379b4c07a828bc647": 1894225743,
+      "entry#FabriChat/@17/apply:e2f4579fd0d57219fa92bbaa40f721caffefe53061dfac572cb0a93f200a7089": 3557224495,
+      "entry#FabriChat/@17/slice:1493c43e26992f2255256e2faebb7b20502a6f6926ce0122a0d61c8f691c8b7e": 232786875,
+      "entry#FabriChat/@18/find:3cde46483fe517768d4fa9707eaaf73bd1e57301708a081bbc2290b8b75b99a6": 2523066232,
+      "entry#FabriChat/@18/row-member:17810c27ed9025c59fe62f8d9e8f4a3362d42adf734a314a65e44bdecfa44213": 4065241869,
+      "entry#FabriChat/@18/row-member:bfd7ba0ae5874768eb0f6ddb16d0fd3c534344c05a823c1a8b156d8463ae84f9": 2719849908,
+      "entry#FabriChat/@18/scan:d48a7be01777d24ca694a339d393bb3db9e4f3f2c3906e1ac38018ef7994759d": 6619157,
+      "entry#FabriChat/@26/count:6154788cf01731d498f7ba52ea6109b31365cdd66ba6bc66bc2315ef6e322e19": 266475461,
+      "entry#FabriChat/@9/filter:5635a91b56e518d2ee017ac5fb017e3238ff4e4191e3cd399f9fd2957c2f230c": 1944526996,
+      "entry#FabriChat/@9/row-member:74d6142476a77c98848c05adc3ec994099773d29230f2f06a17a49c94d893673": 651793510,
+      "entry#FabriChat/@9/scan:e8bca0ce22cee5bf2edcd54895af383b4169a227be8d40f379b4c07a828bc647": 1289116835,
+      "entry#FabriChat/application:339ddc950a0f47b43d2c268792c007eda392859cc9c7cefdce07ff4333e924f2": 2725945673,
+      "entry#FabriChat/application:8698fff6303de40c66c0466e8eb4c4f45434bf5f852dfa1a2334a48c68532839": 120845286,
+      "entry#FabriChat/application:ea0caec9d20afa120873398abea042f653b525bdc32721eec2355b9ebf67ee7d": 292409828,
+      "entry#FabriChat/apply:87ebc121e92926fa961e3cde2613c6194b403ce2bc5ac8fa5343e622edb5ebe2": 3168867688,
+      "entry#FabriChat/apply:89e639549dc6e51ad7f55e0ffa4d8cd009c10b893ddb61911a6b7f329cedfa3e": 793320621,
+      "entry#FabriChat/apply:a3a5c314f8c0791cfede9d55d8e63dd60eb812eff2262a7573a508878c2b057a": 1023958854,
+      "entry#FabriChat/apply:b8e10d5f3c4eab3992ee5ddc1d7aa01373cd05d42b2093696dcfb7d88e5349d2": 2501957536,
+      "entry#FabriChat/apply:c72d753445d0e0af1cfd870eae008efe814610ca7ea1e858854e51e41053c849": 34055548,
+      "entry#FabriChat/apply:f2fba4942e35c27f5bd128b37009e4229cbb8eb9a37a0d141b3ea66119e939cf": 4091080645,
+      "entry#FabriChat/row-member:ba58679d26c89d09c97e52472e0db0c555e0738cdb92d5d0490cbcdaa6031a8e": 3485568142,
+      "entry#FabriChat/scan:aa2ec50eba6384eacf305eb05f0a812c9645ba77dc2570b6d3f502ed4660cbac": 326288916,
+      "entry#FabriChatMessageRow/@10/@15/filter:dfd1d8e83cf1f42a7e8f2f938d41b88430042988495c53e126db69c01be9b2af": 570014046,
+      "entry#FabriChatMessageRow/@10/@15/row-member:36bfa3743d9d76c480b6391fce25a970f2a8127fabb547736228ced8dada0b5b": 494935547,
+      "entry#FabriChatMessageRow/@10/apply:5a6eaa767f70284c01c81f30e06ef96372a93df3479d1ff3ef6ad5a074f0e053": 469547409,
+      "entry#FabriChatMessageRow/@10/count:b4c33db52816c360ec85068582130dd24b2e58f8bb8a59d90ddbe225420bac51": 2570498107,
+      "entry#FabriChatMessageRow/@10/filter:f9bfc3fe1c57857210d3b82cef1988b943aa6ae70c5c4668c2594b4da3ed842f": 1414342462,
+      "entry#FabriChatMessageRow/@10/findIndex:203d031c9d48d5ec04705c9d64db97c3477ece4fe97856f62c8f3a2fc4bae963": 286438045,
+      "entry#FabriChatMessageRow/@10/map:d90d13ea78212ed6c6eccc87fd6636160bb9e0e2cf9cb09429e1cec039772ccd": 313161594,
+      "entry#FabriChatMessageRow/@10/row-member:68599cbae4e0d4b0a89e5d02764d8f929565c3911322985aafa56a9030981655": 441309481,
+      "entry#FabriChatMessageRow/@10/row-member:e38e93068d3405c5c485124641c7e90fee352088097a31290bd60c2ab9af3904": 3056037973,
+      "entry#FabriChatMessageRow/@10/row-member:e3f0bb282e58f4bcd0ace2389152339736b27ebd91e21e0d3f7a784c207ca965": 2242966259,
+      "entry#FabriChatMessageRow/@10/some:9d3478b6e19e7b5f1195c2dfd6de30ad9af7997376e6d23a555fdfe789e0f1a7": 1053710354,
+      "entry#FabriChatMessageRow/@7/row-member:7ccabd8429cc01891c7319b1f040b50b6dbdfb34f7f16f7811a729e1f91d1960": 1390903106,
+      "entry#FabriChatMessageRow/@9/apply:efc53955da776ecfad8cb34a52959de2cc1d92ec6c7af47b89ac1b83a51d4522": 851109823,
+      "entry#FabriChatMessageRow/@9/row-member:efc53955da776ecfad8cb34a52959de2cc1d92ec6c7af47b89ac1b83a51d4522": 995185312,
+      "entry#FabriChatMessageRow/apply:25fbf961ec3089215d27dee5da3418017f91b1e3d1621532ec3bf0823b061fb1": 240671953,
+      "entry#FabriChatMessageRow/apply:7fb2fc750246efca64075bc57961c83ab47ad6c341440830bf72b96adc0939f6": 3668604685,
+      "entry#FabriChatThreadComposer/apply:734e56e349c30ed24a28572d081804f0a6e7c2bc1f865954b8acc564296f1483": 2767981641,
+      "entry#messageText/@1/row-member:b1bf3da585cf8cd75f38417c23b29c6148df84e4d56240939f1be4580aedd2e9": 4100449717,
+      "entry#messageText/row-member:093ca2a08160c35b62d612f0b5f94909b0655725421551165748dd55be4cb451": 2051295184,
+      "entry#rootOf/@1/row-member:5b407bdc87cb5f32e6ff360be7d81a05553b102d38fe1cbefd2cf8e07c322b38": 4036212977,
+      "entry#rootOf/row-member:b821f1a06ee224ee2afc8dac2224267b59d4c5cab7ac7b19908bfca6f485dc83": 2712099263,
+      "entry#selectQuote/@2/find:3e52676d6c29e3961d223e5a596c44eac217b0b864e8ecb084977cfb7db83899": 2572634706,
+      "entry#selectQuote/row-member:1a7611f6554b115908ff20dc4088c2b5553c60816daea957795b4e5870f23fb4": 1372326903,
+      "entry#selectQuote/row-member:e340f4afcda51ddd821e21882d4a6f7282131951a8fab857a048aa031253f418": 523809485,
+      "entry#selectThread/@2/find:3e52676d6c29e3961d223e5a596c44eac217b0b864e8ecb084977cfb7db83899": 154049001
+    },
+    "retired": []
+  },
+  "handlers": {
+    "active": {
+      "entry#keepDraft": 1280504166,
+      "entry#keepEditDraft": 1678324701,
+      "entry#keepThreadDraft": 43897734,
+      "entry#selectQuote": 4120889583,
+      "entry#selectThread": 1219803306,
+      "entry#showEarlier": 4060978307,
+      "entry#toggleComposer": 2723452092,
+      "entry#togglePicker": 1294935297,
+      "entry#toggleQuote": 12064542
+    },
+    "retired": []
+  },
+  "views": {
+    "active": {},
+    "retired": []
+  },
+  "templates": {
+    "active": {},
+    "retired": []
+  },
+  "exports": {
+    "active": {
+      "input:entry#FabriChat.activeThread": 38337391,
+      "input:entry#FabriChat.draft": 2022126336,
+      "input:entry#FabriChat.kind": 669894225,
+      "input:entry#FabriChat.messages": 715223662,
+      "input:entry#FabriChat.ownersMayObliterate": 2611456843,
+      "input:entry#FabriChat.quote": 1232888256,
+      "input:entry#FabriChat.showComposer": 1568442231,
+      "input:entry#FabriChat.title": 1501798412,
+      "input:entry#FabriChat.titles": 1955345944,
+      "input:entry#FabriChat.windowCount": 3942056265,
+      "input:entry#FabriChatMessageRow.editDraft": 449109337,
+      "input:entry#FabriChatMessageRow.expanded": 2694743602,
+      "input:entry#FabriChatMessageRow.message": 2907523891,
+      "input:entry#FabriChatMessageRow.reactionPicker": 2458360312,
+      "input:entry#FabriChatMessageRow.replyCount": 1243106159,
+      "input:entry#FabriChatThreadComposer.draft": 2014408254,
+      "input:entry#FabriChatThreadComposer.root": 2632036233,
+      "output:entry#FabriChat.kind": 3691673711,
+      "output:entry#FabriChat.ownersMayObliterate": 1229027070,
+      "output:entry#FabriChat.thread": 1981990474,
+      "output:entry#FabriChat.window": 1984602568,
+      "output:entry#FabriChatMessageRow.tallies": 1621636902,
+      "state:entry#FabriChat.activeThread": 1334239486,
+      "state:entry#FabriChat.draft": 3564096265,
+      "state:entry#FabriChat.kind": 1049677323,
+      "state:entry#FabriChat.ownersMayObliterate": 2121299066,
+      "state:entry#FabriChat.quote": 2102264297,
+      "state:entry#FabriChat.showComposer": 3165912748,
+      "state:entry#FabriChat.title": 2029556998,
+      "state:entry#FabriChat.windowCount": 2443374380,
+      "state:entry#FabriChatMessageRow.editDraft": 977534781,
+      "state:entry#FabriChatMessageRow.expanded": 3319680687,
+      "state:entry#FabriChatMessageRow.message": 3989013678,
+      "state:entry#FabriChatMessageRow.reactionPicker": 2994965078,
+      "state:entry#FabriChatMessageRow.replyCount": 2920612381,
+      "state:entry#FabriChatThreadComposer.draft": 2281151997,
+      "state:entry#FabriChatThreadComposer.root": 1986674844,
+      "verb:entry#FabriChat.keepDraft": 2792622009,
+      "verb:entry#FabriChat.selectQuote": 1137671165,
+      "verb:entry#FabriChat.selectThread": 1662071387,
+      "verb:entry#FabriChat.showEarlier": 578772449,
+      "verb:entry#FabriChatMessageRow.keepEditDraft": 1173238608,
+      "verb:entry#FabriChatMessageRow.togglePicker": 3702165151,
+      "verb:entry#FabriChatMessageRow.toggleQuote": 2732541909,
+      "verb:entry#FabriChatThreadComposer.keepDraft": 239645745
+    },
+    "retired": []
+  },
+  "policies": {
+    "active": {
+      "entry#FabriChat.activeThread:floor": 1865058998,
+      "entry#FabriChat.draft:floor": 2565933679,
+      "entry#FabriChat.quote:floor": 3891088750,
+      "entry#FabriChatMessageRow.editDraft:floor": 1586287987,
+      "entry#FabriChatMessageRow.expanded:floor": 4232831087,
+      "entry#FabriChatMessageRow.reactionPicker:floor": 3931494663,
+      "entry#FabriChatThreadComposer.draft:floor": 1324671352
+    },
+    "retired": []
+  }
+}

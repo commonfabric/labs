@@ -1,74 +1,94 @@
-/**
- * A shared wildfire drill shown in a sandboxed iframe, drawn with Phaser. Every
- * crew's actions are the pattern's `state`, from which each guest replays the
- * fire; each person's crew settings are kept for that user.
- */
+/** Firebreak Commons stores shared edits separately from viewer settings. */
 
 import {
-  dataFile,
   type Default,
-  NAME,
+  guest,
+  handler,
   pattern,
+  type PatternState,
+  type PerSpace,
   type PerUser,
+  TITLE,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
-import {
-  DEFAULT_INPUT,
-  DEFAULT_OUTPUT,
-  DEFAULT_STATE,
-  type IframeInputData,
-  type IframeOutputData,
-  type IframeStateData,
-} from "./contract.ts";
+} from "@commonfabric/pattern-language";
 
-/** The guest's document. */
-const GUEST_HTML = dataFile("./guest.html");
+import type { Contract, Intent } from "./contract.ts";
 
-/** The module the guest runs, which `deno bundle` writes from `guest.ts`. */
-const GUEST_SCRIPT = dataFile("./guest.js");
-
-/** What a Firebreak Commons piece is instantiated with. */
-export interface IframeFirebreakCommonsInput {
-  /** What the guest reads and cannot write. */
-  input?: Default<IframeInputData, typeof DEFAULT_INPUT>;
-
-  /** This user's crew: its name, color and preferred tool. */
-  output?: PerUser<Writable<Default<IframeOutputData, typeof DEFAULT_OUTPUT>>>;
+/** Shared rows and scoped preferences projected into the frame. */
+interface State {
+  actions: PerSpace<Default<Intent[], []>>;
+  name: PerUser<Default<string, "Commons crew">>;
+  color: PerUser<Default<string, "amber">>;
+  tool: PerUser<Default<string, "water">>;
 }
 
-/** A Firebreak Commons piece. */
-export interface IframeFirebreakCommonsOutput {
-  [NAME]: string;
-  [UI]: VNode;
-
-  /** What the guest stores, shared by everyone on the piece. */
-  state: IframeStateData;
-
-  /** What the guest publishes, kept for each user. */
-  output: IframeOutputData;
-}
-
-export default pattern<
-  IframeFirebreakCommonsInput,
-  IframeFirebreakCommonsOutput
->(({ input, output }) => {
-  const state = new Writable<IframeStateData>(DEFAULT_STATE);
-
-  return {
-    [NAME]: "Firebreak Commons",
-    [UI]: (
-      <div style={{ width: "100%", height: "100vh" }}>
-        <cf-iframe
-          src={GUEST_HTML}
-          script={GUEST_SCRIPT}
-          $context={{ input, state, output }}
-          resourceKinds={{ input: "readonly" }}
-        />
-      </div>
-    ),
-    state,
-    output,
-  };
+const Frame = guest<Contract>({
+  document: "./guest.html",
+  script: "./guest.js",
 });
+
+const act = handler<
+  { id: string; turn: number; type: string; tileId: string },
+  State
+>((e, s, { issuer }) => {
+  if (
+    e.type !== "water" && e.type !== "firebreak" && e.type !== "evacuate" &&
+    e.type !== "advance-turn"
+  ) throw new Error("Unknown tool.");
+  if (e.id.trim() === "" || e.turn % 1 !== 0 || e.turn < 1 || e.turn > 12) {
+    throw new Error("Choose an action ID and a turn from 1 to 12.");
+  }
+  if (
+    e.type === "advance-turn"
+      ? e.tileId !== ""
+      : !/^tile-[0-8]-[0-6]$/.test(e.tileId)
+  ) {
+    throw new Error("Choose a tile on the board only for crew actions.");
+  }
+  if (s.actions.some((a) => a.id === e.id)) return;
+  s.actions.push({
+    id: e.id,
+    actorId: issuer,
+    turn: e.turn,
+    type: e.type,
+    tileId: e.tileId,
+  });
+});
+
+const crew = handler<{ name: string; color: string; tool: string }, State>(
+  (e, s) => {
+    if (e.tool !== "firebreak" && e.tool !== "water" && e.tool !== "evacuate") {
+      throw new Error("Unknown tool.");
+    }
+    if (
+      e.color !== "amber" && e.color !== "blue" && e.color !== "mint" &&
+      e.color !== "violet"
+    ) throw new Error("Unknown color.");
+    if (e.name.trim() === "") throw new Error("Name the crew.");
+    s.name = e.name.trim();
+    s.color = e.color;
+    s.tool = e.tool;
+  },
+);
+
+/** Binds the same actions for browser and native clients. */
+export default pattern((s: PatternState<State>) => ({
+  actions: s.actions,
+  name: s.name,
+  color: s.color,
+  tool: s.tool,
+  act: act(s),
+  crew: crew(s),
+  [TITLE]: "Firebreak Commons",
+  [UI]: (
+    <Frame
+      actions={s.actions}
+      name={s.name}
+      color={s.color}
+      tool={s.tool}
+      self
+      onAct={act(s)}
+      onCrew={crew(s)}
+    />
+  ),
+}));

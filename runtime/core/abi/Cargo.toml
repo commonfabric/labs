@@ -1,0 +1,35 @@
+[package]
+name = "commonfabric-core-abi"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["tooling"]
+tooling = [
+    "commonfabric-core-protocol/tooling",
+    "dep:serde",
+    "dep:serde_json",
+    "commonfabric-core-exec/server",
+    "commonfabric-core-kernel/serde",
+]
+
+[[bin]]
+name = "compiled-row-abi"
+required-features = ["tooling"]
+
+# The host fixture constructs full plans and checks server releases.
+[[example]]
+name = "browser_vectors"
+required-features = ["tooling"]
+
+[dependencies]
+commonfabric-core-protocol = { path = "../protocol", default-features = false }
+commonfabric-core-exec = { path = "../exec", default-features = false }
+commonfabric-core-store = { path = "../store", default-features = false }
+commonfabric-core-ir = { path = "../ir", default-features = false }
+commonfabric-core-kernel = { path = "../kernel", default-features = false }
+commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text"] }
+commonfabric-core-verify = { path = "../verify", default-features = false }
+serde = { version = "=1.0.230", features = ["derive"], optional = true }
+serde_json = { version = "=1.0.157", optional = true }

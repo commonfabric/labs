@@ -22,12 +22,12 @@ the caller's commit. **Phase 3 (reactivity)** is delivered via the in-commit
 both drives `reactOn: db` re-query and serializes concurrent writers (the
 multi-tab write mutex) — no separate post-commit signal. **Phase 7 (on-disk `cf`
 source) is done, read-only v1** (`cf piece link sqlite:<path> <piece>/<field>`;
-Section [03.3](../../../specs/sqlite-builtin/03-database-sources.md)). **Phases 6, 8, 9 are deferred**: WAL
+Section [03.3](03-database-sources.md)). **Phases 6, 8, 9 are deferred**: WAL
 crash detect/quarantine (6), VM-file source (8, stub), CFC labels (9, follow-up).
-The shipped API surface (Section [01](../../../specs/sqlite-builtin/01-api.md)) supersedes the
+The shipped API surface (Section [01](01-api.md)) supersedes the
 standalone-built-in framing in the phase descriptions below; read those for the
 workstream sequencing, not the exact call shapes. Items marked **[gated]** depend
-on an open question ([08-open-questions.md](../../../specs/sqlite-builtin/08-open-questions.md)).
+on an open question ([08-open-questions.md](08-open-questions.md)).
 
 ## Milestones at a glance
 
@@ -117,7 +117,7 @@ builtin plumbing.
      refs, `PRAGMA`/`ATTACH`/`DETACH`, multi-statement), then
      `engine.database.prepare(sql).all(params)`. The guard is tokenizer-level —
      **confirmed: `@db/sqlite@0.12.0` exposes no authorizer** (Section
-     [04](../../../specs/sqlite-builtin/04-server-execution-and-transactions.md#isolation-namespacing--the-statement-guard)).
+     [04](04-server-execution-and-transactions.md#isolation-namespacing--the-statement-guard)).
    - [`packages/memory/v2/storage-path.ts`](../../../../runtime/memory/v2/storage-path.ts)
      — add sibling-file naming `cell-<entityhash>.sqlite` next to the space file
      (`engine-v3/…`). (Q6 resolved → Option A, one file per db.)
@@ -379,7 +379,7 @@ remain deferred).
 ## Phase 9 — CFC (separate follow-up)
 
 **Goal (M5):** per-column then per-row confidentiality/integrity. See
-[06-cfc.md](../../../specs/sqlite-builtin/06-cfc.md) and cross-reference
+[06-cfc.md](06-cfc.md) and cross-reference
 [`docs/plans/runner_cfc_implementation.md`](../../../plans/runner_cfc_implementation.md).
 
 - **9a — per-column:** honor static `ifc` on table columns for read-label
@@ -400,7 +400,7 @@ remain deferred).
 - **Statement guard** must be robust against smuggling (comments, multiple
   statements, `PRAGMA`, schema-qualified references). `@db/sqlite` exposes **no
   authorizer**, so this is a tokenizer-level guard (Section
-  [04](../../../specs/sqlite-builtin/04-server-execution-and-transactions.md#isolation-namespacing--the-statement-guard)),
+  [04](04-server-execution-and-transactions.md#isolation-namespacing--the-statement-guard)),
   not a `prepare`-time authorizer. Future hardening: bind
   `sqlite3_set_authorizer` via Deno FFI against `Database.unsafeHandle` for
   defense-in-depth.

@@ -1,75 +1,132 @@
-/**
- * How `shortDid()` shortens a DID for display, run as a pattern because it
- * takes the DID apart with `parseDID()` from `commonfabric`, which only the
- * pattern runtime binds.
- */
+/** Display boundaries for the method-specific part of a DID. */
 
-import { assert, pattern, TESTS } from "commonfabric";
-import { shortDid } from "./short-did.ts";
+import { test } from "@commonfabric/pattern-language/test";
 
-/** Four characters of one code point and two UTF-16 units each. */
-const WIDE_TAIL = "\u{1F369}\u{1F369}\u{1F369}\u{1F369}";
+import Display from "./short-did.ts";
 
-export default pattern(() => {
-  const longDidKey = assert(() =>
-    shortDid("did:key:z6MkecWJLQz2vTvJQeDQbKjZ7CMuGJQDW62248YMiefPYdTN") ===
-      "did:key:…YdTN"
-  );
-  const partOfTwentyWhole = assert(() =>
-    shortDid(`did:key:${"a".repeat(20)}`) === `did:key:${"a".repeat(20)}`
-  );
-  const partOfTwentyOneShortened = assert(() =>
-    shortDid(`did:key:${"a".repeat(21)}`) === "did:key:…aaaa"
-  );
-  const lastFourNotFirstFour = assert(() =>
-    shortDid(`did:key:${"a".repeat(20)}WXYZ`) === "did:key:…WXYZ"
-  );
-  const shortDidWebWhole = assert(() =>
-    shortDid("did:web:example.com") === "did:web:example.com"
-  );
-  const longPartWithColonsShortened = assert(() =>
-    shortDid("did:web:example.com:users:alice-in-wonderland") ===
-      "did:web:…land"
-  );
-  const emptyPartWhole = assert(() => shortDid("did:key:") === "did:key:");
-  const twentyCodePointsWhole = assert(() =>
-    shortDid(`did:key:${"a".repeat(16)}${WIDE_TAIL}`) ===
-      `did:key:${"a".repeat(16)}${WIDE_TAIL}`
-  );
-  const twentyOneCodePointsCutByCodePoint = assert(() =>
-    shortDid(`did:key:${"a".repeat(17)}${WIDE_TAIL}`) ===
-      `did:key:…${WIDE_TAIL}`
-  );
-  const starUnchanged = assert(() => shortDid("*") === "*");
-  const nameUnchanged = assert(() => shortDid("alice") === "alice");
-  const emptyMethodUnchanged = assert(() =>
-    shortDid(`did::${"a".repeat(30)}`) === `did::${"a".repeat(30)}`
-  );
-  const noPartUnchanged = assert(() => shortDid("did:key") === "did:key");
-  const uppercasePrefixUnchanged = assert(() =>
-    shortDid(`DID:key:${"a".repeat(30)}`) === `DID:key:${"a".repeat(30)}`
-  );
-  const emptyStringEmpty = assert(() => shortDid("") === "");
-  const undefinedEmpty = assert(() => shortDid(undefined) === "");
-
-  return {
-    [TESTS]: [
-      { assertion: longDidKey },
-      { assertion: partOfTwentyWhole },
-      { assertion: partOfTwentyOneShortened },
-      { assertion: lastFourNotFirstFour },
-      { assertion: shortDidWebWhole },
-      { assertion: longPartWithColonsShortened },
-      { assertion: emptyPartWhole },
-      { assertion: twentyCodePointsWhole },
-      { assertion: twentyOneCodePointsCutByCodePoint },
-      { assertion: starUnchanged },
-      { assertion: nameUnchanged },
-      { assertion: emptyMethodUnchanged },
-      { assertion: noPartUnchanged },
-      { assertion: uppercasePrefixUnchanged },
-      { assertion: emptyStringEmpty },
-      { assertion: undefinedEmpty },
-    ],
-  };
+/** Shortens a long key. */
+export const longDidKey = test("shortens a long key", (t) => {
+  const owner = t.owner("Ada");
+  const display = Display({
+    did: "did:key:z6MkecWJLQz2vTvJQeDQbKjZ7CMuGJQDW62248YMiefPYdTN",
+  });
+  return [owner.sees(display.label, "did:key:…YdTN")];
 });
+
+/** Shows a part of twenty characters whole. */
+export const partOfTwentyWhole =
+  test("shows a part of twenty characters whole", (t) => {
+    const owner = t.owner("Ada");
+    const display = Display({ did: "did:key:aaaaaaaaaaaaaaaaaaaa" });
+    return [owner.sees(display.label, "did:key:aaaaaaaaaaaaaaaaaaaa")];
+  });
+
+/** Shortens a part of twenty-one characters. */
+export const partOfTwentyOneShortened =
+  test("shortens a part of twenty-one characters", (t) => {
+    const owner = t.owner("Ada");
+    const display = Display({ did: "did:key:aaaaaaaaaaaaaaaaaaaaa" });
+    return [owner.sees(display.label, "did:key:…aaaa")];
+  });
+
+/** Keeps the final four characters. */
+export const lastFourNotFirstFour =
+  test("keeps the final four characters", (t) => {
+    const owner = t.owner("Ada");
+    const display = Display({ did: "did:key:aaaaaaaaaaaaaaaaaaaaWXYZ" });
+    return [owner.sees(display.label, "did:key:…WXYZ")];
+  });
+
+/** Shows a short web DID whole. */
+export const shortDidWebWhole = test("shows a short web DID whole", (t) => {
+  const owner = t.owner("Ada");
+  const display = Display({ did: "did:web:example.com" });
+  return [owner.sees(display.label, "did:web:example.com")];
+});
+
+/** Counts colons inside a web identifier. */
+export const longPartWithColonsShortened =
+  test("counts colons inside a web identifier", (t) => {
+    const owner = t.owner("Ada");
+    const display = Display({
+      did: "did:web:example.com:users:alice-in-wonderland",
+    });
+    return [owner.sees(display.label, "did:web:…land")];
+  });
+
+/** Keeps an empty identifier. */
+export const emptyPartWhole = test("keeps an empty identifier", (t) => {
+  const owner = t.owner("Ada");
+  const display = Display({ did: "did:key:" });
+  return [owner.sees(display.label, "did:key:")];
+});
+
+/** Keeps twenty code points even with surrogate pairs. */
+export const twentyCodePointsWhole =
+  test("keeps twenty code points even with surrogate pairs", (t) => {
+    const owner = t.owner("Ada");
+    const display = Display({ did: "did:key:aaaaaaaaaaaaaaaa🍩🍩🍩🍩" });
+    return [owner.sees(display.label, "did:key:aaaaaaaaaaaaaaaa🍩🍩🍩🍩")];
+  });
+
+/** Keeps four complete supplementary characters. */
+export const twentyOneCodePointsCutByCodePoint =
+  test("keeps four complete supplementary characters", (t) => {
+    const owner = t.owner("Ada");
+    const display = Display({ did: "did:key:aaaaaaaaaaaaaaaaa🍩🍩🍩🍩" });
+    return [owner.sees(display.label, "did:key:…🍩🍩🍩🍩")];
+  });
+
+/** Preserves the wildcard. */
+export const starUnchanged = test("preserves the wildcard", (t) => {
+  const owner = t.owner("Ada");
+  const display = Display({ did: "*" });
+  return [owner.sees(display.label, "*")];
+});
+
+/** Preserves a name. */
+export const nameUnchanged = test("preserves a name", (t) => {
+  const owner = t.owner("Ada");
+  const display = Display({ did: "alice" });
+  return [owner.sees(display.label, "alice")];
+});
+
+/** Preserves text with an empty method. */
+export const emptyMethodUnchanged =
+  test("preserves text with an empty method", (t) => {
+    const owner = t.owner("Ada");
+    const display = Display({ did: "did::aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" });
+    return [owner.sees(display.label, "did::aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")];
+  });
+
+/** Preserves a missing separator. */
+export const noPartUnchanged = test("preserves a missing separator", (t) => {
+  const owner = t.owner("Ada");
+  const display = Display({ did: "did:key" });
+  return [owner.sees(display.label, "did:key")];
+});
+
+/** Requires the lowercase prefix. */
+export const uppercasePrefixUnchanged =
+  test("requires the lowercase prefix", (t) => {
+    const owner = t.owner("Ada");
+    const display = Display({ did: "DID:key:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" });
+    return [
+      owner.sees(display.label, "DID:key:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    ];
+  });
+
+/** Preserves the empty string. */
+export const emptyStringEmpty = test("preserves the empty string", (t) => {
+  const owner = t.owner("Ada");
+  const display = Display({ did: "" });
+  return [owner.sees(display.label, "")];
+});
+
+/** Shows an empty label for an absent DID. */
+export const undefinedEmpty =
+  test("shows an empty label for an absent DID", (t) => {
+    const owner = t.owner("Ada");
+    const display = Display({});
+    return [owner.sees(display.label, "")];
+  });

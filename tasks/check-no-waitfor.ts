@@ -40,21 +40,7 @@ const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
 // "@commonfabric/integration". Each entry is a repo-relative path; the reason
 // for each is documented under "Where the polling `waitFor` stays" in
 // docs/development/waiting-in-tests.md.
-export const ALLOWLIST: ReadonlySet<string> = new Set([
-  // Headless cell pull: no page to attach an in-page waiter to.
-  "runtime/generated-patterns/integration/pattern-harness.ts",
-  // Off-page piece-result cell reads through the in-process controller.
-  "runtime/shell/integration/piece.test.ts",
-  // Cross-page joint condition: the wait spans two separate browser pages, which
-  // a single-page in-page waiter cannot express.
-  "patterns/integration/lunch-poll-vote.test.ts",
-  // MockDoc rendered-HTML reads and fresh cell.sync() round-trips, with no
-  // completion callback the test can hook.
-  "runtime/runtime-client/integration/client.test.ts",
-  // Env-gated profiling scaffolding: one-shot waits that arm a trace or reset a
-  // logger baseline, gated behind CF_CAPTURE_* variables that default to off.
-  "patterns/integration/default-app.test.ts",
-]);
+export const ALLOWLIST: ReadonlySet<string> = new Set([]);
 
 // Matches an import of the `@commonfabric/integration` package and captures the
 // named-imports clause between the braces. A leading default import is

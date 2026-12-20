@@ -1,0 +1,620 @@
+//! Source-order checking with one flow environment per function.
+use super::*;
+
+impl Ty {
+    fn contains_local_collection(&self) -> bool {
+        match self {
+            T::Map(..) | T::Set(_) => true,
+            T::Record(fields) | T::Row(_, fields) => fields
+                .values()
+                .any(|field| field.ty.contains_local_collection()),
+            T::Tuple(items) | T::Union(items) | T::AnyOf(items) => {
+                items.iter().any(T::contains_local_collection)
+            }
+            T::Array(item, _)
+            | T::Optional(item)
+            | T::Nullable(item)
+            | T::Writable(item)
+            | T::Available(item)
+            | T::Vector(item)
+            | T::Verb(item)
+            | T::AdmitsSender(item)
+            | T::RequiresOwner(item)
+            | T::Instance(item)
+            | T::Guest(_, item)
+            | T::Method(item, _) => item.contains_local_collection(),
+            T::Function(args, result, _) => {
+                args.iter().any(T::contains_local_collection) || result.contains_local_collection()
+            }
+            T::Handler(a, b) | T::Pattern(a, b) => {
+                a.contains_local_collection() || b.contains_local_collection()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl<'a> Checker<'a, '_> {
+    pub(super) fn identifier(&mut self, id: &IdentifierReference) -> Result<Ty> {
+        let s = id.span;
+        if let Some((_, symbol)) = self.symbol(id)
+            && self.source().type_only.contains(&symbol)
+        {
+            return Err(self.error(s, "type-only import used as a value"));
+        }
+        if let Some(o) = self.origin(id) {
+            return self.value(o, s);
+        }
+        match id.name.as_str() {
+            "undefined" => Ok(T::Undefined),
+            "NaN" | "Infinity" => Ok(T::Number),
+            "Math" | "JSON" | "Object" | "Array" | "Number" | "String" | "Boolean" | "BigInt" => {
+                Ok(T::Builtin(id.name.to_string()))
+            }
+            n => Err(self.bad(s, &format!("unresolved name {n}"))),
+        }
+    }
+    pub(super) fn value(&mut self, o: Origin, s: Span) -> Result<Ty> {
+        match o {
+            Origin::Author(n)
+                if self
+                    .table
+                    .exports
+                    .get(n.as_str())
+                    .is_some_and(|e| !e.type_only) =>
+            {
+                Ok(T::Author(n))
+            }
+            Origin::Namespace(f) => Ok(T::Namespace(f)),
+            Origin::Local(f, id) => self.at(&f, |c| {
+                let key = (f.clone(), id);
+                c.recursive(&key, s)?;
+                if let Some(t) = c.values.get(&key) {
+                    return Ok(t.clone());
+                }
+                if c.active.contains(&key) {
+                    return Err(c.bad(s, "write an explicit return type for recursion"));
+                }
+                match c.source().decls.get(&id).copied() {
+                    Some(AstKind::Function(func)) => c.function(func),
+                    Some(AstKind::VariableDeclarator(v)) => c.variable(v),
+                    _ => Err(c.bad(s, "unresolved value declaration")),
+                }
+            }),
+            _ => Err(self.bad(s, "expected a value export")),
+        }
+    }
+    fn bind(&mut self, p: &'a BindingPattern<'a>, ty: Ty) -> Result<()> {
+        self.step(|c| {
+            match p {
+                BindingPattern::BindingIdentifier(id) => {
+                    c.save(id.span, &ty)?;
+                    c.facts.bindings.insert(c.key(id)?, ty.clone());
+                    c.values.insert(c.key(id)?, ty);
+                }
+                BindingPattern::ObjectPattern(o) => {
+                    for f in &o.properties {
+                        let k = c.property_key(&f.key)?;
+                        let reads = c.session_reads;
+                        let value = c.member(ty.clone(), &k, f.span)?;
+                        if reads != c.session_reads {
+                            // Only a use of this binding reads the session field.
+                            c.session_reads = reads;
+                            for id in f.value.get_binding_identifiers() {
+                                c.session_bindings.insert(c.key(id)?);
+                            }
+                        }
+                        c.bind(&f.value, value)?
+                    }
+                    if let Some(r) = &o.rest {
+                        let mut fs = ty
+                            .fields()
+                            .ok_or_else(|| c.bad(o.span, "expected a record"))?
+                            .clone();
+                        for f in &o.properties {
+                            fs.remove(&c.property_key(&f.key)?);
+                        }
+                        c.bind(&r.argument, T::Record(fs.into()))?
+                    }
+                }
+                BindingPattern::ArrayPattern(a) => {
+                    for (i, p) in a.elements.iter().enumerate() {
+                        if let Some(p) = p {
+                            let x = c.index(ty.clone(), T::Numeric(i.to_string()), p.span())?;
+                            c.bind(p, x)?
+                        }
+                    }
+                    if let Some(r) = &a.rest {
+                        c.bind(&r.argument, ty)?
+                    }
+                }
+                BindingPattern::AssignmentPattern(a) => {
+                    let base = ty.present();
+                    c.checked(&a.right, &base)?;
+                    c.bind(&a.left, base)?
+                }
+            }
+            Ok(())
+        })
+    }
+    fn variable(&mut self, v: &'a VariableDeclarator<'a>) -> Result<Ty> {
+        let key =
+            v.id.get_binding_identifier()
+                .map(|i| self.key(i))
+                .transpose()?;
+        if let Some(k) = &key {
+            if let Some(t) = self.values.get(k) {
+                return Ok(t.clone());
+            }
+            if !self.active.insert(k.clone()) {
+                return Err(self.bad(v.span, "write a result type for recursion"));
+            }
+        }
+        let expected = v
+            .type_annotation
+            .as_ref()
+            .map(|a| self.annotation(&a.type_annotation))
+            .transpose()?;
+        if let (Some(k), Some(Expression::ArrowFunctionExpression(f))) = (&key, &v.init)
+            && let Some(ret) = &f.return_type
+        {
+            let args = self.parameters(&f.params, &[])?;
+            let result = self.annotation(&ret.type_annotation)?;
+            self.values
+                .insert(k.clone(), T::Function(args.into(), result.into(), true));
+        }
+        let reads = self.session_reads;
+        let t = match (&v.init, expected) {
+            (None, None) => return Err(self.bad(v.span, "write a type or initializer")),
+            (None, Some(t)) => t,
+            (Some(e), Some(t)) => {
+                let actual = self.checked(e, &t)?;
+                if let T::Instance(output) = &t
+                    && let Expression::CallExpression(call) = e.get_inner_expression()
+                    && self
+                        .facts
+                        .applications
+                        .contains_key(&(self.file.clone(), call.span.start))
+                {
+                    self.facts
+                        .instance_args
+                        .insert((self.file.clone(), call.span.start), (**output).clone());
+                }
+                if matches!(actual, T::Handler(..)) {
+                    actual
+                } else {
+                    if let Some(k) = &key
+                        && matches!(t, T::Union(_))
+                        && matches!(actual, T::Record(_))
+                    {
+                        self.flow.facts.insert((k.clone(), vec![]), actual);
+                    }
+                    t
+                }
+            }
+            (Some(e), None) => {
+                let t = self.expr(e, None)?;
+                if v.kind == VariableDeclarationKind::Const {
+                    t
+                } else {
+                    t.wide()
+                }
+            }
+        };
+        if let Some(k) = key {
+            self.active.remove(&k);
+        }
+        if reads != self.session_reads {
+            for id in v.id.get_binding_identifiers() {
+                self.session_bindings.insert(self.key(id)?);
+            }
+        }
+        if matches!(t, T::Function(..)) && v.type_annotation.is_some() {
+            return Err(self.bad(v.span, "use a function declaration or a query input"));
+        }
+        if self.bodies.is_empty() && matches!(t, T::Set(_) | T::Map(..)) {
+            return Err(self.error(v.span, "Map and Set are local to a function"));
+        }
+        self.bind(&v.id, t.clone())?;
+        Ok(t)
+    }
+    pub(super) fn parameters(
+        &mut self,
+        p: &'a FormalParameters<'a>,
+        context: &[Ty],
+    ) -> Result<Vec<Ty>> {
+        if p.rest.is_some() {
+            return Err(self.bad(p.span, "write fixed parameters"));
+        }
+        let mut types = vec![];
+        for (i, param) in p.items.iter().enumerate() {
+            let mut t = if let Some(a) = &param.type_annotation {
+                let ty = self.annotation(&a.type_annotation)?;
+                if let Some(expected) = context.get(i) {
+                    self.require(expected, &ty, param.span)?
+                }
+                ty
+            } else {
+                context
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| self.bad(param.span, "write a parameter type"))?
+            };
+            if let Some(e) = &param.initializer {
+                self.checked(e, &t)?;
+            }
+            if param.optional {
+                t = t.optional()
+            }
+            self.bind(&param.pattern, t.clone())?;
+            types.push(t);
+        }
+        Ok(types)
+    }
+    pub(super) fn function(&mut self, f: &'a Function<'a>) -> Result<Ty> {
+        Ok(self.function_with_write(f, &[])?.0)
+    }
+
+    /// Returns the first write site when checking the body of an inline callback.
+    pub(super) fn function_with_write(
+        &mut self,
+        f: &'a Function<'a>,
+        context: &[Ty],
+    ) -> Result<(Ty, Option<Span>)> {
+        let body = f.body.as_ref().ok_or_else(|| {
+            self.bad(
+                f.span,
+                "write one function implementation without overloads",
+            )
+        })?;
+        if f.r#async || f.generator || f.declare {
+            return Err(self.bad(f.span, "write a synchronous function"));
+        }
+        let key = f.id.as_ref().map(|id| self.key(id)).transpose()?;
+        if let Some(k) = &key {
+            if f.type_parameters.is_some() && !self.active.contains(k) {
+                return Ok((T::Generic(k.clone()), None));
+            }
+            if let Some(t) = self.values.get(k) {
+                return Ok((t.clone(), None));
+            }
+            self.active.insert(k.clone());
+        }
+        let reads = self.session_reads;
+        let args = self.parameters(&f.params, context)?;
+        let result = f
+            .return_type
+            .as_ref()
+            .map(|t| self.annotation(&t.type_annotation))
+            .transpose()?;
+        if let (Some(k), Some(t)) = (&key, &result) {
+            self.values.insert(
+                k.clone(),
+                T::Function(args.clone().into(), t.clone().into(), true),
+            );
+        }
+        if let Some(k) = &key {
+            self.functions.push((k.clone(), result.is_some()));
+        }
+        let (ty, write) = self.body(body, args, result, false)?;
+        if key.is_some() {
+            self.functions.pop();
+        }
+        if let Some(k) = key {
+            self.active.remove(&k);
+            if reads != self.session_reads {
+                self.session_bindings.insert(k.clone());
+            }
+            self.values.insert(k, ty.clone());
+        }
+        self.save(f.id.as_ref().map_or(f.span, |id| id.span), &ty)?;
+        Ok((ty, write))
+    }
+
+    pub(super) fn arrow(
+        &mut self,
+        f: &'a ArrowFunctionExpression<'a>,
+        ctx: &[Ty],
+        result: Option<Ty>,
+    ) -> Result<(Ty, Option<Span>)> {
+        if f.r#async || f.type_parameters.is_some() {
+            return Err(self.bad(f.span, "write a synchronous arrow with concrete parameters"));
+        }
+        if f.params.items.len() > ctx.len() && !ctx.is_empty() {
+            return Err(self.error(f.span, "too many callback parameters"));
+        }
+        let args = self.parameters(&f.params, ctx)?;
+        let expected = if let Some(a) = &f.return_type {
+            Some(self.annotation(&a.type_annotation)?)
+        } else {
+            result.clone()
+        };
+        let (t, write) = self.body(&f.body, args, expected, f.expression)?;
+        if let (Some(want), T::Function(_, actual, _)) = (result, &t) {
+            self.require(actual, &want, f.span)?
+        }
+        Ok((t, write))
+    }
+    fn body(
+        &mut self,
+        body: &'a FunctionBody<'a>,
+        args: Vec<Ty>,
+        expected: Option<Ty>,
+        expression: bool,
+    ) -> Result<(Ty, Option<Span>)> {
+        self.bodies.push(body.span);
+        let prior = std::mem::take(&mut self.flow);
+        for ((key, path), ty) in &prior.facts {
+            if path.is_empty() && self.sources[key.0.as_str()].stable.contains(&key.1) {
+                self.flow.facts.insert((key.clone(), vec![]), ty.clone());
+            }
+        }
+        let mut results = vec![];
+        let ends = if expression
+            && let [Statement::ExpressionStatement(st)] = body.statements.as_slice()
+        {
+            results.push(self.expr(&st.expression, expected.as_ref())?);
+            true
+        } else {
+            self.block(&body.statements, expected.as_ref(), &mut results)?
+        };
+        self.bodies.pop();
+        let write = std::mem::replace(&mut self.flow, prior).first_write;
+        if !ends {
+            results.push(T::Undefined)
+        }
+        let result = if let Some(t) = expected {
+            for x in results {
+                self.require(&x, &t, body.span)?
+            }
+            t
+        } else {
+            let mut it = results.into_iter();
+            let mut t = it.next().unwrap_or(T::Void).wide();
+            for x in it {
+                t = self.join(t, x.wide(), body.span)?
+            }
+            t
+        };
+        // An inline reducer returns its accumulator to the next iteration
+        // within the same function.
+        if result.contains_local_collection()
+            && !self
+                .inline_reducer
+                .is_some_and(|reducer| std::ptr::eq(reducer, body))
+        {
+            return Err(self.error(body.span, "Map and Set must stay in the function"));
+        }
+        Ok((
+            T::Function(args.into(), result.into(), write.is_some()),
+            write,
+        ))
+    }
+    fn block(
+        &mut self,
+        stmts: &'a [Statement<'a>],
+        expected: Option<&Ty>,
+        results: &mut Vec<Ty>,
+    ) -> Result<bool> {
+        let mut ends = false;
+        for st in stmts {
+            ends |= self.statement(st, expected, results)?
+        }
+        Ok(ends)
+    }
+    fn declaration(&mut self, d: &'a Declaration<'a>) -> Result<()> {
+        use Declaration::*;
+        match d {
+            VariableDeclaration(v) => {
+                if v.declare {
+                    return Err(self.bad(v.span, "ambient declaration"));
+                }
+                for d in &v.declarations {
+                    if let Some(id) = d.id.get_binding_identifier()
+                        && self.exchange.contains_key(&self.key(id)?)
+                    {
+                        continue;
+                    }
+                    let reads = self.session_reads;
+                    self.variable(d)?;
+                    self.session_reads = reads;
+                }
+            }
+            FunctionDeclaration(f) => {
+                let reads = self.session_reads;
+                self.function(f)?;
+                self.session_reads = reads;
+            }
+            TSTypeAliasDeclaration(a) => {
+                if a.declare {
+                    return Err(self.bad(a.span, "ambient declaration"));
+                }
+                if a.type_parameters.is_none() {
+                    self.expand(self.key(&a.id)?.1, &[], a.span)?;
+                }
+            }
+            TSInterfaceDeclaration(i) => {
+                if i.declare {
+                    return Err(self.bad(i.span, "ambient declaration"));
+                }
+                if i.type_parameters.is_none() {
+                    self.expand(self.key(&i.id)?.1, &[], i.span)?;
+                }
+            }
+            ClassDeclaration(_)
+            | TSEnumDeclaration(_)
+            | TSModuleDeclaration(_)
+            | TSGlobalDeclaration(_)
+            | TSImportEqualsDeclaration(_) => {
+                return Err(self.bad(d.span(), "write a record or function declaration"));
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn statement(
+        &mut self,
+        st: &'a Statement<'a>,
+        expected: Option<&Ty>,
+        results: &mut Vec<Ty>,
+    ) -> Result<bool> {
+        use Statement::*;
+        self.step(|c| {
+            if let Some(d) = st.as_declaration() {
+                c.declaration(d)?;
+                return Ok(false);
+            }
+            match st {
+                EmptyStatement(_) | ImportDeclaration(_) | ExportAllDeclaration(_) => {}
+                ExportNamedDeclaration(e) => {
+                    if let Some(d) = &e.declaration {
+                        c.declaration(d)?
+                    }
+                }
+                ExportDefaultDeclaration(e) => {
+                    if let Some(x) = e.declaration.as_expression() {
+                        c.expr(x, None)?;
+                    } else if let ExportDefaultDeclarationKind::FunctionDeclaration(f) =
+                        &e.declaration
+                    {
+                        c.function(f)?;
+                    } else {
+                        return Err(c.bad(e.span, "write a value export"));
+                    }
+                }
+                ExpressionStatement(e) => {
+                    c.expr(&e.expression, None)?;
+                }
+                BlockStatement(b) => return c.block(&b.body, expected, results),
+                ReturnStatement(r) => {
+                    let t = if let Some(e) = &r.argument {
+                        c.expr(e, expected)?
+                    } else {
+                        T::Undefined
+                    };
+                    if let Some(w) = expected {
+                        c.require(&t, w, r.span)?
+                    }
+                    results.push(t);
+                    return Ok(true);
+                }
+                ThrowStatement(t) => {
+                    c.expr(&t.argument, None)?;
+                    return Ok(true);
+                }
+                BreakStatement(_) | ContinueStatement(_) => return Ok(true),
+                IfStatement(i) => {
+                    let reads = c.session_reads;
+                    c.expr(&i.test, None)?;
+                    let guard = c.session_guard;
+                    c.session_guard |= reads != c.session_reads;
+                    let original = c.flow.facts.clone();
+                    c.narrow(&i.test, true)?;
+                    let a = c.statement(&i.consequent, expected, results)?;
+                    let yes = std::mem::replace(&mut c.flow.facts, original);
+                    c.narrow(&i.test, false)?;
+                    let b = if let Some(alt) = &i.alternate {
+                        c.statement(alt, expected, results)?
+                    } else {
+                        false
+                    };
+                    if !a {
+                        if b {
+                            c.flow.facts = yes
+                        } else {
+                            c.flow.facts.retain(|k, v| yes.get(k) == Some(v));
+                        }
+                    }
+                    c.session_guard = guard;
+                    return Ok(a && b);
+                }
+                SwitchStatement(sw) => {
+                    let t = c.expr(&sw.discriminant, None)?;
+                    let mut left = match &t {
+                        T::Union(xs) => (**xs).clone(),
+                        _ => vec![t],
+                    };
+                    let orig = c.flow.facts.clone();
+                    let mut ends = true;
+                    for case in &sw.cases {
+                        c.flow.facts = orig.clone();
+                        if let Some(test) = &case.test {
+                            let value = c.expr(test, None)?;
+                            left.retain(|t| t != &value);
+                            c.refine(&sw.discriminant, &value, true)?
+                        } else {
+                            left.clear()
+                        }
+                        ends &= c.block(&case.consequent, expected, results)?;
+                    }
+                    c.flow.facts.clear();
+                    if !left.is_empty() {
+                        return Err(c.error(sw.span, "non-exhaustive switch"));
+                    }
+                    return Ok(ends);
+                }
+                ForOfStatement(f) => {
+                    let t = c
+                        .expr(&f.right, None)?
+                        .item()
+                        .ok_or_else(|| c.error(f.span, "expected an iterable"))?;
+                    let ForStatementLeft::VariableDeclaration(v) = &f.left else {
+                        return Err(c.bad(f.span, "declare a loop variable"));
+                    };
+                    for d in &v.declarations {
+                        c.bind(&d.id, t.clone())?
+                    }
+                    c.statement(&f.body, expected, results)?;
+                    c.flow.facts.clear();
+                }
+                ForStatement(f) => {
+                    if let Some(init) = &f.init {
+                        if let ForStatementInit::VariableDeclaration(v) = init {
+                            for d in &v.declarations {
+                                c.variable(d)?;
+                            }
+                        } else if let Some(x) = init.as_expression() {
+                            c.expr(x, None)?;
+                        }
+                    }
+                    if let Some(e) = &f.test {
+                        c.expr(e, None)?;
+                    }
+                    c.statement(&f.body, expected, results)?;
+                    if let Some(e) = &f.update {
+                        c.expr(e, None)?;
+                    }
+                    c.flow.facts.clear();
+                }
+                WhileStatement(w) => {
+                    c.expr(&w.test, None)?;
+                    c.statement(&w.body, expected, results)?;
+                    c.flow.facts.clear();
+                }
+                DoWhileStatement(w) => {
+                    c.statement(&w.body, expected, results)?;
+                    c.expr(&w.test, None)?;
+                    c.flow.facts.clear();
+                }
+                DebuggerStatement(_)
+                | ForInStatement(_)
+                | LabeledStatement(_)
+                | TryStatement(_)
+                | WithStatement(_)
+                | TSExportAssignment(_)
+                | TSNamespaceExportDeclaration(_)
+                | VariableDeclaration(_)
+                | FunctionDeclaration(_)
+                | ClassDeclaration(_)
+                | TSTypeAliasDeclaration(_)
+                | TSInterfaceDeclaration(_)
+                | TSEnumDeclaration(_)
+                | TSModuleDeclaration(_)
+                | TSGlobalDeclaration(_)
+                | TSImportEqualsDeclaration(_) => {
+                    return Err(c.bad(st.span(), "unsupported statement"));
+                }
+            }
+            Ok(false)
+        })
+    }
+}

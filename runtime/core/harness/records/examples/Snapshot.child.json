@@ -1,0 +1,174 @@
+{
+  "schema": {
+    "name": "Snapshot",
+    "revision": 5
+  },
+  "session": "ses_91c2",
+  "opened": 1797238825800,
+  "profile_name": "research",
+  "profile": {
+    "model": {
+      "gateway": "primary",
+      "model": "example-small"
+    },
+    "limits": {
+      "model_requests": 3,
+      "tool_calls": 12,
+      "elapsed_ms": 120000,
+      "output_bytes": 65536,
+      "model_attempts": 2
+    },
+    "ceiling": {
+      "confidentiality": [],
+      "integrity": []
+    },
+    "enforcement": "enforce-explicit",
+    "context_replacement": {
+      "when": "never"
+    },
+    "providers": [
+      {
+        "name": "web",
+        "source": {
+          "built_in": {
+            "provider": "web"
+          }
+        },
+        "trust": "labeled-by-origin",
+        "required": true,
+        "tools": [
+          "fetch",
+          "submit_form"
+        ],
+        "default_label": {
+          "confidentiality": [],
+          "integrity": []
+        },
+        "mediator": "web-forms",
+        "destination": {
+          "kind": "open-internet"
+        }
+      },
+      {
+        "name": "browser",
+        "source": {
+          "tool_endpoint": {
+            "connect": {
+              "loopback": "127.0.0.1:7801"
+            },
+            "secret": {
+              "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+            }
+          }
+        },
+        "trust": "unvouched",
+        "required": false,
+        "tools": [
+          "open_page"
+        ],
+        "default_label": {
+          "confidentiality": [],
+          "integrity": []
+        },
+        "destination": {
+          "kind": "site",
+          "site": "example.com"
+        }
+      }
+    ],
+    "loop_tools": [
+      "finish"
+    ],
+    "working_directory": "/",
+    "network": {
+      "posture": "general"
+    }
+  },
+  "model": {
+    "gateway": "primary",
+    "adapter": "chat",
+    "format": "chat-completions",
+    "model": "example-small",
+    "compacts": false
+  },
+  "credential": {
+    "owner": "bakery-operations",
+    "source": "the harness's home"
+  },
+  "workspace": "/srv/bakery/research",
+  "providers": [
+    {
+      "name": "web",
+      "state": {
+        "state": "opened"
+      },
+      "tools": [
+        {
+          "name": "fetch",
+          "title": "Fetch a page",
+          "description": "Fetches a page of the web.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ]
+          },
+          "effect": "read",
+          "concurrent": true,
+          "runs_in": "process"
+        },
+        {
+          "name": "submit_form",
+          "title": "Submit a form",
+          "description": "Submits a form of a page of the web.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ]
+          },
+          "effect": "external",
+          "concurrent": false,
+          "runs_in": "process"
+        }
+      ]
+    },
+    {
+      "name": "browser",
+      "state": {
+        "state": "left-out",
+        "reason": "The browser host refused the connection."
+      }
+    }
+  ],
+  "tools": [
+    "fetch",
+    "submit_form",
+    "finish"
+  ],
+  "reduced_assurance": [
+    {
+      "reason": "unvouched-provider",
+      "provider": "browser"
+    },
+    {
+      "reason": "general-network"
+    }
+  ],
+  "attribution": {},
+  "parent": {
+    "session": "ses_7f3a",
+    "run": "run_1",
+    "call": "run_1:resp_3:0"
+  }
+}

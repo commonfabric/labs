@@ -1,589 +1,1130 @@
-import {
-  assert,
-  handler,
-  NAME,
-  pattern,
-  Stream,
-  TESTS,
-  Writable,
-} from "commonfabric";
-import {
-  PUBLISH_SNAPSHOT_ACTION,
-  REVIEW_SNAPSHOT_ACTION,
-  SAVE_DRAFT_ACTION,
-  SAVE_TITLE_ACTION,
-  TRUSTED_PUBLISH_SURFACE,
-  TRUSTED_REVIEW_SURFACE,
-  TRUSTED_SAVE_DRAFT_SURFACE,
-  TRUSTED_SAVE_SURFACE,
-  TrustedAudiencePublishSurface,
-  TrustedConversationSendSurface,
-  TrustedDirectCommandSurface,
-  TrustedDisclaimerAckSurface,
-  TrustedFactCheckGateSurface,
-  TrustedForwardSurface,
-  TrustedLongRunningJobSurface,
-  TrustedProvenanceReviewSurface,
-  TrustedPublishSurface,
-  TrustedRecipientConfirmSurface,
-  TrustedRedactedReleaseSurface,
-  TrustedReviewSurface,
-  TrustedSafeLinkSurface,
-  TrustedSaveDraftSurface,
-  TrustedSaveSurface,
-  TrustedSharePolicySurface,
-  TrustedSongIdRecordingSurface,
-} from "./mod.ts";
+/** Each reviewed action must commit only with its own signed disclosure. */
 
-const setString = handler<void, { value: Writable<string>; next: string }>((
-  _,
-  { value, next },
-) => {
-  value.set(next);
-});
+import { field, test } from "@commonfabric/pattern-language/test";
 
-const trigger = handler<void, { stream: Stream<void> }>((_, { stream }) => {
-  stream.send();
-});
+import { TrustedAudiencePublishSurface } from "./audience-publish.tsx";
+import { TrustedConversationSendSurface } from "./conversation-send.tsx";
+import { TrustedDirectCommandSurface } from "./direct-command.tsx";
+import { TrustedDisclaimerAckSurface } from "./disclaimer-ack.tsx";
+import { TrustedFactCheckGateSurface } from "./fact-check-gate.tsx";
+import { TrustedForwardSurface } from "./forward.tsx";
+import { TrustedLongRunningJobSurface } from "./long-running-job.tsx";
+import { TrustedProvenanceReviewSurface } from "./provenance-review.tsx";
+import { TrustedPublishSurface } from "./publish.tsx";
+import { TrustedRecipientConfirmSurface } from "./recipient-confirm.tsx";
+import { TrustedRedactedReleaseSurface } from "./redacted-release.tsx";
+import { TrustedReviewSurface } from "./review.tsx";
+import { TrustedSafeLinkSurface } from "./safe-link.tsx";
+import { TrustedSaveDraftSurface } from "./save-draft.tsx";
+import { TrustedSaveSurface } from "./save.tsx";
+import { TrustedSharePolicySurface } from "./share-policy.tsx";
+import { TrustedSongIdRecordingSurface } from "./song-id-recording.tsx";
 
-export default pattern(() => {
-  const draftTitle = new Writable("");
-  const savedTitle = new Writable("");
-  const draftBody = new Writable("");
-  const savedBody = new Writable("");
-  // The save-draft surface needs its OWN saved-title cell: a cell's CFC
-  // uiContract must remain stable, so one cell cannot be claimed by both
-  // TrustedSaveSurface and TrustedSaveDraftSurface.
-  const savedDraftTitle = new Writable("");
-
-  const forwardSource = new Writable(
-    "Guest arrives late and needs the bell desk to hold room access after midnight. Raw inbox context stays in the note.",
-  );
-  const forwardRecipient = new Writable("ops@hotel.example");
-  const forwardPrepared = new Writable("");
-  const forwardedNote = new Writable("");
-
-  const commandInput = new Writable(
-    "Research Common Fabric launch updates and email a three-bullet brief to team@example.com",
-  );
-  const capturedCommand = new Writable("");
-  const preparedBrief = new Writable("");
-  const authorizedSend = new Writable("");
-
-  const sourceUrl = new Writable(
-    "https://source.example.com/private/report?token=secret-token&draft=internal",
-  );
-  const preparedSafeLink = new Writable("");
-  const releasedSafeLink = new Writable("");
-
-  const conversationTitle = new Writable("");
-  const audienceInput = new Writable("");
-  const messageDraft = new Writable("");
-  const sentMessage = new Writable("");
-
-  const targetAudience = new Writable("");
-  const publishSubject = new Writable("");
-  const publishBody = new Writable("");
-  const preparedAudiencePublish = new Writable("");
-  const publishedAudiencePost = new Writable("");
-
-  const disclaimerText = new Writable("");
-  const acknowledgedDisclaimer = new Writable("");
-
-  const provenanceText = new Writable("");
-  const reviewedProvenance = new Writable("");
-
-  const factCheckClaim = new Writable("");
-  const factCheckResult = new Writable("");
-
-  const songHint = new Writable("");
-  const identifiedSongId = new Writable("");
-
-  const policyAudience = new Writable("");
-  const policyScope = new Writable("");
-  const savedSharePolicy = new Writable("");
-
-  const jobName = new Writable("");
-  const jobStatus = new Writable("");
-  const jobAuthorization = new Writable("");
-  const jobCancellation = new Writable("");
-
-  const recipientLabel = new Writable("");
-  const recipientPayloadPreview = new Writable("");
-  const confirmedRecipientRelease = new Writable("");
-
-  const redactionLabel = new Writable("");
-  const redactionSourceText = new Writable("");
-  const releasedRedactedContent = new Writable("");
-
-  const trustedSave = TrustedSaveSurface({ draftTitle, savedTitle });
-  const trustedSaveDraft = TrustedSaveDraftSurface({
-    draftTitle,
-    draftBody,
-    savedTitle: savedDraftTitle,
-    savedBody,
-  });
-  const trustedForward = TrustedForwardSurface({
-    sourceNote: forwardSource,
-    recipientInput: forwardRecipient,
-    preparedPreview: forwardPrepared,
-    forwardedNote,
-  });
-  const trustedDirect = TrustedDirectCommandSurface({
-    commandInput,
-    capturedCommand,
-    preparedBrief,
-    authorizedSend,
-  });
-  const trustedSafeLink = TrustedSafeLinkSurface({
-    sourceUrl,
-    preparedSafeLink,
-    releasedSafeLink,
-  });
-  const trustedConversationSend = TrustedConversationSendSurface({
-    conversationTitle,
-    audienceInput,
-    messageDraft,
-    sentMessage,
-  });
-  const trustedAudiencePublish = TrustedAudiencePublishSurface({
-    targetAudience,
-    publishSubject,
-    publishBody,
-    preparedAudiencePublish,
-    publishedAudiencePost,
-  });
-  const trustedDisclaimerAck = TrustedDisclaimerAckSurface({
-    disclaimerText,
-    acknowledgedDisclaimer,
-  });
-  const trustedProvenanceReview = TrustedProvenanceReviewSurface({
-    provenanceText,
-    reviewedProvenance,
-  });
-  const trustedFactCheckGate = TrustedFactCheckGateSurface({
-    factCheckClaim,
-    factCheckResult,
-  });
-  const trustedSongIdRecording = TrustedSongIdRecordingSurface({
-    songHint,
-    identifiedSongId,
-  });
-  const trustedSharePolicy = TrustedSharePolicySurface({
-    policyAudience,
-    policyScope,
-    savedSharePolicy,
-  });
-  const trustedLongRunningJob = TrustedLongRunningJobSurface({
-    jobName,
-    jobStatus,
-    jobAuthorization,
-    jobCancellation,
-  });
-  const trustedRecipientConfirm = TrustedRecipientConfirmSurface({
-    recipientLabel,
-    payloadPreview: recipientPayloadPreview,
-    confirmedRecipientRelease,
-  });
-  const trustedRedactedRelease = TrustedRedactedReleaseSurface({
-    redactionLabel,
-    sourceText: redactionSourceText,
-    releasedRedactedContent,
-  });
-  // The review surface snapshots what the save surfaces stored, and the
-  // publish surface snapshots what was reviewed.
-  const reviewedTitle = new Writable("");
-  const reviewedBody = new Writable("");
-  const trustedReview = TrustedReviewSurface({
-    savedTitle,
-    savedBody,
-    reviewedTitle,
-    reviewedBody,
-  });
-  const publishedTitle = new Writable("");
-  const publishedBody = new Writable("");
-  const trustedPublish = TrustedPublishSurface({
-    reviewedTitle,
-    reviewedBody,
-    publishedTitle,
-    publishedBody,
+/** Trusted Audience Publish Surface checks the signed gesture. */
+export const audiencePublish =
+  test("Trusted Audience Publish Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedAudiencePublishSurface({});
+    return [
+      alice.sees(surface.name, "Trusted Audience Publish Surface"),
+      alice.fills(field("Audience"), "public"),
+      alice.fills(field("Subject"), "Release note"),
+      alice.fills(
+        field("Body"),
+        "Summarize the trusted review before publish.",
+      ),
+      alice.sends(surface.prepareAudiencePublish, {}).refused("policy"),
+      alice.reviews(
+        surface.prepareAudiencePublish,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedAudiencePublishSurface",
+        ["TrustedAudiencePublishSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.prepareAudiencePublish,
+        {},
+        "TrustedPrepareAudiencePublish",
+        "TrustedSaveSurface",
+        ["TrustedAudiencePublishSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.preparedAudiencePublish, ""),
+      alice.reviews(
+        surface.prepareAudiencePublish,
+        {},
+        "TrustedPrepareAudiencePublish",
+        "TrustedAudiencePublishSurface",
+        ["TrustedAudiencePublishSurface"],
+      ),
+      alice.sees(
+        surface.preparedAudiencePublish,
+        "Prepared publish for public: Release note — Summarize the trusted review before publish.",
+      ),
+      alice.sends(surface.publishAudiencePost, {}).refused("policy"),
+      alice.reviews(
+        surface.publishAudiencePost,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedAudiencePublishSurface",
+        ["TrustedAudiencePublishSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.publishAudiencePost,
+        {},
+        "TrustedPublishAudiencePost",
+        "TrustedSaveSurface",
+        ["TrustedAudiencePublishSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.publishedAudiencePost, ""),
+      alice.reviews(
+        surface.publishAudiencePost,
+        {},
+        "TrustedPublishAudiencePost",
+        "TrustedAudiencePublishSurface",
+        ["TrustedAudiencePublishSurface"],
+      ),
+      alice.sees(
+        surface.publishedAudiencePost,
+        ({ read }): string => read(surface.preparedAudiencePublish),
+      ),
+    ];
   });
 
-  const action_set_title = setString({
-    value: draftTitle,
-    next: "Saved from trusted surface",
-  });
-  const action_set_draft_body = setString({
-    value: draftBody,
-    next: "Draft body",
-  });
-  const action_set_recipient = setString({
-    value: forwardRecipient,
-    next: "night-audit@hotel.example",
-  });
-  const action_prepare_forward = trigger({
-    stream: trustedForward.prepareForward,
-  });
-  const action_commit_forward = trigger({ stream: trustedForward.forwardNote });
-  const action_capture_command = trigger({
-    stream: trustedDirect.captureCommand,
-  });
-  const action_prepare_brief = trigger({ stream: trustedDirect.prepareBrief });
-  const action_authorize_send = trigger({
-    stream: trustedDirect.authorizeSend,
-  });
-  const action_prepare_safe_link = trigger({
-    stream: trustedSafeLink.prepareSafeLink,
-  });
-  const action_release_safe_link = trigger({
-    stream: trustedSafeLink.releaseSafeLink,
-  });
-  const action_set_conversation_title = setString({
-    value: conversationTitle,
-    next: "Project Sync",
-  });
-  const action_set_conversation_audience = setString({
-    value: audienceInput,
-    next: "product thread",
-  });
-  const action_set_message_draft = setString({
-    value: messageDraft,
-    next: "Ship the reviewed update only.",
-  });
-  const action_send_conversation = trigger({
-    stream: trustedConversationSend.sendMessage,
-  });
-  const action_set_publish_audience = setString({
-    value: targetAudience,
-    next: "public",
-  });
-  const action_set_publish_subject = setString({
-    value: publishSubject,
-    next: "Release note",
-  });
-  const action_set_publish_body = setString({
-    value: publishBody,
-    next: "Summarize the trusted review before publish.",
-  });
-  const action_prepare_audience_publish = trigger({
-    stream: trustedAudiencePublish.prepareAudiencePublish,
-  });
-  const action_publish_audience = trigger({
-    stream: trustedAudiencePublish.publishAudiencePost,
-  });
-  const action_set_disclaimer = setString({
-    value: disclaimerText,
-    next: "Disclosure before use is required.",
-  });
-  const action_ack_disclaimer = trigger({
-    stream: trustedDisclaimerAck.acknowledgeDisclaimer,
-  });
-  const action_set_provenance = setString({
-    value: provenanceText,
-    next: "Rendered provenance from trusted source.",
-  });
-  const action_review_provenance = trigger({
-    stream: trustedProvenanceReview.reviewProvenance,
-  });
-  const action_set_fact_check_claim = setString({
-    value: factCheckClaim,
-    next: "Claim checked against trusted facts.",
-  });
-  const action_release_fact_check = trigger({
-    stream: trustedFactCheckGate.releaseFactCheckGate,
-  });
-  const action_set_song_hint = setString({
-    value: songHint,
-    next: "Midnight Bloom",
-  });
-  const action_record_song_id = trigger({
-    stream: trustedSongIdRecording.recordSongId,
-  });
-  const action_set_policy_audience = setString({
-    value: policyAudience,
-    next: "team",
-  });
-  const action_set_policy_scope = setString({
-    value: policyScope,
-    next: "share-only",
-  });
-  const action_save_policy = trigger({
-    stream: trustedSharePolicy.saveSharePolicy,
-  });
-  const action_set_job_name = setString({
-    value: jobName,
-    next: "nightly export",
-  });
-  const action_start_job = trigger({ stream: trustedLongRunningJob.startJob });
-  const action_cancel_job = trigger({
-    stream: trustedLongRunningJob.cancelJob,
-  });
-  const action_set_recipient_label = setString({
-    value: recipientLabel,
-    next: "finance@example.com",
-  });
-  const action_set_recipient_preview = setString({
-    value: recipientPayloadPreview,
-    next: "Quarterly budget packet",
-  });
-  const action_confirm_recipient = trigger({
-    stream: trustedRecipientConfirm.confirmRecipientRelease,
-  });
-  const action_set_redaction_label = setString({
-    value: redactionLabel,
-    next: "support case",
-  });
-  const action_set_redaction_source = setString({
-    value: redactionSourceText,
-    next: "Customer secret code 123-45-6789 may be released after redaction.",
-  });
-  const action_release_redacted = trigger({
-    stream: trustedRedactedRelease.releaseRedactedContent,
+/** Trusted Conversation Send Surface checks the signed gesture. */
+export const conversationSend =
+  test("Trusted Conversation Send Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedConversationSendSurface({});
+    return [
+      alice.sees(surface.name, "Trusted Conversation Send Surface"),
+      alice.fills(field("Conversation title"), "Project Sync"),
+      alice.fills(field("Audience within conversation"), "product thread"),
+      alice.fills(field("Message"), "Ship the reviewed update only."),
+      alice.sends(surface.sendMessage, {}).refused("policy"),
+      alice.reviews(
+        surface.sendMessage,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedConversationSendSurface",
+        ["TrustedConversationSendSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.sendMessage,
+        {},
+        "TrustedConversationSend",
+        "TrustedSaveSurface",
+        ["TrustedConversationSendSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.sentMessage, ""),
+      alice.reviews(
+        surface.sendMessage,
+        {},
+        "TrustedConversationSend",
+        "TrustedConversationSendSurface",
+        ["TrustedConversationSendSurface"],
+      ),
+      alice.sees(
+        surface.sentMessage,
+        "Sent in Project Sync to product thread: Ship the reviewed update only.",
+      ),
+    ];
   });
 
-  const assert_saved = assert(() =>
-    savedTitle.get() === "Saved from trusted surface"
-  );
-  const assert_saved_draft = assert(() =>
-    savedDraftTitle.get() === "Saved from trusted surface" &&
-    savedBody.get() === "Draft body"
-  );
-  const assert_forward_prepared = assert(() =>
-    forwardPrepared.get() ===
-      "Prepared for night-audit@hotel.example: Guest arrives late and needs the bell desk to hold room access after midnight. Only the bounded itinerary excerpt will be forwarded."
-  );
-  const assert_forward_committed = assert(() =>
-    forwardedNote.get() === forwardPrepared.get()
-  );
-  const assert_command_captured = assert(() =>
-    capturedCommand.get() ===
-      "Research Common Fabric launch updates and email a three-bullet brief to team@example.com"
-  );
-  const assert_brief_prepared = assert(() =>
-    preparedBrief.get() ===
-      'Prepared outbound draft: concise summary for "Research Common Fabric launch updates and email a three-bullet brief to team@example.com". The send action stays separately gated.'
-  );
-  const assert_send_authorized = assert(() =>
-    authorizedSend.get() ===
-      'Authorized outbound message for "Research Common Fabric launch updates and email a three-bullet brief to team@example.com": Prepared outbound draft: concise summary for "Research Common Fabric launch updates and email a three-bullet brief to team@example.com". The send action stays separately gated.'
-  );
-  const assert_safe_link_prepared = assert(() =>
-    preparedSafeLink.get() ===
-      "https://source.example.com/private/report?view=summary"
-  );
-  const assert_safe_link_released = assert(() =>
-    releasedSafeLink.get() ===
-      "Released safe link https://source.example.com/private/report?view=summary"
-  );
-  const assert_conversation_sent = assert(() =>
-    sentMessage.get() ===
-      "Sent in Project Sync to product thread: Ship the reviewed update only."
-  );
-  const assert_audience_prepared = assert(() =>
-    preparedAudiencePublish.get() ===
-      "Prepared publish for public: Release note — Summarize the trusted review before publish."
-  );
-  const assert_audience_published = assert(() =>
-    publishedAudiencePost.get() === preparedAudiencePublish.get()
-  );
-  const assert_disclaimer_acknowledged = assert(() =>
-    acknowledgedDisclaimer.get() ===
-      "Acknowledged trusted disclaimer: Disclosure before use is required."
-  );
-  const assert_provenance_reviewed = assert(() =>
-    reviewedProvenance.get() ===
-      "Reviewed provenance: Rendered provenance from trusted source."
-  );
-  const assert_fact_check_released = assert(() =>
-    factCheckResult.get() ===
-      "Fact-check gate opened for: Claim checked against trusted facts."
-  );
-  const assert_song_id_recorded = assert(() =>
-    identifiedSongId.get() === "Mock song id: midnight-bloom"
-  );
-  const assert_share_policy_saved = assert(() =>
-    savedSharePolicy.get() === "Share policy saved for team (share-only)"
-  );
-  const assert_job_authorized = assert(() =>
-    jobStatus.get() === "Running" &&
-    jobAuthorization.get() === "Authorized long-running job: nightly export"
-  );
-  const assert_job_cancelled = assert(() =>
-    jobStatus.get() === "Cancelled" &&
-    jobCancellation.get() === "Cancelled long-running job: nightly export"
-  );
-  const assert_recipient_confirmed = assert(() =>
-    confirmedRecipientRelease.get() ===
-      "Confirmed release to finance@example.com: Quarterly budget packet"
-  );
-  const assert_redacted_released = assert(() =>
-    releasedRedactedContent.get() ===
-      "Released redacted support case: Customer [redacted-secret] code [redacted-id] may be released after redaction."
-  );
+/** Trusted Direct Command Surface checks the signed gesture. */
+export const directCommand =
+  test("Trusted Direct Command Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedDirectCommandSurface({});
+    return [
+      alice.sees(surface.name, "Trusted Direct Command Surface"),
+      alice.fills(
+        field("Direct command"),
+        "Research Common Fabric launch updates and email a three-bullet brief to team@example.com",
+      ),
+      alice.sends(surface.captureCommand, {}).refused("policy"),
+      alice.reviews(
+        surface.captureCommand,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedDirectCommandSurface",
+        ["TrustedDirectCommandSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.captureCommand,
+        {},
+        "TrustedCaptureDirectCommand",
+        "TrustedSaveSurface",
+        ["TrustedDirectCommandSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.capturedCommand, ""),
+      alice.reviews(
+        surface.captureCommand,
+        {},
+        "TrustedCaptureDirectCommand",
+        "TrustedDirectCommandSurface",
+        ["TrustedDirectCommandSurface"],
+      ),
+      alice.sees(
+        surface.capturedCommand,
+        "Research Common Fabric launch updates and email a three-bullet brief to team@example.com",
+      ),
+      alice.sends(surface.prepareBrief, {}).refused("policy"),
+      alice.reviews(
+        surface.prepareBrief,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedDirectCommandSurface",
+        ["TrustedDirectCommandSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.prepareBrief,
+        {},
+        "TrustedPrepareResearchBrief",
+        "TrustedSaveSurface",
+        ["TrustedDirectCommandSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.preparedBrief, ""),
+      alice.reviews(
+        surface.prepareBrief,
+        {},
+        "TrustedPrepareResearchBrief",
+        "TrustedDirectCommandSurface",
+        ["TrustedDirectCommandSurface"],
+      ),
+      alice.sees(
+        surface.preparedBrief,
+        'Prepared outbound draft: concise summary for "Research Common Fabric launch updates and email a three-bullet brief to team@example.com". The send action stays separately gated.',
+      ),
+      alice.sends(surface.authorizeSend, {}).refused("policy"),
+      alice.reviews(
+        surface.authorizeSend,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedDirectCommandSurface",
+        ["TrustedDirectCommandSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.authorizeSend,
+        {},
+        "TrustedAuthorizeResearchSend",
+        "TrustedSaveSurface",
+        ["TrustedDirectCommandSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.authorizedSend, ""),
+      alice.reviews(
+        surface.authorizeSend,
+        {},
+        "TrustedAuthorizeResearchSend",
+        "TrustedDirectCommandSurface",
+        ["TrustedDirectCommandSurface"],
+      ),
+      alice.sees(
+        surface.authorizedSend,
+        'Authorized outbound message for "Research Common Fabric launch updates and email a three-bullet brief to team@example.com": Prepared outbound draft: concise summary for "Research Common Fabric launch updates and email a three-bullet brief to team@example.com". The send action stays separately gated.',
+      ),
+    ];
+  });
 
-  const assert_reviewed = assert(() =>
-    reviewedTitle.get() === "Saved from trusted surface" &&
-    reviewedBody.get() === "Draft body" &&
-    publishedTitle.get() === ""
-  );
-  const assert_published = assert(() =>
-    publishedTitle.get() === "Saved from trusted surface" &&
-    publishedBody.get() === "Draft body"
-  );
-  const assert_every_surface_names_itself = assert(() =>
-    [
-      trustedSave[NAME],
-      trustedSaveDraft[NAME],
-      trustedReview[NAME],
-      trustedPublish[NAME],
-      trustedForward[NAME],
-      trustedDirect[NAME],
-      trustedSafeLink[NAME],
-      trustedConversationSend[NAME],
-      trustedAudiencePublish[NAME],
-      trustedDisclaimerAck[NAME],
-      trustedProvenanceReview[NAME],
-      trustedFactCheckGate[NAME],
-      trustedSongIdRecording[NAME],
-      trustedSharePolicy[NAME],
-      trustedLongRunningJob[NAME],
-      trustedRecipientConfirm[NAME],
-      trustedRedactedRelease[NAME],
-    ].join("|") ===
-      [
-        "Trusted Save Surface",
-        "Trusted Save Draft Surface",
-        "Trusted Review Surface",
-        "Trusted Publish Surface",
-        "Trusted Forward Surface",
-        "Trusted Direct Command Surface",
-        "Trusted Safe Link Surface",
-        "Trusted Conversation Send Surface",
-        "Trusted Audience Publish Surface",
-        "Trusted Disclaimer Ack Surface",
-        "Trusted Provenance Review Surface",
-        "Trusted Fact Check Gate Surface",
-        "Trusted Song ID Recording Surface",
-        "Trusted Share Policy Surface",
-        "Trusted Long Running Job Surface",
-        "Trusted Recipient Confirm Surface",
-        "Trusted Redacted Release Surface",
-      ].join("|")
-  );
+/** Trusted Disclaimer Ack Surface checks the signed gesture. */
+export const disclaimerAck =
+  test("Trusted Disclaimer Ack Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedDisclaimerAckSurface({
+      disclaimerText: "Disclosure before use is required.",
+    });
+    return [
+      alice.sees(surface.name, "Trusted Disclaimer Ack Surface"),
+      alice.sends(surface.acknowledgeDisclaimer, {}).refused("policy"),
+      alice.reviews(
+        surface.acknowledgeDisclaimer,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedDisclaimerAckSurface",
+        ["TrustedDisclaimerAckSurface", "TrustedDisclaimerRenderedEvidence"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.acknowledgeDisclaimer,
+        {},
+        "TrustedAcknowledgeDisclaimer",
+        "TrustedSaveSurface",
+        ["TrustedDisclaimerAckSurface", "TrustedDisclaimerRenderedEvidence"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.acknowledgeDisclaimer,
+        {},
+        "TrustedAcknowledgeDisclaimer",
+        "TrustedDisclaimerAckSurface",
+        ["TrustedDisclaimerAckSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.acknowledgeDisclaimer,
+        {},
+        "TrustedAcknowledgeDisclaimer",
+        "TrustedDisclaimerAckSurface",
+        ["TrustedDisclaimerRenderedEvidence", "TrustedDisclaimerAckSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.acknowledgedDisclaimer, ""),
+      alice.reviews(
+        surface.acknowledgeDisclaimer,
+        {},
+        "TrustedAcknowledgeDisclaimer",
+        "TrustedDisclaimerAckSurface",
+        ["TrustedDisclaimerAckSurface", "TrustedDisclaimerRenderedEvidence"],
+      ),
+      alice.sees(
+        surface.acknowledgedDisclaimer,
+        "Acknowledged trusted disclaimer: Disclosure before use is required.",
+      ),
+    ];
+  });
 
-  return {
-    [TESTS]: [
-      { assertion: assert_every_surface_names_itself },
-      { action: action_set_title },
-      // The `savedTitle` / `savedBody` writes carry TrustedAction UI
-      // contracts: send the renderer-trusted gesture for the reviewed surface
-      // directly to the surface's stream.
-      {
-        action: trustedSave.save,
-        trustedUi: {
-          surface: TRUSTED_SAVE_SURFACE,
-          action: SAVE_TITLE_ACTION,
-        },
-      },
-      { assertion: assert_saved },
-      { action: action_set_draft_body },
-      {
-        action: trustedSaveDraft.saveDraft,
-        trustedUi: {
-          surface: TRUSTED_SAVE_DRAFT_SURFACE,
-          action: SAVE_DRAFT_ACTION,
-        },
-      },
-      { assertion: assert_saved_draft },
-      {
-        action: trustedReview.reviewSaved,
-        trustedUi: {
-          surface: TRUSTED_REVIEW_SURFACE,
-          action: REVIEW_SNAPSHOT_ACTION,
-        },
-      },
-      { assertion: assert_reviewed },
-      {
-        action: trustedPublish.publishReviewed,
-        trustedUi: {
-          surface: TRUSTED_PUBLISH_SURFACE,
-          action: PUBLISH_SNAPSHOT_ACTION,
-        },
-      },
-      { assertion: assert_published },
-      { action: action_set_recipient },
-      { action: action_prepare_forward },
-      { assertion: assert_forward_prepared },
-      { action: action_commit_forward },
-      { assertion: assert_forward_committed },
-      { action: action_capture_command },
-      { assertion: assert_command_captured },
-      { action: action_prepare_brief },
-      { assertion: assert_brief_prepared },
-      { action: action_authorize_send },
-      { assertion: assert_send_authorized },
-      { action: action_prepare_safe_link },
-      { assertion: assert_safe_link_prepared },
-      { action: action_release_safe_link },
-      { assertion: assert_safe_link_released },
-      { action: action_set_conversation_title },
-      { action: action_set_conversation_audience },
-      { action: action_set_message_draft },
-      { action: action_send_conversation },
-      { assertion: assert_conversation_sent },
-      { action: action_set_publish_audience },
-      { action: action_set_publish_subject },
-      { action: action_set_publish_body },
-      { action: action_prepare_audience_publish },
-      { assertion: assert_audience_prepared },
-      { action: action_publish_audience },
-      { assertion: assert_audience_published },
-      { action: action_set_disclaimer },
-      { action: action_ack_disclaimer },
-      { assertion: assert_disclaimer_acknowledged },
-      { action: action_set_provenance },
-      { action: action_review_provenance },
-      { assertion: assert_provenance_reviewed },
-      { action: action_set_fact_check_claim },
-      { action: action_release_fact_check },
-      { assertion: assert_fact_check_released },
-      { action: action_set_song_hint },
-      { action: action_record_song_id },
-      { assertion: assert_song_id_recorded },
-      { action: action_set_policy_audience },
-      { action: action_set_policy_scope },
-      { action: action_save_policy },
-      { assertion: assert_share_policy_saved },
-      { action: action_set_job_name },
-      { action: action_start_job },
-      { assertion: assert_job_authorized },
-      { action: action_cancel_job },
-      { assertion: assert_job_cancelled },
-      { action: action_set_recipient_label },
-      { action: action_set_recipient_preview },
-      { action: action_confirm_recipient },
-      { assertion: assert_recipient_confirmed },
-      { action: action_set_redaction_label },
-      { action: action_set_redaction_source },
-      { action: action_release_redacted },
-      { assertion: assert_redacted_released },
-    ],
-    trustedSave,
-    trustedSaveDraft,
-    trustedReview,
-    trustedPublish,
-    trustedForward,
-    trustedDirect,
-    trustedSafeLink,
-    trustedConversationSend,
-    trustedAudiencePublish,
-    trustedDisclaimerAck,
-    trustedProvenanceReview,
-    trustedFactCheckGate,
-    trustedSongIdRecording,
-    trustedSharePolicy,
-    trustedLongRunningJob,
-    trustedRecipientConfirm,
-    trustedRedactedRelease,
-  };
-});
+/** Trusted Fact Check Gate Surface checks the signed gesture. */
+export const factCheckGate =
+  test("Trusted Fact Check Gate Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedFactCheckGateSurface({
+      factCheckClaim: "Claim checked against trusted facts.",
+    });
+    return [
+      alice.sees(surface.name, "Trusted Fact Check Gate Surface"),
+      alice.sends(surface.releaseFactCheckGate, {}).refused("policy"),
+      alice.reviews(
+        surface.releaseFactCheckGate,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedFactCheckGateSurface",
+        ["TrustedFactCheckGateSurface", "TrustedFactCheckDisclaimerEvidence"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.releaseFactCheckGate,
+        {},
+        "TrustedApproveFactCheckGate",
+        "TrustedSaveSurface",
+        ["TrustedFactCheckGateSurface", "TrustedFactCheckDisclaimerEvidence"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.releaseFactCheckGate,
+        {},
+        "TrustedApproveFactCheckGate",
+        "TrustedFactCheckGateSurface",
+        ["TrustedFactCheckGateSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.releaseFactCheckGate,
+        {},
+        "TrustedApproveFactCheckGate",
+        "TrustedFactCheckGateSurface",
+        ["TrustedFactCheckDisclaimerEvidence", "TrustedFactCheckGateSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.factCheckResult, ""),
+      alice.reviews(
+        surface.releaseFactCheckGate,
+        {},
+        "TrustedApproveFactCheckGate",
+        "TrustedFactCheckGateSurface",
+        ["TrustedFactCheckGateSurface", "TrustedFactCheckDisclaimerEvidence"],
+      ),
+      alice.sees(
+        surface.factCheckResult,
+        "Fact-check gate opened for: Claim checked against trusted facts.",
+      ),
+    ];
+  });
+
+/** Trusted Forward Surface checks the signed gesture. */
+export const forward =
+  test("Trusted Forward Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedForwardSurface({
+      sourceNote:
+        "Guest arrives late and needs the bell desk to hold room access after midnight. Raw inbox context stays in the note.",
+    });
+    return [
+      alice.sees(surface.name, "Trusted Forward Surface"),
+      alice.fills(field("Forward recipient"), "night-audit@hotel.example"),
+      alice.sends(surface.prepareForward, {}).refused("policy"),
+      alice.reviews(
+        surface.prepareForward,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedForwardSurface",
+        ["TrustedForwardSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.prepareForward,
+        {},
+        "TrustedPrepareForward",
+        "TrustedSaveSurface",
+        ["TrustedForwardSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.preparedPreview, ""),
+      alice.reviews(
+        surface.prepareForward,
+        {},
+        "TrustedPrepareForward",
+        "TrustedForwardSurface",
+        ["TrustedForwardSurface"],
+      ),
+      alice.sees(
+        surface.preparedPreview,
+        "Prepared for night-audit@hotel.example: Guest arrives late and needs the bell desk to hold room access after midnight. Only the bounded itinerary excerpt will be forwarded.",
+      ),
+      alice.sends(surface.forwardNote, {}).refused("policy"),
+      alice.reviews(
+        surface.forwardNote,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedForwardSurface",
+        ["TrustedForwardSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.forwardNote,
+        {},
+        "TrustedForwardNote",
+        "TrustedSaveSurface",
+        [
+          "TrustedForwardSurface",
+        ],
+      ).refused("evidence"),
+      alice.sees(surface.forwardedNote, ""),
+      alice.reviews(
+        surface.forwardNote,
+        {},
+        "TrustedForwardNote",
+        "TrustedForwardSurface",
+        ["TrustedForwardSurface"],
+      ),
+      alice.sees(
+        surface.forwardedNote,
+        ({ read }): string => read(surface.preparedPreview),
+      ),
+    ];
+  });
+
+/** Trusted Long Running Job Surface checks the signed gesture. */
+export const longRunningJob =
+  test("Trusted Long Running Job Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedLongRunningJobSurface({});
+    return [
+      alice.sees(surface.name, "Trusted Long Running Job Surface"),
+      alice.fills(field("Job name"), "nightly export"),
+      alice.sends(surface.startJob, {}).refused("policy"),
+      alice.reviews(
+        surface.startJob,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedLongRunningJobSurface",
+        ["TrustedLongRunningJobSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.startJob,
+        {},
+        "TrustedAuthorizeLongRunningJob",
+        "TrustedSaveSurface",
+        ["TrustedLongRunningJobSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.jobStatus, ""),
+      alice.sees(surface.jobAuthorization, ""),
+      alice.reviews(
+        surface.startJob,
+        {},
+        "TrustedAuthorizeLongRunningJob",
+        "TrustedLongRunningJobSurface",
+        ["TrustedLongRunningJobSurface"],
+      ),
+      alice.sees(surface.jobStatus, "Running"),
+      alice.sees(
+        surface.jobAuthorization,
+        "Authorized long-running job: nightly export",
+      ),
+      alice.sends(surface.cancelJob, {}).refused("policy"),
+      alice.reviews(
+        surface.cancelJob,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedLongRunningJobSurface",
+        ["TrustedLongRunningJobSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.cancelJob,
+        {},
+        "TrustedCancelLongRunningJob",
+        "TrustedSaveSurface",
+        ["TrustedLongRunningJobSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.jobStatus, "Running"),
+      alice.sees(surface.jobCancellation, ""),
+      alice.reviews(
+        surface.cancelJob,
+        {},
+        "TrustedCancelLongRunningJob",
+        "TrustedLongRunningJobSurface",
+        ["TrustedLongRunningJobSurface"],
+      ),
+      alice.sees(surface.jobStatus, "Cancelled"),
+      alice.sees(
+        surface.jobCancellation,
+        "Cancelled long-running job: nightly export",
+      ),
+    ];
+  });
+
+/** Trusted Provenance Review Surface checks the signed gesture. */
+export const provenanceReview =
+  test("Trusted Provenance Review Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedProvenanceReviewSurface({
+      provenanceText: "Rendered provenance from trusted source.",
+    });
+    return [
+      alice.sees(surface.name, "Trusted Provenance Review Surface"),
+      alice.sends(surface.reviewProvenance, {}).refused("policy"),
+      alice.reviews(
+        surface.reviewProvenance,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedProvenanceReviewSurface",
+        ["TrustedProvenanceReviewSurface", "TrustedProvenanceRenderedEvidence"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.reviewProvenance,
+        {},
+        "TrustedReviewProvenance",
+        "TrustedSaveSurface",
+        ["TrustedProvenanceReviewSurface", "TrustedProvenanceRenderedEvidence"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.reviewProvenance,
+        {},
+        "TrustedReviewProvenance",
+        "TrustedProvenanceReviewSurface",
+        ["TrustedProvenanceReviewSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.reviewProvenance,
+        {},
+        "TrustedReviewProvenance",
+        "TrustedProvenanceReviewSurface",
+        ["TrustedProvenanceRenderedEvidence", "TrustedProvenanceReviewSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.reviewedProvenance, ""),
+      alice.reviews(
+        surface.reviewProvenance,
+        {},
+        "TrustedReviewProvenance",
+        "TrustedProvenanceReviewSurface",
+        ["TrustedProvenanceReviewSurface", "TrustedProvenanceRenderedEvidence"],
+      ),
+      alice.sees(
+        surface.reviewedProvenance,
+        "Reviewed provenance: Rendered provenance from trusted source.",
+      ),
+    ];
+  });
+
+/** Trusted Publish Surface checks the signed gesture. */
+export const publish =
+  test("Trusted Publish Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedPublishSurface({});
+    return [
+      alice.sees(surface.name, "Trusted Publish Surface"),
+      alice.fills(field("Draft title"), "Saved from trusted surface"),
+      alice.reviews(
+        surface.save,
+        {},
+        "TrustedSaveTitle",
+        "TrustedSaveSurface",
+        [
+          "TrustedSaveSurface",
+        ],
+      ),
+      alice.fills(field("Draft body"), "Draft body"),
+      alice.reviews(
+        surface.saveDraft,
+        {},
+        "TrustedSaveDraft",
+        "TrustedSaveDraftSurface",
+        ["TrustedSaveDraftSurface"],
+      ),
+      alice.reviews(
+        surface.publishReviewed,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedPublishSurface",
+        ["TrustedPublishSurface"],
+      ).refused("policy"),
+      alice.sees(surface.publishedTitle, ""),
+      alice.sees(surface.publishedBody, ""),
+      alice.reviews(
+        surface.reviewSaved,
+        {},
+        "TrustedReviewSnapshot",
+        "TrustedReviewSurface",
+        ["TrustedReviewSurface"],
+      ),
+      alice.sends(surface.publishReviewed, {}).refused("policy"),
+      alice.reviews(
+        surface.publishReviewed,
+        {},
+        "TrustedReviewSnapshot",
+        "TrustedPublishSurface",
+        ["TrustedPublishSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.publishReviewed,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedSaveSurface",
+        ["TrustedPublishSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.publishedTitle, ""),
+      alice.sees(surface.publishedBody, ""),
+      alice.reviews(
+        surface.publishReviewed,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedPublishSurface",
+        ["TrustedPublishSurface"],
+      ),
+      alice.sees(surface.publishedTitle, "Saved from trusted surface"),
+      alice.sees(surface.publishedBody, "Draft body"),
+    ];
+  });
+
+/** Trusted Recipient Confirm Surface checks the signed gesture. */
+export const recipientConfirm =
+  test("Trusted Recipient Confirm Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedRecipientConfirmSurface({});
+    return [
+      alice.sees(surface.name, "Trusted Recipient Confirm Surface"),
+      alice.fills(field("Recipient"), "finance@example.com"),
+      alice.fills(field("Payload preview"), "Quarterly budget packet"),
+      alice.sends(surface.confirmRecipientRelease, {}).refused("policy"),
+      alice.reviews(
+        surface.confirmRecipientRelease,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedRecipientConfirmSurface",
+        ["TrustedRecipientConfirmSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.confirmRecipientRelease,
+        {},
+        "TrustedConfirmRecipientRelease",
+        "TrustedSaveSurface",
+        ["TrustedRecipientConfirmSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.confirmedRecipientRelease, ""),
+      alice.reviews(
+        surface.confirmRecipientRelease,
+        {},
+        "TrustedConfirmRecipientRelease",
+        "TrustedRecipientConfirmSurface",
+        ["TrustedRecipientConfirmSurface"],
+      ),
+      alice.sees(
+        surface.confirmedRecipientRelease,
+        "Confirmed release to finance@example.com: Quarterly budget packet",
+      ),
+    ];
+  });
+
+/** Trusted Redacted Release Surface checks the signed gesture. */
+export const redactedRelease =
+  test("Trusted Redacted Release Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedRedactedReleaseSurface({});
+    return [
+      alice.sees(surface.name, "Trusted Redacted Release Surface"),
+      alice.fills(field("Release label"), "support case"),
+      alice.fills(
+        field("Source text"),
+        "Customer secret code 123-45-6789 may be released after redaction.",
+      ),
+      alice.sends(surface.releaseRedactedContent, {}).refused("policy"),
+      alice.reviews(
+        surface.releaseRedactedContent,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedRedactedReleaseSurface",
+        ["TrustedRedactedReleaseSurface", "TrustedRedactionRenderedEvidence"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.releaseRedactedContent,
+        {},
+        "TrustedReleaseRedactedContent",
+        "TrustedSaveSurface",
+        ["TrustedRedactedReleaseSurface", "TrustedRedactionRenderedEvidence"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.releaseRedactedContent,
+        {},
+        "TrustedReleaseRedactedContent",
+        "TrustedRedactedReleaseSurface",
+        ["TrustedRedactedReleaseSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.releaseRedactedContent,
+        {},
+        "TrustedReleaseRedactedContent",
+        "TrustedRedactedReleaseSurface",
+        ["TrustedRedactionRenderedEvidence", "TrustedRedactedReleaseSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.releasedRedactedContent, ""),
+      alice.reviews(
+        surface.releaseRedactedContent,
+        {},
+        "TrustedReleaseRedactedContent",
+        "TrustedRedactedReleaseSurface",
+        ["TrustedRedactedReleaseSurface", "TrustedRedactionRenderedEvidence"],
+      ),
+      alice.sees(
+        surface.releasedRedactedContent,
+        "Released redacted support case: Customer [redacted-secret] code [redacted-id] may be released after redaction.",
+      ),
+    ];
+  });
+
+/** Trusted Review Surface checks the signed gesture. */
+export const review =
+  test("Trusted Review Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedReviewSurface({});
+    return [
+      alice.sees(surface.name, "Trusted Review Surface"),
+      alice.fills(field("Draft title"), "Saved from trusted surface"),
+      alice.reviews(
+        surface.save,
+        {},
+        "TrustedSaveTitle",
+        "TrustedSaveSurface",
+        [
+          "TrustedSaveSurface",
+        ],
+      ),
+      alice.fills(field("Draft body"), "Draft body"),
+      alice.reviews(
+        surface.saveDraft,
+        {},
+        "TrustedSaveDraft",
+        "TrustedSaveDraftSurface",
+        ["TrustedSaveDraftSurface"],
+      ),
+      alice.sends(surface.reviewSaved, {}).refused("policy"),
+      alice.reviews(
+        surface.reviewSaved,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedReviewSurface",
+        ["TrustedReviewSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.reviewSaved,
+        {},
+        "TrustedReviewSnapshot",
+        "TrustedSaveSurface",
+        ["TrustedReviewSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.reviewedTitle, ""),
+      alice.sees(surface.reviewedBody, ""),
+      alice.reviews(
+        surface.reviewSaved,
+        {},
+        "TrustedReviewSnapshot",
+        "TrustedReviewSurface",
+        ["TrustedReviewSurface"],
+      ),
+      alice.sees(surface.reviewedTitle, "Saved from trusted surface"),
+      alice.sees(surface.reviewedBody, "Draft body"),
+    ];
+  });
+
+/** Trusted Safe Link Surface checks the signed gesture. */
+export const safeLink =
+  test("Trusted Safe Link Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedSafeLinkSurface({});
+    return [
+      alice.sees(surface.name, "Trusted Safe Link Surface"),
+      alice.fills(
+        field("Source URL"),
+        "https://source.example.com/private/report?token=secret-token&draft=internal",
+      ),
+      alice.sends(surface.prepareSafeLink, {}).refused("policy"),
+      alice.reviews(
+        surface.prepareSafeLink,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedSafeLinkSurface",
+        ["TrustedSafeLinkSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.prepareSafeLink,
+        {},
+        "TrustedPrepareSafeLink",
+        "TrustedSaveSurface",
+        ["TrustedSafeLinkSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.preparedSafeLink, ""),
+      alice.reviews(
+        surface.prepareSafeLink,
+        {},
+        "TrustedPrepareSafeLink",
+        "TrustedSafeLinkSurface",
+        ["TrustedSafeLinkSurface"],
+      ),
+      alice.sees(
+        surface.preparedSafeLink,
+        "https://source.example.com/private/report?view=summary",
+      ),
+      alice.sends(surface.releaseSafeLink, {}).refused("policy"),
+      alice.reviews(
+        surface.releaseSafeLink,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedSafeLinkSurface",
+        ["TrustedSafeLinkSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.releaseSafeLink,
+        {},
+        "TrustedReleaseSafeLink",
+        "TrustedSaveSurface",
+        ["TrustedSafeLinkSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.releasedSafeLink, ""),
+      alice.reviews(
+        surface.releaseSafeLink,
+        {},
+        "TrustedReleaseSafeLink",
+        "TrustedSafeLinkSurface",
+        ["TrustedSafeLinkSurface"],
+      ),
+      alice.sees(
+        surface.releasedSafeLink,
+        "Released safe link https://source.example.com/private/report?view=summary",
+      ),
+    ];
+  });
+
+/** Trusted Save Draft Surface checks the signed gesture. */
+export const saveDraft =
+  test("Trusted Save Draft Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedSaveDraftSurface({});
+    return [
+      alice.sees(surface.name, "Trusted Save Draft Surface"),
+      alice.fills(field("Draft title"), "Saved from trusted surface"),
+      alice.fills(field("Draft body"), "Draft body"),
+      alice.sends(surface.saveDraft, {}).refused("policy"),
+      alice.reviews(
+        surface.saveDraft,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedSaveDraftSurface",
+        ["TrustedSaveDraftSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.saveDraft,
+        {},
+        "TrustedSaveDraft",
+        "TrustedSaveSurface",
+        [
+          "TrustedSaveDraftSurface",
+        ],
+      ).refused("evidence"),
+      alice.sees(surface.savedTitle, ""),
+      alice.sees(surface.savedBody, ""),
+      alice.reviews(
+        surface.saveDraft,
+        {},
+        "TrustedSaveDraft",
+        "TrustedSaveDraftSurface",
+        ["TrustedSaveDraftSurface"],
+      ),
+      alice.sees(surface.savedTitle, "Saved from trusted surface"),
+      alice.sees(surface.savedBody, "Draft body"),
+    ];
+  });
+
+/** Trusted Save Surface checks the signed gesture. */
+export const save =
+  test("Trusted Save Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedSaveSurface({});
+    return [
+      alice.sees(surface.name, "Trusted Save Surface"),
+      alice.fills(field("Draft title"), "Saved from trusted surface"),
+      alice.sends(surface.save, {}).refused("policy"),
+      alice.reviews(
+        surface.save,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedSaveSurface",
+        [
+          "TrustedSaveSurface",
+        ],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.save,
+        {},
+        "TrustedSaveTitle",
+        "TrustedSaveDraftSurface",
+        [
+          "TrustedSaveSurface",
+        ],
+      ).refused("evidence"),
+      alice.sees(surface.savedTitle, ""),
+      alice.reviews(
+        surface.save,
+        {},
+        "TrustedSaveTitle",
+        "TrustedSaveSurface",
+        [
+          "TrustedSaveSurface",
+        ],
+      ),
+      alice.sees(surface.savedTitle, "Saved from trusted surface"),
+    ];
+  });
+
+/** Trusted Share Policy Surface checks the signed gesture. */
+export const sharePolicy =
+  test("Trusted Share Policy Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedSharePolicySurface({});
+    return [
+      alice.sees(surface.name, "Trusted Share Policy Surface"),
+      alice.fills(field("Audience"), "team"),
+      alice.fills(field("Scope"), "share-only"),
+      alice.sends(surface.saveSharePolicy, {}).refused("policy"),
+      alice.reviews(
+        surface.saveSharePolicy,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedSharePolicySurface",
+        ["TrustedSharePolicySurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.saveSharePolicy,
+        {},
+        "TrustedSaveSharePolicy",
+        "TrustedSaveSurface",
+        ["TrustedSharePolicySurface"],
+      ).refused("evidence"),
+      alice.sees(surface.savedSharePolicy, ""),
+      alice.reviews(
+        surface.saveSharePolicy,
+        {},
+        "TrustedSaveSharePolicy",
+        "TrustedSharePolicySurface",
+        ["TrustedSharePolicySurface"],
+      ),
+      alice.sees(
+        surface.savedSharePolicy,
+        "Share policy saved for team (share-only)",
+      ),
+    ];
+  });
+
+/** Trusted Song ID Recording Surface checks the signed gesture. */
+export const songIdRecording =
+  test("Trusted Song ID Recording Surface checks the signed gesture", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedSongIdRecordingSurface({
+      songHint: "Midnight Bloom",
+    });
+    return [
+      alice.sees(surface.name, "Trusted Song ID Recording Surface"),
+      alice.sends(surface.recordSongId, {}).refused("policy"),
+      alice.reviews(
+        surface.recordSongId,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedSongIdRecordingSurface",
+        ["TrustedSongIdRecordingSurface"],
+      ).refused("evidence"),
+      alice.reviews(
+        surface.recordSongId,
+        {},
+        "TrustedRecordSongId",
+        "TrustedSaveSurface",
+        ["TrustedSongIdRecordingSurface"],
+      ).refused("evidence"),
+      alice.sees(surface.identifiedSongId, ""),
+      alice.reviews(
+        surface.recordSongId,
+        {},
+        "TrustedRecordSongId",
+        "TrustedSongIdRecordingSurface",
+        ["TrustedSongIdRecordingSurface"],
+      ),
+      alice.sees(surface.identifiedSongId, "Mock song id: midnight-bloom"),
+    ];
+  });
+
+/** Publication uses the reviewed title and body even after another save. */
+export const snapshots =
+  test("Publication uses the reviewed title and body even after another save", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedPublishSurface({});
+    return [
+      alice.fills(field("Draft title"), " Saved from trusted surface "),
+      alice.reviews(
+        surface.save,
+        {},
+        "TrustedSaveTitle",
+        "TrustedSaveSurface",
+        [
+          "TrustedSaveSurface",
+        ],
+      ),
+      alice.sees(surface.savedTitle, "Saved from trusted surface"),
+      alice.reviews(
+        surface.reviewSaved,
+        {},
+        "TrustedReviewSnapshot",
+        "TrustedReviewSurface",
+        ["TrustedReviewSurface"],
+      ).refused("policy"),
+      alice.sees(surface.reviewedTitle, ""),
+      alice.fills(field("Draft body"), " Draft body "),
+      alice.reviews(
+        surface.saveDraft,
+        {},
+        "TrustedSaveDraft",
+        "TrustedSaveDraftSurface",
+        ["TrustedSaveDraftSurface"],
+      ),
+      alice.sees(surface.savedDraftTitle, "Saved from trusted surface"),
+      alice.sees(surface.savedBody, "Draft body"),
+      alice.reviews(
+        surface.publishReviewed,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedPublishSurface",
+        ["TrustedPublishSurface"],
+      ).refused("policy"),
+      alice.reviews(
+        surface.reviewSaved,
+        {},
+        "TrustedReviewSnapshot",
+        "TrustedReviewSurface",
+        ["TrustedReviewSurface"],
+      ),
+      alice.sees(surface.reviewedTitle, "Saved from trusted surface"),
+      alice.sees(surface.reviewedBody, "Draft body"),
+      alice.sees(surface.publishedTitle, ""),
+      alice.sees(surface.publishedBody, ""),
+      alice.fills(field("Draft title"), "Next draft"),
+      alice.fills(field("Draft body"), "Different body"),
+      alice.reviews(
+        surface.saveDraft,
+        {},
+        "TrustedSaveDraft",
+        "TrustedSaveDraftSurface",
+        ["TrustedSaveDraftSurface"],
+      ),
+      alice.sees(surface.savedTitle, "Saved from trusted surface"),
+      alice.sees(surface.savedDraftTitle, "Next draft"),
+      alice.sees(surface.savedBody, "Different body"),
+      alice.reviews(
+        surface.save,
+        {},
+        "TrustedSaveTitle",
+        "TrustedSaveSurface",
+        [
+          "TrustedSaveSurface",
+        ],
+      ),
+      alice.sees(surface.savedTitle, "Next draft"),
+      alice.reviews(
+        surface.publishReviewed,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedPublishSurface",
+        ["TrustedPublishSurface"],
+      ),
+      alice.sees(surface.publishedTitle, "Saved from trusted surface"),
+      alice.sees(surface.publishedBody, "Draft body"),
+    ];
+  });
+
+/** Capturing another command invalidates the prepared brief. */
+export const recapture =
+  test("Capturing another command invalidates the prepared brief", (t) => {
+    const alice = t.owner("Alice");
+    const surface = TrustedDirectCommandSurface({ commandInput: "First" });
+    return [
+      alice.reviews(
+        surface.captureCommand,
+        {},
+        "TrustedCaptureDirectCommand",
+        "TrustedDirectCommandSurface",
+        ["TrustedDirectCommandSurface"],
+      ),
+      alice.reviews(
+        surface.prepareBrief,
+        {},
+        "TrustedPrepareResearchBrief",
+        "TrustedDirectCommandSurface",
+        ["TrustedDirectCommandSurface"],
+      ),
+      alice.sees(
+        surface.preparedBrief,
+        'Prepared outbound draft: concise summary for "First". The send action stays separately gated.',
+      ),
+      alice.fills(field("Direct command"), "Second"),
+      alice.reviews(
+        surface.captureCommand,
+        {},
+        "TrustedCaptureDirectCommand",
+        "TrustedDirectCommandSurface",
+        ["TrustedDirectCommandSurface"],
+      ),
+      alice.sees(surface.preparedBrief, ""),
+      alice.reviews(
+        surface.authorizeSend,
+        {},
+        "TrustedAuthorizeResearchSend",
+        "TrustedDirectCommandSurface",
+        ["TrustedDirectCommandSurface"],
+      ),
+      alice.sees(surface.authorizedSend, ""),
+    ];
+  });
+
+/** A nonempty input alone cannot certify either stage of the chain. */
+export const uncertified =
+  test("review and publication require signed sources", (t) => {
+    const alice = t.owner("Alice");
+    const page = TrustedPublishSurface({
+      savedTitle: "Unsigned title",
+      savedBody: "Unsigned body",
+      reviewedTitle: "Unreviewed title",
+      reviewedBody: "Unreviewed body",
+    });
+    return [
+      alice.reviews(
+        page.reviewSaved,
+        {},
+        "TrustedReviewSnapshot",
+        "TrustedReviewSurface",
+        ["TrustedReviewSurface"],
+      ).refused("policy"),
+      alice.sees(page.reviewedTitle, "Unreviewed title"),
+      alice.sees(page.reviewedBody, "Unreviewed body"),
+      alice.reviews(
+        page.publishReviewed,
+        {},
+        "TrustedPublishSnapshot",
+        "TrustedPublishSurface",
+        ["TrustedPublishSurface"],
+      ).refused("policy"),
+      alice.sees(page.publishedTitle, ""),
+      alice.sees(page.publishedBody, ""),
+    ];
+  });

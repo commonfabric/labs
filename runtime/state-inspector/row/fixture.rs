@@ -1,0 +1,305 @@
+//! Creates an offline operator backup with the native row and journal writers.
+
+#[allow(dead_code)]
+#[path = "../../core/tests/browser/fixture.rs"]
+mod fixture;
+use commonfabric_core_exec::space_instance::{
+    Genesis, InvitationSettings, Invite, PrincipalId, Review, ReviewEvidence, ReviewSurface, Role,
+    Session, SpaceInstance, SpaceVerb, space_review_signing_bytes,
+};
+use commonfabric_core_ir::{bundle::content_hash, plan::executable_hash};
+use commonfabric_core_kernel::{
+    Label,
+    trusted::{Evidence, SessionCrypto, Values},
+};
+use commonfabric_core_store::{
+    binding::{Row, RowLabels, SourceFiles, SourcePlan, Store},
+    history::Branch,
+    instances::{Binding, Instance, Labeled, Link, Source},
+    labels::LabelStore,
+    log::EventOutcome,
+    outbox,
+    schema::{RelationKey, Value},
+    sequencer::*,
+};
+
+mod follow_fixture;
+
+struct Crypto;
+
+impl SessionCrypto for Crypto {
+    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
+        signature == content_hash(&[key.as_slice(), bytes].concat())
+    }
+
+    fn decode(&self, _: &str) -> Option<Evidence> {
+        None
+    }
+
+    fn disclosure_digest(&self, _: &Values) -> String {
+        String::new()
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let file = std::env::args().nth(1).unwrap();
+    if std::env::args().nth(2).as_deref() == Some("--follow") {
+        return follow_fixture::create(&file);
+    }
+    let owner = PrincipalId([1; 32]);
+    let space = [9; 32];
+    let mut store = SpaceInstance::create(
+        Store::open(&file)?,
+        Genesis {
+            space_id: space,
+            first_owner: owner,
+            root_lineage: None,
+            created_at_ms: 10,
+        },
+        true,
+    )?
+    .into_store()?;
+    let plan = fixture::fixture();
+    let lineage = plan.header.lineage;
+    let files = SourceFiles {
+        entry: "main.ts".into(),
+        modules: [
+            ("main.ts".into(), b"export default 1;".to_vec()),
+            ("a.ts".into(), b"a".to_vec()),
+            ("b.ts".into(), b"b".to_vec()),
+        ]
+        .into(),
+        lock: b"{}".to_vec(),
+    };
+    store.prepare_instances()?;
+    if std::env::args().nth(2).as_deref() == Some("--no-source") {
+        store.install_plan(&plan)?;
+    } else {
+        store.install_plans_with_source(
+            &[SourcePlan {
+                plan: &plan,
+                entry: "main.ts",
+                export: "default",
+                debug: None,
+            }],
+            &files.record("test")?,
+            Some(&files),
+        )?;
+    }
+    let hash = executable_hash(&plan)?;
+    let id = store.configured_instance(lineage)?;
+    store.write(|w| {
+        w.initialize_root(Some(owner))?;
+        w.install_root_candidate(Instance {
+            id,
+            owner: None,
+            plan: hash,
+            lineage,
+        })?;
+        w.set_root(Some(id))?;
+        w.bind_name(owner, Role::Owner, "orders", Some(id))?;
+        Ok(())
+    })?;
+    let key = RelationKey {
+        lineage,
+        relation: fixture::REL,
+    };
+    let indexes = store.indexes(key)?;
+    let mut labels = LabelStore::open(&store)?;
+    labels.write(&mut store, |tx| {
+        let class = tx.intern_class(Label::default())?;
+        tx.upsert_row(
+            key,
+            &Row {
+                id: [7; 32],
+                owner: *id.as_bytes(),
+                partition: 0,
+                issuer: None,
+                labels: RowLabels {
+                    declared: class,
+                    existence: class,
+                    ..Default::default()
+                },
+                expiry: None,
+                version: 1,
+                occurrence: None,
+                fields: [(0, Value::Int(42))].into(),
+                field_labels: [(0, class)].into(),
+                reference_labels: Default::default(),
+                visibility: indexes.iter().map(|&index| (index, class)).collect(),
+            },
+        )
+    })?;
+    let secret = [6; 32];
+    let mut space_instance = SpaceInstance::open(store, true)?;
+    space_instance.set_invitation_settings(InvitationSettings {
+        invitation_by_secret: true,
+        max_lifetime_ms: 200,
+    });
+    let invite_args = Invite {
+        id: [8; 16],
+        role: Role::Reader,
+        addressee: None,
+        max_uses: 1,
+        expires_at_ms: 110,
+        note: "audit",
+        secret: Some(&secret),
+        space_name: None,
+        inviter_name: None,
+    };
+    let verb = SpaceVerb::Invite(invite_args);
+    let nonce = space_instance
+        .reviews()
+        .issue_nonce(space, verb.id(), owner, false, 15, 60)
+        .unwrap()
+        .nonce;
+    let review = Review {
+        space_id: space,
+        verb_id: verb.id(),
+        args_digest: verb.args_digest(),
+        nonce,
+        gesture_time_ms: 18,
+        surface: ReviewSurface::Terminal,
+    };
+    let evidence = ReviewEvidence {
+        review,
+        signature: content_hash(&[owner.0.to_vec(), space_review_signing_bytes(&review)].concat())
+            .to_vec(),
+    };
+    space_instance
+        .invite(
+            &Crypto,
+            Session {
+                principal: owner,
+                session_signing_key: owner.0,
+                acts_for: false,
+            },
+            &[1; 16],
+            invite_args,
+            Some(&evidence),
+            20,
+        )
+        .unwrap();
+    let reader = PrincipalId([2; 32]);
+    space_instance
+        .redeem(
+            Session {
+                principal: reader,
+                session_signing_key: reader.0,
+                acts_for: false,
+            },
+            &[2; 16],
+            [8; 16],
+            Some(&secret),
+            30,
+        )
+        .unwrap();
+    let mut store = space_instance.into_store()?;
+    let mut branch = Branch::fork(&mut store, owner, 15, 0)?;
+    let event = QueuedEvent {
+        ingress: 1,
+        principal: owner.0,
+        target: id.as_bytes().to_vec(),
+        plan_hash: hash.0,
+        arguments: vec![],
+        retry_key: None,
+        evidence: None,
+        admitted_at_ms: 100,
+        random_seed: [3; 32],
+    };
+    branch.record(
+        &mut store,
+        event.clone(),
+        EventOverlay::new(EventOutcome::Accepted(vec![9])),
+    )?;
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default())?;
+    seq.submit(
+        vec![event],
+        &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+            let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![4]));
+            let mut r = view.get(key, &[7; 32])?.unwrap();
+            r.version += 1;
+            overlay.upserts.push((key, r));
+            overlay.outbox.push(OutboxEntry {
+                idempotency_key: [4; 32],
+                sink: vec![5; 32],
+                payload: vec![6],
+                label: 0,
+                principal: owner.0,
+                expires_at_ms: 9999,
+            });
+            Ok(overlay)
+        },
+        BatchOptions {
+            coarse_time_ms: 102,
+            ..Default::default()
+        },
+    )?;
+    drop(seq);
+    drop(store);
+    let db = rusqlite::Connection::open(file)?;
+    db.execute_batch("CREATE TABLE outbox_attempts(request_id BLOB,attempt INTEGER,reservation BLOB); CREATE TABLE outbox_egress(request_id BLOB, attempt INTEGER, outcome BLOB);")?;
+    db.execute_batch("CREATE TABLE outbox_responses(request_id BLOB, ingress INTEGER, response BLOB, label INTEGER)")?;
+    db.execute(
+        "INSERT INTO outbox_responses VALUES(?,2,?,0)",
+        rusqlite::params![
+            [4u8; 32],
+            rmp_serde::to_vec_named(&outbox::OutboxResponse::Unknown)?
+        ],
+    )?;
+    let input = Binding {
+        source: Source::Value(Labeled {
+            value: Value::Int(9),
+            label: 0,
+        }),
+        fields: Default::default(),
+        allow_skip: false,
+    };
+    db.execute(
+        "INSERT INTO bindings VALUES(?,1,?)",
+        rusqlite::params![id.as_bytes(), rmp_serde::to_vec(&input)?],
+    )?;
+    let link = Link {
+        instance: *id.as_bytes(),
+        relation: 0,
+        row: [7; 32],
+        field: 0,
+        label: 0,
+        supplier: 0,
+        writable: false,
+    };
+    db.execute(
+        "INSERT INTO overrides VALUES(?,0,0,?,?)",
+        rusqlite::params![lineage.0, link.row, rmp_serde::to_vec(&link)?],
+    )?;
+    let binding = outbox::Binding {
+        grant: [5; 32],
+        idempotent: true,
+        response_label: Label::default(),
+        instance: *id.as_bytes(),
+        handler: 0,
+        owning_row: None,
+    };
+    let attempt = outbox::Reservation {
+        idempotency_key: [4; 32],
+        sink_id: [5; 32],
+        digest: [6; 32],
+        principal: owner.0,
+        binding,
+        reserved_at_ms: 111,
+    };
+    let outcome = outbox::Egress {
+        response: outbox::OutboxResponse::Unknown,
+        recorded_at_ms: 112,
+        retry: false,
+    };
+    db.execute(
+        "INSERT INTO outbox_attempts VALUES(?,1,?)",
+        rusqlite::params![attempt.idempotency_key, rmp_serde::to_vec_named(&attempt)?],
+    )?;
+    db.execute(
+        "INSERT INTO outbox_egress VALUES(?,1,?)",
+        rusqlite::params![attempt.idempotency_key, rmp_serde::to_vec_named(&outcome)?],
+    )?;
+    Ok(())
+}

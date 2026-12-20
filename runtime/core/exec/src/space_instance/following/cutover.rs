@@ -1,0 +1,436 @@
+//! Atomic publication of a verified release generation. The reserved
+//! instance keeps executable bytes and lock independently of source consent.
+
+use super::*;
+use crate::space_instance::Saved;
+use commonfabric_core_ir::{
+    bundle::SourceBundle,
+    plan::{PlanHash, encode_executable},
+};
+use commonfabric_core_store::{
+    binding::{SourceFiles, Store, StoredSourceBundle},
+    instances::Instance,
+};
+use commonfabric_core_verify::VerifiedPlan;
+
+const GENERATIONS: u32 = 7;
+const MAPS: u32 = 9;
+const RELEASE_LINKS: u32 = 8;
+const INTERNAL: u32 = 28;
+const INVALID: Error = Error::Format("Invalid release generation");
+
+pub struct Cutover<'a> {
+    pub follow: Follow,
+    pub ingress: Hash,
+    pub number: u64,
+    pub evidence: Option<commonfabric_core_kernel::succession::Evidence>,
+    pub migration: Option<binding::ReleaseMigration>,
+    pub previous: Option<&'a commonfabric_core_verify::PlanSchema<'a>>,
+    pub plan: &'a VerifiedPlan<'a>,
+    pub imports: &'a [(Hash, Vec<u8>)],
+    pub lock: &'a [u8],
+    pub bundle: Option<&'a SourceBundle>,
+    pub replacement: Option<Vec<u8>>,
+    pub input: Vec<u8>,
+    pub restored_position: Option<u64>,
+    pub now_ms: i64,
+}
+
+fn generation(
+    store: &Store,
+    hash: PlanHash,
+) -> binding::Result<Option<commonfabric_core_store::kept::Element>> {
+    projection::get(store, GENERATIONS, hash.0)
+}
+
+/// Returns canonical release bytes to the executor and offline inspector.
+pub fn release_bytes(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+    let Some(mut row) = generation(store, hash)? else {
+        return Ok(None);
+    };
+    match row.fields.remove(&1) {
+        Some(Value::Bytes(bytes)) if content_hash(&bytes) == hash.0 => Ok(Some(bytes)),
+        _ => Err(INVALID),
+    }
+}
+
+/// Returns the retained lock for an installed release, including releases
+/// whose followers declined the source bundle.
+pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+    let Some(mut row) = generation(store, hash)?.filter(|row| row.position != 0) else {
+        return Ok(None);
+    };
+    match row.fields.remove(&2) {
+        Some(Value::Bytes(lock)) => Ok(Some(lock)),
+        _ => Err(INVALID),
+    }
+}
+
+/// The admin install and its audit digest are committed in the same batch.
+pub struct ReleaseLink {
+    pub batch: u64,
+    pub position: u64,
+    pub plan: Hash,
+    pub prior: Hash,
+    pub record: Hash,
+}
+
+/// The same executable may be published with a different lock or bundle.
+pub fn has_release_link(store: &Store, digest: Hash) -> binding::Result<bool> {
+    Ok(projection::get(store, RELEASE_LINKS, digest)?.is_some())
+}
+
+pub fn release_links(store: &Store) -> binding::Result<Vec<ReleaseLink>> {
+    projection::load(store, RELEASE_LINKS)?
+        .into_values()
+        .map(|row| {
+            let field = |id| match row.fields.get(&id) {
+                Some(Value::Bytes(b)) => b.as_slice().try_into().map_err(|_| INVALID),
+                _ => Err(INVALID),
+            };
+            let Some(Value::Bytes(position)) = row.fields.get(&3) else {
+                return Err(INVALID);
+            };
+            Ok(ReleaseLink {
+                batch: row.position,
+                plan: field(1)?,
+                prior: field(2)?,
+                record: *row.id.as_bytes(),
+                position: u64::from_le_bytes(position.as_slice().try_into().map_err(|_| INVALID)?),
+            })
+        })
+        .collect()
+}
+
+/// A plan import supplies executable bytes without installing a second
+/// schema for a declaration from the root compilation.
+pub fn retain_imports(store: &mut Store, imports: Vec<(PlanHash, Vec<u8>)>) -> binding::Result<()> {
+    if imports.is_empty() {
+        return Ok(());
+    }
+    let mut rows = projection::load(store, GENERATIONS)?;
+    for (hash, bytes) in imports {
+        if content_hash(&bytes) != hash.0 {
+            return Err(INVALID);
+        }
+        rows.entry(hash.0)
+            .or_insert_with(|| projection::row(hash.0, 0, Value::Bytes(bytes)));
+    }
+    store.write(|writer| projection::publish(writer, GENERATIONS, rows))
+}
+
+impl SpaceInstance {
+    /// Each call borrows the writer for one bounded migration turn.
+    pub fn begin_release<'a>(
+        &mut self,
+        input: &'a commonfabric_core_verify::upgrade::UpgradeCheckInput<'a>,
+    ) -> crate::upgrade::Result<Option<crate::upgrade::follow::Migration<'a>>> {
+        crate::upgrade::follow::Migration::begin(&mut self.store, input)
+    }
+
+    pub fn migrate_release(
+        &mut self,
+        job: &mut crate::upgrade::follow::Migration<'_>,
+    ) -> crate::upgrade::Result<bool> {
+        job.turn(&mut self.store)
+    }
+
+    pub fn refuse_release(&mut self, id: Hash, digest: Hash, stage: &Stage) -> binding::Result<()> {
+        self.store.refuse_release(
+            id,
+            digest,
+            commonfabric_core_store::space::follow::Refusal {
+                reason: stage.refusal.clone().ok_or(INVALID)?,
+                changes: stage.changes.clone(),
+                difference: stage.difference.clone(),
+            },
+        )
+    }
+
+    pub fn reclaim_release(&mut self, lineage: LineageId) -> binding::Result<bool> {
+        self.store.reclaim_release(
+            lineage,
+            crate::upgrade::MigrationTurnBudget::default().max_rows,
+        )
+    }
+
+    /// The directory supplies the home lookup for DATA-72 registrations.
+    pub fn set_reference_publisher(
+        &mut self,
+        resolver: std::sync::Arc<commonfabric_core_store::space::follow::ReferencePublisher>,
+    ) {
+        self.store.set_reference_publisher(resolver);
+    }
+
+    pub fn replacement_map(&self, lineage: LineageId) -> binding::Result<Option<Vec<u8>>> {
+        Ok(
+            match projection::get(&self.store, MAPS, lineage.0)?
+                .and_then(|mut r| r.fields.remove(&1))
+            {
+                Some(Value::Bytes(bytes)) => Some(bytes),
+                _ => None,
+            },
+        )
+    }
+
+    pub fn running(&self, lineage: LineageId) -> Option<Saved> {
+        self.admin.current(lineage)
+    }
+
+    pub fn executable_bytes(&self, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+        match self.store.read(|s| s.plan_bytes(hash))? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => release_bytes(&self.store, hash),
+        }
+    }
+
+    pub(in crate::space_instance) fn release_files(
+        &self,
+        saved: Saved,
+    ) -> binding::Result<Option<(Vec<u8>, Vec<Hash>)>> {
+        let Some(row) =
+            generation(&self.store, saved.plan_hash)?.filter(|r| r.position == saved.position)
+        else {
+            return Ok(None);
+        };
+        let (Some(Value::Bytes(lock)), Some(Value::Bytes(imports))) =
+            (row.fields.get(&2), row.fields.get(&3))
+        else {
+            return Err(INVALID);
+        };
+        Ok(Some((
+            lock.clone(),
+            imports
+                .chunks_exact(32)
+                .map(|b| b.try_into().unwrap())
+                .collect(),
+        )))
+    }
+
+    pub fn lineage_imports(&self, saved: Saved) -> binding::Result<Vec<Hash>> {
+        if let Some((_, imports)) = self.release_files(saved)? {
+            return Ok(imports);
+        }
+        let Some(row) = projection::get(
+            &self.store,
+            projection::SAVES,
+            content_hash(&saved.position.to_le_bytes()),
+        )?
+        else {
+            return Ok(vec![]);
+        };
+        let Some(Value::Bytes(hashes)) = row.fields.get(&3) else {
+            return Err(INVALID);
+        };
+        if hashes.len() % 32 != 0 {
+            return Err(INVALID);
+        }
+        Ok(hashes
+            .chunks_exact(32)
+            .map(|h| h.try_into().unwrap())
+            .collect())
+    }
+
+    pub fn lineage_lock(&self, lineage: LineageId) -> binding::Result<Option<Vec<u8>>> {
+        let Some(saved) = self.running(lineage) else {
+            return Ok(None);
+        };
+        if let Some((lock, _)) = self.release_files(saved)? {
+            return Ok(Some(lock));
+        }
+        self.store.source_lock(saved.plan_hash)
+    }
+
+    pub fn installed_source(&self, hash: PlanHash) -> binding::Result<Option<StoredSourceBundle>> {
+        let Some(Value::Bytes(bytes)) =
+            generation(&self.store, hash)?.and_then(|mut r| r.fields.remove(&4))
+        else {
+            return self.store.source_bundle(hash);
+        };
+        let bundle = SourceBundle::decode(&bytes)?;
+        let files = SourceFiles {
+            entry: bundle.entry,
+            modules: bundle
+                .modules
+                .into_iter()
+                .map(commonfabric_core_ir::bundle::file_bytes)
+                .collect::<std::result::Result<_, _>>()?,
+            lock: bundle.lock.ok_or(INVALID)?,
+        };
+        let record = files.record("release")?;
+        Ok(Some(StoredSourceBundle {
+            bundle_hash: record.bundle_hash,
+            entry: record.entry,
+            compiler_version: record.compiler_version,
+            bytes: record.bytes,
+            export: "default".into(),
+            debug: None,
+            files: Some(files),
+        }))
+    }
+
+    /// The owner uses a distinct ingress and receipt even if the automatic
+    /// installation of this release already settled as refused.
+    pub fn cutover_release(
+        &mut self,
+        offer: Cutover<'_>,
+        owner: Option<(Event<'_>, Apply)>,
+        advance: impl FnOnce(&SpaceTransaction<'_, '_>) -> Result<Hash, Failure>,
+    ) -> binding::Result<Outcome> {
+        let f = offer.follow;
+        if self.active_follow(LineageId(f.target.lineage))? != Some(f) {
+            return Err(INVALID);
+        }
+        let (actor, call) = if let Some((event, _)) = owner {
+            let call = match self.start(event, Verb::Apply, offer.ingress)? {
+                Start::Settled(out) => return Ok(out),
+                Start::Fresh(call) => *call,
+            };
+            (event.session.principal, call)
+        } else {
+            let target = EventTarget {
+                instance: content_hash(SPACE_INSTANCE.as_bytes()),
+                handler: INTERNAL,
+                owning_row: None,
+            };
+            if let Some(receipt) =
+                self.store
+                    .space_receipt(f.origin.owner, target, &offer.ingress)?
+            {
+                return Ok(receipt);
+            }
+            (
+                f.origin.owner,
+                self.handler_invocation(
+                    f.origin.owner,
+                    INTERNAL,
+                    Some(&offer.ingress),
+                    offer.ingress,
+                    offer.now_ms,
+                )?,
+            )
+        };
+        let hash = offer.plan.hash();
+        let lineage = offer.plan.header.lineage;
+        let executable = encode_executable(offer.plan.executable())?;
+        let mut rows = projection::load(&self.store, GENERATIONS)?;
+        let mut row = projection::row(hash.0, 0, Value::Bytes(executable.clone()));
+        row.fields.insert(2, Value::Bytes(offer.lock.to_vec()));
+        let mut imports = vec![];
+        for (key, bytes) in offer.imports {
+            if content_hash(bytes) != *key {
+                return Err(INVALID);
+            }
+            imports.extend(key);
+            rows.entry(*key)
+                .or_insert_with(|| projection::row(*key, 0, Value::Bytes(bytes.clone())));
+        }
+        row.fields.insert(3, Value::Bytes(imports));
+        let bundle = if let Some(source) = offer.bundle {
+            let bytes = source.encode()?;
+            row.fields.insert(4, Value::Bytes(bytes));
+            Some(source.hash()?.0)
+        } else {
+            None
+        };
+        let anchor = self
+            .admin
+            .instances
+            .values()
+            .find(|i| i.lineage == lineage && i.owning_row.is_none())
+            .map(|v| v.instance_id);
+        let mut maps = if offer.replacement.is_some() {
+            Some(projection::load(&self.store, MAPS)?)
+        } else {
+            None
+        };
+        let mut links = projection::load(&self.store, RELEASE_LINKS)?;
+        // The final directory turn holds the writer through settlement.
+        let prior = match (self.running(lineage), offer.previous) {
+            (None, None) => [0; 32],
+            (Some(saved), Some(previous))
+                if saved.plan_hash == previous.hash()
+                    && crate::upgrade::broken_binding(&self.store, previous, offer.plan)?
+                        .is_none() =>
+            {
+                saved.plan_hash.0
+            }
+            _ => return self.refuse_follow(&call, ReasonClass::Guard),
+        };
+        let mut batch = None;
+        let result = self.settle(call, |tx| {
+            if let (Some(mut rows), Some(bytes)) = (maps.take(), offer.replacement) {
+                rows.insert(
+                    lineage.0,
+                    projection::row(lineage.0, tx.positions.batch, Value::Bytes(bytes)),
+                );
+                projection::publish(tx.writer, MAPS, rows)?;
+            }
+            let digest = advance(tx)?;
+            if links.contains_key(&digest) {
+                return Err(Failure::Store(INVALID));
+            }
+            tx.install_release(
+                offer.plan,
+                commonfabric_core_store::space::follow::ReleaseInstall {
+                    number: offer.number,
+                    prior,
+                    digest,
+                    restored_position: offer.restored_position,
+                    migration: offer.migration.as_ref(),
+                    evidence: offer.evidence,
+                },
+            )?;
+            if let Some(previous) = offer.previous
+                && previous.hash() != hash
+                && tx.writer.registered_pattern(lineage)?
+            {
+                crate::pattern_refs::upgrade(tx.writer, previous, offer.plan)?;
+            }
+            let mut link =
+                projection::row(digest, tx.positions.batch, Value::Bytes(hash.0.to_vec()));
+            link.fields.insert(2, Value::Bytes(prior.to_vec()));
+            link.fields.insert(
+                3,
+                Value::Bytes(
+                    offer
+                        .restored_position
+                        .unwrap_or(tx.positions.space_position)
+                        .to_le_bytes()
+                        .to_vec(),
+                ),
+            );
+            links.insert(digest, link);
+            projection::publish(tx.writer, RELEASE_LINKS, links)?;
+            row.position = tx.positions.batch;
+            rows.insert(hash.0, row);
+            projection::publish(tx.writer, GENERATIONS, rows)?;
+            if let Some(id) = anchor {
+                tx.writer.install_root_candidate(Instance {
+                    id,
+                    lineage,
+                    plan: hash,
+                    owner: None,
+                })?;
+            }
+            tx.record_admin(AdminChange::Install {
+                lineage: lineage.0,
+                plan: hash.0,
+                bundle,
+            })?;
+            batch = Some(tx.positions.batch);
+            Ok(if owner.is_none() {
+                Value::Bytes(offer.input)
+            } else {
+                Value::Unit
+            })
+        })?;
+        if let Some(batch) = batch
+            && matches!(result.disposition, Disposition::Committed { .. })
+        {
+            self.admin
+                .applied_release(actor, lineage, hash, bundle, batch)?;
+        }
+        Ok(result)
+    }
+}

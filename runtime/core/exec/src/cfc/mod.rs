@@ -1,0 +1,777 @@
+//! Authenticated execution context and caller-visible delivery gates.
+
+use commonfabric_core_ir::plan::{self as ir, AtomParameter, atom_kind};
+use commonfabric_core_kernel::{Atom, IntegrityPattern, MemoPosition, make_principal};
+use std::rc::Rc;
+
+/// Evidence resolved for one viewer at the release position.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Access {
+    pub facts: Vec<Atom>,
+    pub display: Vec<Atom>,
+    pub required: Vec<IntegrityPattern>,
+}
+
+impl Access {
+    pub fn clearances(&self, time: u64, position: MemoPosition) -> (Clearance, Clearance) {
+        let resolve = |facts: &[Atom]| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(reader) = exchange::release_reader(facts) {
+                let mut local = facts.to_vec();
+                local.push(reader);
+                return Clearance::new(&make_principal(time, &local), &self.required, position);
+            }
+            Clearance::new(&make_principal(time, facts), &self.required, position)
+        };
+        (resolve(&self.facts), resolve(&self.display))
+    }
+}
+
+use crate::runtime::{Run, RunFault};
+use commonfabric_core_ir::plan::{ContextValue, ParameterSource, Text};
+use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
+
+use crate::{Datum, Refusal, Value, World};
+
+/// Facts supplied by the authenticated host for one execution or delivery.
+#[derive(Clone)]
+pub struct Session {
+    pub(crate) members: Option<crate::runtime::MemberSnapshot>,
+    pub(crate) viewer_role: Option<commonfabric_core_store::schema::Role>,
+    principal: Datum,
+    session_key: Option<Text>,
+    owner: Option<Text>,
+    #[cfg(not(target_arch = "wasm32"))]
+    review: Option<Rc<ReviewTarget>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    template_review: Option<(ir::PlanHash, ir::HandlerId, u64)>,
+    clearance: Clearance,
+    partition: Vec<u8>,
+    trust_context: Vec<u8>,
+    time: i64,
+}
+
+impl Session {
+    /// Captures the session principal, partition, and trust context from the host.
+    pub fn authenticated(
+        principal: Text,
+        principal_label: TimedLabel,
+        clearance: Clearance,
+        partition: Vec<u8>,
+        trust_context: Vec<u8>,
+        time: i64,
+    ) -> Self {
+        Self {
+            members: None,
+            viewer_role: None,
+            session_key: Some(principal.clone()),
+            principal: Datum::new(Value::Principal(principal), principal_label),
+            owner: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            review: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            template_review: None,
+            clearance,
+            partition,
+            trust_context,
+            time,
+        }
+    }
+
+    /// RULING-PENDING(IDENT-4) A delegated session authenticates a separate signing key.
+    pub fn bind_session_key(&mut self, key: Text) {
+        self.session_key = Some(key);
+    }
+
+    /// A replay without an authenticated signer must refuse reads of `sessionKey`.
+    pub fn clear_session_key(&mut self) {
+        self.session_key = None;
+    }
+
+    pub(crate) fn with_members(
+        mut self,
+        entries: &[crate::runtime::SpaceMember],
+        label: TimedLabel,
+    ) -> Self {
+        if !entries.is_empty()
+            && self
+                .viewer_role
+                .is_some_and(|role| role >= commonfabric_core_store::schema::Role::Reader)
+        {
+            self.members = Some(crate::runtime::MemberSnapshot::new(entries, label));
+        }
+        self
+    }
+
+    pub(crate) fn with_role(mut self, role: Option<commonfabric_core_store::schema::Role>) -> Self {
+        self.viewer_role = role;
+        self
+    }
+
+    pub(crate) fn viewer_label(
+        &self,
+        labels: &mut LabelDictionary,
+    ) -> Result<TimedLabel, KernelFault> {
+        let Value::Principal(name) = &*self.principal.value else {
+            unreachable!()
+        };
+        labels.intern(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![Atom::User(
+                String::from_utf8_lossy(name.index_key()).into_owned(),
+            )]],
+            integrity: vec![],
+        })
+    }
+
+    /// Binds the owner recorded by the authenticated host for this instance.
+    pub fn bind_owner(&mut self, owner: Text) {
+        self.owner = Some(owner);
+    }
+
+    pub(crate) fn is_reader(&self, reader: &Text) -> bool {
+        matches!(&*self.principal.value, Value::Principal(actor) if actor == reader)
+    }
+
+    pub(crate) fn owns(&self, required: &Text) -> bool {
+        !required.index_key().is_empty()
+            && self.owner.as_ref() == Some(required)
+            && matches!(&*self.principal.value, Value::Principal(actor) if actor == required)
+    }
+
+    /// Computes the public address solely from the authenticated subject.
+    pub fn home_space(&self) -> [u8; 32] {
+        let Value::Principal(text) = &*self.principal.value else {
+            unreachable!()
+        };
+        commonfabric_core_ir::identity::home_space(text.index_key())
+    }
+
+    /// The clearance already resolved by the host at the current policy position.
+    pub fn clearance(&self) -> &Clearance {
+        &self.clearance
+    }
+
+    /// Supplies ambient values independently of request parameters.
+    pub(crate) fn context(&self, world: &mut World, labels: &LabelDictionary) {
+        world
+            .context
+            .insert(ContextValue::Principal, self.principal.clone());
+        if let Some(key) = &self.session_key {
+            world.context.insert(
+                ContextValue::SessionKey,
+                Datum::new(Value::Principal(key.clone()), self.principal_label()),
+            );
+        } else {
+            world.context.remove(&ContextValue::SessionKey);
+        }
+        world.context.insert(
+            ContextValue::Time,
+            Datum::new(Value::Time(self.time), labels.public()),
+        );
+    }
+
+    pub(crate) fn parameter(
+        &self,
+        source: &ParameterSource,
+        labels: &LabelDictionary,
+    ) -> Option<Datum> {
+        match source {
+            ParameterSource::CurrentDate => Some(Datum::new(
+                Value::Date(self.time.div_euclid(86400)),
+                labels.public(),
+            )),
+            ParameterSource::Viewer => Some(self.principal.clone()),
+            ParameterSource::TimeBucket { seconds } => {
+                let seconds = i64::try_from(*seconds).ok()?;
+                let time = self
+                    .time
+                    .checked_div_euclid(seconds)?
+                    .checked_mul(seconds)?;
+                Some(Datum::new(Value::Time(time), labels.public()))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn principal_key(&self) -> &[u8] {
+        match &*self.principal.value {
+            Value::Principal(name) => name.index_key(),
+            _ => self.partition(),
+        }
+    }
+
+    pub(crate) fn principal_label(&self) -> TimedLabel {
+        self.principal.label.clone()
+    }
+
+    /// Derives both decisions from the same authenticated grant snapshot.
+    pub(crate) fn release(
+        &self,
+        access: &Access,
+        time: u64,
+        position: MemoPosition,
+    ) -> Result<(Self, Clearance), Refusal> {
+        let (clearance, display) = access.clearances(time, position);
+        Ok((
+            Self {
+                time: time.try_into().map_err(|_| Refusal::InvalidInput)?,
+                clearance,
+                ..self.clone()
+            },
+            display,
+        ))
+    }
+
+    pub(crate) fn event_time(&self) -> i64 {
+        self.time
+    }
+
+    pub(crate) fn at_event_time(&self, time: i64) -> Self {
+        Self {
+            time,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn partition(&self) -> &[u8] {
+        &self.partition
+    }
+
+    pub(crate) fn sharing_scope(&self) -> (&[u8], &[u8]) {
+        (&self.partition, &self.trust_context)
+    }
+}
+
+/// Checks a compound value's shape and each of its contents through the kernel.
+pub fn readable(
+    datum: &Datum,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<bool, KernelFault> {
+    if !labels.can_access_id(clearance, &datum.label)? {
+        return Ok(false);
+    }
+    for value in datum.children() {
+        if !readable(value, clearance, labels)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Checks the event outcome and work label together before exposing any verdict.
+pub(crate) fn event_admitted(
+    run: &Run,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let result = run.result.as_ref().map_err(|_| Refusal::Refused)?;
+    if !labels
+        .can_access_id(clearance, &run.fuel_label)
+        .map_err(|_| Refusal::Refused)?
+        || !readable(result, clearance, labels).map_err(|_| Refusal::Refused)?
+    {
+        return Err(Cause::Clearance.refused());
+    }
+    Ok(())
+}
+
+/// A fault crosses the delivery boundary only if both its label and the work label fit.
+pub(crate) fn query_fault(fault: RunFault) -> Refusal {
+    match fault {
+        RunFault::FuelExhausted | RunFault::ResourceLimit | RunFault::CallDepth => Refusal::Limit,
+        _ => Refusal::Refused,
+    }
+}
+
+/// Joins two observed labels, refusing evaluation on any kernel error.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(crate) fn join(
+    labels: &mut LabelDictionary,
+    left: &TimedLabel,
+    right: &TimedLabel,
+) -> Result<TimedLabel, Refusal> {
+    labels.join_ids(left, right).map_err(|_| Refusal::Refused)
+}
+
+/// A read observes additional confidentiality without transforming the value.
+pub(crate) fn observe(
+    labels: &mut LabelDictionary,
+    value: &TimedLabel,
+    observation: &TimedLabel,
+) -> Result<TimedLabel, Refusal> {
+    if observation == &labels.public() {
+        return Ok(value.clone());
+    }
+    labels
+        .observe(value, observation)
+        .map_err(|_| Refusal::Refused)
+}
+
+/// Reads of present and absent rows use the same authenticated bound.
+pub(crate) fn membership(
+    world: &World,
+    relation: ir::RelationId,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    let declared = world.existence.get(&relation).ok_or(Refusal::Refused)?;
+    // RULING-PENDING(LABEL-80)
+    let bound = world.existence_ceilings.get(&relation).or_else(|| {
+        world
+            .destinations
+            .get(&crate::runtime::Destination::Membership(relation))
+            .map(|policy| &policy.ceiling)
+    });
+    match bound {
+        Some(bound) => join(labels, declared, bound),
+        None => Ok(declared.clone()),
+    }
+}
+
+/// Applies the stored field's integrity requirement before joining read labels.
+pub(crate) fn project_field(
+    world: &World,
+    field: (ir::RelationId, ir::FieldId),
+    ty: &ir::FieldType,
+    stored: Option<&Datum>,
+    labels: &mut LabelDictionary,
+) -> Result<Datum, Refusal> {
+    let declared = world.field_labels.get(&field).ok_or(Refusal::Refused)?;
+    let mut value = stored
+        .cloned()
+        .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
+    value.label = project_label(world, ty, &value.label, declared, labels)?;
+    Ok(value)
+}
+
+/// Applies field policy to an encoded value without decoding its payload.
+pub(crate) fn project_label(
+    world: &World,
+    ty: &ir::FieldType,
+    stored: &TimedLabel,
+    declared: &TimedLabel,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    if let Some(floor) = ty.requires_integrity
+        && !labels
+            .satisfies_integrity_id(world.integrity.get(&floor).ok_or(Refusal::Refused)?, stored)
+            .map_err(|_| Refusal::Refused)?
+    {
+        return Err(Cause::Integrity.refused());
+    }
+    observe(labels, stored, declared)
+}
+
+/// Compares trusted worlds for a conservative viewer class at the current position.
+pub(crate) fn same_visibility(
+    world: &World,
+    arguments: &[Datum],
+    a: &Session,
+    b: &Session,
+    labels: &mut LabelDictionary,
+) -> bool {
+    if a.time != b.time || a.sharing_scope() != b.sharing_scope() {
+        return false;
+    }
+    let mut compare = |label: &TimedLabel| {
+        matches!(
+            (labels.can_access_id(a.clearance(), label), labels.can_access_id(b.clearance(), label)),
+            (Ok(left), Ok(right)) if left == right
+        )
+    };
+    let mut seen = crate::Seen::new();
+    fn walk(
+        datum: &Datum,
+        seen: &mut crate::Seen<*const Value>,
+        compare: &mut impl FnMut(&TimedLabel) -> bool,
+    ) -> bool {
+        if !compare(&datum.label) {
+            return false;
+        }
+        if !seen.insert(Rc::as_ptr(&datum.value)) {
+            return true;
+        }
+        datum.children().all(|child| walk(child, seen, compare))
+    }
+    fn order(
+        key: &crate::runtime::QueryOrder,
+        seen: &mut crate::Seen<*const Value>,
+        compare: &mut impl FnMut(&TimedLabel) -> bool,
+    ) -> bool {
+        use crate::runtime::QueryOrder::*;
+        match key {
+            Field { value, .. } => walk(value, seen, compare),
+            Tuple { keys, .. } => keys.iter().all(|key| order(key, seen, compare)),
+            _ => true,
+        }
+    }
+    arguments
+        .iter()
+        .all(|arg| walk(arg, &mut seen, &mut compare))
+        && world.cursors.values().all(|cursor| {
+            cursor
+                .fields
+                .values()
+                .all(|v| walk(v, &mut seen, &mut compare))
+                && order(&cursor.input_order, &mut seen, &mut compare)
+        })
+        && world
+            .destinations
+            .values()
+            .all(|policy| compare(&policy.ceiling))
+        && world
+            .reasons
+            .values()
+            .all(|v| walk(v, &mut seen, &mut compare))
+        && world
+            .existence
+            .values()
+            .chain(world.existence_ceilings.values())
+            .chain(world.field_labels.values())
+            .chain(world.tombstones.values())
+            .chain(world.row_order.values().map(|(_, label)| label))
+            .all(&mut compare)
+        && world.rows.values().all(|row| {
+            compare(&row.existence)
+                && row
+                    .fields
+                    .values()
+                    .all(|v| walk(v, &mut seen, &mut compare))
+        })
+        && world
+            .query_parameters
+            .values()
+            .all(|v| walk(v, &mut seen, &mut compare))
+        && world
+            .context
+            .values()
+            .all(|v| walk(v, &mut seen, &mut compare))
+}
+
+/// Resolves portable static atoms for flow checking and execution.
+pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
+    if !commonfabric_core_verify::reader_parameters(&atom) {
+        return Err(Cause::Policy.refused());
+    }
+    if !atom.guards.is_empty() || !atom.evidence.is_empty() {
+        return Ok(None);
+    }
+    let atom = match (atom.kind, atom.parameters.as_slice()) {
+        (
+            kind @ (atom_kind::USER | atom_kind::SERVICE | atom_kind::DISPLAYABLE_TO_USER),
+            [AtomParameter::Principal { value }],
+        ) => {
+            let name = std::str::from_utf8(value.index_key()).map_err(|_| Refusal::Refused)?;
+            match kind {
+                atom_kind::USER => Atom::User(name.into()),
+                atom_kind::SERVICE => Atom::Service(name.into()),
+                _ => Atom::DisplayableToUser(name.into()),
+            }
+        }
+        (atom_kind::EXPIRES, [AtomParameter::Time { ticks }]) => {
+            Atom::Expires((*ticks).try_into().map_err(|_| Refusal::Refused)?)
+        }
+        (atom_kind::TTL, [AtomParameter::Int { value }]) => {
+            Atom::Ttl((*value).try_into().map_err(|_| Refusal::Refused)?)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(atom))
+}
+
+/// Instantiates role atoms from the authenticated inputs of a single instance.
+/// An empty or missing roster cannot turn a private clause into a public one.
+pub fn resolve_readers(
+    policy: &ir::Confidentiality,
+    principal: &str,
+    roles: &ir::PlanTable<ir::InputId, Vec<String>>,
+) -> Result<Vec<Vec<Atom>>, Refusal> {
+    readers(policy, principal, roles, None)
+}
+
+/// Binds a module policy to its verified declaring space. A role input
+/// naming a literal list of users keeps its distinct plan semantics.
+pub fn space_readers(
+    plan: &ir::ExecutablePlan,
+    policy: &ir::Confidentiality,
+    principal: &str,
+    space: [u8; 32],
+) -> Result<Vec<Vec<Atom>>, Refusal> {
+    readers(
+        policy,
+        principal,
+        &ir::PlanTable::new(),
+        Some((plan, space)),
+    )
+}
+
+fn readers(
+    policy: &ir::Confidentiality,
+    principal: &str,
+    roles: &ir::PlanTable<ir::InputId, Vec<String>>,
+    source: Option<(&ir::ExecutablePlan, [u8; 32])>,
+) -> Result<Vec<Vec<Atom>>, Refusal> {
+    let mut result = Vec::new();
+    for clause in &policy.clauses {
+        let mut alternatives = Vec::new();
+        for atom in &clause.alternatives {
+            if !atom.guards.is_empty() || !atom.evidence.is_empty() {
+                return Err(Refusal::Refused);
+            }
+            match (atom.kind, atom.parameters.as_slice()) {
+                (atom_kind::MODULE_POLICY, _) => {
+                    let (plan, space) = source.ok_or(Refusal::Refused)?;
+                    alternatives.push(exchange::reference(plan, atom, Some(space))?);
+                }
+                (atom_kind::USER, [AtomParameter::Input { input }]) => {
+                    let readers = roles.get(input).ok_or(Refusal::Refused)?;
+                    if readers.is_empty() || readers.iter().any(String::is_empty) {
+                        return Err(Refusal::Refused);
+                    }
+                    alternatives.extend(readers.iter().cloned().map(Atom::User));
+                }
+                (
+                    atom_kind::USER,
+                    [
+                        AtomParameter::Context {
+                            value: ir::ContextValue::Principal,
+                        },
+                    ],
+                ) if !principal.is_empty() => alternatives.push(Atom::User(principal.to_owned())),
+                _ => alternatives.push(lower_atom(atom.clone())?.ok_or(Refusal::Refused)?),
+            }
+        }
+        if alternatives.is_empty() {
+            return Err(Refusal::Refused);
+        }
+        result.push(alternatives);
+    }
+    Ok(result)
+}
+
+/// Checks each declared role against its own policy and authenticated evidence.
+pub(crate) fn check_roles(
+    plan: &ir::ExecutablePlan,
+    relation: ir::RelationId,
+    resolved: Option<&ir::PlanTable<ir::PolicyId, TimedLabel>>,
+    authority: Option<&TimedLabel>,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let policies = &plan.relations[&relation].policies;
+    let mut require = |label: &TimedLabel| {
+        if labels
+            .can_access_id(clearance, label)
+            .map_err(|_| Refusal::Refused)?
+        {
+            Ok(())
+        } else {
+            Err(Cause::Policy.refused())
+        }
+    };
+    if let Some(label) = authority {
+        require(label)?;
+    }
+    for id in [
+        policies.authorship,
+        policies.represented_principal,
+        policies.authorized_writers,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        require(
+            resolved
+                .and_then(|map| map.get(&id))
+                .ok_or(Refusal::Refused)?,
+        )?;
+    }
+    Ok(())
+}
+
+/// Resolves static declarations locally and dynamic declarations from the
+/// authenticated bindings at this position. Missing evidence fails closed.
+/// Start with a fresh world or refresh the same declarations and bindings
+/// after only the clock or consumed evidence position advanced.
+pub fn resolve(
+    plan: &ir::ExecutablePlan,
+    policy: &crate::client::BrowserPolicy,
+    classes: &ir::PlanTable<u32, TimedLabel>,
+    labels: &mut LabelDictionary,
+    world: &mut World,
+) -> Result<(), Refusal> {
+    use crate::runtime::{Destination, WritePolicy};
+    let records = exchange::records(plan, policy.policy_space)?;
+    labels.install_exchange(records);
+    for (&id, def) in &plan.policies {
+        // A dynamic binding supplies its own clause. Independent module
+        // clauses still need to be present in the resolved conjunction.
+        let mut clauses = Vec::with_capacity(def.confidentiality.clauses.len());
+        'clause: for clause in &def.confidentiality.clauses {
+            let mut alternatives = Vec::with_capacity(clause.alternatives.len());
+            for atom in &clause.alternatives {
+                if atom.kind == atom_kind::MODULE_POLICY {
+                    alternatives.push(exchange::reference(plan, atom, policy.policy_space)?);
+                } else if let Some(atom) = lower_atom(atom.clone())? {
+                    alternatives.push(atom);
+                } else if policy.bindings.contains_key(&id)
+                    && !clause
+                        .alternatives
+                        .iter()
+                        .any(|a| a.kind == atom_kind::MODULE_POLICY)
+                {
+                    continue 'clause;
+                } else {
+                    return Err(Cause::Policy.refused());
+                }
+            }
+            clauses.push(alternatives);
+        }
+        let mut label = labels
+            .intern(commonfabric_core_kernel::Label {
+                confidentiality: clauses,
+                integrity: vec![],
+            })
+            .map_err(|_| Refusal::Refused)?;
+        if let Some(class) = policy.bindings.get(&id) {
+            if *class != 0 {
+                label = join(labels, &label, classes.get(class).ok_or(Refusal::Refused)?)?;
+            }
+        } else if def.authorship.is_some()
+            || def.represented_principal.is_some()
+            || def.authorized_writers.is_some()
+        {
+            return Err(Cause::Policy.refused());
+        }
+        if let Some(floor) = policy.floors.get(&id).filter(|v| !v.is_empty()) {
+            world.integrity.insert(
+                id,
+                Clearance::new(
+                    &make_principal(policy.time, &policy.access.facts),
+                    floor,
+                    policy.position,
+                ),
+            );
+        } else if def.integrity != ir::IntegrityExpr::None {
+            return Err(Cause::Policy.refused());
+        }
+        world.policies.insert(id, label);
+    }
+    let public = labels.public();
+    let get = |id: Option<ir::PolicyId>| match id {
+        None => Ok(public.clone()),
+        Some(id) => world.policies.get(&id).cloned().ok_or(Refusal::Refused),
+    };
+    let write = |id: Option<ir::PolicyId>| -> Result<_, Refusal> {
+        Ok(WritePolicy {
+            ceiling: get(id)?,
+            integrity: id.and_then(|id| world.integrity.get(&id).cloned()),
+        })
+    };
+    // Field destinations precede all memberships in key order.
+    let mut memberships = Vec::new();
+    for (&relation, def) in &plan.relations {
+        let p = &def.policies;
+        let floor = get(p.declared_floor)?;
+        let existence = get(p.existence)?;
+        let mut membership = write(p.write_ceiling)?;
+        // PLAN-87 binds the default membership ceiling to the collection floor.
+        if p.write_ceiling.is_none() && p.existence.is_some() && p.existence == p.declared_floor {
+            membership.ceiling = existence.clone();
+        }
+        world.existence.insert(relation, existence);
+        memberships.push((Destination::Membership(relation), membership));
+        for (&field, definition) in &def.fields {
+            let declared = join(labels, &floor, &get(definition.floor)?)?;
+            world
+                .field_labels
+                .insert((relation, field), declared.clone());
+            let mut destination = write(definition.write_policy(p))?;
+            if definition.write_ceiling.is_none() && p.write_ceiling.is_none() {
+                destination.ceiling = declared;
+            }
+            if let Some(requirement) = definition.ty.requires_integrity {
+                destination.integrity = Some(
+                    world
+                        .integrity
+                        .get(&requirement)
+                        .ok_or(Refusal::Refused)?
+                        .clone(),
+                );
+            }
+            world
+                .destinations
+                .insert(Destination::Field(relation, field), destination);
+        }
+    }
+    world.destinations.extend(memberships);
+    // A dynamic call cannot assume a private channel to its eventual provider.
+    // The provider checks its own caller requirements on the labeled argument.
+    for handler in plan.handlers.values() {
+        for target in &handler.effects.sends {
+            if let ir::EventTarget::Member { interface, verb } = *target {
+                world
+                    .destinations
+                    .insert(Destination::Member(interface, verb), write(None)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod review;
+#[cfg(not(target_arch = "wasm32"))]
+pub use review::{ReviewTarget, hex as review_hex};
+
+mod diagnostics;
+pub use diagnostics::{Cause, SinkKind, diagnose};
+
+mod exchange;
+#[cfg(not(target_arch = "wasm32"))]
+pub use exchange::{reader_fact, records as exchange_records, with_release_reader};
+mod sinks;
+pub use sinks::sink_allowed;
+pub(crate) use sinks::sink_at;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_reader_resolution_refuses_unknown_policy_references() {
+        let mut reader = ir::PolicyAtom {
+            kind: atom_kind::USER,
+            parameters: vec![AtomParameter::Context {
+                value: ContextValue::Principal,
+            }],
+            guards: Default::default(),
+            evidence: Default::default(),
+        };
+        assert_eq!(lower_atom(reader.clone()), Ok(None));
+        let resolve = |atom| {
+            resolve_readers(
+                &ir::Confidentiality {
+                    clauses: [ir::PolicyClause {
+                        alternatives: [atom].into(),
+                    }]
+                    .into(),
+                },
+                "alice",
+                &Default::default(),
+            )
+        };
+        assert_eq!(
+            resolve(reader.clone()).unwrap(),
+            [vec![Atom::User("alice".into())]]
+        );
+        reader
+            .parameters
+            .push(AtomParameter::Digest { bytes: [7; 32] });
+        assert_eq!(lower_atom(reader.clone()), Err(Refusal::Refused));
+        reader.kind = u32::MAX;
+        reader.parameters.remove(0);
+        assert_eq!(lower_atom(reader.clone()), Err(Refusal::Refused));
+        assert_eq!(resolve(reader), Err(Refusal::Refused));
+    }
+}

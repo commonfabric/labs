@@ -1,0 +1,22 @@
+[package]
+name = "commonfabric-core-verify"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["search"]
+search = ["commonfabric-core-oplib/search", "commonfabric-core-ir/search"]
+
+[dependencies]
+commonfabric-core-ir = { path = "../ir", default-features = false }
+commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text"] }
+commonfabric-core-kernel = { path = "../kernel", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+commonfabric-core-identity = { path = "../identity" }
+
+# The reference interpreter in this oracle executes local search operations.
+[[test]]
+name = "static_derivations"
+required-features = ["search"]

@@ -1,7 +1,5 @@
 // handles.ts — File handle tracking for write support
 
-import type { CfcNodeAnnotation } from "./annotations.ts";
-import type { CfcExistingWritebackOperation } from "./cfc-writeback.ts";
 import { O_RDWR, O_WRONLY } from "./platform.ts";
 
 export const MAX_VIRTUAL_FILE_SIZE = 64 * 1024 * 1024;
@@ -39,8 +37,6 @@ export interface HandleState<Target = unknown> {
   truncatePending: boolean;
   version: number;
   writeTarget?: Target;
-  cfcAuthorizedOperations: Set<CfcExistingWritebackOperation>;
-  cfcAuthorizationAnnotation?: CfcNodeAnnotation;
 
   /**
    * For a read-only snapshot of a generated file, when its bytes were
@@ -96,8 +92,6 @@ export class HandleMap<Target = unknown> {
     content?: Uint8Array,
     options?: {
       writeTarget?: Target;
-      cfcAuthorizedOperations?: CfcExistingWritebackOperation[];
-      cfcAuthorizationAnnotation?: CfcNodeAnnotation;
       readSnapshot?: Uint8Array;
       readSnapshotMtime?: number;
     },
@@ -117,8 +111,6 @@ export class HandleMap<Target = unknown> {
       truncatePending: false,
       version: 0,
       writeTarget: options?.writeTarget,
-      cfcAuthorizedOperations: new Set(options?.cfcAuthorizedOperations ?? []),
-      cfcAuthorizationAnnotation: options?.cfcAuthorizationAnnotation,
       readSnapshotMtime: snapshot ? options?.readSnapshotMtime : undefined,
     });
     return fh;
@@ -134,24 +126,6 @@ export class HandleMap<Target = unknown> {
       this.#handles.delete(fh);
     }
     return state;
-  }
-
-  hasCfcAuthorization(
-    fh: bigint,
-    operation: CfcExistingWritebackOperation,
-  ): boolean {
-    return this.#handles.get(fh)?.cfcAuthorizedOperations.has(operation) ??
-      false;
-  }
-
-  authorizeCfcOperation(
-    fh: bigint,
-    operation: CfcExistingWritebackOperation,
-  ): boolean {
-    const state = this.#handles.get(fh);
-    if (!state) return false;
-    state.cfcAuthorizedOperations.add(operation);
-    return true;
   }
 
   /**

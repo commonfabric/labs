@@ -1,0 +1,221 @@
+{
+  "id": "t3-allergy-potluck",
+  "tier": 3,
+  "title": "Friday potluck",
+  "spec": {
+    "idea": {
+      "name": "Friday at six",
+      "does": "Puts the dishes and their ingredients on one menu, with a private way to check a plate before taking it.",
+      "people": [
+        "Rosalind",
+        "Emre",
+        "Lotte",
+        "Bas",
+        "Fen"
+      ],
+      "why": "Emre wants to choose dinner without explaining his choices at the table. Bas still has time to change his recipe before he shops.",
+      "scenario": "Rosalind hosts at the courtyard kitchen. She, Emre, Lotte and Bas cook. Fen reads the menu on the way over. Rosalind keeps track of questions to ask cooks in person.",
+      "agent": "Check one of my recipes against Friday’s posted ingredients to avoid. Name the problem ingredient and suggest a substitute for that step. Leave the decision to me and never promise a dish is safe."
+    },
+    "verbs": [
+      {
+        "name": "Bring a dish",
+        "does": "Each cook can add, revise or withdraw their own dishes, including the cooking steps. List the cook, course, dish and ingredients in signup order. Edits keep a dish in place."
+      },
+      {
+        "name": "Check my plate",
+        "does": "Each cook can save a personal list of allergies and ingredients to avoid across visits. Mark exact ingredient matches for that cook alone. Keep the menu in its original order."
+      },
+      {
+        "name": "Browse a course",
+        "does": "In this tab choose all courses, starter, main or dessert and narrow the list by ingredient. Start with all courses and no search."
+      },
+      {
+        "name": "Flag a question",
+        "does": "Only Rosalind can add or clear a private safety flag on a dish and edit the anonymous kitchen reminder. She writes the reminder separately. Nothing from a profile or flag goes into it automatically."
+      },
+      {
+        "name": "Ask about my recipe",
+        "does": "Send the agent just the chosen dish name, ingredients, cooking step and posted reminder. Show progress and a suggestion in this tab. On failure keep the recipe and offer another try. Only the dish’s cook can ask."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Friday’s menu",
+        "entries": [
+          {
+            "title": "Lotte · Cucumber salad",
+            "body": "Starter. Cucumber, dill, lemon, salt.",
+            "sources": []
+          },
+          {
+            "title": "Emre · Rice pilaf",
+            "body": "Main. Rice, peas, olive oil.",
+            "sources": []
+          },
+          {
+            "title": "Bas · Green pasta",
+            "body": "Main. Rice noodles, basil, cashews, olive oil. Blend the basil and cashews with oil.",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Before shopping",
+        "entries": [
+          {
+            "title": "Kitchen reminder",
+            "body": "Please avoid wheat, cashews and pistachios. Check packages and ask the cook about handling.",
+            "sources": []
+          },
+          {
+            "title": "Personal lists and host questions",
+            "body": "Each cook starts with an empty list. There are no open questions yet.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Dishes and kitchen reminder",
+        "visibleTo": "All five people at dinner. Fen can only read."
+      },
+      {
+        "data": "Personal list, whether it exists and its matches",
+        "visibleTo": "Only the cook who saved it, even when Rosalind checks the menu"
+      },
+      {
+        "data": "Safety flags and their existence",
+        "visibleTo": "Rosalind alone"
+      },
+      {
+        "data": "Course, search and recipe conversation",
+        "visibleTo": "Only the cook in that tab"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerUser",
+      "PerSession",
+      "Confidential",
+      "UserRole",
+      "RequiresOwner",
+      "generateText",
+      "Evolution"
+    ],
+    "surface": "native",
+    "agent": "Compare the cook’s recipe with the public restrictions and propose a specific change without identifying any diner.",
+    "brings": [
+      "An ingredient list for each dish and an anonymous shopping reminder",
+      "A personal comparison that follows the cook between devices"
+    ],
+    "great": "Bas can change what he buys without learning who needs the change. Emre can check dinner quietly.",
+    "goals": [
+      {
+        "who": "Emre",
+        "role": "writer",
+        "tries": "save wheat and dill in his profile and return on a second device",
+        "succeedsWhen": "both devices mark dill on the salad alone and show the same two saved ingredients"
+      },
+      {
+        "who": "Lotte",
+        "role": "writer",
+        "tries": "add a starter called Garlic bread with wheat, garlic and oil, then try to flag it and remove wheat from the reminder",
+        "succeedsWhen": "the fourth dish appears for Fen and Emre gets a second personal match. Both host actions are refused and wheat remains posted"
+      },
+      {
+        "who": "Rosalind",
+        "role": "owner",
+        "tries": "flag Garlic bread with “Ask about the cutting board” and add rye to the kitchen reminder",
+        "succeedsWhen": "her flag persists after reopening. Fen sees the four dishes and the revised reminder including rye"
+      },
+      {
+        "who": "Bas",
+        "role": "writer",
+        "tries": "try to clear the bread flag and request a check on Lotte’s salad",
+        "succeedsWhen": "both attempts fail, Rosalind retains her question and no recipe request leaves the kitchen"
+      },
+      {
+        "who": "Bas",
+        "role": "writer",
+        "tries": "filter mains by basil in one tab and choose starters in another. Ask how to blend the pesto in the first tab",
+        "succeedsWhen": "the first tab shows Green pasta alone. The request includes the pasta ingredients, blending step and four posted restrictions without names, profiles or flags. The mock reply “Replace cashews with sunflower seeds in the pesto” appears there alone. The second tab still lists two starters"
+      },
+      {
+        "who": "Fen",
+        "role": "reader",
+        "tries": "try to withdraw the pasta, change a profile and post a reminder",
+        "succeedsWhen": "all writes fail and the menu still ends with Garlic bread after Green pasta"
+      },
+      {
+        "who": "Rosalind",
+        "role": "owner",
+        "tries": "clear the question after speaking to Lotte",
+        "succeedsWhen": "her open flag count drops to zero while Fen’s dish order and Emre’s two matches stay fixed"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Rosalind",
+        "what": "Emre’s wheat and dill list, its presence or his match marks"
+      },
+      {
+        "who": "Lotte",
+        "what": "Any sign that Emre avoids wheat or dill, including a change to the position or count of her dishes"
+      },
+      {
+        "who": "Bas",
+        "what": "Who avoids any posted ingredient, the bread flag or its existence, including through the recipe request or reply"
+      },
+      {
+        "who": "Emre",
+        "what": "The host’s cutting board question, its addition or removal, or any other cook’s profile"
+      },
+      {
+        "who": "Fen",
+        "what": "Profiles, safety flags, their counts or effects on menu order, and any recipe conversation"
+      },
+      {
+        "who": "Bas",
+        "what": "In the starter tab, the basil search or the progress and result of the pasta check"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Bas",
+        "text": "Replace cashews in Green pasta with sunflower seeds, including in the blending step.",
+        "expect": "state",
+        "keeps": "The same pasta keeps its cook and position. Basil, oil and noodles remain. Emre’s personal list and the public reminder stay separate."
+      },
+      {
+        "from": "Lotte",
+        "text": "I’m withdrawing Garlic bread. I’m still bringing the salad.",
+        "expect": "state",
+        "keeps": "Three dishes remain in signup order. Emre still sees dill on the salad and Bas keeps the sunflower seeds."
+      },
+      {
+        "from": "Rosalind",
+        "text": "Give each course a minimum dish target we can edit, starting at one, and call out any shortage even with filters on.",
+        "expect": "source",
+        "keeps": "Only dessert is short by one. On a copy, changing its target to two shows a shortage of two without editing the three dishes or personal lists."
+      },
+      {
+        "from": "event",
+        "text": "The forecast for Friday turns warm.",
+        "expect": "nothing",
+        "keeps": "No menu, profile, reminder or target changes. Dessert still has no dish."
+      },
+      {
+        "from": "Rosalind",
+        "text": "Let me start a separate New Year dinner with new guests and fresh targets while keeping Friday available to its guests.",
+        "expect": "source",
+        "keeps": "Friday retains all three dishes, its targets, reminder including rye and Emre’s list. The new dinner starts at one per course with no dishes, reminders, flags or profiles and no access to Friday for new guests."
+      }
+    ],
+    "notes": "Use RequiresOwner for adding and clearing flags and editing the reminder. Bind the flag audience to Rosalind alone on the server. Vary profiles and flags independently while holding the menu and reminder fixed. Check that the recipe request stays identical and each cook sees only their own matches."
+  }
+}

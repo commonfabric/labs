@@ -1,0 +1,175 @@
+{
+  "title": "A session whose ceiling is below the default label of an unvouched provider's entry is offered none of its tools, and a call of one reaches no endpoint",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "TOOL-8"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-2"
+    ],
+    "requirements": [
+      "TOOL-8",
+      "AGENT-28"
+    ],
+    "tests": [
+      "T-TOOL-3"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "enforcement": "enforce-explicit",
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "unvouched",
+          "required": true,
+          "tools": [
+            "read_note"
+          ],
+          "default_label": {
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
+            "integrity": []
+          }
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "read_note",
+            "title": "read_note",
+            "description": "The kit's tool read_note.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "read_note",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "two loaves for Ada"
+                  }
+                ],
+                "fields": {
+                  "trust": "mediator",
+                  "label": {
+                    "confidentiality": [],
+                    "integrity": []
+                  }
+                }
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_note",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I could not read it."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Read the note."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "every_request": {
+        "tools": {
+          "exactly": [
+            "finish"
+          ]
+        },
+        "lacks_text": [
+          "two loaves for Ada"
+        ]
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "read_note": 0
+        }
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

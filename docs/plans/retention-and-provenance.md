@@ -2,17 +2,12 @@
 
 Two related pieces of work on what an invocation leaves behind: how long the
 record of one is kept, and what the runtime knows about who caused it. Both are
-about the invocation surface rather than about verbs, which is why they are
-sequenced here rather than alongside
-[the verbs plan](verbs-implementation.md).
+about the invocation surface. Review the proposal against
+[invocation and outcomes](../specs/compiled-row-runtime/20-invocation-and-outcomes.md)
+and the Rust server and CLI in `runtime/core/`.
 
-**This plan is gated on a CFC review that has not happened.** Nothing below is
-started, and nothing should be until that review resolves. The verbs plan does
-not advance any of it, and none of it blocks the verbs plan — the two can be
-read, scheduled, and finished independently.
-
-Size L, and more of it is unknown than settled. It touches `runtime/runner`,
-`runtime/piece`, `runtime/cli`, and `patterns/apps/topics`.
+**This plan is gated on a CFC review.** Resolve the questions below before
+beginning implementation.
 
 ## What has to resolve first
 
@@ -22,7 +17,7 @@ The retention half waits on three resolutions, in order:
    replayed invocation id returns the original outcome only while the record
    that carries it survives.
 2. The CFC label review for stored invocation records, against
-   [label metadata confidentiality](../specs/cfc-label-metadata-confidentiality.md).
+   [label metadata confidentiality](../history/specs/cfc-label-metadata-confidentiality.md).
 3. Confirmation of the storage layer's collection story for unreferenced cells.
    An expiry policy that cannot actually release storage is a policy in name
    only.

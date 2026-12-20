@@ -2,7 +2,7 @@
  * cf-map's view policy, held without a browser: which values are usable,
  * which points a fit frames, who owns a move, which of cf-map's own moves
  * wait and what cancels them, and when the stored view yields to a fit.
- * `cf-map.browser.test.ts` holds cf-map's wiring of it to Leaflet.
+ * The row client’s `controls.browser.test.ts` holds cf-map's wiring of it to Leaflet.
  */
 
 import { expect } from "@std/expect";

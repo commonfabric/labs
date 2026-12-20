@@ -1,0 +1,42 @@
+{
+  "name": "confirm_order",
+  "title": "Confirm an order",
+  "description": "Asks the customer to confirm an order on their own device.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "order": {
+        "type": "string"
+      },
+      "note": {
+        "type": "string"
+      },
+      "receipt": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "order"
+    ]
+  },
+  "effect": "by-input",
+  "references": [
+    {
+      "pointer": "/order",
+      "kind": "order"
+    },
+    {
+      "pointer": "/receipt"
+    }
+  ],
+  "concurrent": false,
+  "runs_in": "service",
+  "owes": [
+    {
+      "receipt": {
+        "name": "order_receipt"
+      }
+    }
+  ],
+  "view_bytes": 16384
+}

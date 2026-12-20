@@ -1,0 +1,29 @@
+{
+  "disposition": {
+    "state": "refused",
+    "class": "declined"
+  },
+  "view": {
+    "text": [
+      {
+        "text": "The customer declined the order."
+      }
+    ]
+  },
+  "label": {
+    "confidentiality": [
+      [
+        {
+          "user": "did:key:z6MkAda"
+        }
+      ]
+    ],
+    "integrity": [
+      {
+        "authored_by": {
+          "sender": "did:key:z6MkAda"
+        }
+      }
+    ]
+  }
+}

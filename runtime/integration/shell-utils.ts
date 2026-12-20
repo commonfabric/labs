@@ -1,15 +1,7 @@
 import { ConsoleEvent, PageErrorEvent } from "@astral/astral";
 import { jsonFromFabricValue } from "@commonfabric/data-model/codecs";
 import { Identity } from "@commonfabric/identity";
-import {
-  AppView,
-  appViewToUrlPath,
-  isAppViewEqual,
-} from "@commonfabric/navigation";
-import {
-  AppStateSerialized,
-  type SerializedIdentity,
-} from "@commonfabric/shell/app-state";
+import { AppView, isAppViewEqual } from "@commonfabric/navigation";
 import {
   afterAll,
   afterEach,
@@ -20,21 +12,16 @@ import {
 import { Browser } from "./browser.ts";
 import { describeThrown } from "./describe-thrown.ts";
 import * as env from "./env.ts";
+import type { AppStateSerialized, SerializedIdentity } from "./page-globals.ts";
 import { dismissDialogs, Page, pipeConsole } from "./page.ts";
-import {
-  collectPatternCoverage,
-  enablePatternCoverage,
-} from "./pattern-coverage.ts";
 import type { PresentationParticipant } from "./presentation/config.ts";
 import { getPresentationSession } from "./presentation/session.ts";
+import { acquireRowServer, gotoRow } from "./row-harness.ts";
 import {
-  assertShellDocument,
   isShellDocument,
   readAndDescribeShellPage,
 } from "./shell-page-probe.ts";
 import { waitFor, waitForCondition } from "./utils.ts";
-
-import "../shell/src/globals.ts";
 
 /**
  * Blocks until the shell behind `page` is there to be driven.
@@ -46,9 +33,7 @@ import "../shell/src/globals.ts";
  * shell is still booting. The `cf-shell-ready` event announces publication.
  *
  * A document that is not the shell never publishes the handle, and returns
- * here without a wait. `goto` reports such a document through
- * `assertShellDocument`, naming the URL it asked for, as soon as the
- * navigation this belongs to returns.
+ * here without a wait.
  */
 export async function waitForShellReady(page: Page): Promise<void> {
   if (!await isShellDocument(page)) return;
@@ -86,13 +71,6 @@ export async function login(page: Page, identity: Identity): Promise<void> {
   }
 
   const serializedId = jsonFromFabricValue(keyPair);
-
-  // Setting an identity builds a new runtime and drops the one the page is
-  // holding: `resolveIdentity` mints a fresh `Identity` from what crosses the
-  // boundary, so `shouldRecreateRuntime` fires on the object even for the DID
-  // already logged in. Take the outgoing worker's pattern-coverage hits while
-  // it is still there to ask.
-  await collectPatternCoverage(page);
 
   // Everything from here on runs against the page, and every way it can fail
   // says nothing about the page it failed against. The runtime handshake below
@@ -187,9 +165,6 @@ async function loginToPublishedApp(
  * carry, and neither wants a second one raised over it.
  */
 export async function disposePageRuntime(page: Page): Promise<void> {
-  // Before disposing: the worker owns the collector, and disposing the
-  // runtime takes it with it.
-  await collectPatternCoverage(page);
   try {
     await page.evaluate(async () => {
       await globalThis.commonfabric?.rt?.dispose();
@@ -235,41 +210,6 @@ export async function describeStateWaitFailure(
   lines.push(`  last state read: ${describeAppState(lastState)}`);
   lines.push(await readAndDescribeShellPage(page));
   return lines.join("\n");
-}
-
-/**
- * The `localStorage` key the shell's render-ceiling toggle is persisted under
- * (runtime/shell/src/lib/render-ceiling.ts).
- */
-const RENDER_CEILING_KEY = "cfcRenderCeiling";
-
-/**
- * Writes the shell's render-ceiling switch for `page`'s browser profile.
- *
- * `true` writes `"true"`, `false` writes `"false"`, and undefined removes the
- * key. What each of those means is
- * `runtime/shell/src/lib/render-ceiling.ts`'s to decide; the key records an
- * opt-out, read as `!== "false"`, so `true` and undefined select the ceiling
- * and only `false` turns it off. Removing the key on undefined is what stops
- * one navigation inheriting the side the previous navigation over the same
- * page asked for, one page serving every case in a file — and a caller that
- * states nothing gets the ceiling, which is the posture a shell host runs.
- *
- * The worker runtime reads the key when it is constructed, at login, so this
- * runs after the navigation that gives the page an origin to store it against
- * and before the login: the same contract {@link enablePatternCoverage} runs
- * under.
- */
-async function seedRenderCeilingProfile(
-  page: Page,
-  enabled: boolean | undefined,
-): Promise<void> {
-  await page.evaluate<void, [string, string | null]>((key, value) => {
-    if (value === null) globalThis.localStorage.removeItem(key);
-    else globalThis.localStorage.setItem(key, value);
-  }, {
-    args: [RENDER_CEILING_KEY, enabled === undefined ? null : String(enabled)],
-  });
 }
 
 /**
@@ -323,6 +263,7 @@ export interface ShellIntegrationConfig {
 }
 
 export class ShellIntegration {
+  #releaseRowServer?: () => Promise<void>;
   #browser?: Browser;
   #page?: Page;
   #exceptions: Array<string> = [];
@@ -454,72 +395,23 @@ export class ShellIntegration {
     return state;
   }
 
-  /**
-   * Navigates to the URL that `frontendUrl` and `view` represent, and waits
-   * for state to settle reflecting `view`.
-   *
-   * `urlPath` sends a different spelling of the same address: the rooted path
-   * to navigate to, where the caller is checking a form the shell reads but
-   * does not write. `view` remains the state this waits for, so such a caller
-   * states what it sends and what that has to reach as two separate things.
-   *
-   * If `identity` is provided, logs in with the identity after navigation.
-   *
-   * `renderCeiling` states the side of the shell's per-profile render ceiling
-   * switch this navigation's browser profile is on. With it on, the worker
-   * runtime carries the §8.10.6 display ceiling: display sinks admit the
-   * acting user's own identity atoms and the allow-listed influence-class
-   * caveat kinds, everything else renders as a blocked placeholder, and
-   * author-supplied render-boundary declassification is denied. Omitting it
-   * leaves the profile on the shell's own default. See
-   * {@link seedRenderCeilingProfile} for what each of the three states writes.
-   */
-  async goto(
-    { frontendUrl, view, urlPath, identity, renderCeiling }: {
-      frontendUrl: string;
-      view: AppView;
-      urlPath?: `/${string}`;
-      identity?: Identity;
-      renderCeiling?: boolean;
-    },
-  ): Promise<void> {
+  /** Opens the requested view with a linked row device. */
+  async goto({ frontendUrl, view, identity }: {
+    frontendUrl: string;
+    view: AppView;
+    identity: Identity;
+  }): Promise<void> {
     this.#checkIsOk();
-
-    // Strip the proceeding "/" in the url path
-    const path = (urlPath ?? appViewToUrlPath(view)).substring(1);
-
-    const url = `${frontendUrl}${path}`;
+    if (frontendUrl !== env.FRONTEND_URL) {
+      throw new Error("Row space and shell origins differ");
+    }
     const page = this.page();
-    await page.goto(url);
-    await page.applyConsoleFormatter();
-    // Everything below reads the page through `globalThis.app`, which only the
-    // shell defines. Check the shell is what loaded before any of it, so a
-    // server that answered with something else is reported here rather than as
-    // a state wait that runs to its bound with nothing to say.
-    await assertShellDocument(page, url);
-    // The worker runtime reads this when it is constructed, at login, so it has
-    // to be set after the page has an origin to store it against and before the
-    // login below.
-    await enablePatternCoverage(page);
-    await seedRenderCeilingProfile(page, renderCeiling);
-    // [NDT] triage aid: seed the worker-console host toggle before login so
-    // the worker runtime's console (where the storage taps live) reaches the
-    // page console — and, with PIPE_CONSOLE, the test output. Same
-    // read-at-runtime-creation contract as patternCoverage above.
-    if (Deno.env.get("FORWARD_WORKER_CONSOLE") === "1") {
-      await page.evaluate(() => {
-        globalThis.localStorage.setItem("forwardWorkerConsole", "true");
-      });
-    }
-    await this.waitForState({ view });
-    if (identity) {
-      await this.login(identity);
-      await this.waitForState({ identity, view });
-    }
+    await gotoRow(page, view, identity);
     await getPresentationSession()?.start(page);
   }
 
   #beforeAll = async () => {
+    if (env.ROW_ENGINE) this.#releaseRowServer = await acquireRowServer();
     this.#browser = await Browser.launch({ headless: env.HEADLESS });
     this.#page = await this.#browser.newPage();
     await this.#page.setViewportSize(SHELL_VIEWPORT);
@@ -572,6 +464,14 @@ export class ShellIntegration {
   };
 
   #afterAll = async () => {
+    try {
+      await this.#closeBrowser();
+    } finally {
+      await this.#releaseRowServer?.();
+    }
+  };
+
+  #closeBrowser = async () => {
     try {
       if (this.#page) {
         await getPresentationSession()?.close(this.#page);

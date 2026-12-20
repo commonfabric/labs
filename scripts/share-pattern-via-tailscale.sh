@@ -2,7 +2,8 @@
 #
 # share-pattern-via-tailscale.sh
 #
-# Host a Common Fabric pattern on a LOCAL toolshed (started with --inspect) and
+# Requires CELL_CLI to name a separately supplied Cell CLI executable.
+# Host a Cell pattern on a LOCAL toolshed (started with --inspect) and
 # share it on your tailnet via `tailscale serve`, so teammates can open it in a
 # browser and interact with it together. For "can someone host the latest-main
 # <pattern> locally and export it via Tailscale so we can poke at it / measure
@@ -110,6 +111,10 @@ if [ "$DOWN" = "1" ]; then
   exit 0
 fi
 
+if [ ! -x "${CELL_CLI:-}" ]; then
+  echo "Set CELL_CLI to the absolute path of a Cell CLI executable. For compiled patterns use bin/cf dev." >&2
+  exit 2
+fi
 [ -n "$PATTERN" ] || { echo "error: pass a pattern, e.g. patterns/apps/lunch-poll/main.tsx" >&2; exit 2; }
 PATTERN_ABS="$(cd "$(dirname "$PATTERN")" 2>/dev/null && pwd)/$(basename "$PATTERN")"
 [ -f "$PATTERN_ABS" ] || { echo "error: pattern not found: $PATTERN" >&2; exit 2; }
@@ -205,7 +210,7 @@ cd "$REPO_ROOT" || exit 1   # cf.key is minted/resolved relative to here
 # This piece is your work, and the toolshed accepts any identity; deploying as
 # the operator key collapses you into the local server principal (and into one
 # identity for user counting). See docs/features/shared-identity.md.
-cf_cli() { deno run -A runtime/cli/mod.ts "$@"; }
+cf_cli() { "$CELL_CLI" "$@"; }
 
 # Mint via a temp file and move into place only on success — a failed keygen
 # must never leave an empty/partial cf.key that the guard below would then trust.
@@ -239,7 +244,7 @@ else
   fi
 fi
 echo "Deploying $(basename "$PATTERN_ABS")..."
-DEPLOY_OUT="$(deno task cf piece new "$PATTERN_ABS" -i cf.key -a "http://localhost:$TOOLSHED_PORT" -s "$SPACE" 2>&1)"
+DEPLOY_OUT="$(cf_cli piece new "$PATTERN_ABS" -i cf.key -a "http://localhost:$TOOLSHED_PORT" -s "$SPACE" 2>&1)"
 PIECE_ID="$(printf '%s' "$DEPLOY_OUT" | grep -oE 'fid[0-9]+:[A-Za-z0-9_-]+' | head -1)"
 [ -n "$PIECE_ID" ] || { echo "deploy failed:" >&2; printf '%s\n' "$DEPLOY_OUT" | tail -20 >&2; exit 1; }
 

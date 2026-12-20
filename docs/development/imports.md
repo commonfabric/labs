@@ -63,9 +63,9 @@ Two shapes are worth naming:
 
   ```ts
   // Shown for illustration only.
-  import type * as cellCache from "../src/compilation-cache/cell-cache.ts";
+  import type * as glazes from "./glazes.ts";
 
-  type CellCacheModule = typeof cellCache;
+  type GlazeModule = typeof glazes;
   ```
 
 When the local name is already taken — a test that declares its own `UI` to
@@ -88,8 +88,7 @@ them shows up in a type check or a functional test:
 - It follows a value statement whether or not TypeScript goes on to erase it. A
   module imported only for its types, as `import { Runtime } from "./runtime.ts"`
   or as `import { type Runtime } from "./runtime.ts"`, adds everything that module
-  reaches, and `import type` adds nothing. The runner's modules form one large
-  import cycle, so one such statement can add hundreds of modules.
+  reaches, and `import type` adds nothing.
 - It follows an `import("...")` that names its module with a plain string, even
   if the program never takes that branch, unless the program runs with
   `--unstable-lazy-dynamic-imports`. Without that option, deferring an import
@@ -99,12 +98,9 @@ them shows up in a type check or a functional test:
 - It reads a whole package through a barrel. `@std/path` reads the module of
   every function it has, and `@std/path/join` reads that one's.
 
-`cf` and the Topics client run with that option. The
-`cf-import-list/types-are-import-type` lint rule reports the inline spelling of
-the first case. It reads syntax alone, so it does not see the other spelling,
-a value import used only as a type; `runtime/cli/test/start-graph.test.ts` holds
-what those commands read to a limit, which is what notices either one widening
-them.
+The `cf-import-list/types-are-import-type` lint rule reports the inline spelling
+of the first case. It reads syntax alone, so it does not see the other spelling,
+a value import used only as a type.
 
 ## `cf-imports/no-inline-module-import`
 
@@ -127,13 +123,8 @@ place when:
 - **The module cannot load here.** `node:async_hooks` exists under Deno and
   Node and nowhere else; the FUSE bindings for one platform cannot load on
   another.
-- **Loading it costs something the caller may not want to pay.** Importing
-  `@commonfabric/runner/storage/cache.deno` opens SQLite's native library, so
-  it needs `--allow-ffi` from every consumer that so much as mentions the
-  module. The OpenTelemetry SDK probes its environment as it loads. A `cf`
-  completion request runs between two keystrokes and should load only what
-  its own candidates need, and a `cf` run loads only the command it addresses,
-  so that `cf piece call` does not read the compiler.
+- **Loading it costs something the caller may not want to pay.** A
+  monitoring library can probe the environment as soon as it loads.
 - **The load has to happen at a chosen moment.** A test that installs browser
   globals, replaces a global, or sets an environment variable that a module
   reads as it loads has to do that first. A test that wants a module
@@ -144,10 +135,10 @@ place when:
 Keep the deferred load and say which of these it is:
 
 ```ts
-// The Deno storage cache opens SQLite as it loads, and a caller that never
-// builds a runtime should not pay for that.
+// Shown for illustration only.
+// The native binding loads only on the supported platform.
 // deno-lint-ignore cf-imports/no-inline-module-import
-const { StorageManager } = await import("@commonfabric/runner/storage/cache.deno");
+const { openGlazeScale } = await import("./native-scale.ts");
 ```
 
 A Deno ignore directive applies to the line directly after it, so the
@@ -197,7 +188,6 @@ is what `no-external-import` means by "use import maps":
 import * as nodeCrypto from "@node/crypto";
 ```
 
-`runtime/cli`, `base/data-model`, and `runtime/toolshed` each
-carry one of these aliases. A module that genuinely cannot depend on a Node
+A module that genuinely cannot depend on a Node
 built-in — because it also loads in a browser — is a different case, and belongs
 under `cf-imports/no-inline-module-import` with its reason written down.

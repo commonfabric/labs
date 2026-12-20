@@ -1,0 +1,166 @@
+//! Classifies service failures while preserving the CLI's structured replies.
+
+use crate::Failure;
+use std::io;
+
+/// Result of a service operation. A committed or rejected verb has a normal outcome.
+pub type ClientResult<T> = std::result::Result<T, ClientError>;
+
+/// Failures before a normal protocol outcome is available.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("Deployment unreachable: {0}")]
+    Unreachable(String),
+    #[error("Client operation timed out")]
+    Timeout,
+    #[error("{message}")]
+    Refused {
+        class: Option<String>,
+        message: String,
+    },
+    #[error("{0}")]
+    NotFound(String),
+    #[error("Event ID already journaled. Use outcome or replay. ({0})")]
+    JournalAlreadyUsed(String),
+    #[error("Unknown journal event {0}")]
+    JournalUnknown(String),
+    #[error("Journal error: {0}")]
+    Journal(String),
+    #[error("{0}")]
+    Usage(String),
+    #[error("Protocol error: {0}")]
+    Protocol(String),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl ClientError {
+    /// Converts errors returned by the JSON and labeled client APIs.
+    pub fn classify(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        let error = match error.downcast::<Self>() {
+            Ok(e) => return *e,
+            Err(e) => e,
+        };
+        if let Some(Failure(reply)) = error.downcast_ref() {
+            let class = reply["class"]
+                .as_str()
+                .or_else(|| reply["reason"].as_str())
+                .map(str::to_owned);
+            let message = reply["message"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| reply.to_string());
+            return match reply["status"].as_str() {
+                Some("closing") => Self::Unreachable(
+                    reply["reason"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or(class)
+                        .unwrap_or(message),
+                ),
+                Some("usage") => Self::Usage(message),
+                Some("not-found") => Self::NotFound(message),
+                _ if class.as_deref() == Some("not-found") => Self::NotFound(message),
+                _ => Self::Refused { class, message },
+            };
+        }
+        if matches!(
+            error.downcast_ref(),
+            Some(commonfabric_core_identity::IdentityError::InvalidDelegation)
+        ) {
+            return Self::Refused {
+                class: Some("authority".into()),
+                message: error.to_string(),
+            };
+        }
+        if error.is::<tokio::time::error::Elapsed>() {
+            return Self::Timeout;
+        }
+        if error.is::<tokio_tungstenite::tungstenite::Error>()
+            || error.is::<hyper::Error>()
+            || error.is::<tokio::sync::oneshot::error::RecvError>()
+        {
+            return Self::Unreachable(error.to_string());
+        }
+        if let Some(e) = error.downcast_ref::<io::Error>() {
+            return match e.kind() {
+                io::ErrorKind::TimedOut => Self::Timeout,
+                io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::NotConnected => Self::Unreachable(e.to_string()),
+                _ => Self::Io(*error.downcast().unwrap()),
+            };
+        }
+        Self::Protocol(error.to_string())
+    }
+
+    /// Reports a transport failure.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, Self::Unreachable(_))
+    }
+
+    /// Reports a deadline exceeded.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout)
+    }
+
+    /// Includes targets hidden by access restrictions.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::NotFound(_))
+    }
+
+    /// Reports a duplicate local event ID.
+    pub fn is_journal_conflict(&self) -> bool {
+        matches!(self, Self::JournalAlreadyUsed(_))
+    }
+
+    /// Reports a refusal from the deployment.
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Self::Refused { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json;
+
+    #[test]
+    fn refusal_preserves_the_reason_without_parsing_the_message() {
+        for reason in ["authentication", "expired", "authority", "unavailable"] {
+            let reply = json!({"status":"refused","reason":reason,"message":"Session refused"});
+            let error = ClientError::classify(Failure(reply).into());
+            assert!(
+                matches!(error, ClientError::Refused { class: Some(class), .. } if class == reason)
+            );
+        }
+    }
+
+    #[test]
+    fn expired_delegation_at_challenge_is_an_authority_refusal() {
+        let error = ClientError::classify(
+            commonfabric_core_identity::IdentityError::InvalidDelegation.into(),
+        );
+        assert!(
+            matches!(error, ClientError::Refused { class: Some(class), .. } if class == "authority")
+        );
+    }
+
+    #[test]
+    fn closing_reports_the_lease_failure_reason() {
+        for (field, expected) in [
+            ("reason", "restart"),
+            ("reason", "expired"),
+            ("class", "shutdown"),
+        ] {
+            let reply = json!({"status":"closing", (field):expected});
+            let error = ClientError::classify(Failure(reply).into());
+            assert!(matches!(error, ClientError::Unreachable(reason) if reason == expected));
+        }
+    }
+}

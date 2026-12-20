@@ -1,0 +1,134 @@
+{
+  "title": "A cost the harness estimates is apart from what the service reported, and names its currency, its price table, and the table's version, and the report holds what the caller was sent",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-23"
+    ],
+    "does": "Today's harness is given its prices by its process."
+  },
+  "checks": {
+    "clauses": [
+      "AH-USAGE-4",
+      "AH-USAGE-6"
+    ],
+    "requirements": [
+      "AGENT-23"
+    ],
+    "tests": [
+      "T-AGENT-20"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "fixtures": {
+    "gateways": {
+      "kit": {
+        "prices": {
+          "name": "kit-prices",
+          "version": "7",
+          "currency": "USD",
+          "models": {
+            "gpt-kit": {
+              "input": 10,
+              "output": 20,
+              "cache_read": 1,
+              "cache_write": 10
+            }
+          }
+        }
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Hello.",
+            "usage": {
+              "input_tokens": 100000,
+              "output_tokens": 50000,
+              "cached_input_tokens": 0,
+              "cache_write_tokens": 0
+            }
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "usage",
+            "where": [
+              {
+                "pointer": "/body/usage/estimated_cost/amount",
+                "equals": 2.0
+              },
+              {
+                "pointer": "/body/usage/estimated_cost/currency",
+                "equals": "USD"
+              },
+              {
+                "pointer": "/body/usage/estimated_cost/price_table",
+                "equals": "kit-prices"
+              },
+              {
+                "pointer": "/body/usage/estimated_cost/price_table_version",
+                "equals": "7"
+              },
+              {
+                "pointer": "/body/usage/reported_cost",
+                "present": false
+              }
+            ]
+          },
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/usage/direct/estimated_cost/total"
+              },
+              {
+                "pointer": "/body/report/usage/direct/reported_cost/absent",
+                "equals": "incomplete-coverage"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "export": {
+        "records": [
+          {
+            "file": "reports.jsonl",
+            "where": [
+              {
+                "pointer": "/usage/direct/estimated_cost/total"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

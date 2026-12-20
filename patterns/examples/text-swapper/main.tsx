@@ -1,245 +1,144 @@
-/**
- * Text Swapper
- *
- * Simple pattern with two text labels and a swap button between them.
- * Click on either label to rename it via modal.
- */
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Two shared labels with a private editor for each session. */
+
 import {
-  Default,
+  type Default,
   handler,
   pattern,
+  type PatternState,
+  type PerSession,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
-// ============ TYPES ============
+/** Labels and the uncommitted snapshot of one side. */
+type Swapper = {
+  /** Label preceding the swap control. */
+  leftText: Default<string, "Hello">;
 
-type EditingSide = "left" | "right" | null;
+  /** Label following the swap control. */
+  rightText: Default<string, "World">;
 
-interface Input {
-  leftText: Writable<string | Default<"Hello">>;
-  rightText: Writable<string | Default<"World">>;
-}
+  /** A closed dialog has no selected side. */
+  editingSide: PerSession<Default<"left" | "right" | "closed", "closed">>;
 
-export interface Output {
-  [UI]: VNode;
-  leftText: string;
-  rightText: string;
-}
+  /** Editing starts with the label as it was when the dialog opened. */
+  editValue: PerSession<Default<string, "">>;
+};
 
-// ============ HANDLERS ============
+// deno-lint-ignore ban-types -- Buttons send an empty event.
+type Click = {};
 
-const swapTexts = handler<
-  unknown,
-  { leftText: Writable<string>; rightText: Writable<string> }
->((_event, { leftText, rightText }) => {
-  const left = leftText.get();
-  const right = rightText.get();
-  console.log("swapTexts", { left, right });
-  leftText.set(right);
-  rightText.set(left);
+const swap = handler<Click, Swapper>((_, s) => {
+  const left: string = s.leftText;
+  const right: string = s.rightText;
+  s.leftText = right;
+  s.rightText = left;
 });
 
-const openEditLeft = handler<
-  unknown,
-  {
-    leftText: Writable<string>;
-    editingSide: Writable<EditingSide>;
-    editValue: Writable<string>;
-    showModal: Writable<boolean>;
-  }
->((_event, { leftText, editingSide, editValue, showModal }) => {
-  console.log("openEditLeft");
-  editingSide.set("left");
-  editValue.set(leftText.get());
-  showModal.set(true);
+const open = handler<{ left: boolean }, Swapper>((e, s) => {
+  if (e.left) s.editingSide = "left";
+  else s.editingSide = "right";
+  const initial: string = e.left ? s.leftText : s.rightText;
+  s.editValue = initial;
 });
 
-const openEditRight = handler<
-  unknown,
-  {
-    rightText: Writable<string>;
-    editingSide: Writable<EditingSide>;
-    editValue: Writable<string>;
-    showModal: Writable<boolean>;
-  }
->((_event, { rightText, editingSide, editValue, showModal }) => {
-  console.log("openEditRight");
-  editingSide.set("right");
-  editValue.set(rightText.get());
-  showModal.set(true);
+const edit = handler<{ value: string }, Swapper>((e, s) => {
+  if (s.editingSide !== "closed") s.editValue = e.value;
 });
 
-const saveEdit = handler<
-  unknown,
-  {
-    leftText: Writable<string>;
-    rightText: Writable<string>;
-    editingSide: Writable<EditingSide>;
-    editValue: Writable<string>;
-    showModal: Writable<boolean>;
-  }
->((_event, { leftText, rightText, editingSide, editValue, showModal }) => {
-  const side = editingSide.get();
-  const value = editValue.get();
-
-  console.log("saveEdit", { side, value });
-  if (side === "left") {
-    leftText.set(value);
-  } else if (side === "right") {
-    rightText.set(value);
-  }
-
-  showModal.set(false);
-  editingSide.set(null);
-  editValue.set("");
+const close = handler<{ save: boolean }, Swapper>((e, s) => {
+  const value: string = s.editValue;
+  if (e.save && s.editingSide === "left") s.leftText = value;
+  if (e.save && s.editingSide === "right") s.rightText = value;
+  s.editingSide = "closed";
+  s.editValue = "";
 });
 
-const closeModal = handler<
-  unknown,
-  {
-    editingSide: Writable<EditingSide>;
-    editValue: Writable<string>;
-    showModal: Writable<boolean>;
-  }
->((_event, { editingSide, editValue, showModal }) => {
-  console.log("closeModal");
-  showModal.set(false);
-  editingSide.set(null);
-  editValue.set("");
-});
-
-// ============ PATTERN ============
-
-export default pattern<Input, Output>(({ leftText, rightText }) => {
-  // Modal state
-  const showModal = new Writable<boolean>(false);
-  const editingSide = new Writable<EditingSide>(null);
-  const editValue = new Writable<string>("");
-
-  const labelStyle = {
-    padding: "12px 24px",
-    backgroundColor: "#f3f4f6",
-    borderRadius: "8px",
-    fontSize: "1.25rem",
-    minWidth: "100px",
-    textAlign: "center",
-    cursor: "pointer",
-  };
-
+/** Swaps the labels or commits a draft to the chosen side. */
+export const TextSwapper = pattern((s: PatternState<Swapper>) => {
+  const exchange = swap(s);
+  const start = open(s);
+  const change = edit(s);
+  const finish = close(s);
+  const editing = s.editingSide !== "closed";
+  const heading = s.editingSide === "left"
+    ? "Edit Left Text"
+    : "Edit Right Text";
   return {
-    leftText,
-    rightText,
+    leftText: s.leftText,
+    rightText: s.rightText,
+    modalOpen: editing,
+    editValue: s.editValue,
+    swap: exchange,
+    open: start,
+    edit: change,
+    close: finish,
     [UI]: (
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: "16px",
-          padding: "24px",
-        }}
-      >
-        <div
-          style={labelStyle}
-          onClick={openEditLeft({
-            leftText,
-            editingSide,
-            editValue,
-            showModal,
-          })}
+      <section style="display:flex;align-items:center;justify-content:center;gap:1rem;padding:1.5rem">
+        <button
+          type="button"
+          aria-label={s.leftText === "" || s.leftText === s.rightText
+            ? "Edit left label"
+            : s.leftText}
+          disabled={editing}
+          style="padding:12px 24px;border:0;border-radius:8px;background:#f3f4f6;font-size:1.25rem;min-width:100px"
+          onClick={() => start({ left: true })}
         >
-          {leftText}
-        </div>
-
-        <cf-button onClick={swapTexts({ leftText, rightText })}>
+          {s.leftText}
+        </button>
+        <button type="button" disabled={editing} onClick={() => exchange({})}>
           ⇄ Swap
-        </cf-button>
-
-        <div
-          style={labelStyle}
-          onClick={openEditRight({
-            rightText,
-            editingSide,
-            editValue,
-            showModal,
-          })}
+        </button>
+        <button
+          type="button"
+          aria-label={s.rightText === "" || s.leftText === s.rightText
+            ? "Edit right label"
+            : s.rightText}
+          disabled={editing}
+          style="padding:12px 24px;border:0;border-radius:8px;background:#f3f4f6;font-size:1.25rem;min-width:100px"
+          onClick={() => start({ left: false })}
         >
-          {rightText}
-        </div>
-
-        {/* Edit Modal */}
-        <cf-modal $open={showModal} dismissable size="sm" label="Edit Text">
-          <span slot="header">
-            Edit {editingSide.get() === "left" ? "Left" : "Right"} Text
-          </span>
-
-          <div>
-            <label
-              style={{
-                fontSize: "0.75rem",
-                fontWeight: "500",
-                display: "block",
-                marginBottom: "4px",
-              }}
-            >
-              Text
-            </label>
-            <cf-input
-              $value={editValue}
-              placeholder="Enter text..."
-              style="width: 100%;"
-            />
-          </div>
-
-          <div
-            slot="footer"
-            style={{
-              display: "flex",
-              gap: "8px",
-              justifyContent: "flex-end",
-              width: "100%",
-            }}
-          >
+          {s.rightText}
+        </button>
+        {editing && (
+          <div style="position:absolute;inset:0;display:grid;place-items:center;background:#0005">
             <button
               type="button"
-              style={{
-                padding: "6px 12px",
-                fontSize: "0.875rem",
-                border: "1px solid #d1d5db",
-                borderRadius: "6px",
-                backgroundColor: "#fff",
-                cursor: "pointer",
-              }}
-              onClick={closeModal({ editingSide, editValue, showModal })}
+              aria-label="Dismiss"
+              style="position:absolute;inset:0;border:0;background:transparent"
+              onClick={() => finish({ save: false })}
             >
-              Cancel
             </button>
-            <button
-              type="button"
-              style={{
-                padding: "6px 12px",
-                fontSize: "0.875rem",
-                border: "none",
-                borderRadius: "6px",
-                backgroundColor: "#3b82f6",
-                color: "#fff",
-                cursor: "pointer",
-              }}
-              onClick={saveEdit({
-                leftText,
-                rightText,
-                editingSide,
-                editValue,
-                showModal,
-              })}
+            <section
+              role="dialog"
+              aria-label={heading}
+              style="position:relative;padding:1rem;background:white;color:#111827;border-radius:12px;display:grid;gap:1rem"
             >
-              Save
-            </button>
+              <strong>{heading}</strong>
+              <label>
+                Text<input
+                  aria-label={heading}
+                  placeholder="Enter text..."
+                  value={s.editValue}
+                  onChange={change}
+                />
+              </label>
+              <div style="display:flex;gap:8px;justify-content:flex-end">
+                <button type="button" onClick={() => finish({ save: false })}>
+                  Cancel
+                </button>
+                <button type="button" onClick={() => finish({ save: true })}>
+                  Save
+                </button>
+              </div>
+            </section>
           </div>
-        </cf-modal>
-      </div>
+        )}
+      </section>
     ),
   };
 });
+
+export default TextSwapper;

@@ -1,0 +1,76 @@
+{
+  "title": "A child profile cannot remove the label from a mount",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-39",
+      "RUN-14"
+    ],
+    "does": "Holds its child profiles itself and gives a child its parent's mounts, so no caller states a child's mounts."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-39",
+      "RUN-14"
+    ],
+    "tests": [
+      "T-AGENT-10",
+      "T-RUN-14"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "default"
+      ],
+      "mounts": [
+        {
+          "source": "kit:workspace",
+          "target": "/workspace",
+          "writable": true,
+          "label": {
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
+            "integrity": []
+          }
+        }
+      ]
+    }
+  },
+  "open": {
+    "refused": true,
+    "class": "configuration",
+    "field": "child_profiles.default.mounts"
+  },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child"
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": []
+  },
+  "actions": [],
+  "expect": [
+    {
+      "requests": {
+        "count": 0
+      }
+    }
+  ]
+}

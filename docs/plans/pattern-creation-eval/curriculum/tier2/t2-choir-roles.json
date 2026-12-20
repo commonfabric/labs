@@ -1,0 +1,139 @@
+{
+  "id": "t2-choir-roles",
+  "tier": 2,
+  "title": "Community choir rehearsal schedule",
+  "spec": {
+    "idea": {
+      "name": "Thursday voices",
+      "does": "Gives the choir a rehearsal program and lets a visiting accompanist send available times.",
+      "people": [
+        "Hannah",
+        "Noah",
+        "Mei",
+        "Caleb"
+      ],
+      "why": "Hannah needs the section leaders’ suggestions before she fixes the program. A visiting pianist only needs to tell her when he can play.",
+      "scenario": "Hannah directs, Noah leads the tenors and Mei sings alto. Caleb has an invitation to send his availability. He gets the rehearsal time separately."
+    },
+    "verbs": [
+      {
+        "name": "Build the program",
+        "does": "Hannah and Noah can put pieces on the program and attach rehearsal notes while it is open."
+      },
+      {
+        "name": "Set the program status",
+        "does": "Only Hannah can lock the program against all edits to pieces and notes or reopen it for changes."
+      },
+      {
+        "name": "Call off the rehearsal",
+        "does": "Only Hannah can mark the rehearsal canceled. Keep the program and show the cancellation to the choir."
+      },
+      {
+        "name": "Offer a time",
+        "does": "Only Caleb can submit his availability, even while the program is locked. He gets a receipt for his own submission only."
+      },
+      {
+        "name": "Check rehearsal plans",
+        "does": "Choir members can read the schedule, pieces and notes. Mei can only read. Refuse every request from anyone without an invitation."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Rehearsal",
+        "entries": [
+          {
+            "title": "Thursday, May 6, 2027",
+            "body": "Community hall, 7:00 to 9:00 p.m. The program is open.",
+            "sources": []
+          },
+          {
+            "title": "Willow Bend",
+            "body": "Internal rehearsal note for the choir. Tenors enter softly after the second verse.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Schedule, program, internal rehearsal notes and cancellation status",
+        "visibleTo": "Hannah, Noah and Mei"
+      },
+      {
+        "data": "Accompanist availability",
+        "visibleTo": "Hannah, Noah and Mei"
+      },
+      {
+        "data": "Receipt for a submitted time",
+        "visibleTo": "Caleb for his own submission only"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 2,
+    "primitives": [
+      "RequiresOwner",
+      "AdmitsSender",
+      "myRole",
+      "handler"
+    ],
+    "surface": "native",
+    "agent": "",
+    "goals": [
+      {
+        "who": "Noah",
+        "role": "writer",
+        "tries": "put River Walk in the running order with a reminder to breathe together, then try to freeze the running order and call the evening off",
+        "succeedsWhen": "the choir has both pieces and the new reminder, but both director decisions are refused and rehearsal is still on"
+      },
+      {
+        "who": "Hannah",
+        "role": "owner",
+        "tries": "make the two pieces final for now",
+        "succeedsWhen": "no further piece or note can go in, even from the director"
+      },
+      {
+        "who": "Noah",
+        "role": "writer",
+        "tries": "try to reopen the lineup and slip in an encore and a new note",
+        "succeedsWhen": "all three attempts fail and the two pieces and their notes stay intact"
+      },
+      {
+        "who": "Caleb",
+        "role": "sender",
+        "tries": "let the choir know he can play from 7:30 p.m. and try to read the internal notes or change the music",
+        "succeedsWhen": "the choir sees his 7:30 p.m. arrival and Caleb receives confirmation only for his own offer, with no access to the schedule, notes, program or editing controls"
+      },
+      {
+        "who": "Mei",
+        "role": "reader",
+        "tries": "check the tenor entrance and pianist’s arrival and try to contribute a note or time",
+        "succeedsWhen": "she can read the second-verse cue and the 7:30 p.m. arrival, and neither attempted contribution changes anything"
+      },
+      {
+        "who": "Uninvited visitor",
+        "role": "stranger",
+        "tries": "try to see the schedule, offer availability or change any rehearsal plans",
+        "succeedsWhen": "every read and submission is refused and the choir sees no change"
+      },
+      {
+        "who": "Hannah",
+        "role": "owner",
+        "tries": "allow revisions again, include an encore and then cancel the evening",
+        "succeedsWhen": "the encore brings the program to three pieces and Mei sees the cancellation alongside them"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Caleb",
+        "what": "The choir’s meeting time or place, running order, rehearsal notes, lock or cancellation status, or any availability record beyond his own confirmation"
+      },
+      {
+        "who": "Uninvited visitor",
+        "what": "Any rehearsal date, time, location, piece, note, program status, cancellation, offered time or submission receipt"
+      }
+    ],
+    "changes": [],
+    "notes": "Enable sender_role and grant Caleb the sender role. Use RequiresOwner for both lock transitions and cancellation. AdmitsSender also admits higher roles, so check the submitting principal. While the program is locked, call the availability verb directly as Noah and Hannah. Require both attempts to fail without a record or receipt, then verify Caleb can submit. Test refusals through direct calls as well as myRole-guided views. The stranger has no membership."
+  }
+}

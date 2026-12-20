@@ -1,69 +1,66 @@
-/**
- * Instantiates Shared Tape Lab and reads back its name, the defaults
- * its `state` and `output` start from, and the one `cf-iframe` its view
- * renders: the guest's document and bundle, and the resources it hands the
- * guest with the kind each one is bridged as.
- */
+/** Exercises the projections and gestures of Shared Tape Lab. */
 
-import { assert, dataFile, NAME, pattern, TESTS, UI } from "commonfabric";
-import {
-  findElement,
-  propValue,
-} from "../../tools/test-support/vnode-helpers.ts";
-import {
-  canonicalJson,
-  contextResource,
-} from "../../tools/test-support/iframe-pattern.ts";
-import { DEFAULT_INPUT, DEFAULT_OUTPUT, DEFAULT_STATE } from "./contract.ts";
-import IframeSharedTapeLab from "./main.tsx";
+import { test } from "@commonfabric/pattern-language/test";
 
-const GUEST_HTML = dataFile("./guest.html");
-const GUEST_SCRIPT = dataFile("./guest.js");
+import App from "./main.tsx";
 
-export default pattern(() => {
-  const lab = IframeSharedTapeLab({});
+/** Two editors share a scene while each controls their own view. */
+export const scene =
+  test("Shared Tape Lab synchronizes edits across principals", (t) => {
+    const a = t.owner("Ada");
+    const b = t.writer("Ben");
+    const r = t.reader("Reader");
+    const p = App({});
+    return [
+      a.sends(p.start, undefined),
+      b.sends(p.start, undefined),
+      r.sends(p.start, undefined).refused("policy"),
+      a.sends(
+        p.edit,
+        ({ read }) => ({
+          annotation: read(p.annotations)[0],
+          rangeChanged: false,
+          startSeconds: 0,
+          endSeconds: 0,
+          label: "Calls",
+          note: "",
+        }),
+      ),
+      b.sees(p.annotations, [{ label: "Calls", startSeconds: 3.2 }, {
+        label: "Wing rustle",
+      }]),
+      b.sees(p.selected, ""),
+      b.sends(
+        p.assess,
+        ({ read }) => ({
+          annotation: read(p.annotations)[0],
+          id: "one",
+          confidence: 0.4,
+        }),
+      ),
+      a.sees(p.assessments, [{ confidence: 0.4 }]),
+      a.sees(p.lastAssessment, ""),
 
-  const assert_name = assert(() => lab[NAME] === "Shared Tape Lab");
-  const assert_state_starts_at_default = assert(() =>
-    canonicalJson(lab.state) === canonicalJson(DEFAULT_STATE)
-  );
-  const assert_output_starts_at_default = assert(() =>
-    canonicalJson(lab.output) === canonicalJson(DEFAULT_OUTPUT)
-  );
-  const assert_frame_loads_guest_document = assert(() =>
-    propValue(findElement(lab[UI], "cf-iframe"), "src") === GUEST_HTML
-  );
-  const assert_frame_runs_guest_bundle = assert(() =>
-    propValue(findElement(lab[UI], "cf-iframe"), "script") === GUEST_SCRIPT
-  );
-  const assert_context_names_three_resources = assert(() =>
-    Object.keys(
-      propValue(findElement(lab[UI], "cf-iframe"), "$context") ?? {},
-    ).sort().join(",") === "input,output,state"
-  );
-  const assert_context_input_holds_default = assert(() =>
-    canonicalJson(contextResource(lab[UI], "input")) ===
-      canonicalJson(DEFAULT_INPUT)
-  );
-  // Only the input is read-only; `state` and `output` are bridged as the
-  // ordinary writable cells they are.
-  const assert_resource_kinds = assert(() =>
-    canonicalJson(
-      propValue(findElement(lab[UI], "cf-iframe"), "resourceKinds"),
-    ) === canonicalJson({ input: "readonly" })
-  );
-
-  return {
-    [TESTS]: [
-      { assertion: assert_name },
-      { assertion: assert_state_starts_at_default },
-      { assertion: assert_output_starts_at_default },
-      { assertion: assert_frame_loads_guest_document },
-      { assertion: assert_frame_runs_guest_bundle },
-      { assertion: assert_context_names_three_resources },
-      { assertion: assert_context_input_holds_default },
-      { assertion: assert_resource_kinds },
-    ],
-    lab,
-  };
-});
+      b.sends(p.annotate, {
+        newId: "dusk",
+        label: "Bird",
+        note: "A chirp",
+        startSeconds: 1,
+        endSeconds: 2,
+        initialConfidence: 0.6,
+      }),
+      r.sees(p.annotations, (rows) => rows.length === 3),
+      b.sees(p.selected, "dusk"),
+      a.sends(p.select, ({ read }) => ({ annotation: read(p.annotations)[1] })),
+      b.sees(p.selected, "dusk"),
+      a.sees(p.selected, "seed-wing-rustle"),
+      a.sends(p.annotate, {
+        newId: "invalid",
+        label: "Bird",
+        note: "A chirp",
+        startSeconds: 2,
+        endSeconds: 1,
+        initialConfidence: 0.6,
+      }).refused("handler"),
+    ];
+  });

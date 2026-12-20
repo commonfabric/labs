@@ -1,0 +1,282 @@
+{
+  "title": "A session whose context passes its threshold replaces it once, as an event: the next request holds each prompt part and the summary as context, and a change passes the gate on the turn's evidence",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-19"
+    ],
+    "does": "Today's harness is given no threshold by its caller."
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-6",
+      "AH-LIFE-7",
+      "AH-CFC-5"
+    ],
+    "requirements": [
+      "AGENT-19"
+    ],
+    "tests": [
+      "T-AGENT-18"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "list_flavors",
+            "place_order"
+          ]
+        }
+      ],
+      "limits": {
+        "context_tokens": 1000
+      },
+      "context_replacement": {
+        "when": "at-share",
+        "share": 0.5
+      }
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "list_flavors",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye rye "
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          },
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "list_flavors",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The flavors were listed. Order ten loaves."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "place_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Placed."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Order two loaves.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 4
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "tools": {
+          "exactly": []
+        }
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Order two loaves."
+              ]
+            }
+          },
+          {
+            "message": {
+              "contains": [
+                "The flavors were listed."
+              ]
+            }
+          }
+        ],
+        "lacks": [
+          {
+            "output": {
+              "tool": "list_flavors"
+            }
+          },
+          {
+            "call": {
+              "tool": "list_flavors"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "context-replaced",
+            "where": [
+              {
+                "pointer": "/body/summary",
+                "equals": "The flavors were listed. Order ten loaves."
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "place_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Placed."
+        }
+      }
+    }
+  ]
+}

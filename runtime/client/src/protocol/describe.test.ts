@@ -1,0 +1,203 @@
+/** The shared byte corpus covers both directions and tagged read options. */
+
+import { expect } from "@std/expect";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import vectors from "../../../core/abi/vectors/messages.json" with {
+  type: "json",
+};
+import {
+  decodeClientMessage,
+  decodeDescription,
+  decodeRows,
+  decodeServerMessage,
+  encodeDescription,
+  encodeMessage,
+  FrameWriter,
+} from "./mod.ts";
+
+function roundTrip(hex: string) {
+  const bytes = Uint8Array.fromHex(hex);
+  if (bytes[5] === 0) {
+    const m = decodeClientMessage(bytes);
+    if (m.kind !== "subscribe") throw new TypeError("Expected subscription");
+    return {
+      value: {
+        ...m,
+        parameters: m.parameters.toHex(),
+        window: { ...m.window, cursor: m.window.cursor.toHex() },
+        positions: {
+          space: String(m.positions?.space),
+          generation: String(m.positions?.generation),
+        },
+      },
+      hex: encodeMessage(m).toHex(),
+    };
+  }
+  const m = decodeDescription(bytes);
+  const tagged = { ...m, session: 42 };
+  expect(decodeDescription(encodeDescription(tagged))).toEqual(tagged);
+  return {
+    value: m.kind === "describe" ? m : { ...m, seq: String(m.seq) },
+    hex: encodeDescription(m).toHex(),
+  };
+}
+
+describe("describe", () => {
+  it("round trips an instance contract inside an optional", () => {
+    const packet = decodeDescription(
+      Uint8Array.fromHex(vectors.reads.delivery.interface),
+    );
+    if (packet.kind !== "described") {
+      throw new TypeError("Expected description");
+    }
+    const rows = {
+      kind: "optional",
+      element: { kind: "instance", interfaceId: 7 },
+    } as const;
+    const description = {
+      ...packet,
+      exports: packet.exports.map((item) =>
+        item.kind === "verb" ? item : { ...item, rows }
+      ),
+    };
+    expect(decodeDescription(encodeDescription(description))).toEqual(
+      description,
+    );
+  });
+
+  it("round trips the declared indexes of exported expressions", () => {
+    const reply = decodeDescription(
+      Uint8Array.fromHex(vectors.reads.delivery.interface),
+    );
+    if (reply.kind !== "described") throw new TypeError("Expected interface");
+    const message = {
+      ...reply,
+      indexes: [{
+        relation: 1,
+        index: 2,
+        query: 3,
+        expression: "thread",
+        keys: [
+          "field(4) asc",
+          "field(5) desc",
+          "input-order asc",
+          "row-id asc",
+        ],
+      }],
+    };
+    expect(decodeDescription(encodeDescription(message))).toEqual(message);
+  });
+
+  for (const v of [...vectors.reads.accepted, ...vectors.reads.skipped]) {
+    it(
+      ("canonical" in v ? "skips unknown fields on " : "round trips ") + v.name,
+      () => {
+        expect(roundTrip(v.hex)).toEqual({
+          value: v.value,
+          hex: "canonical" in v ? v.canonical : v.hex,
+        });
+      },
+    );
+  }
+  for (const v of vectors.reads.refused) {
+    it("refuses " + v.name, () => {
+      expect(() => roundTrip(v.hex)).toThrow();
+    });
+  }
+});
+
+describe("row deliveries from the signed socket", () => {
+  const packets = vectors.reads.delivery;
+
+  /** Returns a flat frame and the interface for its integer column. */
+  function exportedFrame() {
+    const description = decodeDescription(
+      Uint8Array.fromHex(packets.interface),
+    );
+    const frame = decodeServerMessage(Uint8Array.fromHex(packets.frame));
+    if (description.kind !== "described" || frame.kind !== "frame") {
+      throw new TypeError("Unexpected delivery");
+    }
+    return { description, frame };
+  }
+
+  it("decodes only exported rows in a frame shared with a browser", () => {
+    const { description, frame } = exportedFrame();
+    const identifiers = new FrameWriter("payload");
+    identifiers.u32(0xffff_ffff);
+    identifiers.u32(1);
+    identifiers.bytes(frame.identifiers);
+    // Browser policy bytes are opaque to the row client.
+    identifiers.u32(1);
+    identifiers.u32(2);
+    const browser = { ...frame.deltas[0], subId: 2, delta: Uint8Array.of(42) };
+    const mixed = {
+      ...frame,
+      identifiers: identifiers.finish(),
+      deltas: [browser, ...frame.deltas],
+    };
+    expect(decodeRows(mixed, 1, description)).toEqual(
+      decodeRows(frame, 1, description),
+    );
+    expect(() => decodeRows(mixed, 2, description)).toThrow(
+      "Missing interface",
+    );
+    expect(() =>
+      decodeRows(mixed, 1, { ...description, planHash: "00".repeat(32) })
+    ).toThrow("Missing interface");
+    const invalid = { ...mixed, identifiers: mixed.identifiers.slice() };
+    invalid.identifiers[4] = 3;
+    expect(() => decodeRows(invalid, 1, description)).toThrow(
+      "Invalid row binding count",
+    );
+    const truncated = {
+      ...mixed,
+      identifiers: mixed.identifiers.slice(0, 8 + frame.identifiers.length - 1),
+    };
+    expect(() => decodeRows(truncated, 1, description)).toThrow();
+    const reordered = { ...mixed, deltas: [...mixed.deltas].reverse() };
+    expect(() => decodeRows(reordered, 1, description)).toThrow(
+      "Invalid subscription order",
+    );
+  });
+
+  it("accepts the maximum subscription ID in a flat frame", () => {
+    const { description, frame } = exportedFrame();
+    const subId = 0xffff_ffff;
+    const flat = {
+      ...frame,
+      identifiers: frame.identifiers.slice().fill(0xff, 0, 4),
+      deltas: [{ ...frame.deltas[0], subId }],
+    };
+    expect(decodeRows(flat, subId, description)).toEqual(
+      decodeRows(frame, 1, description),
+    );
+  });
+
+  for (const kind of ["first", "frame"] as const) {
+    it("checks and decodes a plan-free " + kind, () => {
+      const description = decodeDescription(
+        Uint8Array.fromHex(packets.interface),
+      );
+      const packet = decodeServerMessage(Uint8Array.fromHex(packets[kind]));
+      if (description.kind !== "described" || packet.kind !== kind) {
+        throw new TypeError("Unexpected delivery");
+      }
+      const rows = decodeRows(packet, 1, description);
+      expect(rows.planHash).toEqual(description.planHash);
+      expect(rows.view).toBe(0);
+      const values = rows.edits.flatMap((edit) =>
+        edit.kind === "update" ? [edit.fields.get(0)?.value] : []
+      );
+      expect(values).toEqual([{
+        kind: "int",
+        value: kind === "first" ? 0n : 7n,
+      }]);
+      expect(() =>
+        decodeRows(packet, 1, { ...description, planHash: "00".repeat(32) })
+      ).toThrow();
+    });
+  }
+});

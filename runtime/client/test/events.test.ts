@@ -1,0 +1,593 @@
+import { expect } from "@std/expect";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import {
+  type Change,
+  componentBindings,
+  type EventArgument,
+  type RenderEvent,
+  type RenderIssue,
+} from "../src/mod.ts";
+import { trackEditReply } from "../src/render/renderer.ts";
+import {
+  binding,
+  element,
+  fixture,
+  insert,
+  key,
+  listNode,
+  mount,
+  setHole,
+  template,
+} from "./fixtures.ts";
+
+/** Mounts a compiled event binding with separate host and editor values. */
+function textField(tag: string, edit?: "cf-input" | "cf-change") {
+  const events: RenderEvent[] = [];
+  const { document, root, renderer } = fixture({
+    components: componentBindings,
+    onEvent: (event) => events.push(event),
+  });
+  const gesture = {
+    ...binding(),
+    arguments: new Map<number, EventArgument>([
+      [0, { kind: "Payload", name: "detail" }],
+      [1, { kind: "Payload", name: "value" }],
+    ]),
+  };
+  const bindings = new Map([["cf-submit", gesture]]);
+  if (edit) bindings.set(edit, gesture);
+  renderer.registerTemplate(
+    key(1),
+    template({
+      kind: "Component",
+      component: tag,
+      children: [],
+      properties: edit
+        ? new Map([["value", { kind: "Hole", hole: 0 }]])
+        : new Map(),
+      events: bindings,
+    }, edit ? [{ kind: "ComponentProperty", property: "value" }] : []),
+  );
+  expect(renderer.apply([mount(1, 1)])).toEqual([]);
+  const [host] = root.elements(tag);
+  const inner = document.createElement(
+    tag === "cf-input" ? "input" : "textarea",
+  );
+  Object.assign(host, { shadowRoot: { querySelector: () => inner } });
+  const submit = (buffered: string) => {
+    const event = new CustomEvent("cf-submit", {
+      detail: Object.freeze({ value: buffered }),
+      cancelable: true,
+    });
+    host.dispatch(event);
+    return event;
+  };
+  return { renderer, root, host, inner, events, submit };
+}
+
+describe("events", () => {
+  describe("cf-tabs", () => {
+    for (const property of ["value", "$value"]) {
+      it(`applies ${property} silently and sends one selection per change`, () => {
+        const events: RenderEvent[] = [];
+        const { root, renderer } = fixture({
+          components: componentBindings,
+          onEvent: (event) => events.push(event),
+        });
+        renderer.registerTemplate(
+          key(1),
+          template({
+            kind: "Component",
+            component: "cf-tabs",
+            properties: new Map([[property, { kind: "Hole", hole: 0 }]]),
+            children: [],
+            events: new Map([["cf-change", binding("value")]]),
+          }, [{ kind: "ComponentProperty", property }]),
+        );
+        expect(renderer.apply([mount(1, 1), setHole(1, 0, "one")])).toEqual([]);
+        const [tabs] = root.elements("cf-tabs");
+        expect(tabs.value).toBe("one");
+        const child = tabs.dom.createElement("cf-select");
+        tabs.insertBefore(child, null);
+        child.dispatch(
+          new CustomEvent("cf-change", {
+            bubbles: true,
+            detail: { value: "nested" },
+          }),
+        );
+        expect(events).toEqual([]);
+        const change = () =>
+          tabs.dispatch(
+            new CustomEvent("cf-change", {
+              detail: { oldValue: "one", value: "two" },
+            }),
+          );
+        change();
+        expect(renderer.apply([setHole(1, 0, "two")])).toEqual([]);
+        expect(tabs.value).toBe("two");
+        renderer.dispose();
+        change();
+        expect(events.map((event) => event.handles)).toEqual([{
+          value: "two",
+        }]);
+      });
+    }
+  });
+
+  // A chip in a list item's action slot, a list item in another's detail
+  // slot, or a collapsible in another, sends the same event names as its
+  // container.
+  for (
+    const [tag, type, nested] of [
+      ["cf-list-item", "cf-click", "cf-chip"],
+      ["cf-list-item", "cf-expand", "cf-list-item"],
+      ["cf-chip", "cf-click", "cf-chip"],
+      ["cf-chip", "cf-remove", "cf-chip"],
+      ["cf-collapsible", "cf-toggle", "cf-collapsible"],
+    ]
+  ) {
+    it(`takes ${type} on ${tag} only from the ${tag} itself`, () => {
+      const events: RenderEvent[] = [];
+      const { root, renderer } = fixture({
+        components: componentBindings,
+        onEvent: (event) => events.push(event),
+      });
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Component",
+          component: tag,
+          properties: new Map(),
+          children: [],
+          events: new Map([[type, binding()]]),
+        }),
+      );
+      expect(renderer.apply([mount(1, 1)])).toEqual([]);
+      const [host] = root.elements(tag);
+      const child = host.dom.createElement(nested);
+      host.insertBefore(child, null);
+      child.dispatch(new CustomEvent(type, { bubbles: true }));
+      expect(events).toEqual([]);
+      host.dispatch(new CustomEvent(type, { bubbles: true }));
+      expect(events.map((event) => event.eventType)).toEqual([type]);
+    });
+  }
+
+  for (const tag of ["cf-input", "cf-textarea"]) {
+    describe(tag, () => {
+      it("submits each live value once, including a cleared editor", () => {
+        const { inner, events, submit } = textField(tag);
+        inner.value = "  first π  ";
+        submit("");
+        inner.value = "second";
+        submit("  first π  ");
+        inner.value = "";
+        submit("second");
+        expect(events.map((event) => event.payload)).toEqual([
+          { detail: "  first π  ", value: "  first π  " },
+          { detail: "second", value: "second" },
+          { detail: "", value: "" },
+        ]);
+      });
+
+      it("ignores a submit bubbling from another control", () => {
+        const { host, inner, events } = textField(tag);
+        inner.value = "outer";
+        const child = host.dom.createElement("cf-input");
+        host.insertBefore(child, null);
+        child.dispatch(
+          new CustomEvent("cf-submit", {
+            bubbles: true,
+            detail: { value: "nested" },
+          }),
+        );
+        expect(events).toEqual([]);
+      });
+
+      it("suppresses submit until composition ends and sends the final text once", () => {
+        const { host, inner, events, submit } = textField(tag);
+        host.dispatch(new Event("compositionstart", { bubbles: true }));
+        inner.value = "に";
+        expect(submit("").defaultPrevented).toBe(true);
+        expect(events).toEqual([]);
+        inner.value = "日本";
+        host.dispatch(new Event("compositionend", { bubbles: true }));
+        submit("に");
+        expect(events.map((event) => event.payload)).toEqual([
+          { detail: "日本", value: "日本" },
+        ]);
+      });
+
+      it("keeps newer edits through delayed echoes and accepts a submit clear", () => {
+        const { renderer, root, host, inner, events, submit } = textField(
+          tag,
+          "cf-input",
+        );
+        expect(renderer.apply([mount(2, 1)])).toEqual([]);
+        const peer = root.elements(tag)[1];
+        const type = (value: string) => {
+          inner.value = value;
+          host.dispatch(new CustomEvent("cf-input", { detail: { value } }));
+        };
+        const reply = (gesture: RenderEvent, value: string) => {
+          const changes = [setHole(1, 0, value), setHole(2, 0, value)];
+          trackEditReply(gesture, changes);
+          expect(renderer.apply(changes)).toEqual([]);
+          expect(peer.value).toBe(value);
+        };
+        type("ab");
+        type("");
+        type("ax");
+        reply(events[0], "ab");
+        expect(inner.value).toBe("ax");
+        reply(events[1], "");
+        expect(inner.value).toBe("ax");
+        submit(host.value);
+        expect(events[3].payload?.value).toBe("ax");
+        reply(events[2], "ax");
+        expect(host.value).toBe("ax");
+        reply(events[3], "");
+        expect([host.value, inner.value]).toEqual(["", ""]);
+      });
+
+      it("keeps a buffered edit when the preceding change returns", () => {
+        const { renderer, host, inner, events } = textField(tag, "cf-change");
+        inner.value = "a";
+        host.dispatch(new CustomEvent("cf-change", { detail: { value: "a" } }));
+        inner.value = "ab";
+        host.dispatch(new Event("input"));
+        const changes = [setHole(1, 0, "a")];
+        trackEditReply(events[0], changes);
+        expect(renderer.apply(changes)).toEqual([]);
+        expect(inner.value).toBe("ab");
+        expect(renderer.apply([setHole(1, 0, "a")])).toEqual([]);
+        expect(inner.value).toBe("a");
+      });
+
+      for (const timing of ["immediate", "debounce"]) {
+        it(
+          "submits and clears a controlled editor with " + timing + " timing",
+          () => {
+            const { renderer, host, inner, events, submit } = textField(
+              tag,
+              "cf-input",
+            );
+            inner.value = "draft";
+            host.dispatch(
+              new CustomEvent("cf-input", { detail: { value: inner.value } }),
+            );
+            if (timing === "immediate") {
+              expect(renderer.apply([setHole(1, 0, "draft")])).toEqual([]);
+            }
+            submit(host.value);
+            expect(events.map(({ eventType, payload }) => [eventType, payload]))
+              .toEqual([
+                ["cf-input", { detail: "draft", value: "draft" }],
+                ["cf-submit", { detail: "draft", value: "draft" }],
+              ]);
+            expect(renderer.apply([setHole(1, 0, "")])).toEqual([]);
+            expect([host.value, inner.value]).toEqual(["", ""]);
+          },
+        );
+      }
+    });
+  }
+
+  it("sends only declared handles from each instance of a shared template", () => {
+    const events: RenderEvent[] = [];
+    const { root, renderer } = fixture({
+      onEvent: (event) => events.push(event),
+    });
+    const list = { instance: 1, list: 0 };
+    renderer.registerTemplate(key(1), template(listNode));
+    renderer.registerTemplate(
+      key(2),
+      template(element(
+        "form",
+        [
+          element("input", [], [], [["change", binding("checked")]]),
+          element("input", [], [], [["input", binding("value")]]),
+        ],
+        [],
+        [["submit", binding()]],
+      )),
+    );
+    expect(
+      renderer.apply([
+        mount(1, 1),
+        ...insert(list, 2, "a"),
+        ...insert(list, 3, "b"),
+      ]),
+    ).toEqual([]);
+    const [first, second] = root.elements("form");
+    for (const [index, form] of [first, second].entries()) {
+      const [checkbox, input] = form.elements("input");
+      checkbox.setAttribute("type", "checkbox");
+      checkbox.checked = index === 1;
+      checkbox.dispatch(new Event("change"));
+      input.value = index === 0 ? "one\ud800" : "two";
+      const event = new Event("input");
+      Object.defineProperty(event, "ignored", {
+        get: () => {
+          throw new Error("Undeclared handle");
+        },
+      });
+      input.dispatch(event);
+      const submit = new Event("submit", { cancelable: true });
+      form.dispatch(submit);
+      expect(submit.defaultPrevented).toBe(true);
+    }
+    expect(events).toEqual([
+      {
+        instance: 2,
+        bindingIndex: 1,
+        eventType: "change",
+        handles: { checked: false },
+      },
+      {
+        instance: 2,
+        bindingIndex: 2,
+        eventType: "input",
+        handles: { value: "one\ud800" },
+      },
+      { instance: 2, bindingIndex: 0, eventType: "submit", handles: {} },
+      {
+        instance: 3,
+        bindingIndex: 1,
+        eventType: "change",
+        handles: { checked: true },
+      },
+      {
+        instance: 3,
+        bindingIndex: 2,
+        eventType: "input",
+        handles: { value: "two" },
+      },
+      { instance: 3, bindingIndex: 0, eventType: "submit", handles: {} },
+    ]);
+  });
+
+  it("sends only declared scalar detail values separately from reference handles", () => {
+    const events: RenderEvent[] = [];
+    const card = { id: "card" };
+    const { root, renderer } = fixture({
+      onEvent: (event) => events.push(event),
+      components: {
+        readHandle: (_element, _event, name) =>
+          name === "card" ? { handled: true, value: card } : { handled: false },
+      },
+    });
+    const gesture = binding("card");
+    const args = new Map<number, EventArgument>(gesture.arguments);
+    args.set(2, { kind: "Payload", name: "value" });
+    args.set(3, { kind: "Payload", name: "invalid" });
+    renderer.registerTemplate(
+      key(1),
+      template({
+        kind: "Component",
+        component: "cf-input",
+        properties: new Map(),
+        children: [],
+        events: new Map([["cf-submit", { ...gesture, arguments: args }]]),
+      }),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [input] = root.elements("cf-input");
+    input.value = "old";
+    const detail = {
+      value: "renamed",
+      invalid: card,
+      get ignored(): never {
+        throw new Error("Undeclared payload field");
+      },
+    };
+    input.dispatch(new CustomEvent("cf-submit", { detail }));
+    expect(events).toEqual([{
+      instance: 1,
+      bindingIndex: 0,
+      eventType: "cf-submit",
+      handles: { card },
+      payload: { value: "renamed" },
+    }]);
+  });
+
+  it("suppresses editing and submit events during IME composition even without a value handle", () => {
+    const events: RenderEvent[] = [];
+    const { root, renderer } = fixture({
+      onEvent: (event) => events.push(event),
+    });
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element(
+          "form",
+          [
+            element("input", [], [["value", { kind: "Hole", hole: 0 }]], [
+              ["input", binding("value")],
+              ["keydown", binding("key")],
+              ["keypress", binding("key")],
+              ["beforeinput", binding()],
+              ["change", binding()],
+              ["cf-input", binding()],
+              ["cf-change", binding()],
+              ["cf-keydown", binding("key")],
+              ["cf-keypress", binding("key")],
+            ]),
+          ],
+          [],
+          [["submit", binding()], ["cf-submit", binding()]],
+        ),
+        [{ kind: "ComponentProperty", property: "value" }],
+      ),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [form] = root.elements("form");
+    const [input] = form.elements("input");
+    input.value = "編";
+    input.dispatch(new Event("compositionstart", { bubbles: true }));
+    for (
+      const type of [
+        "input",
+        "change",
+        "beforeinput",
+        "cf-input",
+        "cf-change",
+        "cf-keydown",
+        "cf-keypress",
+        "keydown",
+        "keypress",
+      ]
+    ) {
+      const event = new Event(type, { bubbles: true });
+      Object.defineProperty(event, "key", { value: "Enter" });
+      input.dispatch(event);
+    }
+    for (const type of ["submit", "cf-submit"]) {
+      const event = new Event(type, { cancelable: true });
+      form.dispatch(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect(renderer.apply([
+      setHole(1, 0, "old core value"),
+      setHole(1, 0, ""),
+    ])).toEqual([]);
+    expect(input.value).toBe("編");
+    expect(events).toEqual([]);
+    input.dispatch(new Event("compositionend", { bubbles: true }));
+    expect(input.value).toBe("");
+    const composing = new Event("keydown");
+    Object.defineProperty(composing, "isComposing", { value: true });
+    input.dispatch(composing);
+    expect(events).toEqual([]);
+
+    input.value = "編集";
+    input.dispatch(new Event("input"));
+    const keydown = new Event("keydown");
+    Object.defineProperty(keydown, "key", { value: "Enter" });
+    input.dispatch(keydown);
+    for (const type of ["cf-keydown", "cf-keypress"]) {
+      const event = new Event(type);
+      Object.defineProperty(event, "key", { value: "Enter" });
+      input.dispatch(event);
+    }
+    form.dispatch(new Event("cf-submit"));
+    expect(events).toEqual([
+      {
+        instance: 1,
+        bindingIndex: 2,
+        eventType: "input",
+        handles: { value: "編集" },
+      },
+      {
+        instance: 1,
+        bindingIndex: 3,
+        eventType: "keydown",
+        handles: { key: "Enter" },
+      },
+      {
+        instance: 1,
+        bindingIndex: 9,
+        eventType: "cf-keydown",
+        handles: { key: "Enter" },
+      },
+      {
+        instance: 1,
+        bindingIndex: 10,
+        eventType: "cf-keypress",
+        handles: { key: "Enter" },
+      },
+      { instance: 1, bindingIndex: 1, eventType: "cf-submit", handles: {} },
+    ]);
+  });
+
+  it("uses a registered absent handle value and falls back for an unhandled name", () => {
+    const events: RenderEvent[] = [];
+    const { root, renderer } = fixture({
+      onEvent: (event) => events.push(event),
+      components: {
+        readHandle: (_element, _event, name) =>
+          name === "value"
+            ? { handled: true, value: undefined }
+            : { handled: false },
+      },
+    });
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("input", [], [], [["input", binding("value", "type")]]),
+      ),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [input] = root.elements("input");
+    input.value = "stale";
+    input.dispatch(new Event("input"));
+    expect(events.length).toBe(1);
+    expect(Object.entries(events[0].handles)).toEqual([
+      ["value", undefined],
+      ["type", "input"],
+    ]);
+  });
+
+  it("reports a rejected deferred write when composition ends", () => {
+    const issues: RenderIssue[] = [];
+    const { root, renderer } = fixture({
+      onDeferredIssue: (issue) => issues.push(issue),
+      components: {
+        bindProperty: () => ({
+          write(value) {
+            if (value === "invalid") throw new Error("rejected value");
+          },
+        }),
+      },
+    });
+    renderer.registerTemplate(
+      key(1),
+      template(element("input", [], [["value", { kind: "Hole", hole: 0 }]]), [
+        { kind: "ComponentProperty", property: "value" },
+      ]),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [input] = root.elements("input");
+    input.dispatch(new Event("compositionstart", { bubbles: true }));
+    expect(renderer.apply([setHole(1, 0, "invalid")])).toEqual([]);
+    expect(issues).toEqual([]);
+    input.dispatch(new Event("compositionend", { bubbles: true }));
+    expect(issues).toEqual([{
+      kind: "sink-violation",
+      changeIndex: 0,
+      templateKey: key(1),
+      hole: 0,
+    }]);
+  });
+
+  it("forwards refusals in order while continuing a batch with an unknown target", () => {
+    const refusals: Change[] = [];
+    const { root, renderer } = fixture({
+      onRefused: (refusal) => refusals.push(refusal),
+    });
+    renderer.registerTemplate(
+      key(1),
+      template(element("p", [{ kind: "Hole", hole: 0 }]), [
+        { kind: "Text" },
+      ]),
+    );
+    const refused = {
+      kind: "Refused",
+      event: 42,
+      reason: { class: "policy" },
+    } as const;
+    expect(
+      renderer.apply([
+        setHole(1, 0, "unmounted"),
+        refused,
+        mount(1, 1),
+        setHole(1, 0, "shown"),
+      ]),
+    )
+      .toEqual([{ kind: "unknown-target", changeIndex: 0 }]);
+    expect(refusals).toEqual([refused]);
+    expect(root.textContent).toBe("shown");
+  });
+});

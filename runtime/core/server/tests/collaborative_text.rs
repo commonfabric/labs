@@ -1,0 +1,325 @@
+//! Exercises editor delivery through signed sockets and the directory writer.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
+
+use commonfabric_core_abi::collaborative::*;
+use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
+use commonfabric_core_ir::{collaborative::Change, plan::decode_hashed_executable};
+use commonfabric_core_server::protocol::{ClientMessage, EventMessage, Outcome, ServerMessage};
+use futures_util::{SinkExt, StreamExt};
+use socket::Socket;
+use tokio_tungstenite::tungstenite::Message;
+
+async fn send(s: &mut Socket, bytes: Vec<u8>) {
+    s.send(Message::Binary(bytes.into())).await.unwrap();
+}
+
+async fn next(s: &mut Socket) -> Update {
+    loop {
+        let bytes = tokio::time::timeout(socket::LIMIT, s.next())
+            .await
+            .expect("waiting for editor delivery")
+            .unwrap()
+            .unwrap()
+            .into_data();
+        if let Some(d) = Delivery::decode(&bytes) {
+            return d.update;
+        }
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+            panic!("Unexpected message")
+        };
+        assert!(frame.outcomes.is_empty(), "{:?}", frame.outcomes);
+    }
+}
+
+fn selection() -> Selection {
+    Selection {
+        version: 0,
+        from: 0,
+        to: 2,
+        name: "Avery".encode_utf16().collect(),
+    }
+}
+
+#[tokio::test]
+async fn editors_receive_version_steps_and_only_live_authenticated_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+        import { type Text, type Default, type PatternState, pattern, UI } from "@commonfabric/pattern-language";
+        interface Note { body: Default<Text,"abc"> }
+        export default pattern((s: PatternState<Note>)=>({body:s.body,[UI]:<cf-code-editor $value={s.body}/>}));
+    "#;
+    let CompileResponse::Analyzed {
+        executable: Some(executable),
+        ..
+    } = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    })
+    else {
+        panic!("Expected an executable")
+    };
+    let (plan, hash) = decode_hashed_executable(&executable.plan_bytes).unwrap();
+    let (&view, holes) = plan.interface.text_editors.iter().next().unwrap();
+    let editor = Editor {
+        sub_id: 1,
+        view: view.0,
+        hole: holes.keys().next().unwrap().0,
+    };
+    let request = |action| Request { editor, action }.encode().unwrap();
+    let path = dir.path().join("note.plan");
+    std::fs::write(&path, &executable.plan_bytes).unwrap();
+    let assets = commonfabric_core_server::http::PlanAssets::load(&[path]).unwrap();
+    let mut seed = commonfabric_core_server::exec_core::Bootstrap::default();
+    let (&relation, def) = plan.relations.iter().next().unwrap();
+    let field = def.fields.keys().next().unwrap();
+    for input in plan.inputs.keys() {
+        seed.inputs.push([input.0, relation.0, field.0]);
+    }
+    installed::seed(dir.path(), 1, &plan, assets, &[2, 3], seed);
+    let durable_batch = || {
+        let db =
+            commonfabric_core_store::binding::Store::open(installed::path(dir.path(), 1)).unwrap();
+        let batch = db
+            .reader()
+            .unwrap()
+            .read(|s| Ok(s.image_positions()?.batch))
+            .unwrap();
+        db.park().unwrap();
+        batch
+    };
+    let before = durable_batch();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let connect = |n| socket::connect_view(addr, 1, hash, n, false, view.0);
+    let (mut alice, _) = connect(2).await;
+    let (mut bob, _) = connect(3).await;
+    for s in [&mut alice, &mut bob] {
+        send(s, request(Action::Snapshot)).await;
+        assert_eq!(
+            next(s).await,
+            Update::Snapshot {
+                version: 0,
+                value: vec![97, 98, 99]
+            }
+        );
+        send(s, request(Action::Join)).await;
+        assert_eq!(
+            next(s).await,
+            Update::Presence {
+                admitted: true,
+                records: vec![]
+            }
+        );
+    }
+    assert!(matches!(next(&mut alice).await,Update::Presence{records,..} if records.is_empty()));
+    send(&mut bob, request(Action::Publish(selection()))).await;
+    let Update::Presence { records, .. } = next(&mut alice).await else {
+        panic!("Missing publisher")
+    };
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].principal, installed::id(3));
+    assert_eq!(records[0].selection, selection());
+    assert!(matches!(next(&mut bob).await,Update::Presence{records,..} if records.is_empty()));
+    send(&mut bob, request(Action::Leave)).await;
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Presence {
+            admitted: false,
+            records: vec![]
+        }
+    );
+    assert_eq!(
+        next(&mut alice).await,
+        Update::Presence {
+            admitted: true,
+            records: vec![]
+        }
+    );
+    send(&mut bob, request(Action::Publish(selection()))).await;
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Presence {
+            admitted: false,
+            records: vec![]
+        }
+    );
+    send(&mut bob, request(Action::Join)).await;
+    for socket in [&mut bob, &mut alice] {
+        assert_eq!(
+            next(socket).await,
+            Update::Presence {
+                admitted: true,
+                records: vec![]
+            }
+        );
+    }
+    send(&mut bob, request(Action::Publish(selection()))).await;
+    assert!(
+        matches!(next(&mut alice).await, Update::Presence { records, .. } if records.len() == 1)
+    );
+    assert!(matches!(
+        next(&mut bob).await,
+        Update::Presence { admitted: true, .. }
+    ));
+    bob.close(None).await.unwrap();
+    assert_eq!(
+        next(&mut alice).await,
+        Update::Presence {
+            admitted: true,
+            records: vec![]
+        }
+    );
+    let (mut bob, _) = connect(3).await;
+    send(&mut bob, request(Action::Snapshot)).await;
+    assert!(matches!(
+        next(&mut bob).await,
+        Update::Snapshot { version: 0, .. }
+    ));
+    let instance = alice.instance;
+    let edit = |id: u8| {
+        ClientMessage::Event(EventMessage {
+            client_event_id: vec![id; 32],
+            space: installed::id(1).to_vec(),
+            instance: instance.to_vec(),
+            plan: Some(hash.0),
+            handler: EDIT,
+            created_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as f64,
+            owning_row: None,
+            arguments: Submission {
+                editor,
+                base: 0,
+                changes: vec![Change {
+                    from: 1,
+                    to: 1,
+                    insert: vec![id.into()],
+                }],
+            }
+            .encode()
+            .unwrap(),
+            session_values: vec![],
+            dependencies: vec![],
+            evidence: None,
+        })
+        .encode()
+        .unwrap()
+    };
+    {
+        let (author, other) = (&mut alice, &mut bob);
+        send(author, edit(65)).await;
+        assert_eq!(
+            next(author).await,
+            Update::Edit {
+                version: 1,
+                event: Some(vec![65; 32]),
+                changes: vec![Change {
+                    from: 1,
+                    to: 1,
+                    insert: vec![65]
+                }]
+            }
+        );
+        assert!(matches!(
+            next(other).await,
+            Update::Edit {
+                event: None,
+                version: 1,
+                ..
+            }
+        ));
+        let ServerMessage::Frame(f) = socket::receive(author).await else {
+            panic!("Missing outcome")
+        };
+        assert!(matches!(f.outcomes[0].kind, Outcome::Committed { .. }));
+    }
+    send(&mut bob, edit(66)).await;
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Edit {
+            version: 2,
+            event: Some(vec![66; 32]),
+            changes: vec![Change {
+                from: 2,
+                to: 2,
+                insert: vec![66]
+            }]
+        }
+    );
+    assert!(matches!(
+        next(&mut alice).await,
+        Update::Edit {
+            event: None,
+            version: 2,
+            ..
+        }
+    ));
+    assert!(matches!(
+        socket::receive(&mut bob).await,
+        ServerMessage::Frame(_)
+    ));
+    send(&mut bob, request(Action::Snapshot)).await;
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Snapshot {
+            version: 2,
+            value: "aABbc".encode_utf16().collect()
+        }
+    );
+    send(
+        &mut bob,
+        request(Action::Resume {
+            base: 0,
+            event: Some(vec![66; 32]),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        next(&mut bob).await,
+        Update::Edit {
+            version: 1,
+            event: None,
+            ..
+        }
+    ));
+    assert!(
+        matches!(next(&mut bob).await,Update::Edit{version:2,event:Some(id),..} if id==vec![66;32])
+    );
+    // An unavailable base gets a fresh snapshot. No edit is synthesized.
+    send(
+        &mut bob,
+        request(Action::Resume {
+            base: 3,
+            event: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Snapshot {
+            version: 2,
+            value: "aABbc".encode_utf16().collect()
+        }
+    );
+    drop((alice, bob));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    // Only the two edits advance the durable queue.
+    installed::wait_for_park(installed::path(dir.path(), 1));
+    assert_eq!(durable_batch(), before + 2);
+}

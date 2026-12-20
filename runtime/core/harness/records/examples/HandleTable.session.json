@@ -1,0 +1,80 @@
+{
+  "schema": {
+    "name": "HandleTable",
+    "revision": 2
+  },
+  "session": "ses_7f3a",
+  "entries": [
+    {
+      "handle": "h_k3v9",
+      "referent": {
+        "identity": "flavor:sourdough",
+        "kind": "flavor",
+        "shape": "A bread."
+      },
+      "source": {
+        "outcome": "run_1:resp_1:0"
+      }
+    },
+    {
+      "handle": "h_p2m4",
+      "referent": {
+        "identity": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+        "kind": "order",
+        "space": "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV",
+        "label": {
+          "confidentiality": [
+            [
+              {
+                "user": "did:key:z6MkAda"
+              }
+            ]
+          ],
+          "integrity": [
+            {
+              "authored_by": {
+                "sender": "did:key:z6MkAda"
+              }
+            }
+          ]
+        },
+        "shape": "An order with two lines."
+      },
+      "source": {
+        "outcome": "run_1:resp_1:0"
+      }
+    },
+    {
+      "handle": "h_r8t2",
+      "referent": {
+        "identity": "result:run_1:resp_2:1",
+        "kind": "result",
+        "shape": "A list of prices."
+      },
+      "source": {
+        "outcome": "run_1:resp_2:1"
+      },
+      "held": {
+        "label_assumed": true,
+        "label": {
+          "confidentiality": [
+            [
+              {
+                "service": "bakery-staff"
+              }
+            ]
+          ],
+          "integrity": []
+        },
+        "content": {
+          "inline": {
+            "prices": [
+              4.5,
+              5.25
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

@@ -14,6 +14,26 @@ what it changes, such as `{ accentColor }`, and inherits the rest. It never
 declares a full theme, and never writes out a color or a font anywhere but in
 that tint.
 
+## Host styling for compiled views
+
+An embedding application can pass `theme` to `mountAddress` from
+`@commonfabric/lib-shell`. Use `mount.setTheme(theme)` to replace the
+defaults on a running mount, or `mount.setTheme()` to clear them. Each
+mount keeps its own theme across fresh subscriptions.
+
+The `HostTheme` type accepts semantic `colors`, typography, `density`
+(`compact`, `comfortable` or `spacious`), and `colorScheme` (`light`,
+`dark` or `auto`). Its optional `tokens` dictionary overrides individual
+published `--cf-theme-*` properties. For example, set
+`tokens: { "--cf-theme-color-primary": "#365acc" }`. Use self-contained
+values without resource URLs. An enclosing stylesheet can also supply the
+theme. Dispatch `theme-preference-changed` on the document after changing it.
+
+Native controls inherit those properties. Sandboxed compiled guests get
+the resolved properties and the base sheet, with `data-color-scheme` and
+`data-density` on the guest root. The guest SDK exposes the same properties,
+`colorScheme` and `density` through `connection.theme`.
+
 ## Why This System Works This Way
 
 Common Fabric UI is designed for composition across opaque subtrees.
@@ -33,13 +53,9 @@ point of view.
 
 ## Start Here
 
-For pattern-building work, use this guidance stack in order:
-
-1. `docs/common/patterns/style.md`
-2. `docs/common/patterns/ui-cookbook.md`
-3. `docs/common/components/COMPONENTS.md`
-4. `runtime/ui/README.md`
-5. `runtime/ui/LLM-COMPONENT-INSTRUCTIONS.md`
+Check [UI controls](../components/COMPONENTS.md) and
+[the component package](../../../runtime/ui/README.md) for the available
+properties and events.
 
 ## Design Brief Before Coding
 
@@ -87,260 +103,9 @@ several controls should share the treatment.
 
 ## Theme-First Workflow
 
-This is host and story authoring, where a full theme is declared; a pattern
-inside a host tints, see the opening.
-
-When polishing a non-trivial UI, default to this workflow:
-
-1. Define a `theme` object first.
-2. Wrap the main surface in `<cf-theme theme={theme}>`.
-3. Build the layout with `cf-screen`, `cf-vstack`, `cf-hstack`, `cf-vgroup`,
-   `cf-hgroup`, `cf-card`, and other `cf-*` primitives.
-4. Content in `cf-screen`'s default slot scrolls automatically when it
-   overflows. Use `cf-vscroll` only when you need snap-to-bottom behavior,
-   fade edges, or a styled/hidden scrollbar. Use `cf-hscroll` for wide
-   tabular content.
-5. Let the theme carry most of the typography, color, radius, density, and
-   motion decisions.
-6. Use component-specific CSS custom properties only for local emphasis or
-   targeted refinement.
-
-If `cf-theme` is unavailable in the environment, fall back gracefully. If it is
-available, prefer it over scattered one-off overrides.
-
-## `cf-theme` Usage
-
-`cf-theme` merges a partial theme object over the theme of the `cf-theme`
-around it, or over the default Common Fabric theme when there is none, and
-applies CSS custom properties to a subtree. A nested `cf-theme` sets only the
-properties its partial changes; the rest inherit.
-
-A pattern tints the theme it runs in, naming only what it changes:
-
-```tsx
-const theme = {
-  accentColor: "#c84c09",
-  fontFace: "'Georgia', 'Times New Roman', serif",
-};
-
-<cf-theme theme={theme}>
-  <cf-screen>
-    <cf-heading slot="header" level={2}>Budget tracker</cf-heading>
-    <cf-vstack gap="4" padding="4">
-      {/* themed UI */}
-    </cf-vstack>
-  </cf-screen>
-</cf-theme>;
-```
-
-A host or a story declares a full theme (every color, `colorScheme`,
-`density`) the same way, with a complete object in place of the tint.
-
-## Full-Height Layout Rule
-
-`cf-screen` is a full-surface frame with a pinned header, an auto-scrolling
-main area, and a pinned footer.
-
-- Put ordinary vertical content directly in the default slot; it scrolls when
-  it overflows.
-- Use `cf-vscroll` inside `cf-screen` only when you need snap-to-bottom
-  behavior, fade edges, or a styled/hidden scrollbar.
-- If the layout is wider than one viewport, introduce a deliberate `cf-hscroll`
-  region.
-- Do not rely on document scrolling around `cf-screen`; the scroll boundary is
-  the component's main area.
-
-Verified top-level theme fields:
-
-- `fontFamily`
-- `monoFontFamily`
-- `fontSize`
-- `borderRadius`
-- `density`
-- `colorScheme`
-- `animationSpeed`
-- `roundness`
-- `scale`
-- `motion`
-- `colors`
-
-Supported `colors` keys:
-
-- Core: `primary`, `primaryForeground`, `secondary`,
-  `secondaryForeground`, `background`, `surface`, `surfaceHover`, `text`,
-  `textMuted`, `border`, `borderMuted`, `success`, `successForeground`,
-  `error`, `errorForeground`, `warning`, `warningForeground`, `accent`,
-  `accentForeground`
-- Extended: `brand`, `brandForeground`, `textTertiary`, `textDisabled`,
-  `surfaceDisabled`, `surfacePressed`, `surfaceTertiary`, `surfaceInverse`,
-  `textOnColorSecondary`, `textOnInverse`, `textPressed`
-
-Supported pattern-style aliases:
-
-- `accentColor`
-- `fontFace`
-
-See:
-
-- `runtime/ui/src/v2/components/cf-theme/cf-theme.ts`
-- `runtime/ui/src/v2/components/theme-context.ts`
-
-## What `cf-theme` Emits
-
-`cf-theme` applies concrete CSS custom properties to the themed subtree.
-
-### Typography, Radius, Motion
-
-- `--cf-theme-font-family`
-- `--cf-theme-mono-font-family`
-- `--cf-theme-font-size`
-- `--cf-theme-border-radius`
-- `--cf-theme-border-radius-full`
-- `--cf-theme-animation-duration`
-
-Compatibility aliases are also emitted for older components:
-
-- `--cf-theme-font-mono`
-
-### Colors
-
-- `--cf-theme-color-primary`
-- `--cf-theme-color-primary-foreground`
-- `--cf-theme-color-secondary`
-- `--cf-theme-color-secondary-foreground`
-- `--cf-theme-color-background`
-- `--cf-theme-color-surface`
-- `--cf-theme-color-surface-hover`
-- `--cf-theme-color-text`
-- `--cf-theme-color-text-muted`
-- `--cf-theme-color-border`
-- `--cf-theme-color-border-muted`
-- `--cf-theme-color-success`
-- `--cf-theme-color-success-foreground`
-- `--cf-theme-color-error`
-- `--cf-theme-color-error-foreground`
-- `--cf-theme-color-warning`
-- `--cf-theme-color-warning-foreground`
-- `--cf-theme-color-accent`
-- `--cf-theme-color-accent-foreground`
-- `--cf-theme-color-brand`
-- `--cf-theme-color-brand-foreground`
-- `--cf-theme-color-text-tertiary`
-- `--cf-theme-color-text-disabled`
-- `--cf-theme-color-surface-disabled`
-- `--cf-theme-color-surface-pressed`
-- `--cf-theme-color-surface-tertiary`
-- `--cf-theme-color-surface-inverse`
-- `--cf-theme-color-text-on-color-secondary`
-- `--cf-theme-color-text-on-inverse`
-- `--cf-theme-color-text-pressed`
-
-Derived and compatibility color variables:
-
-- `--cf-theme-color-error-surface`
-- `--cf-theme-color-error-light`
-- `--cf-theme-color-primary-light`
-- `--cf-theme-color-success-light`
-- `--cf-theme-color-muted`
-- `--cf-theme-color-text-secondary`
-- `--cf-theme-{background,border,border-muted,error,primary,success,surface,surface-hover,text,text-muted}`
-- `--cf-theme-color-{primary,accent,danger}-{pressed,soft,subtle}`
-- `--cf-theme-color-status-{info,success,warning,error}`
-- `--cf-theme-color-status-{info,success,warning,error}-{pressed,soft,subtle,foreground}`
-
-### Spacing
-
-- `--cf-theme-spacing-tight`
-- `--cf-theme-spacing-normal`
-- `--cf-theme-spacing-loose`
-- `--cf-theme-spacing-padding-message`
-- `--cf-theme-spacing-padding-code`
-- `--cf-theme-spacing-padding-block`
-- `--cf-theme-spacing`
-- `--cf-theme-spacing-compact`
-- `--cf-theme-padding`
-
-These are the right starting point for most visual decisions.
-
-## Component-Specific Refinement
-
-After setting a theme, refine individual components through their documented
-custom properties rather than by guessing at internal DOM structure.
-
-Examples from current component implementations:
-
-- `cf-card`
-  - `--cf-card-color-surface`
-  - `--cf-card-color-border`
-  - `--cf-card-border-radius`
-- `cf-button`
-  - `--cf-button-color-primary`
-  - `--cf-button-color-surface`
-  - `--cf-button-border-radius`
-- `cf-input`
-  - `--cf-input-color-border`
-  - `--cf-input-color-primary`
-  - `--cf-input-border-radius`
-- `cf-badge`
-  - `--cf-badge-color-primary`
-  - `--cf-badge-color-secondary`
-- `cf-hstack` / `cf-vstack`
-  - `--cf-hstack-gap-*`, `--cf-hstack-padding-*`
-  - `--cf-vstack-gap-*`, `--cf-vstack-padding-*`
-
-Use these local overrides when a single component needs special treatment. Do
-not use them as a substitute for defining an overall theme.
-
-## Aesthetic Guidance
-
-This is host and story authoring, where a full theme is declared; a pattern
-inside a host tints, see the opening.
-
-### Typography
-
-- Prefer distinctive local font stacks or deliberate pairings.
-- Avoid generic Arial/Inter/system defaults unless the concept is intentionally
-  plain.
-- Use the theme to make typography consistent across the surface.
-
-### Color
-
-- Choose one dominant palette with a clear accent.
-- Prefer strong foreground/background contrast and intentional muted tones over
-  evenly distributed safe neutrals.
-- Let `background`, `surface`, `text`, `border`, `primary`, and `accent` do
-  most of the work.
-
-### Composition
-
-- Use layout primitives first: `cf-screen`, `cf-vstack`, `cf-hstack`,
-  `cf-vgroup`, `cf-hgroup`, `cf-card`, `cf-vscroll`, `cf-hscroll`.
-- Group related information. Avoid raw form dumps.
-- Make overflow explicit. A polished full-height layout is still broken if the
-  lower sections cannot be reached.
-- Use whitespace, overlap, layered surfaces, or asymmetry when the concept
-  calls for it.
-
-### Atmosphere
-
-- Use gradients, borders, shadows, translucency, or textures when they support
-  the chosen direction.
-- Keep decorative detail coherent with the theme. Maximalism still needs
-  discipline; minimalism still needs character.
-
-## Working Examples
-
-This is host and story authoring, where a full theme is declared; a pattern
-inside a host tints, see the opening.
-
-Use these as concrete references for theme-forward UI composition:
-
-- `patterns/dev/catalog/stories/vignette-recipe-story.tsx`
-  Warm editorial light theme with serif typography and layered surfaces.
-- `patterns/dev/catalog/stories/vignette-finance-story.tsx`
-  Dark dashboard-style theme with strong contrast and metric cards.
-- `patterns/dev/catalog/stories/`
-  Component stories for smaller component-specific usage.
+See [form controls](../../../patterns/examples/form-demo/main.tsx)
+and [display controls](../../../patterns/examples/display-controls/main.tsx)
+for compiled views.
 
 ## Avoid
 

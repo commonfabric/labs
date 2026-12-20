@@ -10,7 +10,7 @@ reason: "Superseded design; memory-v2 authentication replaced it."
 > Historical note: this document records an older PR design and is not the
 > current source of truth for memory WebSocket authentication. Current behavior
 > is documented in
-> [`docs/specs/memory-v2/04-protocol.md`](../../specs/memory-v2/04-protocol.md).
+> [`docs/specs/memory-v2/04-protocol.md`](../specs/memory-v2/04-protocol.md).
 > In the current protocol, memory servers advertise `sessionOpen.audience` and a
 > one-time challenge in `hello.ok`; clients sign `aud`, `challenge`, `iat`, and
 > `exp` into `session.open`; and protected toolshed session opens require those

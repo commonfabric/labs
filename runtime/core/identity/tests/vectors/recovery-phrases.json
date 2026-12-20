@@ -1,0 +1,87 @@
+{
+  "description": "English BIP39 recovery phrases of 32-byte ML-DSA-65 identity seeds. The shell (runtime/lib-shell/src/row/recovery-phrase.ts) and the Rust identity crate each decode and encode them alike.",
+  "encodings": [
+    {
+      "seed": "0000000000000000000000000000000000000000000000000000000000000000",
+      "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+      "did": "did:peer:3zQmSvNXzyrq2UrXTtohYBqBHNu2pEPg1tGg8kPPK52p5Wwi"
+    },
+    {
+      "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "phrase": "abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey unaware",
+      "did": "did:peer:3zQmc9Roxtwbi7HtBMj1XzK3yYfe3ETrHT6SphJG6KXvBKX9"
+    },
+    {
+      "seed": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "phrase": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote",
+      "did": "did:peer:3zQmeEU3vJ9QLW2vjirkkoKgh3enFgLMXEyQ56uK893QygkQ"
+    },
+    {
+      "seed": "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+      "phrase": "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title",
+      "did": "did:peer:3zQmPJzzcgSpfE62i1BQYNiTAPbp97LGCcT4GmZJJQZwvE4k"
+    },
+    {
+      "seed": "0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186",
+      "phrase": "arctic live gadget display excess mandate sniff autumn people disorder affair hole retreat fancy close tip deer village tuition orbit cannon owner maid spare",
+      "did": "did:peer:3zQmc3Lt5rxNyaQNtAwwnhGRWLRg1RUPAdKNQm2JfEpDRhuE"
+    },
+    {
+      "seed": "fff8f1eae3dcd5cec7c0b9b2aba49d968f88817a736c655e575049423b342d26",
+      "phrase": "zoo shy kingdom sibling snap trash business blame razor frog cherry code weasel doll truth horn grab verify staff myth casual old region school",
+      "did": "did:peer:3zQmQLtvgjTsnGxVQza6ice5ekbnGjcVB8ju4Cqjrx5fBJsp"
+    }
+  ],
+  "accepted": [
+    {
+      "phrase": "  abandon   \nAMOUNT   \nliar   \namount   \nexpire   \nadjust   \ncage   \ncandy   \narch   \ngather   \ndrum   \nbullet   \nabsurd   \nmath   \nera   \nlive   \nbid   \nrhythm   \nalien   \ncrouch   \nrange   \nattend   \njourney   \nunaware\t",
+      "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    {
+      "phrase": "\ufeffabandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey unaware\n",
+      "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    {
+      "phrase": "ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＲＴ",
+      "seed": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "refused": [
+    {
+      "phrase": "",
+      "reason": "word-count"
+    },
+    {
+      "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "reason": "word-count"
+    },
+    {
+      "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon",
+      "reason": "word-count"
+    },
+    {
+      "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+      "reason": "word-count"
+    },
+    {
+      "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon unknownword",
+      "reason": "invalid"
+    },
+    {
+      "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon",
+      "reason": "invalid"
+    },
+    {
+      "phrase": "abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey zoo",
+      "reason": "invalid"
+    },
+    {
+      "phrase": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo\u0085vote",
+      "reason": "word-count"
+    },
+    {
+      "phrase": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo\u0085vote",
+      "reason": "invalid"
+    }
+  ]
+}

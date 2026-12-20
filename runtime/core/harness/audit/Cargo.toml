@@ -1,0 +1,14 @@
+[package]
+name = "harness-audit"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonfabric-core-identity = { path = "../../identity" }
+commonfabric-core-kernel = { path = "../../kernel", features = ["serde"] }
+harness-records = { path = "../records" }
+hex = "0.4"
+rustix = { version = "1", features = ["fs"] }
+serde = "1"
+serde_json = "1"

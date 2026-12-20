@@ -37,9 +37,9 @@ async function captureConsole(
 function singleCopyLock(): { npm: Record<string, unknown> } {
   return {
     npm: {
-      "ai@7.0.30_zod@3.25.76": {},
-      "@ai-sdk/provider-utils@5.0.10_zod@3.25.76": {},
-      "@arizeai/openinference-semantic-conventions@2.5.0": {},
+      "lit@3.3.3": {},
+      "@lit/context@1.1.6": {},
+      "@lit/reactive-element@2.1.2": {},
       // Two copies of a package that tolerates them; must not be reported.
       "gaxios@6.7.1": {},
       "gaxios@7.2.0": {},
@@ -48,7 +48,7 @@ function singleCopyLock(): { npm: Record<string, unknown> } {
 }
 
 test("packageNameOf splits the name from the version and peer suffix", () => {
-  assertEquals(packageNameOf("ai@7.0.30_zod@3.25.76"), "ai");
+  assertEquals(packageNameOf("lit@3.3.3"), "lit");
   assertEquals(
     packageNameOf("@ai-sdk/provider-utils@5.0.10_zod@3.25.76"),
     "@ai-sdk/provider-utils",
@@ -62,7 +62,7 @@ test("packageNameOf splits the name from the version and peer suffix", () => {
 
 test("copiesOf groups every entry under its package name", () => {
   const copies = copiesOf(singleCopyLock());
-  assertEquals(copies.get("ai"), ["ai@7.0.30_zod@3.25.76"]);
+  assertEquals(copies.get("lit"), ["lit@3.3.3"]);
   assertEquals(copies.get("gaxios"), ["gaxios@6.7.1", "gaxios@7.2.0"]);
 });
 
@@ -71,18 +71,14 @@ test("findProblems reports nothing when each package resolves once", () => {
 });
 
 test("findProblems reports a package resolved twice", () => {
-  // The shape of the bug this check exists for: rolling the arizeai packages
-  // alone leaves the AI SDK resolved twice, once for toolshed and once for
-  // @ai-sdk/otel.
-
   const lock = singleCopyLock();
-  lock.npm["ai@5.0.27_zod@3.25.76"] = {};
+  lock.npm["lit@2.8.0"] = {};
 
   const problems = findProblems(lock);
   assertEquals(problems.length, 1);
-  assertStringIncludes(problems[0], "ai: resolved 2 times, must be 1");
-  assertStringIncludes(problems[0], "ai@5.0.27_zod@3.25.76");
-  assertStringIncludes(problems[0], "ai@7.0.30_zod@3.25.76");
+  assertStringIncludes(problems[0], "lit: resolved 2 times, must be 1");
+  assertStringIncludes(problems[0], "lit@2.8.0");
+  assertStringIncludes(problems[0], "lit@3.3.3");
 });
 
 test("findProblems reports a package missing from the lockfile", () => {
@@ -110,7 +106,7 @@ test("main reports the duplicate and returns 1", async () => {
   const root = await Deno.makeTempDir({ prefix: "check-single-copy-deps-" });
   try {
     const lock = singleCopyLock();
-    lock.npm["ai@5.0.27_zod@3.25.76"] = {};
+    lock.npm["lit@2.8.0"] = {};
     await Deno.writeTextFile(join(root, "deno.lock"), JSON.stringify(lock));
 
     let code = -1;
@@ -120,9 +116,9 @@ test("main reports the duplicate and returns 1", async () => {
 
     assertEquals(code, 1);
     assertStringIncludes(err, "resolves more than one copy");
-    assertStringIncludes(err, "ai@5.0.27_zod@3.25.76");
-    assertStringIncludes(err, "ai@7.0.30_zod@3.25.76");
-    assertStringIncludes(err, "Roll the AI SDK");
+    assertStringIncludes(err, "lit@2.8.0");
+    assertStringIncludes(err, "lit@3.3.3");
+    assertStringIncludes(err, "Roll the Lit");
   } finally {
     await Deno.remove(root, { recursive: true });
   }

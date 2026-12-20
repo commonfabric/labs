@@ -1,0 +1,110 @@
+{
+  "title": "A run whose process ends after its cancel was accepted is cancelled when the harness starts again, and sends no further model request",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-3"
+    ],
+    "requirements": [
+      "AGENT-18",
+      "AGENT-47"
+    ],
+    "tests": [
+      "T-AGENT-15"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Too late."
+          }
+        },
+        "hold": true
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Second turn."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Wait."
+          }
+        ]
+      }
+    },
+    {
+      "await_request": {
+        "count": 1
+      }
+    },
+    {
+      "cancel": {}
+    },
+    {
+      "kill": {}
+    },
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Go on."
+          }
+        ]
+      }
+    },
+    {
+      "release": {
+        "step": 1
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "run": {
+        "number": 1,
+        "state": "cancelled"
+      }
+    },
+    {
+      "run": {
+        "number": 2,
+        "state": "completed",
+        "message": {
+          "equals": "Second turn."
+        }
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "lacks_text": [
+          "Too late."
+        ]
+      }
+    }
+  ]
+}

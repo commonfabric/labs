@@ -98,8 +98,7 @@ runs the separate gates listed under § Automated gates — `check-docs` among
 them, which is why a TypeScript block in a document can break on a change that
 never opened one.
 
-Patterns are the exception `deno task check` does not own: `deno task cfcheck`
-is the authoritative pattern type-check.
+Run `deno task check-row-patterns` for native pattern verification.
 
 ## When you think you are done
 

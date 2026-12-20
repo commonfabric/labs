@@ -167,6 +167,16 @@ export const waitFor = async (
   );
 };
 
+/** Runs in the page and reports whether the shell supplied a view barrier. */
+async function settleViewIfReady(): Promise<boolean> {
+  const page: typeof globalThis & {
+    commonfabric?: { viewSettled?: () => Promise<void> };
+  } = globalThis;
+  if (!page.commonfabric?.viewSettled) return false;
+  await page.commonfabric.viewSettled();
+  return true;
+}
+
 /**
  * Wait until the shell's rendered UI has caught up to runtime state and is
  * interactive. The reactive scheduler runs in a worker while the DOM lives on
@@ -178,22 +188,23 @@ export const waitFor = async (
  *
  * Returns true once settled, or false when the shell has not yet exposed
  * `commonfabric.viewSettled` (for example the runtime is still starting), so a
- * caller can keep polling with `waitFor`.
+ * caller can wait for a startup notification.
  *
  * Call this before issuing a click or keystroke after navigation or any state
  * change, so the stimulus lands on a bound handler instead of a freshly
  * rendered element whose handler is not wired up yet.
  */
 export const awaitViewSettled = async (page: Page): Promise<boolean> => {
-  return await page.evaluate(async () => {
-    const settled = (globalThis as {
-      commonfabric?: { viewSettled?: () => Promise<void> };
-    }).commonfabric?.viewSettled;
-    if (!settled) return false;
-    await settled();
-    return true;
-  });
+  return await page.evaluate(settleViewIfReady);
 };
+
+/** Waits for the row shell to finish rendering the current view. */
+export async function waitForRuntimeIdle(page: Page): Promise<void> {
+  await waitForCondition(page, settleViewIfReady);
+}
+
+/** Waits for the current row view to settle. */
+export const waitForRuntimeSynced = waitForRuntimeIdle;
 
 /**
  * Shadow-piercing DOM helpers handed to a {@link waitForCondition} predicate.

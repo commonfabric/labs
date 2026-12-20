@@ -8,7 +8,7 @@ reason: "Executed work order (W0-W4)."
 # Pattern-Id Retirement — Design & Work Orders
 
 Successor to the content-addressed action-identity migration
-([design](../../specs/content-addressed-action-identity.md),
+([design](content-addressed-action-identity.md),
 [plan](./content-addressed-action-identity-implementation-plan.md), Phases
 0–4 complete, PRs #3997/#4006/#4008/#4009/#4013/#4053/#4064/#4073/#4083/#4110).
 That series made `{ identity, symbol }` the only resolution model for

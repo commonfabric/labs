@@ -1,0 +1,7 @@
+{
+  "schema": { "name": "ExportSeal", "revision": 1 },
+  "session": "ses_7f3a",
+  "digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "signer": "example-signer",
+  "proof": "00"
+}

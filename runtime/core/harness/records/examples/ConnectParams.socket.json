@@ -1,0 +1,7 @@
+{
+  "secret": "example-connection-secret",
+  "keys": [
+    "open-4412",
+    "open-0000"
+  ]
+}

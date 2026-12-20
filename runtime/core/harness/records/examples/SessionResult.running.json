@@ -1,0 +1,55 @@
+{
+  "session": {
+    "session": "ses_7f3a",
+    "status": "open",
+    "opened": 1797238800000,
+    "profile": "assistant",
+    "ceiling": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          }
+        ]
+      ],
+      "integrity": []
+    },
+    "mode": "enforce-explicit",
+    "reduced_assurance": [
+      {
+        "reason": "unvouched-provider",
+        "provider": "bakery"
+      }
+    ],
+    "caller": {
+      "ticket": 4412,
+      "shop": "north"
+    },
+    "run": {
+      "turn": "turn_1",
+      "run": "run_1",
+      "status": {
+        "status": "running"
+      },
+      "parts": [
+        {
+          "role": "direct-command",
+          "text": "Order two sourdough loaves for Friday."
+        }
+      ],
+      "calls": [
+        {
+          "call": "run_1:resp_2:1",
+          "tool": "run_command",
+          "input": {
+            "text": "{\"command\":\"python3 report.py --month 2026-11 --format",
+            "bytes": 1048576,
+            "bound": 2048
+          },
+          "started": 1797238814100
+        }
+      ]
+    },
+    "next_position": 15
+  }
+}

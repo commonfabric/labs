@@ -1,0 +1,195 @@
+{
+  "title": "A child profile with a limit of two model requests fails at that limit with records of its own, and its parent's report names the child, its profile, and its state, and counts its usage once",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-43"
+    ],
+    "does": "Today's harness holds its child profiles itself, with limits of its own."
+  },
+  "checks": {
+    "clauses": [
+      "AH-DEL-5",
+      "AH-USAGE-2"
+    ],
+    "requirements": [
+      "AGENT-43",
+      "AGENT-44"
+    ],
+    "tests": [
+      "T-AGENT-11"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "helper"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "helper": {
+        "base": "base",
+        "merge": {
+          "loop_tools": [],
+          "limits": {
+            "model_requests": 2
+          }
+        }
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Do it.",
+                  "profile": "helper"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {}
+              }
+            ],
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 1
+            }
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {}
+              }
+            ],
+            "usage": {
+              "input_tokens": 20,
+              "output_tokens": 2
+            }
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "It failed.",
+            "usage": {
+              "input_tokens": 5,
+              "output_tokens": 3
+            }
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Ask the helper."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 4
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "child-completed",
+            "where": [
+              {
+                "pointer": "/body/child/state",
+                "equals": "failed"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "delegate"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "failed"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "child"
+              }
+            ]
+          },
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/children/0/profile",
+                "equals": "helper"
+              },
+              {
+                "pointer": "/body/report/children/0/state",
+                "equals": "failed"
+              },
+              {
+                "pointer": "/body/report/children/0/session"
+              },
+              {
+                "pointer": "/body/report/usage/direct/tokens/0/tokens/input",
+                "equals": 5
+              },
+              {
+                "pointer": "/body/report/usage/with_children/tokens/0/tokens/input",
+                "equals": 35
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "It failed."
+        }
+      }
+    }
+  ]
+}

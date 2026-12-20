@@ -8,7 +8,7 @@ reason: "Executed plan; content-addressed schemas Phase 0 (readers-first resolut
 # Content-Addressed Schemas — Phase 0: Resolution Infrastructure
 
 Executes Phase 0 of
-[the content-addressed schemas spec](../../specs/content-addressed-schemas.md):
+[the content-addressed schemas spec](../specs/content-addressed-schemas.md):
 readers learn to handle schema references that nothing yet writes. Everything
 here is inert until Phase 1 turns on the writers, so no experimental flag is
 needed; the flag (`contentAddressedSchemas`) arrives with Phase 1.

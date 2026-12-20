@@ -1,0 +1,1099 @@
+//! Evaluates mounted windows against the sequencer's published image.
+
+use super::*;
+use commonfabric_core_exec::{
+    Datum, Refusal, cfc,
+    demand::{Cached, Consumer, Key},
+    eval::{
+        EvalCounters, QueryOutput, indexed,
+        invalidation::{Interest, Positions},
+    },
+};
+use commonfabric_core_kernel::{Clearance, LabelDictionary};
+
+/// A required input is unavailable or the viewer lost clearance for the projection.
+#[derive(Debug)]
+pub(super) struct UnavailableProjection;
+impl std::fmt::Display for UnavailableProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Projection unavailable")
+    }
+}
+impl std::error::Error for UnavailableProjection {}
+
+/// Replaces refused text with an absent value or a blank required string.
+/// Packing checks the original rows first. The replacement goes through the
+/// same projection and release checks as every other field (CLIENT-62).
+fn redact_properties(
+    evaluator: &Evaluator,
+    display: &Clearance,
+    view: ViewId,
+    properties: &BTreeMap<FieldId, SinkClass>,
+    output: &QueryOutput,
+    packed: &mut views::Output,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let plan = evaluator.plan();
+    let TypeDef::Row { fields } = &plan.types[plan.views[&view].row_type.0 as usize] else {
+        return Err(Refusal::InvalidInput);
+    };
+    for (source, row) in output.rows.iter().zip(&mut packed.rows) {
+        for (field, sink) in properties {
+            let Some(value) = source.fields()?.get(&field.0) else {
+                continue;
+            };
+            if !cfc::sink_allowed(sink, true, value, evaluator.world, display, labels)? {
+                let ty = &fields[field];
+                let blank = if ty.optional
+                    || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
+                {
+                    Value::Undefined
+                } else {
+                    Value::Text("".into())
+                };
+                let replacement = Datum::new(blank, labels.public());
+                row.fields
+                    .insert(field.0, views::Field::pack(plan, ty, &replacement, labels)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct Read<'a> {
+    pub roots: &'a roots::Roots,
+    pub sites: &'a text::Sites,
+    pub assets: &'a PlanAssets,
+    pub host: &'a BrowserBindings,
+    pub root: &'a image::Root,
+    pub actor: ActingSession,
+    pub session: &'a BrowserSession,
+    pub labels: &'a LabelStore,
+    pub policy: &'a BrowserPolicy,
+    pub identity: &'a SpaceIdentity,
+    pub revisions: &'a BTreeMap<RelationKey, u64>,
+    pub store: &'a Store,
+}
+
+impl Read<'_> {
+    pub(super) fn release_links(
+        &self,
+        plan: &ExecutablePlan,
+        audience: views::LinkAudience,
+        image: &mut views::Image,
+        links: &mut links::LinkWindow,
+        targets: &mut BTreeSet<Target>,
+    ) {
+        if let Some(resolver) = self.host.directory_links.get(&self.actor.id) {
+            links.release_checked(
+                plan,
+                self.actor,
+                audience,
+                Some((
+                    |handle| resolver.inside(self.store, handle),
+                    |url: &str| resolver.outside(url),
+                )),
+                image,
+                targets,
+            );
+            if resolver.busy() {
+                *links = Default::default();
+            }
+        } else {
+            links.release(
+                plan,
+                self.actor,
+                audience,
+                self.host.links.as_deref(),
+                image,
+                targets,
+            );
+        }
+    }
+
+    fn check_existence(&self) -> HostResult<()> {
+        if !crate::describe::visible(
+            self.store,
+            self.actor.principal,
+            self.labels,
+            Id::from_bytes(self.policy.instance),
+        ) {
+            return Err("Instance unavailable".into());
+        }
+        Ok(())
+    }
+
+    fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
+        let pos = self.root.positions();
+        let revision = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
+        let inputs = demand::dependencies(plan, plan.views[&view].inputs.iter().cloned())
+            .iter()
+            .map(|input| {
+                let version = match input {
+                    ViewInput::Relation { relation }
+                    | ViewInput::BindingRelation { relation, .. } => revision(*relation),
+                    ViewInput::Binding { input } | ViewInput::MirrorPosition { input }
+                        if plan.inputs[input].wish.is_some()
+                            && !self.policy.inputs.contains_key(input) =>
+                    {
+                        demand.bindings.position(*input)
+                    }
+                    ViewInput::PolicyPosition => self.policy.position.policy,
+                    ViewInput::GrantPosition => self.policy.position.grants,
+                    ViewInput::Binding { input } => {
+                        self.policy.inputs.get(input).map_or(pos.batch, |field| {
+                            demand
+                                .controls
+                                .get(field)
+                                .map_or_else(|| revision(field.relation), |v| v.0)
+                        })
+                    }
+                    ViewInput::ThroughField { field, target } => {
+                        revision(field.relation).max(revision(*target))
+                    }
+                    ViewInput::Override { field } => revision(field.relation),
+                    ViewInput::NextExpiry { .. } | ViewInput::Viewer | ViewInput::View { .. } => 0,
+                    _ => pos.batch,
+                };
+                (input.clone(), version)
+            })
+            .collect();
+        let mut result = Positions {
+            generation: pos.generation,
+            batch: pos.batch,
+            inputs,
+        };
+        result.tick(self.policy.time);
+        result
+    }
+
+    pub fn project(
+        &self,
+        verified: &commonfabric_core_exec::VerifiedPlan,
+        demand: &mut Demand,
+        worlds: &mut Worlds,
+    ) -> HostResult<world::Output> {
+        let actual = self.project_at(verified, demand, worlds, false);
+        if cursor::check_loads() {
+            // Compare complete checked windows, including child mounts, with
+            // a fresh dictionary and no retained rows or query indexes.
+            let mut cold = Demand::new(
+                self.assets,
+                verified.executable(),
+                demand.subscription.clone(),
+                self.policy,
+                self.host.installations[&self.policy.instance]
+                    .selection
+                    .directory
+                    .is_some(),
+            )?;
+            cold.controls.clone_from(&demand.controls);
+            let expected = self.project_at(verified, &mut cold, &mut Worlds::default(), false);
+            assert!(
+                actual.as_ref().map_err(ToString::to_string)
+                    == expected.as_ref().map_err(ToString::to_string),
+                "Incremental projection disagrees with fresh hydration"
+            );
+        }
+        actual
+    }
+
+    fn project_at(
+        &self,
+        verified: &commonfabric_core_exec::VerifiedPlan,
+        demand: &mut Demand,
+        worlds: &mut Worlds,
+        historical: bool,
+    ) -> HostResult<world::Output> {
+        self.check_existence()?;
+        if demand.remote.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut projection = worlds.project(
+            verified,
+            self.host.viewer(
+                self.actor,
+                self.policy.instance,
+                columns::Source::Store(self.store),
+            ),
+            self.policy,
+            self.labels,
+            self.root,
+            None,
+        )?;
+        demand.targets_read.clear();
+        if self.host.has_instances(self.policy.instance) {
+            demand.cache.park();
+            self.host.compose_inputs(
+                &mut projection,
+                self.actor,
+                self.session,
+                self.policy,
+                self.labels,
+                columns::Source::Store(self.store),
+                &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+                Some(demand),
+                0,
+            )?;
+        }
+        let (projection, worlds) = projection.split();
+        self.evaluate_at(verified, demand, projection, worlds, historical)
+    }
+
+    pub(super) fn evaluate(
+        &self,
+        verified: &commonfabric_core_exec::VerifiedPlan,
+        demand: &mut Demand,
+        projection: &mut world::Projection,
+        worlds: &mut Worlds,
+    ) -> HostResult<world::Output> {
+        self.check_existence()?;
+        demand.targets_read.clear();
+        self.evaluate_at(verified, demand, projection, worlds, false)
+    }
+
+    fn evaluate_at(
+        &self,
+        verified: &commonfabric_core_exec::VerifiedPlan,
+        demand: &mut Demand,
+        projection: &mut world::Projection,
+        worlds: &mut Worlds,
+        historical: bool,
+    ) -> HostResult<world::Output> {
+        if demand.position != self.policy.position {
+            demand.cache.park();
+            demand.links = Default::default();
+            demand.position = self.policy.position;
+        }
+        let plan = verified.executable();
+        if !plan.interface.field_scopes.is_empty() {
+            // Session column edits leave the durable relation revision unchanged.
+            demand.cache.park();
+        }
+        let has_text = collaborative::enabled(plan);
+        if has_text {
+            // A changed position invalidates views of its holder even when
+            // only the text row changed in the ordinary image.
+            demand.cache.park();
+            self.store
+                .read_accounted(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
+        }
+        self.roots
+            .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
+        self.host
+            .bind_local_roles(plan, self.policy, self.session, projection, |id| {
+                crate::describe::visible(self.store, self.actor.principal, self.labels, id)
+            })?;
+        projection.classes.insert(0, projection.dictionary.public());
+        let mut saved = BTreeMap::new();
+        let dictionary = &mut projection.dictionary;
+        let world = &mut projection.world;
+        let homes = self.roots.attach(self.actor, plan, world);
+        homes.track(self.roots, self.actor, plan, self.policy, demand, false);
+        if !plan.interface.text_contracts.is_empty() {
+            demand.cache.park();
+        }
+        let result = (|| -> HostResult<world::Output> {
+            for (field, (_, packed)) in &demand.controls {
+                let key = client::session_key(
+                    self.policy.instance,
+                    field.relation,
+                    self.policy.partition,
+                );
+                let ty = &plan.relations[&field.relation].fields[&field.field].ty;
+                let value = packed.restore(plan, ty, dictionary).map_err(|e| {
+                    Failure::new("restore_control", e).at("editor", demand.subscription.view)
+                })?;
+                let row = world
+                    .rows
+                    .get_mut(&key)
+                    .ok_or("Missing session singleton")?;
+                saved.entry(key).or_insert_with(|| row.clone());
+                row.fields.insert(field.field, value);
+            }
+            let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
+            homes.bind_selected(
+                verified,
+                world,
+                &session,
+                self.identity,
+                dictionary,
+                Some(&demand.wishes),
+            )?;
+            let before_handles = demand.targets_read.len();
+            let externals = provider::resolve_external_handles(
+                verified,
+                world,
+                &session,
+                self.identity,
+                dictionary,
+                &self.roots.homes,
+                self.host
+                    .directory_links
+                    .get(&self.actor.id)
+                    .map(Arc::as_ref),
+                &|id| Ok(self.store.read(|s| s.external_instance(id))?),
+                Some(&mut demand.targets_read),
+            )?;
+            if !externals.is_empty() || demand.targets_read.len() > before_handles {
+                demand.cache.park();
+            }
+            let bindings = BTreeMap::new();
+            let authority = BTreeMap::new();
+            let request = &demand.subscription.clone();
+            let params = request
+                .params
+                .iter()
+                .map(|p| commonfabric_core_exec::eval::constant_datum(p, &dictionary.public()))
+                .collect::<Vec<_>>();
+            let mut result = demand.empty_views();
+            let mut applied = BTreeMap::new();
+            let mut view_id = request.view;
+            let mut step = "provider";
+            let restrict_index = !plan.interface.field_scopes.is_empty()
+                || self.host.installations[&self.policy.instance]
+                    .selection
+                    .scoped();
+            let mut counters = EvalCounters::default();
+            let walk = self.store.read_accounted(|snapshot| {
+                // SQLite indexes describe the head. Rewound projections read
+                // their materialized relations in the private image.
+                let lineage = plan.header.lineage;
+                let ready = self
+                    .sites
+                    .get(&lineage)
+                    .filter(|_| !historical && !restrict_index)
+                    .map(|sites| text::ready_sites(snapshot, lineage, request.plan, sites))
+                    .transpose()?;
+                let postings = ready.as_deref().map(|sites| {
+                    commonfabric_core_exec::eval::postings::Postings {
+                        expired: &projection.expired,
+                        snapshot,
+                        sites,
+                        classes: &projection.classes,
+                    }
+                });
+                let mut evaluator = Evaluator::new(
+                    verified,
+                    world,
+                    &session,
+                    self.identity,
+                    &bindings,
+                    &authority,
+                );
+                // The executor invokes this only for a schema-authorized skip.
+                // Keep audit counts off the reader's wire (LABEL-40).
+                let skipped = std::cell::Cell::new(0usize);
+                let audit = |_: &commonfabric_core_exec::RowKey| {
+                    skipped.set(skipped.get() + 1);
+                    Ok(())
+                };
+                evaluator.audit = Some(&audit);
+                let provider = match provider::Provider::load(
+                    self, &evaluator, demand, snapshot, dictionary,
+                ) {
+                    Ok(provider) => provider,
+                    Err(_) => return Ok(Err(Refusal::Refused)),
+                };
+                let mut scoped;
+                if !provider.deferred.is_empty() {
+                    scoped = evaluator.world.clone();
+                    scoped.deferred.extend_from_slice(&provider.deferred);
+                    evaluator.world = &scoped;
+                }
+                evaluator.query_bindings = Some(&provider);
+                evaluator.postings = postings.as_ref();
+                let walk = views::walk(plan, request, |id, window| {
+                    view_id = id;
+                    step = "window";
+                    let slot = window
+                        .map(|w| views::window_id(plan, w))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let view = &plan.views[&id];
+                    let q = &plan.queries[&view.query];
+                    let mut evaluate = || {
+                        let source = q.nodes.first().and_then(|n| match n.operator {
+                            Operator::Scan { relation }
+                                if !historical && !has_text && !restrict_index
+                                    // Indexed reads bypass display-only masking.
+                                    && !demand.display_views.contains(&id) =>
+                            {
+                                Some(indexed::Source::Sqlite(snapshot, key(plan, relation)))
+                            }
+                            _ => None,
+                        });
+                        let access = source.map(|s| indexed::Access {
+                            source: s,
+                            classes: &projection.classes,
+                        });
+                        step = "read_view";
+                        let (output, mut packed) = super::window::project_view(
+                            &evaluator,
+                            request,
+                            &display,
+                            id,
+                            window,
+                            &params,
+                            dictionary,
+                            &mut counters,
+                            access,
+                            demand.projected_only,
+                            demand.project_children,
+                            Refusal::Refused,
+                        )?;
+                        if let Some(properties) = demand.text_properties.get(&id) {
+                            step = "component_property";
+                            redact_properties(
+                                &evaluator,
+                                &display,
+                                id,
+                                properties,
+                                &output,
+                                &mut packed,
+                                dictionary,
+                            )?;
+                        }
+                        if !demand.member_interfaces.is_empty() {
+                            provider.resolve_handles(id, &mut packed);
+                        }
+                        Ok(packed)
+                    };
+                    let rows = if demand.remote.contains(&id) {
+                        let mut current = self.positions(plan, demand, id);
+                        for input in current.inputs.keys().cloned().collect::<Vec<_>>() {
+                            if let ViewInput::NextExpiry { relation } = input {
+                                current
+                                    .schedule_expiry(
+                                        snapshot,
+                                        key(plan, relation),
+                                        self.policy.time as i64,
+                                    )
+                                    .map_err(|_| Refusal::Missing)?;
+                            }
+                        }
+                        // Parameters are fixed for this subscription. A root
+                        // window change explicitly parks its private cache.
+                        let key = Key {
+                            plan: request.plan,
+                            view: id,
+                            parameters: vec![],
+                            class: self.actor.principal.0.to_vec(),
+                            window: slot.to_le_bytes().to_vec(),
+                        };
+                        let consumer = Consumer::Subscription {
+                            session: self.actor.id.0,
+                            id: u64::from(request.id),
+                        };
+                        demand
+                            .cache
+                            .acquire(key, consumer, self.policy.time, 0, &current, |_| Cached {
+                                value: evaluate(),
+                                positions: current.clone(),
+                                interests: view
+                                    .inputs
+                                    .iter()
+                                    .cloned()
+                                    .map(Interest::Input)
+                                    .collect(),
+                                ranges: vec![],
+                                bytes: 0,
+                            })
+                            .clone()?
+                    } else {
+                        evaluate()?
+                    };
+                    step = "restore";
+                    let mut window = BTreeMap::from([((id, slot), rows)]);
+                    let mut restored = views::restore(plan, &window, dictionary)?;
+                    if demand.remote.contains(&id) {
+                        result.insert((id, slot), window.pop_first().expect("single window").1);
+                    }
+                    Ok(restored
+                        .remove(&(view.query, slot))
+                        .ok_or(Refusal::Missing)?
+                        .rows)
+                });
+                if skipped.get() != 0 && !historical {
+                    eprintln!(
+                        "Row-set read skipped {} withheld contributors",
+                        skipped.get()
+                    );
+                }
+                if walk.is_ok() {
+                    let Ok(bindings) = provider.dependencies(&result) else {
+                        return Ok(Err(Refusal::Refused));
+                    };
+                    applied = bindings;
+                }
+                Ok(walk)
+            })?;
+            if matches!(walk, Err(Refusal::Refused))
+                && demand.projected_only
+                && counters.clearance_denied
+            {
+                return Err(Box::new(UnavailableProjection));
+            }
+            if matches!(walk, Err(Refusal::InvalidInput | Refusal::Missing))
+                && self.host.has_instances(self.policy.instance)
+                && world
+                    .member_unavailable
+                    .values()
+                    .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
+            {
+                return Err(Box::new(UnavailableProjection));
+            }
+            if matches!(walk, Err(Refusal::Refused))
+                && demand.projected_only
+                && counters
+                    .refused_wish
+                    .is_some_and(|id| demand.wishes.contains(&id))
+            {
+                return Err(Box::new(roots::WishRefused));
+            }
+            walk.map_err(|e| Failure::new(step, e).at("projection", view_id))?;
+            let evaluator = Evaluator::new(
+                verified,
+                world,
+                &session,
+                self.identity,
+                &bindings,
+                &authority,
+            );
+            let audience = views::LinkAudience::new(self.store.members());
+            let mounts = if demand.project_children {
+                // A mounted reader shares one authorized snapshot per projection.
+                // The parent browser policy receives only its own inputs.
+                let roster = std::cell::OnceCell::new();
+                let with_members = |labels: &LabelDictionary| {
+                    roster
+                        .get_or_init(|| {
+                            let auth = self.roots.sessions.get(&self.actor.id)?;
+                            if !auth.cap().can_read() || auth.live(crate::lifecycle::now()).is_err()
+                            {
+                                return None;
+                            }
+                            let mut mounted = self.policy.clone();
+                            mounted.space_members =
+                                self.roots.roles.participants(self.actor.principal)?;
+                            Some(mounted.session(self.session, 0, labels).ok()?.0)
+                        })
+                        .as_ref()
+                };
+                let owners = views::checked_owners(
+                    &evaluator,
+                    request,
+                    display.clone(),
+                    &result,
+                    dictionary,
+                )
+                .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
+                let previous = demand.leaves.begin(
+                    session.clearance(),
+                    &display,
+                    self.host.publication.role_revision,
+                );
+                let mut children = mounts::Windows {
+                    owners: Some(owners),
+                    previous,
+                    read: self,
+                    demand,
+                    worlds,
+                    applied: &mut applied,
+                    mounts: vec![],
+                };
+                mounts::collect(
+                    &mut children,
+                    &evaluator,
+                    request,
+                    &display,
+                    &result,
+                    dictionary,
+                    0,
+                    0,
+                    audience,
+                    &with_members,
+                )
+                .ok_or("Child projection unavailable")?;
+                Some(children.mounts)
+            } else {
+                views::check(evaluator, request, display, &result, dictionary)
+                    .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
+                None
+            };
+            self.release_links(
+                plan,
+                audience,
+                &mut result,
+                &mut demand.links,
+                &mut demand.targets_read,
+            );
+            // The browser overlays its local drafts on direct editor copies.
+            // Release reconstructs session singletons at their declared defaults.
+            // After checking the live sinks, send that baseline for private
+            // copies only. Keep presence, labels and computed fields intact.
+            for ((id, _), output) in &mut result {
+                // A shared editor receives the versioned stream separately.
+                if let Some(editors) = plan.interface.text_editors.get(id) {
+                    let template = &plan.templates[&plan.views[id]
+                        .template
+                        .ok_or("Missing text editor template")?];
+                    for hole in editors.keys() {
+                        let column = template.holes[hole].field;
+                        for row in &mut output.rows {
+                            if let Some(copy) = row.fields.get_mut(&column.0)
+                                && copy.value.is_some()
+                            {
+                                copy.value = Some(Stored::text(&Text::from("")));
+                            }
+                        }
+                    }
+                }
+                let Some(editors) = demand.session_editors.get(id) else {
+                    continue;
+                };
+                for (column, field) in editors {
+                    let Some((_, control)) = demand.controls.get(field) else {
+                        continue;
+                    };
+                    let key = client::session_key(
+                        self.policy.instance,
+                        field.relation,
+                        self.policy.partition,
+                    );
+                    let Some(default) = saved[&key].fields.get(&field.field) else {
+                        continue;
+                    };
+                    restore_editor(output, *column, control, default);
+                }
+            }
+            Ok((result, applied, mounts))
+        })();
+        world.rows.extend(saved);
+        result
+    }
+}
+
+/// Asks the evaluator whether this query can run directly on the snapshot.
+/// Unsupported queries require their verified source relations in memory.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn indexed(
+    verified: &commonfabric_core_exec::VerifiedPlan,
+    query: QueryId,
+    relation: RelationId,
+    store: &Store,
+    labels: &LabelStore,
+    policy: &BrowserPolicy,
+    session: &BrowserSession,
+    identity: &SpaceIdentity,
+    root: &image::Root,
+    actor: ActingSession,
+) -> HostResult<bool> {
+    let plan = verified.executable();
+    if collaborative::enabled(plan) {
+        return Ok(false);
+    }
+    let mut worlds = Worlds::default();
+    let projection = &mut *worlds.project(verified, actor.principal, policy, labels, root, None)?;
+    projection.classes.insert(0, projection.dictionary.public());
+    let (reader, _) = checked(policy.session(session, 0, &projection.dictionary))?;
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let evaluator = Evaluator::new(
+        verified,
+        &projection.world,
+        &reader,
+        identity,
+        &bindings,
+        &authority,
+    );
+    Ok(store.read(|snapshot| {
+        Ok(matches!(
+            evaluator.indexed_query(
+                query,
+                indexed::Access {
+                    source: indexed::Source::Sqlite(snapshot, key(plan, relation)),
+                    classes: &projection.classes
+                },
+                &mut projection.dictionary,
+                16_777_216,
+                &mut EvalCounters::default()
+            ),
+            Ok(Some(_))
+        ))
+    })?)
+}
+
+/// Rebuilds the demanded relations at a confirmed pair of partition positions.
+/// A position can span several batches, including writes by other principals.
+fn retained_image(
+    read: &CoreRead,
+    requested: crate::protocol::Positions,
+    part: u32,
+    plan: &ExecutablePlan,
+    demand: &Demand,
+) -> HostResult<MemoryImage> {
+    use commonfabric_core_store::{log, sequencer::change_floor};
+
+    let store = read.store();
+    let mut relations = demand.relations.clone();
+    if demand.project_children {
+        relations.extend(&demand.captures);
+    }
+    for view in &demand.mounted {
+        relations.extend(demand::collections(
+            plan,
+            plan.views[view].inputs.iter().cloned(),
+        ));
+    }
+    demand::include_targets(plan, &mut relations);
+    let keys = relations
+        .into_iter()
+        .map(|r| key(plan, r))
+        .collect::<Vec<_>>();
+    let (base, state) = store.read(|snapshot| {
+        let head = snapshot.image_positions()?;
+        let invalid = binding::Error::Format("Unavailable subscription position");
+        let Some(user) = requested.user else {
+            return Err(invalid);
+        };
+        if requested.space < change_floor(snapshot, 0)? || user < change_floor(snapshot, part)? {
+            return Err(invalid);
+        }
+        let floor = log::history_floor(snapshot)?;
+        let mut batch = head.batch;
+        while batch >= floor && batch > 0 {
+            let Some(record) = log::read_batch(snapshot, head.generation, batch)? else {
+                return Err(invalid);
+            };
+            let header = record.header;
+            let position = header.partition_positions.get(&part).copied().unwrap_or(0);
+            if header.generation != head.generation
+                || header.space_position < requested.space
+                || position < user
+            {
+                return Err(invalid);
+            }
+            if (header.space_position, position) == (requested.space, user) {
+                break;
+            }
+            batch -= 1;
+        }
+        if batch < floor || (batch == 0 && (requested.space != 0 || user != 0)) {
+            return Err(invalid);
+        }
+        let base = image::Positions {
+            generation: head.generation,
+            batch,
+            space_position: requested.space,
+            partitions: [(part, user)].into_iter().collect(),
+        };
+        Ok((
+            base,
+            log::rebuild_at_batch(snapshot, head.generation, batch, &keys)?,
+        ))
+    })?;
+    let mut image = MemoryImage::new(base.clone());
+    for (key, rows) in state {
+        let mut columns = checked(client::storage_columns(plan, key.relation))?;
+        columns.indexes = store.image_indexes(key)?;
+        let loaded = image.accounting().build_relation(
+            key,
+            &columns,
+            rows.into_values().map(image::Row::from),
+        )?;
+        image.install_relation(loaded, &base, &[])?;
+    }
+    Ok(image)
+}
+
+impl ExecSpaceCore {
+    /// Computes a catch-up frame against the newly admitted, checked window.
+    /// The historical read has private demand and cannot advance the live peer.
+    pub fn resume(
+        &self,
+        read: CoreRead,
+        actor: ActingSession,
+        sub: u32,
+        requested: crate::protocol::Positions,
+    ) -> HostResult<crate::protocol::FrameMessage> {
+        self.resume_window(read, actor, sub, requested, false)
+    }
+
+    pub(crate) fn resume_window(
+        &self,
+        read: CoreRead,
+        actor: ActingSession,
+        sub: u32,
+        requested: crate::protocol::Positions,
+        same_session: bool,
+    ) -> HostResult<crate::protocol::FrameMessage> {
+        let host = &self.bindings;
+        let peer = host
+            .peers
+            .get(&actor.id)
+            .filter(|peer| peer.actor == actor && host.roots.can_read(actor))
+            .ok_or("Unknown session")?;
+        let current = peer.demand.get(&sub).ok_or("Unknown subscription")?;
+        let subscription = current.subscription.clone();
+        let verified = host.assets.entries[&subscription.plan].installed.verified();
+        let plan = verified.executable();
+        let mut policy = host.policy(
+            subscription.instance.as_slice().try_into()?,
+            plan,
+            read.labels,
+            actor,
+            policy_time(read.sequencer)?,
+        )?;
+        let mut demand = Demand::new(
+            &host.assets,
+            plan,
+            subscription.clone(),
+            &policy,
+            host.installations[&policy.instance]
+                .selection
+                .directory
+                .is_some(),
+        )?;
+        // These inputs have no historical representation in the row log.
+        if collaborative::enabled(plan)
+            || host.has_instances(policy.instance)
+            || plan.reads_membership()
+            || demand.project_children
+            || !host.installations[&policy.instance].members.is_empty()
+            || plan.inputs.values().any(|i| i.wish.is_some())
+            || !plan.interface.field_scopes.is_empty()
+            || !current.controls.is_empty()
+        {
+            return Err("Subscription requires a fresh baseline".into());
+        }
+        let old = retained_image(&read, requested, policy.partition, plan, &demand)?;
+        let (views, applied, mounts) = Read {
+            roots: &host.roots,
+            sites: &host.sites,
+            assets: &host.assets,
+            host,
+            root: old.sequenced(),
+            actor,
+            session: &peer.session,
+            labels: read.labels,
+            policy: &policy,
+            identity: host.identity.as_ref().ok_or("Missing identity")?,
+            revisions: &host.revisions,
+            store: read.store(),
+        }
+        .project_at(&verified, &mut demand, &mut Worlds::default(), true)?;
+        policy.mounts = mounts;
+        let inputs = policy.inputs.clone();
+        let mut rows = world::rows(
+            old.sequenced(),
+            plan,
+            host.reader(actor.principal, policy.instance),
+            demand.relations.iter().copied(),
+        )?;
+        rows.extend(demand.prediction_rows(
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &peer.session,
+            },
+            old.sequenced(),
+            host.reader(actor.principal, policy.instance),
+            read.labels,
+            &views,
+        )?);
+        host.bind_slots(&mut policy, &demand, &applied, &rows)?;
+        let support = demand.support(
+            old.sequenced(),
+            plan,
+            host.reader(actor.principal, policy.instance),
+            &rows,
+        )?;
+        let mut classes = table(read.labels, &policy, &rows)?;
+        classes.extend(table(read.labels, &policy, &support)?);
+        // Positions carry no record of the old reads-for delegation. Only
+        // another user's identity can change exposure under redact_for_viewer.
+        let depends_on_reader = |atom: &Atom| matches!(atom, Atom::User(id) | Atom::DisplayableToUser(id) if id != &peer.session.principal);
+        let resume_classes = |classes: BTreeMap<u32, Label>| -> HostResult<Vec<_>> {
+            if !same_session
+                && classes.values().any(|label| {
+                    label
+                        .confidentiality
+                        .iter()
+                        .flatten()
+                        .any(depends_on_reader)
+                        || label.integrity.iter().any(|atom| {
+                            matches!(
+                                atom,
+                                IntegrityAtom::PolicyCertified {
+                                    enforcer: Some(enforcer),
+                                    ..
+                                } if depends_on_reader(enforcer)
+                            )
+                        })
+                })
+            {
+                return Err("Label exposure requires a fresh baseline".into());
+            }
+            Ok(classes.into_iter().collect())
+        };
+        let classes = resume_classes(classes)?;
+        let reader = take_reader(&mut policy);
+        let baseline = client::First {
+            policy: policy.clone(),
+            session: peer.session.clone(),
+            subscription,
+            request_id: 1,
+            sequence: 1,
+            space_position: requested.space,
+            user_position: requested.user,
+            rows,
+            plans: vec![],
+        };
+        let release = Release {
+            plan: &verified,
+            session: &peer.session,
+            policy: &policy,
+        };
+        let first = checked(with_release_reader(reader.clone(), || {
+            release.first_views(&baseline, &support, &classes, false, views)
+        }))?;
+        let mut prior = Recipient::new(peer.session.clone());
+        checked(prior.admit(&first))?;
+        let next_views = peer.recipient.views(sub).ok_or("Missing current window")?;
+        let changes = views::diff(first.views(), next_views);
+        let mut projections = views::Frames::new();
+        if !changes.is_empty() {
+            projections.insert(sub, changes);
+        }
+        policy.inputs = inputs;
+        let root = host.root.as_ref().ok_or("Missing current image")?;
+        let mut rows = world::rows(
+            root,
+            plan,
+            host.reader(actor.principal, policy.instance),
+            current.relations.iter().copied(),
+        )?;
+        rows.extend(current.prediction_rows(
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &peer.session,
+            },
+            root,
+            host.reader(actor.principal, policy.instance),
+            read.labels,
+            next_views,
+        )?);
+        let mut remaining = baseline
+            .rows
+            .iter()
+            .chain(&support)
+            .map(|row| (row.row.id, row))
+            .collect::<BTreeMap<_, _>>();
+        let mut edits = Vec::new();
+        for (row, supporting) in rows
+            .iter()
+            .map(|r| (r, false))
+            .chain(peer.recipient.support(sub).map(|r| (r, true)))
+        {
+            if remaining
+                .remove(&row.row.id)
+                .is_none_or(|old| old.row != row.row)
+            {
+                let value = Box::new(row.clone());
+                edits.push(if supporting {
+                    client::RowEdit::PutSupport(value)
+                } else {
+                    client::RowEdit::Put(value)
+                });
+            }
+        }
+        for row in remaining.into_values() {
+            edits.push(client::RowEdit::Remove {
+                relation: row.relation,
+                id: row.row.id,
+            });
+        }
+        policy.mounts = peer
+            .recipient
+            .policy(sub)
+            .ok_or("Missing current policy")?
+            .mounts
+            .clone();
+        host.bind_slots(&mut policy, current, &current.applied, &rows)?;
+        let release = Release {
+            plan: &verified,
+            session: &peer.session,
+            policy: &policy,
+        };
+        let head = read.sequencer.durable();
+        let frame = client::Frame {
+            sequence: 1,
+            deltas: vec![client::ConfirmedDelta {
+                subscription: sub,
+                request_id: None,
+                window: None,
+                policy: Some(policy.clone()),
+                space_position: head.space_position,
+                user_position: Some(
+                    *head
+                        .partition_positions
+                        .get(&policy.partition)
+                        .unwrap_or(&0),
+                ),
+                edits,
+            }],
+            plans: vec![],
+            settlements: vec![],
+        };
+        let mut classes = table(read.labels, &policy, &rows)?;
+        for row in peer.recipient.support(sub) {
+            classes.extend(table(read.labels, &policy, std::slice::from_ref(row))?);
+        }
+        let classes = resume_classes(classes)?;
+        let delivery = checked(with_release_reader(reader.clone(), || {
+            CheckedFrame::check_views(
+                &frame,
+                &classes,
+                &prior,
+                &[(sub, release)].into(),
+                projections,
+            )
+        }))?;
+        let bytes = commonfabric_core_abi::encode_frame_for(
+            &delivery,
+            &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader)?,
+        )
+        .ok_or("Invalid resume frame")?;
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {
+            return Err("Expected resume frame".into());
+        };
+        Ok(frame)
+    }
+}
+
+/// Restore the private baseline only for a direct copy of the checked draft.
+/// The client overlays its current text after release.
+pub(crate) fn restore_editor(
+    output: &mut views::Output,
+    column: FieldId,
+    control: &views::Field,
+    default: &Datum,
+) {
+    let Value::Text(text) = &*default.value else {
+        return;
+    };
+    for row in &mut output.rows {
+        if let Some(copy) = row.fields.get_mut(&column.0)
+            && copy.value.is_some()
+            && copy.value == control.value
+            && copy
+                .labels
+                .iter()
+                .any(|label| !label.confidentiality.is_empty())
+        {
+            copy.value = Some(Stored::text(text));
+        }
+    }
+}

@@ -13,7 +13,7 @@ reason: "Design record; the shipped harness diverged from it."
 > **What shipped:** The `.pattern.test.json` / `.pattern.test.ts` fixture format
 > proposed below was not adopted. Pattern tests are authored as `.test.tsx`
 > patterns and run with `cf test`. For the system as built, see
-> [PATTERN_TESTING_SPEC.md](../../../specs/PATTERN_TESTING_SPEC.md) and the script-based
+> [PATTERN_TESTING_SPEC.md](../PATTERN_TESTING_SPEC.md) and the script-based
 > suites under `packages/runner/integration/`. This document is kept for the
 > design rationale behind that harness.
 >

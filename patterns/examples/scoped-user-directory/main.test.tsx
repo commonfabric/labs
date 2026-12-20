@@ -1,84 +1,65 @@
-/**
- * Test: Scoped User Directory
- *
- * Verifies the PerUser-pointer-into-PerSpace-array idiom:
- * - users: PerSpace<Directory> — shared directory readable by all
- * - me: PerUser<UserPointer> — per-user pointer to own entry
- *
- * Key findings:
- * - Raw `.get()` traversal through the directory works correctly
- * - Reactive traversal through `subject.directory.users[0]?.displayName`
- *   returns undefined (PerSpace array element reactive traversal bug)
- * - The link mechanism itself works: writing through `me.user.displayName`
- *   (via rename handler) propagates back to directory[0] as seen via .get()
- *
- * Run: deno task cf test patterns/examples/scoped-user-directory/main.test.tsx
- */
-import { action, assert, pattern, TESTS, Writable } from "commonfabric";
-import ScopedUserDirectory, {
-  type Directory,
-  type UserPointer,
-} from "./main.tsx";
+/** Checks shared rows through the viewer's pointer and the directory. */
 
-export default pattern(() => {
-  const directory = Writable.of<Directory>({ users: [] });
-  const me = Writable.of<UserPointer>({});
+import { test } from "@commonfabric/pattern-language/test";
 
-  const subject = ScopedUserDirectory({ directory, me });
+import ScopedUserDirectory from "./main.tsx";
 
-  // === Actions ===
-
-  const action_join_as_alex = action(() => {
-    subject.joinAs.send({ name: "Alex" });
+/** Joining creates a row that can be renamed through the same link. */
+export const linked =
+  test("renames a shared entry through the viewer's pointer", (t) => {
+    const owner = t.owner("Ada");
+    const app = ScopedUserDirectory({});
+    return [
+      owner.sees(app.userCount, 0),
+      owner.sees(app.myDisplayName, undefined),
+      owner.sees(app.me, undefined),
+      owner.sends(app.joinAs, { name: "Alex" }),
+      owner.sees(app.userCount, 1),
+      owner.sees(app.myDisplayName, "Alex"),
+      owner.sees(app.names, ["Alex"]),
+      owner.sees(app.holdsLatest, true),
+      owner.sends(app.rename, { name: "Alexander" }),
+      owner.sees(app.names, ["Alexander"]),
+      owner.sees(app.holdsLatest, true),
+      owner.sees(app.myDisplayName, "Alexander"),
+    ];
   });
 
-  const action_rename_to_alexander = action(() => {
-    subject.rename.send({ name: "Alexander" });
+/** Equal names and repeat joins must keep each viewer's pointer independent. */
+export const namesakes =
+  test("keeps distinct rows for two viewers with one name", (t) => {
+    const owner = t.owner("Ada");
+    const writer = t.writer("Ben");
+    const reader = t.reader("Cam");
+    const stranger = t.stranger("Dee");
+    const app = ScopedUserDirectory({});
+    return [
+      owner.sends(app.joinAs, { name: "  " }),
+      writer.sends(app.rename, { name: "Too early" }),
+      owner.sees(app.userCount, 0),
+      owner.sends(app.joinAs, { name: "  Alex  " }),
+      writer.sees(app.myDisplayName, undefined),
+      writer.sees(app.me, undefined),
+      writer.sends(app.joinAs, { name: "Alex" }),
+      owner.sees(app.holdsLatest, false),
+      writer.sees(app.holdsLatest, true),
+      reader.sees(app.names, ["Alex", "Alex"]),
+      writer.sends(app.rename, { name: "  Blair  " }),
+      owner.sees(app.myDisplayName, "Alex"),
+      writer.sees(app.myDisplayName, "Blair"),
+      owner.sends(app.joinAs, { name: "Chris" }),
+      owner.sees(app.holdsLatest, true),
+      writer.sees(app.holdsLatest, false),
+      owner.sends(app.rename, { name: "  " }),
+      reader.sees(app.names, ["Alex", "Blair", "Chris"]),
+      owner.sends(app.rename, { name: "Casey" }),
+      reader.sees(app.names, ["Alex", "Blair", "Casey"]),
+      reader.sees(app.myDisplayName, undefined),
+      reader.sends(app.joinAs, { name: "Cam" }).refused("policy"),
+      reader.sends(app.rename, { name: "Cam" }).refused("policy"),
+      stranger.sends(app.joinAs, { name: "Dee" }).refused("not-found"),
+      owner.sees(app.userCount, 3),
+      owner.sees(app.myDisplayName, "Casey"),
+      writer.sees(app.myDisplayName, "Blair"),
+    ];
   });
-
-  // === Assertions ===
-
-  // Initial state
-  const assert_users_empty = assert(() => subject.userCount === 0);
-  const assert_me_undefined = assert(() => me.get().user === undefined);
-
-  // After joining as "Alex"
-  const assert_one_user = assert(() => subject.userCount === 1);
-  const assert_me_is_alex = assert(() =>
-    subject.me.user?.displayName === "Alex"
-  );
-  // Note: reactive traversal through subject.directory.users[0]?.displayName
-  // returns undefined (PerSpace array element reactive traversal does not work).
-  // Raw .get() on the underlying cell works correctly:
-  const assert_directory_first_is_alex = assert(() =>
-    directory.get().users[0]?.displayName === "Alex"
-  );
-
-  // After renaming via me.user link (proves it's a link, not a copy)
-  const assert_directory_first_is_alexander = assert(() =>
-    directory.get().users[0]?.displayName === "Alexander"
-  );
-  const assert_me_is_alexander = assert(() =>
-    subject.me.user?.displayName === "Alexander"
-  );
-
-  return {
-    [TESTS]: [
-      // Initial state
-      { assertion: assert_users_empty },
-      { assertion: assert_me_undefined },
-
-      // Join as "Alex"
-      { action: action_join_as_alex },
-      { assertion: assert_one_user },
-      { assertion: assert_me_is_alex },
-      { assertion: assert_directory_first_is_alex },
-
-      // Write through me.user link -> proves it's a link not a copy
-      { action: action_rename_to_alexander },
-      { assertion: assert_directory_first_is_alexander },
-      { assertion: assert_me_is_alexander },
-    ],
-    subject,
-  };
-});

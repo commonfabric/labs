@@ -1,84 +1,18 @@
-// mod.ts — FUSE filesystem entry point
-//
-// Usage:
-//   deno run --unstable-ffi --allow-ffi --allow-read --allow-write --allow-env --allow-net \
-//     runtime/fuse/mod.ts /tmp/cf-fuse [--api-url URL --space NAME --identity PATH]
-//
-// Supports multiple spaces. --space can be repeated or omitted (defaults to "home").
-// Unknown space names are resolved on-demand via lookup.
-
+/** Mounts a signed deployment through the row client. */
 import { parseArgs } from "@std/cli/parse-args";
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
-import type { CfcXattrNamespace } from "./annotations.ts";
-import { CellBridge, type CellBridgeOptions } from "./cell-bridge.ts";
-import {
-  type CfcEnforcementMode,
-  CfcWritebackStore,
-  resolveCfcMode,
-  shouldEnableCfcAnnotations,
-} from "./cfc-writeback.ts";
-import {
-  connectReverseInvalidation,
-  type InvalidationSource,
-} from "./invalidation.ts";
-import {
-  buildMountFuseArgs,
-  type MountCacheOptions,
-  resolveMountCacheOptions,
-} from "./mount-options.ts";
-import {
-  createFuseOperations,
-  dumpOpRing,
-  type FuseBridge,
-  isConnectionWriteFailure,
-  registerFuseOperations,
-} from "./operations.ts";
+import { buildMountFuseArgs } from "./mount-options.ts";
+import { registerFuseOperations } from "./operations.ts";
 import {
   type FusePlatform,
   getPlatform,
   type LoadedFuse,
   type MountHandle,
 } from "./platform.ts";
-import { FsTree } from "./tree.ts";
-
+import { rowHandlers, selectRowMount } from "./row-mount/mod.ts";
 const encoder = new TextEncoder();
-
-export const DEFAULT_CFC_XATTR_NAMESPACE: CfcXattrNamespace = "both";
-
-export function parseCfcXattrNamespace(
-  value: string,
-): CfcXattrNamespace | undefined {
-  if (value === "trusted" || value === "compat" || value === "both") {
-    return value;
-  }
-  return undefined;
-}
-
-type EnvReader = Pick<typeof Deno.env, "get">;
-
-function envValue(env: EnvReader, name: string): string | undefined {
-  const value = env.get(name);
-  return value && value.trim() !== "" ? value : undefined;
-}
-
-export function defaultCfcWritebackStatePath(
-  mountpoint: string,
-  env: EnvReader = Deno.env,
-): string {
-  const explicitStateDir = envValue(env, "CF_CFC_WRITEBACK_STATE_DIR");
-  const xdgStateHome = envValue(env, "XDG_STATE_HOME");
-  const home = envValue(env, "HOME");
-  const stateDir = explicitStateDir ??
-    (xdgStateHome
-      ? `${xdgStateHome}/commonfabric-fuse`
-      : `${home ?? "."}/.cache/commonfabric-fuse`);
-  const safeMount = encodeURIComponent(mountpoint)
-    .replace(/[^A-Za-z0-9_.-]/g, "_")
-    .slice(0, 120) || "mount";
-  return `${stateDir}/cfc-writeback-${safeMount}.json`;
-}
 
 type SupervisorStatusState =
   | "starting"
@@ -198,23 +132,15 @@ export async function writeFailedSupervisorStartupStatus(
   });
 }
 
-/** The bridge members the daemon uses: those its operations call, and setup. */
-export type MountBridge =
-  & FuseBridge
-  & InvalidationSource
-  & Pick<CellBridge, "init" | "setDebug" | "initStatus">;
-
 /** What `main()` takes from the process it runs in. */
 export interface MainHost {
   /** Loads the FUSE bindings for the operating system. */
   getPlatform(): Promise<FusePlatform>;
 
-  /** Makes the bridge that projects spaces into `tree`. */
-  createBridge(
-    tree: FsTree,
-    execCli: string,
-    options: CellBridgeOptions,
-  ): MountBridge;
+  /** Opens the row filesystem for one authenticated session. */
+  openMount(
+    ...args: Parameters<typeof selectRowMount>
+  ): Promise<Parameters<typeof rowHandlers>[0] | undefined>;
 
   /** Ends the process with `code`. */
   exit(code: number): never;
@@ -244,8 +170,7 @@ export interface MainHost {
 /** The process that the daemon runs in. */
 export const PROCESS_HOST: MainHost = {
   getPlatform: () => getPlatform(),
-  createBridge: (tree, execCli, options) =>
-    new CellBridge(tree, execCli, options),
+  openMount: selectRowMount,
   exit: (code) => Deno.exit(code),
   stdout: Deno.stdout,
   setInterval,
@@ -284,18 +209,14 @@ export function teeConsoleToLog(
 
 /**
  * Logs errors that escape the daemon instead of letting them end it, until
- * the returned value is disposed. Pattern recomputation and cell operations
- * can throw from setTimeout callbacks (e.g. "Cannot create cell link - space
- * required"), and those errors should be logged, not fatal.
+ * the returned value is disposed.
  */
 export function logEscapedErrors(): Disposable {
   const logUnhandledRejection = (e: PromiseRejectionEvent) => {
-    dumpOpRing();
     console.error("[FUSE] Unhandled promise rejection:", e.reason);
     e.preventDefault();
   };
   const logUncaughtError = (e: ErrorEvent) => {
-    dumpOpRing();
     console.error("[FUSE] Uncaught error:", e.error ?? e.message);
     e.preventDefault();
   };
@@ -329,40 +250,22 @@ export async function main(
       "api-url",
       "space",
       "identity",
-      "exec-cli",
+      "row-deployment",
+      "read-bound",
+      "row-delegation",
+      "row-journal",
       "log-file",
       "supervisor-status",
-      "cfc-xattr-namespace",
-      "cfc-mode",
-      "cfc-writeback-state",
-      "attrcache-timeout",
     ],
-    boolean: [
-      "debug",
-      "cfc-annotations",
-      "cfc-writeback-xattrs",
-      "allow-other",
-      "noattrcache",
-      "dangerously-allow-incompatible-schema",
-    ],
+    boolean: ["allow-other"],
     collect: ["space"],
     default: {
       "api-url": Deno.env.get("CF_API_URL") ?? "",
       space: [] as string[],
       identity: Deno.env.get("CF_IDENTITY") ?? "",
-      "exec-cli": "",
       "log-file": "",
       "supervisor-status": "",
-      "cfc-xattr-namespace": DEFAULT_CFC_XATTR_NAMESPACE,
-      "cfc-mode": "",
-      "cfc-writeback-state": "",
-      "attrcache-timeout": "",
-      debug: false,
-      "cfc-annotations": false,
-      "cfc-writeback-xattrs": false,
       "allow-other": false,
-      noattrcache: false,
-      "dangerously-allow-incompatible-schema": false,
     },
   });
 
@@ -380,7 +283,7 @@ export async function main(
   const mountpoint = args._[0] as string;
   if (!mountpoint) {
     console.error(
-      "Usage: mod.ts <mountpoint> [--api-url URL] [--space NAME ...] [--identity PATH]",
+      "Usage: mod.ts <mountpoint> --api-url URL [--space DID ...] --identity PATH --row-deployment DID [--read-bound public|DID,...] [--row-delegation FILE] [--row-journal DIR]",
     );
     host.exit(1);
   }
@@ -455,71 +358,12 @@ export async function main(
     return host.exit(1);
   };
 
-  // CF_FUSE_DEBUG=1 enables debug logging even when --debug isn't passed.
-  // --debug is forwarded through every spawn layer (mount -> supervisor ->
-  // daemon child), and env vars are inherited too, so either switch works.
-  const debug = args.debug || Deno.env.get("CF_FUSE_DEBUG") === "1";
-  const dangerouslyAllowIncompatibleSchema = Boolean(
-    args["dangerously-allow-incompatible-schema"],
-  );
-  let cfcMode: CfcEnforcementMode;
-  try {
-    cfcMode = resolveCfcMode({
-      cliMode: String(args["cfc-mode"] ?? ""),
-      envMode: Deno.env.get("CF_CFC_MODE") ?? undefined,
-    });
-  } catch (e) {
-    return await failStartup(describeFailure(e));
-  }
-  const cfcAnnotationsEnabled = shouldEnableCfcAnnotations({
-    annotationsRequested: Boolean(args["cfc-annotations"]),
-    mode: cfcMode,
-  });
-  const cfcWritebackXattrs = Boolean(args["cfc-writeback-xattrs"]);
-  const cfcXattrNamespace = parseCfcXattrNamespace(
-    String(args["cfc-xattr-namespace"] ?? DEFAULT_CFC_XATTR_NAMESPACE),
-  );
-  if (!cfcXattrNamespace) {
-    return await failStartup(
-      `Unknown --cfc-xattr-namespace=${
-        args["cfc-xattr-namespace"]
-      }; expected trusted, compat, or both`,
-    );
-  }
-
-  let cacheOptions: MountCacheOptions;
-  try {
-    cacheOptions = resolveMountCacheOptions({
-      noattrcache: Boolean(args.noattrcache),
-      attrcacheTimeout: String(args["attrcache-timeout"] ?? ""),
-      attrcacheTimeoutGiven: argv.some((arg) =>
-        arg === "--attrcache-timeout" || arg.startsWith("--attrcache-timeout=")
-      ),
-    });
-  } catch (e) {
-    return await failStartup(describeFailure(e));
-  }
-
   try {
     await writeSupervisorStatus("starting");
   } catch (error) {
     console.error(`[FUSE] Unable to write supervisor status: ${error}`);
     host.exit(1);
   }
-  const requestedCfcWritebackState = String(args["cfc-writeback-state"] ?? "");
-  const cfcWritebackStatePath = requestedCfcWritebackState ||
-    (cfcWritebackXattrs || cfcMode !== "disabled"
-      ? defaultCfcWritebackStatePath(mountpoint)
-      : undefined);
-  let cfcWritebacks: CfcWritebackStore;
-  try {
-    cfcWritebacks = new CfcWritebackStore({
-      storagePath: cfcWritebackStatePath,
-    });
-  } catch (e) {
-    return await failStartup(describeFailure(e));
-  }
-
   let platform: FusePlatform;
   let fuse: LoadedFuse;
   try {
@@ -536,100 +380,46 @@ export async function main(
   } catch (e) {
     return await failStartup(describeFailure(e));
   }
-  const tree = new FsTree();
-  const apiUrl = args["api-url"];
-  const bridge = apiUrl
-    ? host.createBridge(tree, args["exec-cli"] || "", {
-      cfcAnnotations: cfcAnnotationsEnabled,
-      statusProvider: () => {
-        const { writes, cfc } = operations.status();
-        return { writes, logFile: logFilePath || null, cfc };
-      },
-      onCfcProjectionRebuilt: () => operations.reconcileCfcWritebacks(),
-    })
-    : null;
-  const operations = createFuseOperations({
-    tree,
-    bridge,
-    fuse,
-    platform,
-    cfcMode,
-    cfcAnnotationsEnabled,
-    cfcWritebackXattrs,
-    cfcXattrNamespace,
-    cfcWritebacks,
-    dangerouslyAllowIncompatibleSchema,
-  });
-
-  // A lost connection that escapes a write is counted as a failed write,
-  // which also marks the mount disconnected.
-  const recordRejectedWrite = (event: PromiseRejectionEvent) => {
-    if (!isConnectionWriteFailure(event.reason)) return;
-    operations.recordAsyncWriteFailure(
-      "unhandled async write failure",
-      event.reason,
-    );
-    event.preventDefault();
-  };
-  const recordFailedWrite = (event: ErrorEvent) => {
-    const error = event.error ?? event.message;
-    if (!isConnectionWriteFailure(error)) return;
-    operations.recordAsyncWriteFailure("uncaught async write failure", error);
-    event.preventDefault();
-  };
-  globalThis.addEventListener("unhandledrejection", recordRejectedWrite);
-  globalThis.addEventListener("error", recordFailedWrite);
-  cleanup.defer(() => {
-    globalThis.removeEventListener("unhandledrejection", recordRejectedWrite);
-    globalThis.removeEventListener("error", recordFailedWrite);
-  });
-
-  // Populate tree
-  try {
-    if (bridge) {
-      bridge.init({
-        apiUrl,
-        identity: args.identity || "",
-      });
-      bridge.setDebug(debug);
-      bridge.initStatus();
-
-      // Connect initial spaces (default: "home")
-      const spaces = (args.space as string[]).length > 0
-        ? (args.space as string[])
-        : ["home"];
-      for (const spaceName of spaces) {
-        await bridge.connectSpace(spaceName);
-        operations.reconcileCfcWritebacks();
-        console.log(`Connected space: ${spaceName}`);
-      }
-    } else {
-      tree.addFile(tree.rootIno, "hello.txt", "Hello from FUSE!\n", "string");
-      console.log("Static mode: hello.txt");
-    }
-  } catch (e) {
-    return await failStartup(describeFailure(e));
+  if (args["allow-other"]) {
+    return await failStartup("A row mount belongs to one principal");
   }
+  if (!args["api-url"] || !args["row-deployment"] || !args.identity) {
+    return await failStartup(
+      "A mount requires --api-url, --row-deployment and --identity",
+    );
+  }
+  const row = await host.openMount(
+    args["api-url"],
+    args.identity,
+    args.space as string[],
+    args["row-deployment"],
+    args["read-bound"],
+    args["row-delegation"],
+    args["row-journal"],
+  ).catch((error) => failStartup(describeFailure(error)));
+  if (!row) return await failStartup("Expected a row server");
+  cleanup.defer(() => row.close());
 
   // Mount
   const fuseArgs = buildMountFuseArgs({
     os: Deno.build.os,
     provider: fuse.provider,
-    allowOther: Boolean(args["allow-other"]),
-    cfcWritebackXattrs,
-    ...cacheOptions,
+    allowOther: false,
+    cfcWritebackXattrs: true,
+    noattrcache: true,
   });
+  if (fuse.provider === "fuse-t" && !fuseArgs.includes("namedattr")) {
+    fuseArgs.push("-o", "namedattr");
+  }
   const { argsBuf, argv: _argv, encodedArgs: _ea } = platform.createFuseArgs(
     fuseArgs,
   );
 
   const mountpointBuf = encoder.encode(mountpoint + "\0");
 
-  const registered = registerFuseOperations(
-    platform,
-    operations.handlers,
-    cfcWritebackXattrs,
-  );
+  const operations = rowHandlers(row, platform, fuse.symbols);
+  const registered = registerFuseOperations(platform, operations, true);
+  cleanup.defer(() => registered.close());
 
   let handle: MountHandle;
   try {
@@ -644,31 +434,6 @@ export async function main(
   }
 
   let unmounting = false;
-
-  // Kernel cache invalidation for subscriptions, when a bridge is present.
-  const invalidation = bridge
-    ? connectReverseInvalidation(bridge, {
-      invalidateEntry: (parentIno, nameBuf, nameLen) =>
-        fuse.symbols.fuse_lowlevel_notify_inval_entry(
-          handle.notifyTarget,
-          parentIno,
-          nameBuf,
-          nameLen,
-        ),
-      // off=0, len=-1 invalidates all cached data for the inode.
-      invalidateInode: (ino) =>
-        fuse.symbols.fuse_lowlevel_notify_inval_inode(
-          handle.notifyTarget,
-          ino,
-          0n,
-          -1n,
-        ),
-      isUnmounting: () => unmounting,
-      debug,
-      pendingReplyCount: () => operations.pendingReplyCount(),
-    })
-    : undefined;
-  operations.onPendingRepliesDrained = invalidation?.repliesDrained;
 
   // Cleanup on signal
   function unmount() {
@@ -721,16 +486,10 @@ export async function main(
     // Best effort during shutdown.
   });
 
-  // Stop the reverse-invalidation queue before the session is destroyed. The
-  // session loop can exit without a signal — an external unmount or a kernel
-  // abort — leaving `unmounting` false, so the queue is closed here rather than
-  // relying on the signal handler, and no notify call runs against the session
-  // after it is destroyed.
-  await invalidation?.close();
+  await operations.shutdown();
 
   // Final cleanup
   fuse.cleanup(handle, mountpointBuf, unmounting);
-  registered.close();
   console.log("Cleaned up.");
 }
 

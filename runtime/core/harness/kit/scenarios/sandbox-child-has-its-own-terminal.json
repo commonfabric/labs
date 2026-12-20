@@ -1,0 +1,209 @@
+{
+  "title": "A parent and a child using the same terminal name have independent containers",
+  "tier": 2,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-39"
+    ],
+    "does": "Takes a session argument and assigns the child's mounts from its parent."
+  },
+  "checks": {
+    "clauses": [
+      "AH-DEL-1"
+    ],
+    "requirements": [
+      "AGENT-39",
+      "TOOL-25"
+    ],
+    "tests": [
+      "T-AGENT-10",
+      "T-TOOL-15"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "bash"
+          ]
+        }
+      ],
+      "enforcement": "observe",
+      "loop_tools": [
+        "delegate"
+      ],
+      "child_profiles": [
+        "helper"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "helper": {
+        "base": "child",
+        "merge": {
+          "enforcement": "observe"
+        }
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "cd /tmp; echo rye > /tmp/parent",
+                  "terminal": "one"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "profile": "helper",
+                  "goal": "Print the working directory."
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd; test ! -e /tmp/parent",
+                  "terminal": "one"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "pwd; cat /tmp/parent",
+                  "terminal": "one"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Run the sandbox checks.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 6
+      }
+    },
+    {
+      "request": {
+        "number": 4,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "bash",
+              "contains": [
+                "/workspace",
+                "Exit code: 0"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 6,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "bash",
+              "contains": [
+                "/tmp",
+                "rye"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "processes": {
+        "left": 0
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

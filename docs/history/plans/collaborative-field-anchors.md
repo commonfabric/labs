@@ -17,7 +17,7 @@ no client keeps a position current; every writer of the field, an editor or a
 handler's `applyChanges()`, moves the anchors because Memory does.
 
 The design is specified in
-[`../specs/memory-v2/07-op-views-and-annotations.md`](../../specs/memory-v2/07-op-views-and-annotations.md)
+[`../specs/memory-v2/07-op-views-and-annotations.md`](../specs/memory-v2/07-op-views-and-annotations.md)
 (§7.7.4 anchors on an operation, §7.8 storage and the anchors document, §7.15
 annotations) and described for readers in
 [`../features/collaborative-fields.md`](../../features/collaborative-fields.md).

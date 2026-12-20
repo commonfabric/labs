@@ -1,0 +1,771 @@
+//! Per-recipient engine windows. The transport retains the demand across
+//! publications, including its verified plan, group cursors and checked image.
+//! All releases use the current viewer and the current space publication.
+
+use super::{
+    ExecSpaceCore,
+    cursor::{self, check_loads},
+};
+use crate::{
+    describe::Delivery,
+    directory::Peer,
+    protocol::{Dictionaries, Positions, ReadOptions, ServerMessage, SubscribeMessage, call},
+};
+use commonfabric_core_exec::{
+    World,
+    client::{
+        self, BrowserSession, BrowserSubscription,
+        release::{CheckedFrame, Recipient, Release},
+        views,
+    },
+    eval::{Evaluator, constant_datum},
+};
+use commonfabric_core_ir::plan::{ExecutablePlan, ParameterSource, PlanHash, QueryId, ViewId};
+use commonfabric_core_kernel::LabelDictionary;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+type Evaluation = (
+    Option<Rendered>,
+    Option<(ReadFailure, bool)>,
+    BTreeSet<[u8; 32]>,
+);
+
+pub(crate) struct Window {
+    pub lease: super::WindowLease,
+    revision: u64,
+    pub plan: Arc<ExecutablePlan>,
+    pub session_independent: bool,
+    pub delivery: Option<Delivery>,
+    pub recipient: Recipient,
+    pub slot: ViewId,
+    // Parameters are immutable on a subscription. A change of range
+    // replaces only the physical read plan and its grouped seek state.
+    pub token: Arc<()>,
+    range: Option<(Option<u32>, Option<cursor::Named>)>,
+}
+
+impl ExecSpaceCore {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_window(
+        &self,
+        session: BrowserSession,
+        hash: PlanHash,
+        plan: Arc<ExecutablePlan>,
+        request: &mut SubscribeMessage,
+        options: &ReadOptions,
+        browser: bool,
+        branch: bool,
+    ) -> Option<Window> {
+        let delivery = if browser {
+            None
+        } else {
+            Delivery::new(hash, &plan, request, options)
+        };
+        // A compiler-generated demand has no interface export. Its
+        // subscription must still pass the verified request tuple check.
+        if !browser
+            && delivery.is_none()
+            && (options.once
+                || options.projection.is_some()
+                || branch
+                || crate::describe::view(&plan, request.view).is_some())
+        {
+            return None;
+        }
+        let mut lease = super::WindowLease::default();
+        lease.reattach(self);
+        Some(Window {
+            lease,
+            revision: 0,
+            slot: ViewId(request.view),
+            session_independent: cursor::session_independent(&plan),
+            plan,
+            delivery,
+            recipient: Recipient::new(session),
+            token: Default::default(),
+            range: None,
+        })
+    }
+}
+
+impl Window {
+    // A member send can write a different lineage in the same commit.
+    // The envelope names only the caller, so consult the sequenced keys too.
+    fn revision(&self, engine: &ExecSpaceCore) -> u64 {
+        self.plan
+            .relations
+            .keys()
+            .filter_map(|&id| engine.bindings.revisions.get(&super::key(&self.plan, id)))
+            .copied()
+            .max()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn changed(&self, engine: &ExecSpaceCore) -> bool {
+        self.revision != self.revision(engine)
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        engine: &ExecSpaceCore,
+        pins: &super::WindowTargets,
+        targets: BTreeSet<super::Target>,
+    ) {
+        self.lease.update(engine, pins, targets);
+        self.revision = self.revision(engine);
+    }
+    pub(crate) fn sources(
+        &mut self,
+        request: &BrowserSubscription,
+        projected: &BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
+    ) -> Option<cursor::Named> {
+        let count = request
+            .window
+            .after
+            .is_none()
+            .then_some(request.window.count)
+            .flatten();
+        if let Some((old, sources)) = &self.range
+            && *old == count
+        {
+            return sources.clone();
+        }
+        let mut next = cursor::view(&self.plan, self.slot, &request.params, count, projected);
+        if let Some(sources) = &mut next {
+            sources.demand(&Default::default());
+        }
+        self.range = Some((count, next.clone()));
+        next
+    }
+
+    pub(crate) fn evaluate(
+        &self,
+        plan: &ExecutablePlan,
+        names: Option<cursor::Named>,
+        compute: impl Fn(Option<cursor::Named>) -> Evaluation,
+    ) -> Evaluation {
+        let narrowed = names.is_some();
+        let search = names.as_ref().is_some_and(|n| n.searching());
+        let reference = names
+            .as_ref()
+            .filter(|_| check_loads())
+            .and_then(|n| n.window_reference(plan));
+        let result = compute(names);
+        // A search in a conditional arm might never run. If eager
+        // preparation fails, let the selected template decide.
+        if search && result.0.is_none() {
+            return compute(None);
+        }
+        // A bound is disclosable only if all rows of the complete image
+        // are visible, including rows outside the request.
+        let disclose = narrowed
+            && result
+                .1
+                .is_some_and(|(error, visible)| visible && error.bound.is_some());
+        if narrowed && (check_loads() || disclose) {
+            let full = compute(None);
+            if check_loads() {
+                // A full scan can exhaust the evaluator budget even
+                // when the declared page fits (VIEW-14). Keep those
+                // index operations for comparison only. Disclosure
+                // depends on the visibility of the full scan.
+                let checked = if let Some(reference) = reference
+                    && full.1.is_some_and(|(error, _)| {
+                        matches!(
+                            error.bound,
+                            Some((
+                                call::Limit::ValueBytes | call::Limit::Fuel | call::Limit::Elements,
+                                _
+                            ))
+                        )
+                    }) {
+                    Some(compute(Some(reference)))
+                } else {
+                    None
+                };
+                let checked = checked.as_ref().unwrap_or(&full);
+                assert_eq!(
+                    result.1.map(|f| f.0),
+                    checked.1.map(|f| f.0),
+                    "CF_CHECK_LOADS: refusal {:?}",
+                    self.slot
+                );
+                assert_eq!(
+                    result.2, checked.2,
+                    "CF_CHECK_LOADS: dependencies {:?}",
+                    self.slot
+                );
+                assert_eq!(
+                    result.0.is_some(),
+                    checked.0.is_some(),
+                    "CF_CHECK_LOADS: admission {:?}",
+                    self.slot
+                );
+                if let (Some(a), Some(b)) = (&result.0, &checked.0) {
+                    assert_eq!(a.image, b.image, "CF_CHECK_LOADS: image {:?}", self.slot);
+                    assert!(
+                        a.policy == b.policy,
+                        "CF_CHECK_LOADS: policy {:?}",
+                        self.slot
+                    );
+                    assert!(
+                        a.rows
+                            .iter()
+                            .map(|e| (e.relation, &e.row))
+                            .eq(b.rows.iter().map(|e| (e.relation, &e.row))),
+                        "CF_CHECK_LOADS: confirmed rows {:?}",
+                        self.slot
+                    );
+                    assert_eq!(
+                        a.pins, b.pins,
+                        "CF_CHECK_LOADS: handle pins {:?}",
+                        self.slot
+                    );
+                    assert_eq!(a.positions, b.positions);
+                    assert_eq!(a.classes, b.classes);
+                    assert_eq!(a.plans, b.plans);
+                    assert_eq!(a.providers, b.providers);
+                }
+            }
+            if disclose {
+                return full;
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn release_rows(
+        &mut self,
+        engine: &ExecSpaceCore,
+        peer: &Peer,
+        verified: &commonfabric_core_verify::VerifiedPlan<'_>,
+        session: BrowserSession,
+        request: BrowserSubscription,
+        request_id: u32,
+        count: u32,
+        rendered: Rendered,
+        tables: &mut Dictionaries,
+        delta: bool,
+    ) -> Option<(Vec<u8>, Positions, bool)> {
+        let pages = &engine.bindings.pages;
+        let instance: [u8; 32] = request.instance.as_slice().try_into().ok()?;
+        let sub = request.id;
+        let hash = request.plan;
+        let Rendered {
+            policy,
+            classes,
+            image,
+            mut positions,
+            ..
+        } = rendered;
+        let release = Release {
+            plan: verified,
+            session: &session,
+            policy: &policy,
+        };
+        let window = request.window.clone();
+        let subscription = request;
+        let (mut bytes, next, unchanged) = if delta {
+            self.checked_delta(
+                peer, sub, request_id, window, positions, release, &classes, &image,
+            )?
+        } else {
+            let first = client::First {
+                sequence: 1,
+                request_id,
+                policy: policy.clone(),
+                session: session.clone(),
+                subscription,
+                space_position: positions.space,
+                user_position: positions.user,
+                rows: vec![],
+                plans: vec![],
+            };
+            let checked = release
+                .first_views(&first, &[], &classes, false, image)
+                .ok()?;
+            let ServerMessage::First(f) = ServerMessage::decode(
+                &commonfabric_core_abi::encode_first_for(&checked, &|label| {
+                    peer.verified.redact(label.clone())
+                })?,
+            )
+            .ok()?
+            else {
+                return None;
+            };
+            let mut next = Recipient::new(session.clone());
+            next.admit(&checked).ok()?;
+            (f.rows, next, false)
+        };
+
+        let view = self.slot;
+
+        if let Some(delivery) = &mut self.delivery {
+            if delta {
+                delivery.count = count;
+            }
+            delivery.release(sub, &mut positions, &mut bytes, delta, tables)?;
+        } else {
+            let (projected, more) = commonfabric_core_abi::describe::project_rows(
+                &bytes,
+                delta,
+                view.0,
+                &[0, 1, 2].into(),
+                count,
+            )?;
+            bytes = projected;
+            positions.user = None;
+            tables.identifiers.extend(sub.to_le_bytes());
+            tables.identifiers.extend(instance);
+            tables.identifiers.extend(hash.0);
+            tables.identifiers.extend(view.0.to_le_bytes());
+            tables.identifiers.push(more.into());
+        }
+        self.recipient = next;
+        self.recipient.share_views(
+            sub,
+            &mut pages.last_view.lock().expect("shared recipient views"),
+        );
+        Some((bytes, positions, unchanged))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn checked_delta(
+        &self,
+        peer: &Peer,
+        sub: u32,
+        request: u32,
+        window: commonfabric_core_exec::subs::ViewWindow,
+        positions: Positions,
+        release: Release<'_>,
+        classes: &[(u32, commonfabric_core_kernel::Label)],
+        image: &views::Image,
+    ) -> Option<(Vec<u8>, Recipient, bool)> {
+        let edits = views::diff(self.recipient.views(sub)?, image);
+        let unchanged = edits.values().all(|changes| changes.is_empty());
+        let frame = client::Frame {
+            sequence: 1,
+            plans: vec![],
+            settlements: vec![],
+            deltas: vec![client::ConfirmedDelta {
+                subscription: sub,
+                request_id: Some(request),
+                window: Some(window),
+                policy: Some(release.policy.clone()),
+                space_position: positions.space,
+                user_position: positions.user,
+                edits: vec![],
+            }],
+        };
+        let checked = CheckedFrame::check_views(
+            &frame,
+            classes,
+            &self.recipient,
+            &[(sub, release)].into(),
+            [(sub, edits)].into(),
+        )
+        .ok()?;
+        let ServerMessage::Frame(mut f) = ServerMessage::decode(
+            &commonfabric_core_abi::encode_frame_for(&checked, &|label| {
+                peer.verified.redact(label.clone())
+            })?,
+        )
+        .ok()?
+        else {
+            return None;
+        };
+        Some((f.deltas.pop()?.delta, checked.into_recipient(), unchanged))
+    }
+}
+/// A checked image before recipient-specific diffing, ID allocation and redaction.
+#[derive(Clone)]
+pub(crate) struct Rendered {
+    pub mounted_membership: bool,
+    pub pins: crate::exec_core::WindowTargets,
+    pub policy: client::BrowserPolicy,
+    pub positions: Positions,
+    pub image: views::Image,
+    pub classes: Vec<(u32, commonfabric_core_kernel::Label)>,
+    pub rows: Vec<client::ConfirmedRow>,
+    pub plans: BTreeMap<PlanHash, Vec<u8>>,
+    pub providers: BTreeMap<[u8; 32], PlanHash>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadFailure {
+    pub cause: commonfabric_core_exec::Refusal,
+    pub bound: Option<(crate::protocol::call::Limit, u64)>,
+}
+
+impl ReadFailure {
+    // Which bound was reached depends on every row given to the evaluation.
+    pub(crate) fn visible(
+        &self,
+        world: &World,
+        display: &commonfabric_core_kernel::Clearance,
+        labels: &mut LabelDictionary,
+    ) -> bool {
+        self.cause == commonfabric_core_exec::Refusal::Limit
+            && self.bound.is_some()
+            && world.rows.iter().all(|(_, row)| {
+                row.fields
+                    .values()
+                    .map(|field| &field.label)
+                    .chain([&row.existence])
+                    .all(|label| labels.can_access_id(display, label) == Ok(true))
+            })
+    }
+}
+
+/// Check every window selected by the template, even when a row client
+/// requests only the outer view. Delivery filters the result to that slot.
+///
+/// A refused evaluation gives the bound it reached, where it reached one.
+/// Which bound that is depends on everything the evaluation read (LABEL-34),
+/// so the caller decides whether its recipient may learn it.
+pub(crate) fn view_image(
+    plan: &ExecutablePlan,
+    request: &BrowserSubscription,
+    eval: &Evaluator,
+    display: &commonfabric_core_kernel::Clearance,
+    labels: &mut LabelDictionary,
+    directory: bool,
+    selected: Option<&BTreeSet<ViewId>>,
+) -> Result<views::Image, ReadFailure> {
+    let params = request
+        .params
+        .iter()
+        .map(|p| constant_datum(p, &labels.public()))
+        .collect::<Vec<_>>();
+    let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
+    let mut image = views::Image::new();
+    let walked = views::walk(plan, request, |id, nested| {
+        if let Some(window) = nested
+            && selected.is_some_and(|set| !set.contains(&id))
+        {
+            image.insert(
+                (id, views::window_id(plan, window)?),
+                views::Output::default(),
+            );
+            return Ok(vec![]);
+        }
+        let (output, packed) = project_view(
+            eval,
+            request,
+            display,
+            id,
+            nested,
+            &params,
+            labels,
+            &mut counters,
+            None,
+            true,
+            directory,
+            commonfabric_core_exec::Refusal::Missing,
+        )?;
+        let slot = nested
+            .map(|w| views::window_id(plan, w))
+            .transpose()?
+            .unwrap_or_default();
+        image.insert((id, slot), packed);
+        Ok(output.rows)
+    });
+    match walked {
+        Ok(_) => Ok(image),
+        Err(cause) => Err(ReadFailure {
+            cause,
+            bound: counters.limit,
+        }),
+    }
+}
+
+/// The wire contract and the physical demand are independent. A template
+/// with a bounded local list can use a cursor without a resident collection.
+pub(crate) enum DeliveryKind {
+    Rows,
+    Indexed,
+    Directory,
+    Session,
+}
+
+impl DeliveryKind {
+    pub(crate) fn select(
+        plan: &ExecutablePlan,
+        request: &SubscribeMessage,
+        projected: &BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
+    ) -> Self {
+        use commonfabric_core_ir::plan::SinkClass;
+        let view = ViewId(request.view);
+        // A provider can export its entry template as a member output.
+        // An engine connection mounting that template needs the browser
+        // contract, including child plans and subsequent provider changes.
+        if plan.interface.outputs.contains_key(&view) && crate::http::root_view(plan) != Some(view)
+        {
+            return Self::Rows;
+        }
+        if plan.relations.len() == 1
+            && plan
+                .templates
+                .values()
+                .flat_map(|t| t.holes.values())
+                .all(|h| !matches!(h.sink, SinkClass::InsideLink | SinkClass::BlobSource))
+            && let Some(arguments) = commonfabric_core_abi::view_parameters(&request.parameters)
+            && let Some(named) = cursor::view(
+                plan,
+                view,
+                &arguments,
+                Some(request.window.count),
+                projected,
+            )
+            && named.window_relations().next().is_some()
+        {
+            return Self::Indexed;
+        }
+        // Member views and row-embedded instance export reads without
+        // collaborative editors resolve dynamic provider bindings in a live
+        // directory window, including providers created after the queue
+        // installed its plans and cross-space handles. Roots with collaborative
+        // editors stay on the queue session so editor streams stay attached
+        // while member views resolve through `mounts::Windows`.
+        let member_view = plan.interface.requires.values().any(|contract| {
+            contract
+                .queries
+                .values()
+                .any(|query| query.name.current.index_key() == b"[UI]")
+        }) && plan.templates.values().any(|template| {
+            !commonfabric_core_exec::client::projected::sites(&template.root).is_empty()
+        });
+        if (member_view || plan.reads_member_exports()) && plan.interface.text_editors.is_empty() {
+            Self::Directory
+        } else {
+            Self::Session
+        }
+    }
+}
+
+/// Run one verified template slot. A cursor can supply either a materialized
+/// page in the world or a direct index access. Both use the same parameter
+/// binding, authored window, and packing rules as resident projections.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_view(
+    eval: &Evaluator,
+    request: &BrowserSubscription,
+    display: &commonfabric_core_kernel::Clearance,
+    id: ViewId,
+    nested: Option<&commonfabric_core_ir::plan::Window>,
+    params: &[commonfabric_core_exec::Datum],
+    labels: &mut LabelDictionary,
+    counters: &mut commonfabric_core_exec::eval::EvalCounters,
+    access: Option<commonfabric_core_exec::eval::indexed::Access<'_>>,
+    projected_only: bool,
+    children: bool,
+    missing: commonfabric_core_exec::Refusal,
+) -> Result<
+    (commonfabric_core_exec::eval::QueryOutput, views::Output),
+    commonfabric_core_exec::Refusal,
+> {
+    let plan = eval.plan();
+    let query = plan.views[&id].query;
+    let args = if nested.is_none()
+        || plan.queries[&query]
+            .parameters
+            .iter()
+            .any(|p| p.source == ParameterSource::Caller)
+    {
+        params
+    } else {
+        &[]
+    };
+    let mut output = if access.is_none() && projected_only {
+        eval.read_display(id, display, args, labels, 16_777_216, counters)?
+    } else {
+        eval.read_view(id, args, access, labels, 16_777_216, counters)?
+    };
+    if let Some(w) = nested {
+        output = eval.template_window(query, w, args, &output, labels, 16_777_216, counters)?;
+    } else {
+        if let Some(after) = request.window.after {
+            let at = output
+                .rows
+                .iter()
+                .position(|r| r.id == after)
+                .ok_or(missing)?;
+            output.rows.drain(..=at);
+        }
+        if let Some(count) = request.window.count {
+            output.rows.truncate(count as usize);
+        }
+    }
+    let packed = if children {
+        views::pack_window(eval, display, id, &output, labels)?
+    } else {
+        views::pack(eval, display, id, &output, labels)?
+    };
+    Ok((output, packed))
+}
+
+// At most four windows retain up to one MiB each of decoded rows and
+// one MiB of source values for exact change detection.
+const PAGE_BYTES: usize = 1024 * 1024;
+
+/// The worker keeps decoded pages separate from the sequenced root.
+/// Only this subscription can reuse it. Never promote its partial relation.
+pub(super) struct Page {
+    owner: std::sync::Weak<()>,
+    rows: Vec<client::ConfirmedRow>,
+    policy: client::BrowserPolicy,
+    world: World,
+    labels: LabelDictionary,
+}
+
+pub(crate) struct Inputs {
+    pub rows: Vec<client::ConfirmedRow>,
+    pub classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
+}
+
+impl super::Worlds {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_window(
+        &mut self,
+        owner: Arc<()>,
+        installed: Arc<commonfabric_core_verify::InstalledPlan>,
+        identity: Arc<commonfabric_core_ir::identity::SpaceIdentity>,
+        mut labels: LabelDictionary,
+        inputs: Inputs,
+        policy: client::BrowserPolicy,
+        session: BrowserSession,
+        request: BrowserSubscription,
+        browser: bool,
+        project: bool,
+    ) -> Option<Result<views::Image, (ReadFailure, bool)>> {
+        let verified = installed.verified();
+        let plan = verified.executable();
+        let Inputs { mut rows, classes } = inputs;
+        // Only public scalar pages with no time-sensitive facts can
+        // preserve decoded values across label dictionaries.
+        let retain = !check_loads()
+            && !rows.is_empty()
+            && rows.len() <= 4096
+            && policy.inputs.is_empty()
+            && policy.bindings.is_empty()
+            && policy.floors.is_empty()
+            && policy.space_members.is_empty()
+            && classes.keys().all(|id| *id == 0)
+            && rows.iter().all(|r| {
+                r.row.expiry.is_none()
+                    && r.row.reference_labels.is_empty()
+                    && !r
+                        .row
+                        .fields
+                        .values()
+                        .any(crate::directory::application::inputs::has_reference)
+            })
+            && rows
+                .iter()
+                .map(|r| {
+                    512 + r
+                        .row
+                        .fields
+                        .values()
+                        .map(|v| 128 + v.decoded_bytes())
+                        .sum::<usize>()
+                })
+                .sum::<usize>()
+                <= PAGE_BYTES;
+        self.windows.retain(|p| p.owner.strong_count() != 0);
+        let owner = Arc::downgrade(&owner);
+        let mut previous = self
+            .windows
+            .iter()
+            .position(|p| p.owner.ptr_eq(&owner))
+            .and_then(|i| self.windows.remove(i))
+            .filter(|p| retain && p.policy == policy);
+        let mut world = if let Some(old) = &mut previous {
+            let references = rows
+                .iter()
+                .map(|r| (r.row.id, r.relation))
+                .collect::<BTreeMap<_, _>>();
+            if references.len() != rows.len() {
+                return None;
+            }
+            let mut prior = old
+                .rows
+                .iter()
+                .map(|r| ((r.relation, r.row.id), &r.row))
+                .collect::<BTreeMap<_, _>>();
+            let changed = rows
+                .iter()
+                .filter(|r| prior.remove(&(r.relation, r.row.id)) != Some(&r.row))
+                .cloned()
+                .collect::<Vec<_>>();
+            for (relation, id) in prior
+                .into_keys()
+                .chain(changed.iter().map(|r| (r.relation, r.row.id)))
+            {
+                let key = commonfabric_core_exec::RowKey {
+                    relation,
+                    id: commonfabric_core_ir::identity::Id::from_bytes(id),
+                };
+                old.world.rows.remove(&key);
+                old.world.row_order.remove(&key);
+                old.world.partitions.remove(&key);
+            }
+            labels = std::mem::take(&mut old.labels);
+            let public = labels.public();
+            client::update_rows(
+                &mut old.world,
+                &policy,
+                plan,
+                changed,
+                &[(0, public.clone())].into(),
+                &public,
+                &references,
+            )
+            .ok()?;
+            std::mem::take(&mut old.world)
+        } else {
+            let input = if retain {
+                rows.clone()
+            } else {
+                std::mem::take(&mut rows)
+            };
+            client::materialize(&policy, plan, input, &mut labels, &classes).ok()?
+        };
+        crate::directory::application::inputs::attach(plan, &policy, &mut world)?;
+        super::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
+        let (caller, display) = policy.session(&session, 0, &labels).ok()?;
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let eval = Evaluator::new(&verified, &world, &caller, &identity, &bindings, &authority);
+        let image = match view_image(plan, &request, &eval, &display, &mut labels, project, None) {
+            Ok(image) => image,
+            Err(error) => return Some(Err((error, error.visible(&world, &display, &mut labels)))),
+        };
+        if browser {
+            let check = if project {
+                views::check_window
+            } else {
+                views::check
+            };
+            if let Err(cause) = check(eval, &request, display, &image, &mut labels) {
+                return Some(Err((ReadFailure { cause, bound: None }, false)));
+            }
+        }
+        if retain && world.projection_bytes() <= PAGE_BYTES {
+            if self.windows.len() == 4 {
+                self.windows.pop_front();
+            }
+            self.windows.push_back(Page {
+                owner,
+                rows,
+                policy,
+                world,
+                labels,
+            });
+        }
+        Some(Ok(image))
+    }
+}

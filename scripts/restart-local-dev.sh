@@ -27,7 +27,6 @@ WATCH=false
 # daemon's toolshed recovery through here at whatever labs commit it vendors,
 # so a refusal is an instance whose toolshed never comes back.
 PASSTHROUGH_ARGS=()
-CF_HARNESS=false
 while [[ $# -gt 0 ]]; do
     case $1 in
         --clear-cache)
@@ -44,10 +43,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --watch)
             WATCH=true
-            shift
-            ;;
-        --cf-harness)
-            CF_HARNESS=true
             shift
             ;;
         --inspect)
@@ -123,13 +118,7 @@ export TOOLSHED_PORT
 export PORT_OFFSET
 
 echo "Stopping local dev servers..."
-# The forwarded flags reach the stop as well as the start, so `--cf-harness`
-# cycles the console with the pair rather than leaving the old one holding its
-# port against the new one.
 STOP_ARGS=(--shell-port "$SHELL_PORT" --toolshed-port "$TOOLSHED_PORT")
-if [[ "$CF_HARNESS" == "true" ]]; then
-    STOP_ARGS+=(--cf-harness)
-fi
 ./scripts/stop-local-dev.sh "${STOP_ARGS[@]}" "${PASSTHROUGH_ARGS[@]}"
 
 CACHE_DIR="runtime/toolshed/cache"
@@ -160,9 +149,6 @@ if [[ "$FORCE" == "true" ]]; then
 fi
 if [[ "$WATCH" == "true" ]]; then
     START_ARGS="$START_ARGS --watch"
-fi
-if [[ "$CF_HARNESS" == "true" ]]; then
-    START_ARGS="$START_ARGS --cf-harness"
 fi
 if [[ "$INSPECT" == "true" ]]; then
     if [[ "$INSPECT_BRK" == "true" ]]; then

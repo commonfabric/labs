@@ -1,0 +1,262 @@
+{
+  "schema": {
+    "name": "Event",
+    "revision": 5
+  },
+  "id": "evt_0001",
+  "session": "ses_7f3a",
+  "position": 1,
+  "time": 1797238801000,
+  "turn": "turn_1",
+  "run": "run_1",
+  "kind": "turn-started",
+  "body": {
+    "turn": "turn_1",
+    "run": "run_1",
+    "parts": [
+      {
+        "role": "direct-command",
+        "text": "Order two sourdough loaves for Friday.",
+        "raw": {
+          "stated_role": "direct-command",
+          "stated_label": {
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
+            "integrity": [
+              {
+                "authored_by": {
+                  "sender": "did:key:z6MkAda"
+                }
+              }
+            ]
+          },
+          "label": {
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
+            "integrity": [
+              {
+                "authored_by": {
+                  "sender": "did:key:z6MkAda"
+                }
+              }
+            ]
+          },
+          "evidence": {
+            "source": "prompt",
+            "influence": {
+              "role": "direct-command",
+              "kernel_name": "harness",
+              "surface": "console",
+              "subject": "did:key:z6MkAda",
+              "event_id": "capture-4412",
+              "slot_digest": [
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17,
+                17
+              ],
+              "value_digest": [
+                163,
+                153,
+                47,
+                151,
+                168,
+                104,
+                150,
+                26,
+                32,
+                108,
+                92,
+                196,
+                17,
+                10,
+                97,
+                133,
+                144,
+                6,
+                172,
+                54,
+                250,
+                145,
+                61,
+                52,
+                151,
+                123,
+                11,
+                140,
+                18,
+                235,
+                231,
+                43
+              ],
+              "snapshot_digest": null,
+              "target_path": null
+            },
+            "label": {
+              "confidentiality": [
+                [
+                  {
+                    "user": "did:key:z6MkAda"
+                  }
+                ]
+              ],
+              "integrity": [
+                {
+                  "authored_by": {
+                    "sender": "did:key:z6MkAda"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    ]
+  },
+  "labels": {
+    "event": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          }
+        ]
+      ],
+      "integrity": [
+        {
+          "authored_by": {
+            "sender": "did:key:z6MkAda"
+          }
+        }
+      ]
+    },
+    "conversation": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          }
+        ]
+      ],
+      "integrity": [
+        {
+          "prompt_slot_influence": {
+            "role": "direct-command",
+            "kernel_name": "harness",
+            "surface": "console",
+            "subject": "did:key:z6MkAda",
+            "event_id": "capture-4412",
+            "slot_digest": [
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17
+            ],
+            "value_digest": [
+              163,
+              153,
+              47,
+              151,
+              168,
+              104,
+              150,
+              26,
+              32,
+              108,
+              92,
+              196,
+              17,
+              10,
+              97,
+              133,
+              144,
+              6,
+              172,
+              54,
+              250,
+              145,
+              61,
+              52,
+              151,
+              123,
+              11,
+              140,
+              18,
+              235,
+              231,
+              43
+            ],
+            "snapshot_digest": null,
+            "target_path": null
+          }
+        }
+      ]
+    }
+  }
+}

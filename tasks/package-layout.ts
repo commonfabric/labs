@@ -2,9 +2,7 @@
  * Where the repository keeps its packages.
  *
  * A package is a directory directly under one of {@link PACKAGE_PARENTS}, or
- * one of {@link TOP_LEVEL_PACKAGES}. A package is usually one workspace
- * member, but it can hold several: `connectors` holds one member for each part
- * of each connector.
+ * one of {@link TOP_LEVEL_PACKAGES}.
  */
 
 import { existsSync } from "@std/fs/exists";
@@ -12,11 +10,13 @@ import { existsSync } from "@std/fs/exists";
 /** The directories whose subdirectories are packages. */
 export const PACKAGE_PARENTS = ["base", "runtime"] as const;
 
+/** Compiled-row sources share the pattern categories and have their own checker. */
+export const ROW_PATTERNS_DIR = "patterns";
+
 /** The packages that sit at the top level of the repository. */
 export const TOP_LEVEL_PACKAGES = [
-  "connectors",
   "dashboard",
-  "patterns",
+  ROW_PATTERNS_DIR,
 ] as const;
 
 /** Every directory holding package source, repository-relative. */
@@ -46,8 +46,8 @@ export function packageDirOf(path: string): string | undefined {
 
 /**
  * A path with its package's parent directory removed. Test records name a
- * workspace member this way: `runtime/runner` is `runner`. A path below no
- * parent directory, such as `connectors/agents/host`, is returned unchanged.
+ * workspace member this way: `runtime/client` is `client`. A path below no
+ * parent directory, such as `dashboard`, is returned unchanged.
  */
 export function withoutPackageParent(path: string): string {
   const parent = PACKAGE_PARENTS.find((dir) => path.startsWith(`${dir}/`));
@@ -79,13 +79,13 @@ export function packageDirNamed(root: string, name: string): string {
 
 /**
  * The order dependencies run in between the places packages live. A package
- * imports from packages in its own place or an earlier one; `connectors`,
- * `dashboard`, and `patterns` share the last place.
+ * imports from packages in its own place or an earlier one. Top-level
+ * packages share the last place.
  */
 const DEPENDENCY_ORDER: readonly (readonly string[])[] = [
   ["base"],
   ["runtime"],
-  ["connectors", "dashboard", "patterns"],
+  TOP_LEVEL_PACKAGES,
 ];
 
 /**

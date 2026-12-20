@@ -68,7 +68,10 @@ export function readKeyFile(
   // skipped, and the file read as a different identity than it holds. A
   // marker is a BEGIN after a dash and nothing but punctuation, damaged or
   // not; a BEGIN in the text around the blocks is not one.
-  if ((text.match(/-[^A-Za-z0-9\s]*BEGIN/g) ?? []).length !== blocks.length) {
+  if (
+    (text.match(/-[^A-Za-z0-9\s]*BEGIN/g) ?? []).length !== blocks.length ||
+    (text.match(/-[^A-Za-z0-9\s]*END/g) ?? []).length !== blocks.length
+  ) {
     throw new SyntaxError("The input holds a PEM block that is not a key.");
   }
   const found: { pkcs8?: Uint8Array; mldsa65Seed?: Uint8Array } = {};
@@ -88,7 +91,13 @@ export function readKeyFile(
     if (!PADDED_BASE64.test(body)) {
       throw new SyntaxError("The PEM body is not padded base64.");
     }
-    found[field] = base64pad.baseDecode(body);
+    const decoded = base64pad.baseDecode(body);
+    if (field === "mldsa65Seed" && decoded.length !== 32) {
+      throw new SyntaxError(
+        `An ML-DSA-65 seed is 32 bytes; this one is ${decoded.length}.`,
+      );
+    }
+    found[field] = decoded;
   }
   if (found.pkcs8 !== undefined) {
     return { pkcs8: found.pkcs8, mldsa65Seed: found.mldsa65Seed };

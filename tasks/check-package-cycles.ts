@@ -19,7 +19,7 @@
  * all — the list may only shrink, and an entry that has been fixed has to go.
  *
  * Scope is production source. A test reaches for whatever it needs to drive the
- * thing under test — a runner test starts a toolshed server, a package's own
+ * thing under test — a shell test starts the native server, a package's own
  * integration tests import the harness that runs them — and treating that as a
  * layering claim would collapse most of the workspace into one group and say
  * nothing. Excluded, therefore: any file under a `test`, `tests`, `integration`,
@@ -28,16 +28,13 @@
  * `patterns` keep a test beside its subject.
  *
  * An edge is one file naming another package, either by package name
- * (`@commonfabric/runner`, or a subpath export of it) or by a relative path
- * that climbs out of its own package (`../../runner/src/cell.ts`). Both spell
+ * (`@commonfabric/client`, or a subpath export of it) or by a relative path
+ * that climbs out of its own package (`../../client/src/address.ts`). Both spell
  * the same dependency, and the second is common enough here that ignoring it
  * would leave a hole. Which package a file or a specifier belongs to is decided
  * by the workspace member list rather than by the shape of the path, because
- * neither follows from the other. A member's directory name is not its package
- * name — `connectors/agents/connector` publishes
- * `@commonfabric/agents-connector` — and a member can sit several directories
- * below the directory holding its package, as that one does, so the longest
- * matching member owns a file rather than the first path segment.
+ * neither follows from the other. A member declares its own package name.
+ * The longest matching member path owns a file.
  *
  * A type-only import counts. It disappears before the code runs, so it cannot
  * deadlock a module graph, but it still means one package's source cannot be
@@ -53,10 +50,15 @@
  * `root` is the repository to scan, and defaults to the one holding this file.
  */
 
+import { exists } from "@std/fs/exists";
 import { walk } from "@std/fs/walk";
 import { parse as parseJsonc } from "@std/jsonc";
 import { dirname, fromFileUrl, relative, resolve } from "@std/path";
-import { packageDirOf, withoutPackageParent } from "./package-layout.ts";
+import {
+  packageDirOf,
+  ROW_PATTERNS_DIR,
+  withoutPackageParent,
+} from "./package-layout.ts";
 import { gitLsFiles } from "./repository-files.ts";
 import { runOnRoot } from "./root-argument.ts";
 
@@ -71,26 +73,8 @@ export interface AllowedCycle {
   readonly reason: string;
 }
 
-// The cycles this check found in the tree when it was written. Each is a real
-// layering defect. Removing one is the point of the entry: break the cycle,
-// delete the line, and this check confirms it is gone.
-export const ALLOWLIST: readonly AllowedCycle[] = [
-  {
-    packages: ["memory", "runner"],
-    reason:
-      "memory's v2 query planner drives runner's schema traversal through " +
-      "@commonfabric/runner/graph-query, and reaches runner's schema-document " +
-      "registry, while runner's storage and ACL layers are written against " +
-      "memory's interfaces and runner's traversal takes the shared scope_key " +
-      "vocabulary (resolveScopeKey) from @commonfabric/memory/v2.",
-  },
-  {
-    packages: ["html", "runtime-client"],
-    reason: "html's main-thread applicator and debug helpers speak the " +
-      "runtime-client protocol, while runtime-client's protocol types and " +
-      "worker backend are defined in terms of html's VDOM operations.",
-  },
-];
+/** Mutual dependencies allowed between workspace packages. */
+export const ALLOWLIST: readonly AllowedCycle[] = [];
 
 const CODE_EXTENSIONS = new Set([".ts", ".tsx", ".mts"]);
 
@@ -133,10 +117,7 @@ export function extractSpecifiers(source: string): string[] {
  * with the package's parent directory removed, or undefined for a path in no
  * member.
  *
- * The longest matching member wins, because a member can sit inside another
- * member's package directory: `connectors/agents/connector` is its
- * own package, and a file of its own is not a file of anything named
- * `connectors`.
+ * The longest matching member wins when workspace members nest.
  */
 export function packageOfPath(
   path: string,
@@ -246,6 +227,13 @@ export async function readWorkspace(root: string): Promise<Workspace> {
       }
       break;
     }
+  }
+  // Compiled patterns are a source package without a Deno manifest.
+  if (
+    !members.includes(ROW_PATTERNS_DIR) &&
+    await exists(resolve(root, ROW_PATTERNS_DIR))
+  ) {
+    members.push(ROW_PATTERNS_DIR);
   }
   return { members, names };
 }

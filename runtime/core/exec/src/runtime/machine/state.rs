@@ -1,0 +1,1727 @@
+//! Read-your-writes rows and kernel-checked staging.
+
+use std::rc::Rc;
+
+use commonfabric_core_ir::{
+    identity::{Cause, Id, mint},
+    plan::*,
+};
+use commonfabric_core_kernel::{
+    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
+    decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
+};
+
+use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
+use crate::{
+    eval::EventOrigin,
+    runtime::{Change, Destination, Read, Reference, Row, RowKey, SnapshotReader, Staged, World},
+};
+
+impl Machine<'_, '_, '_> {
+    pub(super) fn reference(value: &Datum) -> Step<&Reference> {
+        match &*value.value {
+            Value::Reference(reference) => Ok(reference),
+            _ => Err(Failure::invalid_value()),
+        }
+    }
+
+    pub(super) fn row_key(value: &Datum) -> Step<&RowKey> {
+        match Self::reference(value)? {
+            Reference::Row(row) => Ok(row),
+            _ => Err(Failure::invalid_value()),
+        }
+    }
+
+    pub(super) fn handle(value: &Datum) -> Step<Id> {
+        match Self::reference(value)? {
+            Reference::Handle(id) => Ok(*id),
+            _ => Err(Failure::invalid_value()),
+        }
+    }
+
+    pub(super) fn row(&self, key: &RowKey) -> Option<&Row> {
+        if let Some(target) = self.environment.world.references.get(key) {
+            return target.get(self.environment.session).ok();
+        }
+        match self.overlay.rows.get(key) {
+            Some(row) => row.as_ref(),
+            None if self.environment.in_scope(key) => self
+                .environment
+                .world
+                .rows
+                .get(key)
+                .or_else(|| self.overlay.fetched.get(key)),
+            None => None,
+        }
+    }
+
+    pub(super) fn use_read_label(&mut self, label: &TimedLabel) -> Step<()> {
+        if let Some(inputs) = &mut self.handler_inputs
+            && inputs.last() != Some(label)
+        {
+            inputs.push(label.clone());
+        }
+        self.operand(label)?;
+        self.branch_on()?;
+        if !self
+            .labels
+            .can_access_id(self.environment.session.clearance(), label)?
+        {
+            return Err(Failure::read_refused());
+        }
+        Ok(())
+    }
+
+    /// Resolves the existence label shared by present and absent observations.
+    pub(super) fn relation_existence(&mut self, relation: RelationId) -> Step<TimedLabel> {
+        crate::cfc::membership(self.environment.world, relation, self.labels)
+            .map_err(|_| Failure::policy_unavailable())
+    }
+
+    /// Records the row dependency before resolving its membership label.
+    fn link_label(&mut self, key: &RowKey, link: &Datum) -> Step<TimedLabel> {
+        if self.trace_reads {
+            self.overlay.reads.rows.insert(key.clone());
+        }
+        let relation = self.relation_existence(key.relation)?;
+        Self::join(self.labels, &relation, &link.label)
+    }
+
+    fn observe_existence(&mut self, key: &RowKey, link: &Datum) -> Step<()> {
+        let label = self.link_label(key, link)?;
+        self.use_read_label(&label)?;
+        if let Some(target) = self.environment.world.references.get(key) {
+            target
+                .get(self.environment.session)
+                .map_err(|_| Failure::read_refused())?;
+        }
+        let last_existence = self
+            .row(key)
+            .map(|row| &row.existence)
+            .or_else(|| {
+                self.overlay
+                    .staged
+                    .iter()
+                    .rev()
+                    .find_map(|entry| match &entry.change {
+                        Change::Remove(row) if row == key => Some(&entry.label),
+                        _ => None,
+                    })
+            })
+            .or_else(|| {
+                self.environment
+                    .world
+                    .tombstones
+                    .get(key)
+                    .filter(|_| self.environment.in_scope(key))
+            });
+        if let Some(actual) = last_existence.cloned() {
+            let label = Self::join(self.labels, &label, &actual)?;
+            self.use_read_label(&label)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<&Row> {
+        self.observe_existence(key, link)?;
+        // Updating the observation leaves the overlay and snapshot unchanged.
+        // Borrow the authenticated row so field reads copy only that field.
+        Ok(self.row(key).ok_or(RunFault::MissingRow)?)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn scan_references(&mut self, relation: RelationId) -> Step<Slot> {
+        self.overlay.reads.scans.insert(relation);
+        let label = self.relation_existence(relation)?;
+        self.use_read_label(&label)?;
+        let world = self.environment.world;
+        let mut keys = Vec::new();
+        let mut records = crate::runtime::RowTable::default();
+        let start = RowKey::start(relation);
+        // Probe only a bounded prefix of this partition. A full prefix
+        // selects key-only accounting. The traversal below still observes
+        // every membership and order label, including for an early match.
+        let cursor = world.rows.len().saturating_add(self.overlay.rows.len()) > super::MAX_ELEMENTS
+            && world
+                .rows
+                .range(start.clone()..)
+                .take_while(|(key, _)| key.relation == relation)
+                .filter(|(key, _)| {
+                    self.environment.in_scope(key)
+                        && !matches!(self.overlay.rows.get(key), Some(None))
+                })
+                .map(|_| ())
+                .chain(
+                    self.overlay
+                        .rows
+                        .range(start.clone()..)
+                        .take_while(|(key, _)| key.relation == relation)
+                        .filter(|(key, row)| row.is_some() && !world.rows.contains_key(key))
+                        .map(|_| ()),
+                )
+                .nth(super::MAX_ELEMENTS)
+                .is_some();
+        let snapshot = world
+            .rows
+            .range(start.clone()..)
+            .take_while(|(key, _)| key.relation == relation);
+        for (key, _) in snapshot {
+            if !self.environment.in_scope(key) {
+                continue;
+            }
+            self.charge(1)?;
+            keys.push(key.clone());
+            if let Some(value) = self.scan_reference(key, cursor)? {
+                records.insert(key.clone(), value);
+            }
+        }
+        let mut bound = std::ops::Bound::Included(start);
+        while let Some((key, _)) = {
+            self.overlay
+                .rows
+                .range((bound, std::ops::Bound::Unbounded))
+                .next()
+        } {
+            if key.relation != relation {
+                break;
+            }
+            let key = key.clone();
+            bound = std::ops::Bound::Excluded(key.clone());
+            self.charge(1)?;
+            if !world.rows.contains_key(&key)
+                && let Some(value) = self.scan_reference(&key, cursor)?
+            {
+                records.insert(key, value);
+            }
+        }
+        let sort_cost =
+            |n: usize| (n as u64).saturating_mul(u64::from(usize::BITS - n.leading_zeros()));
+        self.charge(sort_cost(records.len()))?;
+        world.sort_keys(&mut keys);
+        self.charge(self.overlay.staged.len() as u64)?;
+        let mut reordered = false;
+        for i in 0..self.overlay.staged.len() {
+            let entry = &self.overlay.staged[i];
+            if let Change::Create(key, _) | Change::MoveAfter(key, _) = &entry.change
+                && key.relation == relation
+            {
+                let label = entry.label.clone();
+                self.use_read_label(&label)?;
+                if !reordered {
+                    self.charge(sort_cost(keys.len()) + keys.len() as u64)?;
+                    self.allocate(keys.len().saturating_mul(128))?;
+                    reordered = true;
+                }
+                if matches!(self.overlay.staged[i].change, Change::Create(..)) {
+                    self.charge(1)?;
+                    self.allocate(128)?;
+                } else {
+                    self.charge(keys.len() as u64)?;
+                }
+                self.overlay.staged[i].change.reorder(&mut keys);
+            }
+        }
+        if reordered {
+            self.allocate(records.len().saturating_mul(128))?;
+        }
+        let len = records.len();
+        let entries = keys
+            .into_iter()
+            .filter_map(|key| records.remove(&key).map(|label| (key, label)));
+        if len > super::MAX_ELEMENTS {
+            let mut rows = Vec::with_capacity(len);
+            rows.extend(entries);
+            return Ok(Slot::scan(rows.into(), self.operation_label()?));
+        }
+        let items = entries
+            .map(|(key, label)| Datum::new(Value::Reference(Reference::Row(key)), label))
+            .collect();
+        self.result(Value::Array(items), false)
+    }
+
+    fn scan_reference(&mut self, key: &RowKey, cursor: bool) -> Step<Option<TimedLabel>> {
+        let Some(row) = self.row(key) else {
+            return Ok(None);
+        };
+        let label = row.existence.clone();
+        // Keep the reference cost for materialized scans. The cursor
+        // copies no fields and pays for field reads on demand.
+        let fields = if cursor { 0 } else { row.fields.len() };
+        self.charge(fields as u64 + 1)?;
+        self.allocate(fields.saturating_mul(64).saturating_add(256))?;
+        if let Some((_, order)) = self.environment.world.row_order.get(key) {
+            self.use_read_label(order)?;
+        }
+        self.use_read_label(&label)?;
+        self.operation_label().map(Some)
+    }
+
+    pub(super) fn exists(&mut self, link: &Datum) -> Step<bool> {
+        let key = Self::row_key(link)?;
+        self.observe_existence(key, link)?;
+        Ok(self.row(key).is_some())
+    }
+
+    /// A row or field projection binds its result to the current overlay.
+    pub(super) fn project_field(
+        &mut self,
+        frame: &Frame<'_>,
+        key: &RowKey,
+        field: FieldId,
+        link: &Datum,
+    ) -> Step<Datum> {
+        if self.in_unconditional_entry(frame) {
+            self.provenance
+                .read(key.relation, key.id, field, frame.slots.len());
+        }
+        let value = self.read_field(key, field, link)?;
+        if link.selected {
+            self.without_authorship(value)
+        } else {
+            Ok(value)
+        }
+    }
+
+    pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
+        let column = FieldUse {
+            relation: key.relation,
+            field,
+        };
+        if self.plan.interface.field_scopes.contains_key(&column)
+            && !self.environment.world.scoped_fields.contains(&column)
+        {
+            return Err(Failure::policy_unavailable());
+        }
+        let declared = self
+            .environment
+            .world
+            .field_labels
+            .get(&(key.relation, field))
+            .ok_or_else(Failure::policy_unavailable)?
+            .clone();
+        self.use_read_label(&declared)?;
+        let row = self.existence(key, link)?;
+        let mut value = row
+            .fields
+            .get(&field)
+            .cloned()
+            .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
+        let definition = self
+            .plan
+            .relations
+            .get(&key.relation)
+            .and_then(|relation| relation.fields.get(&field))
+            .ok_or_else(Failure::invalid_plan)?;
+        // RULING-PENDING(LABEL-95) Moving a stored position can reveal
+        // a later edit whose label differs from the original selection.
+        if let Some((address, version)) = self.position_binding(&(key.clone(), field)) {
+            let address = address.clone();
+            let (source, column) = &address;
+            self.observe_existence(source, link)?;
+            let source_floor = self
+                .environment
+                .world
+                .field_labels
+                .get(&(source.relation, *column))
+                .ok_or_else(Failure::read_refused)?;
+            self.use_read_label(source_floor)?;
+            let label = self
+                .row(source)
+                .and_then(|r| r.fields.get(column))
+                .ok_or_else(Failure::read_refused)?
+                .label
+                .clone();
+            self.use_read_label(&label)?;
+            // A direct copy of an anchored selection into a new row keeps the
+            // current source and version. Equal numeric offsets alone confer no binding.
+            if let Some(version) = version {
+                let payload = match &*value.value {
+                    Value::Some(inner) => &inner.value,
+                    _ => &value.value,
+                };
+                if matches!(**payload, Value::Record(_)) {
+                    self.bind_text(
+                        payload,
+                        address.clone(),
+                        crate::runtime::collaborative::TextWrite::Position {
+                            source: address,
+                            version,
+                        },
+                    );
+                }
+            }
+        }
+        self.use_read_label(&value.label)?;
+        if self.trace_reads {
+            self.overlay
+                .reads
+                .fields
+                .insert((key.clone(), field), value.clone());
+        }
+        self.check_field_integrity(&definition.ty, &value.label)?;
+        self.remember_representation(&value)?;
+        let observed = self.operation_label()?;
+        value.label = self.overwrite_label(&observed, &value.label)?;
+        Ok(value)
+    }
+
+    /// Checks the event before any user code can ignore or project away a requirement.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn check_event(&mut self, id: HandlerId, event: Option<&Datum>) -> Step<()> {
+        let handler = &self.plan.handlers[&id];
+        // RULING-PENDING(LABEL-94) A gesture identifies this exact invocation.
+        if let Some(&policy) = self.plan.interface.trusted_actions.get(&id) {
+            let reviewed = self
+                .environment
+                .world
+                .reviewed_events
+                .get(&(id, policy))
+                .ok_or_else(Failure::read_refused)?;
+            if Some(reviewed) != event {
+                return Err(Failure::read_refused());
+            }
+            #[cfg(target_arch = "wasm32")]
+            return Err(Failure::policy_unavailable());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let contract = self.plan.policies[&policy]
+                    .condition(atom_kind::UI_ACTION)
+                    .and_then(|atom| atom.ui_contract())
+                    .ok_or_else(Failure::invalid_plan)?;
+                let Value::Record(values) = &*reviewed.value else {
+                    return Err(Failure::invalid_value());
+                };
+                let mut rows = values
+                    .values()
+                    .filter_map(|value| Self::row_key(value).ok());
+                let row = rows.next().ok_or_else(Failure::invalid_value)?;
+                if rows.next().is_some()
+                    || !self.environment.session.reviewed(
+                        self.environment.plan.hash(),
+                        Some(id),
+                        self.ingress,
+                        row,
+                        &contract,
+                    )
+                {
+                    return Err(Failure::policy_unavailable());
+                }
+            }
+        }
+        let requirement = handler
+            .exported_verb
+            .map(|id| {
+                self.plan
+                    .interface
+                    .verbs
+                    .get(&id)
+                    .ok_or(RunFault::InvalidPlan)
+            })
+            .transpose()?
+            .and_then(|verb| verb.caller_requirements);
+        if let Some(id) = requirement {
+            self.check_integrity(Some(id), &event.ok_or_else(Failure::invalid_value)?.label)?;
+        }
+        let Some(TypeDef::Row { fields }) =
+            self.plan.types.get(handler.argument_row_type.0 as usize)
+        else {
+            return Ok(());
+        };
+        let Some(Value::Record(values)) = event.map(|v| &*v.value) else {
+            return Err(Failure::invalid_value());
+        };
+        if let Some(floors) = self.plan.interface.event_floors.get(&id) {
+            for (field, policy) in floors {
+                let floor = self
+                    .environment
+                    .world
+                    .policies
+                    .get(policy)
+                    .ok_or_else(Failure::policy_unavailable)?;
+                let actual = values.get(&field.0).ok_or_else(Failure::invalid_value)?;
+                if !self.labels.can_write_ids(floor, &actual.label)? {
+                    return Err(Failure::read_refused());
+                }
+                self.use_read_label(floor)?;
+            }
+        }
+        // RULING-PENDING(LABEL-93) Read the referenced evidence before dispatch.
+        if let Some(checks) = self.plan.interface.member_requirements.get(&id) {
+            for (field, check) in checks {
+                let row = values.get(&field.0).ok_or_else(Failure::invalid_value)?;
+                let instance = self.read_field(Self::row_key(row)?, check.via, row)?;
+                let member = self
+                    .environment
+                    .world
+                    .member_values
+                    .get(&(
+                        Self::handle(&instance)?,
+                        check.interface,
+                        Some(check.export),
+                    ))
+                    .ok_or_else(Failure::read_refused)?;
+                self.use_read_label(&member.label)?;
+                self.check_integrity(Some(check.policy), &member.label)?;
+            }
+        }
+        for (id, field) in fields {
+            self.check_event_field(field, values.get(&id.0))?;
+        }
+        Ok(())
+    }
+
+    fn check_event_field(&mut self, field: &FieldType, value: Option<&Datum>) -> Step<()> {
+        let Some(value) = value else {
+            return if field.optional {
+                Ok(())
+            } else {
+                Err(Failure::invalid_value())
+            };
+        };
+        if field.optional && matches!(*value.value, Value::Undefined) {
+            return Ok(());
+        }
+        self.check_field_integrity(field, &value.label)?;
+        if field.requires_integrity.is_some() {
+            self.remember_representation(value)?;
+        }
+        if let Some(TypeDef::Record { fields }) = self.plan.types.get(field.ty.0 as usize) {
+            let inner = match &*value.value {
+                Value::Some(child) => &*child.value,
+                value => value,
+            };
+            let Value::Record(values) = inner else {
+                return Err(Failure::invalid_value());
+            };
+            self.charge(1)?;
+            for (id, field) in fields {
+                self.check_event_field(field, values.get(id))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn resolve<'a>(labels: &'a LabelDictionary, label: &'a TimedLabel) -> Step<&'a FactoredLabel> {
+        labels.resolve(label).map_err(Failure::from)
+    }
+
+    /// Retains evidence only for the exact reference witnessed in this run.
+    fn remember_representation(&mut self, value: &Datum) -> Step<()> {
+        let inner = match &*value.value {
+            Value::Some(child) => &*child.value,
+            value => value,
+        };
+        if let Value::Reference(Reference::Row(key)) = inner {
+            for atom in Self::resolve(self.labels, &value.label)?.integrity() {
+                if let IntegrityAtom::RepresentsPrincipal { subject } = atom {
+                    let prior = self.represented_rows.insert(key.clone(), subject.clone());
+                    if prior.is_some_and(|other| other != *subject) {
+                        return Err(Failure::read_refused());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies the field's integrity requirement to its stored evidence.
+    pub(super) fn check_field_integrity(
+        &mut self,
+        field: &FieldType,
+        label: &TimedLabel,
+    ) -> Step<()> {
+        self.check_integrity(field.requires_integrity, label)
+    }
+
+    /// Withholds a required-integrity argument or field at the read boundary.
+    pub(super) fn check_integrity(
+        &mut self,
+        requirement: Option<PolicyId>,
+        label: &TimedLabel,
+    ) -> Step<()> {
+        if let Some(requirement) = requirement {
+            self.operand(label)?;
+            self.branch_on()?;
+            if !self.meets_requirement(requirement, label)? {
+                return Err(Failure::read_refused());
+            }
+        }
+        Ok(())
+    }
+
+    fn principal(&mut self) -> Step<Text> {
+        let value = self
+            .environment
+            .session
+            .parameter(&ParameterSource::Viewer, self.labels)
+            .ok_or_else(Failure::policy_unavailable)?;
+        self.use_read_label(&value.label)?;
+        match &*value.value {
+            Value::Principal(principal) => Ok(principal.clone()),
+            _ => Err(Failure::invalid_value()),
+        }
+    }
+
+    fn subject(&mut self, atom: &PolicyAtom) -> Step<String> {
+        let text = match atom.parameters.as_slice() {
+            [AtomParameter::Principal { value }] => value.clone(),
+            [
+                AtomParameter::Context {
+                    value: ContextValue::Principal,
+                },
+            ] => self.principal()?,
+            _ => return Err(Failure::invalid_plan()),
+        };
+        String::from_utf16(&text.to_utf16()).map_err(|_| Failure::invalid_value())
+    }
+
+    /// Checks subject-bearing claims against the stored value before any computation.
+    pub(super) fn meets_requirement(&mut self, id: PolicyId, label: &TimedLabel) -> Step<bool> {
+        if let Some(policy) = self.plan.policies.get(&id)
+            && let Some(value) = self.matches_claim(&policy.integrity, label)?
+        {
+            return Ok(value);
+        }
+        let floor = self
+            .environment
+            .world
+            .integrity
+            .get(&id)
+            .ok_or_else(Failure::policy_unavailable)?;
+        Ok(self.labels.satisfies_integrity_id(floor, label)?)
+    }
+
+    fn matches_claim(&mut self, expr: &IntegrityExpr, label: &TimedLabel) -> Step<Option<bool>> {
+        self.charge(1)?;
+        match expr {
+            IntegrityExpr::Atom { atom } => {
+                let pattern = match atom.kind {
+                    atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
+                        sender: Some(self.subject(atom)?),
+                        message_id: None,
+                    },
+                    atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
+                        subject: self.subject(atom)?,
+                    },
+                    _ => return Ok(None),
+                };
+                Ok(Some(integrity_satisfies_floor(
+                    Self::resolve(self.labels, label)?.integrity(),
+                    &[pattern],
+                    &Default::default(),
+                )))
+            }
+            IntegrityExpr::All { terms } | IntegrityExpr::Any { terms } => {
+                let all = matches!(expr, IntegrityExpr::All { .. });
+                let mut unknown = false;
+                for term in terms {
+                    match self.matches_claim(term, label)? {
+                        Some(value) if value != all => return Ok(Some(value)),
+                        None => unknown = true,
+                        _ => {}
+                    }
+                }
+                Ok((!unknown).then_some(all))
+            }
+            IntegrityExpr::None => Ok(None),
+        }
+    }
+
+    /// Checks mandatory clauses for the actual target before producing any
+    /// witnesses. A signed review never grants authority over a sibling row.
+    fn conditions(&mut self, key: &RowKey, id: Option<PolicyId>) -> Step<Vec<IntegrityAtom>> {
+        let Some(policy) = id.map(|id| &self.plan.policies[&id]) else {
+            return Ok(vec![]);
+        };
+        let mut evidence = vec![];
+        if let Some(owner) = policy.condition(atom_kind::OWNER_PRINCIPAL) {
+            let subject = self.subject(owner)?;
+            if !self.environment.session.owns(&subject.as_str().into()) {
+                return Err(Failure::policy_unavailable());
+            }
+        }
+        if let Some(action) = policy.condition(atom_kind::UI_ACTION) {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (action, key);
+                return Err(Failure::policy_unavailable());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let contract = action.ui_contract().ok_or_else(Failure::invalid_plan)?;
+                if !self.environment.session.reviewed(
+                    self.environment.plan.hash(),
+                    self.handler,
+                    self.ingress,
+                    key,
+                    &contract,
+                ) {
+                    return Err(Failure::policy_unavailable());
+                }
+                evidence.extend(contract.required_event_integrity);
+            }
+        }
+        if let Some(add) = policy.condition(atom_kind::ADD_INTEGRITY) {
+            evidence.extend(
+                add.parameters
+                    .first()
+                    .and_then(AtomParameter::certifications)
+                    .ok_or_else(Failure::invalid_plan)?,
+            );
+        }
+        if !evidence.is_empty() && self.handler.is_none() {
+            return Err(Failure::policy_unavailable());
+        }
+        self.charge(evidence.len() as u64)?;
+        Ok(evidence
+            .into_iter()
+            .map(|policy_id| IntegrityAtom::PolicyCertified {
+                policy_id,
+                enforcer: None,
+            })
+            .collect())
+    }
+
+    /// Resolves declared current-principal claims for this exact write.
+    fn attest(
+        &mut self,
+        key: &RowKey,
+        field: FieldId,
+        datum: &mut Datum,
+        creating: bool,
+        site: Option<&InstructionSite>,
+        staged: usize,
+    ) -> Step<()> {
+        let column = &self.plan.relations[&key.relation].fields[&field];
+        let mut evidence = self.conditions(key, column.write_ceiling)?;
+        if column.ty.requires_integrity.is_some()
+            && let Some(site) = site
+        {
+            evidence.extend(self.copied_integrity(site, datum)?);
+        }
+        if !evidence.is_empty() && !self.writer_allowed(&Destination::Field(key.relation, field)) {
+            return Err(Failure::policy_unavailable());
+        }
+        let policy = column.floor.map(|id| &self.plan.policies[&id]);
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/50
+        for (atom, kind) in policy
+            .and_then(|p| p.authorship.as_ref())
+            .into_iter()
+            .map(|a| (a, atom_kind::AUTHORED_BY))
+            .chain(
+                policy
+                    .and_then(|p| p.represented_principal.as_ref())
+                    .into_iter()
+                    .map(|a| (a, atom_kind::REPRESENTS_PRINCIPAL)),
+            )
+        {
+            if atom.kind != kind
+                || !matches!(
+                    atom.parameters.as_slice(),
+                    [AtomParameter::Context {
+                        value: ContextValue::Principal
+                    }]
+                )
+            {
+                return Err(Failure::invalid_plan());
+            }
+            let subject = self.subject(atom)?;
+            let handler = self
+                .handler
+                .and_then(|id| self.plan.handlers.get(&id))
+                .ok_or_else(Failure::policy_unavailable)?;
+            let declared = if creating {
+                handler.effects.creates.contains(&key.relation)
+            } else {
+                handler.effects.writes.contains(&FieldUse {
+                    relation: key.relation,
+                    field,
+                }) || handler
+                    .effects
+                    .writes_through_parameters
+                    .values()
+                    .any(|fields| fields.contains(&field))
+            };
+            if !declared || !self.writer_allowed(&Destination::Field(key.relation, field)) {
+                crate::cfc::Cause::Policy.refused();
+                return Err(Failure::policy_unavailable());
+            }
+            let claim = if kind == atom_kind::AUTHORED_BY {
+                IntegrityAtom::AuthoredBy {
+                    sender: subject,
+                    message_id: None,
+                }
+            } else {
+                // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
+                match &*datum.value {
+                    Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
+                    Value::Reference(Reference::Row(row))
+                        if self.represented_rows.get(row) == Some(&subject) => {}
+                    _ => return Err(Failure::policy_unavailable()),
+                }
+                IntegrityAtom::RepresentsPrincipal { subject }
+            };
+            if !creating
+                && column
+                    .write_ceiling
+                    .and_then(|id| {
+                        self.plan.policies[&id]
+                            .condition(atom_kind::HANDLER)
+                            .or_else(|| {
+                                self.plan.policies[&id].condition(atom_kind::REVIEWED_HANDLER)
+                            })
+                    })
+                    .is_none()
+            {
+                // A vacuously satisfied conjunction names no writer.
+                crate::cfc::Cause::Policy.refused();
+                return Err(Failure::policy_unavailable());
+            }
+            if kind != atom_kind::AUTHORED_BY || self.environment.origin == EventOrigin::Session {
+                evidence.push(claim);
+            }
+        }
+        // LABEL-108 binds existing authorship to the copied value, independent of its destination.
+        if let Some(label) = self.passed_on.get(&(staged, field)) {
+            evidence.extend(
+                Self::resolve(self.labels, label)?
+                    .integrity()
+                    .iter()
+                    .filter(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                    .cloned(),
+            );
+        }
+        // Only an intact reference carries the upload witness. Derived
+        // strings and numbers pass through the ordinary integrity join.
+        fn collect_files(value: &Value, evidence: &mut Vec<IntegrityAtom>) {
+            if let Value::Blob(file) = value {
+                evidence.extend(crate::runtime::file_evidence(file));
+            }
+            for child in value.children() {
+                collect_files(&child.value, evidence);
+            }
+        }
+        collect_files(&datum.value, &mut evidence);
+        self.add_evidence(datum, evidence)
+    }
+
+    /// A reference can select an authored field even when the link itself
+    /// carries no evidence. The payload is frozen and depth-checked here.
+    fn can_supply_author(&self, value: &Datum) -> Step<bool> {
+        if matches!(*value.value, Value::Reference(_))
+            || self
+                .labels
+                .resolve(&value.label)?
+                .integrity()
+                .iter()
+                .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+        {
+            return Ok(true);
+        }
+        for child in value.children() {
+            if self.can_supply_author(child)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Checks provenance before a staged field can supply another write.
+    fn stage_input(
+        &mut self,
+        frame: &Frame<'_>,
+        key: &RowKey,
+        field: FieldId,
+        value: &mut Datum,
+        selected_destination: bool,
+    ) -> Step<()> {
+        let relevant =
+            !matches!(*value.value, Value::Undefined) && self.can_supply_author(value)?;
+        let copied = if relevant
+            && !selected_destination
+            && !value.selected
+            && self.in_unconditional_entry(frame)
+        {
+            let pc = frame.next - 1;
+            self.charge(pc as u64)?;
+            frame
+                .block
+                .copies_field(pc, field, frame.slots.len(), &self.provenance)
+        } else {
+            false
+        };
+        self.provenance.write(key.relation, key.id, field, copied);
+        if relevant && !copied {
+            self.strip_authorship(value)?;
+            if value.pending_selection {
+                *value = self.freeze(value.clone(), 0)?;
+            }
+        } else if copied && self.environment.origin == EventOrigin::Engine {
+            self.passed_on
+                .insert((self.overlay.staged.len(), field), value.label.clone());
+        }
+        Ok(())
+    }
+
+    fn add_evidence(&mut self, datum: &mut Datum, mut evidence: Vec<IntegrityAtom>) -> Step<()> {
+        if evidence.is_empty() {
+            return Ok(());
+        }
+        let observed = Self::resolve(self.labels, &datum.label)?;
+        evidence.extend_from_slice(observed.integrity());
+        stable_sort_by(&mut evidence, Ord::cmp);
+        evidence.dedup();
+        let value = FactoredLabel::new(
+            Label {
+                confidentiality: observed.confidentiality().to_vec(),
+                integrity: evidence,
+            },
+            observed.exchange_units().to_vec(),
+        )?;
+        datum.label = self.labels.intern(value)?;
+        Ok(())
+    }
+
+    fn writer_allowed(&self, destination: &Destination) -> bool {
+        let policy = match destination {
+            Destination::Field(relation, field) => {
+                self.plan.relations[relation].fields[field].write_ceiling
+            }
+            Destination::Membership(relation) => {
+                self.plan.relations[relation].policies.authorized_writers
+            }
+            _ => None,
+        };
+        let Some(writers) =
+            policy.and_then(|id| self.plan.policies[&id].authorized_writers.as_ref())
+        else {
+            return true;
+        };
+        writers.clauses.iter().all(|clause| {
+            clause.alternatives.iter().any(|atom| {
+                // Mandatory conditions are checked against the row by conditions().
+                if matches!(
+                    atom.kind,
+                    atom_kind::UI_ACTION | atom_kind::ADD_INTEGRITY | atom_kind::OWNER_PRINCIPAL
+                ) {
+                    return true;
+                }
+                let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
+                    return false;
+                };
+                matches!(atom.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER)
+                    && self.handler.is_some_and(|id| {
+                        if atom.kind == atom_kind::REVIEWED_HANDLER {
+                            #[cfg(target_arch = "wasm32")]
+                            return false;
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if !self.environment.session.permits_template(
+                                self.environment.plan().hash(),
+                                id,
+                                self.ingress,
+                            ) {
+                                return false;
+                            }
+                        }
+                        let artifact = self.environment.plan().hash().0;
+                        u32::try_from(*value).is_ok_and(|symbol| {
+                            authorize_write(
+                                &Writer {
+                                    artifact,
+                                    symbol: id.0,
+                                },
+                                &[Writer { artifact, symbol }],
+                            )
+                        })
+                    })
+            })
+        })
+    }
+
+    // Evaluate operands and observe the branch even when the host has
+    // no reader. Only an installed reader needs the request payload.
+    pub(super) fn read(&mut self, request: impl FnOnce() -> Read) -> Step<Datum> {
+        self.branch_on()?;
+        let reader = self
+            .environment
+            .snapshot_reader()
+            .ok_or_else(Failure::policy_unavailable)?;
+        self.read_from(reader, request())
+    }
+
+    fn read_from(&mut self, reader: &dyn SnapshotReader, request: Read) -> Step<Datum> {
+        let read = match reader.read(
+            request,
+            self.environment.world,
+            &self.overlay.staged,
+            &mut self.fuel,
+        ) {
+            Ok(value) => value,
+            Err(failed) => {
+                self.operand(&failed.label)?;
+                self.branch_on()?;
+                return Err(failed.fault.into());
+            }
+        };
+        self.operand(&read.work_label)?;
+        self.branch_on()?;
+        self.use_read_label(&read.value.label)?;
+        let mut value = read.value;
+        value.label = self.operation_label()?;
+        Ok(value)
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        frame: &Frame<'_>,
+        destination: Destination,
+        change: Change,
+    ) -> Step<()> {
+        if self.plan.functions[frame.function.0 as usize].kind != FunctionKind::Handler {
+            return Err(Failure::invalid_plan());
+        }
+        if let Change::Create(key, _) | Change::Set(key, ..) | Change::Remove(key) = &change {
+            for column in self
+                .plan
+                .interface
+                .field_scopes
+                .keys()
+                .filter(|c| c.relation == key.relation)
+            {
+                if !self.environment.world.scoped_fields.contains(column) {
+                    return Err(Failure::policy_unavailable());
+                }
+            }
+        }
+        if let Change::MoveAfter(key, _) = &change {
+            // A moved interval depends on the snapshot order, including its hidden contributors.
+            let world = self.environment.world;
+            for (_, (_, label)) in world
+                .row_order
+                .range(RowKey::start(key.relation)..)
+                .take_while(|(row, _)| row.relation == key.relation)
+            {
+                self.use_read_label(label)?;
+                self.charge(1)?;
+            }
+        }
+        let site = InstructionSite {
+            function: frame.function,
+            block_path: frame.path.clone(),
+            instruction: (frame.next - 1) as u32,
+        };
+        if let Change::Create(key, _)
+        | Change::Set(key, ..)
+        | Change::Remove(key)
+        | Change::MoveAfter(key, ..) = &change
+        {
+            let relation = &self.plan.relations[&key.relation];
+            if let RowKind::Statement { .. } = relation.kind {
+                let owner = relation.owner_column.ok_or_else(Failure::invalid_plan)?;
+                let row = match &change {
+                    Change::Create(_, row) => row,
+                    _ => self.row(key).ok_or(RunFault::MissingRow)?,
+                };
+                let issuer = row
+                    .fields
+                    .get(&owner)
+                    .cloned()
+                    .ok_or_else(Failure::invalid_value)?;
+                self.use_read_label(&issuer.label)?;
+                if matches!(&change, Change::Set(_, field, _) if *field == owner)
+                    || *issuer.value != Value::Principal(self.principal()?)
+                {
+                    return Err(RunFault::WriteRefused(site).into());
+                }
+            }
+        }
+        let label = self.operation_label()?;
+        self.overlay.staged.push(Staged {
+            bound_verbs: PlanTable::new(),
+            text: None,
+            change,
+            destination,
+            label,
+            site,
+        });
+        Ok(())
+    }
+
+    /// Checks writer authority, confidentiality and the declared integrity floor.
+    fn admit(
+        &mut self,
+        destination: &Destination,
+        label: &TimedLabel,
+        site: &InstructionSite,
+    ) -> Step<()> {
+        let policy = self
+            .environment
+            .world
+            .destinations
+            .get(destination)
+            .ok_or_else(Failure::policy_unavailable)?;
+        let existence_ceiling = match destination {
+            Destination::Membership(relation) => {
+                self.environment.world.existence_ceilings.get(relation)
+            }
+            _ => None,
+        };
+        if let Destination::Field(relation, field) = destination
+            && policy.integrity.is_none()
+        {
+            let relation = &self.plan.relations[relation];
+            let field = &relation.fields[field];
+            let requirement = field.write_requirement(&relation.policies);
+            if requirement
+                .is_some_and(|id| self.plan.policies[&id].integrity != IntegrityExpr::None)
+            {
+                crate::cfc::Cause::Integrity.refused();
+                return Err(Failure::policy_unavailable());
+            }
+        }
+        let allowed = self.writer_allowed(destination)
+            && (match existence_ceiling {
+                Some(ceiling) => self.labels.can_write_ids(label, ceiling)?,
+                None => true,
+            })
+            && self.labels.can_write_ids(label, &policy.ceiling)?
+            && match &policy.integrity {
+                Some(floor) => self.labels.satisfies_integrity_id(floor, label)?,
+                None => true,
+            };
+        if !allowed {
+            return Err(Failure::write_refused(site));
+        }
+        Ok(())
+    }
+
+    /// Only the installed entry handler can witness its own field writes.
+    fn stamp_field(&mut self, site: &InstructionSite, value: &mut Datum) -> Step<()> {
+        if let Some(inputs) = &self.handler_inputs
+            && self
+                .handler
+                .is_some_and(|h| self.plan.handlers[&h].function == site.function)
+            && let Some(operation) = self.verified_operation(site.function)?
+        {
+            value.label = self.labels.stamp(&value.label, inputs, &operation)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the whole batch under the dependencies of atomic admission.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn commit(&mut self) -> Step<()> {
+        self.operands = None;
+        let mut changes = std::mem::take(&mut self.overlay.staged);
+        let world = self.environment.world;
+        for entry in &changes {
+            self.operand(&entry.label)?;
+            if let Change::Create(_, row) = &entry.change {
+                for value in row.fields.values() {
+                    self.operand(&value.label)?;
+                }
+            }
+        }
+        let attempted = self.operation_label()?;
+        // Prior field labels bound the observation of atomic admission.
+        for entry in &changes {
+            if let Change::Set(key, field, _) = &entry.change
+                && let Some(previous) = previous_field_label(self.snapshot, key, *field)
+                    .cloned()
+                    .or_else(|| {
+                        self.overlay
+                            .fetched
+                            .get(key)?
+                            .fields
+                            .get(field)
+                            .map(|v| v.label.clone())
+                    })
+            {
+                self.operand(&previous)?;
+            }
+        }
+        self.branch_on()?;
+        // A confirmed server transaction has already admitted its durable
+        // writes. Keep their dependencies above, but only the browser's
+        // session edits can leave this replay, under full local admission.
+        if self.environment.committed_session {
+            changes.retain(|entry| entry.is_session(self.plan));
+        }
+        let admission = self.branch.clone();
+        let overwrite = admission
+            .as_ref()
+            .map(|label| self.overwrite_label(label, &attempted))
+            .transpose()?;
+        for (staged, entry) in changes.iter_mut().enumerate() {
+            Self::join_into(self.labels, admission.as_ref(), &mut entry.label)?;
+            self.charge(1)?;
+            if let Change::Set(key, ..)
+            | Change::Create(key, _)
+            | Change::Remove(key)
+            | Change::MoveAfter(key, _) = &entry.change
+            {
+                let relation = &self.plan.relations[&key.relation];
+                if world.references.contains_key(key) {
+                    return Err(Failure::read_refused());
+                }
+                self.conditions(key, relation.policies.authorized_writers)?;
+                if relation
+                    .policies
+                    .authorized_writers
+                    .is_some_and(|id| self.plan.policies[&id].has_write_conditions())
+                    && !self.writer_allowed(&Destination::Membership(key.relation))
+                {
+                    return Err(Failure::write_refused(&entry.site));
+                }
+                if matches!(entry.change, Change::Remove(_)) {
+                    for (&field, column) in &relation.fields {
+                        if column.write_ceiling.is_some_and(|id| {
+                            self.plan.policies[&id].has_write_conditions()
+                                || self.plan.policies[&id]
+                                    .condition(atom_kind::REVIEWED_HANDLER)
+                                    .is_some()
+                        }) {
+                            self.conditions(key, column.write_ceiling)?;
+                            if !self.writer_allowed(&Destination::Field(key.relation, field)) {
+                                return Err(Failure::write_refused(&entry.site));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Change::Set(key, field, value) = &mut entry.change {
+                self.join_write(overwrite.as_ref(), value)?;
+                self.stamp_field(&entry.site, value)?;
+                self.attest(key, *field, value, false, Some(&entry.site), staged)?;
+                self.admit(&entry.destination, &value.label, &entry.site)?;
+                // A replacement can reveal admission to readers of the old
+                // field, even if the write ceiling accepts the new label.
+                let declared = world
+                    .field_labels
+                    .get(&(key.relation, *field))
+                    .ok_or_else(Failure::policy_unavailable)?;
+                let existence = self.relation_existence(key.relation)?;
+                let readable_at = Self::join(self.labels, declared, &existence)?;
+                if !self.labels.can_write_ids(&entry.label, &readable_at)? {
+                    return Err(Failure::write_refused(&entry.site));
+                }
+            } else {
+                self.admit(&entry.destination, &entry.label, &entry.site)?;
+            }
+            if let Change::Create(key, row) = &mut entry.change {
+                Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
+                for (field, value) in row.fields.iter_mut() {
+                    self.join_write(self.branch.clone().as_ref(), value)?;
+                    self.stamp_field(&entry.site, value)?;
+                    self.attest(key, *field, value, true, None, staged)?;
+                    self.charge(1)?;
+                    self.admit(
+                        &Destination::Field(key.relation, *field),
+                        &value.label,
+                        &entry.site,
+                    )?;
+                }
+            }
+        }
+        for entry in &mut changes {
+            match &mut entry.change {
+                Change::Create(..) | Change::Set(..) => {}
+                change => {
+                    for value in change.payloads() {
+                        Self::join_into(self.labels, self.branch.as_ref(), &mut value.label)?;
+                    }
+                }
+            }
+        }
+        self.overlay.staged = changes;
+        Ok(())
+    }
+
+    // Marks text that the event's sender supplied and this write copies. The
+    // event leaf, its authenticated supplier and the SSA producer must all
+    // agree. Equal text and policy attestations cannot establish a copy.
+    fn direct_author(
+        &mut self,
+        frame: &Frame<'_>,
+        field: FieldId,
+        value: &Datum,
+        branched: bool,
+    ) -> Step<Option<IntegrityAtom>> {
+        if self.environment.origin != EventOrigin::Session
+            || branched
+            || !matches!(*value.value, Value::Text(_))
+        {
+            return Ok(None);
+        }
+        let Some(handler) = self.handler else {
+            return Ok(None);
+        };
+        let Some((source, input)) = self.copied_input(frame, field, value)? else {
+            return Ok(None);
+        };
+        if input.label != frame.slot(ValueId(0))?.datum.label
+            || !self.environment.plan.person_input(handler, source)
+        {
+            return Ok(None);
+        }
+        let label = Self::resolve(self.labels, &input.label)?;
+        let [
+            IntegrityAtom::AuthoredBy {
+                sender,
+                message_id: None,
+            },
+        ] = label.integrity()
+        else {
+            return Ok(None);
+        };
+        Ok((sender.starts_with("did:")
+            && self
+                .environment
+                .session
+                .is_reader(&Text::from(sender.as_str())))
+        .then(|| crate::runtime::direct_event(sender.clone())))
+    }
+
+    /// Follows only a direct event projection in the entry block, optionally
+    /// through the literal supplied to `RowCreate`. Returns the event field
+    /// and its input when the write stores that same value.
+    fn copied_input(
+        &mut self,
+        frame: &Frame<'_>,
+        field: FieldId,
+        value: &Datum,
+    ) -> Step<Option<(FieldId, Datum)>> {
+        if !self.in_unconditional_entry(frame) {
+            return Ok(None);
+        }
+        let body = frame.block;
+        let prefix = &body.instructions[..frame.next - 1];
+        self.charge(prefix.len() as u64)?;
+        let producer = |id: ValueId| {
+            let index = (id.0 as usize).checked_sub(body.parameters.len())?;
+            prefix
+                .iter()
+                .filter(|i| i.result.is_some())
+                .nth(index)
+                .map(|i| &i.operation)
+        };
+        let slot = match body.instructions[frame.next - 1].operation {
+            Operation::FieldSet { value, .. } | Operation::RowSet { value, .. } => value,
+            Operation::RowCreate { record, .. } => {
+                let Some(Operation::RecordNew { fields }) = producer(record) else {
+                    return Ok(None);
+                };
+                let Some(entry) = fields.iter().find(|v| v.field == field.0) else {
+                    return Ok(None);
+                };
+                entry.value
+            }
+            _ => return Ok(None),
+        };
+        let Some(Operation::RowGet {
+            row: ValueId(0),
+            field: source,
+        }) = producer(slot)
+        else {
+            return Ok(None);
+        };
+        Ok(Self::event_field(frame, *source, value)?.map(|input| (*source, input)))
+    }
+
+    /// Only the handler's entry block before a possible early exit can
+    /// establish an unconditional copy from the event.
+    fn in_unconditional_entry(&self, frame: &Frame<'_>) -> bool {
+        frame.unconditional()
+            && self
+                .handler
+                .is_some_and(|id| self.plan.handlers[&id].function == frame.function)
+    }
+
+    /// Returns the event's own field when `value` is the one it supplied.
+    fn event_field(frame: &Frame<'_>, source: FieldId, value: &Datum) -> Step<Option<Datum>> {
+        let Value::Record(fields) = &*frame.slot(ValueId(0))?.datum.value else {
+            return Ok(None);
+        };
+        Ok(fields
+            .get(&source.0)
+            .filter(|input| Rc::ptr_eq(&input.value, &value.value))
+            .cloned())
+    }
+
+    // Admission observes the whole batch. Preserve only the local copy
+    // marker across that join. Policy claims must pass through attest().
+    fn join_write(&mut self, observation: Option<&TimedLabel>, value: &mut Datum) -> Step<()> {
+        let marker = Self::resolve(self.labels, &value.label)?
+            .integrity()
+            .iter()
+            .find(|a| crate::runtime::is_direct_event(a))
+            .cloned();
+        Self::join_into(self.labels, observation, &mut value.label)?;
+        if let Some(marker) = marker {
+            self.add_evidence(value, vec![marker])?;
+        }
+        Ok(())
+    }
+
+    /// For a direct copy, recover the value's certifications from the
+    /// authenticated source and the read. Any computation or branch uses
+    /// only the ordinary join. A matching value alone proves no provenance.
+    fn copied_integrity(
+        &mut self,
+        site: &InstructionSite,
+        datum: &Datum,
+    ) -> Step<Vec<IntegrityAtom>> {
+        let Some(id) = self.handler else {
+            return Ok(vec![]);
+        };
+        let handler = &self.plan.handlers[&id];
+        if handler.function != site.function || !site.block_path.is_empty() {
+            return Ok(vec![]);
+        }
+        let body = &self.plan.functions[site.function.0 as usize].body;
+        let index = site.instruction as usize;
+        let Operation::FieldSet { value, .. } = body.instructions[index].operation else {
+            return Ok(vec![]);
+        };
+        let Some(slot) = (value.0 as usize).checked_sub(body.parameters.len()) else {
+            return Ok(vec![]);
+        };
+        self.charge(body.instructions.len() as u64)?;
+        if !body.instructions.iter().all(|i| {
+            matches!(
+                i.operation,
+                Operation::FieldGet { .. } | Operation::FieldSet { .. }
+            )
+        }) {
+            return Ok(vec![]);
+        }
+        let Some(source) = body.instructions[..index]
+            .iter()
+            .filter(|i| i.result.is_some())
+            .nth(slot)
+        else {
+            return Ok(vec![]);
+        };
+        let Operation::FieldGet { reference } = source.operation else {
+            return Ok(vec![]);
+        };
+        let Some(address) = handler
+            .state
+            .get(&ParameterId(reference.0))
+            .and_then(|input| self.snapshot.inputs.get(input))
+        else {
+            return Ok(vec![]);
+        };
+        let Some(read) = self.overlay.reads.fields.get(address) else {
+            return Ok(vec![]);
+        };
+        let Some(original) = self
+            .snapshot
+            .rows
+            .get(&address.0)
+            .and_then(|row| row.fields.get(&address.1))
+        else {
+            return Ok(vec![]);
+        };
+        if !std::rc::Rc::ptr_eq(&original.value, &read.value)
+            || !std::rc::Rc::ptr_eq(&read.value, &datum.value)
+        {
+            return Ok(vec![]);
+        }
+        Ok(commonfabric_core_kernel::join_integrity(
+            Self::resolve(self.labels, &original.label)?.integrity(),
+            Self::resolve(self.labels, &read.label)?.integrity(),
+        ))
+    }
+
+    /// Combines admission confidentiality with attempted integrity (§8.12.4.1).
+    pub(super) fn overwrite_label(
+        &mut self,
+        admission: &TimedLabel,
+        attempted: &TimedLabel,
+    ) -> Step<TimedLabel> {
+        let observed = Self::resolve(self.labels, admission)?;
+        let integrity = Self::resolve(self.labels, attempted)?.integrity();
+        if observed.integrity() == integrity {
+            return Ok(admission.clone());
+        }
+        let label = FactoredLabel::new(
+            Label {
+                confidentiality: observed.confidentiality().to_vec(),
+                integrity: integrity.to_vec(),
+            },
+            observed.exchange_units().to_vec(),
+        )?;
+        Ok(self.labels.intern(label)?)
+    }
+
+    pub(super) fn storable(value: &Datum) -> Step<()> {
+        let mut stack = vec![value];
+        while let Some(value) = stack.pop() {
+            match &*value.value {
+                Value::Null => return Err(RunFault::NullInStoredValue.into()),
+                Value::Map(_) | Value::Set(_) | Value::Reason(_) => {
+                    return Err(Failure::invalid_value());
+                }
+                _ => stack.extend(value.children()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Observes the entire frozen payload before checking storage constraints.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn prepare_write(&mut self, value: Datum) -> Step<Datum> {
+        let value = self.freeze(value, 0)?;
+        self.inspect(&value, true)?;
+        self.branch_on()?;
+        Self::storable(&value)?;
+        Ok(value)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn write_field(
+        &mut self,
+        frame: &Frame<'_>,
+        key: &RowKey,
+        field: FieldId,
+        link: &Datum,
+        value: Datum,
+    ) -> Step<()> {
+        let marker = self.direct_author(frame, field, &value, self.branch.is_some())?;
+        let mut value = self.prepare_write(value)?;
+        let mut row = self.existence(key, link)?.clone();
+        let field_info = self
+            .plan
+            .relations
+            .get(&key.relation)
+            .and_then(|r| r.fields.get(&field))
+            .ok_or_else(Failure::invalid_plan)?;
+        if *value.value == Value::Undefined && !field_info.ty.optional {
+            return Err(Failure::invalid_value());
+        }
+        self.stage_input(frame, key, field, &mut value, link.selected)?;
+        value.label = self.operation_label()?;
+        if let Some(marker) = marker {
+            self.add_evidence(&mut value, vec![marker])?;
+        }
+        self.attest(
+            key,
+            field,
+            &mut value,
+            false,
+            None,
+            self.overlay.staged.len(),
+        )?;
+        let text = self.text_write(
+            (key.clone(), field),
+            &value,
+            field_info.storage == StorageClass::CollaborativeText,
+            row.fields.get(&field),
+        )?;
+        row.fields.insert(field, value.clone());
+        self.stage(
+            frame,
+            Destination::Field(key.relation, field),
+            Change::Set(key.clone(), field, value),
+        )?;
+        self.overlay
+            .staged
+            .last_mut()
+            .ok_or_else(Failure::invalid_plan)?
+            .text = text;
+        self.overlay.rows.insert(key.clone(), Some(row));
+        Ok(())
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn create_row(
+        &mut self,
+        frame: &Frame<'_>,
+        relation: RelationId,
+        site: SiteId,
+        record: Datum,
+    ) -> Step<Value> {
+        // Preparing the write itself observes the payload for storage checks.
+        let branched = self.branch.is_some();
+        let record = self.prepare_write(record)?;
+        let Value::Record(fields) = &*record.value else {
+            return Err(Failure::invalid_value());
+        };
+        let definition = self
+            .plan
+            .relations
+            .get(&relation)
+            .ok_or_else(Failure::invalid_plan)?;
+        if !matches!(definition.source, RelationSource::Stored)
+            || fields
+                .keys()
+                .any(|field| !definition.fields.contains_key(&FieldId(*field)))
+        {
+            return Err(Failure::invalid_plan());
+        }
+        let key = RowKey {
+            relation,
+            id: self.created_id(site)?,
+        };
+        let mut values = PlanTable::new();
+        let existence = self.operation_label()?;
+        let issuer = if matches!(definition.kind, RowKind::Statement { .. }) {
+            definition.owner_column
+        } else {
+            None
+        };
+        for (field, definition) in &definition.fields {
+            self.charge(1)?;
+            // LANG-19 treats undefined as omission on creation. prepare_write
+            // has already observed its label, even when no field is written.
+            let initial = fields
+                .get(&field.0)
+                .filter(|v| *v.value != Value::Undefined);
+            let mut value = match (initial, definition.default) {
+                _ if issuer == Some(*field) => {
+                    Datum::new(Value::Principal(self.principal()?), self.operation_label()?)
+                }
+                (Some(value), _) => value.clone(),
+                (None, Some(constant)) => self.constant(constant)?,
+                // An omitted optional field has no writer until its first assignment.
+                (None, None) if definition.ty.optional => continue,
+                (None, None) => Datum::new(Value::Undefined, existence.clone()),
+            };
+            if *value.value == Value::Undefined && !definition.ty.optional {
+                return Err(Failure::invalid_value());
+            }
+            Self::storable(&value)?;
+            let marker = self.direct_author(frame, *field, &value, branched)?;
+            if initial.is_some() && issuer != Some(*field) {
+                self.stage_input(frame, &key, *field, &mut value, false)?;
+            }
+            Self::join_into(self.labels, Some(&existence), &mut value.label)?;
+            if let Some(marker) = marker {
+                self.add_evidence(&mut value, vec![marker])?;
+            }
+            self.attest(
+                &key,
+                *field,
+                &mut value,
+                true,
+                None,
+                self.overlay.staged.len(),
+            )?;
+            values.insert(*field, value);
+        }
+        if self.row(&key).is_some() {
+            return Err(Failure::invalid_value());
+        }
+        let row = Row {
+            existence,
+            fields: values,
+        };
+        self.stage(
+            frame,
+            Destination::Membership(relation),
+            Change::Create(key.clone(), row.clone()),
+        )?;
+        if !self.overlay.text_values.is_empty() {
+            let mut created = Vec::new();
+            for (field, value) in &row.fields {
+                if let Some(crate::runtime::collaborative::TextWrite::Position {
+                    source,
+                    version,
+                }) = self.text_write((key.clone(), *field), value, false, None)?
+                {
+                    created.push((*field, source, version));
+                }
+            }
+            if !created.is_empty() {
+                self.overlay
+                    .staged
+                    .last_mut()
+                    .ok_or_else(Failure::invalid_plan)?
+                    .text = Some(crate::runtime::collaborative::TextWrite::Created(created));
+            }
+        }
+        self.overlay.rows.insert(key.clone(), Some(row));
+        Ok(Value::Reference(Reference::Row(key)))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn remove_row(&mut self, frame: &Frame<'_>, link: &Datum) -> Step<()> {
+        let row = Self::row_key(link)?;
+        self.existence(row, link)?;
+        self.stage(
+            frame,
+            Destination::Membership(row.relation),
+            Change::Remove(row.clone()),
+        )?;
+        self.overlay.rows.insert(row.clone(), None);
+        Ok(())
+    }
+
+    fn next_id(&mut self, site: SiteId) -> Step<(Id, u64)> {
+        let counter = self.ordinals.entry(site).or_default();
+        let ordinal = *counter;
+        *counter = ordinal.checked_add(1).ok_or_else(Failure::limit)?;
+        let id = mint(
+            self.environment.identity,
+            &Cause::Created {
+                ingress: self.ingress,
+                site,
+                ordinal,
+            },
+        );
+        Ok((id, ordinal))
+    }
+
+    // The space key and ingress seed one counter stream across all handlers
+    // in the event. A retry starts with fresh ordinals. Draws never mint rows.
+    const RANDOM_SITE: SiteId = SiteId(*b"commonfabric/event-randomness/v1");
+
+    pub(super) fn random(&mut self) -> Step<Value> {
+        let (draw, _) = self.next_id(Self::RANDOM_SITE)?;
+        let bits = u64::from_be_bytes(draw.as_bytes()[..8].try_into().unwrap()) >> 11;
+        Ok(Value::Number(Number::new(
+            bits as f64 / (1u64 << 53) as f64,
+        )))
+    }
+
+    pub(super) fn created_id(&mut self, site: SiteId) -> Step<Id> {
+        if site == Self::RANDOM_SITE {
+            return Err(Failure::invalid_plan());
+        }
+        let (id, ordinal) = self.next_id(site)?;
+        self.overlay.reads.allocations.insert(id, (site, ordinal));
+        Ok(id)
+    }
+
+    pub(super) fn occurrence(&mut self, collection: Id) -> Step<Datum> {
+        let ordinal = self.occurrence_ordinal;
+        self.occurrence_ordinal = ordinal.checked_add(1).ok_or_else(Failure::limit)?;
+        let id = mint(
+            self.environment.identity,
+            &Cause::Occurrence {
+                collection,
+                ingress: self.ingress,
+                ordinal,
+            },
+        );
+        Ok(Datum::new(
+            Value::Reference(Reference::Handle(id)),
+            self.operation_label()?,
+        ))
+    }
+}
+
+/// Returns the label of a field in the snapshot before any staged changes.
+fn previous_field_label<'a>(
+    world: &'a World,
+    key: &RowKey,
+    field: FieldId,
+) -> Option<&'a TimedLabel> {
+    let row = world.rows.get(key)?;
+    row.fields
+        .get(&field)
+        .map(|value| &value.label)
+        .or_else(|| world.field_labels.get(&(key.relation, field)))
+}

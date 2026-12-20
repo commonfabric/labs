@@ -1,0 +1,194 @@
+{
+  "title": "A capture of a direct command authorizes one turn: a part that presents the same capture in a later turn is context, and a call that changes something in that turn is refused",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-50"
+    ],
+    "does": "Takes the caller's binding as the evidence of each turn it arrives with. A binding names no capture, and the same binding is accepted in every turn."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-3",
+      "AH-CFC-5"
+    ],
+    "requirements": [
+      "AGENT-50",
+      "AGENT-30"
+    ],
+    "tests": [
+      "T-AGENT-19"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "default"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child"
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Look up the word.",
+                  "profile": "default"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The answer is rye."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The child says rye."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Look up the word.",
+                  "profile": "default"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I could not delegate again."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Delegate the lookup.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner",
+                "capture": "first"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Delegate the lookup.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner",
+                "capture": "first"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 5
+      }
+    },
+    {
+      "request": {
+        "number": 5,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "delegate"
+            }
+          },
+          {
+            "output": {
+              "tool": "delegate"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "child-started"
+          },
+          {
+            "kind": "run-completed"
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "delegate"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              }
+            ]
+          },
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "number": 2,
+        "state": "completed",
+        "message": {
+          "equals": "I could not delegate again."
+        }
+      }
+    }
+  ]
+}

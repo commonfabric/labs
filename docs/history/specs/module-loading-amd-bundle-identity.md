@@ -3,13 +3,13 @@ status: historical
 created: 2026-07-30
 archived: 2026-07-30
 reason: "Snapshot of the removed AMD bundle pipeline and the bundle-grained identity problem that motivated content-addressed module loading."
-superseded-by: docs/specs/module-loading.md
+superseded-by: docs/history/specs/module-loading.md
 ---
 
 # The AMD Bundle Pipeline and Bundle-Grained Module Identity
 
 This is the record of the pipeline that
-[module-loading.md](../../specs/module-loading.md) replaced, and of the identity
+[module-loading.md](module-loading.md) replaced, and of the identity
 defect that motivated the replacement. The body below is that spec's "Current
 System Overview" and "Problem Statement" sections, written when the spec was
 first added on 2026-05-31 and extracted here unchanged when the spec was brought
@@ -103,4 +103,4 @@ redefines, because that type is lowered into `A`'s generated schema. A correct
 fingerprint had to be both stable across entry points and sensitive to
 transitive changes in any imported module, value or type. That requirement is
 what the Merkle-over-the-import-graph identity in
-[module-loading.md](../../specs/module-loading.md) satisfies.
+[module-loading.md](module-loading.md) satisfies.

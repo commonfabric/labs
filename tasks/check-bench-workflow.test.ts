@@ -64,9 +64,8 @@ describe("check-bench-workflow", () => {
     it("returns the calibration file and each key benchmark's file", () => {
       expect([...namedBenchmarkFiles()]).toEqual([
         CALIBRATION_FILE,
-        "patterns/integration/topic-board-navigation.bench.ts",
-        "patterns/integration/topic-board-scale.bench.ts",
-        "patterns/integration/fabrichat-setup.bench.ts",
+        "base/collections/src/cache.bench.ts",
+        "base/js-values/test/deep-equal.bench.ts",
       ]);
     });
   });
@@ -214,7 +213,7 @@ describe("check-bench-workflow", () => {
         stderr: "null",
       }).output();
       expect(code).toBe(0);
-      expect(new TextDecoder().decode(stdout)).toContain("names (4 files)");
+      expect(new TextDecoder().decode(stdout)).toContain("names (3 files)");
     });
   });
 
@@ -225,7 +224,7 @@ describe("check-bench-workflow", () => {
         code = main();
       });
       expect(code).toBe(0);
-      expect(out).toContain("names (4 files)");
+      expect(out).toContain("names (3 files)");
       expect(err).toBe("");
     });
 

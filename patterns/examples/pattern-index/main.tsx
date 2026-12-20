@@ -1,34 +1,43 @@
-/**
- * Holds the URL of a pattern index (defaulting to the server's
- * `/api/patterns/index.md`) in an editable text field and exposes it as the
- * `url` output so other patterns can find the index.
- */
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Exposes the shared pattern index address for discovery and editing. */
+
 import {
-  computed,
   type Default,
-  NAME,
+  handler,
   pattern,
+  type PatternState,
   UI,
-  type VNode,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
-type Input = { url: string | Default<"/api/patterns/index.md"> };
+/** Index configuration for the space. */
+interface Input {
+  /** Location of the #patternIndex document. */
+  url: Default<string, "/api/patterns/index.md">;
+}
 
-/** A URL to a #patternIndex */
-export type Output = { [NAME]: string; [UI]: VNode; url: string };
+const edit = handler<{ value: string }, Input>((e, s) => {
+  s.url = e.value;
+});
 
-const PatternIndexUrl = pattern<Input, Output>(
-  ({ url }) => {
-    return {
-      [NAME]: computed(() => `Pattern Index: ${url}`),
-      [UI]: (
-        <cf-screen>
-          <cf-input $value={url} />
-        </cf-screen>
-      ),
-      url,
-    };
-  },
-);
+/** Keeps the displayed name and editable URL bound to one address. */
+export const PatternIndexUrl = pattern((s: PatternState<Input>) => {
+  const change = edit(s);
+  return {
+    name: `Pattern Index: ${s.url}`,
+    url: s.url,
+    edit: change,
+    [UI]: (
+      <label>
+        Pattern index URL<input
+          aria-label="Pattern index URL"
+          value={s.url}
+          onChange={change}
+        />
+      </label>
+    ),
+  };
+});
 
 export default PatternIndexUrl;

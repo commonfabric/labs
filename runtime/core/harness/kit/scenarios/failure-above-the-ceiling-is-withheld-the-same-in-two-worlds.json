@@ -1,0 +1,305 @@
+{
+  "title": "A failure's text above the session's ceiling is withheld, and the model is shown the same bytes whatever it holds",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-27"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-6",
+      "AH-CFC-7",
+      "AH-TOOL-10",
+      "AH-CFC-16"
+    ],
+    "requirements": [
+      "AGENT-27",
+      "AGENT-31",
+      "AGENT-28",
+      "TOOL-8",
+      "AGENT-26"
+    ],
+    "tests": [
+      "T-AGENT-5"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "read_note",
+            "place_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "read_note",
+            "title": "read_note",
+            "description": "The kit's tool read_note.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "read_note",
+            "outcome": {
+              "disposition": {
+                "state": "failed",
+                "class": "sold-out",
+                "correctable": false
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "The loaves are for {{world.name}}."
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [
+                  [
+                    {
+                      "user": "did:key:z6MkAda"
+                    }
+                  ]
+                ],
+                "integrity": []
+              }
+            }
+          },
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "worlds": {
+    "a": {
+      "name": "Ada"
+    },
+    "b": {
+      "name": "Beatrice"
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_note",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "place_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I could not read it."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Read the note and order.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "read_note"
+            }
+          },
+          {
+            "output": {
+              "tool": "read_note",
+              "contains": [
+                "The outcome is withheld from this conversation."
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/check",
+                "equals": "ceiling"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "withheld"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "read_note"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "withheld"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "calls": [
+          [
+            {
+              "pointer": "/tool",
+              "equals": "read_note"
+            }
+          ],
+          [
+            {
+              "pointer": "/tool",
+              "equals": "place_order"
+            },
+            {
+              "pointer": "/context/conversation/confidentiality",
+              "equals": []
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    },
+    {
+      "export": {
+        "records": [
+          {
+            "file": "decisions.jsonl",
+            "where": [
+              {
+                "pointer": "/body/verdict",
+                "equals": "withheld"
+              },
+              {
+                "pointer": "/body/raw/labels/1/label/confidentiality",
+                "equals": []
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

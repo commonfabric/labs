@@ -15,6 +15,15 @@ import { GUEST_BASE_SHEET } from "./guest-base-sheet.ts";
 /** A custom property's name and its value. */
 export type ThemeValue = readonly [name: string, value: string];
 
+/** Only declared, self-contained theme values may cross into guest CSS. */
+export function safeThemeValue(name: string, value: unknown): boolean {
+  return typeof value === "string" && themeVariableNames().includes(name) &&
+    !!value.trim() &&
+    // deno-lint-ignore no-control-regex -- Guest CSS excludes ASCII controls.
+    !/[\u0000-\u001f\u007f;{}<>@\\!]|\/\*|\b(?:url|src|image|image-set|attr)\s*\(/iu
+      .test(value);
+}
+
 const THEME_PREFIX = "--cf-theme-";
 
 let variableNames: readonly string[] | undefined;
@@ -37,8 +46,8 @@ export function themeVariableNames(): readonly string[] {
 export function computedThemeValues(element: Element): ThemeValue[] {
   const computed = globalThis.getComputedStyle(element);
   return themeVariableNames().flatMap((name): ThemeValue[] => {
-    const value = computed.getPropertyValue(name).trim();
-    return value ? [[name, value]] : [];
+    const value = computed.getPropertyValue(name);
+    return safeThemeValue(name, value) ? [[name, value.trim()]] : [];
   });
 }
 
@@ -46,17 +55,17 @@ export function computedThemeValues(element: Element): ThemeValue[] {
  * Returns the guest's theme stylesheet: `values` declared on `:root`, then the
  * guest base sheet.
  *
- * @throws When a name is outside the `--cf-theme-` namespace or a value is
- *   empty.
+ * @throws When a property is undeclared or its value is empty or unsafe.
  */
 export function guestThemeCss(values: readonly ThemeValue[]): string {
   for (const [name, value] of values) {
-    if (!name.startsWith(THEME_PREFIX)) {
+    if (!themeVariableNames().includes(name)) {
       throw new Error(debugStr`Not a \`--cf-theme-*\` property: $quote${name}`);
     }
-    if (!value) {
+    if (typeof value === "string" && !value.trim()) {
       throw new Error(debugStr`An empty value for $quote${name}`);
     }
+    if (!safeThemeValue(name, value)) throw new Error("Invalid theme value");
   }
   if (values.length === 0) return GUEST_BASE_SHEET;
   const declarations = values.map(([name, value]) => `  ${name}: ${value};\n`)
@@ -71,10 +80,12 @@ export function guestThemeCss(values: readonly ThemeValue[]): string {
 export function guestPresentation(
   values: readonly ThemeValue[],
   colorScheme: "light" | "dark",
-): IframePresentation {
+  density = "comfortable",
+): IframePresentation & { theme: Record<string, string> } {
   return {
+    theme: { ...Object.fromEntries(values), colorScheme, density },
     css: guestThemeCss(values),
-    attributes: { "data-color-scheme": colorScheme },
+    attributes: { "data-color-scheme": colorScheme, "data-density": density },
     stylesheets: [],
   };
 }
@@ -85,5 +96,6 @@ export function sameGuestPresentation(
   b: IframePresentation,
 ): boolean {
   return a.css === b.css &&
+    a.attributes["data-density"] === b.attributes["data-density"] &&
     a.attributes["data-color-scheme"] === b.attributes["data-color-scheme"];
 }

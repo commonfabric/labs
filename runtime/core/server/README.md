@@ -1,0 +1,277 @@
+# Compiled-row server
+
+`cf serve` serves a directory of spaces. A signed `create` publishes each space.
+Its durable member relation determines access. A principal can open a session
+before joining any space.
+
+## Start a directory
+
+From the repository root, build a standalone binary with the browser files
+embedded. Deno is a build dependency only.
+
+```sh
+deno task row-assets
+(cd runtime/core && cargo build --locked --release -p commonfabric-core-cf --features embed-assets)
+export PATH="$PWD/runtime/core/target/release:$PATH"
+cf keygen owner.key
+cf init deployment --creator-key owner.key
+cf serve deployment
+```
+
+The default address is <http://127.0.0.1:8090/>. In another terminal with the
+binary on `PATH`, install Home on a signed session.
+
+```sh
+cf --server ws://127.0.0.1:8090 --key owner.key home setup patterns/system/home/main.tsx
+```
+
+Open the address and select `owner.key` to sign in. The server never creates a
+personal space, root instance or signing seed. For the local development
+workflow, including `bin/cf dev --agent`, see
+[Using cf](../../../docs/development/cf.md).
+
+`cf init DIR` writes `deployment.seed` (32 random bytes, mode 0600),
+`server.json` and `data/creation.json`. Repeating it preserves the deployment.
+Keep the seed private and stable across restarts. Operators can mount the seed
+as a secret and set `CF_SIGNING_SEED_FILE`. Startup requires it.
+
+At startup the deployment uses its key to publish the bundled Home and Proposals
+patterns with source for everyone. Its publication space has the deployment DID
+and a separate creation allowance. A changed plan starts a new release on the
+same lineage. The signed `/.well-known/cf-server` description names both
+lineages, the publisher and the space in `system_patterns`. The catalog can park
+between requests.
+
+Repeat `--creator-key FILE_OR_DID` for each named creator. The limit is eight
+spaces per named creator unless set with `--creator-limit N`. Use
+`--any-creator-limit N` to allow every other principal up to N spaces each. The
+optional `default` in `data/creation.json` supplies this limit. A named entry in
+`creators` takes precedence, including zero. Without either grant, a principal
+can join existing spaces but cannot create one.
+
+```json
+{
+  "creators": {},
+  "default": 1,
+  "invitation_lifetime_ms": 60000
+}
+```
+
+The optional booleans `sender_role` and `invitation_by_secret` default to false.
+Set `invitation_lifetime_ms` to a positive bound for invitations.
+
+The temporary `require_plan_endorsement` flag in `creation.json` defaults to
+false. Any pattern can declare a trusted action in its verified template. To
+restrict these actions to approved plans or bindings, set the flag to true and
+configure
+[reviewed pattern actions](../../../docs/development/cf.md#reviewed-pattern-actions).
+Both modes require the person's signed confirmation.
+
+To enable file uploads, set positive values for `max_file_bytes`,
+`max_pending_file_bytes` (per principal per space), and `upload_lifetime_ms` in
+`creation.json`. Each defaults to zero. The optional `file_retention_ms`
+defaults to zero. The directory sweeps eligible files on its parking interval.
+The retention period begins when the last field releases a file, or when an
+unused receipt expires. The connector keeps `files.sqlite` beside each space
+database. A space backup alone cannot restore collected bytes.
+
+A writer sends a raw body to `POST /api/upload` with the session token in
+`Authorization: Bearer …`, the hexadecimal space ID in `X-CF-Space`, and the
+media type in `Content-Type`. Supply the returned receipt with the file in the
+event. For `POST /api/fetch`, use the same authorization header and a JSON body
+with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
+`path`. A single byte range is optional. The session must still have that
+subscription and permission to read the value.
+
+`cf serve [DIR]` reads `DIR/server.json` in the selected directory (default
+`.`). Use `--config FILE` to select another file. Relative file settings resolve
+beside the configuration. Command-line and environment paths resolve from the
+working directory. Keep private files outside the public tree. Move the entire
+`data/spaces` subtree together.
+
+With no static directory, an embedded release publishes the browser build under
+`data/public` at startup, retaining digest paths for prior builds. Use
+`--assets DIR` for an external browser build. A development binary without
+embedded files can serve sessions without a browser build.
+
+## Signed space storage
+
+Under `data/spaces`, the first two bytes of a space ID select two levels of
+directories. For an ID starting with `abcd`, the registration lives at
+`records/ab/cd/<id>`, the database at `data/ab/cd/<id>/space.sqlite`, and the
+restore journal at `restore/ab/cd/<id>`. Each leaf uses the full 64-character
+lowercase hexadecimal ID. Readers also accept flat entries directly under each
+tree. A deleted space keeps its registration tombstone.
+
+Include `catalog.sqlite` and its SQLite sidecars in the stopped deployment
+backup. A directory without a catalog requires a one-time scan to import
+registrations and recover writers. Subsequent starts reconcile only marked
+writers, interrupted creations and deletions, and pending effects. Disabling
+connectors leaves pending effects marked for recovery. The catalog also holds
+creator counts, revocations, one-shot wake deadlines and follow subscriptions.
+Deleting the catalog loses schedules and subscriptions.
+
+`Directory::reschedule` sets or cancels a wake. The parking thread waits for the
+earliest deadline and opens the due writer. `Directory::replace_follows` updates
+the subscriptions of one space together. `follows` and `followers` query them in
+either direction without opening space databases.
+
+## Server settings
+
+The configuration rejects unknown fields. Command-line options override the
+environment, which overrides the file. `--listen ADDR` replaces the listener,
+`--dev-reload` enables browser manifest reload and repeated
+`--dev-origin ORIGIN` entries extend the configured origins.
+
+Use the uppercase field name prefixed with `CF_`, for example `CF_STATIC_DIR`,
+`CF_LISTEN`, `CF_DATA_DIR` or `CF_AUTHORITY`. The deployment DID uses
+`CF_SERVER_DID` because the client uses `CF_SERVER` for its URL. Use plain
+strings for paths, addresses and `CF_COMPILE_MODE`, and JSON for numbers,
+booleans, arrays and objects. For example,
+`CF_DEV_ORIGINS='["http://localhost:8090"]'` adds a loopback origin.
+`CF_FEATURES` accepts the object and `CF_OFFERS` and `CF_REQUIRES` replace
+individual lists. Use `CF_CREATION_FILE` to select a policy file or
+`CF_CREATION` to supply the policy as JSON.
+
+`CF_COMPILE` accepts the entire compiler configuration. Each field also has an
+individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
+`CF_COMPILE_LIMITS_WORK_BUDGET`. Isolated mode starts the same executable as a
+confined `compile-worker` with an empty environment. An explicit
+`compile.executable` selects a standalone framed compiler. The compatibility
+binary `commonfabric-row-server` uses its sibling `commonfabric-compiler` and
+resolves paths from the working directory.
+
+| Field          | Meaning                                                                                                                                              |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `static_dir`   | Public asset directory, defaulting to `data_dir/public`.                                                                                             |
+| `data_dir`     | Required private directory containing `creation.json`.                                                                                               |
+| `listen`       | Socket address, defaulting to `127.0.0.1:8090`. Port zero selects an available port.                                                                 |
+| `server`       | Optional deployment DID. Startup checks it against the signing seed.                                                                                 |
+| `features`     | Arrays named `offers` and `requires`, each defaulting to `["base"]` when the object is omitted. Require `base` and offer every required feature.     |
+| `compile`      | [Compiler worker, queue and resource limits](src/compile.rs). The command-line override is `--compile-mode isolated` or `--compile-mode in-process`. |
+| `dev_origins`  | Exact additional HTTP or HTTPS origins for a loopback listener. Repeat `--dev-origin ORIGIN` to add entries on the command line.                     |
+| `host_origins` | Exact origins of pages that serve their own document and open sessions with this server from there, on a listener of any address. Defaults to none.  |
+
+Additional settings include `signing_seed_file`, `authority`, `dev_reload`,
+`creation_file`, the inline `creation` policy, `max_sessions`,
+`events_per_second`, `valid_for_ms`, `lifetime_ms`, `represents_ms`,
+`acts_for_ms` and `reads_for_ms`. Each has the same environment override
+convention, for example `CF_MAX_SESSIONS` and `CF_ACTS_FOR_MS`.
+
+On Unix, send the process SIGHUP to reload the feature lists from the same file.
+Sessions that no longer satisfy the requirements receive a closing message.
+Other settings take effect at startup.
+
+`CF_DIRECTORY_WORKERS` sets the lookup worker count and the limit on
+simultaneous background deliveries. The default is available parallelism clamped
+to 8–32. Values from 1 through 128 allow tuning for memory limits or storage
+waits. The lookup queue holds four requests per worker with a minimum of 32. The
+directory starts the same number of additional engine workers at initialization.
+Each space keeps its cached worlds on one of those threads. For a batch with
+multiple recipients and server projections, the engine can share the work with a
+process-wide pool of up to eight threads. Each additional worker uses a private
+world and a read-only connection while the engine holds the space turn. The
+engine collects the checked deliveries in session order before releasing the
+batch. Spaces without separate readers run on the engine thread.
+
+Set `CF_WORK_LOG` to a file path to record the store work of each request to a
+space. The server appends one JSON line for each request: its kind (`subscribe`,
+`window`, `event` or `other`), its time in `micros` from acquiring the worker
+with the space turn held to its outcome (including wake and any wait for an
+engine worker, excluding waits for the turn and the lookup queue), the
+`rows_read`, `rows_decoded` and `pages_read` that the store binding counted on
+the space's projection reader while the request was served, and under `writer`
+the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
+`transactions` it counted on the space's writer connection and auxiliary
+projection readers. A line holds no content of the space. The setting has no
+field in the configuration file and is read once at startup.
+
+The space engine keeps a checked image for each subscription. Row exports use
+the declared output columns even on a browser connection. Indexed windows can
+read a bounded page from SQLite without promoting the collection into the
+resident image. Public pages can be shared at the same generation and batch.
+Each recipient still passes its own authority and release checks.
+
+Set `CF_CHECK_LOADS` to any value to compare narrowed reads and handler inputs
+with a full load of the instance. The server panics if the two evaluations
+disagree on rows, labels, positions, dependencies, or bounds. The comparison
+deliberately scans relations and disables page reuse. Leave it unset when
+measuring indexed read costs. It does not apply to projections over already
+resident inputs. The server reads the setting once at startup. It has no field
+in the configuration file.
+
+For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
+authority used in the signed exchange. For a loopback development proxy an exact
+origin such as `https://example.ts.net:8090` can be supplied with
+`--dev-origin`. Omit paths, trailing slashes, credentials and wildcards.
+
+A host such as a local service that serves the shell's build from its own
+origin, and draws patterns in its own document, lists that origin in
+`host_origins`, for example `CF_HOST_ORIGINS='["https://host.example.ts.net"]'`.
+A page there opens `/ws` at this server's authority and signs that authority in
+`open`. Its description, its build, and the token routes `/api/upload`,
+`/api/fetch` and `/spaces/{space}/api/bootstrap` answer such a page with
+`Access-Control-Allow-Origin` set to its origin, and every other origin gets no
+such header. Write an origin as a browser sends it: lowercase, and with a port
+only where it is not the scheme's default. An origin cannot be both a host
+origin and a development origin.
+
+## Local harness requests
+
+Install `directory::system::REQUESTS_SOURCE` with the lock from
+`REQUESTS.compiled.updated_lock` and instantiate it in the requesting space.
+Register that instance and the workers' signing keys with
+`Registry::register_harness` before opening `Directory::with_effects`. Bind the
+originating executable and effect as for any other M9 site. Use a
+non-repeatable, idempotent sink with a sink integrity stamp and a live send
+grant. Workers also need write access to the instance.
+
+A handler enqueues text. A direct read of a text field of the person's event
+preserves authorship. The server writes the request locally and releases the
+writer. Workers sign with their configured keys in sessions for the row's
+`requester` and follow `requests`. Each claim appends the signing key and
+timestamp to `claimants`. Both `claim` and `renew` take `requestId` and a
+positive `leaseMs` (default 30,000). The connector refuses durations above
+`max_lease_ms`, which `Harness::new` sets to 300,000. Supply an explicit
+duration if the configured maximum is below 30,000. Only the current signing key
+can renew a live lease. Once it expires, another worker can claim the row. A
+session's write floor must fit the request's response label. Only the current
+claimant can call `recordResult` with `requestId` and the text `result`. See
+`tests/support/harness_delivery.rs` for the complete server and worker setup.
+
+## Standalone delivery
+
+For a standalone `ExecSpaceCore`, call `bind_deployment` with the deployment's
+persistent signing key before opening subscriptions. The core retains the
+derived redaction key. Directory routing requires the authenticated session for
+first delivery, updates and resume.
+
+## Open a session
+
+1. Fetch the signed description at `/.well-known/cf-server`. Check the
+   deployment identity and authority. The liveness endpoint `/health` returns
+   only `{"status":"ready"}`.
+2. Upgrade `/ws` with the `cf-row-v1` WebSocket subprotocol. Read the binary
+   CRAB `challenge` and sign the module 17 opening statement for that nonce,
+   deployment and authority.
+3. Send `open` with the signing key, proof, feature lists, client kind and any
+   delegation chain or narrower scope. Check the server proof in `welcome`. Use
+   a fresh challenge on reconnect. The compiler socket at `/api/compile` also
+   requires the handshake.
+4. Use signed `create` for genesis, `save` to install source and
+   `~space/instantiate` to make an instance. To designate the root, reserve its
+   lineage in genesis and instantiate that lineage with `root` set to true. An
+   invited principal can redeem through `~space`. The server checks membership
+   and scope for subsequent requests.
+
+For browser boot, a live unrestricted reader can send its session token as
+`Authorization: Bearer <hex token>` to
+`/spaces/<hex space digest>/api/bootstrap` for that space's visible root. The
+client receives verified plan bytes through its subscription. Public assets,
+discovery and health provide no space index or executable download.
+
+See
+[Connection and compatibility](../../../docs/specs/compiled-row-runtime/17-connection-and-compatibility.md)
+for the signature inputs and
+[Spaces and membership](../../../docs/specs/compiled-row-runtime/21-spaces-and-membership.md)
+for the administration verbs.

@@ -1,0 +1,14 @@
+{
+  "name": "@commonfabric/harness-console",
+  "exports": "./generated/protocol.ts",
+  "imports": {
+    "playwright-core": "npm:playwright-core@1.56.1"
+  },
+  "tasks": {
+    "build": "deno run --allow-read --allow-run --allow-write=generated build.ts",
+    "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",
+    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --allow-env --allow-read --allow-run --ignore='**/*.browser.test.ts'",
+    "console-browser-test": "deno run --allow-run --allow-env test/browser.ts test/console.browser.test.ts",
+    "test-page": "deno test --shuffle=$(deno task -q test-seed) --no-check -A"
+  }
+}

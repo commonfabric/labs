@@ -1,0 +1,4261 @@
+//! Drives both unmodified executables through the signed directory listener.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+};
+
+use commonfabric_core_client::{now, parse_lenient};
+use commonfabric_core_identity::SigningKey;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Server {
+    _process: Process,
+    dir: TempDir,
+    origin: String,
+    deployment: String,
+}
+
+fn did(n: u8) -> String {
+    SigningKey::from_seed(&[n; 32]).did().to_string()
+}
+
+fn binary() -> &'static Path {
+    static SERVER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    SERVER.get_or_init(build_server)
+}
+
+fn build_server() -> PathBuf {
+    let dir = Path::new(env!("CARGO_BIN_EXE_cf")).parent().unwrap();
+    let mut build = Command::new(env!("CARGO"));
+    build.args([
+        "build",
+        "--locked",
+        "-p",
+        "commonfabric-core-server",
+        "-p",
+        "commonfabric-core-compiler",
+    ]);
+    if dir.ends_with("release") {
+        build.arg("--release");
+    }
+    assert!(build.status().unwrap().success());
+    dir.join("commonfabric-row-server")
+}
+
+impl Server {
+    fn start() -> Self {
+        Self::configured(9, json!({}))
+    }
+
+    fn configured(deployment: u8, policy: Value) -> Self {
+        Self::with_mode(deployment, policy, "in-process")
+    }
+
+    fn configured_peer(deployment: u8, peer: u8, secret: &str) -> (Self, std::net::SocketAddr) {
+        for _ in 0..8 {
+            let address = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let policy = json!({"peers":[{"listen":address,"server":did(peer),"secret":secret}]});
+            match Self::try_with_mode(deployment, policy, "in-process") {
+                Ok(server) => return (server, address),
+                Err(message) if message.contains("Address already in use") => continue,
+                Err(message) => panic!("Server startup failed: {message}"),
+            }
+        }
+        panic!("Unable to bind peer listener after retries");
+    }
+
+    fn with_mode(deployment: u8, policy: Value, mode: &str) -> Self {
+        Self::try_with_mode(deployment, policy, mode).unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    /// A server that computes each read a second time from every relation
+    /// and ends on a difference.
+    fn checking_loads() -> Self {
+        let dir = Self::deployed(9, json!({}));
+        Self::try_launch_with(dir, 9, "in-process", Some(true))
+            .unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    /// A server whose reads load only what their views read, whatever the
+    /// test process was started with, for a test that counts those loads.
+    fn counting_loads() -> Self {
+        let dir = Self::deployed(9, json!({}));
+        Self::try_launch_with(dir, 9, "in-process", Some(false))
+            .unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    fn try_with_mode(deployment: u8, policy: Value, mode: &str) -> Result<Self, String> {
+        Self::try_launch_mode(Self::deployed(deployment, policy), deployment, mode)
+    }
+
+    fn deployed(deployment: u8, policy: Value) -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("public")).unwrap();
+        fs::write(root.join("seed"), [deployment; 32]).unwrap();
+        fs::create_dir(root.join("spaces")).unwrap();
+        fs::write(root.join("spaces/follow.json"), policy.to_string()).unwrap();
+        let creation = json!({
+            "creators": { did(1): 4 },
+            "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
+        });
+        fs::write(root.join("creation.json"), creation.to_string()).unwrap();
+        let config = json!({
+            "listen": "127.0.0.1:0", "static_dir": root.join("public"),
+            "data_dir": root, "server": did(deployment)
+        });
+        fs::write(root.join("config.json"), config.to_string()).unwrap();
+        dir
+    }
+    fn launch(dir: TempDir, deployment: u8) -> Self {
+        Self::launch_mode(dir, deployment, "in-process")
+    }
+
+    fn launch_mode(dir: TempDir, deployment: u8, mode: &str) -> Self {
+        Self::try_launch_mode(dir, deployment, mode).unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    fn try_launch_mode(dir: TempDir, deployment: u8, mode: &str) -> Result<Self, String> {
+        Self::try_launch_with(dir, deployment, mode, None)
+    }
+
+    /// `check_loads` sets or removes `CF_CHECK_LOADS` for the server, and
+    /// `None` leaves it as the test process has it.
+    fn try_launch_with(
+        dir: TempDir,
+        deployment: u8,
+        mode: &str,
+        check_loads: Option<bool>,
+    ) -> Result<Self, String> {
+        let root = dir.path();
+        let mut command = Command::new(binary());
+        match check_loads {
+            Some(true) => command.env("CF_CHECK_LOADS", "1"),
+            Some(false) => command.env_remove("CF_CHECK_LOADS"),
+            None => &mut command,
+        };
+        let process = Process(
+            command
+                .args(["--compile-mode", mode])
+                .arg(root.join("config.json"))
+                .env_remove("CF_AUTHORITY")
+                .env("TOKIO_WORKER_THREADS", "2")
+                .env("CF_SIGNING_SEED_FILE", root.join("seed"))
+                .env("CF_WORK_LOG", root.join("work.jsonl"))
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        Self::try_listening(process, dir, did(deployment))
+    }
+
+    fn listening(process: Process, dir: TempDir, deployment: String) -> Self {
+        Self::try_listening(process, dir, deployment).unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    fn try_listening(
+        mut process: Process,
+        dir: TempDir,
+        deployment: String,
+    ) -> Result<Self, String> {
+        let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
+        let mut line = String::new();
+        stderr.read_line(&mut line).unwrap();
+        while line.starts_with("Damaged space ") {
+            eprint!("{line}");
+            line.clear();
+            stderr.read_line(&mut line).unwrap();
+        }
+        let Some(addr) = line
+            .trim()
+            .strip_prefix("Compiled-row server listening on ")
+        else {
+            return Err(format!("Server startup {:?}: {line}", process.0.try_wait()));
+        };
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut stderr, &mut std::io::stderr());
+        });
+        Ok(Self {
+            _process: process,
+            deployment,
+            dir,
+            origin: format!("ws://{addr}"),
+        })
+    }
+
+    fn database(&self, address: &str) -> PathBuf {
+        let did = address
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse::<commonfabric_core_identity::MlDsa65Did>()
+            .unwrap();
+        let hash = hex::encode(did.digest());
+        self.dir
+            .path()
+            .join("spaces/data")
+            .join(&hash[..2])
+            .join(&hash[2..4])
+            .join(hash)
+            .join("space.sqlite")
+    }
+
+    fn command(&self, n: u8, args: &[&str]) -> Command {
+        let cli = env!("CARGO_BIN_EXE_cf");
+        let mut cmd = if args.contains(&"--confirm-stdin") {
+            let mut terminal = Command::new("python3");
+            terminal
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../tests/terminal_input.py"
+                ))
+                .arg(cli);
+            terminal
+        } else {
+            Command::new(cli)
+        };
+        cmd.current_dir(self.dir.path())
+            .env_remove("CF_KEY_FILE")
+            .env("CF_SEED", hex::encode([n; 32]))
+            .env("CF_SERVER", &self.origin)
+            .env("CF_DEPLOYMENT", &self.deployment)
+            .env("CF_JOURNAL", self.dir.path().join("journal"))
+            .args(args);
+        cmd
+    }
+
+    fn run(&self, n: u8, args: &[&str], code: i32) -> Value {
+        self.run_with_stderr(n, args, code).0
+    }
+
+    fn run_with_stderr(&self, n: u8, args: &[&str], code: i32) -> (Value, String) {
+        let mut child = self
+            .command(n, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if args.contains(&"--confirm-stdin") {
+            child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+        }
+        let result = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{args:?}\n{stdout}\n{stderr}"
+        );
+        if args.contains(&"--confirm-stdin") {
+            assert!(
+                stderr.contains("Review the following action") && stderr.contains("arguments"),
+                "{stderr}"
+            )
+        }
+        let reply =
+            serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("{args:?} {stdout} {stderr}"));
+        (reply, stderr)
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        self.run(1, args, 0)
+    }
+}
+
+const MAIN: &str = r#"import {pattern,handler,type PatternState,type Default} from './api';
+type State = {items:Default<{title:string}[],[]>};
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.items.length}));
+"#;
+
+fn scalar(reply: &Value) -> &Value {
+    let edit = reply["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["op"] == "update")
+        .unwrap();
+    assert!(reply["rows"].as_array().unwrap().contains(&edit["address"]));
+    let fields = edit["fields"].as_object().unwrap();
+    assert_eq!(fields.len(), 1);
+    fields.values().next().unwrap()
+}
+
+#[test]
+fn home_root_in_process() {
+    install_home("in-process");
+}
+
+#[test]
+fn home_root_isolated() {
+    install_home("isolated");
+}
+
+fn install_home(mode: &str) {
+    let s = Server::with_mode(9, json!({}), mode);
+    let patterns = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns");
+    let entry = patterns.join("system/home/main.tsx");
+    let compiler = binary().with_file_name("commonfabric-compiler");
+    assert!(
+        Command::new(compiler)
+            .current_dir(s.dir.path())
+            .arg("--compile")
+            .arg(&entry)
+            .args(["--out-dir", "out"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let lock: Value =
+        serde_json::from_slice(&fs::read(s.dir.path().join("out/root.lock")).unwrap()).unwrap();
+    let lineage = lock["lineage"].as_str().unwrap();
+    let created = s.ok(&["create", "--home", "--root", lineage]);
+    let home = created["address"].as_str().unwrap();
+    for file in [
+        "apps/topics/ui.tsx",
+        "apps/shared-note/main.tsx",
+        "system/home-protocols/main.tsx",
+        "system/fabrichat/main.tsx",
+        "system/home/main.tsx",
+    ] {
+        let path = patterns.join(file);
+        let path = path.to_str().unwrap();
+        let source = patterns.join("system");
+        let root = if file == "system/fabrichat/main.tsx" {
+            source.as_path()
+        } else {
+            Path::new(path).parent().unwrap()
+        };
+        let root = root.to_str().unwrap();
+        assert_eq!(
+            s.ok(&["check", home, path, "--root", root, "--first"])["status"],
+            "checked"
+        );
+        if file == "system/fabrichat/main.tsx" {
+            assert_eq!(
+                s.ok(&["save", home, path, "--root", root, "--first"])["status"],
+                "committed"
+            );
+        }
+    }
+    let entry = entry.to_str().unwrap();
+    let saved = s.ok(&["save", home, entry, "--first"]);
+    assert_eq!(saved["lineage"], lineage);
+    assert_eq!(
+        saved["lock"],
+        fs::read_to_string(s.dir.path().join("out/root.lock")).unwrap()
+    );
+    assert_eq!(
+        s.ok(&[
+            "check",
+            home,
+            entry,
+            "--revision",
+            "1",
+            "--lock",
+            "out/root.lock"
+        ])["status"],
+        "checked"
+    );
+    let conflict = s.run(
+        1,
+        &["save", home, entry, "--first", "--lock", "out/root.lock"],
+        26,
+    );
+    assert_eq!(conflict["class"], "guard");
+    assert_eq!(conflict["revision"], 1);
+    let instance = s.ok(&["instantiate", home, lineage, "--root"]);
+    assert_eq!(instance["status"], "committed");
+    let root = s.ok(&["resolve", &format!("{home}/~root")]);
+    assert_eq!(root["status"], "found");
+    assert_eq!(root["target"]["kind"], "instance");
+    assert_eq!(root["target"]["lineage"], lineage);
+    assert_eq!(root["target"]["plan_hash"], saved["plan_hash"]);
+    invalid_source(&s, home);
+
+    // Replaying an upgrade needs the old NoteCard and its replacement.
+    if mode == "in-process" {
+        let directory = patterns.join("system/home");
+        for file in ["main.tsx", "model.ts", "inbox.ts"] {
+            fs::copy(directory.join(file), s.dir.path().join(file)).unwrap();
+        }
+        let cards = fs::read_to_string(directory.join("cards.tsx")).unwrap();
+        fs::write(
+            s.dir.path().join("cards.tsx"),
+            cards.replace("14px", "15px"),
+        )
+        .unwrap();
+        let branch = s.ok(&["branch", home, &saved["receipt"]["position"].to_string()]);
+        let id = branch["branch"].to_string();
+        let next = s.ok(&[
+            "save",
+            home,
+            "main.tsx",
+            "--branch",
+            &id,
+            "--revision",
+            "1",
+            "--lock",
+            "out/root.lock",
+        ]);
+        assert_ne!(next["sub_plans"], saved["sub_plans"]);
+        s.ok(&["merge", home, &id]);
+        assert_eq!(
+            s.ok(&["resolve", &format!("{home}/~root")])["target"]["plan_hash"],
+            next["plan_hash"]
+        );
+    }
+}
+
+fn invalid_source(s: &Server, space: &str) {
+    fs::write(
+        s.dir.path().join("bad.tsx"),
+        MAIN.replace("./api", "@commonfabric/pattern-language")
+            .replace("s.items.length", "s.missing"),
+    )
+    .unwrap();
+    for command in ["save", "check"] {
+        let result = s.run(1, &[command, space, "bad.tsx", "--first"], 4);
+        assert_eq!(result["class"], "invalid", "{result}");
+        let error = &result["diagnostics"][0];
+        assert_eq!(error["file"], "bad.tsx");
+        assert_eq!(error["line"], 4);
+        assert_eq!(error["code"], "Type error");
+        assert_eq!(error["message"], "unknown field missing");
+        let denied = s.run(2, &[command, space, "bad.tsx", "--first"], 21);
+        assert_eq!(denied["class"], "not-found");
+        assert_eq!(denied["diagnostics"], json!([]));
+    }
+}
+
+#[test]
+fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
+    let s = Server::start();
+    let (space, first) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    let edited = format!("{original}\n// List of donuts.\n");
+    fs::write(&path, &edited).unwrap();
+    let next = s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--expect-revision",
+        "1",
+    ]);
+    assert_eq!(next["revision"], 2);
+    assert_eq!(next["plan_hash"], first["plan_hash"]);
+    fs::write(&path, original).unwrap();
+    for command in ["check", "save"] {
+        let args = [
+            command,
+            &space,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--expect-revision",
+            "1",
+            "--json",
+        ];
+        let refused = s.run(1, &args, 26);
+        assert_eq!(refused["class"], "guard");
+        assert_eq!(refused["revision"], 2);
+        assert_eq!(
+            refused["message"],
+            "Revision mismatch. The installed source is unchanged."
+        );
+        assert_eq!(
+            fs::read_to_string(s.dir.path().join("lock")).unwrap(),
+            next["lock"]
+        );
+    }
+    let source = s.ok(&["source", &space, next["plan_hash"].as_str().unwrap()]);
+    assert_eq!(source["modules"]["main.tsx"], edited);
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+}
+
+#[test]
+fn check_and_save_identify_an_incompatible_upgrade_and_preserve_the_source() {
+    let s = Server::start();
+    let (space, first) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, original.replace("title:string", "title:number")).unwrap();
+    for command in ["check", "save"] {
+        let args = [
+            command,
+            &space,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--update-lock",
+            "--revision",
+            "1",
+            "--json",
+        ];
+        let rejected = s.run(1, &args, 4);
+        assert_eq!(rejected["diagnostics"][0]["rule"], "upgrade", "{rejected}");
+        assert_eq!(rejected["class"], "incompatible", "{rejected}");
+        assert!(
+            rejected["message"]
+                .as_str()
+                .unwrap()
+                .contains("installed source is unchanged")
+        );
+        assert_eq!(
+            fs::read_to_string(s.dir.path().join("lock")).unwrap(),
+            first["lock"]
+        );
+    }
+    let installed = s.ok(&["lineages", &space]);
+    assert_eq!(field(&installed, "2"), first["plan_hash"]);
+    assert_eq!(field(&installed, "3"), 1);
+}
+
+#[test]
+fn confirmed_field_edits_upgrade_the_same_lineage() {
+    const V1: &str = r#"import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+type Person = {name:string; profile:Default<string,"">; alias:Default<string,"">};
+type State = {people:Default<Person[],[]>};
+export const Poll = pattern((s:PatternState<State>)=>({count:s.people.length}));
+"#;
+    let s = unified_server();
+    let entry = s.dir.path().join("poll.ts");
+    for flag in ["--retire", "--rename"] {
+        let created = s.ok(&["create"]);
+        let space = created["address"].as_str().unwrap();
+        let file = format!("{}.lock", flag.trim_start_matches('-'));
+        let path = s.dir.path().join(&file);
+        fs::write(&entry, V1).unwrap();
+        let first = s.ok(&["save", space, "poll.ts", "--lock", &file]);
+        assert_eq!(first["revision"], 1);
+        let original = fs::read_to_string(&path).unwrap();
+        let lock: Value = serde_json::from_str(&original).unwrap();
+        let relation = lock["relations"]["active"]["entry#Poll.people"]
+            .as_u64()
+            .unwrap()
+            .to_string();
+        let old = &lock["fields"][&relation]["active"]["profile"];
+        assert!(old.is_number());
+        let alias = &lock["fields"][&relation]["active"]["alias"];
+        assert!(alias.is_number());
+        fs::write(
+            &entry,
+            V1.replace("profile", "principal").replace("alias", "email"),
+        )
+        .unwrap();
+        let section = format!("fields/{relation}");
+        let edit = if flag == "--rename" {
+            format!("{section}:profile=principal")
+        } else {
+            format!("{section}:profile")
+        };
+        for command in ["check", "save"] {
+            let args = [command, space, "poll.ts", "--lock", &file, "--update-lock"];
+            let rejected = s.run(1, &args, 4);
+            let diagnostic = &rejected["diagnostics"][0];
+            assert_eq!(diagnostic["rule"], "PLAN-11", "{rejected}");
+            for name in [&section, "profile", "principal"] {
+                assert!(diagnostic["message"].as_str().unwrap().contains(name));
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            // One confirmed change leaves another ambiguous removal in the same scope.
+            let partial = [args.as_slice(), &[flag, &edit]].concat();
+            let rejected = s.run(1, &partial, 4);
+            assert_eq!(rejected["diagnostics"][0]["rule"], "PLAN-11", "{rejected}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            let result = s.ok(&[
+                partial.as_slice(),
+                &["--retire", &format!("{section}:alias")],
+            ]
+            .concat());
+            if command == "check" {
+                assert_eq!(result["status"], "checked");
+                assert_eq!(fs::read_to_string(&path).unwrap(), original);
+                continue;
+            }
+            assert_eq!(result["lineage"], first["lineage"]);
+            assert_eq!(result["revision"], 2);
+            let updated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let fields = &updated["fields"][&relation];
+            let new = &fields["active"]["principal"];
+            assert!(new.is_number());
+            assert!(fields["active"]["email"].is_number());
+            assert_ne!(fields["active"]["email"], *alias);
+            let retired = fields["retired"].as_array().unwrap();
+            assert!(retired.contains(alias));
+            if flag == "--rename" {
+                assert_eq!(new, old);
+                assert_eq!(retired.len(), 1);
+            } else {
+                assert_ne!(new, old);
+                assert!(retired.contains(old));
+                assert_eq!(retired.len(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn invitation_previews_display_the_issuers_claims() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let instance = created["space_instance"].as_str().unwrap();
+    let recipient = did(2);
+    let expires = (now() + 60000).to_string();
+    let args = [
+        "invite",
+        space,
+        "reader",
+        "--expires",
+        &expires,
+        "--addressee",
+        &recipient,
+        "--confirm-stdin",
+    ];
+    for flag in ["--space-name", "--inviter-name"] {
+        s.run(1, &[&args[..], &[flag, &"é".repeat(201)]].concat(), 26);
+    }
+    let names = [
+        "--space-name",
+        "Café",
+        "--inviter-name",
+        "Renée",
+        "--note",
+        "Welcome",
+    ];
+    let (invite, review) = s.run_with_stderr(1, &[&args[..], &names].concat(), 0);
+    assert!(review.contains("Café") && review.contains("Renée"));
+    let replay = s.ok(&["replay", invite["client_event_id"].as_str().unwrap()]);
+    assert_eq!(replay["invitation"], invite["invitation"]);
+    let id = invite["invitation"].as_str().unwrap();
+    let preview = s.run(2, &["preview", instance, id, "--json"], 0);
+    let terms = &preview["preview"];
+    assert_eq!(terms["issuer"], did(1));
+    assert_eq!(terms["space_name"], "Café");
+    assert_eq!(terms["inviter_name"], "Renée");
+    assert_eq!(terms["note"], "Welcome");
+    let output = s
+        .command(2, &["preview", instance, id, "--text"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(&did(1)) && text.contains("Café") && text.contains("Renée"));
+}
+
+#[test]
+fn t_ident_11_explicit_profile_control_opens_a_session_as_the_profile() {
+    use commonfabric_core_identity::Delegation;
+    let s = Server::start();
+    let created = s.ok(&["create", "--home"]);
+    let home = created["address"].as_str().unwrap();
+    let person = did(2);
+    let issue = [
+        "delegation",
+        "issue",
+        home,
+        &person,
+        "--out",
+        "profile.link",
+    ];
+    let path = s.dir.path().join("profile.link");
+    for flags in [
+        &[][..],
+        &["--no-expiry", "--acts-for"],
+        &["--no-expiry", "--expires", "1"],
+        &["--no-expiry", "--grant-scope", r#"{"further":false}"#],
+    ] {
+        let result = s.command(1, &issue).args(flags).output().unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(!path.exists());
+    }
+    s.run(
+        1,
+        &[
+            "delegation",
+            "issue",
+            home,
+            &did(1),
+            "--out",
+            "profile.link",
+            "--no-expiry",
+        ],
+        2,
+    );
+    assert!(!path.exists());
+    let earliest = now().saturating_sub(60_000) / 1000 * 1000;
+    s.ok(&[&issue[..], &["--no-expiry"]].concat());
+    let bytes = fs::read(path).unwrap();
+    let control = Delegation::decode(&bytes).unwrap();
+    let latest = now().saturating_sub(60_000) / 1000 * 1000;
+    assert!((earliest..=latest).contains(&control.not_before));
+    assert_eq!(control.not_before % 1000, 0);
+    assert_eq!(control.expires, None);
+    assert_eq!(control.delegate.as_str(), person);
+    control
+        .verify_control(&did(1).parse().unwrap(), now())
+        .unwrap();
+    assert_eq!(control.encode().unwrap(), bytes);
+    s.run(2, &["members", home], 11);
+    s.run(2, &["members", home, "--delegation", "profile.link"], 0);
+}
+
+#[test]
+fn signed_directory_lifecycle() {
+    let s = Server::start();
+    let dir = s.dir.path();
+    s.run(1, &["--deployment", &did(8), "create"], 1);
+    s.run(3, &["create"], 3);
+    let generated = s.ok(&["keygen", "signer"]);
+    assert_eq!(s.ok(&["identity", "--key", "signer"]), generated);
+    s.run(1, &["keygen", "signer"], 1);
+    let created = s.ok(&["create"]);
+    assert_eq!(
+        s.ok(&["replay", created["client_event_id"].as_str().unwrap()])["address"],
+        created["address"]
+    );
+    let space = created["address"].as_str().unwrap();
+    let reserved = created["space_instance"].as_str().unwrap();
+    let typed = format!("{}/~space/", space.replacen("cf", "CF", 1));
+    assert_eq!(s.ok(&["resolve", &typed])["address"], reserved);
+    assert_eq!(parse_lenient(reserved, None).unwrap().to_string(), reserved);
+    s.run(2, &["resolve", space], 11);
+    fs::write(dir.join("main.tsx"), MAIN).unwrap();
+    fs::write(dir.join("api.ts"), "export * from './language.ts';\r\n").unwrap();
+    fs::write(
+        dir.join("language.ts"),
+        "export * from '@commonfabric/pattern-language';",
+    )
+    .unwrap();
+    fs::write(dir.join("unused.ts"), "invalid!").unwrap();
+    let saved = s.ok(&["save", space, "main.tsx", "--first"]);
+    assert_eq!(saved["revision"], 1);
+    let hash = saved["plan_hash"].as_str().unwrap();
+    let lineage = saved["lineage"].as_str().unwrap();
+    let source = s.ok(&["source", space, hash]);
+    assert_eq!(source["lock"], saved["lock"]);
+    assert_eq!(source["modules"].as_object().unwrap().len(), 3);
+    for file in ["main.tsx", "api.ts", "language.ts"] {
+        assert_eq!(
+            source["modules"][file],
+            fs::read_to_string(dir.join(file)).unwrap()
+        );
+    }
+    assert_eq!(
+        s.ok(&["replay", saved["client_event_id"].as_str().unwrap()])["revision"],
+        1
+    );
+    fs::write(dir.join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    let checked = s.ok(&[
+        "check",
+        space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--revision",
+        "1",
+    ]);
+    assert_eq!(checked["status"], "checked");
+    assert!(checked["changes"].is_array());
+    fs::write(
+        dir.join("bad.tsx"),
+        MAIN.replace("s.items.length", "s.missing"),
+    )
+    .unwrap();
+    let bad = s.run(1, &["check", space, "bad.tsx", "--first"], 4);
+    assert_eq!(bad["check"], true);
+    assert!(
+        !bad["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        s.run(
+            1,
+            &["save", space, "main.tsx", "--lock", "lock", "--first"],
+            26
+        )["revision"],
+        1
+    );
+    let instance = s.ok(&["instantiate", space, lineage]);
+    let app = instance["instance"].as_str().unwrap();
+    let installed = instance["client_event_id"].as_str().unwrap();
+    assert_eq!(s.ok(&["outcome", installed])["instance"], app);
+    assert_eq!(s.ok(&["replay", installed])["instance"], app);
+    let description = s.ok(&["describe", app]);
+    assert_eq!(description["plan_hash"], hash);
+    let add = description["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "add")
+        .unwrap();
+    let field = add["event"]["record"][0]["name"].as_str().unwrap();
+    assert_eq!(field, "title");
+    let args = json!({"title":"added"}).to_string();
+    let view = format!("{app}/count");
+    let first = s.ok(&["read", &view]);
+    let verb = format!("{app}/add");
+    let mut follow = Process(
+        s.command(1, &["follow", &view])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = follow.0.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx
+                .send(serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let next = || rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+    let baseline = next();
+    assert_eq!(baseline["status"], "first");
+    assert_eq!(scalar(&first), &json!(0.0));
+    assert_eq!(scalar(&baseline), scalar(&first));
+    let reply = s.ok(&["call", &verb, &args]);
+    assert_eq!(reply["status"], "committed");
+    let delta = next();
+    assert_eq!(delta["status"], "delta");
+    assert_eq!(scalar(&delta), &json!(1.0));
+    assert!(!delta["projection"].as_str().unwrap().is_empty());
+    drop(follow);
+    let id = reply["client_event_id"].as_str().unwrap();
+    s.run(
+        1,
+        &[
+            "outcome",
+            &"00".repeat(32),
+            "--space",
+            space,
+            "--target",
+            reply["outcome_target"].as_str().unwrap(),
+        ],
+        8,
+    );
+    fs::remove_file(dir.join("journal").join(format!("{id}.receipt"))).unwrap();
+    let pending = s.ok(&["journal", "--pending"]);
+    let record = &pending["entries"][0];
+    assert_eq!(record["client_event_id"], id);
+    assert_eq!(record["target"], verb);
+    assert_eq!(record["verb"], "add");
+    assert!(record["timestamp"].is_u64());
+    assert!(record.get("args").is_none());
+    assert!(record.get("request").is_none());
+    s.run(2, &["outcome", id], 2);
+    assert_eq!(s.ok(&["outcome", id])["position"], reply["position"]);
+    assert_eq!(s.ok(&["replay", id])["position"], reply["position"]);
+    assert_ne!(first["projection"], s.ok(&["read", &view])["projection"]);
+    assert_eq!(s.ok(&["source", space, hash]), source);
+    s.ok(&["undo", space, id]);
+    assert_eq!(first["projection"], s.ok(&["read", &view])["projection"]);
+    let entries = s.ok(&["journal"]);
+    assert!(
+        entries["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["client_event_id"] == id && e["outcome"]["status"] == "committed")
+    );
+    s.run(1, &["grant", space, &did(2), "reader"], 27);
+    let mut piped = s
+        .command(1, &["grant", space, &did(2), "reader"])
+        .arg("--confirm-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    piped.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    assert_eq!(piped.wait_with_output().unwrap().status.code(), Some(27));
+    s.run(2, &["resolve", space], 11);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    s.run(2, &["read", &view], 0);
+    s.run(2, &["source", space, hash], 3);
+    s.run(2, &["call", &verb, &args], 4);
+    s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
+    s.run(2, &["resolve", space], 11);
+    let invite = s.ok(&[
+        "invite",
+        space,
+        "reader",
+        "--expires",
+        &(now() + 60000).to_string(),
+        "--addressee",
+        &did(2),
+        "--confirm-stdin",
+    ]);
+    let gift = invite["invitation"].as_str().unwrap();
+    let unnamed = s.run(2, &["preview", reserved, gift], 0);
+    assert_eq!(unnamed["preview"]["issuer"], did(1));
+    assert!(unnamed["preview"].get("space_name").is_none());
+    assert!(unnamed["preview"].get("inviter_name").is_none());
+    s.run(2, &["redeem", reserved, gift], 0);
+    s.run(2, &["leave", space], 0);
+    s.ok(&["withdraw", space, gift]);
+    s.ok(&["name", space, "example", app]);
+    s.ok(&["unname", space, "example"]);
+    s.ok(&["members", space]);
+    s.ok(&["lineages", space]);
+    s.ok(&["instances", space]);
+    s.ok(&["history", space]);
+    s.ok(&["names", space]);
+    s.run(1, &["members", space, "--scope", r#"{"reads":[]}"#], 11);
+    let home = s.ok(&["create", "--home"]);
+    let home = home["address"].as_str().unwrap();
+    s.run(
+        1,
+        &[
+            "delegation",
+            "issue",
+            home,
+            &did(2),
+            "--expires",
+            &(now() + 60000).to_string(),
+            "--out",
+            "link",
+        ],
+        0,
+    );
+    s.run(2, &["members", space, "--delegation", "link"], 0);
+    s.run(
+        2,
+        &[
+            "members",
+            space,
+            "--delegation",
+            "link",
+            "--scope",
+            r#"{"role":"reader"}"#,
+        ],
+        0,
+    );
+    s.run(
+        2,
+        &[
+            "read",
+            &format!("{space}/~space/changes"),
+            "--delegation",
+            "link",
+            "--scope",
+            r#"{"role":"reader"}"#,
+        ],
+        11,
+    );
+    let revoked = || {
+        let listed = s.ok(&["delegation", "list", home]);
+        assert_eq!(listed["rows"].as_array().unwrap().len(), 1);
+        listed["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["op"] == "update")
+            .unwrap()["fields"]["4"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!revoked());
+    s.ok(&["delegation", "revoke", home, &did(2)]);
+    assert!(revoked());
+    let branch = s.ok(&["branch", space, &instance["position"].to_string()]);
+    let number = branch["branch"].to_string();
+    s.ok(&["branches", space]);
+    s.ok(&[
+        "check",
+        space,
+        "main.tsx",
+        "--branch",
+        &number,
+        "--revision",
+        "1",
+        "--lock",
+        "lock",
+    ]);
+    s.ok(&[
+        "save",
+        space,
+        "main.tsx",
+        "--branch",
+        &number,
+        "--revision",
+        "1",
+        "--lock",
+        "lock",
+    ]);
+    s.ok(&["discard", space, &number]);
+    let second = s.ok(&["branch", space, &instance["position"].to_string()]);
+    s.ok(&["merge", space, &second["branch"].to_string()]);
+    s.ok(&[
+        "recover",
+        space,
+        &instance["position"].to_string(),
+        "--confirm-stdin",
+    ]);
+    fs::write(
+        dir.join("main.tsx"),
+        format!("{MAIN}\n// Additional documentation.\n"),
+    )
+    .unwrap();
+    let edited = s.ok(&[
+        "save",
+        space,
+        "main.tsx",
+        "--revision",
+        "1",
+        "--lock",
+        "lock",
+    ]);
+    assert_eq!(edited["revision"], 2);
+    assert_eq!(edited["plan_hash"], hash);
+    s.ok(&["remove", space, app]);
+    s.ok(&["forget", space, lineage]);
+    fs::write(
+        dir.join("bound.ts"),
+        r#"import {pattern,type PatternState} from './api';
+export const Bound = pattern((s:PatternState<{title:string}>)=>({heading:s.title}));
+"#,
+    )
+    .unwrap();
+    let bound = s.ok(&["save", space, "bound.ts", "--first"]);
+    let lock: Value = serde_json::from_str(bound["lock"].as_str().unwrap()).unwrap();
+    let input = lock["exports"]["active"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(key, _)| key.starts_with("input:") && key.ends_with(".title"))
+        .unwrap()
+        .1
+        .to_string();
+    let bindings = json!({input.clone():"before"}).to_string();
+    let bound = s.ok(&[
+        "instantiate",
+        space,
+        bound["lineage"].as_str().unwrap(),
+        "--bindings",
+        &bindings,
+    ]);
+    let app = bound["instance"].as_str().unwrap();
+    let heading = format!("{app}/heading");
+    let before = s.ok(&["read", &heading]);
+    s.ok(&["bind", space, app, &input, r#""after""#]);
+    let after = s.ok(&["read", &heading]);
+    assert_eq!(scalar(&before), "before");
+    assert_eq!(scalar(&after), "after");
+    assert_ne!(before["projection"], after["projection"]);
+    s.ok(&["delete", space, "--confirm-stdin"]);
+}
+
+#[test]
+fn piped_follow_discloses_the_terms_before_a_remote_refusal_without_prompting() {
+    let server = Server::start();
+    let created = server.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let lineage = hex::encode([3; 32]);
+    let publisher = did(2);
+    // A nonmember cannot resolve the target. The disclosure precedes
+    // resolution and must not consume even one line of piped input.
+    for options in [
+        vec![
+            lineage.as_str(),
+            "--source",
+            space,
+            "--publisher",
+            publisher.as_str(),
+        ],
+        vec!["--standing"],
+    ] {
+        let mut child = server
+            .command(2, &["follow", space])
+            .args(&options)
+            .args(["--mode", "auto", "--hold-ms", "300"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"no\n").unwrap();
+        let result = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(11), "{stderr}");
+        assert!(!stderr.contains("Type yes"));
+        for term in [
+            "auto",
+            "300 ms",
+            "whole",
+            "no owner present",
+            "owner leaves",
+            "source server",
+            "principal",
+        ] {
+            assert!(stderr.contains(term), "{stderr}");
+        }
+        if options.len() == 1 {
+            assert!(stderr.contains("Every pattern"));
+        } else {
+            for term in [&lineage, &publisher, space] {
+                assert!(stderr.contains(term));
+            }
+        }
+    }
+}
+
+fn release_fixture(server: &Server) -> (String, Value) {
+    let space = server.ok(&["create"])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(
+        server.dir.path().join("main.tsx"),
+        MAIN.replace("./api", "@commonfabric/pattern-language"),
+    )
+    .unwrap();
+    let saved = server.ok(&["save", &space, "main.tsx", "--first"]);
+    fs::write(
+        server.dir.path().join("lock"),
+        saved["lock"].as_str().unwrap(),
+    )
+    .unwrap();
+    (space, saved)
+}
+
+/// Uses the exported argument name assigned by the compiler.
+fn append_item(server: &Server, instance: &str, title: &str) {
+    let description = server.ok(&["describe", instance]);
+    let add = description["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "add")
+        .unwrap();
+    let name = add["event"]["record"][0]["name"].as_str().unwrap();
+    server.ok(&[
+        "call",
+        &format!("{instance}/add"),
+        &json!({name:title}).to_string(),
+    ]);
+}
+
+fn field(reply: &Value, index: &str) -> Value {
+    reply["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["op"] == "update")
+        .unwrap()["fields"][index]
+        .clone()
+}
+
+#[test]
+fn keeping_source_requires_the_publisher_to_offer_the_bundle() {
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    fs::write(s.dir.path().join("contacts.json"), r#"["Ada"]"#).unwrap();
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let hash = saved["plan_hash"].as_str().unwrap();
+    let bundle = s.ok(&["source", &source, hash]);
+    let modules = bundle["modules"].as_object().unwrap();
+    assert_eq!(modules.len(), 1);
+    assert!(modules.contains_key("main.tsx"));
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    let follower = s.ok(&["create"]);
+    let space = follower["address"].as_str().unwrap();
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+        "--keep-source",
+    ]);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(field(&s.ok(&["lineages", space]), "2"), hash);
+    assert_eq!(
+        s.run(1, &["source", space, hash], 12)["status"],
+        "no-source"
+    );
+}
+
+#[test]
+fn t_follow_2_4_16_and_t_life_14_signed_publication_needs_an_active_follow() {
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let follower = s.ok(&["create"]);
+    let space = follower["address"].as_str().unwrap();
+    assert_eq!(s.ok(&["publications", &source])["rows"], json!([]));
+    s.ok(&[
+        "publish",
+        &source,
+        lineage,
+        "--audience",
+        "everyone",
+        "--offer-source",
+    ]);
+    assert_eq!(
+        field(&s.ok(&["publications", &source]), "5"),
+        saved["plan_hash"]
+    );
+    assert!(field(&s.ok(&["releases", &source, lineage]), "1").is_string());
+    assert!(field(&s.run(2, &["releases", &source, lineage], 0), "1").is_string());
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
+    assert_eq!(
+        s.run(1, &["apply", space, lineage, "1"], 26)["class"],
+        "guard"
+    );
+    assert_eq!(
+        s.run(2, &["wake-followers", &source, lineage], 1)["message"],
+        "Server returned 403 Forbidden"
+    );
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~space/lineages")])["rows"],
+        json!([])
+    );
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+        "--keep-source",
+    ]);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    let follows = s.ok(&["follows", space]);
+    assert_eq!(field(&follows, "17"), "current", "{follows}");
+    assert_eq!(field(&follows, "16").as_array().unwrap().len(), 1);
+    assert_eq!(
+        field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
+        saved["plan_hash"]
+    );
+    assert_eq!(
+        s.ok(&["source", space, saved["plan_hash"].as_str().unwrap()])["lock"],
+        saved["lock"]
+    );
+    assert_eq!(
+        s.run(1, &["forget", &source, lineage], 26)["class"],
+        "guard"
+    );
+    s.run(
+        1,
+        &[
+            "save",
+            space,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--revision",
+            "1",
+        ],
+        26,
+    );
+    s.ok(&[
+        "check",
+        space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--revision",
+        "1",
+    ]);
+    let app = s.ok(&["instantiate", space, lineage]);
+    let address = app["instance"].as_str().unwrap();
+    assert_eq!(
+        s.ok(&["describe", address])["plan_hash"],
+        saved["plan_hash"]
+    );
+    append_item(&s, address, "first");
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{address}/count")])),
+        &json!(1.0)
+    );
+    s.ok(&["unfollow", space, lineage]);
+    s.ok(&[
+        "save",
+        space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--revision",
+        "1",
+    ]);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
+    inspect_upgrade(s, space, &source, 0);
+}
+
+/// RULING-PENDING(LABEL-97). Inspect a real server commit after restart
+/// with authenticated root facts supplied by the test host.
+fn check_trust(s: &Server, space: &str, old: &Value, new: &Value) {
+    use commonfabric_core_store::{binding::Store, space::follow::succession::*};
+    let store = Store::open(s.database(space)).unwrap();
+    let decode = |v: &Value| -> [u8; 32] {
+        hex::decode(v.as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    let owner = OwnerStatement {
+        issuer: SigningKey::from_seed(&[2; 32]).did().digest(),
+        space: space
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse::<commonfabric_core_identity::MlDsa65Did>()
+            .unwrap()
+            .digest(),
+    };
+    let publisher = SigningKey::from_seed(&[1; 32]).did().digest();
+    let delegates = [publisher];
+    let mut root = PlanStatement {
+        lineage: decode(&old["lineage"]),
+        endorsement: Endorsement {
+            plan_hash: decode(&old["plan_hash"]),
+            issuer: owner.issuer,
+            succession_signers: &[],
+            revoked: false,
+        },
+    };
+    let matches = |root: &PlanStatement<'_>, authority, enabled| {
+        // RULING-PENDING(LABEL-97). Never infer opt-in from a signed map.
+        store
+            .matches_release_statement(
+                root,
+                authority,
+                decode(&new["lineage"]),
+                SuccessionSettings {
+                    successor_trust: enabled,
+                },
+            )
+            .unwrap()
+    };
+    assert!(!matches(&root, Some(owner), false));
+    assert!(!matches(&root, None, true));
+    assert!(!matches(
+        &root,
+        Some(OwnerStatement {
+            space: [0; 32],
+            ..owner
+        }),
+        true
+    ));
+    assert!(matches(&root, Some(owner), true));
+    root.endorsement.issuer = [55; 32];
+    assert!(!matches(&root, Some(owner), true));
+    root.endorsement.succession_signers = &delegates;
+    assert!(!matches(&root, None, false));
+    assert!(matches(&root, None, true));
+    root.endorsement.revoked = true;
+    assert!(!matches(&root, None, true));
+    root.lineage = decode(&new["lineage"]);
+    root.endorsement.plan_hash = decode(&new["plan_hash"]);
+    assert!(!matches(&root, None, false));
+    root.endorsement.revoked = false;
+    assert!(matches(&root, None, false));
+}
+
+fn inspect_upgrade(mut s: Server, space: &str, source: &str, index: usize) {
+    if let Some(decoder) = std::env::var_os("CF_INSPECTOR") {
+        if s._process.0.try_wait().unwrap().is_none() {
+            s._process.0.kill().unwrap();
+            s._process.0.wait().unwrap();
+        }
+        let output = Command::new(decoder)
+            .arg(s.database(space))
+            .arg(did(9))
+            .arg(s.database(source))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["upgradeRecords"][index]["valid"], true,
+            "{}",
+            report["upgradeRecords"]
+        );
+    }
+}
+
+#[test]
+fn t_follow_3_8_11_12_mirror_and_owner_apply() {
+    let secret = hex::encode([91u8; 32]);
+    let (origin, address) = Server::configured_peer(8, 9, &secret);
+    let (source, saved) = release_fixture(&origin);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let source_id = source.rsplit('/').next().unwrap();
+    let s = Server::configured(
+        9,
+        json!({"operators":[did(1)],"peers":[{"connect":address,"server":did(8),"secret":secret,"sources":[source_id]}]}),
+    );
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    origin.ok(&["publish", &source, lineage, "--audience", "members"]);
+    assert_eq!(
+        origin.run(2, &["releases", &source, lineage], 11),
+        origin.run(2, &["releases", &source, &"00".repeat(32)], 11)
+    );
+    let started = s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+    ]);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    let view = s.ok(&["follows", space]);
+    assert_eq!(field(&view, "17"), "staged");
+    let staged_difference = field(&view, "19");
+    assert!(staged_difference.is_string());
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~space/lineages")])["rows"],
+        json!([])
+    );
+    let branch = s.ok(&["branch", space, &started["position"].to_string()]);
+    let id = branch["branch"].to_string();
+    s.ok(&["apply", space, lineage, "1", "--branch", &id]);
+    assert_eq!(
+        field(
+            &s.ok(&["read", &format!("{space}/~space/lineages"), "--branch", &id]),
+            "2"
+        ),
+        saved["plan_hash"]
+    );
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~space/lineages")])["rows"],
+        json!([])
+    );
+    s.ok(&["apply", space, lineage, "1"]);
+    assert_eq!(
+        field(&s.ok(&["follows", space]), "16")
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // T-FOLLOW-9. The server signs exactly the difference it showed
+    // to the reviewing owner before branch rehearsal and installation.
+    let upgrades = field(&s.ok(&["follows", space]), "16");
+    let bytes = hex::decode(upgrades[0].as_str().unwrap()).unwrap();
+    use commonfabric_core_identity::releases::{SignedStatement, Statement, verify_statement};
+    let signed = SignedStatement::decode(&bytes).unwrap();
+    verify_statement(&signed, None, SigningKey::from_seed(&[9; 32]).did(), 0).unwrap();
+    let Statement::Upgrade(record) = signed.statement else {
+        panic!("Expected an upgrade")
+    };
+    assert_eq!(staged_difference, hex::encode(record.difference));
+    assert_eq!(record.number, 1);
+    // Neither an operator wake nor an apply causes these transitions.
+    // Allow the two-second poll interval and a five-second socket lease.
+    let observe = |state: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
+        loop {
+            let row = s.ok(&["follows", space]);
+            if field(&row, "17") == state {
+                return row;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Expected {state}, got {}",
+                field(&row, "17")
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    origin.ok(&["publish", &source, lineage]);
+    let staged = observe("staged");
+    assert_eq!(field(&staged, "22"), hex::encode(2_u64.to_le_bytes()));
+    assert!(field(&staged, "19").is_string());
+    origin.ok(&["retract", &source, lineage, "2", "--reason", "withdrawn"]);
+    assert!(field(&observe("current"), "22").is_null());
+    drop(origin);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(field(&s.ok(&["follows", space]), "17"), "unavailable");
+    assert_eq!(
+        field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
+        saved["plan_hash"]
+    );
+}
+
+#[test]
+fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
+    let mut s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let (next, other) = release_fixture(&s);
+    let replacement = other["lineage"].as_str().unwrap();
+    assert_ne!(lineage, replacement);
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    s.ok(&["publish", &next, replacement, "--audience", "everyone"]);
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "3600000",
+    ]);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(field(&s.ok(&["follows", space]), "17"), "waiting");
+    s.ok(&["retract", &source, lineage, "1", "--reason", "revoked"]);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~space/lineages")])["rows"],
+        json!([])
+    );
+    s.ok(&["publish", &source, lineage]);
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+    ]);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
+        saved["plan_hash"]
+    );
+    let app = s.ok(&["instantiate", space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    append_item(&s, &app, "preserve");
+    let before = s.ok(&["read", &format!("{space}/~space/instances")])["rows"].clone();
+    let verb = |plan: &Value| {
+        let lock: Value = serde_json::from_str(plan["lock"].as_str().unwrap()).unwrap();
+        lock["exports"]["active"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.starts_with("verb:"))
+            .unwrap()
+            .1
+            .as_u64()
+            .unwrap()
+    };
+    let map = json!({"publisher":did(1),"number":1,"verbs":[[verb(&saved),verb(&other)]]});
+    s.ok(&[
+        "deprecate",
+        &source,
+        lineage,
+        "--note",
+        "use successor",
+        "--replacement-source",
+        &next,
+        "--replacement-lineage",
+        replacement,
+        "--replacement-map",
+        &map.to_string(),
+    ]);
+    s.ok(&["wake-followers", &source, lineage]);
+    let heads = s.ok(&["read", &format!("{space}/~space/lineages")]);
+    assert_eq!(heads["rows"].as_array().unwrap().len(), 2, "{heads}");
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~space/instances")])["rows"],
+        before
+    );
+    assert_eq!(s.ok(&["describe", &app])["plan_hash"], saved["plan_hash"]);
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{app}/count")])),
+        &json!(1.0)
+    );
+    let successor = s.ok(&["instantiate", space, replacement])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{successor}/count")])),
+        &json!(0.0)
+    );
+    let home = s.ok(&["create", "--home"]);
+    s.ok(&[
+        "delegation",
+        "issue",
+        home["address"].as_str().unwrap(),
+        &did(3),
+        "--acts-for",
+        "--expires",
+        &(now() + 30000).to_string(),
+        "--out",
+        "paired",
+    ]);
+    let description = s.ok(&["describe", &successor]);
+    let add = description["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "add")
+        .unwrap();
+    let arg = add["event"]["record"][0]["name"].as_str().unwrap();
+    let call = |verb: &str, status| {
+        let scope = json!({"role":"owner","verbs":[[lineage,verb]]});
+        s.run(
+            3,
+            &[
+                "call",
+                &format!("{successor}/add"),
+                &json!({arg:"independent"}).to_string(),
+                "--delegation",
+                "paired",
+                "--scope",
+                &scope.to_string(),
+            ],
+            status,
+        )
+    };
+    call("other", 4);
+    call("add", 0);
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{successor}/count")])),
+        &json!(1.0)
+    );
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{app}/count")])),
+        &json!(1.0)
+    );
+    s.ok(&["hand-over", &source, lineage, &did(2)]);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert!(
+        s.ok(&["follows", space])["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["fields"]["17"] == "suspended" && e["fields"]["3"] == true)
+    );
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    check_trust(&s, space, &saved, &other);
+    inspect_upgrade(s, space, &next, 1);
+}
+
+#[test]
+fn t_label_34_t_follow_6_7_10_14_removed_issuer_and_existing_rows() {
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let installed = s.ok(&["save", space, "main.tsx", "--lock", "lock", "--first"]);
+    assert_eq!(installed["plan_hash"], saved["plan_hash"]);
+    let mut instances = vec![];
+    for _ in 0..3 {
+        let row = s.ok(&["instantiate", space, lineage]);
+        instances.push(row["instance"].as_str().unwrap().to_owned());
+    }
+    let app = &instances[0];
+    let description = s.ok(&["describe", app]);
+    let add = description["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "add")
+        .unwrap();
+    let name = add["event"]["record"][0]["name"].as_str().unwrap();
+    let args = json!({name:"before"}).to_string();
+    s.ok(&["call", &format!("{app}/add"), &args]);
+    s.ok(&["grant", space, &did(2), "owner", "--confirm-stdin"]);
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+    ]);
+    s.run(2, &["revoke", space, &did(1), "--confirm-stdin"], 0);
+    let updated = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace(
+            "count:s.items.length",
+            "count:s.items.length,also:s.items.length",
+        );
+    fs::write(s.dir.path().join("main.tsx"), updated).unwrap();
+    let upgraded = s.ok(&[
+        "save",
+        &source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    assert_ne!(upgraded["plan_hash"], saved["plan_hash"]);
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    for _ in 0..2 {
+        s.ok(&["wake-followers", &source, lineage]);
+    }
+    let follows = s.run(2, &["follows", space], 0);
+    assert_eq!(
+        field(&follows, "17"),
+        "current",
+        "{}",
+        field(&follows, "24")
+    );
+    assert_eq!(field(&follows, "16").as_array().unwrap().len(), 1);
+    assert!(field(&follows, "2").is_null());
+    for instance in instances.iter() {
+        assert_eq!(
+            s.run(2, &["describe", instance], 0)["plan_hash"],
+            upgraded["plan_hash"]
+        );
+    }
+    let view = format!("{app}/also");
+    assert_eq!(scalar(&s.run(2, &["read", &view], 0)), &json!(1.0));
+    s.run(2, &["call", &format!("{app}/add"), &args], 0);
+    assert_eq!(scalar(&s.run(2, &["read", &view], 0)), &json!(2.0));
+    fs::write(
+        s.dir.path().join("main.tsx"),
+        MAIN.replace("./api", "@commonfabric/pattern-language"),
+    )
+    .unwrap();
+    fs::write(
+        s.dir.path().join("present.lock"),
+        upgraded["lock"].as_str().unwrap(),
+    )
+    .unwrap();
+    let revert = [
+        "save",
+        space,
+        "main.tsx",
+        "--lock",
+        "present.lock",
+        "--update-lock",
+        "--revision",
+        "2",
+    ];
+    assert_eq!(s.run(2, &revert, 26)["class"], "guard");
+    s.run(2, &["unfollow", space, lineage], 0);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
+    assert_eq!(s.run(2, &revert, 0)["revision"], 3);
+    assert_eq!(
+        scalar(&s.run(2, &["read", &format!("{app}/count")], 0)),
+        &json!(2.0)
+    );
+}
+
+#[test]
+fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
+    let secret = hex::encode([91u8; 32]);
+    let (origin, address) = Server::configured_peer(8, 9, &secret);
+    let (source, saved) = release_fixture(&origin);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let source_id = source.rsplit('/').next().unwrap();
+    let mut s = Server::configured(
+        9,
+        json!({"operators":[did(1)],"peers":[{"connect":address,"server":did(8),"secret":secret,"sources":[source_id]}]}),
+    );
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+    ]);
+    origin.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    s.ok(&["apply", space, lineage, "1"]);
+    let app = s.ok(&["instantiate", space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let host = s.origin.replace("ws://", "cf://");
+    append_item(&s, &app, "before backup");
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    let database = s.database(space);
+    let backup = ["", "-wal"].map(|suffix| {
+        let path = PathBuf::from(format!("{}{suffix}", database.display()));
+        let bytes = fs::read(&path).ok();
+        (path, bytes)
+    });
+    let mut s = Server::launch(s.dir, 9);
+    let local = |s: &Server, address: &str| {
+        format!(
+            "cf://{}/{}",
+            s.origin.strip_prefix("ws://").unwrap(),
+            address.rsplit('/').next().unwrap()
+        )
+    };
+    let space = local(&s, space);
+    let updated = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace(
+            "{title:string}[]",
+            "{title:string;priority:Default<number,1>}[]",
+        )
+        .replace(
+            "count:s.items.length",
+            "count:s.items.length,also:s.items.length",
+        );
+    fs::write(origin.dir.path().join("main.tsx"), updated).unwrap();
+    let second = origin.ok(&[
+        "save",
+        &source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    assert_ne!(saved["plan_hash"], second["plan_hash"]);
+    origin.ok(&["publish", &source, lineage, "--base", "1"]);
+    s.ok(&["apply", &space, lineage, "2"]);
+    // A second publication of the same executable still has its own record.
+    origin.ok(&["publish", &source, lineage, "--base", "2"]);
+    s.ok(&["apply", &space, lineage, "3"]);
+    let upgrade = field(&s.ok(&["follows", &space]), "16");
+    assert_eq!(upgrade.as_array().unwrap().len(), 3);
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    drop(origin);
+    let _ = fs::remove_file(format!("{}-shm", database.display()));
+    for (path, bytes) in backup {
+        match bytes {
+            Some(data) => fs::write(path, data).unwrap(),
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    let s = Server::launch(s.dir, 9);
+    let space = local(&s, &space);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(field(&s.ok(&["follows", &space]), "16"), upgrade);
+    assert_eq!(
+        field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
+        second["plan_hash"]
+    );
+    assert_eq!(
+        field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "3"),
+        3
+    );
+    assert_eq!(field(&s.ok(&["follows", &space]), "17"), "unavailable");
+    let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{app}/also")])),
+        &json!(1.0)
+    );
+    append_item(&s, &app, "offline");
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{app}/also")])),
+        &json!(2.0)
+    );
+}
+
+#[test]
+fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    let follower = s.ok(&["create"]);
+    let space = follower["address"].as_str().unwrap();
+    let home = s.ok(&["create", "--home"]);
+    s.ok(&[
+        "delegation",
+        "issue",
+        home["address"].as_str().unwrap(),
+        &did(2),
+        "--acts-for",
+        "--expires",
+        &(now() + 30000).to_string(),
+        "--out",
+        "link",
+    ]);
+    // Send the raw calls so the client-side prohibition on signing as
+    // an agent cannot stand in for the server's decision.
+    let statement = field(&s.ok(&["releases", &source, lineage]), "1");
+    for verb in ["publish", "retract", "deprecate", "hand-over"] {
+        let refusal = s.run(
+            2,
+            &[
+                "call",
+                &format!("{source}/~space/{verb}"),
+                &json!({"statement":statement}).to_string(),
+                "--delegation",
+                "link",
+            ],
+            4,
+        );
+        assert_eq!(refusal["class"], "policy");
+    }
+    s.run(
+        2,
+        &["save", space, "main.tsx", "--first", "--delegation", "link"],
+        0,
+    );
+    let scoped = |args: &[&str], name: &str, role: &str, status| {
+        let scope =
+            json!({"role":role, "verbs":[[hex::encode(b"commonfabric-space-instance-v001"),name]]})
+                .to_string();
+        s.run(
+            2,
+            &[args, &["--delegation", "link", "--scope", &scope]].concat(),
+            status,
+        );
+    };
+    let publisher = did(1);
+    let args = [
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &publisher,
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+    ];
+    scoped(&args, "apply", "owner", 4);
+    scoped(&args, "follow", "writer", 4);
+    scoped(&args, "follow", "owner", 0);
+    assert_eq!(
+        field(&s.ok(&["follows", space]), "14"),
+        hex::encode(SigningKey::from_seed(&[2; 32]).did().digest())
+    );
+    s.ok(&["wake-followers", &source, lineage]);
+    scoped(&["apply", space, lineage, "1"], "apply", "owner", 0);
+    assert_eq!(field(&s.ok(&["follows", space]), "17"), "current");
+    scoped(&["unfollow", space, lineage], "unfollow", "owner", 0);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
+}
+
+/// A first release must provision writable storage without a local save.
+/// The successor adds a required field to every existing row.
+#[test]
+fn t_follow_5_10_13_fresh_rows_and_schema_cutover_survive_restart() {
+    let mut s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+    ]);
+    s.ok(&["wake-followers", &source, lineage]);
+    let mut instances = vec![];
+    for i in 1..=3 {
+        let app = s.ok(&["instantiate", space, lineage])["instance"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for _ in 0..i {
+            append_item(&s, &app, "first");
+        }
+        instances.push(app);
+    }
+    let updated = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace(
+            "{title:string}[]",
+            "{title:string;priority:Default<number,1>}[]",
+        )
+        .replace(
+            "count:s.items.length",
+            "count:s.items.length,also:s.items.length",
+        );
+    fs::write(s.dir.path().join("main.tsx"), updated).unwrap();
+    let next = s.ok(&[
+        "save",
+        &source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    assert_ne!(next["plan_hash"], saved["plan_hash"]);
+    s.ok(&["publish", &source, lineage, "--base", "1"]);
+    s.ok(&["wake-followers", &source, lineage]);
+    let view = s.ok(&["follows", space]);
+    assert_eq!(field(&view, "17"), "current", "{view}");
+    assert_eq!(field(&view, "16").as_array().unwrap().len(), 2);
+    for (i, app) in instances.iter().enumerate() {
+        assert_eq!(s.ok(&["describe", app])["plan_hash"], next["plan_hash"]);
+        assert_eq!(
+            scalar(&s.ok(&["read", &format!("{app}/also")])),
+            &json!((i + 1) as f64)
+        );
+        append_item(&s, app, "second");
+    }
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    check_trust(&s, space, &saved, &next);
+    let host = s.origin.replace("ws://", "cf://");
+    let s = Server::launch(s.dir, 9);
+    for (i, app) in instances.iter().enumerate() {
+        let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+        assert_eq!(s.ok(&["describe", &app])["plan_hash"], next["plan_hash"]);
+        assert_eq!(
+            scalar(&s.ok(&["read", &format!("{app}/count")])),
+            &json!((i + 2) as f64)
+        );
+        append_item(&s, &app, "third");
+    }
+    let local = |a: &str| a.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let space = local(space);
+    fs::write(
+        s.dir.path().join("main.tsx"),
+        MAIN.replace("./api", "@commonfabric/pattern-language"),
+    )
+    .unwrap();
+    fs::write(
+        s.dir.path().join("present.lock"),
+        next["lock"].as_str().unwrap(),
+    )
+    .unwrap();
+    let revert = [
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "present.lock",
+        "--update-lock",
+        "--revision",
+        "2",
+    ];
+    assert_eq!(s.run(1, &revert, 26)["class"], "guard");
+    s.ok(&["unfollow", &space, lineage]);
+    assert_eq!(s.ok(&revert)["revision"], 3);
+    for (i, app) in instances.iter().enumerate() {
+        assert_eq!(
+            scalar(&s.ok(&["read", &format!("{}/count", local(app))])),
+            &json!((i + 3) as f64)
+        );
+        append_item(&s, &local(app), "fourth");
+    }
+}
+
+#[test]
+fn t_follow_4_scoped_standing_follow_backfills_registered_reference_only() {
+    use commonfabric_core_store::{binding::Store, instances::PatternReference};
+    let mut s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.ok(&["save", space, "main.tsx", "--lock", "lock", "--first"]);
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    let digest = |name: &str| {
+        name.rsplit('/')
+            .next()
+            .unwrap()
+            .parse::<commonfabric_core_identity::MlDsa65Did>()
+            .unwrap()
+            .digest()
+    };
+    let selector = json!({"sourceSpace":hex::encode(digest(&source)),
+        "publisher":hex::encode(digest(&did(1))),"mode":0,"holdMs":"0000000000000000","keepsSource":false});
+    let call = format!("{space}/~space/follow");
+    s.ok(&["call", &call, &selector.to_string()]);
+    let view = s.ok(&["follows", space]);
+    assert_eq!(view["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(field(&view, "5"), selector["sourceSpace"]);
+    assert_eq!(field(&view, "6"), selector["publisher"]);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
+    s.ok(&["unfollow", space, "--standing"]);
+    // Model the DATA-72 registration at the store boundary. The directory
+    // has no client verb that accepts a foreign pattern reference.
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    {
+        let mut store = Store::open(s.database(space)).unwrap();
+        let reference = PatternReference {
+            home: digest(&source),
+            hash: hex::decode(saved["plan_hash"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            lineage: hex::decode(lineage).unwrap().try_into().unwrap(),
+            inputs: Default::default(),
+        };
+        store.write(|w| w.register_pattern(&reference)).unwrap();
+    }
+    let host = s.origin.replace("ws://", "cf://");
+    let s = Server::launch(s.dir, 9);
+    let local = |a: &str| a.replace(&host, &s.origin.replace("ws://", "cf://"));
+    s.ok(&["call", &local(&call), &selector.to_string()]);
+    assert_eq!(
+        s.ok(&["wake-followers", &local(&source), lineage])["woken"],
+        1
+    );
+    s.ok(&["unfollow", &local(space), lineage]);
+    assert_eq!(
+        s.ok(&["wake-followers", &local(&source), lineage])["woken"],
+        0
+    );
+    s.ok(&["unfollow", &local(space), "--standing"]);
+}
+
+const BOUNDED: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string,rank:number}[],[]>};
+const fill = handler<{titles:string[]},State>(({titles},s)=>{
+  for (const title of titles) s.items.push({title,rank:titles.length});
+});
+const spread = handler<{copies:number[],titles:string[]},State>(({copies,titles},s)=>{
+  for (const copy of copies) {
+    for (const title of titles) s.items.push({title,rank:copy});
+  }
+});
+export const List = pattern((s:PatternState<State>)=>({
+  fill:fill(s),
+  spread:spread(s),
+  count:s.items.length,
+  ranked:s.items.toSorted((a,b)=>a.rank-b.rank),
+  selected:s.items.filter((item)=>item.rank>0),
+  compound:{titles:s.items.map((item)=>item.title)},
+}));
+"#;
+
+/// `count` titles of `length` characters, as the argument record of `fill`.
+fn titles(count: usize, length: usize) -> Value {
+    json!({"0": vec!["t".repeat(length); count]})
+}
+
+/// Calls a verb through the client library, which takes arguments of any
+/// size. Returns the reply, which for a refusal is what the client reports.
+fn call(s: &Server, address: &str, arguments: Value) -> Value {
+    use commonfabric_core_client::{Client, Credentials, Failure, Journal, random};
+    let credentials = std::sync::Arc::new(Credentials {
+        signer: SigningKey::from_seed(&[1; 32]),
+        chain: vec![],
+        scope: None,
+        deployment: Some(s.deployment.parse().unwrap()),
+    });
+    let journal = Journal(s.dir.path().join("journal"));
+    let address = parse_lenient(address, None).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut client = Client::connect(&s.origin, credentials, journal, None)
+            .await
+            .unwrap();
+        client
+            .call(&address, arguments, random().unwrap(), &mut |_| Ok(false))
+            .await
+            .unwrap_or_else(|error| error.downcast::<Failure>().unwrap().0)
+    })
+}
+
+#[test]
+fn t_call_8_t_read_4_a_reached_bound_is_stated_and_the_space_stays_usable() {
+    let s = Server::start();
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), BOUNDED).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fill = format!("{app}/fill");
+    let count = || {
+        scalar(&s.ok(&["read", &format!("{app}/count")]))
+            .as_f64()
+            .unwrap()
+    };
+    let bound = |limit: &str, value: u64| json!({"Limit": {"limit": limit, "value": value}});
+
+    // Text crosses the interface as UTF-16, so this event is over 9 MiB.
+    let rejected = call(&s, &fill, titles(2_000, 2_500));
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["class"], "budget");
+    assert_eq!(rejected["detail"], bound("event-bytes", 9 << 20));
+    assert_eq!(count(), 0.0);
+
+    // This event is within the bound. Its handler writes each title many
+    // times, which the event's bytes do not pay for (CORE-111).
+    let arguments = json!({
+        "0": (0..16).collect::<Vec<_>>(),
+        "1": vec!["t".repeat(1_000); 2_000],
+    });
+    let refused = call(&s, &format!("{app}/spread"), arguments);
+    assert_eq!(refused["status"], "refused");
+    assert_eq!(refused["detail"], bound("fuel", 1_000_000));
+    assert_eq!(count(), 0.0);
+    let recorded = s.run(
+        1,
+        &["outcome", refused["client_event_id"].as_str().unwrap()],
+        28,
+    );
+    assert_eq!(recorded["detail"], refused["detail"]);
+
+    for _ in 0..9 {
+        assert_eq!(call(&s, &fill, titles(500, 8))["status"], "committed");
+    }
+    assert_eq!(count(), 4_500.0);
+    for export in ["ranked", "selected"] {
+        let address = format!("{app}/{export}");
+        let first = s.ok(&["read", &address, "--count", "4100"]);
+        let rows = first["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 4100);
+        let last = parse_lenient(rows[4099].as_str().unwrap(), None).unwrap();
+        let Some(commonfabric_core_client::Entity::Row(id)) = last.entity() else {
+            panic!()
+        };
+        let page = s.ok(&[
+            "read",
+            &address,
+            "--count",
+            "500",
+            "--after",
+            &hex::encode(id),
+        ]);
+        let rest = page["rows"].as_array().unwrap();
+        assert_eq!(rest.len(), 400);
+        let ids = rows
+            .iter()
+            .chain(rest)
+            .map(|v| v.as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids.len(), 4500);
+    }
+    let read = s.run(1, &["read", &format!("{app}/compound")], 28);
+    assert_eq!(read["detail"], bound("elements", 4_096));
+    assert_eq!(count(), 4_500.0);
+
+    // Keep the subscription open across a write that sorts ahead of the
+    // entire first page, including the rows past the array bound.
+    use commonfabric_core_client::{Client, Credentials, Journal, Read};
+    let credentials = std::sync::Arc::new(Credentials {
+        signer: SigningKey::from_seed(&[1; 32]),
+        chain: vec![],
+        scope: None,
+        deployment: Some(s.deployment.parse().unwrap()),
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let client = Client::connect(
+            &s.origin,
+            credentials,
+            Journal(s.dir.path().join("follow")),
+            None,
+        )
+        .await
+        .unwrap();
+        let ranked = parse_lenient(&format!("{app}/ranked"), None).unwrap();
+        let mut first = true;
+        let subscription = client.follow(
+            &ranked,
+            Read {
+                count: Some(4100),
+                ..Default::default()
+            },
+            |image| {
+                if first {
+                    first = false;
+                    assert_eq!(image["status"], "first");
+                    assert_eq!(image["rows"].as_array().unwrap().len(), 4100);
+                    s.ok(&["call", &fill, &titles(1, 3).to_string()]);
+                    Ok(())
+                } else {
+                    assert_eq!(image["status"], "delta");
+                    assert!(image["edits"].as_array().unwrap().iter().any(|edit| {
+                        edit["op"] == "update"
+                            && edit["fields"]
+                                .as_object()
+                                .unwrap()
+                                .values()
+                                .any(|v| v == "ttt")
+                    }));
+                    Err("received update".into())
+                }
+            },
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(120), subscription)
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "received update");
+    });
+    assert_eq!(count(), 4501.0);
+}
+
+const APART: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string}[],[]>,note:Default<string,''>};
+const fill = handler<{titles:string[]},Pick<State,'items'>>(({titles},s)=>{
+  for (const title of titles) s.items.push({title});
+});
+const rename = handler<{note:string},Pick<State,'note'>>(({note},s)=>{s.note = note;});
+export const List = pattern((s:PatternState<State>)=>({
+  fill:fill(s),
+  rename:rename(s),
+  count:s.items.length,
+  note:s.note,
+}));
+"#;
+
+/// The work log's lines for requests of one kind among the requests `step`
+/// made. The counts in a line are the store binding's own.
+fn work(s: &Server, kind: &str, step: impl FnOnce()) -> Vec<Value> {
+    let log = s.dir.path().join("work.jsonl");
+    let lines = || fs::read_to_string(&log).unwrap_or_default();
+    let before = lines().lines().count();
+    step();
+    lines()
+        .lines()
+        .skip(before)
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["request"] == kind)
+        .collect()
+}
+
+/// The rows the space's reader read for requests of one kind among the
+/// requests `step` made.
+fn rows_read(s: &Server, kind: &str, step: impl FnOnce()) -> u64 {
+    work(s, kind, step)
+        .iter()
+        .map(|record| record["rows_read"].as_u64().unwrap())
+        .sum()
+}
+
+#[test]
+fn a_request_reads_only_the_relations_it_names() {
+    let mut s = Server::counting_loads();
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), APART).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let mut app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let read = |s: &Server, app: &str, name: &str| {
+        scalar(&s.ok(&["read", &format!("{app}/{name}")])).clone()
+    };
+    let rename = |s: &Server, app: &str, note: &str| {
+        let reply = call(s, &format!("{app}/rename"), json!({"0": note}));
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    // The first write of the scalar creates its row, which every later
+    // request reads.
+    rename(&s, &app, "before");
+    let mut measured = vec![];
+    for size in [500, 3_000] {
+        while (read(&s, &app, "count").as_f64().unwrap() as usize) < size {
+            let reply = call(&s, &format!("{app}/fill"), titles(500, 8));
+            assert_eq!(reply["status"], "committed", "{reply}");
+        }
+        // Restart so the in-memory engine starts cold and the first read of
+        // `count` must load `items` from SQLite while scalar reads/events do not.
+        let old_origin = s.origin.clone();
+        s._process.0.kill().unwrap();
+        s._process.0.wait().unwrap();
+        let dir = s.dir;
+        s = Server::try_launch_with(dir, 9, "in-process", Some(false)).unwrap();
+        app = app.replace(
+            &old_origin.replace("ws://", "cf://"),
+            &s.origin.replace("ws://", "cf://"),
+        );
+        let note = format!("at {size}");
+        let event = rows_read(&s, "event", || rename(&s, &app, &note));
+        let mut value = Value::Null;
+        let scalar = rows_read(&s, "subscribe", || value = read(&s, &app, "note"));
+        assert_eq!(value, json!(note));
+        let mut count = Value::Null;
+        let collection = rows_read(&s, "subscribe", || count = read(&s, &app, "count"));
+        assert_eq!(count.as_f64().unwrap() as usize, size);
+        measured.push((scalar, event, collection));
+    }
+    let [small, large] = measured[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        (small.0, small.1),
+        (large.0, large.1),
+        "rows read for (the scalar's read, the scalar's event) at 500 and at 3,000 rows"
+    );
+    // The counter does see the collection: a cold read that names it loads it.
+    assert!(large.2 >= small.2 + 2_500, "{small:?} {large:?}");
+}
+
+const NEWEST: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Item = {at:number,key:string};
+type State = {items:Default<Item[],[]>};
+const fill = handler<{rows:Item[]},State>(({rows},s)=>{
+  for (const row of rows) s.items.push({at:row.at,key:row.key});
+});
+const move = handler<{at:number,key:string},State>(({at,key},s)=>{
+  const stored = s.items.find((item)=>item.key === key);
+  if (stored !== undefined) stored.at = at;
+});
+export const List = pattern((s:PatternState<State>)=>({
+  fill:fill(s),
+  move:move(s),
+  count:s.items.length,
+  newest:s.items.toSorted((a,b)=>b.at-a.at).slice(0,5),
+  newestKeys:s.items.toSorted((a,b)=>b.at-a.at).slice(0,5).map((item)=>item.key),
+}));
+"#;
+
+/// The one field of each row of a view, in the order of its rows.
+fn column(reply: &Value) -> Vec<Value> {
+    let edits = reply["edits"].as_array().unwrap();
+    reply["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|address| {
+            let edit = edits
+                .iter()
+                .find(|e| e["op"] == "update" && e["address"] == *address)
+                .unwrap();
+            let fields = edit["fields"].as_object().unwrap();
+            assert_eq!(fields.len(), 1);
+            fields.values().next().unwrap().clone()
+        })
+        .collect()
+}
+
+/// Writes 500 and then 3,000 rows to `NEWEST`, moves rows to the front and
+/// back, and reads the window of the newest five after each step. Checks the
+/// window's length, and the order the whole relation gives, which
+/// `newestKeys` computes from every row. Returns, for each size, the rows
+/// read, rows decoded, and pages read for the last read of the window.
+fn newest_window(s: &Server) -> Vec<(u64, u64, u64)> {
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), NEWEST).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let committed = |verb: &str, arguments: Value| {
+        let reply = call(s, &format!("{app}/{verb}"), arguments);
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    // Rows `from..to`, each with its ordinal as its time, so the newest is
+    // the last written.
+    let fill = |from: usize, to: usize| {
+        let rows = (from..to)
+            .map(|n| json!({"0": n, "1": format!("k{n}")}))
+            .collect::<Vec<_>>();
+        committed("fill", json!({"0": rows}));
+    };
+    let newest = || {
+        let reply = s.ok(&["read", &format!("{app}/newest")]);
+        assert_eq!(reply["rows"].as_array().map(Vec::len), Some(5), "{reply}");
+        reply
+    };
+    let expect = |ordinals: &[usize]| {
+        let bare = newest();
+        let rows = bare["rows"].as_array().unwrap();
+        for (address, n) in rows.iter().zip(ordinals) {
+            let edit = bare["edits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["op"] == "update" && e["address"] == *address)
+                .unwrap();
+            let fields = edit["fields"].as_object().unwrap();
+            assert_eq!(fields.len(), 2);
+            assert!(
+                fields.values().any(|v| *v == json!(format!("k{n}"))),
+                "{fields:?}"
+            );
+            let latest = *ordinals.iter().max().unwrap();
+            let at = if *n == 3 || *n == 7 {
+                1_000_001 + latest
+            } else {
+                *n
+            };
+            assert!(
+                fields.values().any(|v| v.as_f64() == Some(at as f64)),
+                "{fields:?}"
+            );
+        }
+        let keys = ordinals
+            .iter()
+            .map(|n| json!(format!("k{n}")))
+            .collect::<Vec<_>>();
+        let read = s.ok(&["read", &format!("{app}/newestKeys")]);
+        assert_eq!(column(&read), keys, "{read}");
+    };
+    let mut measured = vec![];
+    for (from, size) in [(0, 500), (500, 3_000)] {
+        for start in (from..size).step_by(500) {
+            fill(start, start + 500);
+        }
+        let last = size - 1;
+        expect(&[last, last - 1, last - 2, last - 3, last - 4]);
+        // An update that reorders: an old row becomes the newest, and a
+        // second one ties with it and follows it, in the collection's order.
+        committed("move", json!({"0": 1_000_000 + size, "1": "k7"}));
+        expect(&[7, last, last - 1, last - 2, last - 3]);
+        committed("move", json!({"0": 1_000_000 + size, "1": "k3"}));
+        expect(&[3, 7, last, last - 1, last - 2]);
+        // Both go back, so the next size starts from the written order.
+        committed("move", json!({"0": 3, "1": "k3"}));
+        committed("move", json!({"0": 7, "1": "k7"}));
+        expect(&[last, last - 1, last - 2, last - 3, last - 4]);
+        let lines = work(s, "subscribe", || {
+            newest();
+        });
+        let sum = |count: &str| -> u64 { lines.iter().map(|l| l[count].as_u64().unwrap()).sum() };
+        measured.push((sum("rows_read"), sum("rows_decoded"), sum("pages_read")));
+    }
+    measured
+}
+
+/// A window of the newest rows is answered from the store's index
+/// (STORE-38): it reads the same rows and pages whatever the collection
+/// holds (T-STORE-9).
+#[test]
+fn a_window_of_the_newest_rows_reads_the_same_at_any_store_size() {
+    let measured = newest_window(&Server::counting_loads());
+    let [small, large] = measured[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        (small.0, small.1),
+        (large.0, large.1),
+        "(rows read, rows decoded) for a window of five at 500 and at 3,000 rows"
+    );
+    // An index six times as large can be one level deeper.
+    assert!(
+        large.2 <= small.2 + 4,
+        "pages read for a window of five: {} at 500 rows, {} at 3,000",
+        small.2,
+        large.2
+    );
+}
+
+/// The window read from the index gives the rows, in the order, that the
+/// whole relation gives: the server computes each read again from every
+/// relation and ends on a difference.
+#[test]
+fn a_window_of_the_newest_rows_answers_as_the_whole_relation() {
+    newest_window(&Server::checking_loads());
+}
+
+/// Installs `NEWEST` in a new space and returns the instance's address and
+/// what the save replied.
+fn install_newest(s: &Server, source: &str) -> (String, String, Value) {
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), source).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (space, app, saved)
+}
+
+#[test]
+fn special_numbers_survive_a_call_and_read_after_restart() {
+    let s = Server::start();
+    let source = NEWEST.replace(
+        "count:s.items.length,",
+        "numbers:s.items.map(item=>item.at),",
+    );
+    let (_, app, _) = install_newest(&s, &source);
+    let numbers = [
+        json!(0.0),
+        json!({"/SpecialNumber@1":"-0"}),
+        json!({"/SpecialNumber@1":"NaN"}),
+        json!({"/SpecialNumber@1":"+Infinity"}),
+        json!({"/SpecialNumber@1":"-Infinity"}),
+        json!(-7.25),
+    ];
+    let rows = numbers
+        .iter()
+        .enumerate()
+        .map(|(i, n)| json!({"0":n,"1":i.to_string()}))
+        .collect::<Vec<_>>();
+    let input = json!({"0":rows}).to_string();
+    let receipt = s.ok(&["call", &format!("{app}/fill"), &input]);
+    assert_eq!(receipt["status"], "committed");
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let reply = s.ok(&["read", &format!("{app}/numbers")]);
+    assert_eq!(column(&reply), numbers);
+}
+
+#[test]
+fn unpaired_surrogates_stay_distinct_from_replacement_characters() {
+    let s = Server::start();
+    let (_, app, _) = install_newest(&s, NEWEST);
+    let keys = [
+        json!({"utf16":[0xd800, 0x61, 0xdc00, 0xd83d, 0xde00]}),
+        json!("�a�😀"),
+    ];
+    let rows = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| json!({"0":i,"1":key}))
+        .collect::<Vec<_>>();
+    let input = json!({"0":rows}).to_string();
+    let receipt = s.ok(&["call", &format!("{app}/fill"), &input]);
+    assert_eq!(receipt["status"], "committed");
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let reply = s.ok(&["read", &format!("{app}/newestKeys")]);
+    assert_eq!(column(&reply), [keys[1].clone(), keys[0].clone()]);
+}
+
+/// A client can search, write and replace one subscription on one lease.
+/// Check the projected search against an independent full scan.
+#[test]
+fn session_follows_parameterized_search_through_a_write() {
+    let s = Server::checking_loads();
+    let source=NEWEST.replace("import {pattern,", "import {searchText,pattern,").replace("  count:s.items.length,", r#"  hits:(text:string)=>searchText(s.items,text,{fields:row=>[row.key],prefix:true}).slice(0,50).map(hit=>hit.row.key),"#);
+    let (_, app, _) = install_newest(&s, &source);
+    let mut process = Process(
+        s.command(1, &["session"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = process.0.stdin.take().unwrap();
+    let mut lines = BufReader::new(process.0.stdout.take().unwrap()).lines();
+    let mut receive = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    let mut send = |v: Value| writeln!(stdin, "{v}").unwrap();
+    let hits = format!("{app}/hits");
+    let parameters = "0100000004040000007400720065006500";
+    send(json!({"id":1,"op":"follow","address":hits,"parameters":parameters}));
+    let first = receive();
+    assert_eq!(first["reply"]["status"], "first", "{first}");
+    send(
+        json!({"id":2,"op":"call","address":format!("{app}/fill"),"event":"71".repeat(32),"args":{"rows":[{"0":1,"1":"trees"},{"0":2,"1":"fruit"}]}}),
+    );
+    let mut replies = [receive(), receive()];
+    replies.sort_by_key(|v| v["id"].as_u64());
+    assert_eq!(replies[0]["reply"]["status"], "delta", "{replies:?}");
+    assert_eq!(replies[1]["reply"]["status"], "committed");
+    send(json!({"id":1,"op":"cancel"}));
+    send(json!({"id":3,"op":"read","address":format!("{app}/absent")}));
+    let error = receive();
+    assert_eq!(error["id"], 3);
+    assert_eq!(error["reply"]["status"], "not-found", "{error}");
+    send(json!({"id":4,"op":"read","address":hits,"parameters":parameters}));
+    let reply = receive();
+    assert_eq!(reply["id"], 4);
+    assert_eq!(column(&reply["reply"]), vec![json!("trees")]);
+    send(
+        json!({"id":5,"op":"call","address":format!("{app}/fill"),"event":"72".repeat(32),"args":{"rows":[{"0":3,"1":"treehouse"}]}}),
+    );
+    writeln!(stdin, "invalid").unwrap();
+    drop(stdin);
+    let committed = receive();
+    assert_eq!(committed["id"], 5);
+    assert_eq!(committed["reply"]["status"], "committed", "{committed}");
+    assert!(!process.0.wait().unwrap().success());
+}
+
+/// A literal search, an authored offset, and a second instance exercise
+/// the same subscription path as parameterized mail search.
+fn search_window(s: &Server, size: usize) -> u64 {
+    let source = NEWEST
+        .replace("import {pattern,", "import {searchText,pattern,")
+        .replace(
+            "  count:s.items.length,",
+            r#"  mapped:(q:string)=>searchText(s.items,q,{fields:r=>[r.key]}).slice(0,5).map(h=>h.row.key),
+  total:searchText(s.items,"word",{fields:(row)=>[row.key]}).length,
+  hits:searchText(s.items,"word",{fields:(row)=>[row.key]}).slice(3,8),
+  past:searchText(s.items,"word",{fields:(row)=>[row.key]}).slice(1000,1010),"#,
+        );
+    let (space, app, saved) = install_newest(s, &source);
+    let other = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for start in (0..size).step_by(250) {
+        let rows = (start..size.min(start + 250))
+            .map(|n| json!({"0":n,"1":format!("word k{n}")}))
+            .collect::<Vec<_>>();
+        let reply = call(s, &format!("{app}/fill"), json!({"0":rows}));
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
+    for address in [format!("{other}/hits"), format!("{app}/past")] {
+        let reply = s.ok(&["read", &address]);
+        assert_eq!(reply["rows"].as_array().map(Vec::len), Some(0), "{reply}");
+    }
+    let mapped = s.ok(&[
+        "read",
+        &format!("{app}/mapped"),
+        "--parameters",
+        "01000000040400000077006f0072006400",
+    ]);
+    assert_eq!(column(&mapped).len(), 5);
+    let count = s.ok(&["read", &format!("{app}/total")]);
+    assert_eq!(scalar(&count).as_f64(), Some(1000.0), "{count}");
+    let cursor = parse_lenient(count["rows"][0].as_str().unwrap(), None).unwrap();
+    let Some(commonfabric_core_client::Entity::Row(id)) = cursor.entity() else {
+        panic!("Missing count row identity")
+    };
+    let rest = s.ok(&["read", &format!("{app}/total"), "--after", &hex::encode(id)]);
+    assert_eq!(rest["rows"], json!([]), "{rest}");
+    let log = work(s, "subscribe", || {
+        let reply = s.ok(&["read", &format!("{app}/hits")]);
+        assert_eq!(reply["rows"].as_array().map(Vec::len), Some(5), "{reply}");
+    });
+    assert!(!log.is_empty());
+    log.iter()
+        .map(|record| record["rows_decoded"].as_u64().unwrap())
+        .sum()
+}
+
+#[test]
+fn text_search_decodes_only_its_window() {
+    let decoded = search_window(&Server::counting_loads(), 1250);
+    assert_eq!(decoded, 5);
+}
+
+#[test]
+fn text_search_matches_the_full_projection_beyond_the_array_limit() {
+    search_window(&Server::checking_loads(), 4250);
+}
+
+/// The comparison `b.at - a.at` finds the two zeros equal, so a stable sort
+/// keeps them in the collection's order. The index ties them too, and the
+/// window answers as the whole relation does.
+#[test]
+fn a_window_over_both_zeros_answers_as_the_whole_relation() {
+    let s = Server::checking_loads();
+    let (_, app, _) = install_newest(&s, NEWEST);
+    let rows = (0..10)
+        .map(|n| json!({"0": if n < 5 { -0.0 } else { 0.0 }, "1": format!("k{n}")}))
+        .collect::<Vec<_>>();
+    let reply = call(&s, &format!("{app}/fill"), json!({"0": rows}));
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let window = s.ok(&["read", &format!("{app}/newest")]);
+    assert_eq!(window["rows"].as_array().map(Vec::len), Some(5), "{window}");
+    let keys = s.ok(&["read", &format!("{app}/newestKeys")]);
+    assert_eq!(
+        column(&keys),
+        (0..5).map(|n| json!(format!("k{n}"))).collect::<Vec<_>>()
+    );
+}
+
+/// A store written before its pattern had the window gains the window's
+/// index when the instance is upgraded, and the window is read from it.
+/// Returns the rows the reader read for the read of the window.
+fn upgraded_window(s: &Server) -> u64 {
+    let before = NEWEST
+        .replace(
+            "  newest:s.items.toSorted((a,b)=>b.at-a.at).slice(0,5),\n",
+            "",
+        )
+        .replace(
+            "  newestKeys:s.items.toSorted((a,b)=>b.at-a.at).slice(0,5).map((item)=>item.key),\n",
+            "",
+        );
+    assert_ne!(before, NEWEST);
+    let (space, app, saved) = install_newest(s, &before);
+    let rows = (0..600)
+        .map(|n| json!({"0": n, "1": format!("k{n}")}))
+        .collect::<Vec<_>>();
+    let reply = call(s, &format!("{app}/fill"), json!({"0": rows}));
+    assert_eq!(reply["status"], "committed", "{reply}");
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(s.dir.path().join("main.tsx"), NEWEST).unwrap();
+    let upgraded = s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    assert_ne!(upgraded["plan_hash"], saved["plan_hash"]);
+    let keys = s.ok(&["read", &format!("{app}/newestKeys")]);
+    assert_eq!(
+        column(&keys),
+        (595..600)
+            .rev()
+            .map(|n| json!(format!("k{n}")))
+            .collect::<Vec<_>>()
+    );
+    let mut window = Value::Null;
+    let read = rows_read(s, "subscribe", || {
+        window = s.ok(&["read", &format!("{app}/newest")]);
+    });
+    assert_eq!(window["rows"].as_array().map(Vec::len), Some(5), "{window}");
+    read
+}
+
+#[test]
+fn an_upgrade_that_adds_a_window_reads_it_from_its_index() {
+    let read = upgraded_window(&Server::counting_loads());
+    assert!(
+        read < 100,
+        "rows read for a window of five over 600 rows: {read}"
+    );
+}
+
+#[test]
+fn an_upgrade_that_adds_a_window_answers_as_the_whole_relation() {
+    upgraded_window(&Server::checking_loads());
+}
+
+const APPENDED: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Item = {key:string};
+type State = {items:Default<Item[],[]>};
+const fill = handler<{keys:string[]},State>(({keys},s)=>{
+  for (const key of keys) s.items.push({key});
+});
+const drop = handler<{key:string},State>(({key},s)=>{
+  const stored = s.items.find((item)=>item.key === key);
+  if (stored !== undefined) s.items.remove(stored);
+});
+export const List = pattern((s:PatternState<State>)=>({
+  fill:fill(s),
+  drop:drop(s),
+  keys:s.items.map((item)=>item.key),
+}));
+"#;
+
+#[test]
+fn append_overflow_renumbers_the_stored_prefix_and_invalidates_a_full_tail() {
+    use commonfabric_core_store::binding::Store;
+    for high in [u64::MAX - 1, u64::MAX - 2] {
+        let mut s = Server::checking_loads();
+        let (space, app, _) = install_newest(&s, APPENDED);
+        let db = s.database(&space);
+        let address = |s: &Server| {
+            app.replace(
+                app.split('/').nth(2).unwrap(),
+                s.origin.strip_prefix("ws://").unwrap(),
+            )
+        };
+        let fill = |s: &Server, keys: &[&str]| {
+            let reply = call(s, &format!("{}/fill", address(s)), json!({"0":keys}));
+            assert_eq!(reply["status"], "committed", "{reply}");
+        };
+        let stop = |mut server: Server| {
+            server._process.0.kill().unwrap();
+            server._process.0.wait().unwrap();
+            server.dir
+        };
+        let start = |dir| Server::try_launch_with(dir, 9, "in-process", Some(true)).unwrap();
+        fill(&s, &["a", "b"]);
+        let dir = stop(s);
+        let mut store = Store::open(&db).unwrap();
+        let (key, mut prefix) = store
+            .read(|snapshot| {
+                for key in snapshot.relations() {
+                    let rows = snapshot.scan_relation(key)?;
+                    if rows.len() == 2 && rows.iter().all(|row| row.occurrence.is_some()) {
+                        return Ok((key, rows));
+                    }
+                }
+                panic!("missing collection")
+            })
+            .unwrap();
+        prefix.sort_by_key(|row| row.occurrence.clone());
+        store
+            .write(|writer| {
+                for (row, position) in prefix.iter_mut().zip([high, 1]) {
+                    row.occurrence = Some(position.to_be_bytes().to_vec());
+                    writer.upsert(key, row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store.park().unwrap();
+        s = start(dir);
+        fill(&s, &["c", "d"]);
+        fill(&s, &["e"]);
+        let dir = stop(s);
+        let store = Store::open(&db).unwrap();
+        let rows = store.read(|snapshot| snapshot.scan_relation(key)).unwrap();
+        let position = |row: &commonfabric_core_store::binding::Row| {
+            u64::from_be_bytes(row.occurrence.as_deref().unwrap().try_into().unwrap())
+        };
+        let mut positions = rows.iter().map(position).collect::<Vec<_>>();
+        positions.sort();
+        assert_eq!(positions, [0, 1, 2, 3, 4]);
+        for (row, expected) in prefix.iter().zip([1, 0]) {
+            assert_eq!(
+                position(rows.iter().find(|r| r.id == row.id).unwrap()),
+                expected
+            );
+        }
+        drop(store);
+        s = start(dir);
+        let read = s.ok(&["read", &format!("{}/keys", address(&s))]);
+        assert_eq!(column(&read), ["b", "a", "c", "d", "e"]);
+    }
+}
+
+#[test]
+fn reference_only_verbs_admit_nested_rows_and_reject_absent_targets() {
+    let s = Server::checking_loads();
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    let code = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Item {title:string}
+interface State {items:Default<Item[],[]>;note:Default<string,''>}
+const add=handler<void,State>((_,s)=>{s.items.push({title:'one'});});
+const remove=handler<void,State>((_,s)=>{const row=s.items.find((item)=>item.title==='one');if(row!==undefined)s.items.remove(row);});
+const echo=handler<{item:Item},State>(({item})=>{return item;});
+const mark=handler<{box:{item:Item}},Pick<State,'note'>>(({box},s)=>{s.note='kept';return box.item;});
+const accept=handler<{box:{items:Item[]}},Pick<State,'note'>>(({box},s)=>{s.note='array';});
+export const List=pattern((s:PatternState<State>)=>({add:add(s),remove:remove(s),echo:echo(s),mark:mark(s),accept:accept(s),note:s.note}));"#;
+    fs::write(s.dir.path().join("list.ts"), code).unwrap();
+    let saved = s.ok(&["save", &space, "list.ts", "--lock", "test.lock"]);
+    let lock: Value =
+        serde_json::from_slice(&fs::read(s.dir.path().join("test.lock")).unwrap()).unwrap();
+    let relation = lock["relations"]["active"]["entry#List.items"]
+        .as_u64()
+        .unwrap();
+    let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let add = call(&s, &format!("{app}/add"), json!({}));
+    let address = add["minted"][0].as_str().unwrap();
+    // Each CLI call opens a fresh session with no previously delivered row IDs.
+    let echo = call(&s, &format!("{app}/echo"), json!({"item":address}));
+    assert_eq!(echo["result"], address, "{echo}");
+    let nested = call(&s, &format!("{app}/accept"), json!({"box":{"0":[address]}}));
+    assert_eq!(nested["status"], "committed", "{nested}");
+    assert_eq!(
+        s.ok(&["replay", nested["client_event_id"].as_str().unwrap()])["status"],
+        "committed"
+    );
+    use commonfabric_core_client::{Client, Credentials, Failure, Journal, random};
+    let credentials = std::sync::Arc::new(Credentials {
+        signer: SigningKey::from_seed(&[1; 32]),
+        chain: vec![],
+        scope: None,
+        deployment: Some(s.deployment.parse().unwrap()),
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut client = Client::connect(
+            &s.origin,
+            credentials,
+            Journal(s.dir.path().join("journal")),
+            None,
+        )
+        .await
+        .unwrap();
+        client
+            .resolve(&parse_lenient(address, None).unwrap())
+            .await
+            .unwrap();
+        for present in [true, false] {
+            if !present {
+                let reply = client
+                    .call(
+                        &parse_lenient(&format!("{app}/remove"), None).unwrap(),
+                        json!({}),
+                        random().unwrap(),
+                        &mut |_| Ok(false),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reply["status"], "committed");
+            }
+            for verb in ["echo", "accept", "mark"] {
+                let row = json!({"relation":relation,"address":address});
+                let args = match verb {
+                    "echo" => json!({"0":row}),
+                    "mark" => json!({"0":{"0":row}}),
+                    _ => json!({"0":{"0":[row]}}),
+                };
+                let result = client
+                    .call(
+                        &parse_lenient(&format!("{app}/{verb}"), None).unwrap(),
+                        args,
+                        random().unwrap(),
+                        &mut |_| Ok(false),
+                    )
+                    .await
+                    .unwrap_or_else(|err| err.downcast::<Failure>().unwrap().0);
+                if present {
+                    assert_eq!(result["status"], "committed", "{result}");
+                    if verb != "accept" {
+                        assert_eq!(result["result"], address);
+                    }
+                } else {
+                    assert_eq!(result["class"], "not-found", "{result}");
+                }
+            }
+        }
+    });
+    assert_eq!(scalar(&s.ok(&["read", &format!("{app}/note")])), "kept");
+}
+
+/// An event that only appends to a collection reads the same rows whatever
+/// the collection holds, and its rows follow those stored before them, also
+/// after a row was removed and after the space was opened again.
+#[test]
+fn an_append_reads_the_same_at_any_store_size_and_keeps_the_order() {
+    let mut s = Server::counting_loads();
+    let (space, app, _) = install_newest(&s, APPENDED);
+    let name = app.rsplit('/').next().unwrap().to_owned();
+    let address = |s: &Server| {
+        let host = s.origin.strip_prefix("ws://").unwrap();
+        let space = space.rsplit('/').next().unwrap();
+        format!("cf://{host}/{space}/{name}")
+    };
+    let keys = |from: usize, to: usize| (from..to).map(|n| format!("k{n}")).collect::<Vec<_>>();
+    let committed = |s: &Server, verb: &str, arguments: Value| {
+        let reply = call(s, &format!("{}/{verb}", address(s)), arguments);
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    let mut stored = vec![];
+    let mut measured = vec![];
+    for size in [500, 3_000] {
+        while stored.len() < size {
+            let next = keys(stored.len(), stored.len() + 500);
+            committed(&s, "fill", json!({"0": next}));
+            stored.extend(next);
+        }
+        let last = vec![format!("at{size}")];
+        measured.push(rows_read(&s, "event", || {
+            committed(&s, "fill", json!({"0": last}))
+        }));
+        stored.extend(last);
+    }
+    assert_eq!(
+        measured[0], measured[1],
+        "rows read for an append at 500 and at 3,000 rows"
+    );
+
+    // The last row goes, and the next append takes its place in the order.
+    committed(&s, "drop", json!({"0": stored.pop().unwrap()}));
+    committed(&s, "fill", json!({"0": ["after a removal"]}));
+    stored.push("after a removal".into());
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    let s = Server::launch(s.dir, 9);
+    committed(
+        &s,
+        "fill",
+        json!({"0": ["after a restart", "and one more"]}),
+    );
+    stored.extend(["after a restart".into(), "and one more".into()]);
+    let read = s.ok(&["read", &format!("{}/keys", address(&s)), "--count", "4000"]);
+    assert_eq!(column(&read), stored, "the collection's order");
+}
+
+/// With `CF_CHECK_LOADS` a read is computed from the relations its view
+/// reads and again from every relation, and the server panics where the two
+/// differ.
+#[test]
+fn a_checked_read_loads_every_relation_and_answers_the_same() {
+    let s = Server::checking_loads();
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), APART).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let read = |name: &str| scalar(&s.ok(&["read", &format!("{app}/{name}")])).clone();
+    let reply = call(&s, &format!("{app}/rename"), json!({"0": "kept"}));
+    assert_eq!(reply["status"], "committed", "{reply}");
+    for _ in 0..2 {
+        let reply = call(&s, &format!("{app}/fill"), titles(500, 8));
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
+    let mut note = Value::Null;
+    let rows = rows_read(&s, "subscribe", || note = read("note"));
+    assert_eq!(note, json!("kept"));
+    // The view reads the scalar. The second computation loads the
+    // collection too.
+    assert!(rows >= 1_000, "{rows}");
+    assert_eq!(read("count").as_f64().unwrap() as usize, 1_000);
+    let rows = rows_read(&s, "event", || {
+        let reply = call(&s, &format!("{app}/rename"), json!({"0":"checked"}));
+        assert_eq!(reply["status"], "committed");
+    });
+    assert!(rows >= 1000, "the full handler projection read {rows} rows");
+    assert_eq!(read("note"), "checked");
+}
+
+/// STORE-13 and STORE-49: admission costs no sync of its own, and the writer
+/// claims its epoch when it opens the space, so the one sync of an event is
+/// its commit's.
+#[test]
+fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
+    let s = Server::start();
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), APART).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let count = || scalar(&s.ok(&["read", &format!("{app}/count")])).clone();
+    let rename = |note: &str| {
+        let reply = call(&s, &format!("{app}/rename"), json!({"0": note}));
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    rename("before");
+    // (rows read, pages read, syncs of the commit, syncs of a new log's
+    // header) on the writer for one event.
+    let writer = |event: &Value| {
+        let count = |name: &str| event["writer"][name].as_u64().unwrap();
+        // The log is written in frames of a page and its 24-byte header.
+        // The first commit after a checkpoint emptied the log also writes
+        // the log's 32-byte header, and syncs it.
+        let header = u64::from(count("bytes_written") % (4096 + 24) == 32);
+        (
+            count("rows_read"),
+            count("pages_read"),
+            count("syncs") - header,
+            header,
+        )
+    };
+    let mut measured = vec![];
+    for size in [500, 3_000] {
+        while (count().as_f64().unwrap() as usize) < size {
+            let reply = call(&s, &format!("{app}/fill"), titles(500, 8));
+            assert_eq!(reply["status"], "committed", "{reply}");
+        }
+        // The first event after the fill loads the pages an event of this
+        // kind touches into the writer's cache.
+        rename(&format!("near {size}"));
+        let events = work(&s, "event", || {
+            for n in 0..8 {
+                rename(&format!("{n} at {size}"));
+            }
+        });
+        assert_eq!(events.len(), 8, "{events:?}");
+        measured.push(events.iter().map(writer).collect::<Vec<_>>());
+    }
+    let stated = "(rows read, pages read, syncs, syncs of a new log's header) on the writer \
+        for each of eight events at 500 rows, then at 3,000";
+    for &(rows, pages, syncs, _) in measured.iter().flatten() {
+        assert_eq!(syncs, 1, "{stated}: {measured:?}");
+        assert_eq!(rows, measured[0][0].0, "{stated}: {measured:?}");
+        // A page count can differ by the depth of a tree the event appends
+        // to, and the writer's cache holds most of what an event reads.
+        assert!(pages <= 4, "{stated}: {measured:?}");
+    }
+
+    // An administration turn reserves an identifier and claims an epoch of
+    // its own. The event after it gives up the rest of its block and its
+    // claim, so it syncs a reservation and a claim before its commit. The
+    // event after that syncs once again.
+    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
+    let events = work(&s, "event", || {
+        rename("after the grant");
+        rename("and after that");
+    });
+    let syncs = events.iter().map(|e| writer(e).2).collect::<Vec<_>>();
+    assert_eq!(syncs, [3, 1], "{events:?}");
+}
+
+fn unified_server() -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_cf");
+    let root = dir.path();
+    let init = || {
+        let output = Command::new(binary)
+            .arg("init")
+            .arg(root)
+            .args([
+                "--creator-key",
+                &did(1),
+                "--creator-limit",
+                "2",
+                "--any-creator-limit",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let deployment = init()["deployment"].as_str().unwrap().to_owned();
+    let seed = root.join("deployment.seed");
+    let saved = fs::read(&seed).unwrap();
+    assert_eq!(saved.len(), 32);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(seed.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(init()["status"], "found");
+    assert_eq!(fs::read(seed).unwrap(), saved);
+    let process = Process(
+        Command::new(binary)
+            .arg("serve")
+            .arg(root)
+            .env("CF_LISTEN", "127.0.0.1:0")
+            .env("CF_COMPILE_MODE", "isolated")
+            .env_remove("CF_AUTHORITY")
+            .env_remove("CF_SIGNING_SEED_FILE")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    Server::listening(process, dir, deployment)
+}
+
+#[test]
+fn unified_server_installs_a_live_root_and_bounds_each_creator() {
+    let s = unified_server();
+    let entry = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../patterns/system/home/main.tsx"
+    );
+    let setup = ["home", "setup", entry, "--lock", "root.lock"];
+    let first = s.ok(&setup);
+    assert_eq!(first["status"], "committed");
+    let again = s.ok(&setup);
+    assert_eq!(again["status"], "found");
+    assert_eq!(first["instance"], again["instance"]);
+    let inbox = first["proposals"].as_str().unwrap();
+    assert_eq!(again["proposals"], inbox);
+    assert_eq!(
+        s.ok(&["read", &format!("{inbox}/proposals")])["status"],
+        "first"
+    );
+    let base = first["address"].as_str().unwrap();
+    let root = format!("{base}/~root");
+    let offer = json!({
+        "proposalId":"first", "summary":"Review a change", "delegate":did(1),
+        "target":root, "verb":"edit", "args":"{}"
+    });
+    assert_eq!(
+        s.ok(&["call", &format!("{inbox}/propose"), &offer.to_string()])["status"],
+        "committed"
+    );
+    let pending = s.ok(&["read", &format!("{inbox}/proposals")]);
+    assert!(pending["edits"].to_string().contains("pending"));
+    assert_eq!(s.ok(&setup)["proposals"], inbox);
+    assert_eq!(s.ok(&["resolve", &root])["address"], first["instance"]);
+    for view in ["pendingRuns", "spaces", "activeOffers"] {
+        assert_eq!(
+            s.ok(&["read", &format!("{root}/{view}")])["status"],
+            "first"
+        );
+    }
+    let lock = fs::read_to_string(s.dir.path().join("root.lock")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&lock).unwrap()["lineage"],
+        first["lineage"]
+    );
+    s.ok(&["create"]);
+    s.run(1, &["create"], 3);
+    for creator in [2, 3] {
+        s.run(creator, &["create"], 0);
+        s.run(creator, &["create"], 3);
+    }
+}
+
+#[test]
+fn watched_imports_advance_the_revision_and_preserve_the_last_committed_lock() {
+    let s = Server::start();
+    let dir = s.dir.path();
+    let space = s.ok(&["create"]);
+    let entry = dir.join("main.tsx");
+    let api = dir.join("api.ts");
+    let language = "export * from '@commonfabric/pattern-language';";
+    fs::write(&entry, MAIN).unwrap();
+    fs::write(&api, language).unwrap();
+    let mut process = Process(
+        s.command(
+            1,
+            &[
+                "save",
+                space["address"].as_str().unwrap(),
+                "main.tsx",
+                "--lock",
+                "pattern.lock",
+                "--watch",
+            ],
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
+    let stdout = process.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next = || {
+        let line = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let write_atomic = |target: &Path, content: &str| {
+        let staging = target.with_extension("tmp");
+        fs::write(&staging, content).unwrap();
+        fs::rename(&staging, target).unwrap();
+    };
+    let lock = || fs::read_to_string(dir.join("pattern.lock")).unwrap();
+    let first = next();
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["lock"], lock());
+    write_atomic(&api, &format!("{language}\n// edited import\n"));
+    let second = next();
+    assert_eq!(second["revision"], 2);
+    write_atomic(&entry, &MAIN.replace("count:s.", "size:s."));
+    assert_eq!(next()["status"], "rejected");
+    assert_eq!(second["lock"], lock());
+    write_atomic(
+        &entry,
+        &MAIN.replace("count:s.", "extra:s.items.length,count:s."),
+    );
+    let third = next();
+    assert_eq!(third["revision"], 3);
+    assert_ne!(second["lock"], lock());
+    assert_eq!(third["lock"], lock());
+}
+
+#[test]
+fn fabrichat_accepts_empty_members_by_name_and_permanent_id() {
+    let s = Server::start();
+    let entry =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/fabrichat/main.tsx");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let saved = s.ok(&[
+        "save",
+        space,
+        entry.to_str().unwrap(),
+        "--root",
+        entry.parent().unwrap().parent().unwrap().to_str().unwrap(),
+        "--first",
+    ]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+    let id = lock["exports"]["active"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(name, _)| name.starts_with("input:entry#") && name.ends_with(".attachments"))
+        .unwrap()
+        .1
+        .to_string();
+    let duplicate = json!({"attachments":[],(id.clone()):[]}).to_string();
+    let failure = s.run(
+        1,
+        &["instantiate", space, lineage, "--bindings", &duplicate],
+        2,
+    );
+    assert!(failure.to_string().contains("Repeated input"));
+    for key in ["attachments", &id] {
+        let bindings = json!({key:[]}).to_string();
+        assert_eq!(
+            s.ok(&["instantiate", space, lineage, "--bindings", &bindings])["status"],
+            "committed"
+        );
+    }
+}
+
+#[test]
+fn exported_verbs_use_fresh_session_defaults_with_and_without_a_root() {
+    let s = Server::start();
+    for (pattern, verb, args) in [
+        (
+            "habit-tracker",
+            "addHabit",
+            json!({"name":"Walk","icon":"W"}),
+        ),
+        (
+            "shared-note",
+            "addComment",
+            json!({"body":"Good morning","quote":""}),
+        ),
+    ] {
+        let entry = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../../patterns/apps/{pattern}/main.tsx"));
+        let entry = entry.to_str().unwrap();
+        let created = s.ok(&["create"]);
+        let space = created["address"].as_str().unwrap();
+        let saved = s.ok(&["save", space, entry, "--first"]);
+        let lineage = saved["lineage"].as_str().unwrap();
+        let lock = s.dir.path().join(pattern);
+        fs::write(&lock, saved["lock"].as_str().unwrap()).unwrap();
+        let root = s.ok(&["create", "--root", lineage]);
+        let rooted = root["address"].as_str().unwrap();
+        s.ok(&[
+            "save",
+            rooted,
+            entry,
+            "--first",
+            "--lock",
+            lock.to_str().unwrap(),
+        ]);
+        for instance in [
+            s.ok(&["instantiate", space, lineage]),
+            s.ok(&["instantiate", rooted, lineage, "--root"]),
+        ] {
+            let app = instance["instance"].as_str().unwrap();
+            let reply = s.ok(&["call", &format!("{app}/{verb}"), &args.to_string()]);
+            assert_eq!(reply["status"], "committed");
+            assert_eq!(reply["minted"].as_array().unwrap().len(), 1);
+            let (output, expected) = if verb == "addHabit" {
+                ("habits", "Walk")
+            } else {
+                ("comments", reply["minted"][0].as_str().unwrap())
+            };
+            let read = s.ok(&["read", &format!("{app}/{output}")]);
+            assert!(read["edits"].to_string().contains(expected), "{read}");
+        }
+    }
+}
+
+#[test]
+fn topics_checks_final_indexed_values_and_the_original_poster() {
+    let s = Server::checking_loads();
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/apps/topics/ui.tsx");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let saved = s.ok(&["save", space, entry.to_str().unwrap(), "--first"]);
+    let installed = s.ok(&["instantiate", space, saved["lineage"].as_str().unwrap()]);
+    let app = installed["instance"].as_str().unwrap();
+    let invoke = |verb: &str, args| call(&s, &format!("{app}/{verb}"), args);
+    let file = |body: &str, rest: &str| {
+        invoke(
+            "file",
+            json!({"rows":[{"0":"Ada","1":body,"2":[rest],"3":"Lunch"}]}),
+        )
+    };
+    let first = file("Hello", " world");
+    let second = file("Next", "");
+    let one = first["minted"][0].as_str().unwrap();
+    let two = second["minted"][0].as_str().unwrap();
+    let activity = format!("{app}/activity");
+    let page = s.ok(&["read", &activity, "--count", "1"]);
+    let cursor = two.rsplit_once(':').unwrap().1;
+    let next = s.ok(&["read", &activity, "--count", "1", "--after", cursor]);
+    for (window, expected) in [(page, two), (next, one)] {
+        let placed: Vec<_> = window["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edit| edit["op"] == "place")
+            .map(|edit| edit["address"].as_str().unwrap())
+            .collect();
+        assert_eq!(placed, [expected]);
+    }
+    assert_eq!(
+        invoke("cite", json!({"number":1,"target":one}))["class"],
+        "handler"
+    );
+    let edge = json!({"0":one, "1":two});
+    let pair = invoke("mention", json!({"rows":[edge,edge]}));
+    assert_eq!(pair["minted"].as_array().unwrap().len(), 1);
+    let comment = |text: &str, rest: &str| {
+        invoke(
+            "comment",
+            json!({"rows":[{"0":"Ada","1":[rest],"2":false,"3":text,"4":one}]}),
+        )
+    };
+    assert_eq!(comment(" ", " ")["class"], "handler");
+    let posted = comment("", "Hello");
+    let link = invoke(
+        "link",
+        json!({"rows":[{"0":"Ada","1":"  ","2":"web","3":false,"4":one,"5":"https://example.org"}]}),
+    );
+    s.ok(&["grant", space, &did(2), "writer", "--confirm-stdin"]);
+    for (verb, receipt) in [("retractComment", posted), ("retractLink", link)] {
+        let item = receipt["minted"][0]
+            .as_str()
+            .unwrap_or_else(|| panic!("{receipt}"));
+        let args = json!({"author":"Ada","item":item}).to_string();
+        let target = format!("{app}/{verb}");
+        s.run(2, &["call", &target, &args], 24);
+        s.ok(&["call", &target, &args]);
+    }
+
+    let matches = |text: &str| {
+        let mut parameter = vec![1, 0, 0, 0, 4];
+        parameter.extend((text.encode_utf16().count() as u32).to_le_bytes());
+        parameter.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        s.ok(&[
+            "read",
+            &format!("{app}/matches"),
+            "--parameters",
+            &hex::encode(parameter),
+        ])
+    };
+    // Compare the projected labels while the posting index still covers
+    // every term. The listing reads the author's name through the hit row.
+    assert_eq!(matches("Next")["rows"], json!([two]));
+
+    // A term can outgrow the posting index after joining chunks or folding
+    // Unicode. The event still commits and the full term remains searchable.
+    let joined = file(&"a".repeat(32750), "b");
+    assert_eq!(joined["status"], "committed", "{joined}");
+    let outcome = s.ok(&["outcome", joined["client_event_id"].as_str().unwrap()]);
+    assert_eq!(outcome["position"], joined["position"]);
+    let author = "և".repeat(11000);
+    let folded = invoke(
+        "file",
+        json!({"rows":[{"0":author,"1":"","2":[],"3":"Hello"}]}),
+    );
+    assert_eq!(folded["status"], "committed", "{folded}");
+    assert_eq!(matches(&author)["rows"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn owner_designates_one_existing_instance_of_the_genesis_lineage() {
+    let s = Server::start();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/apps/topics/ui.tsx");
+    let entry = source.to_str().unwrap();
+    let staging = s.ok(&["create"]);
+    let plain = staging["address"].as_str().unwrap();
+    let saved = s.ok(&["save", plain, entry, "--first", "--lock", "topics.lock"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", plain, lineage]);
+    let failure = s.run(
+        1,
+        &["set-root", plain, app["instance"].as_str().unwrap()],
+        4,
+    );
+    assert!(
+        failure["message"]
+            .as_str()
+            .unwrap()
+            .contains("root lineage")
+    );
+    let created = s.ok(&["create", "--root", lineage]);
+    let space = created["address"].as_str().unwrap();
+    let root = format!("{space}/~root");
+    let missing = s.run(1, &["resolve", &root], 11);
+    assert!(
+        missing["message"]
+            .as_str()
+            .unwrap()
+            .contains("No root instance")
+    );
+    s.ok(&["save", space, entry, "--first", "--lock", "topics.lock"]);
+    let app = s.ok(&["instantiate", space, lineage]);
+    let instance = app["instance"].as_str().unwrap();
+    s.run(2, &["set-root", space, instance], 4);
+    let selected = s.ok(&["set-root", space, instance]);
+    let other = s.ok(&["instantiate", space, lineage]);
+    s.run(
+        1,
+        &["set-root", space, other["instance"].as_str().unwrap()],
+        4,
+    );
+    assert_eq!(
+        s.ok(&["replay", selected["client_event_id"].as_str().unwrap()])["status"],
+        "committed"
+    );
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    let rebase = |address: &str| address.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let alias = s.ok(&["resolve", &rebase(&root)]);
+    assert_eq!(alias["address"], rebase(instance));
+    s.ok(&["remove", &rebase(space), &rebase(instance)]);
+    let space = rebase(space);
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    let space = space.replace(&host, &s.origin.replace("ws://", "cf://"));
+    assert_eq!(
+        s.run(1, &["instantiate", &space, lineage, "--root"], 26)["class"],
+        "guard"
+    );
+}
+
+#[test]
+fn read_ui_releases_only_the_requested_view_for_nested_templates() {
+    for source in [
+        "apps/topics/ui",
+        "apps/shared-note/main",
+        "showcase/battleship/pass-and-play/main",
+    ] {
+        let s = Server::start();
+        let entry =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../../patterns/{source}.tsx"));
+        let staging = s.ok(&["create"]);
+        let initial = s.ok(&[
+            "save",
+            staging["address"].as_str().unwrap(),
+            entry.to_str().unwrap(),
+            "--first",
+            "--lock",
+            "ui.lock",
+        ]);
+        let lineage = initial["lineage"].as_str().unwrap();
+        let root = s.ok(&["create", "--root", lineage]);
+        let space = root["address"].as_str().unwrap();
+        let saved = s.ok(&[
+            "save",
+            space,
+            entry.to_str().unwrap(),
+            "--first",
+            "--lock",
+            "ui.lock",
+        ]);
+        assert_eq!(saved["lineage"], lineage);
+        let app = s.ok(&["instantiate", space, lineage, "--root"]);
+        let view = format!("{}/%5BUI%5D", app["instance"].as_str().unwrap());
+        let read = s.ok(&["read", &view]);
+        assert!(!read["edits"].as_array().unwrap().is_empty());
+        assert!(read.get("plans").is_none());
+    }
+}
+
+#[test]
+fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
+    use commonfabric_core_server::directory::system::{HOME_ROOT, PROPOSALS};
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    // Restart before installing. An unchanged bundle must still be release one.
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/home");
+    let entry = directory.join("main.tsx");
+    let setup = [
+        "home",
+        "create",
+        entry.to_str().unwrap(),
+        "--lock",
+        "home.lock",
+    ];
+    let first = s.ok(&setup);
+    assert_eq!(first["lineage"], HOME_ROOT.compiled.updated_lock.lineage);
+    let base = first["address"].as_str().unwrap();
+    let catalog = base.replace(&did(1), &did(9));
+    let publisher = hex::encode(SigningKey::from_seed(&[9; 32]).did().digest());
+    for pattern in [&*HOME_ROOT, &*PROPOSALS] {
+        let lineage = &pattern.compiled.updated_lock.lineage;
+        assert_eq!(s.ok(&["wake-followers", &catalog, lineage])["woken"], 1);
+    }
+    let again = s.ok(&["home", "create"]);
+    assert_eq!(again["instance"], first["instance"]);
+    assert_eq!(again["proposals"], first["proposals"]);
+    let follows = s.ok(&["follows", base]);
+    let rows: Vec<_> = follows["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["op"] == "update")
+        .map(|e| &e["fields"])
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for pattern in [&*HOME_ROOT, &*PROPOSALS] {
+        let row = rows
+            .iter()
+            .find(|r| r["4"] == pattern.compiled.updated_lock.lineage)
+            .unwrap();
+        assert_eq!(row["3"], true);
+        assert_eq!(row["5"], publisher);
+        assert_eq!(row["6"], publisher);
+        assert_eq!(row["8"], 0);
+        assert_eq!(row["9"], "0000000000000000");
+        assert_eq!(row["10"], true);
+        assert_eq!(row["11"], "0100000000000000");
+        assert_eq!(row["17"], "current");
+    }
+    let lineage = &HOME_ROOT.compiled.updated_lock.lineage;
+    assert_eq!(
+        s.run(1, &["save", base, setup[2], "--lock", "home.lock"], 26)["class"],
+        "guard"
+    );
+    for file in ["main.tsx", "model.ts", "cards.tsx", "inbox.ts"] {
+        let text = fs::read_to_string(directory.join(file)).unwrap();
+        fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
+    }
+    let next = s.run(9, &["save", &catalog, "main.tsx", "--lock", "home.lock"], 0);
+    assert_ne!(next["plan_hash"], hex::encode(HOME_ROOT.hash().0));
+    s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
+    s.ok(&["wake-followers", &catalog, lineage]);
+    let root = s.ok(&["resolve", &format!("{base}/~root")]);
+    assert_eq!(root["address"], first["instance"]);
+    assert_eq!(root["target"]["plan_hash"], next["plan_hash"]);
+    assert_eq!(
+        s.ok(&["read", &format!("{base}/~root/spaces")])["status"],
+        "first"
+    );
+    s.ok(&["unfollow", base, lineage]);
+    s.ok(&setup);
+    let rows = s.ok(&["follows", base]);
+    assert!(
+        rows["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["fields"]["4"] == *lineage && e["fields"]["3"] == false)
+    );
+    assert!(
+        !rows["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["fields"]["4"] == *lineage && e["fields"]["3"] == true)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundled_home_without_a_publication_stays_owner_managed() {
+    use commonfabric_core_server::{
+        auth::Auth,
+        compile::{CompileConfig, CompileMode},
+        directory::CreationPolicy,
+        http::serve_directory,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    fs::create_dir(&public).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("ws://{}", listener.local_addr().unwrap());
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(serve_directory(
+        listener,
+        public,
+        Auth::new(SigningKey::from_seed(&[9; 32]), Default::default()).unwrap(),
+        dir.path().join("spaces"),
+        CreationPolicy {
+            creators: [(did(1), 1)].into(),
+            ..Default::default()
+        },
+        CompileConfig {
+            mode: CompileMode::InProcess,
+            ..Default::default()
+        },
+        async {
+            let _ = done.await;
+        },
+    ));
+    let call = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_cf"))
+            .current_dir(dir.path())
+            .env_remove("CF_KEY_FILE")
+            .env("CF_SEED", hex::encode([1; 32]))
+            .env("CF_SERVER", &origin)
+            .env("CF_DEPLOYMENT", did(9))
+            .env("CF_JOURNAL", dir.path().join("journal"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let home = call(&["home", "create"]);
+    assert_eq!(home["status"], "committed");
+    let base = home["address"].as_str().unwrap();
+    assert_eq!(call(&["follows", base])["edits"], json!([]));
+    assert_eq!(call(&["home", "setup"])["instance"], home["instance"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[test]
+fn custom_home_lock_opts_out_of_system_publications() {
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+    let s = Server::start();
+    let mut lock = HOME_ROOT.compiled.updated_lock.clone();
+    lock.lineage = hex::encode([42; 32]);
+    fs::write(s.dir.path().join("custom.lock"), lock.to_json().unwrap()).unwrap();
+    let home = s.ok(&["home", "create", "--lock", "custom.lock"]);
+    assert_eq!(home["lineage"], lock.lineage);
+    let base = home["address"].as_str().unwrap();
+    assert_eq!(s.ok(&["follows", base])["edits"], json!([]));
+}
+
+#[test]
+fn loom_instance_arguments_use_local_addresses_and_another_spaces_root() {
+    let s = Server::start();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/loom");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let save = |space: &str, file: &str| {
+        s.ok(&["save", space, path.join(file).to_str().unwrap(), "--first"])
+    };
+    let saved = save(space, "main.tsx");
+    let loom = s.ok(&["instantiate", space, saved["lineage"].as_str().unwrap()]);
+    let app = loom["instance"].as_str().unwrap();
+    let saved = save(space, "note.tsx");
+    let lineage = saved["lineage"].as_str().unwrap();
+    let local = s.ok(&["instantiate", space, lineage]);
+    let note = local["instance"].as_str().unwrap();
+    let remote = s.ok(&["create", "--root", lineage]);
+    let other = remote["address"].as_str().unwrap();
+    let lock = s.dir.path().join("note.lock");
+    fs::write(&lock, saved["lock"].as_str().unwrap()).unwrap();
+    s.ok(&[
+        "save",
+        other,
+        path.join("note.tsx").to_str().unwrap(),
+        "--first",
+        "--lock",
+        lock.to_str().unwrap(),
+    ]);
+    let remote = s.ok(&["instantiate", other, lineage, "--root"]);
+    let description = s.ok(&["describe", app]);
+    let verb = description["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "addPanel")
+        .unwrap();
+    let ty = &verb["event"]["record"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "piece")
+        .unwrap()["type"];
+    assert!(ty["instance"].is_u64(), "{ty}");
+    let add = format!("{app}/addPanel");
+    let short = note.rsplit('/').next().unwrap();
+    for (label, piece) in [
+        ("Local", note),
+        ("Short", short),
+        ("Hex", &short[7..]),
+        ("Other", remote["instance"].as_str().unwrap()),
+        ("Root", other),
+    ] {
+        s.ok(&[
+            "call",
+            &add,
+            &json!({"label":label,"piece":piece}).to_string(),
+        ]);
+    }
+    let panels = s.ok(&["read", &format!("{app}/panels")]);
+    // The record fields in a scalar export are numbered in name order:
+    // addedBy, label, mine, open, piece. A foreign instance has a stable
+    // handle in the Loom's space even before the viewer may open it.
+    let foreign = &scalar(&panels)[3]["4"];
+    assert!(foreign.as_str().unwrap().starts_with("cf://"));
+    assert_ne!(foreign, note);
+    let check = |view: &Value, mine: bool, foreign_open: bool| {
+        let rows = scalar(view);
+        assert_eq!(rows.as_array().unwrap().len(), 5);
+        for (i, label) in ["Local", "Short", "Hex", "Other", "Root"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(rows[i]["1"], *label);
+            assert_eq!(rows[i]["2"], mine);
+            assert_eq!(rows[i]["3"], i < 3 || foreign_open);
+            if i < 3 {
+                assert_eq!(rows[i]["4"], note);
+            } else {
+                assert_eq!(&rows[i]["4"], foreign);
+            }
+        }
+    };
+    check(&panels, true, true);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let read = || s.run(2, &["read", &format!("{app}/panels")], 0);
+    check(&read(), false, false);
+    s.ok(&["grant", other, &did(2), "reader", "--confirm-stdin"]);
+    check(&read(), false, true);
+    for piece in ["cfrow1:abc", &format!("{note}/title"), "bad address"] {
+        assert_eq!(
+            s.run(
+                1,
+                &[
+                    "call",
+                    &add,
+                    &json!({"label":"Bad","piece":piece}).to_string()
+                ],
+                2
+            )["status"],
+            "usage"
+        );
+    }
+}
+
+#[test]
+fn loom_accepts_a_panel_without_a_title() {
+    let s = Server::start();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/loom");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let instantiate = |file: &str, args: &str| {
+        let saved = s.ok(&["save", space, path.join(file).to_str().unwrap(), "--first"]);
+        s.ok(&[
+            "instantiate",
+            space,
+            saved["lineage"].as_str().unwrap(),
+            "--bindings",
+            args,
+        ])
+    };
+    let loom = instantiate("main.tsx", "{}");
+    let app = loom["instance"].as_str().unwrap();
+    let named = instantiate("named.fixture.tsx", r#"{"name":"List"}"#);
+    let piece = named["instance"].as_str().unwrap();
+    s.ok(&[
+        "call",
+        &format!("{app}/addPanel"),
+        &json!({"label":"Tasks","piece":piece}).to_string(),
+    ]);
+    let panels = s.ok(&["read", &format!("{app}/panels")]);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let joined = s.run(2, &["read", &format!("{app}/panels")], 0);
+    for view in [&panels, &joined] {
+        assert_eq!(scalar(view)[0]["1"], "Tasks");
+        assert_eq!(scalar(view)[0]["4"], piece);
+    }
+}
+
+#[test]
+fn instantiate_binds_a_user_role_roster() {
+    let s = Server::start();
+    fs::write(s.dir.path().join("team.tsx"), r#"import {pattern, type PatternState, type Confidential, type Principal, type UserRole} from "@commonfabric/pattern-language";
+type State = { team: Principal[]; note: Confidential<string, readonly [UserRole<"team">]> };
+export default pattern((s: PatternState<State>) => ({announcement:s.note}));"#).unwrap();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let saved = s.ok(&["save", space, "team.tsx", "--first"]);
+    let rejected = s.run(
+        1,
+        &[
+            "instantiate",
+            space,
+            saved["lineage"].as_str().unwrap(),
+            "--bindings",
+            r#"{"team":[true],"note":"news"}"#,
+        ],
+        4,
+    );
+    assert_eq!(rejected["class"], "invalid");
+    let bindings = json!({"team":[did(1),did(2)],"note":"news"}).to_string();
+    let installed = s.ok(&[
+        "instantiate",
+        space,
+        saved["lineage"].as_str().unwrap(),
+        "--bindings",
+        &bindings,
+    ]);
+    let path = format!("{}/announcement", installed["instance"].as_str().unwrap());
+    assert_eq!(scalar(&s.ok(&["read", &path])), "news");
+}
+
+#[test]
+fn regression_home_per_user_call() {
+    let s = Server::start();
+    fs::write(s.dir.path().join("preference.tsx"), r#"import { type Default, handler, pattern, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+type State = { preference: PerUser<Default<string, "">> };
+const change = handler<{text:string}, State>(({text}, s) => { s.preference = text; });
+export default pattern((s: PatternState<State>) => ({ change: change(s), preference: s.preference }));"#).unwrap();
+    let mut apps = vec![];
+    for created in [s.ok(&["create"]), s.ok(&["home", "create"])] {
+        let space = created["address"].as_str().unwrap();
+        let saved = s.ok(&[
+            "save",
+            space,
+            "preference.tsx",
+            "--first",
+            "--lock",
+            "pref.lock",
+        ]);
+        for _ in 0..2 {
+            let instance = s.ok(&["instantiate", space, saved["lineage"].as_str().unwrap()]);
+            let app = instance["instance"].as_str().unwrap();
+            change(&s, app, "plum");
+            apps.push(app.to_owned());
+        }
+    }
+    // Wake the Home root with independent instances that already own rows.
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    for app in apps {
+        let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+        change(&s, &app, "fig");
+    }
+
+    fn change(s: &Server, app: &str, text: &str) {
+        let reply = s.ok(&[
+            "call",
+            &format!("{app}/change"),
+            &json!({"text":text}).to_string(),
+        ]);
+        assert_eq!(reply["status"], "committed");
+        assert_eq!(scalar(&s.ok(&["read", &format!("{app}/preference")])), text);
+    }
+}
+
+#[test]
+fn regression_corrupt_space_is_isolated_at_restart() {
+    let s = Server::start();
+    let broken = s.ok(&["create"]);
+    let healthy = s.ok(&["create"]);
+    let space = broken["address"].as_str().unwrap();
+    let file = s.database(space);
+    let host = s.origin.replace("ws://", "cf://");
+    s.ok(&["members", space]);
+    drop(s._process);
+    drop(commonfabric_core_store::binding::Store::open(&file).unwrap());
+    fs::write(file, b"corrupt space").unwrap();
+    let s = Server::launch(s.dir, 9);
+    let local = |address: &str| address.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let good = local(healthy["address"].as_str().unwrap());
+    s.ok(&["members", &good]);
+    s.run(1, &["members", &local(space)], 11);
+    s.ok(&["members", &good]);
+}
+
+#[test]
+fn retained_binding_refuses_a_followed_release_on_a_branch() {
+    use commonfabric_core_ir::{
+        identity::Id,
+        plan::{PlanHash, RefKind, TypeDef, decode_executable},
+    };
+    use commonfabric_core_store::{
+        binding::Store,
+        instances::{Binding, Instance, InstanceSource, Source},
+        space::AdminChange,
+    };
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let publisher = s.ok(&["create"]);
+    let source = publisher["address"].as_str().unwrap();
+    let list = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace("pattern,handler", "pattern,handler,UI")
+        .replace(
+            "count:s.items.length",
+            "count:s.items.length,[UI]:<span>List</span>",
+        );
+    fs::write(s.dir.path().join("main.tsx"), &list).unwrap();
+    let first = s.ok(&["save", source, "main.tsx", "--first"]);
+    fs::write(s.dir.path().join("lock"), first["lock"].as_str().unwrap()).unwrap();
+    let lineage = first["lineage"].as_str().unwrap();
+    s.ok(&["publish", source, lineage, "--audience", "everyone"]);
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+    ]);
+    s.ok(&["apply", space, lineage, "1"]);
+    let app = s.ok(&["instantiate", space, lineage]);
+    fs::write(
+        s.dir.path().join("reader.ts"),
+        r#"
+import {pattern,type PatternState,type InstanceRef} from '@commonfabric/pattern-language';
+interface List {count:number}
+export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s.list.count}));
+"#,
+    )
+    .unwrap();
+    let saved = s.ok(&["save", space, "reader.ts", "--first"]);
+    fs::write(
+        s.dir.path().join("main.tsx"),
+        list.replace("count:s.items.length", "count:s.items.length > 0"),
+    )
+    .unwrap();
+    let second = s.ok(&[
+        "save",
+        source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    assert_ne!(first["plan_hash"], second["plan_hash"]);
+    s.ok(&["publish", source, lineage, "--base", "1"]);
+    let path = s.database(space);
+    let origin = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    // The CLI accepts scalar and array bindings. Install the instance handle
+    // with both endpoints pinned before reopening the directory.
+    let bound_at = {
+        let mut store = Store::open(path).unwrap();
+        let batch = store.read(|s| Ok(s.image_positions()?.batch)).unwrap();
+        let (actor, provider) = store
+            .admin_changes(0)
+            .unwrap()
+            .into_iter()
+            .find_map(|(_, actor, change)| match change {
+                AdminChange::Instantiate { id, .. } => Some((actor, id)),
+                _ => None,
+            })
+            .unwrap();
+        let hash = PlanHash(
+            hex::decode(saved["plan_hash"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        let (bytes, target) = store
+            .read(|db| {
+                Ok((
+                    db.plan_bytes(hash)?.unwrap(),
+                    db.instance(Id::from_bytes(provider))?.unwrap(),
+                ))
+            })
+            .unwrap();
+        let reader = decode_executable(&bytes).unwrap();
+        let (input, interface) = reader
+            .inputs
+            .iter()
+            .find_map(|(&input, slot)| match reader.types[slot.ty.0 as usize] {
+                TypeDef::Reference {
+                    kind: RefKind::Instance { interface },
+                } => Some((input, interface)),
+                _ => None,
+            })
+            .unwrap();
+        let instance = Instance {
+            id: Id::from_bytes([71; 32]),
+            lineage: reader.header.lineage,
+            owner: None,
+            plan: hash,
+        };
+        let binding = Binding {
+            source: Source::Instance(InstanceSource {
+                instance: provider,
+                provider: target.plan.0,
+                consumer: hash.0,
+                input: input.0,
+                interface: interface.0,
+                label: 0,
+            }),
+            fields: Default::default(),
+            allow_skip: false,
+        };
+        store
+            .write(|w| {
+                w.create_instance(instance, &[(input, binding)].into())?;
+                w.record_admin(
+                    batch,
+                    actor,
+                    AdminChange::Instantiate {
+                        id: *instance.id.as_bytes(),
+                        lineage: instance.lineage.0,
+                        root: false,
+                        delegate: None,
+                    },
+                )
+            })
+            .unwrap();
+        batch.to_string()
+    };
+    let s = Server::launch(s.dir, 9);
+    let local = |address: &str| address.replace(&origin, &s.origin.replace("ws://", "cf://"));
+    let space = local(space);
+    s.ok(&["wake-followers", &local(source), lineage]);
+    let unbound = s.ok(&["branch", &space, &app["position"].to_string()]);
+    s.ok(&[
+        "apply",
+        &space,
+        lineage,
+        "2",
+        "--branch",
+        &unbound["branch"].to_string(),
+    ]);
+    let branch = s.ok(&["branch", &space, &bound_at]);
+    let id = branch["branch"].to_string();
+    let read = || s.ok(&["read", &format!("{space}/~space/lineages"), "--branch", &id]);
+    let before = read();
+    assert!(
+        before
+            .to_string()
+            .contains(first["plan_hash"].as_str().unwrap())
+    );
+    assert_eq!(
+        s.run(1, &["apply", &space, lineage, "2", "--branch", &id], 26)["class"],
+        "guard"
+    );
+    assert_eq!(read()["edits"], before["edits"]);
+}

@@ -34,7 +34,6 @@ export const EXCLUDED_DIRECTORIES: ReadonlySet<string> = new Set([
 ]);
 
 const EXCLUDED_RELATIVE_PREFIXES = [
-  "runtime/generated-patterns/integration/",
   "patterns/dev/factory-outputs/",
   "base/static/assets/",
 ];
@@ -102,13 +101,7 @@ export function coverageGroup(relativePath: string): string | undefined {
 }
 
 /**
- * Whether `testName`, an LCOV record's `TN:` name, says the pattern
- * runtime's instrumentation wrote the record: the runner's
- * `PATTERN_COVERAGE_TEST_NAME`, alone or followed by a hyphen and the path
- * that collected it. It repeats the runner's constant rather than importing
- * it, which would bring the runner's module graph into every script that
- * reads a report; `coverage-metrics.test.ts` reads the runner's writer's
- * records to keep the two equal.
+ * Identifies instrumented pattern records in archived LCOV reports.
  */
 export function isPatternCoverageTestName(testName: string): boolean {
   return testName === "pattern-runtime" ||

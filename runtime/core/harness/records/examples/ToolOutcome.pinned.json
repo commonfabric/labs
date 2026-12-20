@@ -1,0 +1,26 @@
+{
+  "disposition": {
+    "state": "ok"
+  },
+  "view": {
+    "text": [
+      {
+        "text": "The form asks for a name and a date."
+      }
+    ]
+  },
+  "origin": {
+    "origin": {
+      "kind": "pinned",
+      "url": "https://git.example/bakery/skills",
+      "commit_sha": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f"
+    },
+    "authenticated": {
+      "kind": "pinned",
+      "url": "https://git.example/bakery/skills",
+      "commit_sha": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f"
+    },
+    "received_at": "2026-12-14T09:26:40Z",
+    "value_digest": "a41ed3c1ddbdcf69b6107e82ae9cfcb9ee2cb1e27a3739ba41698c351363181d"
+  }
+}

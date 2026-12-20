@@ -1,0 +1,7 @@
+{
+  "id": "req_14",
+  "method": "session.fork",
+  "params": {
+    "session": "ses_7f3a"
+  }
+}

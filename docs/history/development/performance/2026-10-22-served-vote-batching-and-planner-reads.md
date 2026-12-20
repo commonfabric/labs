@@ -52,8 +52,8 @@ for the loads inside the pass instead; that held the serving loop's cycles
 for as long as the loads took, which an exactly-once test of the drain's
 in-flight guard showed, and was replaced before landing. The specification's
 account is in
-[`events.md`](../../../specs/server-side-execution/events.md) and
-[`serving-loop.md`](../../../specs/server-side-execution/serving-loop.md).
+[`events.md`](../../specs/server-side-execution/v2/events.md) and
+[`serving-loop.md`](../../specs/server-side-execution/v2/serving-loop.md).
 
 | Count, one burst of 25 votes, flag off, main thread | one event per pass | every ready event |
 | --- | ---: | ---: |

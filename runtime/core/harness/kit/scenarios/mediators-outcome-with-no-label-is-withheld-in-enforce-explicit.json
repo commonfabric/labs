@@ -1,0 +1,200 @@
+{
+  "title": "An outcome with no label of a provider that is a mediator is withheld under `enforce-explicit`, with no handle for it",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-27"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-6",
+      "AH-CFC-2"
+    ],
+    "requirements": [
+      "AGENT-27",
+      "TOOL-8",
+      "TOOL-44",
+      "AGENT-33"
+    ],
+    "tests": [
+      "T-AGENT-5"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "enforcement": "enforce-explicit",
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "read_note"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "read_note",
+            "title": "read_note",
+            "description": "The kit's tool read_note.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "read_note",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "two loaves for Ada"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_note",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I could not read it."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Read the note."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "every_request": {
+        "lacks_text": [
+          "two loaves for Ada"
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "read_note",
+              "contains": [
+                "The outcome is withheld"
+              ],
+              "lacks": [
+                "The session holds it as"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "read_note"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "withheld"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "unlabeled"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/mode",
+                "equals": "enforce-explicit"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

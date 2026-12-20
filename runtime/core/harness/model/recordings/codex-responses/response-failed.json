@@ -1,0 +1,69 @@
+{
+  "about": "A stream whose last event says the response failed and states no reason: the run fails at once.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-codex-responses.test.ts, \"Codex Responses recognizes response.failed as terminal\"",
+  "format": "codex-responses",
+  "request": {
+    "session": "run-response-failed",
+    "model": {
+      "gateway": "main",
+      "model": "gpt-5.4"
+    },
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "hi"
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/backend-api/codex/responses",
+  "sent": {
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "input": [
+      {
+        "content": [
+          {
+            "text": "hi",
+            "type": "input_text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "instructions": "You are a helpful assistant.",
+    "model": "gpt-5.4",
+    "parallel_tool_calls": true,
+    "prompt_cache_key": "run-response-failed",
+    "reasoning": {
+      "summary": "auto"
+    },
+    "store": false,
+    "stream": true,
+    "tool_choice": "auto"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "response": {
+          "output": [],
+          "status": "failed"
+        },
+        "type": "response.failed"
+      }
+    ]
+  },
+  "expect": {
+    "failure": {
+      "class": "gateway",
+      "retried": false
+    }
+  }
+}

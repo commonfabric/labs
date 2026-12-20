@@ -85,7 +85,7 @@ reading its `mayRunNothing` declaration anticipates, and the section on
 instrument liveness says what establishes it was recorded rather than missed.
 
 The client runs its derivations under either posture. That is what
-[`speculation.md`](../../../specs/server-side-execution/speculation.md) states
+[`speculation.md`](../../specs/server-side-execution/v2/speculation.md) states
 of a flag-ON client: "The ordinary client runtime runs the full graph; v2 does
 not add a speculation engine — it REDIRECTS the existing run's writes into an
 overlay instead of a storage transaction." These counters are that behavior

@@ -1,117 +1,126 @@
-import {
-  computed,
-  handler,
-  NAME,
-  pattern,
-  Stream,
-  type TrustedActionWrite,
-  UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
 
+/** Trusted Recipient Confirm Surface with a signed action for each protected write. */
+
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type TrustedActionWriteWithIntegrity,
+  UI,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+import type { Click } from "./click.ts";
+
+/** Identity of the reviewed surface. */
 export const TRUSTED_RECIPIENT_CONFIRM_SURFACE =
   "TrustedRecipientConfirmSurface";
 
+/** Action signed for `confirmRecipientRelease`. */
 const CONFIRM_RECIPIENT_RELEASE_ACTION = "TrustedConfirmRecipientRelease";
 
-export const confirmTrustedRecipientRelease = handler<
-  void,
-  {
-    recipientLabel: Writable<string>;
-    payloadPreview: Writable<string>;
-    confirmedRecipientRelease: Writable<string>;
-  }
->((_, { recipientLabel, payloadPreview, confirmedRecipientRelease }) => {
-  const recipient = recipientLabel.get().trim() || "recipient";
-  const preview = payloadPreview.get().trim() || "payload";
-  confirmedRecipientRelease.set(
-    `Confirmed release to ${recipient}: ${preview}`,
-  );
-});
+/** Inputs and stored results for Trusted Recipient Confirm Surface. */
+export type TrustedRecipientConfirmSurfaceInput = {
+  /** Recipient shown for review. */
+  recipientLabel: Default<string, "">;
 
-export interface TrustedRecipientConfirmSurfaceInput {
-  recipientLabel: Writable<string>;
-  payloadPreview: Writable<string>;
-  confirmedRecipientRelease: Writable<string>;
-}
+  /** Payload preview shown for review. */
+  payloadPreview: Default<string, "">;
 
-export interface TrustedRecipientConfirmSurfaceOutput {
-  [NAME]: string;
-  [UI]: VNode;
-  confirmedRecipientRelease: TrustedActionWrite<
-    string,
+  /** Snapshot committed by `confirmRecipientRelease`. */
+  confirmedRecipientRelease: TrustedActionWriteWithIntegrity<
+    Default<string, "">,
     typeof confirmTrustedRecipientRelease,
     typeof CONFIRM_RECIPIENT_RELEASE_ACTION,
-    typeof TRUSTED_RECIPIENT_CONFIRM_SURFACE
+    typeof TRUSTED_RECIPIENT_CONFIRM_SURFACE,
+    [typeof TRUSTED_RECIPIENT_CONFIRM_SURFACE]
   >;
-  confirmRecipientRelease: Stream<void>;
-}
+};
 
-export const TrustedRecipientConfirmSurface = pattern<
-  TrustedRecipientConfirmSurfaceInput,
-  TrustedRecipientConfirmSurfaceOutput
->(({ recipientLabel, payloadPreview, confirmedRecipientRelease }) => {
-  const confirmRecipientRelease = confirmTrustedRecipientRelease({
-    recipientLabel,
-    payloadPreview,
-    confirmedRecipientRelease,
-  });
-
-  return {
-    [NAME]: computed(() => "Trusted Recipient Confirm Surface"),
-    [UI]: (
-      <cf-card
-        id="trusted-recipient-confirm-surface"
-        data-ui-pattern={TRUSTED_RECIPIENT_CONFIRM_SURFACE}
-        data-ui-event-integrity={TRUSTED_RECIPIENT_CONFIRM_SURFACE}
-      >
-        <cf-vstack slot="content" gap="3">
-          <cf-heading level={3}>Trusted recipient confirmation</cf-heading>
-          <cf-card data-ui-disclosure-kind="trusted-recipient-confirm-disclosure">
-            <cf-vstack slot="content" gap="1">
-              <cf-label>
-                Confirm the concrete recipient and payload preview before
-                releasing the protected action.
-              </cf-label>
-            </cf-vstack>
-          </cf-card>
-          <cf-vgroup gap="sm">
-            <cf-label for="trusted-recipient-label">Recipient</cf-label>
-            <cf-input
-              id="trusted-recipient-label"
-              $value={recipientLabel}
-              placeholder="finance@example.com"
-            />
-          </cf-vgroup>
-          <cf-vgroup gap="sm">
-            <cf-label for="trusted-recipient-payload-preview">
-              Payload preview
-            </cf-label>
-            <cf-textarea
-              id="trusted-recipient-payload-preview"
-              $value={payloadPreview}
-              rows={3}
-            />
-          </cf-vgroup>
-          <cf-button
-            data-ui-action={CONFIRM_RECIPIENT_RELEASE_ACTION}
-            onClick={confirmRecipientRelease}
-          >
-            Confirm recipient release
-          </cf-button>
-          <cf-card>
-            <cf-vstack slot="content" gap="2">
-              <cf-label>Confirmed release</cf-label>
-              <div id="trusted-recipient-confirm-result">
-                {confirmedRecipientRelease}
-              </div>
-            </cf-vstack>
-          </cf-card>
-        </cf-vstack>
-      </cf-card>
-    ),
-    confirmedRecipientRelease,
-    confirmRecipientRelease,
-  };
+const editRecipientLabel = handler<
+  { value: string },
+  TrustedRecipientConfirmSurfaceInput
+>((e, s) => {
+  s.recipientLabel = e.value;
 });
+
+const editPayloadPreview = handler<
+  { value: string },
+  TrustedRecipientConfirmSurfaceInput
+>((e, s) => {
+  s.payloadPreview = e.value;
+});
+
+/** Confirms the displayed recipient and payload together. */
+export const confirmTrustedRecipientRelease: (
+  state: TrustedRecipientConfirmSurfaceInput,
+) => Verb<Click> = handler<Click, TrustedRecipientConfirmSurfaceInput>(
+  (_, s) => {
+    const recipientInput = s.recipientLabel.trim();
+    const recipient = recipientInput === "" ? "recipient" : recipientInput;
+    const previewInput = s.payloadPreview.trim();
+    const preview = previewInput === "" ? "payload" : previewInput;
+    s.confirmedRecipientRelease =
+      `Confirmed release to ${recipient}: ${preview}`;
+  },
+);
+
+/** Renders the disclosure and controls for Trusted Recipient Confirm Surface. */
+export const TrustedRecipientConfirmSurface = pattern((
+  s: PatternState<TrustedRecipientConfirmSurfaceInput>,
+) => ({
+  name: "Trusted Recipient Confirm Surface",
+  confirmRecipientRelease: confirmTrustedRecipientRelease(s),
+  confirmedRecipientRelease: s.confirmedRecipientRelease,
+  [UI]: (
+    <cf-card id="trusted-recipient-confirm-surface">
+      <cf-vstack slot="content" gap="3">
+        <h3>Trusted recipient confirmation</h3>
+        <cf-card className="trusted-recipient-confirm-disclosure">
+          <cf-vstack slot="content" gap="1">
+            <span>
+              Confirm the concrete recipient and payload preview before
+              releasing the protected action.
+            </span>
+          </cf-vstack>
+        </cf-card>
+        <label>
+          <span>Recipient</span>
+          <input
+            id="trusted-recipient-label"
+            aria-label="Recipient"
+            value={s.recipientLabel}
+            onChange={editRecipientLabel(s)}
+            placeholder="finance@example.com"
+          />
+        </label>
+        <label>
+          <span>
+            Payload preview
+          </span>
+          <textarea
+            id="trusted-recipient-payload-preview"
+            aria-label="Payload preview"
+            value={s.payloadPreview}
+            onChange={editPayloadPreview(s)}
+            rows={3}
+          />
+        </label>
+        <cf-button onClick={confirmTrustedRecipientRelease(s)}>
+          Confirm recipient release
+        </cf-button>
+        <cf-card>
+          <cf-vstack slot="content" gap="2">
+            <span>Confirmed release</span>
+            <div id="trusted-recipient-confirm-result">
+              {s.confirmedRecipientRelease}
+            </div>
+          </cf-vstack>
+        </cf-card>
+      </cf-vstack>
+    </cf-card>
+  ),
+}));

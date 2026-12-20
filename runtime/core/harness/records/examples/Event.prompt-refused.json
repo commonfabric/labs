@@ -1,0 +1,30 @@
+{
+  "schema": { "name": "Event", "revision": 5 },
+  "id": "ses_3bc2-e1",
+  "session": "ses_3bc2",
+  "position": 1,
+  "time": 1797238801000,
+  "kind": "decision",
+  "body": {
+    "check": "ceiling",
+    "subject": "prompt",
+    "verdict": "refused",
+    "class": "ceiling",
+    "raw": {
+      "labels": [
+        {
+          "role": "value",
+          "label": {
+            "confidentiality": [[{ "user": "did:key:z6MkAda" }]],
+            "integrity": []
+          }
+        },
+        {
+          "role": "ceiling",
+          "label": { "confidentiality": [], "integrity": [] }
+        }
+      ]
+    }
+  },
+  "labels": { "conversation": { "confidentiality": [], "integrity": [] } }
+}

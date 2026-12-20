@@ -12,7 +12,7 @@
  * (`receivedText`) applies the edits to the text it was sent before.
  */
 
-import { shortestEditHunks } from "@commonfabric/runner/storage/array-edit-script";
+import { shortestEditHunks } from "./array-edit-script.ts";
 
 /**
  * One edit: keep `keep` characters of the earlier text, leave out the `drop`

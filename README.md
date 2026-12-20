@@ -50,13 +50,12 @@ can run their own spaces or use hosted versions.
    your shell
 2. Clone this repo
 3. Run `mise install` in the repo to install the pinned Deno version
-4. Install the Git hooks: `deno task install-hooks` (optional)
-   - Put `cf` on PATH once: `deno task install-cf`. The copy it installs serves
-     every checkout, and shell completion needs it — see
-     [Installing `cf` on PATH](./runtime/cli/README.md#installing-cf-on-path).
-5. Start local dev servers: `./scripts/start-local-dev.sh`
-6. Access the application at <http://localhost:8000>
-7. If you're contributing regularly, consider setting up a test-reporting key
+4. Install Rust with rustup. The toolchain is pinned in `runtime/core/`.
+5. Run `deno task install-cf` to put the checkout wrapper on PATH.
+6. Install the Git hooks with `deno task install-hooks` (optional).
+7. Run [`bin/cf dev`](./docs/development/cf.md) to build and start the server.
+8. Open <http://127.0.0.1:8090/> and select `~/.cf/dev.key` to sign in.
+9. If you're contributing regularly, consider setting up a test-reporting key
    (`deno task test-records-key setup`), so your local test runs add to the
    shared history of test durations and flaky tests. There is no rush: a key
    stays active while you have recent pull-request activity, and everything
@@ -84,17 +83,18 @@ _New Common Fabric employees are encouraged to visit go/trailhead._
 This repository holds many packages. [LAYOUT.md](./LAYOUT.md) says what each
 directory at the top of the repository holds. The main components are:
 
-**Backend ([Toolshed](./runtime/toolshed))**: The hosted platform backend,
-written in Deno2, that provides the distributed runtime and storage.
+The [Rust server](./runtime/core/server) runs compiled plans, stores rows and
+serves the browser assets.
 
 **Frontend ([Shell](./runtime/shell))**: A web client interface written with Lit
 Web Components for interacting with Common Fabric spaces.
 
-**CLI (cf)**: Command-line interface for managing pieces, linking patterns, and
-deploying to spaces. Run `deno task cf --help` for command reference.
+**CLI ([cf](./docs/development/cf.md))** manages spaces and runs the server.
+Test the compiled [patterns](./patterns/README.md) with `bin/cf test patterns/`.
+Use `patterns-legacy/` only as a read-only porting reference.
 
-**UI Components ([runtime/ui](./runtime/ui))**: Custom VDOM layer and `cf-`
-prefixed components for pattern UIs.
+**UI Components ([runtime/ui](./runtime/ui))**: Lit controls registered by the
+row shell.
 
 **Examples & Patterns ([patterns](./patterns))**: Example patterns for building
 with Common Fabric.
@@ -147,44 +147,12 @@ When adding or rolling repository dependencies, follow the
 - **Formatting**: Always run `deno fmt` before committing
 - See [CLAUDE.md](./CLAUDE.md) for detailed coding guidelines
 
-## Running the backend
+## Running the server and shell
 
-For a more detailed guide, see
-[./runtime/toolshed/README.md](./runtime/toolshed/README.md).
-
-```bash
-cd ./runtime/toolshed
-deno task dev
-```
-
-By default the backend will run at <http://localhost:8000>
-
-## Running the frontend
-
-**Recommended:** Use `./scripts/start-local-dev.sh` to start both backend and
-frontend together. See
-[LOCAL_DEV_SERVERS.md](./docs/development/LOCAL_DEV_SERVERS.md) for details.
-
-**Manual setup** (if you need to run servers separately):
-
-```bash
-# Against local backend (use dev-local, NOT dev)
-cd ./runtime/shell
-TOOLSHED_PORT=8000 deno task dev-local
-```
-
-**Important:** `deno task dev` points to the production backend. Use
-`deno task dev-local` when running against a local Toolshed instance.
-
-The frontend dev server runs at <http://localhost:5173>. Access the application
-at <http://localhost:8000>, where toolshed proxies to shell.
-
-If you are not running a local backend, you can point to the cloud:
-
-```shell
-cd ./runtime/shell
-deno task dev
-```
+Run `bin/cf dev` from the checkout root. The server serves the browser assets
+and accepts signed sessions on the same address. See the
+[local development guide](docs/development/LOCAL_DEV_SERVERS.md) for ports,
+sign-in and rebuilding.
 
 ## Contributing
 
@@ -358,12 +326,10 @@ restricted to team members only.)
   [Claude Code](https://claude.com/claude-code) that can perform autonomous
   tasks such as coding. The Common Fabric runtime is designed to have patterns
   largely written by agents.
-- **estuary:** the name of our production toolshed server.
+- **estuary:** the name of our production server.
 - **loom:** you may hear people in the community refer to "Loom"; this is a
   product the Common Fabric team is working on based on the open source work in
   this repository.
 - **pattern:** a program that runs on the Common Fabric runtime. See the
   [pattern documentation](./docs/common/).
-- **rapids:** the name of our staging toolshed server.
-- **toolshed:** the backend server software that hosts the runtime. See
-  [runtime/toolshed](./runtime/toolshed).
+- **rapids:** the name of our staging server.

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Harness console</title>
+    <link rel="stylesheet" href="/console.css">
+    <script type="module" src="/console.js"></script>
+  </head>
+  <body>
+    <header>
+      <strong><span class="mark">CF</span> Harness console</strong>
+      <div class="row"><span id="connection">Disconnected</span>
+    <button hidden id="disconnect">Disconnect</button></div>
+    </header>
+    <div role="alert" id="error"></div>
+    <form id="login" autocomplete="off">
+      <small>LOCAL CONNECTION</small>
+      <h1>Connect to a harness</h1>
+      <p>Use the secret for your socket entry. Add session keys to follow existing runs.</p>
+      <label>Entry secret<input type="password" id="secret" required autocomplete="off"></label>
+      <label>Session keys · one per line<textarea id="keys" rows="2"></textarea></label>
+      <label>Display audience · optional user DID<input id="owner" placeholder="Public events only" pattern="did:.+"></label>
+      <button class="primary">Connect</button>
+    </form>
+    <main hidden>
+      <aside>
+        <div
+          class="row"><h2>Sessions</h2><button id="refresh">Refresh</button></div>
+        <form id="create" autocomplete="off">
+          <label>Profile<input required id="profile" value="main"></label>
+          <button class="primary">Open session</button>
+        </form>
+        <div id="sessions"></div>
+      </aside>
+      <section>
+        <div id="empty">
+          <h1>No session selected</h1>
+          <p>Open a session or choose one from the list.</p>
+        </div>
+        <div id="run" hidden>
+          <div
+            class="row"><h1 id="title"></h1><strong id="status"></strong></div>
+          <details id="recovery" hidden>
+            <summary>Session key</summary>
+            <label>Keep this key private. Use it to reconnect.
+              <input id="key" readonly autocomplete="off">
+            </label>
+          </details>
+          <nav aria-label="Run views">
+            <button data-view="timeline" aria-pressed="true">Timeline</button>
+            <button
+              data-view="approvals">Approvals <span id="count"></span></button>
+            <button data-view="prompts">Prompts &amp; ceiling</button>
+          </nav>
+          <div id="timeline">
+            <div id="events"></div>
+            <p id="progress" role="status"></p>
+          </div>
+          <div hidden id="approvals">
+            <h2>Pending proposals</h2>
+            <p>Respond to approval requests in the provider that issued them.</p>
+            <div id="pending"></div>
+            <h2>Decisions</h2>
+            <div id="decisions"></div>
+          </div>
+          <div hidden id="prompts">
+            <h2>Display ceiling</h2>
+            <pre id="ceiling"></pre>
+            <p>The harness withholds events above this ceiling. Reconnect to change the audience.</p>
+            <h2>Prompt history</h2>
+            <div id="parts"></div>
+          </div>
+          <form id="compose">
+            <label>Message<textarea id="prompt" required rows="2" placeholder="Send context to the model"></textarea></label>
+            <div
+              class="row"><button type="button" id="cancel">Cancel run</button><button class="primary" id="send">Start turn</button></div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

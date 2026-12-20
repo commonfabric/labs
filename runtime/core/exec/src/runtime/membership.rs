@@ -1,0 +1,416 @@
+//! SPACE-21 snapshots carry only live entries. Entry IDs are expanded to the
+//! same fixed-width row keys used by the directory projection.
+
+use commonfabric_core_identity::MlDsa65Did;
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{Text, UnavailableReason},
+};
+use commonfabric_core_kernel::{KernelFault, LabelDictionary, TimedLabel};
+use commonfabric_core_store::schema::Role;
+use std::rc::Rc;
+
+use super::{Datum, Reference, Value, World};
+use crate::cfc::Session;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpaceMember {
+    pub id: Id,
+    pub subject: Option<[u8; 32]>,
+    pub role: Role,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<commonfabric_core_store::members::MemberEntry> for SpaceMember {
+    fn from(entry: commonfabric_core_store::members::MemberEntry) -> Self {
+        use commonfabric_core_store::members::Subject;
+        Self {
+            id: Id::from_bytes(commonfabric_core_ir::bundle::content_hash(&entry.id)),
+            subject: match entry.member.subject {
+                Subject::Everyone => None,
+                Subject::Principal(p) => Some(p.0),
+            },
+            role: entry.member.role,
+        }
+    }
+}
+
+pub(crate) fn role_value(role: Role) -> Value {
+    Value::Enum(match role {
+        Role::Owner => 0,
+        Role::Reader => 1,
+        Role::Sender => 2,
+        Role::Writer => 3,
+    })
+}
+
+#[derive(Clone)]
+pub struct MemberSnapshot {
+    pub label: TimedLabel,
+    pub rows: Rc<[(Id, Datum)]>,
+}
+
+impl MemberSnapshot {
+    pub fn new(entries: &[SpaceMember], label: TimedLabel) -> Self {
+        let datum = |v| Datum::new(v, label.clone());
+        let rows = entries
+            .iter()
+            .map(|entry| {
+                let mut fields = commonfabric_core_ir::plan::PlanTable::new();
+                fields.insert(0, datum(role_value(entry.role)));
+                if let Some(subject) = entry.subject {
+                    fields.insert(
+                        1,
+                        datum(Value::Principal(Text::from(
+                            MlDsa65Did::from_digest(subject).as_str(),
+                        ))),
+                    );
+                }
+                (entry.id, datum(Value::Record(fields)))
+            })
+            .collect();
+        Self { label, rows }
+    }
+}
+
+impl World {
+    /// LANG-125 uses the same audience as members, even when the plan
+    /// requests only the role. SPACE-10 is implicit for local reads.
+    pub(super) fn my_role(
+        &self,
+        session: &Session,
+        reference: Option<&Value>,
+        labels: &mut LabelDictionary,
+    ) -> Result<(Option<Role>, TimedLabel), KernelFault> {
+        let local = || (session.viewer_role, Some(labels.public()));
+        let (role, audience) = match reference {
+            None | Some(Value::Record(_)) => local(),
+            Some(Value::Reference(Reference::Row(key))) => match self.references.get(key) {
+                Some(read) => (
+                    read.viewer_role(session).ok(),
+                    read.members.as_ref().map(|m| m.label.clone()),
+                ),
+                None if self.rows.contains_key(key) => local(),
+                None => (None, None),
+            },
+            Some(Value::Reference(Reference::Handle(id))) => match self.instance_roles.get(id) {
+                Some((reader, role, audience)) if session.is_reader(reader) => {
+                    (Some(*role), Some(audience.clone()))
+                }
+                None if self.member_values.keys().any(|(member, _, _)| member == id) => {
+                    (session.viewer_role, None)
+                }
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        let label = match (role, audience) {
+            (Some(Role::Reader | Role::Writer | Role::Owner), Some(label)) => label,
+            _ => session.viewer_label(labels)?,
+        };
+        Ok((role, label))
+    }
+
+    /// A foreign reference never falls back to the current space on denial.
+    pub(crate) fn space_members(
+        &self,
+        session: &Session,
+        reference: Option<&Value>,
+    ) -> Result<MemberSnapshot, UnavailableReason> {
+        use UnavailableReason::Refused;
+        match reference {
+            Some(Value::Reference(Reference::Row(key))) => {
+                if let Some(read) = self.references.get(key) {
+                    if read.viewer_role(session).is_ok_and(|r| r >= Role::Reader) {
+                        return read.members.clone().ok_or(Refused);
+                    }
+                    return Err(read.get(session).err().unwrap_or(Refused));
+                }
+                if !self.rows.contains_key(key) {
+                    return Err(Refused);
+                }
+            }
+            Some(Value::Reference(Reference::Handle(id))) => {
+                if let Some((reader, members)) = self.instance_members.get(id) {
+                    return session
+                        .is_reader(reader)
+                        .then(|| members.clone())
+                        .ok_or(Refused);
+                }
+                if !self
+                    .instance_roles
+                    .get(id)
+                    .is_some_and(|(reader, role, _)| {
+                        session.is_reader(reader) && *role >= Role::Reader
+                    })
+                {
+                    return Err(Refused);
+                }
+            }
+            None | Some(Value::Record(_)) => {}
+            Some(Value::Reason(reason)) => return Err(*reason),
+            _ => return Err(Refused),
+        }
+        session.members.clone().ok_or(Refused)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl World {
+    /// SPACE-16 lets an authenticated sender read their own role even
+    /// when the source refuses the roster and every export.
+    pub fn project_sender(
+        &mut self,
+        instance: Id,
+        reader: &str,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), KernelFault> {
+        use commonfabric_core_kernel::{Atom, Label};
+
+        let viewer = labels.intern(Label {
+            confidentiality: vec![vec![Atom::User(reader.into())]],
+            integrity: vec![],
+        })?;
+        self.instance_members.remove(&instance);
+        self.instance_roles
+            .insert(instance, (reader.into(), Role::Sender, viewer));
+        Ok(())
+    }
+
+    /// Refreshes a foreign handle at the source's durable head. An absent
+    /// instance or a lost role must also discard an earlier projection.
+    pub fn project_instance_members(
+        &mut self,
+        source: &commonfabric_core_store::two_commit::Space<'_>,
+        instance: Id,
+        reader: &str,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Result<(), crate::Refusal> {
+        use crate::Refusal::Refused;
+        self.instance_members.remove(&instance);
+        self.instance_roles.remove(&instance);
+        let store = source.store();
+        if store
+            .space_genesis()
+            .map_err(|_| Refused)?
+            .is_some_and(|g| g.space_id != source.id())
+            || store
+                .read(|s| s.instance(instance))
+                .map_err(|_| Refused)?
+                .is_none()
+        {
+            return Err(Refused);
+        }
+        let role = MemberSnapshot::source_role(store, reader)?;
+        if role == Role::Sender {
+            self.project_sender(instance, reader, labels)
+                .map_err(|_| Refused)?;
+            return Err(Refused);
+        }
+        let snapshot = MemberSnapshot::for_role(store, role, labels)?;
+        self.instance_roles
+            .insert(instance, (reader.into(), role, snapshot.label.clone()));
+        self.instance_members
+            .insert(instance, (reader.into(), snapshot));
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MemberSnapshot {
+    /// Outside the source space the destination has no implicit SPACE-10
+    /// check. Carry the source readers as one confidentiality clause.
+    pub fn project(
+        store: &commonfabric_core_store::binding::Store,
+        reader: &str,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Result<Self, crate::Refusal> {
+        Self::for_role(store, Self::source_role(store, reader)?, labels)
+    }
+
+    fn source_role(
+        store: &commonfabric_core_store::binding::Store,
+        reader: &str,
+    ) -> Result<Role, crate::Refusal> {
+        use crate::Refusal::Refused;
+        use commonfabric_core_store::{events::PrincipalId, space::AdminChange};
+        let actor = PrincipalId(
+            commonfabric_core_identity::parse_mldsa65_did(reader).map_err(|_| Refused)?,
+        );
+        let role = crate::space_instance::role(store.members(), actor, true).ok_or(Refused)?;
+        if store
+            .admin_changes(0)
+            .map_err(|_| Refused)?
+            .iter()
+            .any(|(_, _, c)| matches!(c, AdminChange::Delete))
+        {
+            return Err(Refused);
+        }
+        Ok(role)
+    }
+
+    fn for_role(
+        store: &commonfabric_core_store::binding::Store,
+        role: Role,
+        labels: &mut LabelDictionary,
+    ) -> Result<Self, crate::Refusal> {
+        use crate::Refusal::Refused;
+        use commonfabric_core_kernel::{Atom, Label};
+        use commonfabric_core_store::members::Subject;
+        if !role.can_read() {
+            return Err(Refused);
+        }
+        let mut current = std::collections::BTreeSet::new();
+        for change in store.member_changes().map_err(|_| Refused)? {
+            if change.after.is_some() {
+                current.insert(change.subject);
+            } else {
+                current.remove(&change.subject);
+            }
+        }
+        let mut entries = current
+            .into_iter()
+            .map(|subject| store.members().entry(subject).ok_or(Refused))
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort_unstable_by_key(|entry| entry.member.changed_at);
+        let mut readers = vec![];
+        let mut everyone = false;
+        for entry in &entries {
+            if entry.member.role.can_read() {
+                match entry.member.subject {
+                    Subject::Everyone => everyone = true,
+                    Subject::Principal(id) => {
+                        readers.push(Atom::User(MlDsa65Did::from_digest(id.0).to_string()))
+                    }
+                }
+            }
+        }
+        let label = if everyone {
+            labels.public()
+        } else {
+            labels
+                .intern(Label {
+                    confidentiality: vec![readers],
+                    integrity: vec![],
+                })
+                .map_err(|_| Refused)?
+        };
+        let entries = entries
+            .into_iter()
+            .map(SpaceMember::from)
+            .collect::<Vec<_>>();
+        Ok(Self::new(&entries, label))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        availability::{Reason, Unavailable},
+        client::{BrowserPolicy, BrowserSession},
+        runtime::{ReferenceRead, RowKey},
+    };
+    use commonfabric_core_ir::plan::RelationId;
+    use commonfabric_core_kernel::{Atom, Label};
+
+    fn session(role: Option<Role>, labels: &LabelDictionary) -> Session {
+        BrowserPolicy {
+            viewer_role: role,
+            ..Default::default()
+        }
+        .session(
+            &BrowserSession {
+                principal: "Ada".into(),
+                id: vec![],
+            },
+            0,
+            labels,
+        )
+        .unwrap()
+        .0
+    }
+
+    fn audience(labels: &mut LabelDictionary, users: &[&str]) -> TimedLabel {
+        labels
+            .intern(Label {
+                confidentiality: vec![
+                    users
+                        .iter()
+                        .map(|user| Atom::User((*user).into()))
+                        .collect(),
+                ],
+                integrity: vec![],
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn only_readers_can_use_their_role_in_a_shared_write_without_loading_members() {
+        let mut labels = LabelDictionary::new();
+        let space = labels.public();
+        let viewer = audience(&mut labels, &["Ada"]);
+        for (role, shared) in [
+            (None, false),
+            (Some(Role::Sender), false),
+            (Some(Role::Reader), true),
+            (Some(Role::Writer), true),
+            (Some(Role::Owner), true),
+        ] {
+            let session = session(role, &labels);
+            let (actual, label) = World::default()
+                .my_role(&session, None, &mut labels)
+                .unwrap();
+            assert_eq!(actual, role);
+            assert_eq!(&label, if shared { &space } else { &viewer });
+            assert_eq!(labels.can_write_ids(&label, &space), Ok(shared));
+        }
+    }
+
+    #[test]
+    fn foreign_roles_require_the_source_audience_and_the_authenticated_viewer() {
+        let mut labels = LabelDictionary::new();
+        let session = session(Some(Role::Owner), &labels);
+        let viewer = audience(&mut labels, &["Ada"]);
+        let source = audience(&mut labels, &["Ada", "Bob"]);
+        let local = labels.public();
+        let id = Id::from_bytes([1; 32]);
+        let key = RowKey {
+            relation: RelationId(1),
+            id,
+        };
+        let row = Value::Reference(Reference::Row(key.clone()));
+        let handle = Value::Reference(Reference::Handle(id));
+        let mut world = World::default();
+        for (reader, role, expected, label) in [
+            ("Ada", Role::Reader, Some(Role::Reader), &source),
+            ("Ada", Role::Sender, Some(Role::Sender), &viewer),
+            ("Bob", Role::Writer, None, &viewer),
+        ] {
+            let mut read = ReferenceRead::new(
+                reader.into(),
+                Err(Unavailable {
+                    reason: Reason::Refused,
+                    label: local.clone(),
+                }),
+            );
+            read.role = Some(role);
+            world.references.insert(key.clone(), read);
+            let (_, missing) = world.my_role(&session, Some(&row), &mut labels).unwrap();
+            assert_eq!(missing, viewer);
+            world.references.get_mut(&key).unwrap().members =
+                Some(MemberSnapshot::new(&[], source.clone()));
+            world
+                .instance_roles
+                .insert(id, (reader.into(), role, source.clone()));
+            for reference in [&row, &handle] {
+                let (actual, mark) = world
+                    .my_role(&session, Some(reference), &mut labels)
+                    .unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(&mark, label);
+                assert_eq!(labels.can_write_ids(&mark, &local), Ok(false));
+            }
+        }
+    }
+}

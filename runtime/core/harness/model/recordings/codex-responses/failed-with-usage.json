@@ -1,0 +1,91 @@
+{
+  "about": "A failed stream reports usage with an explicit zero for cached input and no count of reasoning tokens.",
+  "origin": "constructed",
+  "source": "Synthetic Codex Responses stream with a terminal failure",
+  "format": "codex-responses",
+  "request": {
+    "session": "run-response-failed",
+    "model": {
+      "gateway": "main",
+      "model": "gpt-5.4"
+    },
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "hi"
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/backend-api/codex/responses",
+  "sent": {
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "input": [
+      {
+        "content": [
+          {
+            "text": "hi",
+            "type": "input_text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "instructions": "You are a helpful assistant.",
+    "model": "gpt-5.4",
+    "parallel_tool_calls": true,
+    "prompt_cache_key": "run-response-failed",
+    "reasoning": {
+      "summary": "auto"
+    },
+    "store": false,
+    "stream": true,
+    "tool_choice": "auto"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "type": "response.output_text.delta",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "Partial."
+      },
+      {
+        "response": {
+          "output": [],
+          "status": "failed",
+          "usage": {
+            "input_tokens": 93,
+            "input_tokens_details": {
+              "cached_tokens": 0
+            },
+            "output_tokens": 2,
+            "total_tokens": 95
+          }
+        },
+        "type": "response.failed"
+      }
+    ]
+  },
+  "expect": {
+    "failure": {
+      "class": "gateway",
+      "retried": false
+    },
+    "parts": [
+      "Partial."
+    ],
+    "tokens": {
+      "input": 93,
+      "output": 2,
+      "cache_read": 0
+    }
+  }
+}

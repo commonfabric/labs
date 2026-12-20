@@ -1,0 +1,131 @@
+{
+  "title": "The usage a run reports with its children is the sum over its own model requests and its child's, each counted once",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-USAGE-2"
+    ],
+    "requirements": [
+      "AGENT-43"
+    ],
+    "tests": [
+      "T-AGENT-11"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "default"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child"
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Look up the word.",
+                  "profile": "default"
+                }
+              }
+            ],
+            "usage": {
+              "input_tokens": 100,
+              "output_tokens": 10
+            }
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The answer is rye.",
+            "usage": {
+              "input_tokens": 40,
+              "output_tokens": 5
+            }
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The child says rye.",
+            "usage": {
+              "input_tokens": 200,
+              "output_tokens": 20
+            }
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Delegate the lookup.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/usage/with_children/tokens/0/tokens/input",
+                "equals": 340
+              },
+              {
+                "pointer": "/body/report/usage/with_children/tokens/0/tokens/output",
+                "equals": 35
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

@@ -1,0 +1,621 @@
+//! Checks the types of bindings across separately interned plan schemas.
+
+use super::{reasons::*, *};
+
+impl<'a> Schema<'a> {
+    pub fn imported(&self, hash: PlanHash) -> Check<&'a ExecutablePlan> {
+        self.imports.get(&hash).copied().ok_or(UnknownPlan(hash))
+    }
+
+    pub fn import_type(&self, local: TypeId, imported: &ExecutablePlan, remote: TypeId) -> Check {
+        require(
+            self.matches_import(local, imported, remote)?,
+            InvalidBinding,
+        )
+    }
+
+    /// Returns false for incompatible shapes so the caller can try the
+    /// next candidate. Invalid IDs and exhausted budgets stop the search.
+    pub fn matches_import(
+        &self,
+        local: TypeId,
+        imported: &ExecutablePlan,
+        remote: TypeId,
+    ) -> Check<bool> {
+        compatible(self.budget, self.plan, local, imported, remote)
+    }
+
+    pub fn instance_interface(&self, target: &SubPlanTarget, id: InterfaceId) -> Check {
+        let expected = self.interface(id)?;
+        match *target {
+            SubPlanTarget::Reference { interface } => {
+                require(interface == id, InvalidReferenceKind)
+            }
+            SubPlanTarget::Plan { hash } => {
+                let remote = self.imported(hash)?;
+                require(text_contract_fits(self.plan, remote, id), InvalidBinding)?;
+                let provided = remote
+                    .interface
+                    .provides
+                    .get(&id)
+                    .ok_or(UnknownInterface(id))?;
+                for (ours, theirs) in [
+                    (&expected.inputs, &provided.inputs),
+                    (&expected.outputs, &provided.outputs),
+                ] {
+                    for (field, expected) in ours {
+                        let provided = theirs.get(field).ok_or(UnknownField(FieldId(field.0)))?;
+                        require(expected.ty.optional == provided.ty.optional, InvalidBinding)?;
+                        self.import_type(expected.ty.ty, remote, provided.ty.ty)?;
+                    }
+                }
+                for (&id, expected) in &expected.queries {
+                    let provided = provided
+                        .queries
+                        .get(&id)
+                        .ok_or(UnknownQuery(QueryId(id.0)))?;
+                    require(
+                        expected.parameters.len() == provided.parameters.len(),
+                        InvalidBinding,
+                    )?;
+                    for (expected, provided) in expected.parameters.iter().zip(&provided.parameters)
+                    {
+                        require(
+                            expected.id == provided.id && expected.source == provided.source,
+                            InvalidBinding,
+                        )?;
+                        self.import_type(expected.ty, remote, provided.ty)?;
+                    }
+                    self.import_type(expected.row_type, remote, provided.row_type)?;
+                }
+                for (&id, expected) in &expected.verbs {
+                    let provided = provided.verbs.get(&id).ok_or(UnknownVerb(id))?;
+                    self.import_type(
+                        expected.argument_row_type,
+                        remote,
+                        provided.argument_row_type,
+                    )?;
+                    self.import_type(expected.result, remote, provided.result)?;
+                }
+                require(!expected.allow_skip || provided.allow_skip, QueryRowSetMode)
+            }
+        }
+    }
+}
+
+// Compare two already admitted tables without rebuilding the reader's
+// function, relation, and reachability indexes for every member plan.
+fn compatible(
+    budget: &schema::Budget,
+    plan: &ExecutablePlan,
+    local: TypeId,
+    imported: &ExecutablePlan,
+    remote: TypeId,
+) -> Check<bool> {
+    let mut pairs = vec![(local, remote)];
+    // Share the ordered type-pair cache representation with array reachability.
+    let mut seen = TypePairs::new();
+    while let Some((local, remote)) = pairs.pop() {
+        budget.charge(1)?;
+        if seen.insert((local, remote), true).is_some() {
+            continue;
+        }
+        let local = plan.types.get(local.0 as usize).ok_or(UnknownType(local))?;
+        let remote = imported
+            .types
+            .get(remote.0 as usize)
+            .ok_or(UnknownType(remote))?;
+        if !shape(plan, local, imported, remote, &mut pairs) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn shape(
+    plan: &ExecutablePlan,
+    local: &TypeDef,
+    imported: &ExecutablePlan,
+    remote: &TypeDef,
+    pairs: &mut Vec<(TypeId, TypeId)>,
+) -> bool {
+    match (local, remote) {
+        (TypeDef::Array { element: l }, TypeDef::Array { element: r })
+        | (TypeDef::Set { element: l }, TypeDef::Set { element: r })
+        | (TypeDef::Optional { value: l }, TypeDef::Optional { value: r })
+        | (TypeDef::Available { value: l }, TypeDef::Available { value: r }) => {
+            pairs.push((*l, *r))
+        }
+        (TypeDef::Map { key: lk, value: lv }, TypeDef::Map { key: rk, value: rv }) => {
+            pairs.extend([(*lk, *rk), (*lv, *rv)])
+        }
+        (
+            TypeDef::Signature {
+                parameters: l,
+                result: lr,
+            },
+            TypeDef::Signature {
+                parameters: r,
+                result: rr,
+            },
+        ) => {
+            if l.len() != r.len() {
+                return false;
+            }
+            pairs.extend(l.iter().copied().zip(r.iter().copied()));
+            pairs.push((*lr, *rr));
+        }
+        (TypeDef::Union { cases: l }, TypeDef::Union { cases: r }) => {
+            if !l.keys().eq(r.keys()) {
+                return false;
+            }
+            pairs.extend(l.values().copied().zip(r.values().copied()));
+        }
+        (TypeDef::Record { fields: l }, TypeDef::Record { fields: r }) => {
+            return fields(l, r, pairs);
+        }
+        (TypeDef::Row { fields: l }, TypeDef::Row { fields: r }) => {
+            return fields(l, r, pairs);
+        }
+        (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
+            return reference(plan, l, imported, r, pairs);
+        }
+        // Effect-vector provenance is local to the sink that produced it.
+        (
+            TypeDef::Vector {
+                source: VectorSource::Effect { .. },
+            },
+            _,
+        ) => return false,
+        _ => return local == remote,
+    }
+    true
+}
+
+fn fields<K: Ord>(
+    local: &PlanTable<K, FieldType>,
+    remote: &PlanTable<K, FieldType>,
+    pairs: &mut Vec<(TypeId, TypeId)>,
+) -> bool {
+    if !local.keys().eq(remote.keys()) {
+        return false;
+    }
+    for (l, r) in local.values().zip(remote.values()) {
+        if l.optional != r.optional {
+            return false;
+        }
+        pairs.push((l.ty, r.ty));
+    }
+    true
+}
+
+fn reference(
+    plan: &ExecutablePlan,
+    local: &RefKind,
+    imported: &ExecutablePlan,
+    remote: &RefKind,
+    pairs: &mut Vec<(TypeId, TypeId)>,
+) -> bool {
+    match (local, remote) {
+        (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r })
+        | (RefKind::Collection { row_type: l }, RefKind::Collection { row_type: r })
+        | (RefKind::Output { row_type: l }, RefKind::Output { row_type: r })
+        | (RefKind::Query { signature: l }, RefKind::Query { signature: r })
+        | (RefKind::Verb { signature: l }, RefKind::Verb { signature: r }) => pairs.push((*l, *r)),
+        (
+            RefKind::FieldRef {
+                row_type: l,
+                field: lf,
+            },
+            RefKind::FieldRef {
+                row_type: r,
+                field: rf,
+            },
+        )
+        | (
+            RefKind::Writable {
+                row_type: l,
+                field: lf,
+            },
+            RefKind::Writable {
+                row_type: r,
+                field: rf,
+            },
+        ) if lf == rf => pairs.push((*l, *r)),
+        (
+            RefKind::PerRowRef {
+                interface: li,
+                owner: l,
+            },
+            RefKind::PerRowRef {
+                interface: ri,
+                owner: r,
+            },
+        ) if li == ri => pairs.push((*l, *r)),
+        (RefKind::Instance { interface: li }, RefKind::Instance { interface: ri }) => {
+            return compatible_interface(plan, *li, imported, *ri, pairs);
+        }
+        _ => return local == remote,
+    }
+    true
+}
+
+/// Checks an instance reference contract across independently interned plans.
+fn compatible_interface(
+    plan: &ExecutablePlan,
+    local: InterfaceId,
+    imported: &ExecutablePlan,
+    remote: InterfaceId,
+    pairs: &mut Vec<(TypeId, TypeId)>,
+) -> bool {
+    let Some(expected) = plan
+        .interface
+        .requires
+        .get(&local)
+        .or_else(|| plan.interface.provides.get(&local))
+    else {
+        return local == remote;
+    };
+    let Some(supplied) = imported
+        .interface
+        .requires
+        .get(&remote)
+        .or_else(|| imported.interface.provides.get(&remote))
+    else {
+        return local == remote;
+    };
+    if expected.allow_skip && !supplied.allow_skip {
+        return false;
+    }
+    let text_ok = plan
+        .interface
+        .text_contracts
+        .get(&local)
+        .is_none_or(|fields| {
+            fields.iter().all(|(field, write)| {
+                expected.outputs.get(field).is_some_and(|want| {
+                    supplied.outputs.iter().any(|(id, have)| {
+                        have.name.accepts(&want.name)
+                            && imported
+                                .interface
+                                .text_contracts
+                                .get(&remote)
+                                .and_then(|map| map.get(id))
+                                .is_some_and(|actual| !*write || *actual)
+                    })
+                })
+            })
+        });
+    if !text_ok {
+        return false;
+    }
+    for (ours, theirs) in [
+        (&expected.inputs, &supplied.inputs),
+        (&expected.outputs, &supplied.outputs),
+    ] {
+        for want in ours.values() {
+            let Some(have) = theirs.values().find(|have| {
+                have.name.accepts(&want.name)
+                    && want.ty.optional == have.ty.optional
+                    && match (want.ty.requires_integrity, have.ty.requires_integrity) {
+                        (None, None) => true,
+                        (Some(w), Some(h)) => plan.policies.get(&w) == imported.policies.get(&h),
+                        _ => false,
+                    }
+            }) else {
+                return false;
+            };
+            pairs.push((want.ty.ty, have.ty.ty));
+        }
+    }
+    for want in expected.queries.values() {
+        let Some(have) = supplied.queries.values().find(|have| {
+            have.name.accepts(&want.name)
+                && want.parameters.len() == have.parameters.len()
+                && want
+                    .parameters
+                    .iter()
+                    .zip(&have.parameters)
+                    .all(|(l, r)| l.id == r.id && l.source == r.source)
+        }) else {
+            return false;
+        };
+        pairs.extend(
+            want.parameters
+                .iter()
+                .zip(&have.parameters)
+                .map(|(l, r)| (l.ty, r.ty)),
+        );
+        pairs.push((want.row_type, have.row_type));
+    }
+    for want in expected.verbs.values() {
+        let Some(have) = supplied.verbs.values().find(|have| {
+            have.name.accepts(&want.name)
+                && want.caller_requirements.is_none_or(|id| {
+                    have.caller_requirements
+                        .is_some_and(|rid| imported.policies.get(&rid) == plan.policies.get(&id))
+                })
+        }) else {
+            return false;
+        };
+        pairs.push((want.argument_row_type, have.argument_row_type));
+        pairs.push((want.result, have.result));
+    }
+    true
+}
+
+/// Resolves a unique export across independent plan identifier spaces.
+fn named<T>(mut matches: impl Iterator<Item = T>) -> Check<Option<T>> {
+    let first = matches.next();
+    require(matches.next().is_none(), InvalidBinding)?;
+    Ok(first)
+}
+
+impl VerifiedPlan<'_> {
+    /// Resolves DATA-88 to a verified provider input. The reader's minimum
+    /// controls whether a writable provider can be used for editing.
+    pub fn member_text(
+        &self,
+        interface: InterfaceId,
+        field: ExportFieldId,
+        provider: &VerifiedPlan<'_>,
+        write: bool,
+    ) -> Admission<InputId> {
+        let budget = schema::Budget::default();
+        let check = || -> Check<_> {
+            let expected = schema::contract(self.plan, interface)?
+                .outputs
+                .get(&field)
+                .ok_or(InvalidBinding)?;
+            let permission = self
+                .interface
+                .text_contracts
+                .get(&interface)
+                .and_then(|fields| fields.get(&field))
+                .ok_or(InvalidBinding)?;
+            require(!write || *permission, InvalidBinding)?;
+            require(
+                text_contract_fits(self.plan, provider.plan, interface),
+                InvalidBinding,
+            )?;
+            let declared = provider
+                .interface
+                .provides
+                .get(&interface)
+                .and_then(|contract| contract.outputs.get(&field))
+                .ok_or(InvalidBinding)?;
+            require(declared.name.accepts(&expected.name), InvalidBinding)?;
+            let (&view, _) = named(
+                provider
+                    .interface
+                    .outputs
+                    .iter()
+                    .filter(|(_, out)| out.name.accepts(&declared.name)),
+            )?
+            .ok_or(InvalidBinding)?;
+            provider
+                .interface
+                .text_exports
+                .get(&view)
+                .copied()
+                .ok_or(InvalidBinding)
+        };
+        check().map_err(|failure| budget.rejection(failure))
+    }
+
+    /// Resolve a selected scalar by export name, never by the provider's local ID.
+    pub fn slot_output(
+        &self,
+        site: SubPlanUseId,
+        provider: &VerifiedPlan<'_>,
+    ) -> Option<(ViewId, FieldId)> {
+        let field = self.interface.ref_outputs.get(&site)?;
+        let SubPlanTarget::Reference { interface } = self.sub_plans.get(&site)?.target else {
+            return None;
+        };
+        let required = self
+            .interface
+            .requires
+            .get(&interface)?
+            .outputs
+            .get(field)?;
+        let mut candidates = provider
+            .interface
+            .outputs
+            .iter()
+            .filter(|(_, o)| o.name.accepts(&required.name));
+        let (&view, output) = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let column = output.fields.values().find(|v| {
+            v.name.accepts(&required.name) && self.accepts_export(required.ty.ty, provider, v.ty.ty)
+        })?;
+        Some((view, column.field))
+    }
+
+    /// A late-bound slot requires its named scalar exports even when the
+    /// two plans assigned different local IDs to those fields.
+    pub fn accepts_slot(&self, interface: InterfaceId, provider: &VerifiedPlan<'_>) -> bool {
+        let Some(contract) = self.interface.requires.get(&interface) else {
+            return false;
+        };
+        contract.outputs.values().all(|f| {
+            f.ty.optional
+                || matches!(self.types[f.ty.ty.0 as usize], TypeDef::Optional { .. })
+                || provider.interface.outputs.values().any(|out| {
+                    out.name.accepts(&f.name)
+                        && out.fields.values().any(|field| {
+                            field.name.accepts(&f.name)
+                                && self.accepts_export(f.ty.ty, provider, field.ty.ty)
+                        })
+                })
+        }) && contract.verbs.values().all(|v| {
+            provider
+                .interface
+                .verbs
+                .values()
+                .any(|p| p.name.accepts(&v.name))
+        })
+    }
+
+    /// Resolves the reader's declared view by name. A provider without
+    /// that view uses the reader's minimum (CLIENT-41).
+    pub fn member_view(
+        &self,
+        interface: InterfaceId,
+        view: ViewId,
+        provider: &VerifiedPlan<'_>,
+    ) -> Admission<Option<ViewId>> {
+        let budget = schema::Budget::default();
+        let check = || -> Check<_> {
+            require(
+                text_contract_fits(self.plan, provider.plan, interface),
+                InvalidBinding,
+            )?;
+            let expected = schema::contract(self.plan, interface)?
+                .queries
+                .get(&ExportQueryId(view.0))
+                .ok_or(UnknownView(view))?;
+            let contract = provider
+                .interface
+                .provides
+                .get(&interface)
+                .ok_or(UnknownInterface(interface))?;
+            let Some(query) = named(
+                contract
+                    .queries
+                    .values()
+                    .filter(|q| q.name.accepts(&expected.name)),
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some((&id, output)) = named(
+                provider
+                    .interface
+                    .outputs
+                    .iter()
+                    .filter(|(_, o)| o.name.accepts(&query.name)),
+            )?
+            else {
+                return Ok(None);
+            };
+            require(
+                query.parameters.is_empty()
+                    && expected.parameters.is_empty()
+                    && query.row_type == output.row_type,
+                InvalidBinding,
+            )?;
+            require(
+                compatible(
+                    &budget,
+                    self.plan,
+                    expected.row_type,
+                    provider,
+                    output.row_type,
+                )?,
+                InvalidBinding,
+            )?;
+            Ok(provider.views[&id].template.map(|_| id))
+        };
+        check().map_err(|failure| budget.rejection(failure))
+    }
+
+    /// Resolves a reader's declared verb to the provider's exported handler.
+    /// Provider caller requirements remain attached to the handler.
+    pub fn member_verb(
+        &self,
+        interface: InterfaceId,
+        verb: VerbId,
+        provider: &VerifiedPlan<'_>,
+    ) -> Admission<HandlerId> {
+        let budget = schema::Budget::default();
+        let check = || -> Check<_> {
+            let expected = schema::contract(self.plan, interface)?
+                .verbs
+                .get(&verb)
+                .ok_or(UnknownVerb(verb))?;
+            let contract = provider
+                .interface
+                .provides
+                .get(&interface)
+                .ok_or(UnknownInterface(interface))?;
+            let declared = named(
+                contract
+                    .verbs
+                    .values()
+                    .filter(|v| v.name.accepts(&expected.name)),
+            )?
+            .ok_or(UnknownVerb(verb))?;
+            let export = named(
+                provider
+                    .interface
+                    .verbs
+                    .values()
+                    .filter(|v| v.name.accepts(&declared.name)),
+            )?
+            .ok_or(UnknownVerb(verb))?;
+            require(
+                export.argument_row_type == declared.argument_row_type
+                    && export.result == declared.result
+                    && declared
+                        .caller_requirements
+                        .is_none_or(|id| export.caller_requirements == Some(id)),
+                InvalidBinding,
+            )?;
+            if let Some(required) = expected.caller_requirements {
+                require(
+                    export
+                        .caller_requirements
+                        .is_some_and(|id| provider.policies[&id] == self.policies[&required]),
+                    InvalidPolicy,
+                )?;
+            }
+            require(
+                crate::upgrade::accepts_arguments(
+                    self,
+                    expected.argument_row_type,
+                    provider,
+                    export.argument_row_type,
+                ) && compatible(&budget, self.plan, expected.result, provider, export.result)?,
+                InvalidBinding,
+            )?;
+            Ok(export.handler)
+        };
+        check().map_err(|failure| budget.rejection(failure))
+    }
+}
+
+impl PlanSchema<'_> {
+    /// Checks the shape of a named root export across independently interned plans.
+    pub fn accepts_export(&self, local: TypeId, provider: &PlanSchema<'_>, remote: TypeId) -> bool {
+        compatible(
+            &schema::Budget::default(),
+            self.plan,
+            local,
+            provider.plan,
+            remote,
+        )
+        .unwrap_or(false)
+    }
+}
+
+/// DATA-88. A projected string alone cannot supply a text binding.
+fn text_contract_fits(reader: &ExecutablePlan, provider: &ExecutablePlan, id: InterfaceId) -> bool {
+    reader
+        .interface
+        .text_contracts
+        .get(&id)
+        .is_none_or(|expected| {
+            provider
+                .interface
+                .text_contracts
+                .get(&id)
+                .is_some_and(|actual| {
+                    expected.iter().all(|(field, write)| {
+                        actual.get(field).is_some_and(|have| !*write || *have)
+                    })
+                })
+        })
+}

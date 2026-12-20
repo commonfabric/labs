@@ -1,0 +1,502 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use commonfabric_core_compiler::*;
+use commonfabric_core_ir::plan::*;
+
+const SOURCE: &str = r#"import { embed, pattern, type PerSpace } from "@commonfabric/pattern-language";
+interface Input { query: PerSpace<string> }
+export const Search = pattern<Input, { waiting: boolean }>(s => {
+    const answer = embed({ sink: "encoder", text: s.query });
+    return { waiting: answer.pending };
+});"#;
+
+fn compile(source: &str) -> CompileResponse {
+    compile_in_process(&request(source))
+}
+
+fn request(source: &str) -> CompileRequest {
+    CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Limits::default(),
+    }
+}
+
+fn accepted(source: &str) -> Box<CompiledPlan> {
+    match compile(source) {
+        CompileResponse::Analyzed {
+            executable: Some(p),
+            ..
+        } => p,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn emits_verified_demand_rule_and_keyed_response() {
+    let compiled = accepted(SOURCE);
+    let plan = decode_plan(&compiled.with_debug()).unwrap();
+    let p = &plan.executable;
+    assert_eq!(
+        commonfabric_core_verify::verify_plan(p).unwrap().hash().0,
+        compiled.plan_hash
+    );
+    assert_eq!(p.effects.len(), 1);
+    assert_eq!(p.rules.len(), 1);
+    let (&effect, def) = p.effects.iter().next().unwrap();
+    assert!(def.repeatable);
+    assert_eq!(def.sink, Text::from("encoder"));
+    let rule = &p.rules[&RuleId(effect.0)];
+    let RuleTrigger::Demand { view } = rule.trigger else {
+        panic!()
+    };
+    assert_eq!(p.views[&view].query, rule.query);
+    let query = &p.queries[&rule.query];
+    assert_eq!(p.types[query.parameters[1].ty.0 as usize], TypeDef::Bytes);
+    let Operator::ApplyWithArguments { function, .. } = query.nodes[0].operator else {
+        panic!()
+    };
+    assert!(
+        p.functions[function.0 as usize]
+            .calls
+            .contains(&def.request)
+    );
+    let dispatch = &p.handlers[&rule.handler];
+    assert!(dispatch.effects.effects.contains(&effect));
+    assert!(
+        matches!(p.functions[dispatch.function.0 as usize].body.instructions[0].operation,
+        Operation::Enqueue{effect:e,..} if e==effect)
+    );
+    let response = &p.relations[&RelationId(effect.0)];
+    assert_eq!(response.source, RelationSource::Stored);
+    assert_eq!(response.row_type, def.response);
+    for (i, ty) in [
+        TypeDef::Bytes,
+        TypeDef::Bytes,
+        TypeDef::Bytes,
+        TypeDef::Int,
+        TypeDef::Int,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            p.types[response.fields[&FieldId(i as u32)].ty.ty.0 as usize],
+            ty
+        );
+    }
+    let debug = plan.debug.unwrap();
+    let site = InstructionSite {
+        function: dispatch.function,
+        block_path: vec![],
+        instruction: 0,
+    };
+    let call = debug.influences[&site]
+        .iter()
+        .find(|v| v.kind == InfluenceKind::Destination)
+        .unwrap();
+    let span = &debug.spans[call.span as usize];
+    assert_eq!(
+        &SOURCE[span.start as usize..(span.start + span.length) as usize],
+        r#"embed({ sink: "encoder", text: s.query })"#
+    );
+    let mut changed = p.clone();
+    changed.effects.get_mut(&effect).unwrap().repeatable = false;
+    assert!(commonfabric_core_verify::verify_plan(&changed).is_err());
+}
+
+#[test]
+fn rejects_non_repeatable_or_demand_disabled_at_the_exact_call() {
+    for declaration in ["repeatable: false", "allow_demand: false"] {
+        let source = SOURCE
+            .replace("text: s.query", &format!("text: s.query, {declaration}"))
+            .replace("const answer", "/* 😴 */ const answer");
+        let CompileResponse::Rejected(errors) = compile(&source) else {
+            panic!("admitted {declaration}")
+        };
+        let d = &errors[0];
+        assert_eq!(d.rule, "EFFECT-21", "{errors:?}");
+        assert!(d.message.contains("D14") && d.message.contains("handler"));
+        assert_eq!(d.file, "main.tsx");
+        assert_eq!(d.line, 4);
+        assert_eq!(
+            d.column,
+            1 + "    /* 😴 */ const answer = ".encode_utf16().count()
+        );
+    }
+}
+
+#[test]
+fn freshness_is_an_executable_input_and_offsets_are_debug_only() {
+    let source = SOURCE.replace("text: s.query", "text: s.query, freshness_interval_ms: 250");
+    let plan = accepted(&source);
+    assert_ne!(plan.plan_hash, accepted(SOURCE).plan_hash);
+    assert_eq!(plan.plan_hash, accepted(&format!("\n\n{source}")).plan_hash);
+    let CompileResponse::Rejected(errors) = compile(&source.replace("250", "0")) else {
+        panic!()
+    };
+    assert_eq!(errors[0].rule, "EFFECT-27");
+}
+
+#[test]
+fn a_verb_that_mutates_the_world_belongs_in_a_handler() {
+    let source = r#"import {pattern, type Verb, type InstanceRef} from "@commonfabric/pattern-language";
+interface Service { send: Verb<void> }
+interface Input { service: InstanceRef<Service> }
+export const App=pattern<Input,{done:boolean}>(s=>{
+    s.service.send();
+    return { done:true };
+});"#;
+    let CompileResponse::Rejected(errors) = compile(source) else {
+        panic!()
+    };
+    assert_eq!(errors[0].rule, "EFFECT-21", "{errors:?}");
+    assert_eq!((errors[0].line, errors[0].column), (5, 5));
+}
+
+#[test]
+fn identical_requests_at_two_sites_have_distinct_locked_identities() {
+    let source = SOURCE.replace(
+        "return { waiting: answer.pending };",
+        r#"const other = embed({ sink: "encoder", text: s.query });
+    return { waiting: answer.pending || other.pending };"#,
+    );
+    let p = decode_plan(&accepted(&source).with_debug())
+        .unwrap()
+        .executable;
+    let sites = p
+        .rules
+        .values()
+        .map(|r| {
+            let Operator::ApplyWithArguments { site, .. } = p.queries[&r.query].nodes[0].operator
+            else {
+                panic!()
+            };
+            site
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(sites.len(), 2);
+    assert_eq!(p.effects.len(), 2);
+}
+
+#[test]
+fn malformed_request_options_produce_diagnostics() {
+    for request in [
+        r#"fetch({ method: "POST" })"#,
+        "fetch(...args)",
+        "generateText(...args)",
+        "llmDialog(...args)",
+    ] {
+        let source = format!(
+            r#"import {{ pattern, fetch, generateText, llmDialog }} from "@commonfabric/pattern-language";
+export const App = pattern<{{}}, {{ ok: boolean }}>(() => {{
+    const args = [{{}}];
+    const answer = {request};
+    return {{ ok: true }};
+}});"#
+        );
+        assert!(
+            matches!(compile(&source), CompileResponse::Rejected(errors) if !errors.is_empty()),
+            "{request}"
+        );
+    }
+}
+
+const TASKS: &str = r#"import { pattern, once, agent, handler, type PerUser, type PatternState } from "@commonfabric/pattern-language";
+interface Task { text:string; ready:boolean; version:number }
+interface State { tasks:Task[]; stamp:PerUser<string> }
+const stamp=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=stamp(s);
+ return {send, tasks:s.tasks.map(task=>{
+ const saved=once(send,task.ready?{text:task.text}:undefined,task.version);
+ const run=agent<{answer:string}>({prompt:[task.text,"Please summarize"],inputs:{task:task,tasks:s.tasks},key:task.version,progress:true});
+ return {saved:saved.pending, pending:run.pending,answer:run.result?.answer};
+ })};
+});"#;
+
+#[test]
+fn rejects_an_empty_agent_prompt_array() {
+    for empty in ["[]", "[] as string[]"] {
+        let source = TASKS.replace(r#"[task.text,"Please summarize"]"#, empty);
+        assert!(
+            matches!(compile(&source), CompileResponse::Rejected(_)),
+            "{empty}"
+        );
+    }
+}
+
+#[test]
+fn t_lang_30() {
+    let compiled = accepted(TASKS);
+    let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+    assert_eq!(plan.rules.len(), 2);
+    assert!(plan.rules.values().all(|r| matches!(
+        r.principal,
+        RulePrincipal::Writer {
+            scope: Scope::PerSpace,
+            ..
+        }
+    )));
+    assert_eq!(plan.effects.len(), 1);
+    assert!(!plan.effects.values().next().unwrap().repeatable);
+    for bad in [
+        "once(send,{text:task.text},s.tasks)",
+        "once(task.text,{text:task.text})",
+        "once(send,{text:s.stamp})",
+    ] {
+        let source = TASKS.replace(
+            "once(send,task.ready?{text:task.text}:undefined,task.version)",
+            bad,
+        );
+        assert!(
+            !matches!(
+                compile(&source),
+                CompileResponse::Analyzed {
+                    executable: Some(_),
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    // The verifier checks the link even if the plan did not come from
+    // this compiler. A writer rule cannot be redirected to another sink.
+    let mut redirected = plan.clone();
+    redirected.effects.values_mut().next().unwrap().sink = "other".into();
+    assert!(commonfabric_core_verify::verify_plan(&redirected).is_err());
+    let mut missing = plan.clone();
+    let rule = *missing.rules.keys().next().unwrap();
+    missing.relations.remove(&RelationId(rule.0));
+    assert!(commonfabric_core_verify::verify_plan(&missing).is_err());
+    let mut unbudgeted = plan.clone();
+    unbudgeted.rules.get_mut(&rule).unwrap().budget.effects = 0;
+    assert!(commonfabric_core_verify::verify_plan(&unbudgeted).is_err());
+    let bounded = accepted(&TASKS.replace("progress:true", "progress:true,ceiling:[]"));
+    let bounded = decode_executable(&bounded.plan_bytes).unwrap();
+    assert!(bounded.rules.values().any(|r| matches!(
+        r.principal,
+        RulePrincipal::Writer {
+            ceiling: Some(_),
+            ..
+        }
+    )));
+    let scoped = TASKS.replace(
+        "once(send,task.ready?{text:task.text}:undefined,task.version)",
+        "once<PerUser<boolean>>(send,{text:s.stamp})",
+    );
+    accepted(&scoped.replace("agent<{answer:string}>", "agent<PerUser<{answer:string}>>"));
+}
+
+fn tasks_plan() -> ExecutablePlan {
+    decode_executable(&accepted(TASKS).plan_bytes).unwrap()
+}
+
+#[test]
+fn issue_checks_field_overrides_and_nested_bindings() {
+    let mut p = tasks_plan();
+    let q = p.rules.values().next().unwrap().query;
+    let funcs = p.queries[&q].dependencies(&p).1;
+    let field = funcs
+        .iter()
+        .flat_map(|f| &p.functions[f.0 as usize].effects.reads.fields)
+        .next()
+        .unwrap()
+        .clone();
+    for scope in [Scope::PerSession, Scope::PerUser] {
+        p.interface.field_scopes.insert(field.clone(), scope);
+        assert!(!p.issue_scope_allows(&p.queries[&q], Scope::PerSpace));
+        assert!(commonfabric_core_verify::verify_plan(&p).is_err());
+    }
+    p.interface.field_scopes.clear();
+    let input = *p.inputs.keys().next().unwrap();
+    let nested = QueryId(999);
+    let mut child = p.queries[&q].clone();
+    child.inputs.insert(ViewInput::Binding { input });
+    p.queries.insert(nested, child);
+    p.functions[funcs.first().unwrap().0 as usize]
+        .effects
+        .reads
+        .queries
+        .insert(nested);
+    p.inputs.get_mut(&input).unwrap().scope = None;
+    assert!(!p.issue_scope_allows(&p.queries[&q], Scope::PerSpace));
+}
+
+#[test]
+fn issue_requires_exported_target() {
+    let mut p = tasks_plan();
+    let receiver = HandlerId(999);
+    let rule = p
+        .rules
+        .values_mut()
+        .find(|r| matches!(r.principal, RulePrincipal::Writer { agent: false, .. }))
+        .unwrap();
+    let mut hidden = p.handlers[&rule.handler].clone();
+    hidden.exported_verb = None;
+    p.handlers.insert(receiver, hidden);
+    rule.handler = receiver;
+    assert!(commonfabric_core_verify::verify_plan(&p).is_err());
+}
+
+#[test]
+fn marker_rows_are_engine_owned() {
+    for op in 0..3 {
+        let mut p = tasks_plan();
+        let (&id, rule) = p
+            .rules
+            .iter()
+            .find(|(_, r)| matches!(r.principal, RulePrincipal::Writer { agent: false, .. }))
+            .unwrap();
+        let handler = p.handlers.get_mut(&rule.handler).unwrap();
+        let marker = RelationId(id.0);
+        {
+            let effects = &mut handler.effects;
+            match op {
+                0 => {
+                    effects.creates.insert(marker);
+                }
+                1 => {
+                    effects.removes.insert(marker);
+                }
+                _ => {
+                    effects.writes.insert(FieldUse {
+                        relation: marker,
+                        field: FieldId(0),
+                    });
+                }
+            }
+        }
+        assert!(commonfabric_core_verify::verify_plan(&p).is_err(), "{op}");
+    }
+}
+
+#[test]
+fn issue_rejects_local_fields_and_handler_calls() {
+    for ty in ["PerSession", "PerUser", "Presence"] {
+        let source = TASKS
+            .replace(
+                "type PatternState",
+                "type PerSession, type Presence, type PatternState",
+            )
+            .replace("text:string; ready", &format!("text:{ty}<string>; ready"));
+        assert!(
+            matches!(compile(&source), CompileResponse::Rejected(_)),
+            "{ty}"
+        );
+    }
+    let source = TASKS.replace("s.stamp=text;", "once(stamp(s),{text});");
+    assert!(matches!(compile(&source), CompileResponse::Rejected(_)));
+}
+
+#[test]
+fn issue_in_ui_has_an_independent_trigger() {
+    let src = r#"import {pattern, handler, once, UI, type PatternState, type PerSession, type Default} from "@commonfabric/pattern-language";
+interface State { title:Default<string,"a">; draft:PerSession<Default<string,"">> }
+const save=handler<{text:string},State>(({text},s)=>{s.title=text;});
+export const Work=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ const saved=once(send,{text:s.title});
+ return {send,[UI]:<div>{s.draft}{saved.pending}</div>};
+});"#;
+    let p = decode_executable(&accepted(src).plan_bytes).unwrap();
+    let query = p.rules.values().next().unwrap().query;
+    assert!(p.views.values().all(|v| v.query != query));
+}
+
+#[test]
+fn generation_cannot_depend_on_session_state() {
+    for request in [
+        "generateText({prompt:s.draft})",
+        "generateText({prompt:alias})",
+        r#"s.draft === "" ? generateText({prompt:"write"}) : generateText({prompt:"skip"})"#,
+        r#"generateObject<{name:string}>({prompt:"write",context:{draft:s.draft}})"#,
+    ] {
+        let source = format!(
+            r#"import {{pattern,generateText,generateObject,type PatternState,type PerSession,type Default}} from "@commonfabric/pattern-language";
+export const Draft=pattern((s:PatternState<{{draft:PerSession<Default<string,"hello">>}}>)=>{{
+    const {{alias}}={{alias:s.draft}};
+    const reply={request};
+    return {{pending:reply.pending}};
+}});"#
+        );
+        let result = compile(&source);
+        assert!(
+            matches!(&result,CompileResponse::Rejected(errors) if errors.iter().any(|e|e.message.contains("PerSession") && e.message.contains("PerUser") && e.message.contains("PerSpace"))),
+            "{request}"
+        );
+    }
+}
+
+fn mixed_request(body: &str) -> String {
+    format!(
+        r#"import {{pattern,generateText,type PatternState,type PerUser,type PerSession,type Default}} from "@commonfabric/pattern-language";
+type State={{title:PerUser<Default<string,"title">>,draft:PerSession<Default<string,"draft">>}};
+export const Note=pattern((s:PatternState<State>)=>{{
+    {body}
+    return {{pending:reply.pending}};
+}});"#
+    )
+}
+
+#[test]
+fn generation_rejects_helpers_capturing_session_state() {
+    for body in [
+        "const draft=s.draft; function prompt() {return draft;} const reply=generateText({prompt:prompt()});",
+        "const {title,draft}=s; const reply=generateText({prompt:draft});",
+    ] {
+        for result in [
+            check_types(&request(&mixed_request(body))),
+            compile(&mixed_request(body)),
+        ] {
+            let CompileResponse::Rejected(errors) = result else {
+                panic!("accepted {body}")
+            };
+            assert!(errors.iter().any(|e| e.rule == "CLIENT-56"), "{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn generation_retains_only_the_used_input_scope() {
+    for body in [
+        "const {title,draft}=s; const reply=generateText({prompt:title});",
+        "function prompt() {const unused=s.draft; return s.title;} const reply=generateText({prompt:prompt()});",
+        "function prompt() {const {title,draft}=s; return title;} const reply=generateText({prompt:prompt()});",
+        "const title=s.title; function prompt() {return title;} const reply=generateText({prompt:prompt()});",
+    ] {
+        let mut plan = decode_executable(&accepted(&mixed_request(body)).plan_bytes).unwrap();
+        let query = &plan.queries[&plan.rules.values().next().unwrap().query];
+        let [
+            Parameter {
+                source: ParameterSource::Input { input },
+                ..
+            },
+        ] = query.parameters.as_slice()
+        else {
+            panic!("{:?}", query.parameters)
+        };
+        assert_eq!(plan.inputs[input].scope, Some(Scope::PerUser));
+        assert!(
+            plan.inputs
+                .values()
+                .any(|i| i.scope == Some(Scope::PerSession))
+        );
+        commonfabric_core_verify::verify_plan(&plan).unwrap();
+        plan.inputs.get_mut(input).unwrap().scope = Some(Scope::PerSession);
+        assert!(commonfabric_core_verify::verify_plan(&plan).is_err());
+    }
+}
+
+#[test]
+fn request_projection_rejects_retained_session_inputs() {
+    let source =
+        mixed_request("const reply=fetchText({url:s.draft});").replace("generateText", "fetchText");
+    let CompileResponse::Rejected(errors) = compile(&source) else {
+        panic!("accepted session URL")
+    };
+    assert!(errors.iter().any(|e| e.rule == "CLIENT-56"), "{errors:?}");
+}

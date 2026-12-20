@@ -1,0 +1,280 @@
+{
+  "title": "The snapshot, the run's identifier, and the prompt are stored before the first model request, and are the same after the process was killed during it",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-7"
+    ],
+    "does": "Today's harness stores its session in files of another form."
+  },
+  "checks": {
+    "clauses": [
+      "AH-INV-1",
+      "AH-INV-2"
+    ],
+    "requirements": [
+      "AGENT-7"
+    ],
+    "tests": [
+      "T-AGENT-3"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "model": {
+        "controls": {
+          "reasoning_effort": "low"
+        }
+      },
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "helper"
+      ],
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "list_flavors"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "helper": {
+        "base": "base",
+        "merge": {
+          "loop_tools": []
+        }
+      }
+    },
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": []
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        },
+        "hold": true
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Say hello.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "await_request": {
+        "count": 1
+      }
+    },
+    {
+      "restart": {
+        "step": 1
+      }
+    },
+    {
+      "await_request": {
+        "count": 2
+      }
+    },
+    {
+      "release": {
+        "step": 1
+      }
+    },
+    {
+      "await_run_end": {}
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "count": [
+          {
+            "of": {
+              "kind": "session-opened"
+            },
+            "is": 1
+          },
+          {
+            "of": {
+              "kind": "turn-started"
+            },
+            "is": 1
+          }
+        ]
+      }
+    },
+    {
+      "export": {
+        "records": [
+          {
+            "file": "snapshot.json",
+            "where": [
+              {
+                "pointer": "/model/model",
+                "equals": "gpt-kit"
+              },
+              {
+                "pointer": "/model/gateway",
+                "equals": "kit"
+              },
+              {
+                "pointer": "/model/adapter",
+                "equals": "openai-compatible"
+              },
+              {
+                "pointer": "/model/format",
+                "equals": "responses"
+              },
+              {
+                "pointer": "/model/controls/reasoning_effort",
+                "equals": "low"
+              },
+              {
+                "pointer": "/credential/owner",
+                "equals": "kit"
+              },
+              {
+                "pointer": "/credential/source"
+              },
+              {
+                "pointer": "/workspace"
+              },
+              {
+                "pointer": "/profile/working_directory",
+                "equals": "/workspace"
+              },
+              {
+                "pointer": "/tools",
+                "equals": [
+                  "list_flavors",
+                  "finish",
+                  "delegate"
+                ]
+              },
+              {
+                "pointer": "/profile/child_profiles",
+                "equals": [
+                  "helper"
+                ]
+              },
+              {
+                "pointer": "/child_profiles/helper/limits"
+              },
+              {
+                "pointer": "/profile/limits/model_requests",
+                "equals": 32
+              },
+              {
+                "pointer": "/profile/enforcement",
+                "equals": "enforce-strict"
+              },
+              {
+                "pointer": "/profile/ceiling"
+              },
+              {
+                "pointer": "/profile/mounts/0/target",
+                "equals": "/workspace"
+              },
+              {
+                "pointer": "/profile/providers/0/trust",
+                "equals": "mediator"
+              },
+              {
+                "pointer": "/profile/providers/0/source/tool_endpoint/secret/digest"
+              },
+              {
+                "pointer": "/providers/0/tools/0/name",
+                "equals": "list_flavors"
+              }
+            ]
+          },
+          {
+            "file": "events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "turn-started"
+              },
+              {
+                "pointer": "/body/parts/0/role",
+                "equals": "direct-command"
+              },
+              {
+                "pointer": "/body/parts/0/text",
+                "equals": "Say hello."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Hello."
+        }
+      }
+    }
+  ]
+}

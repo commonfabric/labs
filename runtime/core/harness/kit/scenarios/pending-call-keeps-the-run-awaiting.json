@@ -1,0 +1,245 @@
+{
+  "title": "A call an endpoint returns as pending keeps its run awaiting, and the run goes on with the outcome the endpoint returns later",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "TOOL-39",
+      "TOOL-40"
+    ],
+    "does": "Has no external tools protocol: every tool is built into the harness."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "TOOL-12",
+      "TOOL-45",
+      "TOOL-40"
+    ],
+    "tests": [
+      "T-TOOL-9"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "caller": {
+                "shop": "north"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "list_flavors",
+            "confirm_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "kit-endpoint-secret",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "confirm_order",
+            "title": "confirm_order",
+            "description": "The kit's tool confirm_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "confirm_order",
+            "outcome": {
+              "disposition": {
+                "state": "pending",
+                "on": "person"
+              }
+            },
+            "then": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "confirmed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "confirm_order",
+                "input": {
+                  "order": "two loaves"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The order is confirmed."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Order two loaves.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "resolve": {
+        "endpoint": "bakery",
+        "call": 1
+      }
+    },
+    {
+      "await_run_end": {}
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "status-changed",
+            "where": [
+              {
+                "pointer": "/body/status/status",
+                "equals": "awaiting"
+              },
+              {
+                "pointer": "/body/status/awaited/0/on",
+                "equals": "person"
+              }
+            ]
+          },
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "confirm_order"
+            }
+          },
+          {
+            "output": {
+              "tool": "confirm_order",
+              "contains": [
+                "confirmed"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "confirm_order": 1
+        },
+        "all_authorized": true,
+        "calls": [
+          [
+            {
+              "pointer": "/tool",
+              "equals": "confirm_order"
+            },
+            {
+              "pointer": "/caller/shop",
+              "equals": "north"
+            },
+            {
+              "pointer": "/input/order",
+              "equals": "two loaves"
+            }
+          ]
+        ]
+      }
+    }
+  ]
+}

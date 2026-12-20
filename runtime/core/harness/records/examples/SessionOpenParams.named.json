@@ -1,0 +1,22 @@
+{
+  "prompt_confidentiality": [],
+  "profile": {
+    "name": "assistant"
+  },
+  "idempotency_key": "open-4412",
+  "credential_owner": "bakery-operations",
+  "attribution": {
+    "invoker": "service",
+    "session": "web-4412",
+    "principal": "host-3",
+    "command": "serve",
+    "ci": "actions:build:1182",
+    "dispatch": "interactive",
+    "agent": "none",
+    "service": "bakery-web"
+  },
+  "caller": {
+    "ticket": 4412,
+    "shop": "north"
+  }
+}

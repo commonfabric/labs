@@ -1,0 +1,132 @@
+import { expect } from "@std/expect";
+
+import { sha256 } from "@commonfabric/content-hash";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { SigningKey } from "../identity/mod.ts";
+import type { Bytes } from "../protocol/mod.ts";
+import { assetPath, buildManifest, loadBuild } from "./manifest.ts";
+import { newestBuild } from "./reload.ts";
+
+const origin = new URL("https://server.invalid/");
+const encoder = new TextEncoder();
+
+function build() {
+  const files = {
+    "map.js": encoder.encode("export const lazy = true"),
+    "worker.js": encoder.encode("postMessage(1)"),
+    "main.js": encoder.encode("export {}"),
+    "index.html": encoder.encode("<main>✓</main>"),
+    "commonfabric_core_wasm.wasm": Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0),
+  };
+  const manifest = buildManifest(files);
+  const bytes = encoder.encode(JSON.stringify(manifest));
+  const path = assetPath("build-manifest.json", sha256(bytes).toHex());
+  const data = new Map<string, Bytes>([[path, bytes], [
+    "/build-manifest.json",
+    bytes,
+  ]]);
+  for (const file of manifest.files) data.set(file.path, files[file.name]);
+  const request: typeof fetch = (input) => {
+    const url = new URL(
+      input instanceof Request ? input.url : input.toString(),
+    );
+    expect(url.origin).toBe(origin.origin);
+    const body = data.get(url.pathname);
+    return Promise.resolve(new Response(body, { status: body ? 200 : 404 }));
+  };
+  return { manifest, files, data, path, request };
+}
+
+describe("manifest", () => {
+  it("serves the complete verified build on a second origin after deployment removal", async () => {
+    const { manifest, files, data, path, request } = build();
+    expect(manifest.files.map((f) => f.name)).toEqual(
+      Object.keys(files).sort(),
+    );
+    expect(manifest.formats).toEqual([1]);
+    expect(manifest.profiles).toEqual([
+      "daf07afa2a354e67bfcdc648703a7c000d24e0a5acef4da99a783cc0ab9e49ef",
+    ]);
+    const host = await loadBuild(new URL(path, origin), request);
+    data.clear();
+    const get = (path: string) =>
+      host.serve(new Request("https://embed.invalid" + path));
+    expect(await get(path).json()).toEqual(manifest);
+    expect(await get("/build-manifest.json").json()).toEqual(manifest);
+    expect(get("/").headers.get("cache-control")).toBe("no-store");
+    expect(new Uint8Array(await get("/").arrayBuffer())).toEqual(
+      files["index.html"],
+    );
+    for (const file of manifest.files) {
+      const res = get(file.path);
+      expect(res.headers.get("content-type")).toBe(file.contentType);
+      expect(res.headers.get("cache-control")).toContain("immutable");
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      expect(bytes.length).toBe(file.length);
+      expect(sha256(bytes).toHex()).toBe(file.sha256);
+      expect(bytes).toEqual(files[file.name]);
+    }
+    expect(get("/server.json").status).toBe(404);
+  });
+
+  it("rejects a missing, truncated or substituted resource before publishing", async () => {
+    for (const kind of ["missing", "truncated", "substituted"]) {
+      const { manifest, path, data, request } = build();
+      const file = manifest.files.at(-1)!;
+      if (kind === "missing") {
+        data.delete(file.path);
+      } else {
+        data.set(
+          file.path,
+          new Uint8Array(file.length - Number(kind === "truncated")),
+        );
+      }
+      await expect(loadBuild(new URL(path, origin), request)).rejects.toThrow();
+    }
+  });
+
+  it("rejects incorrect lengths, duplicate names, foreign paths and a changed manifest", async () => {
+    for (const kind of ["length", "duplicate", "path", "digest"]) {
+      const { manifest, path, data, request } = build();
+      const file = manifest.files[0];
+      if (kind === "length") file.length++;
+      if (kind === "duplicate") manifest.files[1] = file;
+      if (kind === "path") file.path = "//foreign.invalid/file";
+      if (kind === "digest") manifest.identifier = "changed";
+      const target = kind === "digest" ? path : "/build-manifest.json";
+      data.set(target, encoder.encode(JSON.stringify(manifest)));
+      await expect(loadBuild(new URL(target, origin), request)).rejects
+        .toThrow();
+    }
+  });
+
+  it("takes the first signed manifest and verifies the pinned deployment", async () => {
+    const { path, request, data } = build();
+    const key = new SigningKey();
+    const description = {
+      builds: [{ manifest: path }, { manifest: "/missing" }],
+      identity: key.did,
+    };
+    const signature = key.sign(encoder.encode(
+      "cf-row/description\0" + origin.host + "\0" + JSON.stringify(description),
+    )).toHex();
+    const publish = () =>
+      data.set(
+        "/.well-known/cf-server",
+        encoder.encode(JSON.stringify({ ...description, signature })),
+      );
+    publish();
+    // Startup must succeed without requesting any lazy module.
+    data.delete(assetPath("map.js", sha256(build().files["map.js"]).toHex()));
+    const host = await newestBuild(origin, key.did, request, "startup");
+    expect(host.manifest).toEqual(build().manifest);
+    await expect(newestBuild(origin, new SigningKey().did, request)).rejects
+      .toThrow("signature");
+    description.builds.reverse();
+    publish();
+    await expect(newestBuild(origin, key.did, request)).rejects.toThrow(
+      "signature",
+    );
+  });
+});

@@ -1,0 +1,292 @@
+//! Command-specific arguments for the reserved space interface.
+
+use commonfabric_core_client::{
+    Address, Client, Confirmation, Entity, Result, at, fixed, now, random, usage,
+};
+use commonfabric_core_identity::{
+    Delegation as Link, Kind, Revocation, Scope, Target, parse_mldsa65_did,
+};
+use serde_json::{Value, json};
+
+use crate::{
+    address,
+    args::{Cli, Command, Delegation as Action},
+    event_id, keys,
+};
+
+fn export(space: &str, name: &str) -> Result<Address> {
+    let base = address(space)?;
+    if base.entity().is_some() || base.space().is_none() {
+        return Err(usage("Expected space address").into());
+    }
+    at(&base, Entity::SpaceInstance, vec![name.into()])
+}
+
+fn digest(did: &str) -> Result<String> {
+    Ok(hex::encode(
+        parse_mldsa65_did(did).map_err(|_| usage("Invalid DID"))?,
+    ))
+}
+
+fn subject(did: &str) -> Result<String> {
+    if did == "everyone" {
+        Ok(String::new())
+    } else {
+        digest(did)
+    }
+}
+
+fn row(space: &str, entity: &str) -> Result<String> {
+    if let Ok(bytes) = fixed::<32>(entity) {
+        return Ok(hex::encode(bytes));
+    }
+    let a = address(entity)?;
+    let base = address(space)?;
+    if let Some(Entity::Row(id)) = a.entity()
+        && a.authority() == base.authority()
+        && a.space() == base.space()
+        && a.tokens().is_empty()
+    {
+        return Ok(hex::encode(id));
+    }
+    Err(usage("Expected canonical entity address in this space or hex ID").into())
+}
+
+pub(crate) async fn delegate(
+    client: &mut Client,
+    cli: &Cli,
+    action: &Action,
+    review: Confirmation<'_>,
+    key: Option<&std::path::Path>,
+) -> Result<Value> {
+    let home = match action {
+        Action::Issue { home, .. } | Action::List { home } | Action::Revoke { home, .. } => home,
+    };
+    if address(home)?.space() != Some(client.principal().as_str()) {
+        return Err(usage("Expected the principal's home space").into());
+    }
+    if matches!(action, Action::List { .. }) {
+        return client
+            .read(&export(home, "delegations")?, Default::default())
+            .await;
+    }
+    let root = keys::signer(key)?;
+    if root.did() != client.principal() {
+        return Err(usage("Expected issuer's root key").into());
+    }
+    let (name, arguments) = match action {
+        Action::Issue {
+            delegate,
+            acts_for,
+            expires,
+            no_expiry,
+            grant_scope,
+            out,
+            ..
+        } => {
+            let scope = grant_scope
+                .as_ref()
+                .map(keys::scope)
+                .transpose()?
+                .unwrap_or(Scope::ALL);
+            let kind = if *acts_for {
+                Kind::ActsFor
+            } else {
+                Kind::Represents
+            };
+            let delegate = delegate.parse()?;
+            if *no_expiry && &delegate == root.did() {
+                return Err(usage("Profile control requires a distinct person's DID").into());
+            }
+            // The home writer checks uses at the server's one-second event time.
+            let issued = now();
+            if expires.is_none() && (!no_expiry || kind != Kind::Represents || scope != Scope::ALL)
+            {
+                return Err(usage("Only a full profile control statement may omit expiry").into());
+            }
+            if expires.is_some_and(|end| end <= issued) {
+                return Err(usage("Expected a future expiry").into());
+            }
+            let link = Link::issue(
+                &root,
+                delegate,
+                kind,
+                scope,
+                issued.saturating_sub(60_000) / 1000 * 1000,
+                *expires,
+            )?;
+            let bytes = link.encode()?;
+            keys::private(out, &bytes)?;
+            eprintln!(
+                "Signed delegation {} saved locally. Recording it in the home space.",
+                hex::encode(link.id)
+            );
+            (
+                "record-delegation",
+                json!({"delegation":hex::encode(bytes)}),
+            )
+        }
+        Action::Revoke { id, .. } => {
+            let target = if let Ok(did) = id.parse() {
+                Target::Delegate(did)
+            } else {
+                Target::Id(fixed(id)?)
+            };
+            let proof = Revocation::sign(&root, root.did().clone(), target)?;
+            (
+                "revoke-delegation",
+                json!({"revocation":hex::encode(proof.encode()?)}),
+            )
+        }
+        Action::List { .. } => unreachable!(),
+    };
+    client
+        .call(&export(home, name)?, arguments, event_id(cli)?, review)
+        .await
+}
+
+pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Result<Value> {
+    use Command::*;
+    let (space, name, args) = match &cli.command {
+        Delegation(action) => {
+            return delegate(client, cli, action, review, cli.key.as_deref()).await;
+        }
+        Members { space } => (space, "members", Value::Null),
+        Lineages { space } => (space, "lineages", Value::Null),
+        Instances { space } => (space, "instances", Value::Null),
+        History { space } => (space, "history", Value::Null),
+        Branches { space } => (space, "branches", Value::Null),
+        Names { space } => (space, "names", Value::Null),
+        Instantiate {
+            space,
+            lineage,
+            bindings,
+            root,
+        } => {
+            let bindings = crate::source::instance_bindings(
+                client,
+                &address(space)?,
+                fixed(lineage)?,
+                bindings.clone(),
+                *root,
+            )
+            .await?;
+            (
+                space,
+                "instantiate",
+                json!({"lineage":lineage,"bindings":bindings,"root":root}),
+            )
+        }
+        SetRoot { space, instance } => {
+            return client
+                .set_root(
+                    &address(space)?,
+                    fixed(&row(space, instance)?)?,
+                    event_id(cli)?,
+                )
+                .await;
+        }
+        Bind {
+            space,
+            instance,
+            input,
+            value,
+        } => (
+            space,
+            "bind",
+            json!({"instance":row(space,instance)?,"input":input,"binding":value}),
+        ),
+        Remove { space, instance } => (space, "remove", json!({"instance":row(space,instance)?})),
+        Forget { space, lineage } => (space, "forget", json!({"lineage":lineage})),
+        Branch { space, position } => (
+            space,
+            "branch",
+            json!({"position":hex::encode(position.to_le_bytes())}),
+        ),
+        Recover { space, position } => (
+            space,
+            "recover",
+            json!({"position":hex::encode(position.to_le_bytes())}),
+        ),
+        Merge { space, id } => (
+            space,
+            "merge",
+            json!({"branch":hex::encode(id.to_le_bytes())}),
+        ),
+        Discard { space, id } => (
+            space,
+            "discard",
+            json!({"branch":hex::encode(id.to_le_bytes())}),
+        ),
+        Undo {
+            space,
+            event,
+            sender,
+        } => {
+            let mut args = json!({"event":event});
+            if let Some(did) = sender {
+                args["sender"] = json!(digest(did)?)
+            }
+            (space, "undo", args)
+        }
+        Delete { space } => (
+            space,
+            "delete",
+            json!({"space":digest(address(space)?.space().ok_or_else(||usage("Missing space"))?)?}),
+        ),
+        Grant {
+            space,
+            subject: s,
+            role,
+        } => (
+            space,
+            "grant",
+            json!({"subject":subject(s)?,"role":*role as u8}),
+        ),
+        Revoke { space, subject: s } => (space, "revoke", json!({"subject":subject(s)?})),
+        Leave { space } => (space, "leave", json!({})),
+        Name {
+            space,
+            name,
+            entity,
+        } => (
+            space,
+            "name",
+            json!({"name":name,"entity":row(space,entity)?}),
+        ),
+        Unname { space, name } => (space, "unname", json!({"name":name})),
+        Invite {
+            space,
+            role,
+            expires,
+            uses,
+            note,
+            space_name,
+            inviter_name,
+            addressee,
+            secret,
+        } => {
+            let mut args = json!({"id":hex::encode(random::<16>()?),"role":*role as u8,"expiresAtMs":expires,"uses":uses,"note":hex::encode(note)});
+            if let Some(name) = space_name {
+                args["spaceName"] = json!(hex::encode(name));
+            }
+            if let Some(name) = inviter_name {
+                args["inviterName"] = json!(hex::encode(name));
+            }
+            if let Some(did) = addressee {
+                args["addressee"] = json!(digest(did)?)
+            }
+            if let Some(secret) = secret {
+                args["secret"] = json!(secret)
+            }
+            (space, "invite", args)
+        }
+        Withdraw { space, id } => (space, "withdraw", json!({"id":id})),
+        _ => unreachable!(),
+    };
+    let address = export(space, name)?;
+    if args.is_null() {
+        return client.read(&address, Default::default()).await;
+    }
+    client.call(&address, args, event_id(cli)?, review).await
+}

@@ -1,0 +1,180 @@
+# Compiled row core checks and floors
+
+Run the core checks from this directory. Cargo reads the Rust pin, components,
+and Wasm target from `rust-toolchain.toml`. The Wasm test runner uses Node.
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo clippy --locked --workspace --target wasm32-unknown-unknown --all-targets -- -D warnings
+cargo test --locked --workspace --target wasm32-unknown-unknown --lib
+python3 -B check-test-catalog.py
+python3 -B -m unittest test_results.py floors/test_check_test_catalog.py
+```
+
+The catalog checks definitions, references, and ownership for the compiled row
+specification. It reads test IDs from work packages and the execution plan's
+assignment table. For tests described only in prose,
+`floors/catalog-assignments.txt` lists the test ID and its work packages.
+
+## Native store recovery
+
+The native store counts both SQLite I/O and direct WAL validation reads on wake.
+Label classes, policies, and grants load at the first request for label
+metadata. A successful park requires all read connections to be closed.
+
+The WAL writer removes old frames before writing a restarted cycle header.
+Recovery rejects a complete frame whose salts disagree with the header and
+discards an incomplete tail. Opening a sparse legacy log reconstructs the
+complete partition head from its headers once and records the verified positions
+for later wakes.
+
+Offline derived builds use `Backfill::commit_chunk` to persist rows and their
+input cursor together. The caller keeps the derived relation offline until the
+build completes. `trim_batch_log` advances the history floor in steps and
+releases the prior-value and argument blob references owned by each removed
+batch. A row and an argument can hold independent references to the same value
+above 512 bytes. Replay restores the original argument bytes.
+
+## Bulk writes
+
+The ordinary handler budget is 1,000,000 fuel. The first storage walk of an
+admitted text or binary value can spend up to two additional units per payload
+byte. Reads, control flow and repeated stores draw on the base budget.
+
+The default sequencer queue allows 9 MiB including the envelope for an 8 MiB
+event. A commit can write 12,288 WAL frames including padding. The sequencer
+requests a passive checkpoint at 8,192 frames and drains the WAL at 12,288
+before the next write. Recovery accepts up to 24,576 frames. SQLite syncs the
+commit once and also syncs the header when starting a new WAL cycle.
+
+On a confirmed page overflow the sequencer discards the attempted writes and
+records a `CommitPages` refusal. It rebuilds the preceding events from their
+checked writes. If a one-shot transaction hook already ran and the prefix needs
+it, the caller must resubmit the batch. Other write failures require a reopen.
+
+Measure consecutive file-backed commits from this directory. The test reports
+rows and argument megabytes per second across 20 batches and compares the first
+and last two batches.
+
+```sh
+cargo test --locked --release -p commonfabric-core-store --test sequencer bulk::consecutive -- --ignored --nocapture
+```
+
+## CORE-17 browser startup budget
+
+The [first-screen budget](../client/src/boot/budget.ts) targets 470,000 gzip
+bytes for Wasm and client JavaScript together. Wasm has a 250,000-byte target
+and JavaScript, including the worker, has a 220,000-byte target. At 20 Mbit/s,
+470,000 bytes take 188 ms to transfer. With one 50 ms round trip, that leaves 12
+ms of the 250 ms median cold-open target for other bytes and work that cannot
+overlap the transfer.
+
+CI checks the production browser module's ABI and reports raw and compressed
+sizes for both Cargo's output and the final build. This standalone check
+enforces [a separate Wasm build ceiling](wasm-size-ceiling.txt) on the final
+build. Use Binaryen 132 on `PATH` to reproduce the optimization step.
+
+```sh
+bash wasm/build-browser.sh target/row-browser.wasm
+./check-wasm-size.sh --browser-abi target/browser/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+./check-wasm-size.sh --enforce --browser-abi target/row-browser.wasm
+```
+
+## Measuring floors
+
+From `runtime/core`, the following commands emit JSON Lines. Use a Chromium
+binary and Node with the built-in WebSocket client (Node 22 or later). The F5
+browser benchmark uses the separate floors module. Use `browser.mjs --test` for
+a two-sample correctness check. A native selector can be an entire floor such as
+`F1` or one variant such as `F1-sqlite`. The minimum benchmark sample count
+is 300. Native correctness tests cover the same code with smaller search
+fixtures.
+
+```sh
+cargo build --locked -p commonfabric-core-floors --profile wasm-release --target wasm32-unknown-unknown --lib
+cargo run --locked --release -p commonfabric-core-floors -- > /tmp/native-floors.jsonl
+node floors/browser.mjs "$CHROMIUM" target/wasm32-unknown-unknown/wasm-release/commonfabric_core_floors.wasm > /tmp/browser-floors.jsonl
+python3 results.py --smoke --floor /tmp/native-floors.jsonl --floor /tmp/browser-floors.jsonl
+```
+
+The browser floors use an HTTP endpoint in another process, a socket proxy with
+25 ms of injected delay each way for F16, and three distinct Chromium processes
+for F15c. F16 verifies one completed socket exchange per sample, a minimum
+elapsed time of 50 ms, and a p95 of at most 100 ms to allow for scheduling
+overhead in the local proxy and clients. F15 and F17 end at forced layout. F17
+starts with one received response, so its floor can be composed with the network
+floor. F15c includes dispatch and returns at the last completed layout, with a
+separate sum of the three in-browser timings. F5 in Chromium amortizes clock
+resolution over distinct Wasm entries. The browser's built-in performance clock
+can quantize short samples.
+
+The native floors use deterministic synthetic inputs and independently check
+their outputs. SQLite probes count complete 4 KiB page reads and sync calls at
+the VFS. On macOS, durable floors request `fullfsync`. The file-open floor
+starts with no SQLite file open and leaves OS page-cache residency uncontrolled.
+F20 uses an exact Euclidean fixture, rechecks the candidate frontier with
+SEARCH-23, and observes live vector slots in SQLite's trace of sqlite-vec chunk
+reads. It uses 64-vector chunks for small classes and 1,024-vector chunks for
+larger classes. F18 uses a synthetic ASCII tokenizer and FTS5's page cache. Text
+sizes count readable rows and add an equal denied set. Vector sizes count all
+rows, half readable. The measurements exercise primitives on the local machine
+and leave reference-hardware qualification to the measurement lane.
+
+## Joining evidence
+
+`results.py` accepts repeated `--floor`, `--control`, and `--figures` inputs in
+JSON or JSON Lines. `--run-floor` and `--run-control` accept quoted command
+strings and read their stdout as JSON. The default report requires all floor
+variants and a control decision for every target. `--floors-only` validates
+supplied floor observations for local smoke runs and is an alias for `--smoke`.
+Publication requires a clean checkout and clean, revision-stamped observations.
+Pass `--expected-main-revision SHA` with the full commit hash of `main` pinned
+for the control measurements. The commit must be available locally, and every
+measured control must record that hash as its `mainRevision`.
+`--sqlite-vectors ordinary` selects the M4.10 ordinary-table alternative. The
+search row shows both disk backends at 10 and 1,000 classes and marks any floor
+over the search budget. Use `--check-targets` on reference-qualified engine
+evidence to fail the gate on misses or figures more than five times their
+floors. The script prints the record to stdout for the measurement lane to
+publish under `docs/history/development/performance/` with the history index
+entry after real controls are available.
+
+- A floor record uses its variant name as `floor`. A control or engine record
+  uses the exact spec row label as `target`.
+- Floor executables embed their Git revision and dirty flag at build time. Floor
+  and engine evidence carries `revision` with the full Git commit hash. All
+  measured evidence carries a boolean `dirty` flag, which must be `false` for
+  publication.
+- A measurement includes `samples` in milliseconds, `count`, `medianMs`,
+  `p95Ms`, `naiveCheck: true`, `endpoint`, `scope`, `hardware`, and `counts`.
+  Counts are integers or per-sample `{min, max}` ranges.
+- A control adds `mainRevision` and `rawEvidence`. Its independent counters are
+  `rowsRead`, `rowsWritten`, `pagesRead`, `syncs`, `roundTrips`, `coreEntries`,
+  and `wireBytes`, together with the counts specific to the operation. A control
+  binding that cannot observe a count supplies `{unavailable: "reason"}` for
+  that count. Server targets require a control unless M0.3 explicitly lists the
+  operation and its reason for having no counterpart. TGT-16 covers search and
+  mixed-kind targets. An explicit waiver for an exempt target supplies
+  `{target, noCounterpart: true, reason, source}`.
+- Targets using the F7 batch floor require `transactions` and `syncs` in both
+  control and engine evidence.
+- Engine figures use the same endpoint names as their controls and add the
+  applicable operation counts. Durable events report `logRowsWritten`,
+  `eventRowsWritten`, `indexEntriesWritten`, and `changeIndexEntriesWritten`.
+  Text search reports `indexEntriesRead`, along with `indexEntriesWritten` for
+  maintained text search after a write. Vector search reports `vectorsRead`.
+  Mixed-kind targets add `plansEvaluated`, `plansLoaded`, and `plansSent`. Text
+  edits using F26 also report `storeBytesWritten`. Reference-qualified inputs
+  carry `referenceQualified: true`.
+
+The live report covers all five target sections, including shared text.
+Publication requires evidence for F24 through F29 in addition to the variants
+the floor executables produce. Use `F24-10` and `F24-50` for plan delivery, and
+`F27-local` and `F27-remote` for editor changes. The Gate A record verifier
+checks the full mapping before reproducing its four-section ledger with the
+measured equations.
+
+The target-to-floor equations are in
+[M0.7](../../docs/history/plans/compiled-row-runtime/m0-controls-and-floors.md#m07-floors).

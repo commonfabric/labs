@@ -188,7 +188,9 @@ function firstSegment(path: string): string {
  */
 export function isRooted(path: string, skillDir: string, tree: Tree): boolean {
   const head = firstSegment(path);
-  return tree.isDir(head) || tree.isDir(`${skillDir}/${head}`);
+  // A citation to a retired connector still names a repository path.
+  return head === "connectors" || tree.isDir(head) ||
+    tree.isDir(`${skillDir}/${head}`);
 }
 
 /**
@@ -335,7 +337,7 @@ export async function readWorkspaceExports(
     try {
       raw = await read(path);
     } catch (e) {
-      if (e instanceof Deno.errors.NotFound) continue; // member has no deno.jsonc
+      if (e instanceof Deno.errors.NotFound) continue;
       throw e; // real I/O failure — surface it, don't hide config breakage
     }
     let pkg: { name?: string; exports?: unknown };

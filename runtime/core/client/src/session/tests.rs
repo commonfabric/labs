@@ -1,0 +1,1083 @@
+//! Signed loopback sessions share one socket and reuse the same request IDs.
+
+use super::*;
+use commonfabric_core_identity::{Kind, ReadsFor, Role};
+use commonfabric_core_protocol::interaction;
+use commonfabric_core_protocol::protocol::ClientMessage;
+use commonfabric_core_protocol::session::{Closing, Refused};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::protocol::Role as SocketRole;
+
+async fn pair() -> Result<(Socket, Socket)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let tcp = TcpStream::connect(listener.local_addr()?).await?;
+    let (peer, _) = listener.accept().await?;
+    Ok((
+        WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(tcp), SocketRole::Client, None)
+            .await,
+        WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(peer), SocketRole::Server, None)
+            .await,
+    ))
+}
+
+fn credentials(seed: u8) -> Credentials {
+    Credentials {
+        signer: SigningKey::from_seed(&[seed; 32]),
+        chain: vec![],
+        scope: None,
+        deployment: None,
+    }
+}
+
+fn destination(server: &SigningKey) -> Result<Destination> {
+    Ok(Destination {
+        config: Default::default(),
+        endpoint: "ws://localhost".into(),
+        authority: Authority::new("localhost", None)?,
+        deployment: server.did().clone(),
+        journal: Journal(Default::default()),
+    })
+}
+
+async fn send(peer: &mut Socket, session: u32, bytes: Vec<u8>) -> Result<()> {
+    let route = Routing {
+        session,
+        max_sessions: (bytes[5] == 15).then_some(3),
+        reads_for: None,
+    };
+    peer.send(Message::Binary(route.attach(bytes).unwrap().into()))
+        .await?;
+    Ok(())
+}
+
+async fn challenge(
+    peer: &mut Socket,
+    server: &SigningKey,
+    number: u8,
+    credentials: &Credentials,
+    grant: Option<&ReadDelegation>,
+) -> Result<(Open, interaction::Session)> {
+    let identity = server.did().to_string();
+    let nonce = [number; 16];
+    let challenge = Control::Challenge {
+        nonce,
+        identity: identity.clone(),
+        time: 0,
+        offers: vec!["base".into(), D52_COMPACT.into()],
+        requires: vec![],
+    };
+    send(peer, 0, challenge.encode().unwrap()).await?;
+    let bytes = binary(peer).await?;
+    let Some(Control::Open(open)) = Control::decode(&bytes) else {
+        panic!("Expected open")
+    };
+    assert_eq!(open.signing_key, credentials.signer.did().as_str());
+    verify_principal_signature(
+        &open.signing_key,
+        &open_bytes(&nonce, &identity, "localhost"),
+        &open.signature,
+    )?;
+    assert_eq!(
+        open.chain,
+        credentials
+            .chain
+            .iter()
+            .map(|link| link.encode().unwrap())
+            .collect::<Vec<_>>()
+    );
+    let route = Routing::decode(&bytes).unwrap();
+    assert_eq!(
+        route.reads_for,
+        grant.map(|g| g.encode().unwrap()).as_deref()
+    );
+    let binding = interaction::Session {
+        session_slot: 0,
+        session_anchor: commonfabric_core_identity::session_anchor(
+            server.did().as_str(),
+            &nonce,
+            &open.client_nonce,
+            credentials.signer.public_key(),
+        ),
+        welcome: Some(interaction::Limits {
+            micro_mac_key: [7; 32],
+            seal_age_ms: 500,
+            max_unsealed_frames: 2,
+            max_unsealed_bytes: 1024,
+            seal_deadline_ms: 1000,
+            render_validity_ms: 60000,
+        }),
+    };
+    Ok((open, binding))
+}
+
+async fn welcome(
+    peer: &mut Socket,
+    server: &SigningKey,
+    (open, mut binding): (Open, interaction::Session),
+    principal: &MlDsa65Did,
+    session: u32,
+    expires: u64,
+) -> Result<()> {
+    let message = welcome_message(server, &open, principal, session, expires)?;
+    binding.session_slot = session.try_into()?;
+    send(
+        peer,
+        session,
+        binding.attach(&message.encode().unwrap()).unwrap(),
+    )
+    .await
+}
+
+fn welcome_message(
+    server: &SigningKey,
+    open: &Open,
+    principal: &MlDsa65Did,
+    session: u32,
+    expires: u64,
+) -> Result<Control> {
+    Ok(Control::Welcome {
+        offers: vec![D52_COMPACT.into()],
+        principal: principal.to_string(),
+        expires,
+        renewal_nonce: [4 + session as u8; 16],
+        retry_window_ms: 60000,
+        limits: Limits {
+            message: 65536,
+            max_event_bytes: None,
+            max_value_bytes: None,
+            window: 100,
+            events_per_second: 1,
+        },
+        token: [3 + session as u8; 32],
+        server_signature: server
+            .try_sign(&welcome_bytes(&open.client_nonce, principal.as_str()))?
+            .to_vec(),
+    })
+}
+
+async fn renewal(peer: &mut Socket, session: u32, signer: &MlDsa65Did, nonce: u8) -> Result<()> {
+    let bytes = binary(peer).await?;
+    assert_eq!(Routing::decode(&bytes).unwrap().session, session);
+    let Some(Control::Renew { signature }) = Control::decode(&bytes) else {
+        panic!("Expected renewal")
+    };
+    verify_principal_signature(signer.as_str(), &renew_bytes(&[nonce; 16]), &signature)?;
+    Ok(())
+}
+
+async fn reject_incomplete_welcome(missing_binding: bool) -> Result<()> {
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let client = Client::authenticate(
+        socket,
+        "localhost".into(),
+        destination(&server)?,
+        person.clone(),
+        None,
+        None,
+    );
+    let respond = async {
+        let (open, binding) = challenge(&mut peer, &server, 1, &person, None).await?;
+        let mut message = welcome_message(&server, &open, person.signer.did(), 0, 60000)?;
+        let bytes = if missing_binding {
+            message.encode().unwrap()
+        } else {
+            let Control::Welcome { offers, .. } = &mut message else {
+                unreachable!()
+            };
+            offers.clear();
+            binding.attach(&message.encode().unwrap()).unwrap()
+        };
+        send(&mut peer, 0, bytes).await
+    };
+    let (result, sent) = tokio::join!(client, respond);
+    sent?;
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_welcome_requires_compact_offer() -> Result<()> {
+    reject_incomplete_welcome(false).await
+}
+
+#[tokio::test]
+async fn signed_welcome_requires_interaction_binding() -> Result<()> {
+    reject_incomplete_welcome(true).await
+}
+
+#[tokio::test]
+async fn idle_lease_signs_the_current_nonce_and_reports_closing() -> Result<()> {
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let client = Client::authenticate(
+        socket,
+        "localhost".into(),
+        destination(&server)?,
+        person.clone(),
+        None,
+        None,
+    );
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 2000).await?;
+        renewal(&mut peer, 0, person.signer.did(), 4).await?;
+        send(
+            &mut peer,
+            0,
+            Control::Renewed {
+                expires: 4000,
+                renewal_nonce: [5; 16],
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await?;
+        renewal(&mut peer, 0, person.signer.did(), 5).await?;
+        send(
+            &mut peer,
+            0,
+            Control::Closing {
+                reason: Closing::Restart,
+                retry_after_ms: Some(25),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await
+    };
+    let receive = async {
+        let client = client.await?;
+        assert_eq!(client.token(), &[3; 32]);
+        let status = client
+            .routes
+            .listen_for_close()
+            .recv()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .downcast::<Failure>()
+            .unwrap()
+            .0;
+        assert_eq!(status["status"], "closing");
+        assert_eq!(status["retry_after_ms"], 25);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_and_expiry()
+-> Result<()> {
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let mut profile = credentials(3);
+    profile.chain.push(Delegation::issue(
+        &person.signer,
+        profile.signer.did().clone(),
+        Kind::ActsFor,
+        Scope::ALL,
+        0,
+        Some(120000),
+    )?);
+    let profile = Arc::new(profile);
+    let grant = ReadDelegation::issue(
+        &person.signer,
+        profile.signer.did().clone(),
+        ReadsFor,
+        Scope {
+            role: Role::Reader,
+            ..Scope::ALL
+        },
+        0,
+        Some(120000),
+    )?;
+    let vectors: Json = serde_json::from_str(include_str!("../../../abi/vectors/messages.json"))?;
+    let message =
+        |index: usize| hex::decode(vectors["accepted"][index]["hex"].as_str().unwrap()).unwrap();
+    let subscribe = message(0);
+    let event = message(3);
+    let first = |id: u8| {
+        let ServerMessage::First(mut baseline) = ServerMessage::decode(&message(7)).unwrap() else {
+            panic!()
+        };
+        baseline.seq = 1;
+        baseline.rows = vec![id];
+        ServerMessage::First(baseline).encode().unwrap()
+    };
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
+        assert_eq!(binary(&mut peer).await?, Further.encode());
+        let open = challenge(&mut peer, &server, 2, &profile, Some(&grant)).await?;
+        welcome(&mut peer, &server, open, profile.signer.did(), 7, 4000).await?;
+        assert_eq!(binary(&mut peer).await?, Further.encode());
+        challenge(&mut peer, &server, 3, &person, None).await?;
+        send(
+            &mut peer,
+            0,
+            Control::Refused {
+                reason: Refused::Authentication,
+                features: vec![],
+                retry_after_ms: None,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await?;
+        assert_eq!(binary(&mut peer).await?, Further.encode());
+        let open = challenge(&mut peer, &server, 4, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 8, 60000).await?;
+        for request in [&subscribe, &event] {
+            for id in [0, 7] {
+                let bytes = binary(&mut peer).await?;
+                assert_eq!(Routing::decode(&bytes).unwrap().session, id);
+                assert_eq!(
+                    ClientMessage::decode(&bytes)?,
+                    ClientMessage::decode(request)?
+                );
+                if id == 0 {
+                    assert_eq!(&bytes, request);
+                }
+            }
+            if request == &subscribe {
+                for id in [7, 0] {
+                    send(&mut peer, id, first(id as u8)).await?;
+                }
+            }
+        }
+        send(
+            &mut peer,
+            0,
+            Control::Closing {
+                reason: Closing::Expired,
+                retry_after_ms: None,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await?;
+        renewal(&mut peer, 7, profile.signer.did(), 11).await?;
+        send(
+            &mut peer,
+            7,
+            Control::Renewed {
+                expires: 60000,
+                renewal_nonce: [12; 16],
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await?;
+        let ServerMessage::Frame(mut frame) = ServerMessage::decode(&message(8))? else {
+            panic!()
+        };
+        frame.seq = 2;
+        send(&mut peer, 7, ServerMessage::Frame(frame).encode()?).await
+    };
+    let clients = async {
+        let a = Client::authenticate(
+            socket,
+            "localhost".into(),
+            destination(&server)?,
+            person.clone(),
+            None,
+            None,
+        )
+        .await?;
+        let b = a
+            .open_further_session_with_grant(profile.clone(), Some(grant.clone()))
+            .await?;
+        assert_eq!((a.session(), b.session()), (0, 7));
+        assert_eq!(b.principal(), profile.signer.did());
+        assert_ne!(a.token(), b.token());
+        assert_ne!(a.journal.0, b.journal.0);
+        let Err(error) = a.open_further_session(person.clone()).await else {
+            panic!()
+        };
+        assert_eq!(
+            error.downcast::<Failure>().unwrap().0["reason"],
+            "authentication"
+        );
+        let c = b.open_further_session(person.clone()).await?;
+        assert_eq!(c.session(), 8);
+        assert_eq!(c.max_sessions, Some(3));
+        let Err(error) = a.open_further_session(person.clone()).await else {
+            panic!()
+        };
+        assert_eq!(error.to_string(), "Session limit reached");
+        let mut first_a = a
+            .start_request(Key::Request(11), subscribe.clone(), false)
+            .await?;
+        let mut first_b = b
+            .start_request(Key::Request(11), subscribe.clone(), false)
+            .await?;
+        let mut replies = Vec::new();
+        for (client, inbox) in [(&a, &mut first_a), (&b, &mut first_b)] {
+            let ServerMessage::First(m) = ServerMessage::decode(&inbox.receive().await?)? else {
+                panic!()
+            };
+            assert_eq!(m.rows, [client.session() as u8]);
+            replies.push(
+                client
+                    .start_request(Key::Request(m.sub_id), event.clone(), false)
+                    .await?,
+            );
+        }
+        assert_eq!(
+            replies[0]
+                .receive()
+                .await
+                .unwrap_err()
+                .downcast::<Failure>()
+                .unwrap()
+                .0["reason"],
+            "expired"
+        );
+        assert!(!a.is_connected());
+        assert!(
+            a.start_request(Key::Request(8), event.clone(), false)
+                .await
+                .is_err()
+        );
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&replies[1].receive().await?)?
+        else {
+            panic!()
+        };
+        assert_eq!(frame.seq, 2);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, clients) }).await??;
+    Ok(())
+}
+
+#[test]
+fn private_roots_accept_pem_bundles_and_reject_empty_or_invalid_inputs() {
+    let root = include_bytes!("test-root.crt.txt").as_slice();
+    let config = |pem| ClientConfig {
+        ca_roots: vec![pem],
+        ..Default::default()
+    };
+    assert!(config([root, root].concat()).tls().is_ok());
+    assert!(config(vec![]).tls().is_err());
+    assert!(
+        config(b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----".to_vec())
+            .tls()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<()> {
+    use commonfabric_core_protocol::protocol::{FirstMessage, UnsubscribeMessage};
+
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
+        for seq in 1..=2 {
+            let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(&mut peer).await?)?
+            else {
+                panic!()
+            };
+            send(
+                &mut peer,
+                0,
+                ServerMessage::First(FirstMessage {
+                    seq,
+                    sub_id: sub.sub_id,
+                    request_id: sub.request_id,
+                    positions: Default::default(),
+                    dictionaries: Default::default(),
+                    rows: vec![],
+                    support_rows: vec![],
+                    changes: None,
+                })
+                .encode()?,
+            )
+            .await?;
+            assert_eq!(
+                ClientMessage::decode(&binary(&mut peer).await?)?,
+                ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: sub.sub_id })
+            );
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let receive = async {
+        let client = Client::authenticate(
+            socket,
+            "localhost".into(),
+            destination(&server)?,
+            person.clone(),
+            None,
+            None,
+        )
+        .await?;
+        let base = client.home_address()?;
+        for explicit in [true, false] {
+            let mut sub = client
+                .open_read(&base, [7; 32], 1, Default::default(), false)
+                .await?;
+            assert!(!sub.next().await?.delta);
+            if explicit {
+                sub.unfollow().await?;
+            }
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_reply_cannot_complete_another_request() -> Result<()> {
+    use commonfabric_core_protocol::resolve::{Resolve, Resolved, ResolvedMessage};
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
+        let first = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        let second = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        assert_ne!(first.request_id, second.request_id);
+        let reply = |seq, request_id, result| {
+            ResolvedMessage {
+                seq,
+                request_id,
+                result,
+            }
+            .encode()
+            .unwrap()
+        };
+        send(
+            &mut peer,
+            0,
+            reply(1, second.request_id, Resolved::NotFound),
+        )
+        .await?;
+        let third = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        send(
+            &mut peer,
+            0,
+            reply(
+                2,
+                first.request_id,
+                Resolved::Unavailable { retry_after_ms: 25 },
+            ),
+        )
+        .await?;
+        send(&mut peer, 0, reply(3, third.request_id, Resolved::NotFound)).await
+    };
+    let receive = async {
+        let mut dest = destination(&server)?;
+        dest.config = Arc::new(ClientConfig {
+            request_timeout: Duration::from_millis(500),
+            ..Default::default()
+        });
+        let client =
+            Client::authenticate(socket, "localhost".into(), dest, person.clone(), None, None)
+                .await?;
+        let address = client.home_address()?;
+        let handle = client.handle();
+        let slow = handle.resolve(&address);
+        tokio::pin!(slow);
+        tokio::select! {
+            biased;
+            result = &mut slow => panic!("First finished before second: {result:?}"),
+            result = handle.resolve(&address) => assert!(result.unwrap_err().is_not_found()),
+        }
+        assert!(slow.await.unwrap_err().is_timeout());
+        assert!(handle.resolve(&address).await.unwrap_err().is_not_found());
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
+    Ok(())
+}
+
+/// Opens a loopback lease where rediscovery would return `ClientError::Usage`.
+async fn journal_session(journal: Journal) -> Result<(Client, Socket)> {
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let mut dest = destination(&server)?;
+    dest.endpoint.clear();
+    dest.journal = journal;
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await
+    };
+    let client = Client::authenticate(socket, "localhost".into(), dest, person.clone(), None, None);
+    let (client, ()) = tokio::try_join!(client, respond)?;
+    Ok((client, peer))
+}
+
+#[tokio::test]
+async fn timed_out_create_stays_pending_and_replays_on_the_original_handle() -> Result<()> {
+    use commonfabric_core_protocol::space::{Create, CreateResult, Created};
+
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    let handle = client.handle();
+    Arc::make_mut(&mut client.config).request_timeout = Duration::from_millis(20);
+    let id = [3; 32];
+    let error = client.create(true, None, id).await.unwrap_err();
+    assert!(
+        matches!(error.downcast_ref(), Some(ClientError::Timeout)),
+        "{error}"
+    );
+    assert!(handle.is_connected());
+    assert_eq!(journal.list(true)?.len(), 1);
+    let original = Create::decode(&binary(&mut peer).await?).unwrap();
+    let respond = async {
+        let replay = Create::decode(&binary(&mut peer).await?).unwrap();
+        assert_ne!(original.request_id, replay.request_id);
+        assert_eq!(original.genesis, replay.genesis);
+        let reply = Created {
+            seq: 1,
+            request_id: replay.request_id,
+            result: CreateResult::Created {
+                space_id: replay.genesis.space_id,
+                generation: 1,
+                space_instance: [4; 32],
+            },
+        };
+        send(&mut peer, 0, reply.encode().unwrap()).await
+    };
+    let (reply, ()) = tokio::try_join!(async { Ok(handle.replay(id).await?) }, respond)?;
+    assert_eq!(reply["status"], "committed");
+    assert!(journal.list(true)?.is_empty());
+    Ok(())
+}
+
+fn items_query() -> commonfabric_core_protocol::describe::Export {
+    use commonfabric_core_ir::plan::WorkCounts;
+    use commonfabric_core_protocol::describe::{Export, ExportKind, Field, Type};
+    Export {
+        id: 17,
+        name: "items".into(),
+        kind: ExportKind::Query,
+        description: None,
+        parameters: vec![],
+        rows: Some(Type::Record(vec![Field {
+            id: 1,
+            name: "title".into(),
+            optional: true,
+            label: String::new(),
+            ty: Type::Scalar("text".into()),
+        }])),
+        event: None,
+        result: None,
+        effects: vec![],
+        requirements: vec![],
+        work: WorkCounts {
+            rows_returned: true,
+            changes_since_read: false,
+            relations_scanned: Default::default(),
+            reference_hops: 0,
+            other_spaces: 0,
+            first_result_round_trips: 1,
+        },
+        needs_person: false,
+        callable: None,
+    }
+}
+
+#[tokio::test]
+async fn json_numbers_reproduce_the_typed_event_and_query_bytes() -> Result<()> {
+    use commonfabric_core_ir::plan::{Number, PlanHash};
+    use commonfabric_core_protocol::{
+        argument::{Argument, encode_arguments, encode_parameters},
+        describe::{ExportKind, Field, Type},
+        outcome::Value,
+    };
+    let dir = tempfile::tempdir()?;
+    let (mut client, _peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let address = client.home_address()?;
+    let mut query = items_query();
+    query.parameters = vec![Field {
+        id: 1,
+        name: "n".into(),
+        optional: false,
+        label: String::new(),
+        ty: Type::Scalar("number".into()),
+    }];
+    let mut verb = items_query();
+    verb.kind = ExportKind::Verb;
+    verb.event = Some(Type::Record(query.parameters.clone()));
+    for n in [0.0, -0.0, -7.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let output = crate::values::output(&Value::number(n), &address)?;
+        let args = serde_json::json!({"n": output});
+        let number = || Argument::Number(Number::new(n));
+        let (event, _) = crate::values::event(
+            &mut client,
+            &address,
+            [1; 32],
+            PlanHash([2; 32]),
+            &verb,
+            [3; 32],
+            &args,
+        )
+        .await?;
+        assert_eq!(
+            event.arguments,
+            encode_arguments(&[(1, number())].into()).unwrap()
+        );
+        assert_eq!(
+            client.parameters(&address, &query, &args).await?,
+            encode_parameters(&[number()]).unwrap()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_integers_bytes_and_rows_survive_native_json_and_typed_conversion() -> Result<()> {
+    use crate::TypedValue;
+    use commonfabric_core_ir::plan::{Bytes, PlanHash};
+    use commonfabric_core_protocol::{
+        argument::{Argument, encode_arguments},
+        describe::{ExportKind, Field, Type},
+        outcome::{Disposition, Outcome, Positions, Response, Shown, Value},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (mut client, _peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let address = client.home_address()?;
+    let row = std::array::from_fn(|i| i as u8);
+    let target = crate::at(&address, crate::Entity::Row(row), vec![])?.to_string();
+    let field = |id, name: &str, ty| Field {
+        id,
+        name: name.into(),
+        optional: false,
+        label: String::new(),
+        ty,
+    };
+    let mut verb = items_query();
+    verb.kind = ExportKind::Verb;
+    verb.event = Some(Type::Record(vec![
+        field(1, "count", Type::Scalar("int".into())),
+        field(2, "data", Type::Scalar("bytes".into())),
+        field(3, "target", Type::Reference(19)),
+    ]));
+    let mut encode = async |args: &Json| {
+        crate::values::event(
+            &mut client,
+            &address,
+            [1; 32],
+            PlanHash([2; 32]),
+            &verb,
+            [3; 32],
+            args,
+        )
+        .await
+        .map(|(event, _)| event.arguments)
+    };
+
+    for (n, data, hex) in [
+        (i64::MIN, vec![], ""),
+        (-9_007_199_254_740_993, vec![0], "00"),
+        (9_007_199_254_740_993, vec![0, 128, 255], "0080ff"),
+        (i64::MAX, vec![255, 0], "ff00"),
+    ] {
+        let result = Value::Record(
+            [
+                (1, Value::Int(n)),
+                (2, Value::Bytes(data.clone())),
+                (3, Value::Ref(row)),
+            ]
+            .into(),
+        );
+        let wire = Response::Settled(Outcome {
+            event: None,
+            request: None,
+            generation: 1,
+            observation: None,
+            disposition: Disposition::Committed {
+                positions: Positions::default(),
+                result: Shown::Value(result),
+                minted: vec![],
+            },
+        })
+        .encode()
+        .unwrap();
+        let Response::Settled(receipt) = Response::decode(None, &wire).unwrap() else {
+            panic!("Expected a receipt")
+        };
+        let json = serde_json::to_vec(&crate::values::receipt(&receipt, &address)?)?;
+        let mut reply: Json = serde_json::from_slice(&json)?;
+        let mut args = reply["result"].take();
+        assert_eq!(args, json!({"1":n, "2":hex, "3":target}));
+
+        let Disposition::Committed {
+            result: Shown::Value(value),
+            ..
+        } = receipt.disposition
+        else {
+            panic!("Expected a visible value")
+        };
+        assert_eq!(crate::values::reference_paths(&value), ["/3"]);
+        assert_eq!(
+            TypedValue::try_from(value)?,
+            TypedValue::Record(
+                [
+                    (1, TypedValue::Int(n)),
+                    (2, TypedValue::Bytes(data.clone())),
+                    (3, TypedValue::Ref(row))
+                ]
+                .into()
+            )
+        );
+
+        let expected = |reference| {
+            encode_arguments(
+                &[
+                    (1, Argument::Int(n)),
+                    (2, Argument::Bytes(Bytes(data.clone()))),
+                    (3, reference),
+                ]
+                .into(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            encode(&args).await?,
+            expected(Argument::Text(target.as_str().into()))
+        );
+        args["3"] = json!({"address": target, "relation": 7});
+        assert_eq!(encode(&args).await?, expected(Argument::Row(7, row)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<()> {
+    use commonfabric_core_protocol::describe::{Field, Type};
+    let dir = tempfile::tempdir()?;
+    let (mut client, _peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let address = client.home_address()?;
+    let mut verb = items_query();
+    verb.kind = commonfabric_core_protocol::describe::ExportKind::Verb;
+    verb.event = Some(Type::Record(vec![Field {
+        id: 1,
+        name: "team".into(),
+        optional: false,
+        label: String::new(),
+        ty: Type::Array(Box::new(Type::Scalar("principal".into()))),
+    }]));
+    let did = client.principal().to_string();
+    let mut encode = async |roster| {
+        crate::values::event(
+            &mut client,
+            &address,
+            [1; 32],
+            commonfabric_core_ir::plan::PlanHash([2; 32]),
+            &verb,
+            [3; 32],
+            &serde_json::json!({"team":roster}),
+        )
+        .await
+    };
+    encode(serde_json::json!([did])).await?;
+    for roster in [
+        serde_json::json!(["not-a-did"]),
+        serde_json::json!([did, "not-a-did"]),
+    ] {
+        assert!(encode(roster).await.is_err());
+    }
+    Ok(())
+}
+
+/// Resolves one instance with an empty verb and a query backed by a separate view.
+async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::{
+        describe::{Callable, Describe, Described, Export, ExportKind, Type},
+        resolve::{Kind, Resolve, Resolved, ResolvedMessage},
+    };
+    let target = Resolve::decode(&binary(peer).await?).unwrap();
+    let lineage = LineageId([4; 32]);
+    let plan = PlanHash([5; 32]);
+    let resolved = ResolvedMessage {
+        seq: 1,
+        request_id: target.request_id,
+        result: Resolved::Found {
+            kind: Kind::Instance { lineage, plan },
+            space,
+            entity: [6; 32],
+            canonical: target.address,
+        },
+    };
+    send(peer, 0, resolved.encode().unwrap()).await?;
+    let request = Describe::decode(&binary(peer).await?).unwrap();
+    let query = items_query();
+    let verb = Export {
+        id: 18,
+        name: "reset".into(),
+        kind: ExportKind::Verb,
+        rows: None,
+        event: Some(Type::Record(vec![])),
+        result: Some(Type::Record(vec![])),
+        callable: Some(Callable::Meets),
+        ..query.clone()
+    };
+    let description = Described {
+        seq: 2,
+        request_id: request.request_id,
+        lineage,
+        plan_hash: plan,
+        exports: vec![query, verb],
+        existence: None,
+        indexes: vec![],
+    };
+    send(peer, 0, description.encode().unwrap()).await
+}
+
+#[tokio::test]
+async fn handle_call_and_replay_report_a_lost_lease_without_rediscovery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let handle = client.handle();
+    let target = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["reset".into()],
+    )?;
+    let id = [7; 32];
+    let respond = async {
+        describe_target(&mut peer, client.principal().digest()).await?;
+        let signed = interaction::Signed::decode(&binary(&mut peer).await?).unwrap();
+        let interaction::Body::Invoke(event) = signed.body else {
+            panic!("Expected a signed verb call")
+        };
+        assert!(matches!(event.action, interaction::Action::Event(_)));
+        assert_eq!(event.client_event_id, id);
+        drop(peer);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let call = async {
+        let error = handle
+            .call(&target, json!({}), id, &mut |_| Ok(false))
+            .await
+            .unwrap_err();
+        assert!(error.is_unreachable(), "{error}");
+        assert!(!handle.is_connected());
+        let error = handle.replay(id).await.unwrap_err();
+        assert!(error.is_unreachable(), "{error}");
+        Ok(())
+    };
+    tokio::try_join!(respond, call)?;
+    Ok(())
+}
+
+async fn query_field_name(slot: u32, binding: Option<u32>) -> Result<Option<String>> {
+    use commonfabric_core_protocol::{
+        protocol::{Dictionaries, FirstMessage},
+        wire::Writer,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let target = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["items".into()],
+    )?;
+    let respond = async {
+        describe_target(&mut peer, client.principal().digest()).await?;
+        let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(&mut peer).await?)?
+        else {
+            panic!("Expected a query subscription")
+        };
+        assert_eq!(sub.view, 17);
+        let mut rows = Writer::payload();
+        // One baseline update in view 9 with field 1 present but unset.
+        for word in [0, 1, 9, slot, 1] {
+            rows.u32(word).unwrap();
+        }
+        rows.byte(2).unwrap();
+        rows.bytes(&[8; 32]).unwrap();
+        rows.byte(0).unwrap();
+        rows.u32(1).unwrap();
+        rows.u32(1).unwrap();
+        rows.bytes(&[1, 0, 0]).unwrap();
+        rows.u32(0).unwrap();
+        rows.u32(0).unwrap();
+        let mut dictionaries = Dictionaries::default();
+        if let Some(export) = binding {
+            dictionaries.identifiers.extend(sub.sub_id.to_le_bytes());
+            dictionaries.identifiers.extend([6; 32]);
+            dictionaries.identifiers.extend([5; 32]);
+            dictionaries.identifiers.extend(export.to_le_bytes());
+            dictionaries.identifiers.push(0);
+        }
+        let first = FirstMessage {
+            seq: 3,
+            sub_id: sub.sub_id,
+            request_id: sub.request_id,
+            positions: Default::default(),
+            dictionaries,
+            rows: rows.finish(),
+            support_rows: vec![],
+            changes: None,
+        };
+        send(&mut peer, 0, ServerMessage::First(first).encode()?).await
+    };
+    let read = async {
+        let delivery = client.read_typed(&target, Default::default()).await?;
+        let crate::TypedEdit::Update(row) = &delivery.changes[&(9, slot)][0] else {
+            panic!("Expected a row")
+        };
+        Ok(row.fields[0].field_name.clone())
+    };
+    let ((), name) = tokio::try_join!(respond, read)?;
+    Ok(name)
+}
+
+#[tokio::test]
+async fn query_field_names_follow_the_bound_export_across_view_ids() -> Result<()> {
+    assert_eq!(
+        query_field_name(0, Some(17)).await?.as_deref(),
+        Some("title")
+    );
+    assert_eq!(query_field_name(0, None).await?.as_deref(), Some("title"));
+    assert_eq!(query_field_name(0, Some(18)).await?, None);
+    assert_eq!(query_field_name(1, Some(17)).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_and_websocket_streams_disable_nagle() -> Result<()> {
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let discovery = discovery_stream("127.0.0.1", address.port()).await?;
+    assert!(discovery.nodelay()?);
+    let _discovery_peer = listener.accept().await?;
+
+    let peer = async {
+        let (stream, _) = listener.accept().await?;
+        let socket =
+            tokio_tungstenite::accept_hdr_async(stream, |_: &Request, mut reply: Response| {
+                reply
+                    .headers_mut()
+                    .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+                Ok(reply)
+            })
+            .await?;
+        Result::Ok(socket)
+    };
+    let url = format!("ws://{address}/ws");
+    let (socket, _peer) =
+        tokio::try_join!(connect_socket(&url, ClientConfig::default().tls()?), peer)?;
+    assert!(socket.get_ref().get_ref().nodelay()?);
+    Ok(())
+}

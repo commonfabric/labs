@@ -1,16 +1,26 @@
-import { assert, NAME, pattern, TESTS, UI } from "commonfabric";
-import SubmitInputStory from "./cf-submit-input-story.tsx";
+/** Presents the trusted submit control and its event contract. */
 
-// Lane-2 pattern test (run by `cf test`): instantiating the story runs its body
-// — the [UI] and controls JSX — so the story's authored lines are recorded as
-// covered, and the assertion checks the story builds the shape the catalog
-// renderer expects.
-export default pattern(() => {
-  const story = SubmitInputStory({});
-  const assert_story_built = assert(() =>
-    story[NAME] === "cf-submit-input Story" &&
-    story[UI] != null &&
-    story.controls != null
-  );
-  return { [TESTS]: [{ assertion: assert_story_built }] };
+import { control, test } from "@commonfabric/pattern-language/test";
+
+import Subject from "./cf-submit-input-story.tsx";
+
+/** The story exposes its example and companion instructions. */
+export const story = test("builds the submit example and its controls", (t) => {
+  const owner = t.owner("Ada");
+  const subject = Subject({});
+  return [
+    owner.sees(subject.name, "cf-submit-input Story"),
+    owner.fills(control("group", "Create profile"), ""),
+    owner.sees(
+      subject.controls,
+      "No interactive controls. The submit button's trusted click carries the typed text in event.target.value. Use it when submitting must authorize an owner-protected write.",
+    ),
+    owner.fills(
+      control(
+        "note",
+        "No interactive controls. The submit button's trusted click carries the typed text in event.target.value. Use it when submitting must authorize an owner-protected write.",
+      ),
+      "",
+    ),
+  ];
 });

@@ -381,10 +381,7 @@ pattern's list only through the pattern's verb, in a browser.
 A presence room carries what its members are doing right now: a pointer, a
 selection, a drag in flight, a player's position. Nothing in it is stored. Each
 member holds one record, a display name and up to eight named facets, and the
-record is gone the moment the member leaves. The memory server relays the
-records and never reads a facet
-([`collaborative-fields.md`](../../docs/features/collaborative-fields.md),
-"Ephemeral co-presence").
+record is gone the moment the member leaves.
 
 A host grants a room as a `presence` resource. `presenceResource()` builds one
 from a function that joins the room and a function that says what a guest is

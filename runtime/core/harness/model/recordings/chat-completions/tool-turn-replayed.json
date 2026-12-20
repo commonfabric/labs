@@ -1,0 +1,143 @@
+{
+  "about": "The step after a tool call: the request holds the system message, the call under the identifier the service gave it, and the call's output.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-chat.test.ts, \"chat requests map a full transcript, including tool turns\"",
+  "format": "chat-completions",
+  "entry": {
+    "stream": false
+  },
+  "request": {
+    "session": "run-chat",
+    "model": {
+      "gateway": "main",
+      "model": "gemini-3.5-flash"
+    },
+    "instructions": "Be brief.",
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read it."
+      },
+      {
+        "kind": "model",
+        "text": "Calling the tool.",
+        "calls": [
+          {
+            "call": "call-0123456789abcdef01234567",
+            "tool": "read_file",
+            "input": {}
+          }
+        ],
+        "continuation": {
+          "calls": [
+            {
+              "id": "call-1"
+            }
+          ],
+          "format": "chat-completions",
+          "model": "gemini-3.5-flash"
+        }
+      },
+      {
+        "kind": "outcome",
+        "call": "call-0123456789abcdef01234567",
+        "tool": "read_file",
+        "outcome": {
+          "disposition": {
+            "state": "ok"
+          },
+          "view": {
+            "text": "file contents"
+          }
+        }
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/chat/completions",
+  "sent": {
+    "messages": [
+      {
+        "content": "Be brief.",
+        "role": "system"
+      },
+      {
+        "content": "Read it.",
+        "role": "user"
+      },
+      {
+        "content": "Calling the tool.",
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "arguments": "{}",
+              "name": "read_file"
+            },
+            "id": "call-1",
+            "type": "function"
+          }
+        ]
+      },
+      {
+        "content": "file contents",
+        "role": "tool",
+        "tool_call_id": "call-1"
+      }
+    ],
+    "model": "gemini-3.5-flash",
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "function": {
+          "description": "Read a file",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "json": {
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "content": "All done.",
+            "role": "assistant"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "text": "All done."
+  }
+}

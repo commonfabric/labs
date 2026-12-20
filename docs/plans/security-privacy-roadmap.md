@@ -19,10 +19,8 @@ The roadmap has two successive milestones:
 
 1. **A secure runtime with a trusted operator.** Finish component isolation,
    reader authorization, identity delegation, and core policies with trusted
-   interactions. Completing the
-   [server-side execution rollout](server-execution-v2.md) is central: it lets
-   us authorize data before delivering it to a client and establish
-   authoritative execution history. Close these boundaries before claiming
+   interactions. Check reader authorization before delivering
+   any projection to a client. Close these boundaries before claiming
    operator exclusion. [Details: A–C](#a-rendering-and-interaction).
 2. **Remove the need to trust the operator.** Perform remote attestation,
    protect data and keys inside confidential compute, and close administrative
@@ -46,48 +44,23 @@ verification, likely with a Rust rewrite, is the long-term goal.
 
 ### A. Rendering and interaction
 
-**Rendering and interaction.** The virtual-DOM architecture supports isolation,
-but HTML and CSS sanitization are incomplete. We will narrow the expressive
-surface to trusted components and a restricted CSS subset. Mutually untrusted
-components must not interfere or observe private interactions. A parent that
-only needs to know that a click occurred should not learn which private child
-control was clicked. Iframe policies still permit external script and font
-services; these dependencies must move behind controlled hosting.
+Review [template destinations](../specs/compiled-row-runtime/09-client-and-rendering.md)
+and guest isolation. Mutually untrusted components must not observe
+private interactions. A parent that needs to know a click occurred should
+not learn which private child control was clicked.
 
 ### B. Server-side execution, reader authorization, and provenance
 
-Completing the [server-side execution rollout](server-execution-v2.md) will let
-us finish enforcing reader policy before data reaches a client. The
-[server architecture](../specs/server-side-execution/README.md#31-server) places
-clearance checks where reads are served, and the
-[builtin contract](../specs/server-side-execution/builtins.md) defines results
-scoped to the reader. The remaining delivery work must preserve those
-restrictions: current
-[view-scoped replication](../features/view-scoped-client-replication.md)
-delivers whole documents, not private field projections.
-
-Developer mode allows people to inspect what reaches their own machine,
-including debugging output. Confidentiality therefore has to govern delivery,
-not just the visible interface. Logs, errors, and telemetry also need to respect
-these boundaries.
-
-The [server execution protocol](../specs/server-side-execution/protocol.md)
-establishes authoritative derived commits and attribution to their causes.
-Completing this path supplies execution records and provenance; we then need to
-verify that the history has no gaps against the
-[verifiable-execution contract](../specs/verifiable-execution/README.md).
+Test the [server](../specs/compiled-row-runtime/11-server-host.md) with two
+principals and a revocation during delivery. Check projections, outcomes,
+recovery and subscriptions for disclosure through counts or ordering.
+Record which authority produced each external action.
 
 ### C. Identity, policies, and trusted interactions
 
-**Identity and authority.** Named spaces currently derive their keys from
-publicly known inputs, permitting takeover.
-[Random space identities](random-space-identities.md) must replace that
-shortcut, with name lookup separate from authority. Migration also needs to
-retire old authority and permissive access for legacy spaces without explicit
-access-control lists. Complete delegation should provide scoped, revocable
-device and agent access, key rotation, and recovery. Private delegation should
-remove the identity-level link between a person's profiles; it does not by
-itself prevent correlation through content or traffic.
+Verify [delegation](../specs/compiled-row-runtime/22-identity-and-delegation.md),
+revocation, key rotation and recovery independently of display names.
+Review correlation through content and traffic across profiles.
 
 **Core policies and trusted interactions.** We need to finish writing the core
 policies and the core trusted interactions that authorize releases and create
@@ -96,9 +69,7 @@ open, configurable policies, including which model providers may receive which
 data. Configurability must preserve the authority of everyone whose restrictions
 attach to shared or derived data.
 
-The [policy-authoring plan](cfc-exchange-rule-authoring.md) tracks the remaining
-policy and trusted-authority work; the
-[enforcement matrix](../specs/cfc-enforcement-matrix.md) maps runtime coverage.
+Track coverage against the [runtime profile](../specs/compiled-row-runtime/conformance-statement.md).
 
 ### D. Confidential hosting, models, and updates
 
@@ -110,7 +81,7 @@ recovery, and migration as well as ordinary execution.
 **Model access** currently relies on our selection of providers: confidential
 compute services or large providers with zero-retention contracts. This is the
 current protection at the model boundary;
-[per-call CFC admission](cfc-llm-sink-admission.md) remains to be completed. We
+[per-call CFC admission](../specs/compiled-row-runtime/10-effects-and-agents.md) remains to be completed. We
 need full attestation for confidential inference and user policies that can
 reject contractual providers. Contracts and attestation are different trust
 assumptions. Hosting models ourselves inside confidential compute is a later
@@ -133,21 +104,10 @@ fund the service. These must be developed alongside confidential hosting.
 - **Analytics:** release aggregate statistics with differential privacy and
   minimum population thresholds. Noise, contribution limits, and repeated-query
   budgets need a defined privacy model; low-volume statistics stay withheld.
-- **Diagnostics:** the health surface is public today: `/api/health/stats`
-  exposes per-space session IDs and principals without authentication.
-  `/api/health/document-interests` also exposes delegated identities and
-  connection liveness, application and build provenance, runtime instance IDs,
-  and client-reported start times.
-  Restrict these surfaces to authenticated operators before claiming operator
-  exclusion. The immediate follow-up is shared operator-diagnostics middleware
-  based on the [memory-dump gate](../../runtime/toolshed/routes/storage/memory/memory-dump.index.ts):
-  explicit opt-in, CF1 first-party signature verification against a DID
-  allowlist, and an audit log per request. The shared gate must refuse production
-  mounting and require an explicitly configured, recognized non-production
-  environment. An unset or unknown `ENV` must fail closed instead of inheriting
-  the current `development` default.
-  An operator gate is an interim access boundary; private operations must also
-  replace routine operator access to this metadata.
+- **Diagnostics.** Restrict operational metadata, including principal and
+  session identifiers, to authorized operators. Require explicit opt-in,
+  authenticate requests, log access and refuse unknown environments.
+  Replace routine operator access with bounded reports.
 
   Turn known failure investigations into reusable agent skills.
   With user permission, an agent using confidential inference can inspect an

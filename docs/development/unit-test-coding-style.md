@@ -9,18 +9,9 @@ browser tests answer to different conventions —
 [`waiting-in-tests.md`](waiting-in-tests.md) for the rule against polling,
 which applies to unit tests too.
 
-Pattern tests are a different form again, and none of this guide reaches them.
-A pattern test is itself a pattern: it instantiates the pattern under test,
-drives it with `action()`, states each expectation with `assert()` from
-`commonfabric`, and returns an ordered `tests` array for the runner to walk.
-`assert()` is preferred over a `computed()` boolean there, because a failed
-`assert()` names its operands and the values they held while a failed
-`computed()` can only say it expected `true` — the comparison ran inside the
-closure and only the verdict survived.
-[Pattern testing](../common/workflows/pattern-testing.md) is the guide, and
-its "Prefer `assert()` over `computed()`" section is the one to read first. A
-`.test.tsx` file may be either form, so establish which one you are in before
-editing it.
+For a test under `patterns/`, follow [Testing a compiled row
+pattern](pattern-tests.md). The compiler produces a plan that `cf test`
+runs locally. State which principal acts and what each viewer can observe.
 
 Not every test file in the tree follows this guide, so a neighboring file is
 not evidence of what to write. A new file follows this guide closely. An edit
@@ -489,82 +480,17 @@ cover. A stand-in the test hands the class declares itself as one where it is
 passed in, with an `as` on the argument or a small typed helper, never with a
 cast on the receiver.
 
-**`SpaceReplica.getDocument()` reads `undefined` for three different states.**
-The replica has never examined the document, the replica examined it and found
-it absent, and the replica holds a record whose value materializes as
-`undefined` all read the same. So
-`expect(replica.getDocument(id, scope)).toBeUndefined()` states only that the
-replica has no value for the document, whichever of the three put it in that
-position. Where the document is one no passing run holds a value for, the case
-cannot fail: a change that makes the replica examine that document leaves it
-green. Say which state is meant. Either name a document a run genuinely could
-hold a value for, so a value arriving where none belongs turns the case red, or
-read the record alongside the value:
-
-```ts
-// Shown at module scope.
-import { expect } from "@std/expect";
-import type { URI } from "@commonfabric/memory/interface";
-import type { SpaceReplica } from "@commonfabric/runner/storage/v2";
-
-declare const replica: SpaceReplica;
-declare const id: URI;
-
-expect(replica.accessForTestingOnly.hasDocumentRecord(id, "space")).toBe(true);
-expect(replica.getDocument(id, "space")).toBeUndefined();
-```
-
-`hasDocumentRecord()` reports whether the replica holds a record for the
-document, which is the predicate the absence-reconciliation path in
-`runtime/runner/src/storage/v2.ts` decides by. A record appears once the
-replica has examined the document and also once a local write for it is
-pending, so a case turning on the first of those says in a comment that
-nothing has written the document yet.
-
-**A label-map absence assertion passes in four different states.** A test
-reaches the CFC label map through a chain like
-`replica.getDocument(id)?.cfc?.labelMap?.entries ?? []`. The `getDocument()`
-collapse above accounts for the first of the four. Two more come from the rest
-of the chain: the document carries no `cfc` metadata, and that metadata
-carries no `labelMap`. Each of the three yields the empty list the `??` hands
-back. The fourth is the one an absence assertion means — the label map is
-there and holds no matching entry — where `entries` may well be non-empty and
-it is the `find()` or `filter()` over it that comes back empty. All four look
-alike by the time the matcher runs, and where no passing run stamps that
-document, the case cannot fail at all.
-
-Say which state is meant. A positive companion the same helper reads back from
-that same document closes the first three: the entry is there, so the label
-map, the metadata and the document are there too, and the fourth is left as
-the claim. Where the run labels nothing on that document, no such companion
-exists, and naming the value the document stores is what there is. It rules
-out a missing document and nothing else, which leaves the two middle states
-standing — and those are what such a case asserts, since a document the run
-stamps nothing on is one carrying no metadata. A companion read from another
-document closes none of the three. It says the run stamped something
-somewhere, which is worth asserting where the case turns on a label that must
-not travel, and is not a substitute for pinning the document under assertion.
+**An absent value can have several causes.** For a map whose values include
+`undefined`, check membership separately from the stored value. This lets the
+test distinguish an absent entry from a present entry with an empty value.
 
 ```ts
 // Shown at module scope.
 import { expect } from "@std/expect";
 
-type StoredEntry = { label: { confidentiality?: string[] } };
-
-declare const entriesOf: (id: string) => StoredEntry[];
-declare const storedDocument: (id: string) => { value?: unknown } | undefined;
-declare const sourceId: string;
-declare const copyId: string;
-
-// The stored value pins the copy document, and the source carries the atom
-// the copy must not.
-expect(storedDocument(copyId)?.value).toEqual({ reading: "37.77,-122.41" });
-expect(
-  entriesOf(sourceId).flatMap((e) => e.label.confidentiality ?? []),
-).toContain("secret");
-expect(
-  entriesOf(copyId).flatMap((e) => e.label.confidentiality ?? []),
-).not.toContain("secret");
+const fillings = new Map<string, string | undefined>([["plain", undefined]]);
+expect(fillings.has("plain")).toBe(true);
+expect(fillings.get("plain")).toBeUndefined();
 ```
 
 ## What a claim ranges over

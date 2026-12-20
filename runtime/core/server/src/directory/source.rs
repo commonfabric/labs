@@ -1,0 +1,1126 @@
+//! LIFE-63..72. Save rechecks authority and retry state after compilation
+//! before conditionally installing the result under the space writer.
+
+use super::{Peer, create::Live};
+use crate::auth::hex;
+use crate::{
+    HostResult,
+    compile::{CompileError, CompilePool},
+    lifecycle::now,
+    protocol::{Disposition, ReasonClass, Shown, call},
+    source::{
+        NativeEmitter, PlanEmitter,
+        wire::{Fetched, fetched},
+    },
+};
+use commonfabric_core_abi::{
+    administration::{Condition, Options, Report},
+    source::{self as wire, SaveResult, SourceMessage},
+};
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock,
+};
+use commonfabric_core_exec::space_instance::{
+    self as core, AdminError, CompiledSave, SaveCondition, SaveRefusal, SaveRequest, Saved,
+};
+use commonfabric_core_ir::{
+    bundle::content_hash,
+    plan::{LineageId, PlanHash, decode_plan, executable_hash},
+};
+use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
+use commonfabric_core_verify::{InstalledPlan, with_plan_imports};
+
+// PLAN-104 reports the verified bindings, including those of linked plans.
+fn guest_inventory(plans: &[SourcePlan<'_>]) -> Vec<String> {
+    use commonfabric_core_ir::plan::{GuestShape, TemplateNode, Text};
+
+    fn text(t: &Text) -> String {
+        String::from_utf16_lossy(&t.to_utf16())
+    }
+    fn shape(s: &GuestShape) -> String {
+        let mut ty = text(&s.kind);
+        if !s.fields.is_empty() {
+            let fields = s
+                .fields
+                .iter()
+                .map(|field| {
+                    let name = text(&field.name);
+                    if name.is_empty() {
+                        shape(field)
+                    } else if field.kind.index_key().is_empty() {
+                        name
+                    } else {
+                        format!("{name}: {}", shape(field))
+                    }
+                })
+                .collect::<Vec<_>>();
+            ty.push_str(&format!("({})", fields.join(", ")));
+        }
+        ty
+    }
+
+    let mut out = vec![];
+    for source in plans {
+        for (id, template) in &source.plan.templates {
+            let mut nodes = vec![&template.root];
+            while let Some(node) = nodes.pop() {
+                match node {
+                    TemplateNode::Element { children, .. }
+                    | TemplateNode::Component { children, .. }
+                    | TemplateNode::Fragment { children } => nodes.extend(children.iter().rev()),
+                    TemplateNode::Guest { frame, .. } => {
+                        let bindings = frame
+                            .bindings
+                            .iter()
+                            .map(|b| {
+                                format!("{} {} ({})", text(&b.kind), text(&b.name), shape(&b.shape))
+                            })
+                            .collect::<Vec<_>>();
+                        let grants = frame.grants.iter().map(text).collect::<Vec<_>>();
+                        out.push(format!(
+                            "{}#{} template {} [{} + {}] bindings [{}] grants [{}]",
+                            source.entry,
+                            source.export,
+                            id.0,
+                            text(&frame.document.specifier),
+                            text(&frame.script.specifier),
+                            bindings.join(", "),
+                            grants.join(", ")
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+struct Reply<'a> {
+    entry: &'a str,
+    id: u32,
+    options: Options,
+    generation: u64,
+}
+
+impl Live {
+    pub(super) fn branch_install(
+        &self,
+        peer: &Peer,
+        id: u64,
+        key: &[u8],
+    ) -> HostResult<Option<core::Installation>> {
+        if !self.can_read_branch_receipt(peer, id) {
+            return Ok(None);
+        }
+        self.core
+            .branch_installation(peer.session.principal, id, key)
+            .map_err(|_| "Cannot read branch installation".into())
+    }
+
+    pub(super) fn installation_reply(
+        &self,
+        event: [u8; 32],
+        saved: Saved,
+        lock: Vec<u8>,
+        imports: Vec<[u8; 32]>,
+    ) -> HostResult<Vec<u8>> {
+        Reply {
+            entry: "",
+            id: 1,
+            generation: self.generation,
+            options: Options {
+                client_event_id: Some(event.to_vec()),
+                ..Default::default()
+            },
+        }
+        .accepted(saved, lock, imports)
+        .ok_or_else(|| "Invalid installation receipt".into())
+    }
+}
+
+impl Reply<'_> {
+    fn encode(&self, result: SaveResult, outcome: Option<call::Outcome>) -> Option<Vec<u8>> {
+        SourceMessage::SavePatternResult {
+            seq: 1,
+            request_id: self.id,
+            result,
+            outcome: outcome.map(Box::new),
+        }
+        .encode_with(&self.options)
+    }
+
+    fn failure(&mut self, class: ReasonClass, result: SaveResult) -> Option<Vec<u8>> {
+        self.options
+            .report
+            .get_or_insert_with(Default::default)
+            .refusal = Some(class.name().into());
+        self.encode(result, None).or_else(|| {
+            // A report or diagnostic list can exceed the reply frame.
+            self.options.report.as_mut()?.changes.clear();
+            self.encode(
+                SaveResult::Rejected {
+                    diagnostics: vec![wire::Diagnostic {
+                        file: self.entry.into(),
+                        line: 1,
+                        column: 1,
+                        rule: "D16".into(),
+                        severity: wire::Severity::Error,
+                        message: "The diagnostic report exceeds the reply limits".into(),
+                    }],
+                },
+                None,
+            )
+        })
+    }
+
+    fn diagnostic(&mut self, rule: &str, message: impl Into<String>) -> Option<Vec<u8>> {
+        let error = wire::Diagnostic {
+            file: self.entry.into(),
+            line: 1,
+            column: 1,
+            rule: rule.into(),
+            message: message.into(),
+            severity: wire::Severity::Error,
+        };
+        self.failure(
+            ReasonClass::Invalid,
+            SaveResult::Rejected {
+                diagnostics: vec![error],
+            },
+        )
+    }
+
+    fn refusal(&mut self, reason: SaveRefusal) -> Option<Vec<u8>> {
+        match reason {
+            SaveRefusal::Condition { present_revision } => self.options.revision = present_revision,
+            SaveRefusal::Upgrade(error) => return self.diagnostic("upgrade", format!("{error:?}")),
+            SaveRefusal::MigrationRequired => {
+                return self.diagnostic(
+                    "migration-required",
+                    "The schema change requires a migration",
+                );
+            }
+            SaveRefusal::Compile => {
+                return self.diagnostic("compile", "The source could not be compiled");
+            }
+            SaveRefusal::Claim { .. } => {
+                return self.diagnostic(
+                    "claim",
+                    "The expected plan hash differs from the compiled plan",
+                );
+            }
+            SaveRefusal::Downgrade => {}
+        }
+        self.failure(reason.class(), SaveResult::Refused)
+    }
+
+    fn accepted(
+        &mut self,
+        saved: Saved,
+        lock: Vec<u8>,
+        sub_plan_hashes: Vec<[u8; 32]>,
+    ) -> Option<Vec<u8>> {
+        self.options.revision = Some(saved.revision);
+        self.options.bundle_id = saved.bundle_id;
+        let outcome = call::Outcome {
+            observation: None,
+            event: None,
+            request: Some(self.id),
+            generation: self.generation,
+            disposition: Disposition::Committed {
+                positions: call::Positions {
+                    space: saved.position,
+                    user: None,
+                },
+                result: Shown::Value(call::Value::Bytes(saved.plan_hash.0.to_vec())),
+                minted: vec![],
+            },
+        };
+        self.encode(
+            SaveResult::Accepted {
+                plan_hash: saved.plan_hash.0,
+                lock,
+                sub_plan_hashes,
+                diagnostics: vec![],
+            },
+            Some(outcome),
+        )
+    }
+}
+
+pub(crate) type Compilation = Result<(CompileRequest, CompileResponse), CompileError>;
+pub(crate) type Submitted = Result<tokio::sync::oneshot::Receiver<Compilation>, CompileError>;
+
+#[derive(Default)]
+pub(crate) struct Compilations {
+    pub save: Option<Compilation>,
+    pub branch_len: Option<usize>,
+    replays: std::collections::BTreeMap<[u8; 32], Compilation>,
+}
+
+pub(crate) enum Work {
+    Save(Submitted),
+    Merge(usize, Vec<commonfabric_core_ir::bundle::SourceBundle>),
+}
+
+impl Work {
+    pub(crate) async fn finish(self, pool: &CompilePool, peer: &Peer) -> Compilations {
+        async fn wait(submitted: Submitted) -> Compilation {
+            submitted?
+                .await
+                .unwrap_or(Err(CompileError::CompilerFailed))
+        }
+        let mut results = Compilations::default();
+        match self {
+            Self::Save(submitted) => results.save = Some(wait(submitted).await),
+            Self::Merge(len, bundles) => {
+                results.branch_len = Some(len);
+                for bundle in bundles {
+                    let Ok(hash) = bundle.hash() else {
+                        continue;
+                    };
+                    if results.replays.contains_key(&hash.0) {
+                        continue;
+                    }
+                    let source = wire::SourceBundle {
+                        entry: bundle.entry,
+                        modules: bundle.modules,
+                        lock: bundle.lock,
+                    };
+                    let result =
+                        wait(compile(pool, peer, &source, wire::LockMode::Check, &[])).await;
+                    results.replays.insert(hash.0, result);
+                }
+            }
+        }
+        results
+    }
+}
+
+pub(super) fn compile(
+    pool: &CompilePool,
+    peer: &Peer,
+    bundle: &wire::SourceBundle,
+    mode: wire::LockMode,
+    decisions: &[commonfabric_core_abi::administration::LockEdit],
+) -> Submitted {
+    let lock = bundle
+        .lock
+        .as_deref()
+        .map(|b| {
+            std::str::from_utf8(b)
+                .ok()
+                .and_then(|s| PlanLock::parse(s).ok())
+                .ok_or(CompileError::InvalidRequest)
+        })
+        .transpose()?;
+    let mut edits = std::collections::BTreeMap::<_, commonfabric_core_compiler::lock::Edits>::new();
+    for edit in decisions {
+        let scope = edits.entry(edit.section.clone()).or_default();
+        match &edit.rename_to {
+            Some(to) => scope.renames.push((edit.name.clone(), to.clone())),
+            None => scope.retire.push(edit.name.clone()),
+        }
+    }
+    let request = CompileRequest {
+        entry: bundle.entry.clone(),
+        modules: bundle.modules.clone(),
+        lock,
+        edits,
+        lock_mode: match mode {
+            wire::LockMode::Check => LockMode::Check,
+            wire::LockMode::Init => LockMode::Init,
+            wire::LockMode::Update => LockMode::Update,
+        },
+        limits: Default::default(),
+    };
+    let bytes = request.encode().map_err(|_| CompileError::InvalidRequest)?;
+    pool.submit_with(peer.session.principal, &bytes, true, |request, result| {
+        Ok((request, result))
+    })
+}
+
+fn rejected(entry: &str, errors: Vec<commonfabric_core_compiler::Diagnostic>) -> SaveResult {
+    SaveResult::Rejected {
+        diagnostics: errors
+            .into_iter()
+            .map(|d| wire::Diagnostic {
+                file: if d.file.is_empty() {
+                    entry.into()
+                } else {
+                    d.file
+                },
+                line: (d.line as u32).max(1),
+                column: (d.column as u32).max(1),
+                rule: d.rule,
+                message: d.message,
+                severity: wire::Severity::Error,
+            })
+            .collect(),
+    }
+}
+
+impl Live {
+    pub(super) fn source_request(
+        &mut self,
+        peer: &Peer,
+        message: &SourceMessage,
+        o: &Options,
+        compiled: Option<Compilation>,
+    ) -> HostResult<(Option<Vec<u8>>, bool)> {
+        let actor = peer.session.principal;
+        let denied = (None, false);
+
+        if let SourceMessage::FetchSource {
+            request_id,
+            plan_hash,
+            ..
+        } = message
+        {
+            if peer.verified.bounded() {
+                return Ok(denied);
+            }
+            let hash = PlanHash(*plan_hash);
+            let Ok(lineages) = self.core.lineages(actor) else {
+                return Ok(denied);
+            };
+            let store = self.core.store();
+            let record = self.core.installed_source(hash)?;
+            let Some(v) = lineages.iter().find(|v| v.plan_hash == hash).or_else(|| {
+                let bundle = record.as_ref()?.bundle_hash;
+                lineages.iter().find(|v| v.bundle_id == Some(bundle))
+            }) else {
+                return Ok(denied);
+            };
+            let result = if let Some(record) = record {
+                if store.source_bundle(hash)?.is_some() {
+                    Fetched::read(store, hash).and_then(fetched)
+                } else {
+                    fetched(Fetched {
+                        record,
+                        history: vec![],
+                    })
+                }
+                .map_err(|_| "Invalid source record")?
+            } else {
+                wire::SourceResult::NoSource
+            };
+            return Ok((
+                SourceMessage::SourceReply {
+                    seq: 1,
+                    request_id: *request_id,
+                    plan_hash: *plan_hash,
+                    result,
+                }
+                .encode_with(&Options {
+                    revision: Some(v.revision),
+                    ..Default::default()
+                }),
+                false,
+            ));
+        }
+        let SourceMessage::SavePattern {
+            request_id,
+            bundle,
+            expected_plan_hash,
+            ..
+        } = message
+        else {
+            return Ok(denied);
+        };
+        let mut reply = Reply {
+            entry: &bundle.entry,
+            id: *request_id,
+            options: Options {
+                client_event_id: o.client_event_id.clone(),
+                check: o.check,
+                ..Default::default()
+            },
+            generation: self.generation,
+        };
+        if peer.verified.bounded() || !peer.verified.permits(super::views::LINEAGE.0, "save") {
+            return Ok((
+                reply.failure(ReasonClass::NotFound, SaveResult::Refused),
+                false,
+            ));
+        }
+        let key = content_hash(&[peer.id.as_slice(), &request_id.to_le_bytes()].concat());
+        let event = o.client_event_id.as_deref().unwrap_or(&key);
+        if !o.check {
+            if let Some(id) = o.branch
+                && let Some(core::Installation {
+                    saved,
+                    lock,
+                    imports,
+                }) = self.branch_install(peer, id, event)?
+            {
+                return Ok((reply.accepted(saved, lock, imports), false));
+            }
+            let receipt = if o.branch.is_none() {
+                match self.core.saved_receipt(actor, event) {
+                    Ok(receipt) => receipt,
+                    Err(AdminError::Save(reason)) => return Ok((reply.refusal(reason), false)),
+                    Err(AdminError::Refused(class)) => {
+                        return Ok((reply.failure(class, SaveResult::Refused), false));
+                    }
+                    Err(e) => return Err(format!("Save lookup failed: {e:?}").into()),
+                }
+            } else {
+                None
+            };
+            if let Some(saved) = receipt {
+                let (lock, imports) = self
+                    .core
+                    .save_files(actor, saved)
+                    .map_err(|_| "Missing saved reply")?;
+                return Ok((reply.accepted(saved, lock, imports), false));
+            }
+        }
+        let (request, response) = match compiled.unwrap_or(Err(CompileError::Forbidden)) {
+            Ok(result) => result,
+            Err(CompileError::Busy { retry_after_ms }) => {
+                return Ok((
+                    reply.encode(
+                        SaveResult::Busy {
+                            retry_after_ms: retry_after_ms as u32,
+                        },
+                        None,
+                    ),
+                    false,
+                ));
+            }
+            Err(CompileError::InvalidRequest) => {
+                return Ok((
+                    reply.diagnostic("PLAN-11", "Invalid source request or lineage lock"),
+                    false,
+                ));
+            }
+            Err(CompileError::SizeLimit) => {
+                return Ok((
+                    reply.diagnostic("D16", "Source exceeds the server compiler limits"),
+                    false,
+                ));
+            }
+            Err(CompileError::Forbidden) => {
+                return Ok((
+                    reply.failure(ReasonClass::NotFound, SaveResult::Refused),
+                    false,
+                ));
+            }
+            Err(_) => return Ok((reply.encode(SaveResult::Fault, None), false)),
+        };
+        let compiled = match response {
+            CompileResponse::Rejected(diagnostics) => Err(diagnostics),
+            CompileResponse::Analyzed {
+                lineage,
+                bundle_hash,
+                analysis,
+                executable,
+            } => {
+                if request.bundle_hash().ok() != Some(bundle_hash) {
+                    return Err("Compiler returned another bundle".into());
+                }
+                NativeEmitter.emit(&request, &lineage, &analysis, executable)
+            }
+        };
+        let compiled = match compiled {
+            Ok(c) => c,
+            Err(errors) => {
+                return Ok((
+                    reply.failure(ReasonClass::Invalid, rejected(&bundle.entry, errors)),
+                    false,
+                ));
+            }
+        };
+        let mut prepared = match Prepared::new(&request, compiled) {
+            Ok(prepared) => prepared,
+            Err(error) => return Ok((reply.diagnostic("PLAN-7", error.to_string()), false)),
+        };
+        let mut installed = std::mem::take(&mut prepared.installed);
+        let plans = prepared.plans()?;
+        let lineage = plans.last().ok_or("No compiled root")?.plan.header.lineage;
+        let image = o
+            .branch
+            .map(|id| {
+                let view = self.branch(peer, id).ok_or("Missing branch")?;
+                super::branch::Image::load(self, view).map_err(|_| "Missing branch projection")
+            })
+            .transpose()?;
+        if !o.check
+            && let Some(f) = self.core.store().list_follows()?.iter().find(|f| {
+                f.status == core::following::Status::Active && f.target.lineage == lineage.0
+            })
+        {
+            reply.options.report = Some(Report {
+                refusal: Some("guard".into()),
+                changes: vec![format!("Follow {}", hex(&f.follow_id))],
+                ..Default::default()
+            });
+            return Ok((reply.encode(SaveResult::Refused, None), false));
+        }
+        let (current, prior) = if let Some(branch) = &image {
+            let v = branch.version(lineage);
+            let lock = v
+                .and_then(|v| v.lock.as_deref())
+                .map(|b| {
+                    PlanLock::parse(std::str::from_utf8(b).map_err(|_| "Invalid lock")?)
+                        .map_err(|_| "Invalid lock")
+                })
+                .transpose()?;
+            (v.map(|v| (v.revision, v.hash, v.bundle)), lock)
+        } else {
+            let v = self
+                .core
+                .lineages(actor)
+                .map_err(|_| "Missing owner")?
+                .into_iter()
+                .find(|v| v.lineage == lineage);
+            let lock = if v.as_ref().is_some_and(|v| v.has_bundle) {
+                let (_, source) = self
+                    .core
+                    .source(actor, lineage)
+                    .map_err(|_| "Missing previous source")?;
+                crate::source::decode_bundle(&source)
+                    .map_err(|_| "Invalid previous bundle")?
+                    .lock
+            } else if let Some(lock) = self.core.lineage_lock(lineage)? {
+                Some(
+                    PlanLock::parse(std::str::from_utf8(&lock)?)
+                        .map_err(|_| "Invalid lineage lock")?,
+                )
+            } else if v.as_ref().is_some_and(|v| v.plan_hash.0 == prepared.hash) {
+                // A source-free installation has no previous lock. Only the
+                // identical verified executable can establish its first lock.
+                Some(prepared.lock.clone())
+            } else {
+                None
+            };
+            (v.map(|v| (v.revision, v.plan_hash.0, v.bundle_id)), lock)
+        };
+        let lock = prepared
+            .lock
+            .upgrade_snapshot()
+            .map_err(|_| "Invalid lock")?;
+        let previous = prior
+            .as_ref()
+            .map(PlanLock::upgrade_snapshot)
+            .transpose()
+            .map_err(|_| "Invalid previous lock")?;
+        let files = SourceFiles {
+            entry: request.entry,
+            modules: request
+                .modules
+                .into_iter()
+                .map(commonfabric_core_ir::bundle::file_bytes)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| "Invalid bundle bytes")?,
+            lock: prepared
+                .lock
+                .to_json()
+                .map_err(|_| "Invalid compiler lock")?
+                .into_bytes(),
+        };
+        let condition = match o.condition {
+            Some(Condition::First) => SaveCondition::Absent,
+            Some(Condition::ExpectedRevision(n)) => SaveCondition::Revision(n),
+            _ => {
+                return Ok((
+                    reply.refusal(SaveRefusal::Condition {
+                        present_revision: current.map(|v| v.0),
+                    }),
+                    false,
+                ));
+            }
+        };
+        let version = prepared.version.clone();
+        if peer.access(self) != Some(core::Role::Owner) {
+            return Ok((
+                reply.failure(ReasonClass::NotFound, SaveResult::Refused),
+                false,
+            ));
+        }
+        if let Err(error) = self.include_prior(lineage, &mut installed) {
+            return Ok((reply.diagnostic("PLAN-7", error.to_string()), false));
+        }
+        let result = with_plan_imports(&mut installed, || {
+            self.core.save_authenticated(
+                peer.session,
+                SaveRequest {
+                    client_event_id: event,
+                    condition,
+                    check: o.check,
+                    branch: o.branch,
+                    now_ms: now() as i64,
+                    expected_plan_hash: expected_plan_hash.map(PlanHash),
+                },
+                peer.verified.save_signer(event),
+                peer.provenance(),
+                || {
+                    Ok(CompiledSave {
+                        plans: &plans,
+                        files: &files,
+                        compiler_version: &version,
+                        lock: &lock,
+                        previous_lock: previous.as_ref().map(|p| (current.and_then(|v| v.2), p)),
+                        consumers: &[],
+                        diagnostics: vec![],
+                    })
+                },
+            )
+        });
+        let report = |changes: Vec<commonfabric_core_verify::upgrade::SchemaChange>| Report {
+            plan_hash: Some(prepared.hash),
+            changes: changes
+                .iter()
+                .map(|c| format!("{:?} {:?}", c.target, c.change))
+                .collect(),
+            refusal: None,
+        };
+        let saved = match result {
+            Ok(core::SaveResult::Checked(check)) => {
+                reply.options.report = Some(report(check.changes));
+                let bytes = if let Some(r) = check.refusal {
+                    reply.refusal(r)
+                } else {
+                    reply.options.guests = guest_inventory(&plans);
+                    reply.encode(SaveResult::Refused, None).or_else(|| {
+                        reply.options.guests.clear();
+                        reply.diagnostic("PLAN-104", "The guest report exceeds the reply limits")
+                    })
+                };
+                return Ok((bytes, false));
+            }
+            Ok(core::SaveResult::Rehearsed(saved, changes)) => {
+                reply.options.report = Some(report(changes));
+                saved
+            }
+            Ok(core::SaveResult::Saved(s)) => s,
+            Err(AdminError::Save(SaveRefusal::Claim { actual })) => {
+                return Ok((
+                    reply.failure(
+                        ReasonClass::Invalid,
+                        SaveResult::Mismatch {
+                            expected_plan_hash: expected_plan_hash.ok_or("Missing plan claim")?,
+                            plan_hash: actual.0,
+                            compiler_version: version,
+                        },
+                    ),
+                    false,
+                ));
+            }
+            Err(AdminError::Save(r)) => return Ok((reply.refusal(r), false)),
+            Err(AdminError::Refused(ReasonClass::Invalid)) => {
+                return Ok((
+                    reply.diagnostic("PLAN-7", "The writer rejected the compiled declarations"),
+                    false,
+                ));
+            }
+            Err(AdminError::Refused(class)) => {
+                return Ok((reply.failure(class, SaveResult::Refused), false));
+            }
+            Err(e) => return Err(format!("Save failed: {e:?}").into()),
+        };
+        let links = prepared.declarations[..prepared.declarations.len() - 1]
+            .iter()
+            .map(|d| d.3)
+            .collect();
+        let bytes = reply
+            .accepted(saved, files.lock, links)
+            .ok_or("Invalid save receipt")?;
+        if o.branch.is_none() {
+            // Retiring the engine closes the sockets awaiting this receipt.
+            // A new lineage has no mounts, and a source-only save keeps the
+            // same executable and instances under LIFE-56.
+            if self.engine.is_some() && current.is_some_and(|(_, hash, _)| hash != prepared.hash) {
+                self.retire_engine()?;
+            }
+            self.position = self
+                .core
+                .store()
+                .reader()?
+                .read(|s| Ok(s.image_positions()?.space_position + 1))?;
+        }
+        Ok((Some(bytes), true))
+    }
+}
+
+type Declaration = (
+    String,
+    commonfabric_core_ir::plan::ExecutablePlan,
+    Vec<u8>,
+    [u8; 32],
+);
+type Imports = std::collections::BTreeMap<PlanHash, InstalledPlan>;
+struct Prepared {
+    installed: Imports,
+    declarations: Vec<Declaration>,
+    version: String,
+    entry: String,
+    hash: [u8; 32],
+    lock: PlanLock,
+}
+impl Prepared {
+    fn new(request: &CompileRequest, compiled: Box<CompiledPlan>) -> HostResult<Self> {
+        if request.lock_mode == LockMode::Check
+            && request.lock.as_ref() != Some(&compiled.updated_lock)
+        {
+            return Err("Compiler changed a checked lock".into());
+        }
+        let mut installed = std::collections::BTreeMap::new();
+        let mut declarations = vec![];
+        let mut version = None;
+        for (name, mut bytes, hash, debug) in compiled
+            .links
+            .into_iter()
+            .map(|p| (p.root, p.plan_bytes, p.plan_hash, p.debug_frame))
+            .chain([(
+                compiled.root,
+                compiled.plan_bytes,
+                compiled.plan_hash,
+                compiled.debug_frame,
+            )])
+        {
+            let prefix = bytes.len();
+            bytes.extend(&debug);
+            let decoded = decode_plan(&bytes).map_err(|_| "Invalid compiler plan")?;
+            let build = decoded
+                .debug
+                .ok_or("Missing compiler version")?
+                .compiler_version;
+            if version.replace(build.clone()).is_some_and(|v| v != build)
+                || executable_hash(&decoded.executable).ok() != Some(PlanHash(hash))
+                || hex(&decoded.executable.header.lineage.0) != compiled.updated_lock.lineage
+            {
+                return Err("Compiler output mismatch".into());
+            }
+            let targets = decoded
+                .executable
+                .sub_plans
+                .values()
+                .filter_map(|item| match item.target {
+                    commonfabric_core_ir::plan::SubPlanTarget::Plan { hash } => Some(hash),
+                    commonfabric_core_ir::plan::SubPlanTarget::Reference { .. } => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            let imports = targets
+                .iter()
+                .map(|id| installed.get(id))
+                .collect::<Option<Vec<_>>>()
+                .ok_or("Unverified compiler import")?;
+            let plan =
+                InstalledPlan::install_with_imports(&bytes[..prefix], PlanHash(hash), &imports)
+                    .map_err(|error| format!("{name}: {error}"))?;
+            if installed.insert(PlanHash(hash), plan).is_some() {
+                return Err("Duplicate compiler declaration".into());
+            }
+            declarations.push((name, decoded.executable, debug, hash));
+        }
+
+        installed.remove(&PlanHash(compiled.plan_hash));
+        Ok(Self {
+            installed,
+            declarations,
+            version: version.ok_or("No compiler version")?,
+            entry: request.entry.clone(),
+            hash: compiled.plan_hash,
+            lock: compiled.updated_lock,
+        })
+    }
+    fn plans(&self) -> HostResult<Vec<SourcePlan<'_>>> {
+        let plans = self
+            .declarations
+            .iter()
+            .map(|(name, plan, debug, _)| {
+                let (module, export) = name.split_once('#')?;
+                Some(SourcePlan {
+                    plan,
+                    entry: if module == "entry" {
+                        &self.entry
+                    } else {
+                        module
+                    },
+                    export,
+                    debug: Some(debug),
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("Invalid declaration")?;
+
+        Ok(plans)
+    }
+}
+
+pub(super) struct Prior {
+    hash: [u8; 32],
+    lock: PlanLock,
+    imports: Imports,
+}
+type Previous = std::collections::BTreeMap<LineageId, Prior>;
+
+impl Live {
+    // The upgrade comparison verifies both roots. A changed dependency
+    // leaves the prior root referring to a hash absent from the new bundle.
+    fn include_prior(&self, lineage: LineageId, installed: &mut Imports) -> HostResult<()> {
+        if let Some(saved) = self.core.running(lineage) {
+            for hash in self.core.lineage_imports(saved)? {
+                let hash = PlanHash(hash);
+                if !installed.contains_key(&hash) {
+                    let bytes = self
+                        .core
+                        .executable_bytes(hash)?
+                        .ok_or("Missing installed import")?;
+                    let imports = installed.values().collect::<Vec<_>>();
+                    let plan = InstalledPlan::install_with_imports(&bytes, hash, &imports)?;
+                    installed.insert(hash, plan);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn previous_locks(&self, actor: core::PrincipalId) -> Result<Previous, AdminError> {
+        let mut locks = Previous::new();
+        for v in self.core.lineages(actor)? {
+            if let Some(hash) = v.bundle_id {
+                let (_, record) = self.core.source(actor, v.lineage)?;
+                let lock = crate::source::decode_bundle(&record)
+                    .ok()
+                    .and_then(|b| b.lock)
+                    .ok_or(call::ReasonClass::Invalid)?;
+                let mut imports = Imports::new();
+                self.include_prior(v.lineage, &mut imports)
+                    .map_err(|_| ReasonClass::Invalid)?;
+                locks.insert(
+                    v.lineage,
+                    Prior {
+                        hash,
+                        lock,
+                        imports,
+                    },
+                );
+            }
+        }
+        Ok(locks)
+    }
+}
+
+pub(super) fn replay(
+    save: Box<core::ReplaySave<'_>>,
+    compiled: &Compilations,
+    peer: &Peer,
+    previous: &mut Previous,
+) -> Result<commonfabric_core_store::log::EventOutcome, AdminError> {
+    let invalid = |_| AdminError::Save(SaveRefusal::Compile);
+    let bundle = save.bundle();
+    let hash = bundle
+        .hash()
+        .map_err(|_| AdminError::Save(SaveRefusal::Compile))?;
+    let (req, response) = compiled
+        .replays
+        .get(&hash.0)
+        .cloned()
+        .and_then(Result::ok)
+        .ok_or(AdminError::Save(SaveRefusal::Compile))?;
+    let CompileResponse::Analyzed {
+        lineage,
+        analysis,
+        executable,
+        bundle_hash,
+    } = response
+    else {
+        return Err(AdminError::Save(SaveRefusal::Compile));
+    };
+    if req.bundle_hash().ok() != Some(bundle_hash) || peer.verified.live(now()).is_err() {
+        return Err(call::ReasonClass::Policy.into());
+    }
+    let compiled = NativeEmitter
+        .emit(&req, &lineage, &analysis, executable)
+        .map_err(|_| AdminError::Save(SaveRefusal::Compile))?;
+    let mut compiled = Prepared::new(&req, compiled).map_err(invalid)?;
+    let mut installed = std::mem::take(&mut compiled.installed);
+    let plans = compiled.plans().map_err(invalid)?;
+    let lineage = plans
+        .last()
+        .ok_or(call::ReasonClass::Invalid)?
+        .plan
+        .header
+        .lineage;
+    let files = SourceFiles {
+        entry: req.entry,
+        modules: req
+            .modules
+            .into_iter()
+            .map(commonfabric_core_ir::bundle::file_bytes)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|_| AdminError::Save(SaveRefusal::Compile))?,
+        lock: bundle.lock.clone().ok_or(call::ReasonClass::Invalid)?,
+    };
+    let hash = files.record(&compiled.version)?.bundle_hash;
+    let lock = compiled
+        .lock
+        .upgrade_snapshot()
+        .map_err(|_| call::ReasonClass::Invalid)?;
+    let mut prior = previous.remove(&lineage);
+    if let Some(p) = &mut prior {
+        installed.append(&mut p.imports);
+    }
+    let previous_lock = prior
+        .as_ref()
+        .map(|p| p.lock.upgrade_snapshot().map(|v| (p.hash, v)))
+        .transpose()
+        .map_err(|_| call::ReasonClass::Invalid)?;
+    let result = with_plan_imports(&mut installed, || {
+        save.install(|| {
+            Ok(CompiledSave {
+                plans: &plans,
+                files: &files,
+                compiler_version: &compiled.version,
+                lock: &lock,
+                previous_lock: previous_lock.as_ref().map(|(h, v)| (Some(*h), v)),
+                consumers: &[],
+                diagnostics: vec![],
+            })
+        })
+    })?;
+    let mut imports = Imports::new();
+    for declaration in &compiled.declarations[..compiled.declarations.len() - 1] {
+        let key = PlanHash(declaration.3);
+        imports.insert(key, installed.remove(&key).ok_or(ReasonClass::Invalid)?);
+    }
+    previous.insert(
+        lineage,
+        Prior {
+            hash,
+            lock: compiled.lock,
+            imports,
+        },
+    );
+    Ok(result)
+}
+
+impl Live {
+    /// Resolves the bundled plan against IDs reserved by earlier releases.
+    pub(super) fn compile_system(
+        &self,
+        pattern: &super::system::Pattern,
+    ) -> HostResult<(CompileRequest, Box<CompiledPlan>)> {
+        let lineage = pattern.plan.header.lineage;
+        let mut request = pattern.request.clone();
+        request.lock = self
+            .core
+            .lineage_lock(lineage)?
+            .map(|bytes| -> HostResult<_> {
+                PlanLock::parse(std::str::from_utf8(&bytes)?)
+                    .map_err(|_| "Invalid system lock".into())
+            })
+            .transpose()?;
+        let compiled = if let Some(lock) = &request.lock {
+            request.lock_mode = LockMode::Update;
+            request.edits = pattern.edits_for(lock);
+            match commonfabric_core_compiler::compile_in_process(&request) {
+                CompileResponse::Analyzed {
+                    executable: Some(compiled),
+                    ..
+                } => compiled,
+                CompileResponse::Rejected(diagnostics) => {
+                    let detail = diagnostics
+                        .iter()
+                        .map(|d| {
+                            format!(
+                                "{}:{}:{} [{}] {}",
+                                d.file, d.line, d.column, d.rule, d.message
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err(
+                        format!("Cannot extend the deployment's system lock: {detail}").into(),
+                    );
+                }
+                CompileResponse::Analyzed {
+                    executable: None, ..
+                } => {
+                    return Err("Cannot extend the deployment's system lock: no executable".into());
+                }
+            }
+        } else {
+            Box::new(pattern.compiled.clone())
+        };
+        Ok((request, compiled))
+    }
+
+    /// Installs a bundled compile through the same owner, lock and revision
+    /// checks as a signed save.
+    pub(super) fn save_system(
+        &mut self,
+        session: core::Session,
+        lineage: LineageId,
+        request: CompileRequest,
+        compiled: Box<CompiledPlan>,
+    ) -> HostResult<()> {
+        let current = self.core.running(lineage);
+        let previous = request
+            .lock
+            .as_ref()
+            .map(PlanLock::upgrade_snapshot)
+            .transpose()
+            .map_err(|_| "Invalid system lock")?;
+        let mut prepared = Prepared::new(&request, compiled)?;
+        let mut imports = std::mem::take(&mut prepared.installed);
+        self.include_prior(lineage, &mut imports)?;
+        let plans = prepared.plans()?;
+        let lock = prepared
+            .lock
+            .upgrade_snapshot()
+            .map_err(|_| "Invalid bundled lock")?;
+        let files = SourceFiles {
+            entry: request.entry,
+            modules: request
+                .modules
+                .into_iter()
+                .map(commonfabric_core_ir::bundle::file_bytes)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| "Invalid bundle bytes")?,
+            lock: prepared
+                .lock
+                .to_json()
+                .map_err(|_| "Invalid bundled lock")?
+                .into_bytes(),
+        };
+        let mut event = [0; 32];
+        getrandom::fill(&mut event).map_err(|_| "Missing system event randomness")?;
+        let result = with_plan_imports(&mut imports, || {
+            self.core.save(
+                session,
+                SaveRequest {
+                    client_event_id: &event,
+                    condition: current.map_or(SaveCondition::Absent, |v| {
+                        SaveCondition::Revision(v.revision)
+                    }),
+                    check: false,
+                    branch: None,
+                    now_ms: now() as i64,
+                    expected_plan_hash: Some(PlanHash(prepared.hash)),
+                },
+                || {
+                    Ok(CompiledSave {
+                        plans: &plans,
+                        files: &files,
+                        compiler_version: &prepared.version,
+                        lock: &lock,
+                        previous_lock: previous
+                            .as_ref()
+                            .map(|p| (current.and_then(|s| s.bundle_id), p)),
+                        consumers: &[],
+                        diagnostics: vec![],
+                    })
+                },
+            )
+        });
+        match result {
+            Ok(core::SaveResult::Saved(_)) => Ok(()),
+            other => Err(format!("System save failed: {other:?}").into()),
+        }
+    }
+}

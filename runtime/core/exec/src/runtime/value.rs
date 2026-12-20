@@ -1,0 +1,778 @@
+//! Values and references crossing the verified execution boundary.
+
+use std::{
+    cell::RefCell,
+    fmt,
+    rc::{Rc, Weak},
+};
+
+use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_kernel::{
+    ExternalIngest, IntegrityAtom, KernelFault, LabelDictionary, TimedLabel,
+};
+
+use super::QueryCursor;
+
+/// RULING-PENDING(LABEL-105) The upload channel binds the server's
+/// receipt identifier to this digest and space across same-space copies.
+pub fn file_evidence(
+    file: &commonfabric_core_store::schema::BlobRef,
+) -> Option<commonfabric_core_kernel::IntegrityAtom> {
+    fn hex(id: &[u8; 32]) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(64);
+        for byte in id {
+            write!(out, "{byte:02x}").expect("hex digit");
+        }
+        out
+    }
+    let upload = file.upload.as_ref()?;
+    Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+        channel: format!("upload/{}", hex(&upload.id)),
+        audience: hex(&file.space),
+        received_at: upload.received_at.to_string(),
+        value_digest: hex(&file.hash),
+    }))
+}
+
+/// A row's stable identity and its owning relation.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct RowKey {
+    pub relation: RelationId,
+    pub id: Id,
+}
+
+/// A reference whose authority and label come from the authenticated snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Reference {
+    Row(RowKey),
+    Field {
+        row: RowKey,
+        field: FieldId,
+        writable: bool,
+    },
+    Handle(Id),
+    /// A pending wire input. Admission binds it to a local handle before execution.
+    ExternalInstance(Box<([u8; 32], Id)>),
+    Pattern {
+        use_id: SubPlanUseId,
+        bindings: PlanTable<InputId, Datum>,
+    },
+}
+
+pub(super) type ScanRows = Rc<Vec<(RowKey, TimedLabel)>>;
+
+/// Mutable storage shared by aliases. The index points into insertion order.
+pub(super) struct LocalCollection {
+    pub datum: Datum,
+    pub index: Option<Box<CollectionIndex>>,
+    pub capacity: usize,
+    // A large relation stays as ordered keys with per-occurrence labels.
+    // Only indexed access or a bounded slice produces a value.
+    pub rows: Option<ScanRows>,
+}
+
+impl LocalCollection {
+    pub fn new(datum: Datum) -> Self {
+        let capacity = match &*datum.value {
+            Value::Array(items) | Value::Set(items) => items.len(),
+            Value::Map(items) => items.len(),
+            _ => unreachable!(),
+        };
+        Self {
+            datum,
+            index: None,
+            rows: None,
+            capacity,
+        }
+    }
+}
+
+/// The height histogram lets a replacement lower the collection's depth.
+#[derive(Default)]
+pub(super) struct CollectionIndex {
+    pub positions: PlanTable<ScalarKey, usize>,
+    pub scanned: usize,
+    heights: [u16; commonfabric_core_oplib::collections::MAX_DEPTH],
+    aliases: usize,
+    pending_selections: usize,
+}
+
+impl CollectionIndex {
+    pub fn add(&mut self, value: &Datum) {
+        self.heights[value.height] += 1;
+        self.aliases += usize::from(value.has_aliases());
+        self.pending_selections += usize::from(value.pending_selection);
+    }
+
+    pub fn remove(&mut self, value: &Datum) {
+        self.heights[value.height] -= 1;
+        self.aliases -= usize::from(value.has_aliases());
+        self.pending_selections -= usize::from(value.pending_selection);
+    }
+
+    pub fn apply(&self, datum: &mut Datum) {
+        datum.height = self
+            .heights
+            .iter()
+            .rposition(|n| *n > 0)
+            .map_or(0, |i| i + 1);
+        datum.nested_aliases = self.aliases != 0;
+        datum.pending_selection = self.pending_selections != 0;
+    }
+}
+
+/// SameValueZero keys. Each verified collection has one declared key type.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum ScalarKey {
+    Undefined,
+    Null,
+    Bool(bool),
+    Int(i64),
+    Number(u64),
+    Decimal(i64, u32),
+    Text(Text),
+    Principal(Text),
+    Time(i64),
+    Date(i64),
+    Enum(u32),
+    Union(u32, Box<Self>),
+    Bytes(Bytes),
+    Opaque(Bytes),
+    Row(RowKey),
+    Handle(Id),
+    Field(RowKey, FieldId, bool),
+}
+
+impl ScalarKey {
+    pub fn new(value: &Value) -> Option<Self> {
+        Some(match value.key_payload() {
+            Value::Undefined => Self::Undefined,
+            Value::Null => Self::Null,
+            Value::Bool(v) => Self::Bool(*v),
+            Value::Int(v) => Self::Int(*v),
+            Value::Number(v) => Self::Number(if f64::from_bits(v.bits()) == 0.0 {
+                0
+            } else {
+                v.bits()
+            }),
+            Value::Decimal { coefficient, scale } => Self::Decimal(*coefficient, *scale),
+            Value::Text(v) => Self::Text(v.clone()),
+            Value::Principal(v) => Self::Principal(v.clone()),
+            Value::Time(v) => Self::Time(*v),
+            Value::Date(v) => Self::Date(*v),
+            Value::Enum(v) => Self::Enum(*v),
+            Value::Union { tag, payload } => {
+                Self::Union(*tag, Box::new(Self::new(&payload.value)?))
+            }
+            Value::Bytes(v) => Self::Bytes(v.clone()),
+            Value::Opaque(v) => Self::Opaque(v.clone()),
+            Value::Reference(Reference::Row(v)) => Self::Row(v.clone()),
+            Value::Reference(Reference::Handle(v)) => Self::Handle(*v),
+            Value::Reference(Reference::Field {
+                row,
+                field,
+                writable,
+            }) => Self::Field(row.clone(), *field, *writable),
+            _ => return None,
+        })
+    }
+}
+
+/// A value with its own label. Nested data retains labels on its components.
+#[derive(Clone)]
+#[cfg_attr(target_arch = "wasm32", repr(C))]
+pub struct Datum {
+    // Put the discriminant niche first on Wasm so Option and Result
+    // can copy the remaining fields together.
+    nested_aliases: bool,
+    // Selection follows projections and aliases, even after a snapshot.
+    // Only paths with deferred work need rebuilding at the boundary.
+    pub(super) pending_selection: bool,
+    pub(super) selected: bool,
+    pub value: Rc<Value>,
+    pub(super) query_cursor: Option<Rc<QueryCursor>>,
+    height: usize,
+    pub label: TimedLabel,
+    pub(super) alias: Option<Weak<RefCell<LocalCollection>>>,
+}
+
+impl fmt::Debug for Datum {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Datum")
+            .field("value", &self.value)
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+impl PartialEq for Datum {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value && self.label == other.label
+    }
+}
+
+impl Eq for Datum {}
+
+// The allocation budget is the same on native and WASM.
+const DATUM_ACCOUNTED_BYTES: usize = 64;
+const OBJECT_ENTRY_ACCOUNTED_BYTES: usize = 128;
+const VALUE_ACCOUNTED_BYTES: usize = 128;
+const BTREE_NODE_ACCOUNTED_BYTES: usize = 11 * (DATUM_ACCOUNTED_BYTES + 8) + 128;
+const _: () = assert!(DATUM_ACCOUNTED_BYTES >= core::mem::size_of::<Datum>());
+const _: () = assert!(8 >= core::mem::size_of::<FieldId>());
+const _: () = assert!(8 >= core::mem::size_of::<InputId>());
+const _: () = assert!(OBJECT_ENTRY_ACCOUNTED_BYTES >= core::mem::size_of::<(Text, Datum)>());
+const _: () = assert!(
+    VALUE_ACCOUNTED_BYTES >= core::mem::size_of::<Value>() + 2 * core::mem::size_of::<usize>()
+);
+
+impl Datum {
+    /// Labels a scalar or the shape of a compound value.
+    pub fn new(value: Value, label: TimedLabel) -> Self {
+        let (height, nested_aliases, pending_selection) = value.shape();
+        Self {
+            value: Rc::new(value),
+            label,
+            query_cursor: None,
+            height,
+            nested_aliases,
+            pending_selection,
+            selected: false,
+            alias: None,
+        }
+    }
+
+    /// Returns the saved order position of a row returned by a window query.
+    /// The host labels an opaque cursor token with this datum's label.
+    pub fn query_cursor(&self) -> Option<&QueryCursor> {
+        self.query_cursor.as_deref()
+    }
+
+    pub(super) fn replace_data(&mut self, other: &Self) {
+        self.value = other.value.clone();
+        self.height = other.height;
+        self.nested_aliases = other.nested_aliases;
+        self.selected |= other.selected;
+        self.pending_selection = other.pending_selection || (self.selected && self.height != 0);
+    }
+
+    pub(super) fn fits_child(&self) -> bool {
+        self.height < commonfabric_core_oplib::collections::MAX_DEPTH
+    }
+
+    pub(super) fn refresh_shape(&mut self) {
+        (self.height, self.nested_aliases, self.pending_selection) = self.value.shape();
+    }
+
+    pub(super) fn append_child(&mut self, child: &Datum) {
+        self.height = self.height.max(child.height + 1);
+        self.nested_aliases |= child.has_aliases();
+        self.pending_selection |= child.pending_selection;
+    }
+
+    /// Selection drops authorship on this path and on later projections of its fields.
+    pub(crate) fn strip_authorship(
+        &mut self,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), KernelFault> {
+        self.label = labels.without_authorship(&self.label)?;
+        self.mark_selected();
+        Ok(())
+    }
+
+    pub(super) fn mark_selected(&mut self) {
+        self.pending_selection |= !self.selected && self.height != 0;
+        self.selected = true;
+    }
+
+    pub(super) fn has_aliases(&self) -> bool {
+        self.alias.is_some() || self.nested_aliases
+    }
+
+    /// Visits the children in the value's deterministic structural order.
+    pub fn children(&self) -> impl Iterator<Item = &Self> {
+        self.value.children()
+    }
+}
+
+impl Value {
+    /// Collects shape properties in one traversal of the immediate children.
+    fn shape(&self) -> (usize, bool, bool) {
+        let mut height = 0;
+        let mut aliases = false;
+        let mut pending = false;
+        for child in self.children() {
+            height = height.max(child.height.saturating_add(1));
+            aliases |= child.has_aliases();
+            pending |= child.pending_selection;
+        }
+        (height, aliases, pending)
+    }
+
+    /// Estimates the allocation of this value's own data and shared child slots.
+    pub(crate) fn allocation_bytes(&self) -> usize {
+        let payload = match self {
+            Self::Text(text) | Self::Principal(text) => text.index_key().len(),
+            Self::Bytes(bytes) | Self::Opaque(bytes) => bytes.0.len(),
+            Self::Record(fields) => btree_allocation_bytes(fields.len()),
+            Self::Object(fields) => fields.iter().fold(0_usize, |bytes, (name, _)| {
+                bytes
+                    .saturating_add(OBJECT_ENTRY_ACCOUNTED_BYTES)
+                    .saturating_add(name.index_key().len())
+            }),
+            Self::Array(values) | Self::Set(values) => {
+                values.len().saturating_mul(DATUM_ACCOUNTED_BYTES)
+            }
+            Self::Map(entries) => entries.len().saturating_mul(2 * DATUM_ACCOUNTED_BYTES),
+            Self::Blob(file) => 80 + file.media_type.len(),
+            Self::Upload(input) => 104 + input.0.media_type.len() + input.1.len(),
+            Self::Vector { components, .. } => components.len().saturating_mul(4),
+            Self::Reference(Reference::Pattern { bindings, .. }) => {
+                btree_allocation_bytes(bindings.len())
+            }
+            _ => 0,
+        };
+        payload.saturating_add(VALUE_ACCOUNTED_BYTES)
+    }
+
+    commonfabric_core_oplib::select_build! {
+        browser {
+            /// Traverses flat tables and vectors without boxing a separate
+            /// iterator for every container shape.
+            pub(crate) fn children(&self) -> impl Iterator<Item = &Datum> {
+                (0..).map_while(|index| self.child(index))
+            }
+
+            #[inline(never)]
+            fn child(&self, index: usize) -> Option<&Datum> {
+                match self {
+                    Value::Record(fields) => fields.values().nth(index),
+                    Value::Object(fields) => Some(&fields.get(index)?.1),
+                    Value::Array(values) | Value::Set(values) => values.get(index),
+                    Value::Map(entries) => {
+                        let (key, value) = entries.get(index / 2)?;
+                        Some(if index.is_multiple_of(2) { key } else { value })
+                    }
+                    Value::Union { payload, .. } | Value::Some(payload) => {
+                        (index == 0).then_some(payload)
+                    }
+                    Value::Reference(Reference::Pattern { bindings, .. }) => {
+                        bindings.values().nth(index)
+                    }
+                    _ => None,
+                }
+            }
+        }
+        full {
+            /// Visits the children in the value's deterministic structural order.
+            pub(crate) fn children(&self) -> Box<dyn Iterator<Item = &Datum> + '_> {
+                match self {
+                    Value::Record(fields) => Box::new(fields.values()),
+                    Value::Object(fields) => Box::new(fields.iter().map(|(_, value)| value)),
+                    Value::Array(values) | Value::Set(values) => Box::new(values.iter()),
+                    Value::Map(entries) => Box::new(entries.iter().flat_map(|(k, v)| [k, v])),
+                    Value::Union { payload, .. } | Value::Some(payload) => {
+                        Box::new(std::iter::once(payload))
+                    }
+                    Value::Reference(Reference::Pattern { bindings, .. }) => Box::new(bindings.values()),
+                    _ => Box::new(std::iter::empty()),
+                }
+            }
+        }
+    }
+
+    /// Bounds the height of newly assembled trees before they can be nested again.
+    pub(super) fn exceeds_depth(&self) -> bool {
+        self.children()
+            .any(|child| child.height >= commonfabric_core_oplib::collections::MAX_DEPTH)
+    }
+}
+
+/// Bounds a cloned B-tree with 11 slots per node and at least five occupied
+/// slots per non-root node. The root can retain a node even when empty. The
+/// per-node charge includes the child pointers, metadata, and alignment.
+pub(super) fn btree_allocation_bytes(entries: usize) -> usize {
+    (1 + entries.saturating_sub(1) / 5).saturating_mul(BTREE_NODE_ACCOUNTED_BYTES)
+}
+
+/// Portable function values. An optional carries its shape separately from its payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Value {
+    Undefined,
+    Null,
+    Some(Datum),
+    Bool(bool),
+    Int(i64),
+    Number(Number),
+    Decimal {
+        coefficient: i64,
+        scale: u32,
+    },
+    Text(Text),
+    Trusted(PolicyId, Text),
+    Blob(Box<commonfabric_core_store::schema::BlobRef>),
+    /// An event input awaiting admission at the host boundary.
+    Upload(Box<(commonfabric_core_store::schema::BlobRef, Vec<u8>)>),
+    Bytes(Bytes),
+    Principal(Text),
+    Time(i64),
+    Date(i64),
+    Opaque(Bytes),
+    Enum(u32),
+    Record(PlanTable<u32, Datum>),
+    Object(Vec<(Text, Datum)>),
+    Union {
+        tag: u32,
+        payload: Datum,
+    },
+    Array(Vec<Datum>),
+    Map(Vec<(Datum, Datum)>),
+    Set(Vec<Datum>),
+    Reference(Reference),
+    Vector {
+        origin: VectorOrigin,
+        components: Vec<Component>,
+    },
+    Reason(UnavailableReason),
+}
+
+impl Value {
+    /// Charges for the scalar payload and the tag of each enclosing union.
+    pub(super) fn key_allocation_bytes(&self) -> usize {
+        match self.key_payload() {
+            Self::Union { payload, .. } => {
+                VALUE_ACCOUNTED_BYTES.saturating_add(payload.value.key_allocation_bytes())
+            }
+            value => value.allocation_bytes(),
+        }
+    }
+
+    /// A present optional shares its key with its payload.
+    pub(super) fn key_payload(&self) -> &Self {
+        let mut value = self;
+        while let Self::Some(inner) = value {
+            value = &inner.value;
+        }
+        value
+    }
+
+    /// Compares key contents with SameValueZero. Callers observe labels separately.
+    /// Ordinary datum equality still distinguishes labels and signed zeros.
+    pub(crate) fn same_key(&self, other: &Self) -> bool {
+        match (self.key_payload(), other.key_payload()) {
+            (Self::Number(a), Self::Number(b)) => {
+                let (a, b) = (f64::from_bits(a.bits()), f64::from_bits(b.bits()));
+                commonfabric_core_oplib::collections::number_equal(a, b, true)
+            }
+            (Self::Record(a), Self::Record(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((k, x), (l, y))| k == l && x.value.same_key(&y.value))
+            }
+            (Self::Object(a), Self::Object(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((k, x), (l, y))| k == l && x.value.same_key(&y.value))
+            }
+            (Self::Array(a), Self::Array(b)) | (Self::Set(a), Self::Set(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.value.same_key(&y.value))
+            }
+            (Self::Map(a), Self::Map(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|((k, x), (l, y))| {
+                        k.value.same_key(&l.value) && x.value.same_key(&y.value)
+                    })
+            }
+            (Self::Union { tag: a, payload: x }, Self::Union { tag: b, payload: y }) => {
+                a == b && x.value.same_key(&y.value)
+            }
+            (
+                Self::Vector {
+                    origin: a,
+                    components: x,
+                },
+                Self::Vector {
+                    origin: b,
+                    components: y,
+                },
+            ) => {
+                a == b
+                    && x.len() == y.len()
+                    && x.iter()
+                        .zip(y)
+                        .all(|(u, v)| f32::from_bits(u.bits()) == f32::from_bits(v.bits()))
+            }
+            (Self::Blob(a), Self::Blob(b)) => {
+                a.space == b.space
+                    && a.hash == b.hash
+                    && a.media_type == b.media_type
+                    && a.size == b.size
+            }
+            (left, right) => left == right,
+        }
+    }
+
+    /// Decodes a verified plan constant and labels its complete shape.
+    pub(crate) fn literal(value: &Literal, label: &TimedLabel) -> Self {
+        let child = |value: &Literal| Datum::new(Self::literal(value, label), label.clone());
+        match value {
+            Literal::Unit | Literal::None => Self::Undefined,
+            Literal::Bool { value } => Self::Bool(*value),
+            Literal::Number { value } => Self::Number(*value),
+            Literal::Int { value } => Self::Int(*value),
+            Literal::Decimal { coefficient, scale } => Self::Decimal {
+                coefficient: *coefficient,
+                scale: *scale,
+            },
+            Literal::String { value } => Self::Text(value.clone()),
+            Literal::Bytes { value } => Self::Bytes(value.clone()),
+            Literal::Time { ticks } => Self::Time(*ticks),
+            Literal::Date { days } => Self::Date(*days),
+            Literal::Opaque { value } => Self::Opaque(value.clone()),
+            Literal::Enum { tag } => Self::Enum(*tag),
+            Literal::Record { fields } => Self::Record(crate::table(crate::map_vec(fields, |f| {
+                (f.field, child(&f.value))
+            }))),
+            Literal::Array { elements } => Self::Array(crate::map_vec(elements, child)),
+            Literal::Union { tag, payload } => Self::Union {
+                tag: *tag,
+                payload: child(payload),
+            },
+            Literal::Some { value } => Self::Some(child(value)),
+            Literal::Vector { origin, components } => Self::Vector {
+                origin: origin.clone(),
+                components: components.clone(),
+            },
+        }
+    }
+}
+
+#[test]
+fn union_scalar_keys_agree_in_scans_and_indexes() {
+    use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
+
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let restricted = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::Expires(5)]],
+            ..Label::default()
+        })
+        .unwrap();
+    let union = |tag, value, label| Value::Union {
+        tag,
+        payload: Datum::new(value, label),
+    };
+    let number = |n, label| union(0, Value::Number(Number::new(n)), label);
+    let zero = number(0.0, public.clone());
+    let text = union(1, Value::Text("0".into()), restricted.clone());
+    for (stored, probe) in [
+        (number(-0.0, public.clone()), zero.clone()),
+        (number(0.0, restricted.clone()), zero.clone()),
+        (
+            number(f64::NAN, restricted),
+            number(f64::NAN, public.clone()),
+        ),
+        (
+            text.clone(),
+            union(1, Value::Text("0".into()), public.clone()),
+        ),
+        (Value::Some(Datum::new(zero.clone(), public)), zero.clone()),
+    ] {
+        assert!(stored.same_key(&probe));
+        let key = ScalarKey::new(&stored).expect("scalar union key");
+        assert!(Some(key) == ScalarKey::new(&probe));
+    }
+    assert!(!zero.same_key(&text));
+    assert!(ScalarKey::new(&zero) != ScalarKey::new(&text));
+}
+
+#[test]
+fn record_keys_compare_nested_values_independently_of_labels() {
+    use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
+
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let secret = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::Expires(5)]],
+            ..Label::default()
+        })
+        .unwrap();
+    let record = |field, n, label| {
+        let number = Datum::new(Value::Number(Number::new(n)), label);
+        let item = Datum::new(Value::Some(number), public.clone());
+        Value::Record(PlanTable::from([(
+            field,
+            Datum::new(Value::Array(vec![item]), public.clone()),
+        )]))
+    };
+    let zero = record(1, 0.0, public.clone());
+    let labeled = record(1, 0.0, secret.clone());
+    assert_ne!(zero, labeled);
+    assert!(zero.same_key(&labeled));
+    assert!(zero.same_key(&record(1, -0.0, public.clone())));
+    assert!(record(1, f64::NAN, secret.clone()).same_key(&record(1, f64::NAN, public.clone())));
+    assert!(!zero.same_key(&record(1, 1.0, secret.clone())));
+    assert!(!zero.same_key(&record(2, 0.0, secret)));
+    assert!(!zero.same_key(&Value::Record(PlanTable::new())));
+    assert!(ScalarKey::new(&zero).is_none());
+}
+
+#[test]
+fn optional_scalar_keys_agree_in_scans_and_indexes() {
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    let some = |value| Value::Some(Datum::new(value, public.clone()));
+    let bare = Value::Number(Number::new(0.0));
+    let wrapped = some(Value::Number(Number::new(-0.0)));
+    assert!(wrapped.same_key(&bare));
+    assert!(bare.same_key(&wrapped));
+    assert!(wrapped.same_key(&some(bare.clone())));
+    assert!(!wrapped.same_key(&Value::Undefined));
+    assert!(ScalarKey::new(&wrapped) == ScalarKey::new(&bare));
+}
+
+#[test]
+fn children_keep_map_pairs_and_visit_record_and_binding_keys_in_order() {
+    let label = commonfabric_core_kernel::LabelDictionary::new().public();
+    let datum = |n| Datum::new(Value::Int(n), label.clone());
+    let pairs = Value::Map(vec![(datum(3), datum(1)), (datum(2), datum(4))]);
+    assert!(
+        pairs
+            .children()
+            .eq([&datum(3), &datum(1), &datum(2), &datum(4)])
+    );
+    let record = Value::Record(PlanTable::from([(2, datum(2)), (1, datum(1))]));
+    assert!(record.children().eq([&datum(1), &datum(2)]));
+    let reference = Value::Reference(Reference::Pattern {
+        use_id: SubPlanUseId(0),
+        bindings: PlanTable::from([(InputId(2), datum(2)), (InputId(1), datum(1))]),
+    });
+    assert!(reference.children().eq([&datum(1), &datum(2)]));
+}
+
+#[test]
+fn direct_input_is_neither_authorship_nor_ingest_evidence() {
+    use commonfabric_core_kernel::{
+        IntegrityMatchEnv, IntegrityPattern, integrity_satisfies_floor, join_integrity,
+    };
+    let marker = [super::direct_event("did:alice".into())];
+    assert!(join_integrity(&marker, &marker).is_empty());
+    for floor in [
+        IntegrityPattern::AuthoredBy {
+            sender: Some("did:alice".into()),
+            message_id: None,
+        },
+        IntegrityPattern::ExternalIngest {
+            channel: None,
+            audience: None,
+            kind: None,
+            pinned_source: None,
+            received_at: None,
+            value_digest: None,
+        },
+    ] {
+        assert!(!integrity_satisfies_floor(
+            &marker,
+            &[floor],
+            &IntegrityMatchEnv {
+                value_digest: Some(""),
+                ..Default::default()
+            }
+        ));
+    }
+}
+
+#[test]
+fn same_key_compares_ordered_collections_and_tagged_payloads_without_labels() {
+    use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
+
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let secret = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::Expires(5)]],
+            ..Label::default()
+        })
+        .unwrap();
+    let nested = |tag, n: f32, label: &TimedLabel| {
+        let datum = |value| Datum::new(value, label.clone());
+        let number = datum(Value::Number(Number::new(n.into())));
+        let vector = datum(Value::Vector {
+            origin: VectorOrigin::Numbers,
+            components: vec![Component::new(n).unwrap()],
+        });
+        let items = datum(Value::Set(vec![number.clone(), vector]));
+        Value::Union {
+            tag,
+            payload: datum(Value::Map(vec![(number, items)])),
+        }
+    };
+    let zero = nested(1, 0., &public);
+    assert!(zero.same_key(&nested(1, -0., &secret)));
+    assert!(!zero.same_key(&nested(1, 1., &public)));
+    assert!(!zero.same_key(&nested(2, 0., &public)));
+    let tagged = |tag| Value::Union {
+        tag,
+        payload: Datum::new(Value::Int(1), public.clone()),
+    };
+    assert!(!tagged(1).same_key(&tagged(2)));
+    assert!(ScalarKey::new(&tagged(1)) != ScalarKey::new(&tagged(2)));
+
+    let item = |i| Datum::new(Value::Int(i), public.clone());
+    let set = |a, b| Value::Set(vec![item(a), item(b)]);
+    let map = |a, b| Value::Map(vec![(item(a), item(a)), (item(b), item(b))]);
+    assert!(!set(1, 2).same_key(&set(2, 1)));
+    assert!(!map(1, 2).same_key(&map(2, 1)));
+    assert!(!map(1, 2).same_key(&Value::Map(vec![])));
+    assert!(!map(1, 2).same_key(&Value::Map(vec![(item(1), item(1)), (item(2), item(3))])));
+    let vector = |n| Value::Vector {
+        origin: VectorOrigin::Numbers,
+        components: vec![Component::new(n).unwrap()],
+    };
+    assert!(!vector(0.).same_key(&vector(1.)));
+}
+
+#[test]
+fn same_key_uses_blob_identity_without_upload_evidence() {
+    use commonfabric_core_store::schema::{BlobRef, Upload};
+
+    let file = BlobRef {
+        space: [1; 32],
+        hash: [2; 32],
+        media_type: "text/plain".into(),
+        size: 42,
+        upload: Some(Box::new(Upload {
+            id: [3; 32],
+            received_at: 7,
+        })),
+    };
+    let blob = |file| Value::Blob(Box::new(file));
+    let stored = blob(file.clone());
+    let projected = blob(BlobRef {
+        upload: None,
+        ..file.clone()
+    });
+    assert_ne!(stored, projected);
+    assert!(stored.same_key(&projected));
+    assert!(!stored.same_key(&blob(BlobRef {
+        space: [4; 32],
+        ..file.clone()
+    })));
+    assert!(!stored.same_key(&blob(BlobRef {
+        hash: [4; 32],
+        ..file.clone()
+    })));
+    assert!(!stored.same_key(&blob(BlobRef {
+        size: 43,
+        ..file.clone()
+    })));
+    assert!(!stored.same_key(&blob(BlobRef {
+        media_type: "text/html".into(),
+        ..file
+    })));
+}

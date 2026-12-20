@@ -36,7 +36,7 @@ cause. Temporary optimistic-navigation logging in another default-on run
 observed the initial notebook navigation and a passing reload, not the
 intermittent final-Create divergence. Runtime logging was restored afterward.
 
-The governing [speculation contract](../../../specs/server-side-execution/speculation.md#2-what-may-speculate)
+The governing [speculation contract](../../specs/server-side-execution/v2/speculation.md#2-what-may-speculate)
 explicitly permits an optimistic navigation to stand when the authoritative
 branch computes no navigation. It provides no withdrawal mechanism. The
 existing notebook scenario in `packages/patterns/integration/default-app.test.ts`

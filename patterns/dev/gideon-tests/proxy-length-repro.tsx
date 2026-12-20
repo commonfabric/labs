@@ -1,62 +1,43 @@
 // PATTERN TIER: fixture — scaffolding that pins a bug or drives the
-// runtime. Do not copy from this file. Tiers: patterns/index.md
-/**
- * Minimal pattern exposing a computed array and a string output.
- * Used to reproduce the .length bug on reactive proxy values.
- *
- * The bug: accessing .length on computed arrays or string outputs
- * from a pattern instance returns undefined instead of the actual length.
- */
+// runtime. Do not copy from this file. Tiers: patterns/README.md
+/** Checks direct and copied lengths of a list and its filtered view. */
+
 import {
-  action,
-  computed,
-  Default,
-  NAME,
+  type Default,
+  handler,
   pattern,
-  Stream,
-  Writable,
-} from "commonfabric";
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+// deno-lint-ignore ban-types -- Clicks carry no data.
+type Click = {};
 
 interface Item {
   name: string;
 }
 
-interface Input {
-  items: Writable<Item[] | Default<[]>>;
-}
+type State = { items: Default<Item[], []> };
 
-export interface Output {
-  [NAME]: string;
-  items: Item[];
-  filteredItems: Item[];
-  label: string;
-  itemCount: number;
-  addItem: Stream<void>;
-}
+const addItem = handler<Click, State>((_, s) => {
+  s.items.push({ name: `Item ${s.items.length + 1}` });
+});
 
-export default pattern<Input, Output>(({ items }) => {
-  const addItem = action(() => {
-    const current = items.get();
-    items.set([...current, { name: `Item ${current.length + 1}` }]);
-  });
-
-  // Computed array derived from the input
-  const filteredItems = computed(() =>
-    items.get().filter((i) => i.name !== "")
-  );
-
-  // Computed string
-  const label = computed(() => `Total: ${items.get().length}`);
-
-  // Computed count (for comparison)
-  const itemCount = computed(() => items.get().length);
-
+export default pattern((s: PatternState<State>) => {
+  const items = s.items.map((row) => ({ name: row.name }));
+  const filteredItems = s.items.filter((i) => i.name !== "").map((row) => ({
+    name: row.name,
+  }));
+  const label = `Total: ${s.items.length}`;
   return {
-    [NAME]: "Proxy Length Repro",
+    name: "Proxy Length Repro",
     items,
     filteredItems,
     label,
-    itemCount,
-    addItem,
+    labelLength: label.length,
+    itemCount: s.items.length,
+    copyLength: Array.from(items).length,
+    filteredLength: filteredItems.length,
+    filteredCopyLength: Array.from(filteredItems).length,
+    addItem: addItem(s),
   };
 });

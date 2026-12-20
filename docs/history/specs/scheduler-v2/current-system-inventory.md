@@ -7,7 +7,7 @@ reason: "Point-in-time inventory of the v1 scheduler's mechanisms and their v2 d
 
 # Scheduler v1 — Mechanism Inventory and v2 Disposition
 
-> **Status**: Companion to [`README.md`](../../../specs/scheduler-v2/README.md) (the v2 spec). Snapshot
+> **Status**: Companion to [`README.md`](README.md) (the v2 spec). Snapshot
 > of the implementation as of June 2026 (`packages/runner/src/scheduler.ts` +
 > `packages/runner/src/scheduler/*`, ~13k lines).
 

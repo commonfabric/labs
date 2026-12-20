@@ -1,0 +1,31 @@
+{
+  "schema": {
+    "name": "HandleTable",
+    "revision": 2
+  },
+  "session": "ses_830c",
+  "entries": [
+    {
+      "handle": "h_q3n5",
+      "referent": {
+        "identity": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+        "kind": "row",
+        "space": "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV",
+        "label": {
+          "confidentiality": [
+            [
+              {
+                "user": "did:key:z6MkAda"
+              }
+            ]
+          ],
+          "integrity": []
+        },
+        "shape": "row"
+      },
+      "source": {
+        "request": "order"
+      }
+    }
+  ]
+}

@@ -20,6 +20,7 @@ the checker splices the block into the matching scaffold before running
 `deno check`:
 
 ```text
+// Shown as a compiled pattern.           standalone module using pattern-language JSX
 // Shown at module scope.                 top level of a module
 // Shown inside a pattern body.           inside a function body
 // Shown as JSX element children.         inside a JSX fragment (must contain JSX)

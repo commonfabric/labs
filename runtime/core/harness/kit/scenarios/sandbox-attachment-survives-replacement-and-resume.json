@@ -1,0 +1,210 @@
+{
+  "title": "An image shown before a file is replaced is identical after the session resumes",
+  "tier": 2,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-47"
+    ],
+    "does": "Ends an interrupted run instead of resuming the model request."
+  },
+  "checks": {
+    "clauses": [
+      "AH-OBS-1",
+      "AH-OBS-2"
+    ],
+    "requirements": [
+      "AGENT-48"
+    ],
+    "tests": [
+      "T-HTEST-5"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "attachments": {
+        "media_types": [
+          "image/png"
+        ],
+        "max_bytes": 100
+      },
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "view_image",
+            "write_file"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "sandbox": [
+      {
+        "path": "loaf.png",
+        "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "view_image",
+                "input": {
+                  "path": "loaf.png"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "write_file",
+                "input": {
+                  "path": "loaf.png",
+                  "content": "replacement"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        },
+        "hold": true
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Run the sandbox checks.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "restart": {
+        "step": 3
+      }
+    },
+    {
+      "release": {
+        "step": 3
+      }
+    },
+    {
+      "await_run_end": {}
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 4
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "body": [
+          {
+            "pointer": "/input/2/output/1/image_url",
+            "equals": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "body": [
+          {
+            "pointer": "/input/2/output/1/image_url",
+            "equals": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 4,
+        "body": [
+          {
+            "pointer": "/input/2/output/1/image_url",
+            "equals": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "view_image"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "write_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

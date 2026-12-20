@@ -1,0 +1,624 @@
+//! Client-side construction of publication statements and unreviewed
+//! owner calls. Only the session's local key signs a publication.
+
+use commonfabric_core_identity::{
+    Kind, MlDsa65Did,
+    releases::{
+        Action, PublicationStatement, Replacement, SignedStatement, Statement, verify_statement,
+    },
+};
+use commonfabric_core_protocol::{outcome::Value, space::arguments};
+
+use crate::{
+    Address, Client, Credentials, Entity, Id, Json, Read, Result, at, fixed, json, now,
+    parse_lenient, space, usage,
+};
+pub use commonfabric_core_protocol::admin::{Apply, Audience, Mode, Settings};
+
+/// The absence of a target denotes a standing follow.
+pub struct Source {
+    pub address: Address,
+    pub lineage: Id,
+    pub publisher: MlDsa65Did,
+}
+
+pub struct Publish {
+    pub audience: Option<Audience>,
+    pub base: u64,
+    pub offer_source: bool,
+}
+
+pub(crate) fn space_id(base: &Address) -> Result<Id> {
+    if base.entity().is_some() || !base.tokens().is_empty() {
+        return Err(usage("Expected space address").into());
+    }
+    space(base)
+}
+
+fn export(base: &Address, name: &str) -> Result<Address> {
+    space_id(base)?;
+    at(base, Entity::SpaceInstance, vec![name.into()])
+}
+
+fn follow_args(source: Option<&Source>, settings: Settings) -> Result<Json> {
+    let mut args = json!({"mode":settings.mode as u32, "holdMs":hex::encode(settings.hold_ms.to_le_bytes()),"keepsSource":settings.keeps_source});
+    if let Some(source) = source {
+        args["lineage"] = json!(hex::encode(source.lineage));
+        args["sourceAddress"] = json!(source.address.to_string());
+        args["sourceSpace"] = json!(hex::encode(space_id(&source.address)?));
+        args["publisher"] = json!(hex::encode(source.publisher.digest()));
+    }
+    Ok(args)
+}
+
+fn apply_args(lineage: Id, target: Apply) -> Result<Json> {
+    let mut args = json!({"lineage":hex::encode(lineage)});
+    match target {
+        Apply::Release(0) => return Err(usage("Expected a positive release number").into()),
+        Apply::Release(n) => args["number"] = json!(hex::encode(n.to_le_bytes())),
+        Apply::Replacement(hash) => args["deprecation"] = json!(hex::encode(hash)),
+    }
+    Ok(args)
+}
+
+fn parameters(lineage: Id) -> Result<Vec<u8>> {
+    let record =
+        arguments(&[(1, Value::Bytes(lineage.to_vec()))].into()).ok_or("Invalid lineage")?;
+    // A positional query omits the field ID of the reserved argument.
+    Ok([&record[..4], &record[8..]].concat())
+}
+
+fn sign(
+    credentials: &Credentials,
+    publisher: &MlDsa65Did,
+    source: Id,
+    lineage: Id,
+    previous: Option<&SignedStatement>,
+    action: Action,
+) -> Result<SignedStatement> {
+    if credentials
+        .chain
+        .iter()
+        .any(|link| link.kind == Kind::ActsFor)
+    {
+        return Err(usage("Publishing requires a represents-only session").into());
+    }
+    let last = match previous.map(|s| &s.statement) {
+        None => 0,
+        Some(Statement::Publication(p))
+            if p.source_space.digest() == source
+                && p.lineage == lineage
+                && p.next_publisher() == publisher =>
+        {
+            p.number
+        }
+        _ => return Err("Unexpected publication head".into()),
+    };
+    let number = if matches!(action, Action::Release { .. }) {
+        last.checked_add(1).ok_or("Release number overflow")?
+    } else {
+        last
+    };
+    let signed = Statement::Publication(PublicationStatement {
+        publisher: publisher.clone(),
+        source_space: MlDsa65Did::from_digest(source),
+        lineage,
+        number,
+        previous: previous.map(SignedStatement::digest).transpose()?,
+        chain: credentials.chain.clone(),
+        action,
+    })
+    .sign(&credentials.signer)?;
+    verify_statement(&signed, previous, publisher, now())?;
+    Ok(signed)
+}
+
+fn field<'a>(row: &'a Json, id: &str) -> Result<&'a str> {
+    row[id]
+        .as_str()
+        .ok_or_else(|| format!("Missing catalog field {id}").into())
+}
+
+fn release(row: &Json, options: &Publish) -> Result<Action> {
+    let hashes = hex::decode(field(row, "8")?)?;
+    if !hashes.len().is_multiple_of(32) {
+        return Err("Invalid subplan hashes".into());
+    }
+    Ok(Action::Release {
+        plan: fixed(field(row, "2")?)?,
+        revision: row["3"].as_u64().ok_or("Missing revision")?,
+        lock: fixed(field(row, "7")?)?,
+        subplans: hashes
+            .chunks_exact(32)
+            .map(|h| h.try_into().unwrap())
+            .collect(),
+        bundle: if options.offer_source {
+            Some(fixed(field(row, "5")?)?)
+        } else {
+            None
+        },
+        base: options.base,
+        issued_at_ms: 0,
+    })
+}
+
+impl Client {
+    /// Resolves a system publication at this session's signed deployment.
+    pub fn system_source(&self, name: &str, lineage: Id) -> Option<Source> {
+        let listing = self.system_patterns.as_ref()?;
+        if listing[name] != hex::encode(lineage) || listing["publisher"] != self.deployment.as_str()
+        {
+            return None;
+        }
+        let space: MlDsa65Did = listing["space"].as_str()?.parse().ok()?;
+        Some(Source {
+            address: Address::new(
+                self.authority.clone(),
+                Some(space.to_string()),
+                None,
+                vec![],
+            )
+            .ok()?,
+            lineage,
+            publisher: self.deployment.clone(),
+        })
+    }
+
+    async fn owner_call(&mut self, base: &Address, verb: &str, args: Json, id: Id) -> Result<Json> {
+        self.call(&export(base, verb)?, args, id, &mut |_| {
+            Err("Unexpected review challenge".into())
+        })
+        .await
+    }
+
+    /// Records a lineage or standing follow without a terminal gesture.
+    pub async fn follow_releases(
+        &mut self,
+        base: &Address,
+        source: Option<&Source>,
+        settings: Settings,
+        id: Id,
+    ) -> Result<Json> {
+        let mut args = follow_args(source, settings)?;
+        if let Some(s) = source
+            && self.credentials.signer.did() == &self.principal
+        {
+            let mut proof = self.principal.digest().to_vec();
+            proof.extend((now() + 3_600_000).to_le_bytes());
+            let claim = [
+                b"cf-row/releases/viewer\0".as_slice(),
+                &self.deployment.digest(),
+                &space_id(&s.address)?,
+                &s.lineage,
+                &proof,
+            ]
+            .concat();
+            proof.extend(self.credentials.signer.try_sign(&claim)?);
+            args["viewerProof"] = json!(hex::encode(proof));
+        }
+        self.owner_call(base, "follow", args, id).await
+    }
+
+    pub async fn unfollow(&mut self, base: &Address, lineage: Option<Id>, id: Id) -> Result<Json> {
+        let args = lineage.map_or_else(|| json!({}), |l| json!({"lineage":hex::encode(l)}));
+        self.owner_call(base, "unfollow", args, id).await
+    }
+
+    pub async fn apply(
+        &mut self,
+        base: &Address,
+        lineage: Id,
+        target: Apply,
+        id: Id,
+    ) -> Result<Json> {
+        self.owner_call(base, "apply", apply_args(lineage, target)?, id)
+            .await
+    }
+
+    pub async fn publications(&mut self, base: &Address) -> Result<Json> {
+        self.read(&export(base, "publications")?, Read::default())
+            .await
+    }
+
+    pub async fn releases(&mut self, base: &Address, lineage: Id) -> Result<Json> {
+        let read = Read {
+            parameters: parameters(lineage)?,
+            ..Default::default()
+        };
+        if let Some(Entity::Row(instance)) = base.entity() {
+            self.check_authority(base)?;
+            return self.subscribe(base, *instance, 16, read, true).await;
+        }
+        let (address, instance, _) = self.lookup(&export(base, "releases")?).await?;
+        self.subscribe(&address, instance, 16, read, true).await
+    }
+
+    pub async fn follows(&mut self, base: &Address) -> Result<Json> {
+        let mut result = self
+            .read(&export(base, "follows")?, Read::default())
+            .await?;
+        for edit in result["edits"].as_array_mut().ok_or("Missing follows")? {
+            if let Some(records) = edit["fields"]["16"].as_array() {
+                let mut upgrades = Vec::new();
+                for record in records {
+                    let bytes = hex::decode(record.as_str().ok_or("Missing upgrade bytes")?)?;
+                    let signed = SignedStatement::decode(&bytes)?;
+                    verify_statement(&signed, None, &self.deployment, 0)?;
+                    let Statement::Upgrade(u) = signed.statement else {
+                        return Err("Expected upgrade".into());
+                    };
+                    if u.space.digest() != space(base)?
+                        || hex::encode(u.follow_id) != edit["fields"]["7"]
+                    {
+                        return Err("Unexpected upgrade target".into());
+                    }
+                    upgrades.push(json!({"number":u.number,"position":u.position,"difference":hex::encode(u.difference),"reach":hex::encode(u.reach)}));
+                }
+                edit["upgrades"] = json!(upgrades);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Reads through the bounded catalog windows before deciding that a
+    /// publication is absent. A stale head still fails the writer guard.
+    pub async fn catalog_row(
+        &mut self,
+        base: &Address,
+        name: &str,
+        lineage: Id,
+    ) -> Result<Option<Json>> {
+        self.find_catalog_row(base, name, lineage, |_| true).await
+    }
+
+    pub async fn root_instance(&mut self, base: &Address, lineage: Id) -> Result<Option<Json>> {
+        self.find_catalog_row(base, "instances", lineage, |row| row["6"] == true)
+            .await
+    }
+
+    async fn find_catalog_row(
+        &mut self,
+        base: &Address,
+        name: &str,
+        lineage: Id,
+        accept: impl Fn(&Json) -> bool,
+    ) -> Result<Option<Json>> {
+        let address = export(base, name)?;
+        let count = self.limits.window.min(100);
+        let mut after = None;
+        loop {
+            let page = self
+                .read(
+                    &address,
+                    Read {
+                        count: Some(count),
+                        after,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let mut placed = Vec::new();
+            for edit in page["edits"].as_array().ok_or("Missing catalog edits")? {
+                if edit["op"] == "update"
+                    && edit["fields"][match name {
+                        "instances" => "2",
+                        "follows" => "4",
+                        _ => "1",
+                    }] == hex::encode(lineage)
+                    && accept(&edit["fields"])
+                {
+                    return Ok(Some(edit["fields"].clone()));
+                }
+                if edit["op"] == "place" {
+                    let row = parse_lenient(field(edit, "address")?, None)?;
+                    let Some(Entity::Row(id)) = row.entity() else {
+                        return Err("Invalid row address".into());
+                    };
+                    placed.push((edit["at"].as_u64().ok_or("Missing row index")?, *id));
+                }
+            }
+            if placed.len() < count as usize {
+                return Ok(None);
+            }
+            let next = placed.into_iter().max().ok_or("Missing cursor")?.1;
+            if after == Some(next) {
+                return Err("Repeated catalog cursor".into());
+            }
+            after = Some(next);
+        }
+    }
+
+    async fn send_statement(
+        &mut self,
+        base: &Address,
+        lineage: Id,
+        action: Action,
+        audience: Option<Audience>,
+        id: Id,
+    ) -> Result<Json> {
+        let head = self.catalog_row(base, "publications", lineage).await?;
+        let previous = head
+            .as_ref()
+            .map(|row| -> Result<_> {
+                Ok(SignedStatement::decode(&hex::decode(field(row, "7")?)?)?)
+            })
+            .transpose()?;
+        if previous.is_none() != audience.is_some() {
+            return Err(usage(
+                "Specify --audience only on the first publish, where it is required",
+            )
+            .into());
+        }
+        let name = match action {
+            Action::Release { .. } => "publish",
+            Action::Retract { .. } => "retract",
+            Action::Deprecate { .. } => "deprecate",
+            Action::HandOver { .. } => "hand-over",
+        };
+        let signed = sign(
+            &self.credentials,
+            &self.principal,
+            space_id(base)?,
+            lineage,
+            previous.as_ref(),
+            action,
+        )?;
+        let mut args = json!({"statement":hex::encode(signed.encode()?)});
+        if let Some(a) = audience {
+            args["audience"] = json!(a as u32)
+        }
+        self.owner_call(base, name, args, id).await
+    }
+
+    /// Reports the running plan's reach changes before signing the release.
+    pub async fn publish(
+        &mut self,
+        base: &Address,
+        lineage: Id,
+        options: Publish,
+        id: Id,
+        report: impl FnOnce(&str),
+    ) -> Result<Json> {
+        let row = self
+            .catalog_row(base, "lineages", lineage)
+            .await?
+            .ok_or("Lineage is not installed")?;
+        let action = release(&row, &options)?;
+        report(field(&row, "9")?);
+        self.send_statement(base, lineage, action, options.audience, id)
+            .await
+    }
+
+    pub async fn retract(
+        &mut self,
+        base: &Address,
+        lineage: Id,
+        target: u64,
+        reason: String,
+        id: Id,
+    ) -> Result<Json> {
+        self.send_statement(
+            base,
+            lineage,
+            Action::Retract {
+                target,
+                reason,
+                issued_at_ms: 0,
+            },
+            None,
+            id,
+        )
+        .await
+    }
+
+    pub async fn deprecate(
+        &mut self,
+        base: &Address,
+        lineage: Id,
+        note: String,
+        replacement: Option<Replacement>,
+        id: Id,
+    ) -> Result<Json> {
+        self.send_statement(
+            base,
+            lineage,
+            Action::Deprecate { note, replacement },
+            None,
+            id,
+        )
+        .await
+    }
+
+    pub async fn hand_over(
+        &mut self,
+        base: &Address,
+        lineage: Id,
+        successor: MlDsa65Did,
+        id: Id,
+    ) -> Result<Json> {
+        self.send_statement(base, lineage, Action::HandOver { successor }, None, id)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_identity::{Delegation, Scope, SigningKey};
+    use commonfabric_core_ir::plan::WorkCounts;
+    use commonfabric_core_protocol::admin::{VERBS, Verb};
+    use commonfabric_core_protocol::{
+        describe::{Export, ExportKind, Field, Type},
+        space::{read_arguments, reviewed_verb},
+    };
+
+    fn encode(verb: Verb, args: Json) -> std::collections::BTreeMap<u32, Value> {
+        let (name, _, columns) = VERBS.iter().find(|(_, v, _)| *v == verb).unwrap();
+        assert!(reviewed_verb(verb as u32).is_none());
+        let event = Type::Record(
+            columns
+                .iter()
+                .enumerate()
+                .map(|(i, (n, ty))| Field {
+                    id: i as u32 + 1,
+                    name: n.trim_end_matches('?').into(),
+                    optional: n.ends_with('?'),
+                    label: "public".into(),
+                    ty: Type::Scalar((*ty).into()),
+                })
+                .collect(),
+        );
+        let export = Export {
+            id: verb as u32,
+            name: (*name).into(),
+            kind: ExportKind::Verb,
+            description: None,
+            parameters: vec![],
+            rows: None,
+            event: Some(event),
+            result: None,
+            effects: vec![],
+            requirements: vec![],
+            needs_person: false,
+            callable: None,
+            work: WorkCounts {
+                rows_returned: false,
+                changes_since_read: false,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 1,
+            },
+        };
+        read_arguments(&crate::values::reserved(&export, &args).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn specific_and_standing_terms_and_apply_use_the_reserved_abi() {
+        let did = MlDsa65Did::from_digest([2; 32]);
+        let source = Source {
+            address: parse_lenient(&format!("cf://example.com/{did}"), None).unwrap(),
+            lineage: [4; 32],
+            publisher: MlDsa65Did::from_digest([3; 32]),
+        };
+        let settings = Settings {
+            mode: Mode::Review,
+            hold_ms: u64::MAX,
+            keeps_source: true,
+        };
+        let terms = encode(Verb::Follow, follow_args(Some(&source), settings).unwrap());
+        assert_eq!(terms[&1], Value::Bytes(vec![4; 32]));
+        assert_eq!(terms[&2], Value::Bytes(vec![2; 32]));
+        assert_eq!(terms[&3], Value::Bytes(vec![3; 32]));
+        assert_eq!(terms[&4], Value::Enum(1));
+        assert_eq!(terms[&5], Value::Bytes(vec![255; 8]));
+        assert_eq!(terms[&6], Value::Bool(true));
+        assert_eq!(
+            terms[&7],
+            Value::text(&source.address.to_string().as_str().into())
+        );
+        assert_eq!(
+            encode(Verb::Follow, follow_args(None, settings).unwrap()).len(),
+            3
+        );
+        assert!(encode(Verb::Unfollow, json!({})).is_empty());
+        let release = encode(
+            Verb::Apply,
+            apply_args([3; 32], Apply::Release(513)).unwrap(),
+        );
+        assert_eq!(release[&2], Value::Bytes(513u64.to_le_bytes().to_vec()));
+        let map = encode(
+            Verb::Apply,
+            apply_args([3; 32], Apply::Replacement([4; 32])).unwrap(),
+        );
+        assert!(!map.contains_key(&2));
+        assert_eq!(map[&3], Value::Bytes(vec![4; 32]));
+        assert_eq!(&parameters([8; 32]).unwrap()[9..], &[8; 32]);
+    }
+
+    #[test]
+    fn client_signs_running_compile_and_chains_controls_with_the_session_key() {
+        let root = SigningKey::from_seed(&[1; 32]);
+        let device = SigningKey::from_seed(&[2; 32]);
+        let link = |kind| {
+            Delegation::issue(
+                &root,
+                device.did().clone(),
+                kind,
+                Scope::ALL,
+                now() - 1000,
+                Some(now() + 60000),
+            )
+            .unwrap()
+        };
+        let agent = link(Kind::ActsFor);
+        let mut credentials = Credentials {
+            chain: vec![link(Kind::Represents)],
+            signer: device,
+            scope: None,
+            deployment: None,
+        };
+        let row = json!({"2":hex::encode([1;32]),"3":8,"5":hex::encode([2;32]),"7":hex::encode([4;32]),"8":hex::encode([5;64])});
+        let action = release(
+            &row,
+            &Publish {
+                audience: Some(Audience::Members),
+                base: 0,
+                offer_source: true,
+            },
+        )
+        .unwrap();
+        let first = sign(
+            &credentials,
+            root.did(),
+            [8; 32],
+            [9; 32],
+            None,
+            action.clone(),
+        )
+        .unwrap();
+        let args = encode(
+            Verb::Publish,
+            json!({"statement":hex::encode(first.encode().unwrap()),"audience":1}),
+        );
+        let Value::Bytes(bytes) = &args[&1] else {
+            panic!()
+        };
+        let decoded = SignedStatement::decode(bytes).unwrap();
+        verify_statement(&decoded, None, root.did(), now()).unwrap();
+        let Statement::Publication(p) = decoded.statement else {
+            panic!()
+        };
+        assert_eq!(p.action, action);
+        assert_eq!(p.number, 1);
+        let mut previous = first;
+        for control in [
+            Action::Retract {
+                target: 1,
+                reason: "bad".into(),
+                issued_at_ms: 0,
+            },
+            Action::Deprecate {
+                note: "move".into(),
+                replacement: None,
+            },
+            Action::HandOver {
+                successor: MlDsa65Did::from_digest([3; 32]),
+            },
+        ] {
+            let signed = sign(
+                &credentials,
+                root.did(),
+                [8; 32],
+                [9; 32],
+                Some(&previous),
+                control,
+            )
+            .unwrap();
+            verify_statement(&signed, Some(&previous), root.did(), now()).unwrap();
+            previous = signed;
+        }
+        credentials.chain = vec![agent];
+        assert!(sign(&credentials, root.did(), [8; 32], [9; 32], None, action).is_err());
+    }
+}

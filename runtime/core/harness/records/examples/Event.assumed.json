@@ -1,0 +1,282 @@
+{
+  "schema": {
+    "name": "Event",
+    "revision": 5
+  },
+  "id": "evt_0010",
+  "session": "ses_7f3a",
+  "position": 10,
+  "time": 1797238810000,
+  "turn": "turn_1",
+  "run": "run_1",
+  "kind": "tool-call-outcome",
+  "body": {
+    "record": {
+      "call": "run_1:resp_1:0",
+      "response": "resp_1",
+      "ordinal": 0,
+      "tool": "list_flavors",
+      "provider": "bakery",
+      "effect": "read",
+      "input": {
+        "text": "{}",
+        "bytes": 2,
+        "bound": 2048
+      },
+      "outcome": {
+        "disposition": {
+          "state": "ok"
+        },
+        "view": {
+          "text": "Today's breads: h_k3v9 and rye. Your open order is h_p2m4.",
+          "fields": {
+            "count": 2,
+            "first": "h_k3v9"
+          },
+          "attachments": [
+            {
+              "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "media_type": "image/png",
+              "bytes": 48213
+            }
+          ],
+          "cut": {
+            "shown_bytes": 16384,
+            "whole_bytes": 20112
+          }
+        }
+      },
+      "started": 1797238809400,
+      "ended": 1797238809900
+    },
+    "raw": {
+      "input": {
+        "inline": {}
+      },
+      "outcome": {
+        "disposition": {
+          "state": "ok"
+        },
+        "view": {
+          "text": [
+            {
+              "text": "Today's breads: "
+            },
+            {
+              "referent": 0
+            },
+            {
+              "text": " and rye. Your open order is "
+            },
+            {
+              "referent": 1
+            },
+            {
+              "text": "."
+            }
+          ],
+          "fields": {
+            "count": 2,
+            "first": null
+          },
+          "field_referents": [
+            {
+              "pointer": "/first",
+              "referent": 0
+            }
+          ],
+          "attachments": [
+            {
+              "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "media_type": "image/png",
+              "bytes": 48213
+            }
+          ]
+        },
+        "raw": {
+          "inline": {
+            "flavors": [
+              "flavor:sourdough",
+              "flavor:rye"
+            ]
+          }
+        },
+        "label": {
+          "confidentiality": [
+            [
+              {
+                "user": "did:key:z6MkAda"
+              }
+            ]
+          ],
+          "integrity": [
+            {
+              "authored_by": {
+                "sender": "did:key:z6MkAda"
+              }
+            }
+          ]
+        },
+        "referents": [
+          {
+            "identity": "flavor:sourdough",
+            "kind": "flavor",
+            "shape": "A bread."
+          },
+          {
+            "identity": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+            "kind": "order",
+            "space": "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV",
+            "label": {
+              "confidentiality": [
+                [
+                  {
+                    "user": "did:key:z6MkAda"
+                  }
+                ]
+              ],
+              "integrity": [
+                {
+                  "authored_by": {
+                    "sender": "did:key:z6MkAda"
+                  }
+                }
+              ]
+            },
+            "shape": "An order with two lines."
+          }
+        ],
+        "usage": {
+          "model": "example-small",
+          "tokens": {
+            "input": 310,
+            "output": 44
+          },
+          "estimate_gap": "unsupported-pricing"
+        },
+        "resources": [
+          {
+            "kind": "report",
+            "locator": "The file `flavors-2026-12-18.csv` in the endpoint's store.",
+            "retention": "Kept for 30 days.",
+            "removal": "Removed by `DELETE /reports/flavors-2026-12-18.csv`."
+          }
+        ],
+        "label_assumed": true
+      },
+      "label": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": []
+      }
+    }
+  },
+  "labels": {
+    "event": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          }
+        ]
+      ],
+      "integrity": []
+    },
+    "conversation": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          }
+        ]
+      ],
+      "integrity": [
+        {
+          "prompt_slot_influence": {
+            "role": "direct-command",
+            "kernel_name": "harness",
+            "surface": "console",
+            "subject": "did:key:z6MkAda",
+            "event_id": "capture-4412",
+            "slot_digest": [
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17
+            ],
+            "value_digest": [
+              163,
+              153,
+              47,
+              151,
+              168,
+              104,
+              150,
+              26,
+              32,
+              108,
+              92,
+              196,
+              17,
+              10,
+              97,
+              133,
+              144,
+              6,
+              172,
+              54,
+              250,
+              145,
+              61,
+              52,
+              151,
+              123,
+              11,
+              140,
+              18,
+              235,
+              231,
+              43
+            ],
+            "snapshot_digest": null,
+            "target_path": null
+          }
+        }
+      ]
+    },
+    "label_assumed": true
+  }
+}

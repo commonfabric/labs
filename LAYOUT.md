@@ -11,42 +11,29 @@ configuration file, listed in the root `deno.jsonc`.
 ## Packages
 
 A package is either a directory directly inside one of two parent directories
-(`base/` and `runtime/`), or one of three directories at the top level
-(`connectors/`, `dashboard/`, and `patterns/`). The file
-`tasks/package-layout.ts` encodes this rule for the repository's tools.
+(`base/` and `runtime/`), or one of two directories at the top level
+(`dashboard/` and `patterns/`). The file `tasks/package-layout.ts` encodes this
+rule for the repository's tools.
 
 The places are listed below in the order that dependencies run between them. A
 package imports only from packages in its own place or an earlier one, and
-`connectors/`, `dashboard/`, and `patterns/` share the last place.
+`dashboard/` and `patterns/` share the last place.
 `deno task check-dependency-direction` fails on a production import that runs
 the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
 
 - `base/` holds code that the runtime is built on and that does not itself use
-  the runtime. It starts with the data model, which defines the values Common
-  Fabric stores and how those values are encoded, hashed, and compared
-  (`data-model`), and the libraries the data model is built on: plain JavaScript
-  values (`js-values`), data structures (`collections`), byte and text encodings
-  (`bytes` and `text`), and hashing (`content-hash`). Other examples are JSON
-  (`json`), promises and timers (`async`), the host the code runs on
-  (`platform`), logging (`logger`), what the pattern compiler and the runner
-  agree on (`pattern-contract`), the interface that patterns are written against
-  (`api`), the schemas of the data model's values (`data-model-schema`), the
-  compiler that turns a pattern's TypeScript into code the runtime can run
-  (`js-compiler`, `ts-transformers`, and `schema-generator`), the client for
-  language-model services (`llm`), the reader of the GitHub webhook relay
-  (`github-webhooks`), a front-end build tool (`felt`), the code that records
-  test results (`test-support`), and the continuous-integration machinery that
-  plans, runs, and judges test runs (`ci`), which this repository and others run
-  over their own suites.
-- `runtime/` holds the program that runs patterns (`runner`) and everything
-  built on it. Examples are the storage service (`memory`), the server that
-  hosts storage and serves patterns (`toolshed`), the web front end (`shell`),
-  the `cf` command-line tool (`cli`), and a runner for tests that need a browser
-  (`deno-web-test`).
-- `connectors/` is one package. A connector copies data from an outside service,
-  such as GitHub, into Common Fabric. Each connector has a directory here that
-  holds the connector, the program that runs the connector on a server, and the
-  pattern that displays the data the connector copied.
+  the runtime. `base/pattern-language/` defines the TypeScript authoring surface
+  and JSX types. `base/pattern-compiler/` provides evaluation and the plan
+  codec. This layer also holds identity, byte and text encodings, hashing,
+  logging, UI handles, test support and CI infrastructure.
+- `runtime/core/` holds the Rust engine, server, compiler, native client, CLI
+  and agent harness. The browser shell in `runtime/shell/` uses
+  `runtime/lib-shell/` and `runtime/ui/`. Its
+  [location builder](runtime/shell/src/row/location.ts) uses `rowPath()` from
+  `@commonfabric/client/address`. The shell and `runtime/fuse/` share the row
+  client in `runtime/client/`. `runtime/state-inspector/` and
+  `runtime/harness-console/` provide inspection tools. `runtime/integration/`
+  and `runtime/deno-web-test/` support testing.
 - `dashboard/` is one package: the dashboard that reports on the state of
   development, such as continuous integration. It stands apart from the product,
   and uses only the libraries in `base/`.
@@ -54,12 +41,7 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
   own inside a directory for its category. The categories are listed in the
   order that dependencies run between them, and a pattern imports only from its
   own category or an earlier one:
-  - `system/` holds what the runtime itself knows about, and what is core to how
-    Common Fabric works: the patterns the runtime starts by name, such as Home
-    and the user's profiles, the patterns those are built from, such as
-    FabriChat, Loom, and FabriFile (a space's set of named files), and the
-    libraries that patterns share, such as the helpers for writing
-    information-flow policies (`system/cfc/`).
+  - `system/` holds Home, Proposals, FabriChat and shared pattern helpers.
   - `product/` holds parts of the product that the runtime does not start by
     name.
   - `apps/` holds apps that people use but that the platform does not depend on.
@@ -67,16 +49,12 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
   - `showcase/` holds larger demonstrations, such as games.
   - `dev/` holds patterns used to develop the platform, such as test fixtures.
 
-  The `patterns/` directory also holds three directories that are not
-  categories. `baselines/` holds a recorded description of each pattern's inputs
-  and outputs, which a check compares each new version against. `integration/`
-  holds the browser tests. `tools/` holds scripts and test helpers.
-  `patterns/README.md` says more about each category, and `patterns/index.md`
-  lists every pattern.
+  [Pattern authoring and verification](patterns/README.md) covers entry modules
+  and tests. The read-only porting reference in `patterns-legacy/` sits outside
+  the workspace.
 
 A package that is deployed as a container image keeps its `Dockerfile` in its
-own directory. The two such files are `runtime/toolshed/Dockerfile` and
-`dashboard/Dockerfile`.
+own directory. See `dashboard/Dockerfile`.
 
 ## Tooling
 
@@ -86,10 +64,8 @@ own directory. The two such files are `runtime/toolshed/Dockerfile` and
 - `scripts/` holds scripts that a developer runs by hand. Examples are the
   scripts that start and stop the local servers, and the scripts that export and
   restore the team's Topics board.
-- `bin/` holds two shell scripts, `cf` and `cfsh`, which `deno task install-cf`
-  copies into a directory on `PATH`. Each script runs the `cf` command-line tool
-  from the checkout that contains the current directory. `cfsh` starts the
-  tool's interactive shell.
+- `bin/cf` selects the nearest checkout and builds its Rust binary on demand.
+  `deno task install-cf` copies the wrapper to a directory on PATH.
 
 ## Documentation and agent instructions
 

@@ -1,0 +1,171 @@
+//! Values, snapshot access, and atomic execution of verifier-issued functions.
+
+#[cfg(not(target_arch = "wasm32"))]
+mod invocation;
+mod keyed;
+pub use keyed::{KeyRange, Seek, SeekResult};
+mod machine;
+mod membership;
+pub use membership::{MemberSnapshot, SpaceMember};
+mod observe;
+pub use observe::{Projected, Visible, VisibleRun};
+pub(crate) mod numeric;
+
+commonfabric_core_oplib::select_build! {
+    browser {
+        mod rows;
+        pub use rows::RowTable;
+    }
+    full {
+        #[cfg(test)]
+        mod rows;
+        pub(crate) type RowTable<V> = std::collections::BTreeMap<RowKey, V>;
+    }
+}
+
+pub mod collaborative;
+mod value;
+mod world;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use machine::Projection;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DisplayReads {
+    pub slots: Vec<bool>,
+    pub display: commonfabric_core_kernel::Clearance,
+}
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) use commonfabric_core_kernel::links::DIRECT_EVENT;
+pub use commonfabric_core_kernel::links::direct_event;
+pub(crate) use commonfabric_core_kernel::links::is_direct_event;
+pub(crate) use machine::{ExecutionOrigin, QueryInputs, execute};
+pub use value::{Datum, Reference, RowKey, Value, file_evidence};
+pub use world::*;
+
+use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_kernel::TimedLabel;
+pub use commonfabric_core_store::schema::outcome::Limit;
+
+/// Base instruction budget for an ordinary verb. A host can pass a tighter
+/// budget for a rule or a bounded subrun.
+pub const HANDLER_BASE_FUEL: u64 = 1_000_000;
+
+/// CORE-111 upper bound on additional storage work per admitted payload byte.
+/// Binary costs one unit per byte. A two-byte UTF-16 code unit costs at most
+/// three units in the storage key, including an unpaired surrogate.
+pub const HANDLER_FUEL_PER_BYTE: u64 = 2;
+
+/// Read observations used to rebase optimistic events.
+#[derive(Default, Clone, Debug, Eq, PartialEq)]
+pub struct Observations {
+    pub rows: PlanKeys<RowKey>,
+    pub fields: PlanTable<(RowKey, FieldId), Datum>,
+    pub ranges: Vec<KeyRange>,
+    pub scans: PlanKeys<RelationId>,
+    pub allocations: PlanTable<Id, (SiteId, u64)>,
+}
+
+struct TextBinding {
+    // Keep the allocation live while its address identifies this binding.
+    _value: std::rc::Rc<Value>,
+    source: collaborative::Address,
+    write: collaborative::TextWrite,
+}
+
+struct PositionBinding {
+    source: collaborative::Address,
+    version: u64,
+}
+
+#[derive(Default)]
+struct Overlay {
+    text_values: std::collections::HashMap<*const Value, TextBinding>,
+    // A clear shadows the snapshot until the next assignment to this field.
+    staged_positions: std::collections::HashMap<(RelationId, Id, FieldId), Option<PositionBinding>>,
+    fetched_order: RowTable<u64>,
+    fetched: RowTable<Row>,
+    local_indexes: keyed::Indexes,
+    seeks: keyed::Updates,
+    staged: Vec<Staged>,
+    rows: RowTable<Option<Row>>,
+    reads: Observations,
+}
+
+impl Observations {
+    /// Merges reads from a nested evaluation without adopting its allocations.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(crate) fn extend_reads(&mut self, other: Self) -> PlanTable<Id, (SiteId, u64)> {
+        self.rows.extend(other.rows);
+        self.fields.extend(other.fields);
+        self.ranges.extend(other.ranges);
+        self.scans.extend(other.scans);
+        other.allocations
+    }
+}
+
+/// An execution fault with a fixed code and, where applicable, diagnostic data.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RunFault {
+    FuelExhausted,
+    CallDepth,
+    ResourceLimit,
+    InvalidPlan,
+    InvalidValue,
+    UnknownLibraryOperation,
+    Range,
+    Syntax,
+    DivisionByZero,
+    IntegerOverflow,
+    MissingRow,
+    NullInStoredValue,
+    FailedAssertion(Text),
+    ReadRefused,
+    WriteRefused(InstructionSite),
+    PolicyUnavailable,
+}
+
+/// A raw result, accessible to trusted differential tests and replay tools.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Run {
+    /// Control dependencies at the end of the handler (CALL-15).
+    pub branch_label: TimedLabel,
+    pub result: Result<Datum, FaultObservation>,
+    pub changes: Vec<Staged>,
+    pub observations: Observations,
+    pub fuel_used: u64,
+    pub fuel_label: TimedLabel,
+    /// The bound a fuel or resource fault reached, where the run knows it.
+    /// It is delivered under the fault's label.
+    pub bound: Option<(Limit, u64)>,
+}
+
+/// A fault and the label governing its delivery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FaultObservation {
+    pub fault: RunFault,
+    pub label: TimedLabel,
+}
+
+/// A kernel lookup or join failed. The caller must refuse the entire run.
+pub type PolicyError = commonfabric_core_kernel::KernelFault;
+
+/// Returns the single field updated by a local setter handler, if any.
+pub fn setter_field(plan: &ExecutablePlan, handler: HandlerId) -> Option<FieldId> {
+    let definition = plan.handlers.get(&handler)?;
+    let body = &plan.functions.get(definition.function.0 as usize)?.body;
+    body.instructions
+        .iter()
+        .find_map(|inst| match inst.operation {
+            Operation::RowSet { field, .. } => Some(field),
+            Operation::FieldSet { reference, .. } => {
+                let input = definition.state.get(&ParameterId(reference.0))?;
+                match plan.types.get(plan.inputs.get(input)?.ty.0 as usize)? {
+                    TypeDef::Reference {
+                        kind: RefKind::Writable { field, .. },
+                    } => Some(*field),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+}

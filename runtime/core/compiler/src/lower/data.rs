@@ -1,0 +1,1356 @@
+//! Lowers typed projections and constructors. A record keeps its field names
+//! until all accesses have been translated to positional slots.
+use super::*;
+use function::{Allocations, Projection};
+
+impl<'a> Lower<'a, '_> {
+    /// Records readiness only on the edge proved by the input's own guard.
+    pub(super) fn narrow_wish(
+        &self,
+        f: &mut Frame,
+        test: &'a Expression<'a>,
+        yes: bool,
+    ) -> Result<()> {
+        match test.get_inner_expression() {
+            Expression::UnaryExpression(u) if u.operator.as_str() == "!" => {
+                self.narrow_wish(f, &u.argument, !yes)?
+            }
+            Expression::LogicalExpression(l)
+                if (yes && l.operator.as_str() == "&&")
+                    || (!yes && l.operator.as_str() == "||") =>
+            {
+                self.narrow_wish(f, &l.left, yes)?;
+                self.narrow_wish(f, &l.right, yes)?;
+            }
+            Expression::CallExpression(c) => {
+                let guard = if yes { "isReady" } else { "isUnavailable" };
+                if let Ty::Author(name) = self.graph.operation(&f.file, c)?
+                    && name == guard
+                    && let Some(arg) = c.arguments.first().and_then(Argument::as_expression)
+                    && let Some(Binding::Field(field)) = self.binding(f, arg)
+                    && let Some(slot) = self.state.get(&field)
+                {
+                    f.ready.insert(slot.input);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn wish_guard(
+        &mut self,
+        f: &mut Frame,
+        value: ValueId,
+        name: &str,
+    ) -> Result<Value> {
+        let boolean = self.ty(TypeDef::Bool);
+        let reason_is = |f: &mut Frame, reason| {
+            f.push(boolean, Operation::ReasonIs { value, reason }, Trace::new())
+        };
+        let mut missing = reason_is(f, UnavailableReason::Refused);
+        if name == "isRefused" {
+            return Ok(missing);
+        }
+        // Exactly one reason can match, so inequality combines disjoint tests.
+        for reason in [
+            UnavailableReason::Pending,
+            UnavailableReason::Syncing,
+            UnavailableReason::Error,
+            UnavailableReason::Obsolete,
+        ] {
+            let other = reason_is(f, reason);
+            missing = self.binary(f, missing, "!==", other)?;
+        }
+        Ok(if name == "isReady" {
+            f.push(boolean, Operation::Not { value: missing.id }, missing.trace)
+        } else {
+            missing
+        })
+    }
+
+    pub(super) fn record_type(
+        &mut self,
+        names: Vec<String>,
+        fields: Map<u32, FieldType>,
+    ) -> TypeId {
+        let def = TypeDef::Record { fields };
+        for (id, ns) in &self.names {
+            if !self.member_records.contains(id)
+                && ns == &names
+                && self.plan.types[id.0 as usize] == def
+            {
+                return *id;
+            }
+        }
+        let id = TypeId(self.plan.types.len() as u32);
+        self.plan.types.push(def);
+        self.names.insert(id, names);
+        id
+    }
+
+    pub(super) fn relation(&self, ty: TypeId) -> Result<RelationId> {
+        if let TypeDef::Reference {
+            kind: RefKind::RowRef { row_type },
+        } = self.plan.types[ty.0 as usize]
+            && let Some((&id, _)) = self
+                .plan
+                .relations
+                .iter()
+                .find(|(_, r)| r.row_type == row_type)
+        {
+            return Ok(id);
+        }
+        Err(Error::error(
+            "",
+            "PLAN-14",
+            "expected a stored row reference",
+        ))
+    }
+
+    pub(super) fn resolve_row(&self, f: &mut Frame, v: Value) -> Result<(RelationId, Value)> {
+        let relation = self.relation(v.ty)?;
+        let row = f.push(
+            v.ty,
+            Operation::RowResolve {
+                relation,
+                row: v.id,
+            },
+            v.trace,
+        );
+        Ok((relation, row))
+    }
+
+    pub(super) fn optional(&mut self, ty: TypeId) -> TypeId {
+        if matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. }) {
+            ty
+        } else {
+            self.ty(TypeDef::Optional { value: ty })
+        }
+    }
+
+    /// Bounds expansion of shared types in diagnostics. A stored row reference
+    /// ends at its declared name, including when a field refers to its own row.
+    pub(super) fn type_name(&self, ty: TypeId) -> String {
+        self.describe_type(ty, &mut 128)
+    }
+
+    fn describe_type(&self, ty: TypeId, remaining: &mut usize) -> String {
+        if *remaining == 0 {
+            return "…".into();
+        }
+        *remaining -= 1;
+        let Some(def) = self.plan.types.get(ty.0 as usize) else {
+            return "unknown".into();
+        };
+        let mut nested = |id| self.describe_type(id, remaining);
+        match def {
+            TypeDef::Unit => "undefined".into(),
+            TypeDef::Bool => "boolean".into(),
+            TypeDef::Number => "number".into(),
+            TypeDef::Int => "bigint".into(),
+            TypeDef::String => "string".into(),
+            TypeDef::Decimal { .. } => "Decimal".into(),
+            TypeDef::Bytes => "Uint8Array".into(),
+            TypeDef::Principal => "Principal".into(),
+            TypeDef::Time => "Time".into(),
+            TypeDef::Date => "Date".into(),
+            TypeDef::Opaque | TypeDef::FunctionLocal { .. } => "unknown".into(),
+            TypeDef::Blob => "BlobRef".into(),
+            TypeDef::Vector { .. } => "Vector".into(),
+            TypeDef::UnavailableReason => "UnavailableReason".into(),
+            TypeDef::Signature { .. } => "Function".into(),
+            TypeDef::Available { value } => format!("Available<{}>", nested(*value)),
+            TypeDef::Set { element } => format!("Set<{}>", nested(*element)),
+            TypeDef::Map { key, value } => format!("Map<{}, {}>", nested(*key), nested(*value)),
+            TypeDef::Optional { value } => format!("{} | undefined", nested(*value)),
+            TypeDef::Array { element } => {
+                let item = nested(*element);
+                match self.plan.types.get(element.0 as usize) {
+                    Some(
+                        TypeDef::Union { .. } | TypeDef::Enum { .. } | TypeDef::Optional { .. },
+                    ) => {
+                        format!("({item})[]")
+                    }
+                    _ => format!("{item}[]"),
+                }
+            }
+            TypeDef::Enum { cases } => cases
+                .values()
+                .map(crate::types::literal_shape)
+                .collect::<Vec<_>>()
+                .join(" | "),
+            TypeDef::Union { cases } => cases
+                .values()
+                .map(|id| nested(*id))
+                .collect::<Vec<_>>()
+                .join(" | "),
+            TypeDef::Record { fields } => {
+                let names = self.names.get(&ty);
+                let parts = fields
+                    .iter()
+                    .map(|(&index, field)| {
+                        let value = nested(field.ty);
+                        match names.and_then(|ns| ns.get(index as usize)) {
+                            Some(name) => {
+                                let optional = if field.optional { "?" } else { "" };
+                                format!("{name}{optional}: {value}")
+                            }
+                            None => value,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if names.is_some() {
+                    format!("{{ {parts} }}")
+                } else {
+                    format!("[{parts}]")
+                }
+            }
+            TypeDef::Row { .. } => {
+                use crate::ast_lib::AstKind;
+                self.row_types
+                    .iter()
+                    .find_map(|((file, id), (row, _))| {
+                        if *row != ty {
+                            return None;
+                        }
+                        match self.graph.sources[file.as_str()].decls.get(id)? {
+                            AstKind::TSInterfaceDeclaration(d) => Some(d.id.name.to_string()),
+                            AstKind::TSTypeAliasDeclaration(d) => Some(d.id.name.to_string()),
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or_else(|| "Row".into())
+            }
+            TypeDef::Reference { kind } => match kind {
+                RefKind::RowRef { row_type } => nested(*row_type),
+                RefKind::Collection { row_type } => format!("Collection<{}>", nested(*row_type)),
+                RefKind::FieldRef { .. } => "FieldRef".into(),
+                RefKind::Writable { .. } => "Writable".into(),
+                RefKind::Output { .. } => "Output".into(),
+                RefKind::Query { .. } => "Query".into(),
+                RefKind::Members { .. } => "Members".into(),
+                RefKind::PerRowRef { .. } => "PerRowRef".into(),
+                RefKind::PatternRef { .. } => "PatternRef".into(),
+                RefKind::Verb { .. } => "Verb".into(),
+                RefKind::Instance { .. } => "InstanceRef".into(),
+            },
+        }
+    }
+
+    pub(super) fn cast_value(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        ty: TypeId,
+        span: Span,
+    ) -> Result<Value> {
+        self.convert_value(f, v, ty)
+            .map_err(|error| self.locate(&f.file, span, error))
+    }
+
+    pub(super) fn convert_value(&mut self, f: &mut Frame, v: Value, ty: TypeId) -> Result<Value> {
+        self.convert_checked_value(f, v, ty, None)
+    }
+
+    /// A singleton string type shares its plan representation with any string.
+    /// The checked field type supplies the cases allowed at an enum column.
+    pub(super) fn convert_checked_value(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        ty: TypeId,
+        checked: Option<&Ty>,
+    ) -> Result<Value> {
+        if matches!(
+            self.plan.types[ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Instance { .. }
+            }
+        ) && self.is_instance(v.ty)
+            && v.ty != ty
+            && matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
+        {
+            let (member, _) = self.instance(f, v)?;
+            return self.convert_value(f, member, ty);
+        }
+        if ty == v.ty {
+            return Ok(v);
+        }
+        if let TypeDef::Union { cases } = &self.plan.types[ty.0 as usize]
+            && !self.variants.contains_key(&ty)
+        {
+            if let Some((&tag, _)) = cases.iter().find(|(_, payload)| **payload == v.ty) {
+                return Ok(f.union(ty, tag, v));
+            }
+            // A guard can narrow an optional field to one scalar case.
+            if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize]
+                && cases.values().any(|&payload| payload == value)
+            {
+                let present = self.present(f, v)?;
+                return self.convert_value(f, present, ty);
+            }
+            if matches!(
+                self.plan.types[v.ty.0 as usize],
+                TypeDef::Union { .. } | TypeDef::Enum { .. }
+            ) {
+                return self.convert_scalar_cases(f, v, ty);
+            }
+        }
+        let payload = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        let source = match self.plan.types[v.ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => v.ty,
+        };
+        // A guard can restrict a source enum to fewer cases than its plan type.
+        if source != payload
+            && matches!(
+                self.plan.types[source.0 as usize],
+                TypeDef::String | TypeDef::Enum { .. }
+            )
+            && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. })
+            && let Some(checked) = checked
+        {
+            let checked = match checked {
+                Ty::Optional(inner) => inner.as_ref(),
+                other => other,
+            };
+            let converted = self.map_optional(f, v, |this, arm, value| {
+                this.enum_initializer(arm, value, payload, checked)
+            })?;
+            return self.convert_value(f, converted, ty);
+        }
+        if source != payload
+            && matches!(self.plan.types[source.0 as usize], TypeDef::Enum { .. })
+            && matches!(
+                self.plan.types[payload.0 as usize],
+                TypeDef::String | TypeDef::Enum { .. }
+            )
+        {
+            if payload == ty {
+                let present = self.present(f, v)?;
+                return self.convert_scalar_cases(f, present, ty);
+            }
+            let converted = self.map_optional(f, v, |this, arm, value| {
+                this.convert_scalar_cases(arm, value, payload)
+            })?;
+            return self.convert_value(f, converted, ty);
+        }
+        if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
+            && value == v.ty
+        {
+            return Ok(f
+                .push(ty, Operation::OptionalSome { value: v.id }, v.trace)
+                .with_allocations(v.allocations));
+        }
+        if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize]
+            && value == ty
+        {
+            return self.present(f, v);
+        }
+        Err(f.fail(&format!(
+            "Incompatible values. Expected `{}`, but received `{}`.",
+            self.type_name(ty),
+            self.type_name(v.ty)
+        )))
+    }
+
+    /// The verifier needs a local proof even when an earlier guard returned.
+    pub(super) fn present(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
+        self.present_or(f, v, None)
+    }
+
+    pub(super) fn present_or(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        default: Option<ConstantId>,
+    ) -> Result<Value> {
+        let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize] else {
+            return Ok(v);
+        };
+        let condition = f.push(
+            self.ty(TypeDef::Bool),
+            Operation::OptionalIsSome { value: v.id },
+            v.trace.clone(),
+        );
+        let mut yes = self.branch_frame(f, 0)?;
+        let got = yes.push(
+            value,
+            Operation::OptionalGet { value: v.id },
+            v.trace.clone(),
+        );
+        let mut no = self.branch_frame(f, 1)?;
+        let fallback = if let Some(constant) = default {
+            Some(
+                no.push(value, Operation::Constant { constant }, Trace::new())
+                    .id,
+            )
+        } else {
+            no.block.exit = Exit::InvalidValue;
+            None
+        };
+        let mut allocations = v.allocations;
+        allocations.all_local &= fallback.is_none();
+        Ok(f.push(
+            value,
+            Operation::If {
+                condition: condition.id,
+                no: Box::new(no.arm(value, fallback)),
+                yes: Box::new(yes.arm(value, Some(got.id))),
+            },
+            v.trace,
+        )
+        .with_allocations(allocations))
+    }
+
+    pub(super) fn member(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        name: &str,
+        span: Span,
+    ) -> Result<Value> {
+        let v = self.present(f, v)?;
+        match &self.plan.types[v.ty.0 as usize] {
+            TypeDef::Blob => {
+                let (ty, operation) = match name {
+                    "size" => (TypeDef::Number, Operation::BlobSize { value: v.id }),
+                    "type" => (TypeDef::String, Operation::BlobType { value: v.id }),
+                    _ => {
+                        return Err(self.plan_error(
+                            &f.file,
+                            span,
+                            "a BlobRef exposes only type and size",
+                        ));
+                    }
+                };
+                Ok(f.push(self.ty(ty), operation, v.trace))
+            }
+            TypeDef::Record { fields } => {
+                let field = self
+                    .names
+                    .get(&v.ty)
+                    .and_then(|ns| ns.iter().position(|n| n == name))
+                    .ok_or_else(|| {
+                        self.plan_error(&f.file, span, format!("unknown record field {name}"))
+                    })? as u32;
+                let mut trace = v.trace;
+                if self.member_records.contains(&v.ty)
+                    && let TypeDef::Reference {
+                        kind: RefKind::Instance { interface },
+                    } = self.plan.types[fields[&0].ty.0 as usize]
+                {
+                    let floor = self.member_floors.get(&(interface, name.into())).copied();
+                    trace.insert(self.influence(f, name, span, floor, true));
+                }
+                let ty = self.read_type(&fields[&field].clone());
+                Ok(f.push(
+                    ty,
+                    Operation::RecordGet {
+                        record: v.id,
+                        field,
+                    },
+                    trace,
+                )
+                .with_allocations(f.project(&v.allocations, Projection::Field(field))))
+            }
+            TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } => {
+                let projection = self
+                    .projections
+                    .iter()
+                    .find_map(|((source, field), input)| {
+                        (field == name && f.slots.get(source).is_some_and(|slot| slot.id == v.id))
+                            .then_some((source, *input))
+                    });
+                let Some((source, input)) = projection else {
+                    let interface = *interface;
+                    let (&field, def) = self.plan.interface.requires[&interface]
+                        .outputs
+                        .iter()
+                        .find(|(_, e)| e.name.current.index_key() == name.as_bytes())
+                        .ok_or_else(|| self.plan_error(&f.file, span, "unknown member export"))?;
+                    let ty = self.read_type(&def.ty.clone());
+                    let op = LibraryOpId::member(LibraryOpId::MEMBER_VALUE, v.ty, field)
+                        .ok_or_else(|| {
+                            self.plan_error(&f.file, span, "member exceeds plan limits")
+                        })?;
+                    let mut trace = v.trace;
+                    trace.insert(self.influence(
+                        f,
+                        name,
+                        span,
+                        self.member_floors.get(&(interface, name.into())).copied(),
+                        true,
+                    ));
+                    return Ok(f.push(
+                        ty,
+                        Operation::Library {
+                            op,
+                            arguments: vec![v.id],
+                            regex: None,
+                        },
+                        trace,
+                    ));
+                };
+                let mut value = f.slots[&format!("{source}.{name}")].clone();
+                value.trace = v.trace;
+                let floor = self.member_floors.get(&(*interface, name.into())).copied();
+                let mut read = self.influence(f, name, span, floor, floor.is_none());
+                std::rc::Rc::make_mut(&mut read).input = Some(input.0);
+                value.trace.insert(read);
+                Ok(value)
+            }
+            TypeDef::Row { .. } | TypeDef::Reference { .. } => {
+                let (relation, row) =
+                    if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Row { .. }) {
+                        let (&relation, _) = self
+                            .plan
+                            .relations
+                            .iter()
+                            .find(|(_, r)| r.row_type == v.ty)
+                            .ok_or_else(|| {
+                                self.plan_error(&f.file, span, "unknown materialized row")
+                            })?;
+                        (relation, v)
+                    } else {
+                        self.resolve_row(f, v)
+                            .map_err(|error| self.locate(&f.file, span, error))?
+                    };
+                let field = FieldId(
+                    *self.lock.fields[&relation.0]
+                        .active
+                        .get(name)
+                        .ok_or_else(|| self.plan_error(&f.file, span, "unknown reference field"))?,
+                );
+                let def = self.plan.relations[&relation].fields[&field].clone();
+                let mut trace = row.trace;
+                trace.insert(self.influence(f, name, span, def.floor, def.write_ceiling.is_some()));
+                if !f.pure {
+                    f.branch.extend(trace.iter().cloned())
+                }
+                Ok(f.push(
+                    self.read_type(&def.ty),
+                    Operation::RowGet { row: row.id, field },
+                    trace,
+                ))
+            }
+            TypeDef::Union { cases } => {
+                let mut arms = Map::new();
+                let mut result = None;
+                let mut allocations = Allocations::empty();
+                for (tag, ty) in cases.clone() {
+                    let mut arm = self.branch_frame(f, tag)?;
+                    if self.names[&ty].iter().any(|n| n == name) {
+                        let mut record = arm.push(
+                            ty,
+                            Operation::UnionGet { union: v.id, tag },
+                            v.trace.clone(),
+                        );
+                        record.allocations = f.project(&v.allocations, Projection::Variant(tag));
+                        let field = self.member(&mut arm, record, name, span)?;
+                        allocations.merge(&field.allocations);
+                        if let Some(other) = result.replace(field.ty)
+                            && other != field.ty
+                        {
+                            return Err(self.plan_error(&f.file, span, format!(
+                                "Field `{name}` has incompatible types `{}` and `{}`. Narrow the union before reading it.",
+                                self.type_name(other), self.type_name(field.ty)
+                            )));
+                        }
+                        arm.block.exit = Exit::Yield {
+                            value: Some(field.id),
+                        };
+                    } else {
+                        arm.block.exit = Exit::InvalidValue;
+                    }
+                    arms.insert(tag, arm.into_arm());
+                }
+                let ty = result
+                    .ok_or_else(|| self.plan_error(&f.file, span, "unknown variant field"))?;
+                for arm in arms.values_mut() {
+                    arm.body.result = Some(ty)
+                }
+                Ok(f.push(
+                    ty,
+                    Operation::Switch {
+                        value: v.id,
+                        arms,
+                        default: None,
+                    },
+                    v.trace,
+                )
+                .with_allocations(allocations))
+            }
+            TypeDef::Set { .. } if name == "size" => {
+                let int = self.ty(TypeDef::Int);
+                let count = f.push(int, Operation::SetSize { set: v.id }, v.trace);
+                Ok(f.push(
+                    self.ty(TypeDef::Number),
+                    Operation::Convert {
+                        from: NumericType::Int,
+                        to: NumericType::Number,
+                        value: count.id,
+                        loss: ConversionLoss::Fault,
+                    },
+                    count.trace,
+                ))
+            }
+            _ => Err(self.plan_error(
+                &f.file,
+                span,
+                format!("Cannot read `{name}` on `{}`.", self.type_name(v.ty)),
+            )),
+        }
+    }
+
+    pub(super) fn chain(&mut self, f: &mut Frame, m: &'a MemberExpression<'a>) -> Result<Value> {
+        let links = crate::frontend::chain_links(m);
+        let mut value = self.expr(f, links[0].object())?;
+        for link in links {
+            let (_, name) = link
+                .static_property_info()
+                .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
+            value = self.map_optional(f, value, |lower, frame, row| {
+                lower.member(frame, row, name, link.span())
+            })?;
+        }
+        Ok(value)
+    }
+
+    /// Applies the projection only on the edge where the payload exists.
+    pub(super) fn map_optional(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        project: impl FnOnce(&mut Self, &mut Frame, Value) -> Result<Value>,
+    ) -> Result<Value> {
+        let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize] else {
+            return project(self, f, v);
+        };
+        let condition = f.push(
+            self.ty(TypeDef::Bool),
+            Operation::OptionalIsSome { value: v.id },
+            v.trace.clone(),
+        );
+        let mut yes = self.branch_frame(f, 0)?;
+        let inner = yes.push(
+            value,
+            Operation::OptionalGet { value: v.id },
+            v.trace.clone(),
+        );
+        let projected = project(self, &mut yes, inner.with_allocations(v.allocations))?;
+        let ty = self.optional(projected.ty);
+        let projected = self.convert_value(&mut yes, projected, ty)?;
+        let mut no = self.branch_frame(f, 1)?;
+        let none = no.push(ty, Operation::OptionalNone, Trace::new());
+        if !f.pure {
+            f.branch.extend(yes.branch.iter().cloned())
+        }
+        Ok(f.push(
+            ty,
+            Operation::If {
+                condition: condition.id,
+                no: Box::new(no.arm(ty, Some(none.id))),
+                yes: Box::new(yes.arm(ty, Some(projected.id))),
+            },
+            projected.trace,
+        )
+        .with_allocations(projected.allocations))
+    }
+
+    pub(super) fn tuple_field(&self, f: &mut Frame, value: &Value, index: u32) -> Result<Value> {
+        let TypeDef::Record { fields } = &self.plan.types[value.ty.0 as usize] else {
+            return Err(f.fail("expected a tuple"));
+        };
+        let field = fields
+            .get(&index)
+            .ok_or_else(|| f.fail("invalid tuple index"))?;
+        Ok(f.column(value, index, field.ty))
+    }
+
+    pub(super) fn bind_value(&mut self, f: &mut Frame, p: &BindingPattern, v: Value) -> Result<()> {
+        if let BindingPattern::ArrayPattern(a) = p
+            && a.rest.is_none()
+        {
+            for (i, pat) in a.elements.iter().enumerate() {
+                if let Some(pat) = pat {
+                    let value = self
+                        .tuple_field(f, &v, i as u32)
+                        .map_err(|error| self.locate(&f.file, pat.span(), error))?;
+                    self.bind_value(f, pat, value)?;
+                }
+            }
+            Ok(())
+        } else if let BindingPattern::ObjectPattern(o) = p
+            && o.rest.is_none()
+        {
+            for prop in &o.properties {
+                let name = prop
+                    .key
+                    .static_name()
+                    .filter(|_| !prop.computed)
+                    .ok_or_else(|| {
+                        self.graph
+                            .error(&f.file, prop.span, "PLAN-61", "expected a named property")
+                    })?;
+                let value = self.member(f, v.clone(), &name, prop.span)?;
+                self.bind_value(f, &prop.value, value)?;
+            }
+            Ok(())
+        } else {
+            f.bind(p, Binding::Local(v.into()))
+        }
+    }
+
+    pub(super) fn expected(
+        &mut self,
+        f: &mut Frame,
+        e: &'a Expression<'a>,
+        ty: TypeId,
+    ) -> Result<Value> {
+        self.expected_value(f, e, ty)
+            .map_err(|error| self.locate(&f.file, e.span(), error))
+    }
+
+    fn expected_value(
+        &mut self,
+        f: &mut Frame,
+        e: &'a Expression<'a>,
+        ty: TypeId,
+    ) -> Result<Value> {
+        let e = e.get_inner_expression();
+        if let Expression::CallExpression(call) = e
+            && matches!(self.graph.operation(&f.file,call)?, Ty::Method(t,n) if n=="bind" && matches!(**t,Ty::Pattern(..)))
+        {
+            return self.instantiate(f, call, Some(ty));
+        }
+        let payload = if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+            if self.undefined(f, e) {
+                return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
+            }
+            if matches!(
+                e,
+                Expression::ObjectExpression(_) | Expression::StringLiteral(_)
+            ) {
+                let v = self.expected(f, e, value)?;
+                return self.cast_value(f, v, ty, e.span());
+            }
+            value
+        } else {
+            ty
+        };
+        if let Expression::StringLiteral(l) = e
+            && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
+        {
+            let tag = self.enum_tag(f, ty, &crate::frontend::literal(l))?;
+            let constant = self.constant(ty, Literal::Enum { tag });
+            return Ok(f.push(ty, Operation::Constant { constant }, Trace::new()));
+        }
+        if let Expression::ObjectExpression(o) = e {
+            if let TypeDef::Union { cases } = &self.plan.types[ty.0 as usize] {
+                let tag =
+                    o.properties
+                        .iter()
+                        .find_map(|p| {
+                            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                                return None;
+                            };
+                            let Expression::StringLiteral(l) = &p.value else {
+                                return None;
+                            };
+                            Ty::tagged_case(
+                                &self.variants[&ty],
+                                &p.key.static_name()?,
+                                &crate::frontend::literal(l),
+                            )
+                        })
+                        .ok_or_else(|| f.fail("missing discriminant"))? as u32;
+                let v = self.expected(f, e, cases[&tag])?;
+                return Ok(f.union(ty, tag, v));
+            }
+            if let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] {
+                let fields = fields.clone();
+                let mut entries = vec![];
+                let mut trace = Trace::new();
+                let mut children = vec![];
+                for p in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = p else {
+                        return Err(f.fail("use named record fields"));
+                    };
+                    let name = p
+                        .key
+                        .static_name()
+                        .filter(|_| !p.computed)
+                        .ok_or_else(|| f.fail("expected a named property"))?;
+                    let Some(index) = self.names[&ty].iter().position(|n| n == &name) else {
+                        if self.undefined(f, &p.value) {
+                            continue;
+                        }
+                        return Err(f.fail("unknown record field"));
+                    };
+                    let field = index as u32;
+                    let want = self.read_type(&fields[&field]);
+                    let v = self.expected(f, &p.value, want)?;
+                    children.push((field, v.allocations));
+                    trace.extend(v.trace);
+                    entries.push(RecordEntry { field, value: v.id });
+                }
+                for (_, child) in &children {
+                    f.include_writes(&mut trace, child);
+                }
+                let record = f.push(ty, Operation::RecordNew { fields: entries }, trace);
+                for (field, value) in children {
+                    f.store(&record.allocations, Projection::Field(field), &value);
+                }
+                return Ok(record);
+            }
+        }
+        if let Expression::ArrayExpression(a) = e
+            && let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize]
+            && matches!(self.graph.checked(&f.file, e.span())?, Ty::Tuple(_))
+        {
+            let fields = fields.clone();
+            let mut values = vec![];
+            for (el, field) in a.elements.iter().zip(fields.values()) {
+                values.push(
+                    self.expected(
+                        f,
+                        el.as_expression()
+                            .ok_or_else(|| f.fail("use a tuple element"))?,
+                        field.ty,
+                    )?,
+                );
+            }
+            for value in &mut values {
+                f.refresh(value);
+            }
+            return Ok(self.value_record(f, ty, &values));
+        }
+        if let Expression::ArrayExpression(a) = e
+            && let TypeDef::Array { element } = self.plan.types[ty.0 as usize]
+        {
+            let mut elements = vec![];
+            let mut trace = Trace::new();
+            let mut arrays = vec![];
+            let mut children = Allocations::empty();
+            for (i, el) in a.elements.iter().enumerate() {
+                if let ArrayExpressionElement::SpreadElement(spread) = el {
+                    if !elements.is_empty() {
+                        arrays.push(
+                            f.push(
+                                ty,
+                                Operation::ArrayNew {
+                                    elements: std::mem::take(&mut elements),
+                                },
+                                trace.clone(),
+                            )
+                            .id,
+                        );
+                    }
+                    let snapshot = matches!(
+                        self.graph.checked(&f.file, spread.argument.span())?,
+                        Ty::Set(_) | Ty::Map(..)
+                    );
+                    let v = if snapshot {
+                        let source = self.expr(f, &spread.argument)?;
+                        let rows = self.collection_snapshot(f, source);
+                        if rows.ty == ty {
+                            rows
+                        } else {
+                            self.map_values(f, rows, element, |this, inner, item| {
+                                this.convert_value(inner, item, element)
+                            })?
+                        }
+                    } else {
+                        self.expected(f, &spread.argument, ty)?
+                    };
+                    children.merge(&f.project(&v.allocations, Projection::Element));
+                    // Later elements can mutate the source before concatenation.
+                    let v = if !snapshot && i + 1 < a.elements.len() {
+                        let start = self.literal(f, TypeDef::Int, Literal::Int { value: 0 }).id;
+                        let slice = Operation::ArraySlice {
+                            array: v.id,
+                            start,
+                            end: None,
+                        };
+                        f.push(ty, slice, v.trace)
+                    } else {
+                        v
+                    };
+                    trace.extend(v.trace);
+                    arrays.push(v.id);
+                    continue;
+                }
+                let v = self.expected(
+                    f,
+                    el.as_expression()
+                        .ok_or_else(|| f.fail("expected an array element"))?,
+                    element,
+                )?;
+                elements.push(v.id);
+                children.merge(&v.allocations);
+                trace.extend(v.trace);
+            }
+            f.include_writes(&mut trace, &children);
+            let result = if !arrays.is_empty() {
+                arrays.push(
+                    f.push(ty, Operation::ArrayNew { elements }, trace.clone())
+                        .id,
+                );
+                f.push(ty, Operation::ArrayConcat { arrays }, trace)
+            } else {
+                f.push(ty, Operation::ArrayNew { elements }, trace)
+            };
+            f.store(&result.allocations, Projection::Element, &children);
+            return Ok(result);
+        }
+        let v = self.expr(f, e)?;
+        if v.ty != ty && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. }) {
+            let checked = self.graph.checked(&f.file, e.span())?.clone();
+            return self.convert_checked_value(f, v, ty, Some(&checked));
+        }
+        self.cast_value(f, v, ty, e.span())
+    }
+
+    pub(super) fn enum_tag(&self, f: &Frame, ty: TypeId, name: &Text) -> Result<u32> {
+        let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize] else {
+            return Err(f.fail("expected an enum"));
+        };
+        cases
+            .iter()
+            .find_map(|(&tag, text)| (text == name).then_some(tag))
+            .ok_or_else(|| f.fail("unknown enum literal"))
+    }
+
+    fn enum_initializer(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        ty: TypeId,
+        checked: &Ty,
+    ) -> Result<Value> {
+        if let Some(Operation::Constant { constant }) = f.definition(v.id)
+            && let Constant::Value {
+                value: Literal::String { value },
+                ..
+            } = &self.plan.constants[constant.0 as usize]
+        {
+            let tag = self.enum_tag(f, ty, value)?;
+            let constant = self.constant(ty, Literal::Enum { tag });
+            return Ok(f.push(ty, Operation::Constant { constant }, v.trace));
+        }
+        // A narrower enum can assign different tags. Index by the actual
+        // string so the selected tag carries the source label.
+        let literals = match checked {
+            Ty::Union(items) => items.as_slice(),
+            t => std::slice::from_ref(t),
+        };
+        let string = self.stringify(f, v)?;
+        let mut entries = Vec::with_capacity(literals.len());
+        for literal in literals {
+            let Ty::Literal(name) = literal else {
+                return Err(f.fail("expected a string literal or enum"));
+            };
+            let tag = self.enum_tag(f, ty, name)?;
+            let key = self.literal(
+                f,
+                TypeDef::String,
+                Literal::String {
+                    value: name.clone(),
+                },
+            );
+            let constant = self.constant(ty, Literal::Enum { tag });
+            let value = f.push(ty, Operation::Constant { constant }, Trace::new());
+            entries.push(MapEntry {
+                key: key.id,
+                value: value.id,
+            });
+        }
+        let map_ty = self.ty(TypeDef::Map {
+            key: string.ty,
+            value: ty,
+        });
+        let map = f.push(map_ty, Operation::MapNew { entries }, Trace::new());
+        let found = f.push(
+            self.optional(ty),
+            Operation::MapGet {
+                map: map.id,
+                key: string.id,
+            },
+            string.trace,
+        );
+        self.present(f, found)
+    }
+
+    pub(super) fn undefined(&self, f: &Frame, e: &Expression) -> bool {
+        matches!(e.get_inner_expression(),Expression::Identifier(id) if id.name=="undefined" && self.graph.symbol(&f.file,id).is_none())
+    }
+}
+
+impl Frame {
+    pub(super) fn into_arm(self) -> Arm {
+        Arm {
+            arguments: (0..self.block.parameters.len() as u32)
+                .map(ValueId)
+                .collect(),
+            body: self.block,
+        }
+    }
+
+    pub(super) fn arm(mut self, ty: TypeId, value: Option<ValueId>) -> Arm {
+        self.block.result = Some(ty);
+        if value.is_some() {
+            self.block.exit = Exit::Yield { value };
+        }
+        self.into_arm()
+    }
+}
+
+impl<'a> Lower<'a, '_> {
+    /// Tests a value without replacing the operand returned by short circuiting.
+    pub(super) fn truthy(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
+        use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+        let v = self.widen_enum(f, v)?;
+        let boolean = self.ty(TypeDef::Bool);
+        match self.plan.types[v.ty.0 as usize] {
+            TypeDef::Optional { value } => {
+                let some = f.push(
+                    boolean,
+                    Operation::OptionalIsSome { value: v.id },
+                    v.trace.clone(),
+                );
+                if matches!(self.plan.types[value.0 as usize], TypeDef::Reference { .. }) {
+                    return Ok(some);
+                }
+                let mut yes = self.branch_frame(f, 0)?;
+                let no = self.branch_frame(f, 1)?;
+                let inner = yes.push(
+                    value,
+                    Operation::OptionalGet { value: v.id },
+                    v.trace.clone(),
+                );
+                let test = self.truthy(&mut yes, inner)?;
+                Ok(f.push(
+                    boolean,
+                    Operation::If {
+                        condition: some.id,
+                        yes: Box::new(yes.arm(boolean, Some(test.id))),
+                        no: Box::new(no.arm(boolean, Some(some.id))),
+                    },
+                    v.trace,
+                ))
+            }
+            TypeDef::Bool => Ok(v),
+            TypeDef::Number | TypeDef::String => {
+                // abs(x) > 0 rejects NaN and both signed zeros.
+                let op = if self.plan.types[v.ty.0 as usize] == TypeDef::Number {
+                    Op::MathAbs
+                } else {
+                    Op::StringLength
+                };
+                let magnitude = self.library(f, op, TypeDef::Number, vec![v]);
+                let zero = self.literal(
+                    f,
+                    TypeDef::Number,
+                    Literal::Number {
+                        value: Number::new(0.),
+                    },
+                );
+                self.binary(f, magnitude, ">", zero)
+            }
+            TypeDef::Int => {
+                let zero = self.literal(f, TypeDef::Int, Literal::Int { value: 0 });
+                Ok(f.push(
+                    boolean,
+                    Operation::IntCompare {
+                        op: Comparison::NotEqual,
+                        left: v.id,
+                        right: zero.id,
+                    },
+                    v.trace,
+                ))
+            }
+            TypeDef::Reference { .. }
+            | TypeDef::Record { .. }
+            | TypeDef::Array { .. }
+            | TypeDef::Set { .. }
+            | TypeDef::Map { .. }
+            | TypeDef::Bytes
+            | TypeDef::Vector { .. } => {
+                let mut yes = self.literal(f, TypeDef::Bool, Literal::Bool { value: true });
+                yes.trace = v.trace;
+                Ok(yes)
+            }
+            _ => Err(f.fail("unsupported truth value")),
+        }
+    }
+
+    pub(super) fn logical(
+        &mut self,
+        f: &mut Frame,
+        left: Value,
+        expression: &'a LogicalExpression<'a>,
+    ) -> Result<Value> {
+        let op = expression.operator.as_str();
+        let right = &expression.right;
+        let span = expression.span;
+        if matches!(
+            self.plan.types[left.ty.0 as usize],
+            TypeDef::Reference { .. }
+        ) {
+            return if op == "&&" {
+                self.expr(f, right)
+            } else {
+                Ok(left)
+            };
+        }
+        let condition = if op == "??" {
+            if !matches!(
+                self.plan.types[left.ty.0 as usize],
+                TypeDef::Optional { .. }
+            ) {
+                return Ok(left);
+            }
+            f.push(
+                self.ty(TypeDef::Bool),
+                Operation::OptionalIsSome { value: left.id },
+                left.trace.clone(),
+            )
+        } else {
+            self.truthy(f, left.clone())?
+        };
+        let and = op == "&&";
+        let mut evaluate = self.branch_frame(f, u32::from(!and))?;
+        if op != "??" {
+            self.narrow_wish(&mut evaluate, &expression.left, and)?;
+        }
+        evaluate.branch.extend(left.trace.iter().cloned());
+        let mut trace = left.trace.clone();
+        let other = if self.undefined(f, right) {
+            let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
+            evaluate.push(ty, Operation::OptionalNone, Trace::new())
+        } else {
+            self.expr(&mut evaluate, right)?
+        };
+        trace.extend(other.trace.clone());
+        let absent_ref = and
+            && matches!(self.plan.types[left.ty.0 as usize],TypeDef::Optional{value}
+            if matches!(self.plan.types[value.0 as usize],TypeDef::Reference{..}));
+        let ty = if absent_ref {
+            self.optional(other.ty)
+        } else if and
+            && matches!(
+                self.plan.types[left.ty.0 as usize],
+                TypeDef::Optional { .. }
+            )
+        {
+            left.ty
+        } else {
+            other.ty
+        };
+        let (keep, mut allocations) = if op != "??" && !absent_ref && left.ty == ty {
+            let exit = Exit::Yield {
+                value: Some(left.id),
+            };
+            (self.forwarding_arm(f, Some(ty), exit)?, left.allocations)
+        } else {
+            let mut keep = self.branch_frame(f, u32::from(and))?;
+            let first = if absent_ref {
+                keep.push(ty, Operation::OptionalNone, Trace::new())
+            } else {
+                let value = if op == "??"
+                    && let TypeDef::Optional { value } = self.plan.types[left.ty.0 as usize]
+                {
+                    keep.push(value, Operation::OptionalGet { value: left.id }, left.trace)
+                        .with_allocations(left.allocations)
+                } else {
+                    left
+                };
+                self.cast_value(&mut keep, value, ty, expression.left.span())?
+            };
+            (Box::new(keep.arm(ty, Some(first.id))), first.allocations)
+        };
+        let other = self.cast_value(&mut evaluate, other, ty, right.span())?;
+        if !f.pure {
+            f.branch.extend(evaluate.branch.iter().cloned());
+        }
+        f.merge_bindings(&evaluate, self.graph.budget)?;
+        allocations.merge(&other.allocations);
+        let evaluate = Box::new(evaluate.arm(ty, Some(other.id)));
+        let (yes, no) = if and {
+            (evaluate, keep)
+        } else {
+            (keep, evaluate)
+        };
+        Ok(f.push(
+            ty,
+            Operation::If {
+                condition: condition.id,
+                yes,
+                no,
+            },
+            trace,
+        )
+        .with_allocations(allocations))
+    }
+
+    pub(super) fn compare_optional(
+        &mut self,
+        f: &mut Frame,
+        a: Value,
+        op: &str,
+        b: Value,
+    ) -> Result<Value> {
+        if !matches!(op, "===" | "!==") {
+            let a = self.present(f, a)?;
+            let b = self.present(f, b)?;
+            return self.binary(f, a, op, b);
+        }
+        let TypeDef::Optional { value } = self.plan.types[a.ty.0 as usize] else {
+            return self.compare_optional(f, b, op, a);
+        };
+        let condition = f.push(
+            self.ty(TypeDef::Bool),
+            Operation::OptionalIsSome { value: a.id },
+            a.trace.clone(),
+        );
+        let mut yes = self.branch_frame(f, 0)?;
+        let mut no = self.branch_frame(f, 1)?;
+        let inner = yes.push(
+            value,
+            Operation::OptionalGet { value: a.id },
+            a.trace.clone(),
+        );
+        let other = if matches!(self.plan.types[b.ty.0 as usize], TypeDef::Optional { .. }) {
+            let some = no.push(
+                self.ty(TypeDef::Bool),
+                Operation::OptionalIsSome { value: b.id },
+                b.trace.clone(),
+            );
+            if op == "!==" {
+                some
+            } else {
+                no.push(some.ty, Operation::Not { value: some.id }, some.trace)
+            }
+        } else {
+            self.literal(&mut no, TypeDef::Bool, Literal::Bool { value: op == "!==" })
+        };
+        let cmp = self.binary(&mut yes, inner, op, b)?;
+        let ty = cmp.ty;
+        Ok(f.push(
+            ty,
+            Operation::If {
+                condition: condition.id,
+                no: Box::new(no.arm(ty, Some(other.id))),
+                yes: Box::new(yes.arm(ty, Some(cmp.id))),
+            },
+            cmp.trace,
+        ))
+    }
+
+    pub(super) fn dispatch(
+        &mut self,
+        f: &mut Frame,
+        sw: &'a SwitchStatement<'a>,
+        result: Option<TypeId>,
+    ) -> Result<Option<Value>> {
+        let Expression::StaticMemberExpression(m) = sw.discriminant.get_inner_expression() else {
+            return Err(self.plan_error(
+                &f.file,
+                sw.discriminant.span(),
+                "switch on a union discriminant",
+            ));
+        };
+        let union = self.expr(f, &m.object)?;
+        let variants =
+            self.variants.get(&union.ty).cloned().ok_or_else(|| {
+                self.plan_error(&f.file, sw.discriminant.span(), "expected a union")
+            })?;
+        let mut arms = Map::new();
+        let mut trace = union.trace.clone();
+        for (index, case) in sw.cases.iter().enumerate() {
+            let Some(Expression::StringLiteral(s)) = &case.test else {
+                return Err(self.plan_error(&f.file, case.span, "use literal cases"));
+            };
+            let tag = Ty::tagged_case(
+                &variants,
+                m.property.name.as_str(),
+                &crate::frontend::literal(s),
+            )
+            .ok_or_else(|| self.plan_error(&f.file, case.span, "unknown union tag"))?
+                as u32;
+            let mut arm = self.branch_frame(f, tag)?;
+            arm.branch.extend(union.trace.clone());
+            arm.returns = result;
+            let terminated = self.case_body(&mut arm, &case.consequent)?;
+            if !terminated && index + 1 < sw.cases.len() {
+                return Err(self.plan_error(
+                    &f.file,
+                    case.span,
+                    "end each case with break, return or throw",
+                ));
+            }
+            if let Some(ty) = result {
+                let Exit::Return { value: Some(value) } = arm.block.exit else {
+                    return Err(self.plan_error(
+                        &f.file,
+                        case.span,
+                        "expected a return in each case",
+                    ));
+                };
+                arm.block.result = Some(ty);
+                arm.block.exit = Exit::Yield { value: Some(value) };
+            }
+            f.merge_bindings(&arm, self.graph.budget)?;
+            trace.extend(arm.branch.iter().cloned());
+            if arms.insert(tag, arm.into_arm()).is_some() {
+                return Err(self.plan_error(&f.file, case.span, "duplicate case"));
+            }
+        }
+        let op = Operation::Switch {
+            value: union.id,
+            arms,
+            default: None,
+        };
+        if let Some(ty) = result {
+            let value = f.push(ty, op, trace);
+            Ok(Some(value.with_allocations(f.return_allocations.clone())))
+        } else {
+            f.branch.extend(trace);
+            f.effect(op);
+            Ok(None)
+        }
+    }
+
+    fn case_body(&mut self, f: &mut Frame, statements: &'a [Statement<'a>]) -> Result<bool> {
+        let mut terminated = false;
+        for st in statements {
+            if terminated {
+                return Err(self.plan_error(
+                    &f.file,
+                    st.span(),
+                    "unreachable statement after case exit",
+                ));
+            }
+            terminated = match st {
+                Statement::BlockStatement(b) => self.case_body(f, &b.body)?,
+                Statement::BreakStatement(b) if b.label.is_none() => true,
+                _ => {
+                    self.statement(f, st)?;
+                    matches!(
+                        f.block.exit,
+                        Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
+                    )
+                }
+            };
+        }
+        Ok(terminated)
+    }
+}

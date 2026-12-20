@@ -1,105 +1,77 @@
-/**
- * Two checkboxes that each toggle a feature on or off, one bound directly to a
- * cell and one that also runs a handler that logs the change.
- * Demonstrates two-way binding of `cf-checkbox` with `$checked`, which updates
- * the `Writable` with no handler, and when to add `oncf-change` for extra
- * logic.
- */
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Compares direct checkbox updates with a handler that also records a local change. */
+
 import {
-  Default,
+  type Default,
   handler,
-  ifElse,
-  NAME,
   pattern,
+  type PatternState,
+  type PerSession,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
-interface CheckboxDemoInput {
-  simpleEnabled: Writable<boolean | Default<false>>;
-  trackedEnabled: Writable<boolean | Default<false>>;
-}
+type Features = {
+  simpleEnabled: Default<boolean, false>;
+  trackedEnabled: Default<boolean, false>;
+  lastChange: PerSession<Default<string, "">>;
+};
 
-export interface CheckboxDemoOutput extends CheckboxDemoInput {
-  [NAME]: string;
-  [UI]: VNode;
-}
+const setSimple = handler<{ checked: boolean }, Features>((e, s) => {
+  s.simpleEnabled = e.checked;
+});
 
-// Handler for checkbox changes - only needed when you want additional logic
-// Defined at module scope as required by the pattern system
-const toggleWithLogging = handler<
-  { detail: { checked: boolean } },
-  { enabled: Writable<boolean> }
->(
-  ({ detail }, { enabled }) => {
-    const newValue = detail?.checked ?? false;
-    enabled.set(newValue);
-    // Additional side effects
-    console.log("Checkbox toggled to:", newValue);
-  },
-);
+const setTracked = handler<{ checked: boolean }, Features>((e, s) => {
+  s.trackedEnabled = e.checked;
+  s.lastChange = e.checked
+    ? "Checkbox toggled to true"
+    : "Checkbox toggled to false";
+});
 
-export default pattern<CheckboxDemoInput, CheckboxDemoOutput>(
-  ({ simpleEnabled, trackedEnabled }) => {
-    return {
-      [NAME]: "Checkbox Demo",
-      [UI]: (
-        <cf-vstack gap="2" style="padding: 2rem; max-width: 600px;">
-          <h3>cf-checkbox Bidirectional Binding Demo</h3>
+/** Shares both features and shows the most recent local toggle to its author. */
+export const CheckboxDemo = pattern((s: PatternState<Features>) => {
+  const simple = setSimple(s);
+  const tracked = setTracked(s);
+  return {
+    name: "Checkbox Demo",
+    simpleEnabled: s.simpleEnabled,
+    trackedEnabled: s.trackedEnabled,
+    [UI]: (
+      <section style="display:grid;gap:1rem;padding:2rem;max-width:36rem">
+        <h2>Checkbox bindings</h2>
+        <cf-card>
+          <h3>Simple toggle</h3>
+          <cf-checkbox
+            role="checkbox"
+            checked={s.simpleEnabled}
+            onClick={() => simple({ checked: !s.simpleEnabled })}
+          >
+            Enable Simple Feature
+          </cf-checkbox>
+          <p role="status" id="feature-status">
+            {s.simpleEnabled
+              ? "✓ Feature is enabled!"
+              : "⚠ Feature is disabled"}
+          </p>
+        </cf-card>
+        <cf-card>
+          <h3>Toggle with a change log</h3>
+          <cf-checkbox
+            role="checkbox"
+            checked={s.trackedEnabled}
+            onClick={() => tracked({ checked: !s.trackedEnabled })}
+          >
+            Enable Tracked Feature
+          </cf-checkbox>
+          <p role="status">
+            Value: {s.trackedEnabled ? "✓ Enabled" : "⚠ Disabled"}
+          </p>
+          <small role="log">{s.lastChange}</small>
+        </cf-card>
+      </section>
+    ),
+  };
+});
 
-          <cf-card>
-            <h4>Simple Bidirectional Binding (Preferred)</h4>
-            <p>
-              Using $checked alone - no handler needed! The cell automatically
-              updates.
-            </p>
-            <cf-checkbox $checked={simpleEnabled}>
-              Enable Simple Feature
-            </cf-checkbox>
-
-            <p id="feature-status">
-              {ifElse(
-                simpleEnabled,
-                "✓ Feature is enabled!",
-                "⚠ Feature is disabled",
-              )}
-            </p>
-          </cf-card>
-
-          <cf-card>
-            <h4>With Handler for Additional Logic</h4>
-            <p>
-              Use a handler when you need to run additional code (logging,
-              validation, side effects)
-            </p>
-            <cf-checkbox
-              $checked={trackedEnabled}
-              oncf-change={toggleWithLogging({ enabled: trackedEnabled })}
-            >
-              Enable Tracked Feature
-            </cf-checkbox>
-
-            <p>
-              Value: {ifElse(trackedEnabled, "✓ Enabled", "⚠ Disabled")}
-            </p>
-            <p>
-              <small>(Check console for logging)</small>
-            </p>
-          </cf-card>
-
-          <cf-card>
-            <h4>Key Takeaway</h4>
-            <p>
-              <strong>$checked automatically updates the Writable</strong>{" "}
-              - you don't need a handler unless you want to add extra logic
-              beyond just updating the value.
-            </p>
-          </cf-card>
-        </cf-vstack>
-      ),
-      simpleEnabled,
-      trackedEnabled,
-    };
-  },
-);
+export default CheckboxDemo;

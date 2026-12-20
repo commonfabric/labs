@@ -9,8 +9,7 @@
  * worker whose script URL matches a substring (default: "worker").
  *
  * The resulting profile can be written as a `.cpuprofile` (loadable in Chrome
- * DevTools / speedscope) plus a ranked self-time text report, mirroring
- * `runtime/runner/test/traverse-replay/profile-driver.ts`.
+ * DevTools / speedscope) plus a ranked self-time text report.
  */
 
 export type CPUProfile = {

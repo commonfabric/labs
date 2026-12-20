@@ -1,6 +1,6 @@
 ---
 name: lit-component
-description: Guide for developing Lit web components in the Common UI v2 system (@commonfabric/ui). Use when creating or modifying cf- prefixed components, implementing theme integration, working with Cell abstractions, or building reactive UI components that integrate with the Common Fabric runtime.
+description: Guide for developing Lit web components in the Common UI v2 system (@commonfabric/ui). Use when creating or modifying cf- prefixed components, implementing theme integration, working with UI handles, or building reactive UI components that integrate with the Common Fabric runtime.
 ---
 
 # Lit Component Development for Common UI
@@ -15,7 +15,7 @@ Use this skill when:
 - Creating new `cf-` prefixed components in the UI package
 - Modifying existing Common UI v2 components
 - Implementing theme-aware components
-- Integrating components with Cell abstractions from the runtime
+- Integrating components with UI handles from the runtime
 - Building reactive components for pattern UIs
 - Debugging component lifecycle or reactivity issues
 
@@ -33,12 +33,8 @@ Common UI is inspired by SwiftUI and emphasizes:
    granular styling
 3. **Adaptive to User Preferences**: Respect system preferences and theme
    settings (theme is ambient context, not explicit props)
-4. **Reactive Binding Model**: Integration with FRP-style Cell abstractions from
-   the runtime
-5. **Progressive Enhancement**: Components work with plain values but enhance
-   with Cells for reactivity
-6. **Separation of Concerns**: Presentation components, theme-aware inputs,
-   Cell-aware state, runtime-integrated operations
+4. **Binding**. Let the renderer supply values through handles and services.
+   Emit the declared events for changes initiated by a user.
 
 ## Quick Start Pattern
 
@@ -49,12 +45,7 @@ Identify which category the component falls into:
 - **Layout**: Arranges other components (vstack, hstack, screen)
 - **Visual**: Displays styled content (separator, skeleton, label)
 - **Input**: Captures user interaction (button, input, checkbox)
-- **Complex/Integrated**: Deep runtime integration with Cells (render,
-  code-editor, outliner)
-
-**Complexity spectrum:** Components range from pure presentation (no runtime) to
-deeply integrated (Cell operations, pattern execution, backlink resolution).
-Choose the simplest pattern that meets requirements.
+- **Integrated**: Uses handles and services to communicate with the host.
 
 See `references/component-patterns.md` for detailed patterns for each category
 and `references/advanced-patterns.md` for complex integration patterns.
@@ -66,7 +57,7 @@ Create the component directory structure:
 ```
 runtime/ui/src/v2/components/cf-component-name/
 ├── cf-component-name.ts    # Component implementation
-├── index.ts                # Export and registration
+├── index.ts                # Optional re-exports
 └── styles.ts               # Optional: for complex components
 ```
 
@@ -110,28 +101,17 @@ export class CFComponentName extends BaseElement {
     `;
   }
 }
-
-globalThis.customElements.define("cf-component-name", CFComponentName);
 ```
 
-### 4. Create Index File
+### 4. Register the row control
 
-```typescript
-import { CFComponentName } from "./cf-component-name.ts";
-
-if (!customElements.get("cf-component-name")) {
-  customElements.define("cf-component-name", CFComponentName);
-}
-
-export { CFComponentName };
-export type {}; /* exported types */
-```
-
-Both registrations are the codebase convention, not a contradiction: the
-component file registers unconditionally when it is imported, and the index
-file's guarded define is a safe no-op in that case — it only registers when the
-component module didn't (and prevents duplicate-registration errors during hot
-module replacement). Keep both.
+Import the class directly from its implementation in
+`runtime/ui/src/v2/row-components.ts` and add the tag and class to the map in
+`registerRowComponents()`. The shell checks the first screen before calling it.
+A call to `customElements.define()` during import would upgrade the markup
+before that check. Keep the implementation and any new re-export files free of
+registration side effects. Some component indexes register on import, so keep
+those out of the row entry point's import graph.
 
 ### Never setAttribute in the constructor
 
@@ -164,24 +144,10 @@ subtree with `copyThemeProperties`.
 `references/theme-system.md` for all available CSS variables and helper
 functions, and `references/component-patterns.md` for the `@consume` example.
 
-## Cell Integration
+## Runtime integration
 
-For components that work with reactive runtime data, declare the cell as
-`@property({ attribute: false })`, subscribe with
-`cell.sink(() =>
-this.requestUpdate())` when the `cell` property changes, and
-read with `cell.get()` in `render()` (guarding the no-cell case). The pitfalls
-that matter:
-
-- Clean up the previous subscription before subscribing to a new cell, and
-  unsubscribe in `disconnectedCallback()` (memory leaks)
-- Check `isCell(this.cell)` before subscribing
-- Mutate cells through transactions, never directly
-
-**Subscription boilerplate and complete Cell patterns:** See
-`references/cell-integration.md` for subscription management, nested property
-access with `.key()`, array cell manipulation, transaction-based mutations, and
-finding cells by equality.
+Use `ValueHandle` and `EventHandle` from `@commonfabric/ui-handles`. The host
+supplies component services. See `base/ui-handles/src/mod.ts`.
 
 ## Reactive Controllers
 
@@ -266,39 +232,12 @@ return html`
 
 ## Testing
 
-Colocate tests with components:
-
-```typescript
-// cf-button.test.ts
-import { describe, it } from "@commonfabric/test-support/test";
-import { expect } from "@std/expect";
-import { CFButton } from "./cf-button.ts";
-
-describe("CFButton", () => {
-  it("should be defined", () => {
-    expect(CFButton).toBeDefined();
-  });
-
-  it("should have default properties", () => {
-    const element = new CFButton();
-    expect(element.variant).toBe("primary");
-  });
-});
-```
-
-Run with: `deno task test` (includes required flags)
-
-## Package Structure
-
-Each component is declared in its own directory under
-`runtime/ui/src/v2/components/`. `runtime/ui/src/v2/index.ts` re-exports every
-component, and the package root re-exports that in turn, so consumers import
-them from `@commonfabric/ui`:
-
-```typescript
-// runtime/ui/src/v2/index.ts
-export * from "./components/cf-button/index.ts";
-```
+Colocate tests with components. For Deno tests, import
+`runtime/ui/src/v2/test-utils/dom.ts` before Lit and register the element in the
+test setup before constructing it. See `runtime/ui/src/index.test.ts` for the
+deferred registration contract and
+`runtime/ui/src/v2/row-components.browser.test.ts` for exercising a control in
+the browser. Run `deno task test` in `runtime/ui`.
 
 ## Reference Documentation
 
@@ -309,24 +248,21 @@ Load these references as needed for detailed guidance:
   and lifecycle methods
 - **`references/theme-system.md`** - Theme philosophy, `cf-theme` provider,
   CFTheme interface, CSS variables, and theming patterns
-- **`references/cell-integration.md`** - Comprehensive Cell integration patterns
-  including subscriptions, mutations, array handling, and common pitfalls
 - **`references/advanced-patterns.md`** - Advanced architectural patterns
   revealed by complex components: context provision, third-party integration,
-  reactive controllers, path-based operations, diff-based rendering, and
-  progressive enhancement
+  reactive controllers and rendered interactions
 
 ## Key Conventions
 
 1. **Always extend `BaseElement`** - Provides `emit()` helper and base CSS
    variables
 2. **Include box-sizing reset** - Ensures consistent layout behavior
-3. **Use `attribute: false`** for objects/arrays/Cells - Prevents serialization
-   errors
+3. **Use `attribute: false`** for objects, arrays and handles - Prevents
+   serialization errors
 4. **Prefix custom events with `cf-`** - Namespace convention
 5. **Export types separately** - Use `export type { ... }`
 6. **Clean up subscriptions** - Always unsubscribe in `disconnectedCallback()`
-7. **Use transactions for Cell mutations** - Never mutate cells directly
+7. **Emit events** for changes a pattern handler owns
 8. **Provide CSS variable fallbacks** - Components should work without theme
    context
 9. **Document with JSDoc** - Include `@element`, `@attr`, `@fires`, `@example`
@@ -334,35 +270,9 @@ Load these references as needed for detailed guidance:
 
 ## Common Pitfalls to Avoid
 
-- ❌ Forgetting to clean up Cell subscriptions (causes memory leaks)
-- ❌ Mutating Cells without transactions (breaks reactivity)
+- ❌ Forgetting to clean up subscriptions (causes memory leaks)
 - ❌ Using array index as key in `repeat()` (breaks reactivity)
 - ❌ Missing box-sizing reset (causes layout issues)
 - ❌ Not providing CSS variable fallbacks (breaks without theme)
 - ❌ Using `attribute: true` for objects/arrays (serialization errors)
 - ❌ Skipping `super` calls in lifecycle methods (breaks base functionality)
-
-## Architecture Patterns to Study
-
-Study these components to understand architectural patterns:
-
-**Basic patterns:**
-
-- **Simple visual:** `cf-separator` - Minimal component, CSS parts, ARIA
-- **Layout:** `cf-vstack` - Flexbox abstraction, utility classes with `classMap`
-- **Themed input:** `cf-button` - Theme consumption, event emission, variants
-
-**Advanced patterns:**
-
-- **Context provider:** `cf-theme` - Ambient configuration with `@provide`,
-  `display: contents`, reactive Cell subscriptions
-- **Runtime rendering:** `cf-render` - Pattern loading, UI extraction, lifecycle
-  management
-- **Third-party integration:** `cf-code-editor` - CodeMirror lifecycle,
-  Compartments, bidirectional sync, CellController
-- **Legacy tree editor patterns:** historical outliner implementation -
-  Path-based operations, diff-based rendering, keyboard commands,
-  MentionController
-
-Each component reveals deeper patterns - study them not just for API but for
-architectural principles.

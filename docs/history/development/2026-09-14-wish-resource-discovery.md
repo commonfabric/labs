@@ -110,7 +110,7 @@ in-memory map keyed by `(space, id)` on the memory server. Disk paths stay
 server-side; an unregistered ID falls back to the cell-derived database path. A
 discoverable handle therefore does not prove a disk source is live.
 
-The [SQLite API](../../specs/sqlite-builtin/01-api.md) defines `SqliteDb` as a
+The [SQLite API](../specs/sqlite-builtin/01-api.md) defines `SqliteDb` as a
 branded cell with query/exec methods; its readable descriptor is not a
 substitute for the reference. Injected disk sources remain read-only.
 [`sqlite-builtins.ts`](../../../runtime/runner/src/builtins/sqlite-builtins.ts)

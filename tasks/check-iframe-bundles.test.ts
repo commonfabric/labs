@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { parse as parseJsonc } from "@std/jsonc";
 import { dirname, fromFileUrl, join } from "@std/path";
 
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
@@ -123,6 +124,57 @@ describe("check-iframe-bundles", () => {
   });
 
   describe("runBundleCheck()", () => {
+    it("checks compiled guests outside iframe directories and requires the runtime module", async () => {
+      await withBundledTree(async ({ dir }) => {
+        const folder = join(dir, "apps", "board");
+        await Deno.mkdir(folder, { recursive: true });
+        const source = join(folder, "guest.ts");
+        const bundle = join(folder, "guest.js");
+        const module = "@commonfabric/pattern-language/guest";
+        const sdk = new URL(
+          "../base/pattern-language/guest/mod.ts",
+          import.meta.url,
+        );
+        const rootConfig = parseJsonc(
+          await Deno.readTextFile(join(REPO_ROOT, "deno.jsonc")),
+        ) as { compilerOptions?: Record<string, unknown> };
+        // Match the repository's transpile options so bundling the workspace
+        // guest SDK does not replace cached emits that coverage reports read.
+        await Deno.writeTextFile(
+          join(folder, "deno.json"),
+          JSON.stringify({
+            lock: false,
+            compilerOptions: rootConfig.compilerOptions,
+            imports: { [module]: sdk.href },
+          }),
+        );
+        await Deno.writeTextFile(
+          source,
+          `import {connect} from "${module}"; void connect();`,
+        );
+        await Deno.writeTextFile(bundle, "stale");
+        expect((await runBundleCheck(dir, false)).problems).toEqual([{
+          bundle,
+          detail: "differs from the bundle `guest.ts` builds now.",
+        }]);
+        expect(await runBundleCheck(dir, true)).toEqual({
+          examined: 2,
+          written: [bundle],
+          problems: [],
+        });
+        expect((await runBundleCheck(dir, false)).problems).toEqual([]);
+        for (const clause of ["type {GuestContract}", "{connect}"]) {
+          await Deno.writeTextFile(
+            source,
+            `import ${clause} from "${module}";\n${GUEST_SOURCE}`,
+          );
+          const { problems } = await runBundleCheck(dir, true);
+          expect(problems.length).toBe(1);
+          expect(problems[0].detail).toContain(module);
+        }
+      });
+    });
+
     it("returns no problem for a bundle that matches its build", async () => {
       await withBundledTree(async ({ dir }) => {
         expect(await runBundleCheck(dir, false)).toEqual({

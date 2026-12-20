@@ -1,0 +1,21 @@
+{
+  "sessions": [
+    {
+      "session": "ses_7f3a",
+      "status": "open",
+      "profile": "assistant",
+      "opened": 1797238800000,
+      "run": "run_1"
+    },
+    {
+      "session": "ses_02aa",
+      "status": "closed",
+      "opened": 1797152400000
+    },
+    {
+      "session": "ses_03bb",
+      "status": "failed",
+      "opened": 1797066000000
+    }
+  ]
+}

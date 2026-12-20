@@ -1,0 +1,278 @@
+{
+  "profiles": {
+    "assistant": {
+      "instructions": "You help the bakery's customers place and track orders.",
+      "model": {
+        "gateway": "primary",
+        "model": "example-large",
+        "controls": {
+          "reasoning_effort": "medium"
+        },
+        "native_tools": [
+          "web_search"
+        ]
+      },
+      "limits": {
+        "model_requests": 40,
+        "tool_calls": 120,
+        "elapsed_ms": 900000,
+        "output_bytes": 4194304,
+        "model_attempts": 3,
+        "context_tokens": 200000,
+        "cost": {
+          "amount": 2.5,
+          "currency": "USD"
+        }
+      },
+      "ceiling": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": []
+      },
+      "enforcement": "enforce-explicit",
+      "context_replacement": {
+        "when": "at-share",
+        "share": 0.8
+      },
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "image": "default"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "run_command",
+            "read_file"
+          ]
+        },
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "unix": "/run/bakery/tools.sock"
+              },
+              "secret": {
+                "value": "example-secret-not-a-real-one"
+              },
+              "spaces": [
+                "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV"
+              ],
+              "caller": {
+                "shop": "north",
+                "ticket": 4412
+              }
+            }
+          },
+          "trust": "unvouched",
+          "required": false,
+          "tools": [
+            "list_flavors",
+            "confirm_order"
+          ],
+          "default_label": {
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
+            "integrity": []
+          },
+          "mediator": "bakery-server",
+          "destination": {
+            "kind": "tool-endpoint"
+          }
+        }
+      ],
+      "loop_tools": [
+        "finish",
+        "submit_result",
+        "report_progress",
+        "delegate"
+      ],
+      "child_profiles": [
+        "research"
+      ],
+      "mounts": [
+        {
+          "source": "/srv/bakery/workspace",
+          "target": "/workspace",
+          "writable": true
+        },
+        {
+          "source": "/srv/bakery/prices",
+          "target": "/prices",
+          "writable": false,
+          "label": {
+            "confidentiality": [
+              [
+                {
+                  "service": "bakery-staff"
+                }
+              ]
+            ],
+            "integrity": []
+          }
+        }
+      ],
+      "working_directory": "/workspace",
+      "network": {
+        "posture": "constrained",
+        "destinations": [
+          "api.example.com:443"
+        ]
+      },
+      "skills": [
+        "order-forms"
+      ],
+      "owes": [
+        {
+          "result": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "order": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "order"
+              ]
+            }
+          }
+        },
+        {
+          "receipt": {
+            "name": "order_receipt"
+          }
+        }
+      ],
+      "owed_reminders": 2,
+      "attachments": {
+        "media_types": [
+          "image/png",
+          "image/jpeg"
+        ],
+        "max_bytes": 5242880
+      },
+      "idle_ms": 600000,
+      "pending_ms": 86400000
+    },
+    "research": {
+      "model": {
+        "gateway": "primary",
+        "model": "example-small"
+      },
+      "limits": {
+        "model_requests": 3,
+        "tool_calls": 12,
+        "elapsed_ms": 120000,
+        "output_bytes": 65536,
+        "model_attempts": 2
+      },
+      "ceiling": {
+        "confidentiality": [],
+        "integrity": []
+      },
+      "enforcement": "enforce-explicit",
+      "context_replacement": {
+        "when": "never"
+      },
+      "providers": [
+        {
+          "name": "web",
+          "source": {
+            "built_in": {
+              "provider": "web"
+            }
+          },
+          "trust": "labeled-by-origin",
+          "required": true,
+          "tools": [
+            "fetch",
+            "submit_form"
+          ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
+          "destination": {
+            "kind": "open-internet"
+          }
+        },
+        {
+          "name": "browser",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:7801"
+              },
+              "secret": {
+                "value": "example-browser-secret-not-a-real-one"
+              }
+            }
+          },
+          "trust": "unvouched",
+          "required": false,
+          "tools": [
+            "open_page"
+          ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
+          "destination": {
+            "kind": "site",
+            "site": "example.com"
+          }
+        }
+      ],
+      "loop_tools": [
+        "finish"
+      ],
+      "working_directory": "/",
+      "network": {
+        "posture": "general"
+      }
+    },
+    "offline": {
+      "model": {
+        "gateway": "primary",
+        "model": "example-small"
+      },
+      "limits": {
+        "model_requests": 5,
+        "tool_calls": 0,
+        "elapsed_ms": 60000,
+        "output_bytes": 16384,
+        "model_attempts": 1
+      },
+      "ceiling": {
+        "confidentiality": [],
+        "integrity": []
+      },
+      "enforcement": "disabled",
+      "context_replacement": {
+        "when": "never"
+      },
+      "working_directory": "/",
+      "network": {
+        "posture": "none"
+      }
+    }
+  }
+}

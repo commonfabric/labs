@@ -1,3 +1,0 @@
-interface SchemaRoot {
-  items?: string[];
-}

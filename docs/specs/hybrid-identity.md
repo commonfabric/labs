@@ -1,8 +1,9 @@
 # Post-quantum identities: ML-DSA-65 keys, identifiers, and signatures
 
-Status: active. The format is fixed; `base/identity` implements it, and the rest
-of this repository, and every other verifier in the organization, is moving to
-it.
+The [identity package](../../base/identity/README.md) implements this format.
+The [runtime](compiled-row-runtime/22-identity-and-delegation.md)
+accepts ML-DSA-65 proofs only. The transition tool verifies frozen bindings
+before mapping an Ed25519 principal to its ML-DSA-65 identifier.
 
 This document specifies how a principal (a person, a space, a server, an agent)
 is identified and how it signs with ML-DSA-65, and how a principal identified by
@@ -256,8 +257,7 @@ when it first saw the binding. Then:
 After cut-over, a 5,325-byte signature is valid only against a binding that the
 verifier itself, or a verifier it defers to, recorded before cut-over. A
 verifier that keeps no record of bindings therefore has two choices after
-cut-over: pass the decision to a verifier that keeps one, as the memory router
-passes every statement on to the toolshed, which checks it again; or refuse
+cut-over: pass the decision to a verifier that keeps one. Otherwise refuse
 every bound signature. It never accepts a binding on first sight after cut-over.
 
 To keep short the time in which someone able to forge Ed25519 could bind an L

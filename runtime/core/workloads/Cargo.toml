@@ -1,0 +1,76 @@
+[package]
+name = "commonfabric-core-workloads"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = {version="1",features=["derive"]}
+serde_json = "=1.0.157"
+commonfabric-core-abi = { path = "../abi" }
+commonfabric-core-ir = { path = "../ir" }
+commonfabric-core-kernel = { path = "../kernel" }
+commonfabric-core-verify = { path = "../verify" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonfabric-core-store = { path = "../store" }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+tempfile = "3"
+commonfabric-core-exec = { path = "../exec" }
+commonfabric-core-identity = { path = "../identity" }
+commonfabric-core-client = { path = "../client" }
+commonfabric-core-compiler = { path = "../compiler" }
+commonfabric-core-protocol = { path = "../protocol" }
+commonfabric-core-server = { path = "../server" }
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+commonfabric-core-reference = { path = "../reference" }
+
+[[test]]
+name = "topics"
+path = "topics/tests.rs"
+
+[[test]]
+name = "topics-figures"
+path = "topics/figures.rs"
+harness = false
+
+[[test]]
+name = "gate-a"
+path = "document_control/tests.rs"
+
+[[example]]
+name = "gate-a"
+path = "document_control/figures.rs"
+
+[[test]]
+name = "gate-a-parked"
+path = "document_control/parked.rs"
+harness = false
+
+[[test]]
+name = "search-embeddings"
+path = "search/tests.rs"
+
+[[test]]
+name = "effects-workload"
+path = "effects/tests.rs"
+
+[[test]]
+name = "chat-extensions"
+path = "chat-extensions/tests.rs"
+
+[[test]]
+name = "mail"
+path = "mail/tests.rs"
+
+[[example]]
+name = "mail-store"
+path = "mail/figures.rs"
+
+[[example]]
+name = "mail-floors"
+path = "mail/floors_main.rs"

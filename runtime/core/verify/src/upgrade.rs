@@ -1,0 +1,1102 @@
+//! Static admission for a LIFE-10 upgrade. The caller supplies the space's
+//! current plan, its stored lock and the contracts recorded at binding.
+//! The executor owns authorization, live labels, batches and cutover.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel as kernel;
+
+use crate::{PlanSchema, VerifiedPlan, verify_plan};
+use UpgradeRejection::*;
+
+/// The version 1 lock reserves numbers across all declaration scopes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum LockScope {
+    Relation,
+    Fields(RelationId),
+    Site,
+    Handler,
+    View,
+    Template,
+    Export,
+    Policy,
+}
+
+/// A reservation survives retirement with its scope and number intact.
+#[derive(Debug)]
+pub struct LockSnapshot<'a> {
+    lineage: LineageId,
+    entries: BTreeMap<u32, (LockScope, Option<&'a str>)>,
+    active: BTreeMap<(LockScope, &'a str), u32>,
+    sites: BTreeMap<u32, SiteId>,
+}
+
+impl<'a> LockSnapshot<'a> {
+    /// Takes all reservations, including retired ones (no name), and the
+    /// compiler's wire identities for the active site numbers.
+    pub fn new(
+        lineage: LineageId,
+        entries: impl IntoIterator<Item = (u32, LockScope, Option<&'a str>)>,
+        sites: BTreeMap<u32, SiteId>,
+    ) -> Result<Self, UpgradeRejection> {
+        let mut lock = Self {
+            lineage,
+            entries: BTreeMap::new(),
+            active: BTreeMap::new(),
+            sites,
+        };
+        for (id, scope, name) in entries {
+            if lock.entries.insert(id, (scope, name)).is_some() {
+                return Err(InvalidLock);
+            }
+            if let Some(name) = name
+                && (name.is_empty() || lock.active.insert((scope, name), id).is_some())
+            {
+                return Err(InvalidLock);
+            }
+        }
+        for (&id, &(scope, name)) in &lock.entries {
+            if let LockScope::Fields(relation) = scope {
+                let Some((LockScope::Relation, parent)) = lock.entries.get(&relation.0) else {
+                    return Err(InvalidLock);
+                };
+                if parent.is_none() && name.is_some() {
+                    return Err(InvalidLock);
+                }
+            }
+            if (scope == LockScope::Site && name.is_some()) != lock.sites.contains_key(&id) {
+                return Err(InvalidLock);
+            }
+        }
+        if lock.sites.keys().any(|id| !lock.entries.contains_key(id))
+            || lock.sites.values().collect::<BTreeSet<_>>().len() != lock.sites.len()
+        {
+            return Err(InvalidLock);
+        }
+        Ok(lock)
+    }
+
+    /// Allows a fresh name for a retained number, or permanent retirement.
+    /// Even a simultaneous swap of two active names is a reassignment.
+    pub fn check_extends(&self, base: &Self) -> Result<(), UpgradeRejection> {
+        if self.lineage != base.lineage {
+            return Err(InvalidLock);
+        }
+        let previous_sites: BTreeMap<_, _> =
+            base.sites.iter().map(|(&id, &site)| (site, id)).collect();
+        if self
+            .sites
+            .iter()
+            .any(|(id, site)| previous_sites.get(site).is_some_and(|old| old != id))
+        {
+            return Err(InvalidLock);
+        }
+        for (&id, &(scope, name)) in &base.entries {
+            let Some(&(next_scope, next_name)) = self.entries.get(&id) else {
+                return Err(InvalidLock);
+            };
+            if scope != next_scope
+                || (name.is_none() && next_name.is_some())
+                || name
+                    .and_then(|n| self.active.get(&(scope, n)))
+                    .is_some_and(|&next| next != id)
+                || (scope == LockScope::Site
+                    && next_name.is_some()
+                    && self.sites[&id] != base.sites[&id])
+            {
+                return Err(InvalidLock);
+            }
+        }
+        Ok(())
+    }
+
+    fn name(&self, scope: LockScope, id: u32) -> Result<&str, UpgradeRejection> {
+        match self.entries.get(&id) {
+            Some((found, Some(name))) if *found == scope => Ok(name),
+            _ => Err(InvalidLock),
+        }
+    }
+
+    fn retired(&self, id: u32) -> Result<(), UpgradeRejection> {
+        match self.entries.get(&id) {
+            Some((_, None)) => Ok(()),
+            _ => Err(InvalidLock),
+        }
+    }
+
+    // A bundle can also contain declarations owned by separately compiled
+    // sub-plans. Require coverage of this executable, allowing those extras.
+    fn covers(&self, plan: &PlanSchema<'_>) -> Result<(), UpgradeRejection> {
+        if self.lineage != plan.header.lineage {
+            return Err(InvalidLock);
+        }
+        for (&id, relation) in &plan.relations {
+            self.name(LockScope::Relation, id.0)?;
+            if fixed_response(plan, id) {
+                continue;
+            }
+            for field in relation.fields.keys() {
+                self.name(LockScope::Fields(id), field.0)?;
+            }
+        }
+        for id in plan.handlers.keys() {
+            self.name(LockScope::Handler, id.0)?;
+        }
+        for id in plan.interface.verbs.keys() {
+            self.name(LockScope::Export, id.0)?;
+        }
+        for (id, export) in &plan.interface.queries {
+            // A template exposes its view number on the wire. The query
+            // behind that view carries the separate export reservation.
+            if let Some(view) = plan.views.get(&ViewId(id.0))
+                && let Some(template) = view.template
+                && view.query == export.query
+            {
+                self.name(LockScope::View, id.0)?;
+                self.name(LockScope::Template, template.0)?;
+                self.name(LockScope::Export, export.query.0)?;
+            } else {
+                self.name(LockScope::Export, id.0)?;
+            }
+        }
+        for id in plan.interface.outputs.keys() {
+            self.name(LockScope::View, id.0)?;
+        }
+        for id in plan.policies.keys() {
+            self.name(LockScope::Policy, id.0)?;
+        }
+        let sites = self.sites.values().copied().collect();
+        if !executable_sites(plan).is_subset(&sites) {
+            return Err(InvalidLock);
+        }
+        Ok(())
+    }
+}
+
+/// A request reserves its effect, rule and entire response layout under
+/// one relation number. Only these intrinsic layouts omit per-field locks.
+pub fn fixed_response(plan: &ExecutablePlan, id: RelationId) -> bool {
+    let Some(relation) = plan.relations.get(&id) else {
+        return false;
+    };
+    if let Some(RuleDef {
+        principal: RulePrincipal::Writer { scope, output, .. },
+        ..
+    }) = plan.rules.get(&RuleId(id.0))
+    {
+        return *scope == relation.scope
+            && relation.fields.len() == 12
+            && relation
+                .fields
+                .get(&FieldId(11))
+                .is_some_and(|f| f.ty.ty == *output);
+    }
+    let Some(effect) = plan.effects.get(&EffectId(id.0)) else {
+        return false;
+    };
+    let Some(rule) = plan.rules.get(&RuleId(id.0)) else {
+        return false;
+    };
+    if effect.response != relation.row_type
+        || relation.source != RelationSource::Stored
+        || relation.scope != Scope::PerSpace
+    {
+        return false;
+    }
+    let dialog = match (&rule.trigger, effect.repeatable, relation.fields.len()) {
+        (RuleTrigger::Change, false, 13) => true,
+        (RuleTrigger::Demand { .. }, true, 11 | 12) => false,
+        _ => return false,
+    };
+    relation
+        .fields
+        .iter()
+        .enumerate()
+        .all(|(i, (&field, slot))| {
+            if field.0 as usize != i || slot.ty.optional != (i >= if dialog { 5 } else { 9 }) {
+                return false;
+            }
+            let Some(ty) = plan.types.get(slot.ty.ty.0 as usize) else {
+                return false;
+            };
+            if i == if dialog { 12 } else { 11 } {
+                let TypeDef::Record { fields } = ty else {
+                    return false;
+                };
+                let has = |key, optional, expected: TypeDef| {
+                    fields.get(&key).is_some_and(|f| {
+                        f.optional == optional && plan.types.get(f.ty.0 as usize) == Some(&expected)
+                    })
+                };
+                return has(1, false, TypeDef::Bool)
+                    && if dialog {
+                        fields.len() == 2
+                            && fields.get(&0).is_some_and(|f| {
+                                !f.optional
+                                    && matches!(
+                                        plan.types.get(f.ty.0 as usize),
+                                        Some(TypeDef::Array { .. })
+                                    )
+                            })
+                    } else {
+                        fields.len() == 3
+                            && has(0, true, TypeDef::String)
+                            && fields.get(&2).is_some_and(|f| f.optional)
+                    };
+            }
+            let number = if dialog {
+                matches!(i, 0 | 1 | 2 | 4 | 9 | 10)
+            } else {
+                matches!(i, 3 | 4 | 6 | 8 | 9)
+            };
+            *ty == if number { TypeDef::Int } else { TypeDef::Bytes }
+        })
+}
+
+/// The exact locks from the stored and freshly compiled bundles.
+#[derive(Clone, Copy)]
+pub struct LockUpgradeInput<'a> {
+    pub current: &'a LockSnapshot<'a>,
+    pub candidate: &'a LockSnapshot<'a>,
+}
+
+/// One destination field computed from an ordered list of old fields.
+/// Multiple destinations may share a source, and inputs may span relations.
+/// The closed module's pure entry must include every positional parameter
+/// in its result label. Optional slots use the corresponding optional type.
+/// At execution the result inherits the join of all actual input labels,
+/// including membership and branch labels, with no new integrity evidence.
+pub struct MigrationFunction<'a> {
+    pub module: &'a ExecutablePlan,
+    pub function: FunctionId,
+    pub inputs: Vec<FieldUse>,
+}
+
+/// Provider promises frozen at binding. Only the listed members and output
+/// columns are demanded, even if the provider has since added others.
+pub struct ConsumerContract<'a> {
+    pub consumer: LineageId,
+    pub bound: &'a PlanSchema<'a>,
+    pub verbs: BTreeSet<VerbId>,
+    pub views: BTreeMap<ViewId, BTreeSet<ExportFieldId>>,
+    pub queries: BTreeMap<ExportQueryId, BTreeSet<FieldId>>,
+}
+
+/// Inputs captured together for one upgrade event. A same-type change of
+/// meaning or a split/merge is declared by supplying its destination mapping.
+pub struct UpgradeCheckInput<'a> {
+    pub current: &'a PlanSchema<'a>,
+    pub candidate: &'a VerifiedPlan<'a>,
+    pub locks: Option<LockUpgradeInput<'a>>,
+    pub migrations: BTreeMap<FieldUse, MigrationFunction<'a>>,
+    pub consumers: &'a [ConsumerContract<'a>],
+    pub upgraded_consumers: BTreeSet<LineageId>,
+
+    /// The function representation is part of the executable format (PLAN-13).
+    pub max_supported_fn_version: u32,
+}
+
+impl<'a> UpgradeCheckInput<'a> {
+    /// Starts an event with no migrations or existing bindings.
+    pub fn new(
+        current: &'a PlanSchema<'a>,
+        candidate: &'a VerifiedPlan<'a>,
+        locks: LockUpgradeInput<'a>,
+    ) -> Self {
+        Self {
+            current,
+            candidate,
+            locks: Some(locks),
+            migrations: BTreeMap::new(),
+            consumers: &[],
+            upgraded_consumers: BTreeSet::new(),
+            max_supported_fn_version: 1,
+        }
+    }
+}
+
+/// Stable address of a schema change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Target {
+    Relation(RelationId),
+    Existence(RelationId),
+    Field(RelationId, FieldId),
+    Index(RelationId, SearchIndexId),
+}
+
+/// Work on existing rows. A raised floor also requires a header rewrite
+/// and verification by migration or at every read (LABEL-53).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowWork {
+    NoRowRewrite,
+    RewriteRowHeaders,
+    RequiresIntegrityVerification,
+    RequiresTransformingMigration,
+}
+
+/// Default values for old rows take their declaration from the candidate.
+/// Neither a constant nor an absent value carries principal integrity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Change {
+    AddedRelation,
+    AddedField {
+        default: Option<ConstantId>,
+        floor: Option<PolicyId>,
+    },
+    BuildIndexInBackground,
+    Renamed,
+    RetiredForMaintenance,
+    Transform,
+    TightenedConfidentiality,
+    RaisedIntegrityFloor,
+}
+
+/// Independent obligations may apply to the same target in a single event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SchemaChange {
+    pub target: Target,
+    pub change: Change,
+}
+
+impl SchemaChange {
+    /// Returns the row work required by this change, independent of other work.
+    pub fn row_work(&self) -> RowWork {
+        match self.change {
+            Change::Transform => RowWork::RequiresTransformingMigration,
+            Change::TightenedConfidentiality => RowWork::RewriteRowHeaders,
+            Change::RaisedIntegrityFloor => RowWork::RequiresIntegrityVerification,
+            Change::AddedRelation
+            | Change::AddedField { .. }
+            | Change::BuildIndexInBackground
+            | Change::Renamed
+            | Change::RetiredForMaintenance => RowWork::NoRowRewrite,
+        }
+    }
+}
+
+/// Deterministic work list for the executor. Retired sites retain unread
+/// state for the retention period. Their count is `retired_sites.len()`.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct UpgradePlan {
+    pub changes: Vec<SchemaChange>,
+    pub kept_sites: BTreeSet<SiteId>,
+    pub added_sites: BTreeSet<SiteId>,
+    pub retired_sites: BTreeSet<SiteId>,
+}
+
+/// A static refusal leaves the whole event unapplied (LIFE-12).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpgradeRejection {
+    LineageMismatch,
+    InvalidLock,
+    UnsupportedFunctionVersion(u32),
+    MissingDefault(Target),
+    IncompatibleTypeWithoutMigration(Target),
+    InvalidMigrationFunction(Target),
+    LoosenedConfidentiality(Target),
+    LoosenedIntegrity(Target),
+    ConsumerContractBroken(LineageId),
+}
+
+/// Compares two admitted plans by permanent identity before any row is read.
+pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, UpgradeRejection> {
+    let (old, new) = (input.current, input.candidate);
+    if old.header.lineage != new.header.lineage {
+        return Err(LineageMismatch);
+    }
+    let locks = input.locks.ok_or(InvalidLock)?;
+    locks.candidate.check_extends(locks.current)?;
+    locks.current.covers(old)?;
+    locks.candidate.covers(new)?;
+    if new.header.format_version > input.max_supported_fn_version {
+        return Err(UnsupportedFunctionVersion(new.header.format_version));
+    }
+    for contract in input.consumers {
+        if !input.upgraded_consumers.contains(&contract.consumer) && !contract.accepts(new) {
+            return Err(ConsumerContractBroken(contract.consumer));
+        }
+    }
+    let before: BTreeSet<_> = locks.current.sites.values().copied().collect();
+    let after: BTreeSet<_> = locks.candidate.sites.values().copied().collect();
+    let mut report = UpgradePlan {
+        changes: Vec::new(),
+        kept_sites: before.intersection(&after).copied().collect(),
+        added_sites: after.difference(&before).copied().collect(),
+        retired_sites: before.difference(&after).copied().collect(),
+    };
+    let mut transformed = BTreeSet::new();
+    for (dest, migration) in &input.migrations {
+        transformed.insert(dest.relation);
+        if !migration.valid(input, dest) {
+            return Err(InvalidMigrationFunction(Target::Field(
+                dest.relation,
+                dest.field,
+            )));
+        }
+    }
+    for (&id, relation) in &old.relations {
+        if !new.relations.contains_key(&id) {
+            locks.candidate.retired(id.0)?;
+            report.push(Target::Relation(id), Change::RetiredForMaintenance);
+            if !fixed_response(old, id) {
+                for field in relation.fields.keys() {
+                    locks.candidate.retired(field.0)?;
+                }
+            }
+        }
+    }
+    for &id in new.relations.keys() {
+        report.relation(input, locks, id, transformed.contains(&id))?;
+    }
+    Ok(report)
+}
+
+impl UpgradePlan {
+    fn relation(
+        &mut self,
+        input: &UpgradeCheckInput<'_>,
+        locks: LockUpgradeInput<'_>,
+        id: RelationId,
+        transformed: bool,
+    ) -> Result<(), UpgradeRejection> {
+        let (old, new) = (input.current, input.candidate);
+        let relation = &new.relations[&id];
+        let previous = old.relations.get(&id);
+        let fixed = fixed_response(new, id);
+        if let Some(base) = previous {
+            if fixed != fixed_response(old, id) {
+                return Err(InvalidLock);
+            }
+            self.rename(locks, Target::Relation(id), LockScope::Relation, id.0)?;
+            let (a, b) = (&base.policies, &relation.policies);
+            self.labels(input, Target::Existence(id), &[(a.existence, b.existence)])?;
+            self.labels(
+                input,
+                Target::Relation(id),
+                &[
+                    (a.declared_floor, b.declared_floor),
+                    (a.write_ceiling, b.write_ceiling),
+                    (a.authorship, b.authorship),
+                    (a.represented_principal, b.represented_principal),
+                    (a.authorized_writers, b.authorized_writers),
+                ],
+            )?;
+            for field in base.fields.keys() {
+                if !relation.fields.contains_key(field) {
+                    locks.candidate.retired(field.0)?;
+                    self.push(Target::Field(id, *field), Change::RetiredForMaintenance);
+                }
+            }
+            for index in base.indexes.keys() {
+                if !relation.indexes.contains_key(index) {
+                    self.push(Target::Index(id, *index), Change::RetiredForMaintenance);
+                }
+            }
+        } else {
+            self.push(Target::Relation(id), Change::AddedRelation);
+            if transformed {
+                let p = &relation.policies;
+                for (target, floor) in [
+                    (Target::Relation(id), p.declared_floor),
+                    (Target::Existence(id), p.existence),
+                ] {
+                    if !requires(None, policy(new, floor)) {
+                        self.push(target, Change::RaisedIntegrityFloor);
+                    }
+                }
+            }
+        }
+        let receives_rows = previous.is_some() || transformed;
+        for (&field, slot) in &relation.fields {
+            let target = Target::Field(id, field);
+            let mapped = input.migrations.contains_key(&FieldUse {
+                relation: id,
+                field,
+            });
+            if let Some(base) = previous.and_then(|r| r.fields.get(&field)) {
+                if !fixed {
+                    self.rename(locks, target, LockScope::Fields(id), field.0)?;
+                }
+                self.labels(
+                    input,
+                    target,
+                    &[
+                        (base.floor, slot.floor),
+                        (base.write_ceiling, slot.write_ceiling),
+                        (base.ty.requires_integrity, slot.ty.requires_integrity),
+                    ],
+                )?;
+                if !mapped
+                    && (base.ty.optional && !slot.ty.optional
+                        || base.nested_path != slot.nested_path
+                        || !old.accepts_export(base.ty.ty, new, slot.ty.ty))
+                {
+                    return Err(IncompatibleTypeWithoutMigration(target));
+                }
+            } else if receives_rows {
+                if !mapped
+                    && slot.default.is_none()
+                    && !slot.ty.optional
+                    && !matches!(new.types[slot.ty.ty.0 as usize], TypeDef::Optional { .. })
+                {
+                    return Err(MissingDefault(target));
+                }
+                if !mapped {
+                    self.push(
+                        target,
+                        Change::AddedField {
+                            default: slot.default,
+                            floor: slot.floor,
+                        },
+                    );
+                }
+                // A default or transformed value gets the destination label
+                // on first use. A floor alone supplies no writer evidence.
+                if [slot.floor, slot.ty.requires_integrity]
+                    .into_iter()
+                    .any(|id| !requires(None, policy(new, id)))
+                {
+                    self.push(target, Change::RaisedIntegrityFloor);
+                }
+            }
+            if mapped {
+                self.push(target, Change::Transform);
+            }
+        }
+        for (&index, def) in &relation.indexes {
+            if previous.and_then(|r| r.indexes.get(&index)) != Some(def) {
+                self.push(Target::Index(id, index), Change::BuildIndexInBackground);
+            }
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, target: Target, change: Change) {
+        self.changes.push(SchemaChange { target, change });
+    }
+
+    fn rename(
+        &mut self,
+        locks: LockUpgradeInput<'_>,
+        target: Target,
+        scope: LockScope,
+        id: u32,
+    ) -> Result<(), UpgradeRejection> {
+        if locks.current.name(scope, id)? != locks.candidate.name(scope, id)? {
+            self.push(target, Change::Renamed);
+        }
+        Ok(())
+    }
+
+    fn labels(
+        &mut self,
+        input: &UpgradeCheckInput<'_>,
+        target: Target,
+        pairs: &[(Option<PolicyId>, Option<PolicyId>)],
+    ) -> Result<(), UpgradeRejection> {
+        let mut confidentiality = false;
+        let mut integrity = false;
+        for &(from, to) in pairs {
+            let old = from.map(|id| &input.current.policies[&id]);
+            let new = to.map(|id| &input.candidate.policies[&id]);
+            if old == new {
+                continue;
+            }
+            let a = old.map(|p| &p.confidentiality);
+            let b = new.map(|p| &p.confidentiality);
+            if !restricts(a, b) {
+                return Err(LoosenedConfidentiality(target));
+            }
+            confidentiality |= !restricts(b, a);
+            if !requires(new, old) {
+                return Err(LoosenedIntegrity(target));
+            }
+            integrity |= !requires(old, new);
+        }
+        if confidentiality {
+            self.push(target, Change::TightenedConfidentiality);
+        }
+        if integrity {
+            self.push(target, Change::RaisedIntegrityFloor);
+        }
+        Ok(())
+    }
+}
+
+// The kernel compares atoms by equality except for absolute expiry. Intern
+// opaque IR atoms together so guards, parameters and evidence all participate.
+fn restricts(old: Option<&Confidentiality>, new: Option<&Confidentiality>) -> bool {
+    let mut symbols = BTreeMap::new();
+    let mut clauses = |policy: Option<&Confidentiality>| -> kernel::Confidentiality {
+        policy
+            .into_iter()
+            .flat_map(|p| &p.clauses)
+            .map(|clause| {
+                clause
+                    .alternatives
+                    .iter()
+                    .map(|atom| {
+                        if atom.kind == atom_kind::EXPIRES
+                            && atom.guards.is_empty()
+                            && atom.evidence.is_empty()
+                            && let [AtomParameter::Time { ticks }] = atom.parameters.as_slice()
+                            && let Ok(time) = u64::try_from(*ticks)
+                        {
+                            return kernel::Atom::Expires(time);
+                        }
+                        let next = symbols.len();
+                        kernel::Atom::User(symbols.entry(atom.clone()).or_insert(next).to_string())
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    kernel::is_more_restrictive_cnf(&clauses(old), &clauses(new))
+}
+
+// A requirement holds if every way of satisfying the proposed floor
+// satisfies it. Keep disjunctions factored to avoid expanding a policy.
+fn implies(proposed: &IntegrityExpr, required: &IntegrityExpr) -> bool {
+    use IntegrityExpr::*;
+    if proposed == required {
+        return true;
+    }
+    match (proposed, required) {
+        (_, None) => true,
+        (_, All { terms }) => terms.iter().all(|term| implies(proposed, term)),
+        (Any { terms }, _) => terms.iter().all(|term| implies(term, required)),
+        // Descend one side at a time. Trying both decompositions at
+        // every level would revisit the same pairs exponentially.
+        (All { terms }, Any { .. }) if terms.len() == 1 => implies(&terms[0], required),
+        (_, Any { terms }) => terms.iter().any(|term| implies(proposed, term)),
+        (All { terms }, _) => terms.iter().any(|term| implies(term, required)),
+        _ => false,
+    }
+}
+
+fn requires(proposed: Option<&PolicyDef>, required: Option<&PolicyDef>) -> bool {
+    let Some(required) = required else {
+        return true;
+    };
+    implies(
+        proposed.map_or(&IntegrityExpr::None, |p| &p.integrity),
+        &required.integrity,
+    ) && required
+        .authorship
+        .as_ref()
+        .is_none_or(|a| proposed.and_then(|p| p.authorship.as_ref()) == Some(a))
+        && required
+            .represented_principal
+            .as_ref()
+            .is_none_or(|a| proposed.and_then(|p| p.represented_principal.as_ref()) == Some(a))
+        && restricts(
+            required.authorized_writers.as_ref(),
+            proposed.and_then(|p| p.authorized_writers.as_ref()),
+        )
+}
+
+fn executable_sites(plan: &ExecutablePlan) -> BTreeSet<SiteId> {
+    let mut sites: BTreeSet<_> = plan.sub_plans.values().map(|sub| sub.site).collect();
+    sites.extend(plan.interface.collection_read_sites.keys());
+    sites.extend(plan.interface.relation_work_sites.keys());
+    for relation in plan.relations.values() {
+        for index in relation.indexes.values() {
+            if let IndexDef::Text { site, .. }
+            | IndexDef::Vector { site, .. }
+            | IndexDef::Search { site, .. } = index
+            {
+                sites.insert(*site);
+            }
+        }
+    }
+    for query in plan.queries.values() {
+        for node in &query.nodes {
+            match &node.operator {
+                // A member scan preserves the source entry ID and mints no derived key.
+                op if plan.member_scan(op).is_some() => {}
+                Operator::Join { site, .. }
+                | Operator::Group { site, .. }
+                | Operator::FirstRows { site, .. }
+                | Operator::Distinct { site, .. }
+                | Operator::ApplyWithArguments { site, .. }
+                | Operator::IndexedSearch { site, .. }
+                | Operator::Map {
+                    sub_key: Some(SubKey { site, .. }),
+                    ..
+                } => {
+                    sites.insert(*site);
+                }
+                _ => {}
+            }
+        }
+    }
+    for function in &plan.functions {
+        operations(&function.body, &mut |op| {
+            if let Operation::RowCreate { site, .. } = op {
+                sites.insert(*site);
+            }
+        });
+    }
+    sites
+}
+
+fn operations(block: &Block, visit: &mut impl FnMut(&Operation)) {
+    for instruction in &block.instructions {
+        visit(&instruction.operation);
+        match &instruction.operation {
+            Operation::Block { arm } => operations(&arm.body, visit),
+            Operation::If { yes, no, .. } => {
+                operations(&yes.body, visit);
+                operations(&no.body, visit);
+            }
+            Operation::Switch { arms, default, .. } => {
+                for arm in arms.values().chain(default.as_deref()) {
+                    operations(&arm.body, visit);
+                }
+            }
+            Operation::Loop { body, .. } => operations(body, visit),
+            _ => {}
+        }
+    }
+}
+
+impl MigrationFunction<'_> {
+    fn valid(&self, input: &UpgradeCheckInput<'_>, dest: &FieldUse) -> bool {
+        let Ok(module) = verify_plan(self.module) else {
+            return false;
+        };
+        let Some(function) = module.functions.get(self.function.0 as usize) else {
+            return false;
+        };
+        let TypeDef::Signature { parameters, result } =
+            &module.types[function.signature.0 as usize]
+        else {
+            return false;
+        };
+        if module.header.format_version > input.max_supported_fn_version
+            || self.inputs.is_empty()
+            || self.inputs.len() != parameters.len()
+            || !field_matches(input.candidate, dest, &module, *result)
+            || !self
+                .inputs
+                .iter()
+                .zip(parameters)
+                .all(|(src, &ty)| field_matches(input.current, src, &module, ty))
+        {
+            return false;
+        }
+        // The plan verifier permits pure queries. A migration is closed over
+        // its declared inputs, including in every reachable helper.
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![self.function];
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let f = &module.functions[id.0 as usize];
+            if f.kind != FunctionKind::Pure || f.effects != EffectSummary::default() {
+                return false;
+            }
+            let mut ambient = false;
+            operations(&f.body, &mut |op| {
+                ambient |= matches!(
+                    op,
+                    Operation::Embedding { .. }
+                        | Operation::ReasonOf { .. }
+                        | Operation::Context { .. }
+                        | Operation::RequireIntegrity { .. }
+                        | Operation::PrincipalOf { .. }
+                        | Operation::Library {
+                            op: LibraryOpId::SPACE_MEMBERS | LibraryOpId::VIEWER_MEMBERS,
+                            ..
+                        }
+                        | Operation::MyRole { .. }
+                        | Operation::LabelMeets { .. }
+                        | Operation::PatternRef { .. }
+                        | Operation::Query { .. }
+                        | Operation::RowGet { .. }
+                        | Operation::RowExists { .. }
+                        | Operation::RowSeek { .. }
+                        | Operation::RowScan { .. }
+                        | Operation::RowProbe { .. }
+                        | Operation::RowResolve { .. }
+                        | Operation::FieldGet { .. }
+                        | Operation::TextSearch { .. }
+                        | Operation::Nearest { .. }
+                        | Operation::QueryRef { .. }
+                        | Operation::OutputRead { .. }
+                        | Operation::CollectionRead { .. }
+                        | Operation::CollectionPointRead { .. }
+                );
+            });
+            if ambient {
+                return false;
+            }
+            pending.extend(&f.calls);
+        }
+        let covers = |expr: &LabelExpr| {
+            let mut inputs = BTreeSet::new();
+            migration_label(expr, &module, &mut inputs) && inputs.len() == parameters.len()
+        };
+        covers(&function.result_label)
+            && module
+                .labels
+                .get(&LabelTarget::FunctionResult {
+                    function: self.function,
+                })
+                .is_none_or(covers)
+    }
+}
+
+fn field_matches(
+    plan: &PlanSchema<'_>,
+    field: &FieldUse,
+    module: &VerifiedPlan<'_>,
+    mut ty: TypeId,
+) -> bool {
+    let Some(slot) = plan
+        .relations
+        .get(&field.relation)
+        .and_then(|r| r.fields.get(&field.field))
+    else {
+        return false;
+    };
+    if slot.ty.optional {
+        let TypeDef::Optional { value } = module.types[ty.0 as usize] else {
+            return false;
+        };
+        ty = value;
+    }
+    plan.accepts_export(slot.ty.ty, module, ty)
+}
+
+// Every input must occur in the result join, even for a constant result.
+// Additional declarations may restrict readers but cannot supply evidence.
+fn migration_label(
+    expr: &LabelExpr,
+    module: &VerifiedPlan<'_>,
+    inputs: &mut BTreeSet<ParameterId>,
+) -> bool {
+    match expr {
+        LabelExpr::Param { parameter } => {
+            inputs.insert(*parameter);
+            true
+        }
+        LabelExpr::Join { terms } => terms
+            .iter()
+            .all(|term| migration_label(term, module, inputs)),
+        LabelExpr::Declared { policy } => {
+            let p = &module.policies[policy];
+            p.integrity == IntegrityExpr::None
+                && p.authorship.is_none()
+                && p.represented_principal.is_none()
+                && p.authorized_writers.is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Checks that a handler accepts every argument the caller can supply.
+pub fn accepts_arguments(
+    old: &PlanSchema<'_>,
+    sent: TypeId,
+    next: &PlanSchema<'_>,
+    received: TypeId,
+) -> bool {
+    accepts_arguments_with(old, sent, next, received, |other, ty| {
+        accepts_field(next, other, old, ty)
+    })
+}
+
+/// Matches the permanent argument IDs and presence requirements. Dispatch
+/// resolves instance and pattern types through the two installed locks.
+pub fn accepts_arguments_with(
+    old: &PlanSchema<'_>,
+    sent: TypeId,
+    next: &PlanSchema<'_>,
+    received: TypeId,
+    accepts: impl Fn(&FieldType, &FieldType) -> bool,
+) -> bool {
+    let (TypeDef::Row { fields: args }, TypeDef::Row { fields: accepted }) = (
+        &old.types[sent.0 as usize],
+        &next.types[received.0 as usize],
+    ) else {
+        return false;
+    };
+    args.iter().all(|(id, ty)| {
+        accepted
+            .get(id)
+            .is_some_and(|other| (other.optional || !ty.optional) && accepts(other, ty))
+    }) && accepted
+        .iter()
+        .all(|(id, ty)| ty.optional || args.contains_key(id))
+}
+
+impl ConsumerContract<'_> {
+    /// Checks the recorded provider-side identifiers after binding (XSPACE-37).
+    pub fn accepts(&self, next: &VerifiedPlan<'_>) -> bool {
+        let old = self.bound;
+        old.header.lineage == next.header.lineage
+            && self.verbs.iter().all(|id| {
+                let (Some(a), Some(b)) =
+                    (old.interface.verbs.get(id), next.interface.verbs.get(id))
+                else {
+                    return false;
+                };
+                accepts_arguments(old, a.argument_row_type, next, b.argument_row_type)
+                    && old.accepts_export(a.result, next, b.result)
+                    && old.interface.owner_handlers.contains(&a.handler)
+                        == next.interface.owner_handlers.contains(&b.handler)
+                    && old.interface.sender_handlers.contains(&a.handler)
+                        == next.interface.sender_handlers.contains(&b.handler)
+                    && policy(old, a.caller_requirements) == policy(next, b.caller_requirements)
+            })
+            && self.views.iter().all(|(id, columns)| {
+                let (Some(a), Some(b)) = (
+                    old.interface.outputs.get(id),
+                    next.interface.outputs.get(id),
+                ) else {
+                    return false;
+                };
+                columns.iter().all(|column| {
+                    let (Some(x), Some(y)) = (a.fields.get(column), b.fields.get(column)) else {
+                        return false;
+                    };
+                    accepts_field(old, &x.ty, next, &y.ty)
+                        && same_column_label(
+                            old,
+                            old.views[id].query,
+                            x.field,
+                            next,
+                            next.views[id].query,
+                            y.field,
+                        )
+                }) && same_label(old, &a.label, next, &b.label)
+                    && same_query(old, old.views[id].query, next, next.views[id].query)
+            })
+            && self.queries.iter().all(|(id, columns)| {
+                let (Some(a), Some(b)) = (
+                    old.interface.queries.get(id),
+                    next.interface.queries.get(id),
+                ) else {
+                    return false;
+                };
+                query_fits(old, a.query, next, b.query, columns)
+            })
+    }
+}
+
+/// Checks a bound query by its execution address and projected provider columns.
+pub fn query_fits(
+    old: &PlanSchema<'_>,
+    from: QueryId,
+    next: &PlanSchema<'_>,
+    to: QueryId,
+    columns: &BTreeSet<FieldId>,
+) -> bool {
+    let (Some(a), Some(b)) = (old.queries.get(&from), next.queries.get(&to)) else {
+        return false;
+    };
+    let (TypeDef::Row { fields: x }, TypeDef::Row { fields: y }) = (
+        &old.types[a.output.row_type.0 as usize],
+        &next.types[b.output.row_type.0 as usize],
+    ) else {
+        return false;
+    };
+    columns.iter().all(|id| {
+        let (Some(x), Some(y)) = (x.get(id), y.get(id)) else {
+            return false;
+        };
+        accepts_field(old, x, next, y) && same_column_label(old, from, *id, next, to, *id)
+    }) && same_query(old, from, next, to)
+}
+
+fn policy(plan: &ExecutablePlan, id: Option<PolicyId>) -> Option<&PolicyDef> {
+    id.map(|id| &plan.policies[&id])
+}
+
+/// Checks a projected field, including optionality and integrity requirements.
+pub fn accepts_field(
+    reader: &PlanSchema<'_>,
+    wanted: &FieldType,
+    writer: &PlanSchema<'_>,
+    actual: &FieldType,
+) -> bool {
+    (wanted.optional || !actual.optional)
+        && reader.accepts_export(wanted.ty, writer, actual.ty)
+        && requires(
+            policy(writer, actual.requires_integrity),
+            policy(reader, wanted.requires_integrity),
+        )
+}
+
+fn same_label(a: &ExecutablePlan, x: &LabelExpr, b: &ExecutablePlan, y: &LabelExpr) -> bool {
+    match (x, y) {
+        (LabelExpr::Declared { policy: p }, LabelExpr::Declared { policy: q }) => {
+            a.policies[p] == b.policies[q]
+        }
+        (LabelExpr::Join { terms: t }, LabelExpr::Join { terms: u }) => {
+            t.len() == u.len() && t.iter().zip(u).all(|(x, y)| same_label(a, x, b, y))
+        }
+        _ => x == y,
+    }
+}
+
+fn same_column_label(
+    old: &ExecutablePlan,
+    from: QueryId,
+    x: FieldId,
+    new: &ExecutablePlan,
+    to: QueryId,
+    y: FieldId,
+) -> bool {
+    fn label(plan: &ExecutablePlan, query: QueryId, field: FieldId) -> &LabelExpr {
+        let node = plan.queries[&query].output.node;
+        plan.labels
+            .get(&LabelTarget::OperatorColumn { query, node, field })
+            .unwrap_or(&LabelExpr::Dynamic)
+    }
+    same_label(old, label(old, from, x), new, label(new, to, y))
+}
+
+/// Compares permanent parameter identities and sources across local type tables.
+pub fn same_parameters(
+    old: &PlanSchema<'_>,
+    before: &[Parameter],
+    new: &PlanSchema<'_>,
+    after: &[Parameter],
+) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(x, y)| {
+            x.id == y.id && x.source == y.source && old.accepts_export(x.ty, new, y.ty)
+        })
+}
+
+fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
+    let (a, b) = (&old.queries[&from], &new.queries[&to]);
+    a.identity == b.identity
+        && a.row_set_mode == b.row_set_mode
+        && same_parameters(old, &a.parameters, new, &b.parameters)
+        && order(old, a).eq(order(new, b))
+}
+
+#[derive(PartialEq)]
+enum OrderingRule<'a> {
+    Window(&'a [OrderKey], &'a Direction),
+    Sort(&'a Function),
+}
+
+// Compare the order independently of the input edge's local row type.
+fn order<'a>(
+    plan: &'a ExecutablePlan,
+    query: &'a QueryDef,
+) -> impl Iterator<Item = OrderingRule<'a>> {
+    query.nodes.iter().filter_map(|node| match &node.operator {
+        Operator::Window { spec, .. } => Some(OrderingRule::Window(&spec.order, &spec.direction)),
+        Operator::Sort { compare, .. } => {
+            Some(OrderingRule::Sort(&plan.functions[compare.0 as usize]))
+        }
+        _ => None,
+    })
+}

@@ -1,0 +1,477 @@
+//! Lowers open contracts to portable references and typed member sends.
+use super::*;
+
+// Contract IDs are shared across plans. Include policy literals and event
+// shapes, but keep lexical symbols and the provider's state out of the key.
+fn contract_shape(t: &Ty) -> String {
+    match t {
+        Ty::Record(fields) | Ty::Row(_, fields) => {
+            let parts = fields
+                .iter()
+                .map(|(n, f)| {
+                    let mut wrappers = f
+                        .attributes
+                        .iter()
+                        .map(|(name, arg)| {
+                            format!(
+                                "{name}({})",
+                                arg.as_ref().map(contract_shape).unwrap_or_default()
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    wrappers.sort();
+                    format!("{n:?}:{wrappers:?}{}", contract_shape(&f.ty))
+                })
+                .collect::<Vec<_>>();
+            format!("{{{}}}", parts.join(","))
+        }
+        Ty::AnyOf(items) => format!(
+            "any{:?}",
+            items.iter().map(contract_shape).collect::<Vec<_>>()
+        ),
+        Ty::Tuple(items) => format!(
+            "tuple{:?}",
+            items.iter().map(contract_shape).collect::<Vec<_>>()
+        ),
+        Ty::Literal(s) => format!("literal{:?}", s.index_key()),
+        Ty::Numeric(n) => format!("number{n}"),
+        Ty::Boolean(b) => b.to_string(),
+        Ty::Verb(t) => format!("verb({})", contract_shape(t)),
+        Ty::Instance(t) => format!("instance({})", contract_shape(t)),
+        Ty::Pattern(i, o) => contract_path(Some(i), o),
+        Ty::Optional(t) => format!("optional({})", contract_shape(t)),
+        Ty::Array(t, _) => format!("array({})", contract_shape(t)),
+        _ => t.shape(),
+    }
+}
+
+/// An input keeps its identity when earlier inputs are bound.
+pub(super) fn contract_input(name: &str) -> ExportFieldId {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(name.as_bytes());
+    ExportFieldId(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]))
+}
+
+fn contract_path(input: Option<&Ty>, output: &Ty) -> String {
+    use sha2::{Digest, Sha256};
+    let shape = format!(
+        "({})->{}",
+        input.map(contract_shape).unwrap_or_default(),
+        contract_shape(output)
+    );
+    format!("interface:{:x}", Sha256::digest(shape))
+}
+
+/// Only data outputs can carry a read floor and an integrity requirement.
+/// Open contracts have no column on which to enforce a write declaration.
+fn check_contract_field(field: &Field, data_output: bool) -> Result<()> {
+    for (name, _) in &field.attributes {
+        match name.as_str() {
+            "Default" | "PerSpace" | "PerUser" | "PerSession" | "Presence" => {}
+            "Confidential" | "RequiresIntegrity" if data_output => {}
+            _ => {
+                return Err(Error::error(
+                    "",
+                    "PLAN-50",
+                    format!("cannot enforce {name} on this open interface field"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
+    let (input, output) = match t {
+        Ty::Instance(t) => (None, &**t),
+        Ty::Pattern(i, o) => (Some(&**i), &**o),
+        Ty::Optional(t)
+        | Ty::Array(t, _)
+        | Ty::Set(t)
+        | Ty::Available(t)
+        | Ty::AdmitsSender(t)
+        | Ty::RequiresOwner(t)
+        | Ty::Writable(t)
+        | Ty::Verb(t) => return declare(t, d),
+        Ty::Map(key, value) => {
+            declare(key, d)?;
+            return declare(value, d);
+        }
+        Ty::Union(cases) => {
+            for case in cases.iter() {
+                declare(case, d)?;
+            }
+            return Ok(());
+        }
+        Ty::Record(fs) | Ty::Row(_, fs) => {
+            for f in fs.values() {
+                declare(&f.ty, d)?;
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    let path = contract_path(input, output);
+    if d.exports.contains(&path) {
+        return Ok(());
+    }
+    d.exports.push(path.clone());
+    if let Some(input) = input {
+        for (_, field) in input.fields().into_iter().flatten() {
+            check_contract_field(field, false)?;
+        }
+        declare(input, d)?;
+    }
+    for (name, field) in output.fields().into_iter().flatten() {
+        schema::declare_policies(&format!("{path}.{name}"), field, d)?;
+        if let Ty::Verb(event) = &field.ty {
+            check_contract_field(field, false)?;
+            for (_, argument) in event.fields().into_iter().flatten() {
+                check_contract_field(argument, false)?;
+            }
+            d.handlers.push(format!("{path}.{name}"));
+            d.handlers.push(format!("provide:{path}.{name}"));
+        } else {
+            check_contract_field(field, name != "[UI]")?;
+        }
+        declare(&field.ty, d)?;
+    }
+    Ok(())
+}
+
+impl<'a> Lower<'a, '_> {
+    pub(super) fn contract(&mut self, input: Option<&Ty>, output: &Ty) -> Result<InterfaceId> {
+        let path = contract_path(input, output);
+        let fail = || Error::error("", "PLAN-14", "expected a declared record interface");
+        let id = InterfaceId(*self.lock.exports.active.get(&path).ok_or_else(fail)?);
+        if self.plan.interface.requires.contains_key(&id) {
+            return Ok(id);
+        }
+        let mut inputs = Map::new();
+        let mut outputs = Map::new();
+        let mut verbs = Map::new();
+        for (name, f) in input.and_then(Ty::fields).into_iter().flatten() {
+            let id = contract_input(name);
+            if inputs.contains_key(&id) {
+                return Err(fail());
+            }
+            inputs.insert(
+                id,
+                ContractField {
+                    name: export(name),
+                    ty: field_type(self.scalar(&f.ty)?),
+                },
+            );
+        }
+        for (i, (name, field)) in output.fields().ok_or_else(fail)?.iter().enumerate() {
+            if let Ty::Verb(event) = &field.ty {
+                let verb = VerbId(self.lock.handlers.active[&format!("provide:{path}.{name}")]);
+                let mut fields = Map::new();
+                let mut names = vec![];
+                if !matches!(&**event, Ty::Void | Ty::Undefined) {
+                    if let Some(fs) = event.fields() {
+                        for (n, f) in fs {
+                            let ty = self.scalar(&f.ty)?;
+                            fields.insert(FieldId(names.len() as u32), field_type(ty));
+                            names.push(n.clone());
+                        }
+                    } else {
+                        fields.insert(FieldId(0), field_type(self.scalar(event)?));
+                        names.push("value".into());
+                    }
+                }
+                self.event_names.insert((id, verb), names);
+                self.member_handlers.insert(
+                    (id, verb),
+                    HandlerId(self.lock.handlers.active[&format!("{path}.{name}")]),
+                );
+                verbs.insert(
+                    verb,
+                    ContractVerb {
+                        name: export(name),
+                        argument_row_type: self.ty(TypeDef::Row { fields }),
+                        result: self.ty(TypeDef::Unit),
+                        caller_requirements: None,
+                    },
+                );
+            } else if name != "[UI]" {
+                let writable = matches!(&field.ty,Ty::Writable(t) if **t==Ty::Text);
+                let optional_text = matches!(&field.ty,Ty::Optional(t) if **t==Ty::Text);
+                let mut ty = if writable || field.ty == Ty::Text || optional_text {
+                    self.plan
+                        .interface
+                        .text_contracts
+                        .entry(id)
+                        .or_default()
+                        .insert(ExportFieldId(i as u32), writable);
+                    FieldType {
+                        optional: optional_text,
+                        ..field_type(self.ty(TypeDef::String))
+                    }
+                } else {
+                    field_type(self.scalar(&field.ty)?)
+                };
+                if let Some(id_floor) =
+                    self.policy(&format!("{path}.{name}"), field, "Confidential")?
+                {
+                    self.member_floors.insert((id, name.clone()), id_floor);
+                }
+                ty.requires_integrity = self.requirement(&format!("{path}.{name}"), field)?;
+                outputs.insert(
+                    ExportFieldId(i as u32),
+                    ContractField {
+                        name: export(name),
+                        ty,
+                    },
+                );
+            }
+        }
+        let row_type = self.ty(TypeDef::Row { fields: Map::new() });
+        let queries = [(
+            ExportQueryId(id.0),
+            ContractQuery {
+                name: export("[UI]"),
+                parameters: vec![],
+                row_type,
+            },
+        )]
+        .into();
+        self.plan.interface.requires.insert(
+            id,
+            MinimumInterface {
+                inputs,
+                outputs,
+                queries,
+                verbs,
+                allow_skip: false,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Publishes the common mount point and keeps verb dispatch on the
+    /// provider's own exported handlers. Member lookup resolves names across
+    /// plans, so each name must have exactly one implementation.
+    pub(super) fn provide(&mut self, root: &str, output: &Ty) -> Result<()> {
+        let fail = || Error::error("", "PLAN-14", "missing interface implementation");
+        let (input, output) = match output {
+            Ty::Pattern(i, o) => (Some(i.as_ref()), o.as_ref()),
+            Ty::Instance(o) => (None, o.as_ref()),
+            _ => return Err(fail()),
+        };
+        for name in input
+            .and_then(Ty::fields)
+            .into_iter()
+            .flatten()
+            .map(|(n, _)| n)
+        {
+            if let Some(slot) = self.state.get(name) {
+                self.plan
+                    .interface
+                    .ref_inputs
+                    .insert(contract_input(name), slot.input);
+            }
+        }
+        let path = contract_path(input, output);
+        let id = InterfaceId(*self.lock.exports.active.get(&path).ok_or_else(fail)?);
+        if self.plan.interface.provides.contains_key(&id) {
+            return Ok(());
+        }
+        let def = if let Some(def) = self.plan.interface.requires.get(&id) {
+            def.clone()
+        } else {
+            self.contract(input, output)?;
+            self.plan.interface.requires.remove(&id).ok_or_else(fail)?
+        };
+        for contract in def.verbs.values() {
+            let implementation = self
+                .plan
+                .interface
+                .verbs
+                .values()
+                .find(|v| v.name == contract.name)
+                .ok_or_else(fail)?;
+            if implementation.argument_row_type != contract.argument_row_type
+                || implementation.result != contract.result
+            {
+                return Err(fail());
+            }
+        }
+        if !self.lock.views.active.contains_key(&format!("{root}.[UI]"))
+            && output
+                .fields()
+                .and_then(|fs| fs.get("[UI]"))
+                .is_some_and(|f| matches!(f.ty, Ty::Optional(_)))
+        {
+            self.plan.interface.provides.insert(id, def);
+            return Ok(());
+        }
+        let alias = ViewId(id.0);
+        let local = ViewId(
+            *self
+                .lock
+                .views
+                .active
+                .get(&format!("{root}.[UI]"))
+                .ok_or_else(fail)?,
+        );
+        let row_type = def.queries[&ExportQueryId(id.0)].row_type;
+        self.member_view(local, alias, row_type)?;
+        // Several interfaces can share this implementation. Each needs
+        // its view ID for discovery, but name resolution needs one export.
+        if self.plan.interface.provides.is_empty() {
+            self.plan.interface.outputs.insert(
+                alias,
+                ExportOutput {
+                    name: export("[UI]"),
+                    row_type,
+                    fields: Map::new(),
+                    label: self.plan.views[&alias].label.clone(),
+                },
+            );
+        }
+        self.plan.interface.provides.insert(id, def);
+        Ok(())
+    }
+
+    pub(super) fn is_instance(&self, ty: TypeId) -> bool {
+        matches!(
+            self.plan.types[ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Instance { .. }
+            }
+        ) || self.member_records.contains(&ty)
+    }
+
+    pub(super) fn instance(&mut self, f: &mut Frame, v: Value) -> Result<(Value, InterfaceId)> {
+        let v = self.present(f, v)?;
+        let v = if let TypeDef::Record { fields } = &self.plan.types[v.ty.0 as usize]
+            && self.is_instance(v.ty)
+        {
+            f.push(
+                fields[&0].ty,
+                Operation::RecordGet {
+                    record: v.id,
+                    field: 0,
+                },
+                v.trace,
+            )
+        } else {
+            v
+        };
+        let TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        } = self.plan.types[v.ty.0 as usize]
+        else {
+            return Err(f.fail("expected an instance reference"));
+        };
+        Ok((v, interface))
+    }
+
+    pub(super) fn member_verb(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        name: &str,
+    ) -> Result<(Value, InterfaceId, VerbId, TypeId)> {
+        let (v, interface) = self.instance(f, v)?;
+        let (&verb, def) = self.plan.interface.requires[&interface]
+            .verbs
+            .iter()
+            .find(|(_, def)| def.name.current.index_key() == name.as_bytes())
+            .ok_or_else(|| f.fail("unknown interface verb"))?;
+        Ok((v, interface, verb, def.argument_row_type))
+    }
+
+    pub(super) fn event_values(
+        &mut self,
+        f: &mut Frame,
+        interface: InterfaceId,
+        verb: VerbId,
+        ty: TypeId,
+        c: &'a CallExpression<'a>,
+    ) -> Result<Map<FieldId, Value>> {
+        let names = &self.event_names[&(interface, verb)].clone();
+        let TypeDef::Row { fields } = self.plan.types[ty.0 as usize].clone() else {
+            return Err(f.fail("expected an event row"));
+        };
+        let mut args = Map::new();
+        match c.arguments.as_slice() {
+            [] if names.is_empty() => {}
+            [Argument::ObjectExpression(o)] => {
+                for prop in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                        return Err(f.fail("name each event field"));
+                    };
+                    let key = p
+                        .key
+                        .static_name()
+                        .ok_or_else(|| f.fail("expected a named event argument"))?;
+                    let field = FieldId(
+                        names
+                            .iter()
+                            .position(|n| n == &key)
+                            .ok_or_else(|| f.fail("unknown event field"))?
+                            as u32,
+                    );
+                    args.insert(field, self.expected(f, &p.value, fields[&field].ty)?);
+                }
+            }
+            [arg] if names.len() == 1 => {
+                let e = arg
+                    .as_expression()
+                    .ok_or_else(|| f.fail("expected an event argument"))?;
+                args.insert(FieldId(0), self.expected(f, e, fields[&FieldId(0)].ty)?);
+            }
+            _ => return Err(f.fail("expected a scalar, record, or void event")),
+        }
+        Ok(args)
+    }
+
+    pub(super) fn event_record(
+        &self,
+        f: &mut Frame,
+        ty: TypeId,
+        args: Map<FieldId, Value>,
+    ) -> Value {
+        let fields = args
+            .iter()
+            .map(|(id, v)| RecordEntry {
+                field: id.0,
+                value: v.id,
+            })
+            .collect();
+        f.push(
+            ty,
+            Operation::RecordNew { fields },
+            args.into_values().flat_map(|v| v.trace).collect(),
+        )
+    }
+
+    pub(super) fn send_member(
+        &mut self,
+        f: &mut Frame,
+        span: Span,
+        member: Value,
+        interface: InterfaceId,
+        verb: VerbId,
+        event: Value,
+    ) {
+        let sink = self.sink(
+            f,
+            span,
+            "member verb",
+            event.trace,
+            &RelationPolicies::default(),
+            None,
+        );
+        sink.dynamic = true;
+        sink.destination = member.trace;
+        f.effect(Operation::SendMember {
+            member: member.id,
+            interface,
+            verb,
+            event: event.id,
+        });
+    }
+}

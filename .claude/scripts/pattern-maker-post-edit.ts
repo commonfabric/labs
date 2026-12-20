@@ -1,11 +1,6 @@
 #!/usr/bin/env -S deno run --allow-read
 
-/**
- * .claude/scripts/pattern-maker-post-edit.ts
- *
- * Claude Code PostToolUse hook for Write|Edit on pattern-maker subagent.
- * - Suggests running the pattern after modifications.
- */
+/** Suggests a compile check after the pattern maker edits a pattern. */
 
 const rawInput = await new Response(Deno.stdin.readable).text();
 let input: { tool_input?: { file_path?: string } } = {};
@@ -18,7 +13,6 @@ try {
 
 const filePath = input.tool_input?.file_path || "";
 
-// Only suggest for pattern .tsx files (not test files)
 if (
   filePath.includes("/patterns/") &&
   filePath.endsWith(".tsx") &&
@@ -28,7 +22,8 @@ if (
     hookSpecificOutput: {
       hookEventName: "PostToolUse",
       additionalContext:
-        `Run it: deno task cf check ${filePath}`,
+        "Edited pattern source " + JSON.stringify(filePath) + ". " +
+        'Check the pattern entry with `deno task cf check "$space" "$entry" --first` for a new lineage. For an update, use `--revision N --lock FILE` in place of `--first`.',
     },
   }));
 }

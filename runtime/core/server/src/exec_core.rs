@@ -1,0 +1,4991 @@
+//! Installs verified instances and sequences their authenticated events.
+
+mod collaborative;
+pub(crate) mod columns;
+pub mod composition;
+pub(crate) mod cursor;
+pub(crate) mod demand;
+mod editor;
+mod engine;
+pub(crate) mod window;
+use commonfabric_core_abi::collaborative::{EDIT, Submission};
+pub(crate) use editor::{Cursor, Stream};
+pub use engine::{
+    HeadReader, LoadedInstance, PublishedExport, PublishedSpaceHead, SpaceEngine, Target,
+};
+pub(crate) use engine::{HeadTable, WindowLease, WindowTargets, targets};
+pub(crate) mod diagnostics;
+mod dispatch;
+use diagnostics::{Failure, report};
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+pub(crate) mod fixture;
+pub(crate) mod roots;
+mod seed;
+pub(crate) use seed::user_singletons;
+#[cfg(test)]
+mod tests;
+use demand::Demand;
+pub(crate) mod install;
+pub use install::{
+    Offer as UpgradeOffer, PatternSpace, UpgradeAuthority, authorize_pattern_upgrade,
+};
+mod links;
+pub(crate) mod mounts;
+pub(crate) trait DirectoryLinks: Send + Sync {
+    fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
+    fn busy(&self) -> bool;
+    fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
+    fn outside(&self, url: &str) -> bool;
+    #[allow(clippy::too_many_arguments)]
+    fn project_external(
+        &self,
+        _external: &dyn Fn(
+            Id,
+        ) -> HostResult<
+            Option<commonfabric_core_store::instances::ExternalInstance>,
+        >,
+        _homes: &roots::Homes,
+        _reader: &commonfabric_core_exec::VerifiedPlan,
+        _world: &mut commonfabric_core_exec::World,
+        _session: &commonfabric_core_exec::cfc::Session,
+        _labels: &mut commonfabric_core_kernel::LabelDictionary,
+        _handle: Id,
+        _interface: InterfaceId,
+        _mark: &mut commonfabric_core_kernel::TimedLabel,
+    ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
+        Ok(None)
+    }
+}
+pub use links::{LinkResolver, LinkWindow};
+mod projection;
+pub(crate) use projection::restore_editor;
+mod provider;
+pub(crate) use provider::Provider;
+mod text;
+#[cfg(test)]
+pub(crate) use text::tests::{assert_matches_scan, search_plan};
+mod world;
+use commonfabric_core_exec::client::views;
+pub use world::Worlds;
+
+use crate::{
+    HostResult,
+    auth::did,
+    http::PlanAssets,
+    protocol::{
+        Disposition, EventMessage, FirstMessage, Outcome, Reason, ReasonClass, Refusal,
+        ServerMessage, Shown, SubscribeMessage, WindowMessage, call,
+    },
+    queue::{
+        AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery,
+        SpaceCore, SpaceResources, ViewReply,
+    },
+    session::{ActingSession, SessionId},
+};
+use commonfabric_core_exec::{
+    Value,
+    cfc::with_release_reader,
+    client::{
+        self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
+        release::{CheckedFirst, CheckedFrame, Recipient, Release},
+    },
+    eval::{Evaluator, EventOrigin},
+    roles::{Role, SpaceRoles, role},
+    runtime::{Change, apply_rows},
+    subs::ViewWindow,
+};
+use commonfabric_core_ir::{
+    identity::{Cause, Id, Partition, SpaceIdentity, mint},
+    plan::*,
+};
+use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label};
+use commonfabric_core_store::{
+    binding::{self, Row, Store},
+    events::PrincipalId,
+    image::{self, MemoryImage},
+    labels::LabelStore,
+    log::{EventOutcome, LoggedArgument, RefusalReason},
+    schema::{Index, RelationKey, Value as Stored},
+    sequencer::{BatchOptions, BatchReport, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+    sync::Arc,
+};
+
+/// Numeric column bindings supplied by the instance installer.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Bootstrap {
+    pub root_owner: Option<String>,
+    pub inputs: Vec<[u32; 3]>,
+    pub rows: Vec<SeedRow>,
+    #[serde(deserialize_with = "u32_map")]
+    pub members: BTreeMap<u32, MemberInput>,
+}
+
+/// A durable member collection ordered by a field in the minimum interface.
+#[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberInput {
+    pub collection: [u8; 32],
+    pub order: u32,
+}
+
+/// One installer-supplied row or one row per authorized principal.
+#[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeedRow {
+    pub relation: u32,
+    #[serde(default)]
+    pub each_principal: bool,
+    pub subject: Option<String>,
+    #[serde(deserialize_with = "u32_map")]
+    pub fields: BTreeMap<u32, serde_json::Value>,
+    #[serde(default)]
+    pub attest: BTreeSet<u32>,
+}
+
+fn u32_map<'de, D, V>(deserializer: D) -> Result<BTreeMap<u32, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    BTreeMap::<String, V>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(k, v)| {
+            k.parse::<u32>()
+                .map(|id| (id, v))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
+// Recovery reads the interrupted subscriptions without publishing to their recipients.
+#[derive(Default)]
+pub(crate) struct RetrySubscriptions {
+    demands: BTreeMap<SessionId, (ActingSession, BTreeMap<u32, Demand>)>,
+    links: BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
+}
+
+struct Peer {
+    session: BrowserSession,
+    actor: ActingSession,
+    recipient: Recipient,
+    presence_dirty: bool,
+    demand: BTreeMap<u32, Demand>,
+}
+
+/// Installed instances share verified plans and retain independent input bindings.
+pub struct BrowserBindings {
+    pages: Arc<cursor::Pages>,
+    worker: Option<Arc<crate::directory::EngineWorlds>>,
+    directory_image: Option<MemoryImage>,
+    opening_actor: Option<PrincipalId>,
+    directory_lineages: BTreeSet<LineageId>,
+    directory_instances: Option<BTreeSet<Id>>,
+    programs: BTreeMap<PlanHash, crate::directory::application::Program>,
+    reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
+    links: Option<Arc<dyn LinkResolver>>,
+    directory_links: BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
+    publication: engine::Publication,
+    roots: roots::Roots,
+    admission: Arc<std::sync::RwLock<Arc<PlanAssets>>>,
+    assets: Arc<PlanAssets>,
+    principals: Vec<PrincipalId>,
+    seed: Bootstrap,
+    routes: dispatch::Routes,
+    indexes: BTreeMap<RelationKey, Vec<Index>>,
+    peers: BTreeMap<SessionId, Peer>,
+    retry: Option<Arc<RetrySubscriptions>>,
+    revisions: BTreeMap<RelationKey, u64>,
+    sites: text::Sites,
+    columns: columns::Pending,
+    sessions: Arc<columns::Sessions>,
+    // Authenticated verb batches supply their own receipts. A session
+    // field can change even when the report has no durable row edits.
+    session_change: Option<(SessionId, Option<[u8; 32]>)>,
+    session_edits:
+        BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
+    identity: Option<SpaceIdentity>,
+    connections: Arc<SpaceIdentity>,
+    installations: BTreeMap<[u8; 32], install::State>,
+    root: Option<image::Root>,
+    supplied: Arc<std::sync::RwLock<BTreeMap<PrincipalId, u32>>>,
+}
+
+fn subject(principal: PrincipalId) -> String {
+    did(&principal.0)
+}
+
+fn partition(principal: PrincipalId) -> u32 {
+    u32::from_le_bytes(principal.0[..4].try_into().unwrap()).max(1)
+}
+
+/// Resolves index joins against the writer's installed dictionary.
+pub(crate) fn index_classes(
+    row: &mut Row,
+    def: &RelationDef,
+    labels: &LabelStore,
+) -> HostResult<()> {
+    for index in row.visibility.keys().copied().collect::<Vec<_>>() {
+        let shape = row
+            .index_label(def, index, |id| labels.class_shape(id))
+            .ok_or("Unknown index label")?;
+        let class = labels.find_class(&shape).ok_or("Uninstalled index class")?;
+        row.visibility.insert(index, class);
+    }
+    Ok(())
+}
+
+fn class(labels: &LabelStore, label: Label) -> HostResult<u32> {
+    labels
+        .find_class(&FactoredLabel::new(label, vec![])?)
+        .ok_or_else(|| "Uninstalled class".into())
+}
+
+/// Reads a singleton conjunction or disjunction as its sole requirement
+/// without changing the installed plan or its hash.
+fn unwrap_singleton(mut expr: &IntegrityExpr) -> &IntegrityExpr {
+    while let IntegrityExpr::All { terms } | IntegrityExpr::Any { terms } = expr {
+        let [term] = terms.as_slice() else { break };
+        expr = term;
+    }
+    expr
+}
+
+pub(crate) fn integrity_floor(
+    expr: &IntegrityExpr,
+    name: &str,
+) -> HostResult<Vec<IntegrityPattern>> {
+    // The kernel requires every pattern in the floor. Only a
+    // conjunction of bound atoms can be represented by this list.
+    if matches!(expr, IntegrityExpr::None) {
+        return Ok(Vec::new());
+    }
+    let expr = unwrap_singleton(expr);
+    let terms = match expr {
+        IntegrityExpr::Atom { .. } => std::slice::from_ref(expr),
+        IntegrityExpr::All { terms } if !terms.is_empty() => terms.as_slice(),
+        _ => return Err("Unsupported integrity expression".into()),
+    };
+    let mut floors = Vec::with_capacity(terms.len());
+    for term in terms {
+        let IntegrityExpr::Atom { atom } = unwrap_singleton(term) else {
+            return Err("Unsupported integrity term".into());
+        };
+        if !atom.guards.is_empty() || !atom.evidence.is_empty() {
+            return Err("Unsupported integrity constraints".into());
+        }
+        if atom.kind == commonfabric_core_compiler::POLICY_CERTIFIED {
+            let [AtomParameter::Text { value }] = atom.parameters.as_slice() else {
+                return Err("Unbound certification policy".into());
+            };
+            let policy = String::from_utf16(&value.to_utf16())?;
+            if policy.is_empty() {
+                return Err("Empty certification policy".into());
+            }
+            floors.push(IntegrityPattern::PolicyCertified {
+                policy_id: Some(policy),
+                enforcer: None,
+            });
+            continue;
+        }
+        let who = match atom.parameters.as_slice() {
+            [
+                AtomParameter::Context {
+                    value: ContextValue::Principal,
+                },
+            ] => name.to_owned(),
+            [AtomParameter::Principal { value }] => String::from_utf16(&value.to_utf16())?,
+            _ => return Err("Unbound integrity subject".into()),
+        };
+        let floor = match atom.kind {
+            atom_kind::REPRESENTS_PRINCIPAL => {
+                IntegrityPattern::RepresentsPrincipal { subject: who }
+            }
+            atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
+                sender: Some(who),
+                message_id: None,
+            },
+            _ => return Err("Unbound integrity atom".into()),
+        };
+        floors.push(floor);
+    }
+    Ok(floors)
+}
+
+fn confidentiality(def: &PolicyDef, name: &str) -> HostResult<Label> {
+    audience(def, name, &BTreeMap::new())
+}
+
+pub(crate) fn audience(
+    def: &PolicyDef,
+    name: &str,
+    roles: &PlanTable<InputId, Vec<String>>,
+) -> HostResult<Label> {
+    Ok(Label {
+        confidentiality: checked(commonfabric_core_exec::cfc::resolve_readers(
+            &def.confidentiality,
+            name,
+            roles,
+        ))?,
+        integrity: vec![],
+    })
+}
+
+fn private(name: &str) -> Label {
+    Label {
+        confidentiality: vec![vec![Atom::User(name.into())]],
+        ..Default::default()
+    }
+}
+
+/// Principal-dependent classes needed by both execution paths. Registering
+/// the shape does not supply evidence for a value.
+pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
+    let name = subject(principal);
+    let owner = private(&name);
+    let authored = client::supplied_label(name.clone());
+    let direct = claim(commonfabric_core_exec::runtime::direct_event(name.clone()));
+    let represented = claim(IntegrityAtom::RepresentsPrincipal { subject: name });
+    // LANG-123 and LABEL-104 apply to private fields as well. The witness
+    // belongs to the same label as the field's confidentiality.
+    [
+        owner.clone(),
+        authored.clone(),
+        represented.clone(),
+        direct.clone(),
+        Label {
+            confidentiality: owner.confidentiality.clone(),
+            ..direct
+        },
+        Label {
+            confidentiality: owner.confidentiality.clone(),
+            ..authored
+        },
+        Label {
+            confidentiality: owner.confidentiality,
+            ..represented
+        },
+    ]
+}
+
+fn claim(atom: IntegrityAtom) -> Label {
+    Label {
+        integrity: vec![atom],
+        ..Default::default()
+    }
+}
+
+fn key(plan: &ExecutablePlan, relation: RelationId) -> RelationKey {
+    RelationKey {
+        lineage: plan.header.lineage,
+        relation,
+    }
+}
+
+pub(crate) fn empty(id: [u8; 32], owner: [u8; 32], partition: u32, indexes: &[Index]) -> Row {
+    Row {
+        id,
+        owner,
+        partition,
+        issuer: None,
+        labels: Default::default(),
+        expiry: None,
+        version: 0,
+        occurrence: None,
+        fields: BTreeMap::new(),
+        field_labels: BTreeMap::new(),
+        reference_labels: BTreeMap::new(),
+        visibility: indexes.iter().map(|&i| (i, 0)).collect(),
+    }
+}
+
+fn state_id(
+    identity: &SpaceIdentity,
+    lineage: LineageId,
+    instance: [u8; 32],
+    relation: RelationId,
+    owner: Option<PrincipalId>,
+) -> [u8; 32] {
+    let mut site = lineage.0;
+    site[..4].copy_from_slice(&relation.0.to_le_bytes());
+    let name = owner.map(|p| subject(p).encode_utf16().collect::<Vec<_>>());
+    *mint(
+        identity,
+        &Cause::State {
+            owner: Id::from_bytes(instance),
+            site: SiteId(site),
+            partition: name.as_deref().map_or(Partition::Space, Partition::User),
+        },
+    )
+    .as_bytes()
+}
+
+impl BrowserBindings {
+    fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
+        Self {
+            admission: Arc::new(std::sync::RwLock::new(assets.clone())),
+            assets,
+            seed,
+            pages: Default::default(),
+            worker: None,
+            directory_image: None,
+            opening_actor: None,
+            directory_lineages: Default::default(),
+            directory_instances: None,
+            programs: Default::default(),
+            reference_consumers: Default::default(),
+            links: None,
+            directory_links: BTreeMap::new(),
+            publication: Default::default(),
+            roots: Default::default(),
+            principals,
+            routes: Default::default(),
+            indexes: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            retry: None,
+            revisions: BTreeMap::new(),
+            sites: Default::default(),
+            columns: Default::default(),
+            sessions: Default::default(),
+            session_change: None,
+            session_edits: Default::default(),
+            identity: None,
+            installations: Default::default(),
+            root: None,
+            supplied: Default::default(),
+            connections: Arc::new(SpaceIdentity::new(
+                &crate::auth::random_key().expect("space entropy").to_bytes(),
+            )),
+        }
+    }
+
+    fn initialize(&mut self, store: &mut Store) -> HostResult<()> {
+        self.identity = Some(store.space_identity()?);
+        self.install_roots(store)?;
+        let mut labels = self.prepare_labels(store)?;
+        for (_, asset) in self.assets.installed_plans() {
+            let verified = asset.installed.verified();
+            let plan = verified.executable();
+
+            for &relation in plan.relations.keys() {
+                let k = key(plan, relation);
+                self.indexes.insert(k, store.indexes(k)?);
+            }
+            let Some(state) = self.configured_state(plan.header.lineage) else {
+                continue;
+            };
+            let mut seeds = self.initial_rows(plan, state, &labels)?;
+            store.record_installation(plan.header.lineage, &state.descriptor)?;
+            store.read(|s| {
+                for &(relation, id) in &seeds.keys().copied().collect::<Vec<_>>() {
+                    if s.get(relation, &id)?.is_some() {
+                        seeds.remove(&(relation, id));
+                    }
+                }
+                Ok(())
+            })?;
+            if !seeds.is_empty() {
+                self.directory_image = None;
+                labels.write(store, |tx| {
+                    for ((relation, _), row) in seeds {
+                        tx.upsert_row(relation, &row)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn configured_state(&self, lineage: LineageId) -> Option<&install::State> {
+        self.installations
+            .values()
+            .find(|s| s.lineage == lineage && s.selection.directory.is_none())
+    }
+
+    fn prepare_labels(&self, store: &mut Store) -> HostResult<LabelStore> {
+        let mut labels = LabelStore::open(store)?;
+        // Root publication needs every reader's policy bindings. Event
+        // evidence belongs to active connections, except where installation
+        // also needs those classes to attest a seed or a user default.
+        let seeds = self
+            .installations
+            .values()
+            .any(|s| s.rows.iter().any(|row| !row.attest.is_empty()))
+            || self.assets.installed_plans().any(|(_, asset)| {
+                let plan = asset.installed.verified();
+                plan.relations.values().any(|r| {
+                    r.scope == Scope::PerUser
+                        && r.fields
+                            .values()
+                            .any(|field| seed::empty_selection(&plan, field))
+                })
+            });
+        let writers = match &self.opening_actor {
+            Some(actor) if !seeds => std::slice::from_ref(actor),
+            _ => &self.principals,
+        };
+        self.register_principals(store, &mut labels, &self.principals, writers)?;
+        Ok(labels)
+    }
+
+    fn policy_label(
+        &self,
+        plan: &ExecutablePlan,
+        def: &PolicyDef,
+        name: &str,
+    ) -> HostResult<Label> {
+        Ok(Label {
+            confidentiality: checked(commonfabric_core_exec::cfc::space_readers(
+                plan,
+                &def.confidentiality,
+                name,
+                self.roots.space,
+            ))?,
+            ..Default::default()
+        })
+    }
+
+    fn register_principals(
+        &self,
+        store: &mut Store,
+        labels: &mut LabelStore,
+        principals: &[PrincipalId],
+        writers: &[PrincipalId],
+    ) -> HostResult<()> {
+        let mut initial = Vec::new();
+        for (_, asset) in self.assets.installed_plans() {
+            let plan = asset.installed.verified().executable();
+            let rosters: BTreeSet<_> = self
+                .installations
+                .values()
+                .filter(|s| s.lineage == plan.header.lineage)
+                .filter(|s| s.selection.directory.as_ref().is_none_or(|d| d.available()))
+                .map(|state| {
+                    state
+                        .selection
+                        .directory
+                        .as_ref()
+                        .map(|d| &d.roles)
+                        .filter(|r| !r.is_empty())
+                })
+                .collect();
+            for &principal in principals {
+                let name = subject(principal);
+                for def in plan.policies.values() {
+                    for roster in &rosters {
+                        initial.push(match roster {
+                            Some(roles) => audience(def, &name, roles)?,
+                            None => self.policy_label(plan, def, &name)?,
+                        });
+                    }
+                }
+            }
+        }
+        labels.write(store, |tx| {
+            tx.intern_class(Label::default())?;
+            for label in initial {
+                tx.intern_class(label)?;
+            }
+            for &principal in writers {
+                for label in principal_labels(principal) {
+                    tx.intern_class(label)?;
+                }
+            }
+            Ok(())
+        })?;
+        // Admission can use a supplier class only after the dictionary commits.
+        let mut supplied = self
+            .supplied
+            .write()
+            .map_err(|_| "Supplier lock poisoned")?;
+        for &principal in writers {
+            supplied.insert(
+                principal,
+                class(labels, client::supplied_label(subject(principal)))?,
+            );
+        }
+        Ok(())
+    }
+
+    fn initial_rows(
+        &self,
+        plan: &ExecutablePlan,
+        state: &install::State,
+        labels: &LabelStore,
+    ) -> HostResult<seed::Seeds> {
+        let identity = self.identity.as_ref().ok_or("Missing mint")?;
+        let state_id =
+            |relation, owner| state_id(identity, plan.header.lineage, state.owner, relation, owner);
+        self.seed_rows(plan, state, labels, state_id)
+    }
+
+    fn policy(
+        &self,
+        instance: [u8; 32],
+        plan: &ExecutablePlan,
+        labels: &LabelStore,
+        actor: ActingSession,
+        time: i64,
+    ) -> HostResult<BrowserPolicy> {
+        self.reader_policy(instance, plan, labels, actor, time)?
+            .ok_or_else(|| "Instance input unavailable".into())
+    }
+
+    fn base_policy(
+        &self,
+        instance: [u8; 32],
+        labels: &LabelStore,
+        actor: ActingSession,
+        time: i64,
+    ) -> BrowserPolicy {
+        BrowserPolicy {
+            viewer_role: role(actor.principal, &self.roots.roles),
+            time: time.max(0) as u64 / 1000,
+            position: labels.position(),
+            instance,
+            partition: partition(actor.principal),
+            ..Default::default()
+        }
+    }
+
+    fn reader_policy(
+        &self,
+        instance: [u8; 32],
+        plan: &ExecutablePlan,
+        labels: &LabelStore,
+        actor: ActingSession,
+        time: i64,
+    ) -> HostResult<Option<BrowserPolicy>> {
+        let state = self
+            .installations
+            .get(&instance)
+            .filter(|s| s.lineage == plan.header.lineage)
+            .ok_or("Unknown instance")?;
+        let name = subject(actor.principal);
+        let mut policy = self.base_policy(instance, labels, actor, time);
+        policy.inputs.clone_from(&state.inputs);
+        if let Some(directory) = &state.selection.directory {
+            if !directory.readable(actor.principal, labels, policy.time) {
+                return Ok(None);
+            }
+            self.roots
+                .check_shapes(actor, labels, directory.reference_labels().map(Some))?;
+        }
+        if let Some(directory) = &state.selection.directory
+            && !directory.roles.is_empty()
+        {
+            crate::directory::application::inputs::bind_roster(
+                plan,
+                &directory.roles,
+                &mut policy,
+                labels,
+                actor.principal,
+            )
+            .ok_or("Invalid role bindings")?;
+        } else {
+            for (&id, def) in &plan.policies {
+                let binding = class(labels, self.policy_label(plan, def, &name)?)?;
+                policy.bindings.insert(id, binding);
+                let floors = integrity_floor(&def.integrity, &name)?;
+                if !floors.is_empty() {
+                    policy.floors.insert(id, floors);
+                }
+            }
+        }
+        policy.policy_space =
+            (!plan.interface.module_policies.is_empty()).then_some(self.roots.space);
+        if !plan.interface.module_policies.is_empty()
+            && policy.viewer_role.is_some_and(Role::can_read)
+            && let Some(fact) = commonfabric_core_exec::cfc::reader_fact(
+                self.roots.space,
+                &name,
+                self.publication.roles.role(actor.principal),
+            )
+        {
+            policy.access.facts.push(fact.clone());
+            policy.access.display.push(fact);
+        }
+        self.roots.read_facts(actor, plan, &mut policy);
+        Ok(Some(policy))
+    }
+}
+
+// Extract the server-only fact before building either wire message.
+fn take_reader(policy: &mut BrowserPolicy) -> Option<Atom> {
+    let access = &mut policy.access;
+    let index = access
+        .facts
+        .iter()
+        .position(|a| matches!(a, Atom::SpaceReader { .. }))?;
+    let reader = access.facts.remove(index);
+    access.display.retain(|a| a != &reader);
+    Some(reader)
+}
+
+fn checked<T>(result: Result<T, commonfabric_core_exec::Refusal>) -> HostResult<T> {
+    result.map_err(|error| Failure::new("execution", error).into())
+}
+
+fn encode_first(
+    first: &CheckedFirst,
+    expose: &dyn Fn(&Label) -> Label,
+) -> HostResult<FirstMessage> {
+    let bytes =
+        commonfabric_core_abi::encode_first_for(first, expose).ok_or("Invalid first encoding")?;
+    let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
+        return Err("Expected first".into());
+    };
+    Ok(reply)
+}
+
+#[derive(Clone)]
+struct Reader {
+    principal: PrincipalId,
+    selection: Arc<install::Selection>,
+}
+
+impl From<PrincipalId> for Reader {
+    fn from(principal: PrincipalId) -> Self {
+        Self {
+            principal,
+            selection: Default::default(),
+        }
+    }
+}
+
+impl Reader {
+    fn visible(&self, plan: &ExecutablePlan, r: RelationId, row: &image::Row) -> bool {
+        self.selection.visible(
+            r,
+            plan.relations[&r].scope,
+            row.partition,
+            row.owner,
+            self.principal,
+        )
+    }
+}
+
+impl BrowserBindings {
+    fn reader(&self, principal: PrincipalId, instance: [u8; 32]) -> Reader {
+        Reader {
+            principal,
+            selection: self.installations[&instance].selection.clone(),
+        }
+    }
+}
+
+fn visible_to(scope: Scope, part: u32, owner: [u8; 32], p: PrincipalId) -> bool {
+    match scope {
+        Scope::PerSpace => part == 0,
+        Scope::PerUser => part == partition(p) && owner == p.0,
+        Scope::PerSession => false,
+    }
+}
+
+/// Builds a portable row for the browser's unindexed image.
+fn confirmed_row(relation: RelationId, mut row: image::Row) -> ConfirmedRow {
+    // CRAB omits the server's per-index classes. The first paint must use
+    // the same row layout the browser reconstructs from the wire.
+    row.visibility.clear();
+    ConfirmedRow { relation, row }
+}
+
+fn table(
+    labels: &LabelStore,
+    policy: &BrowserPolicy,
+    rows: &[ConfirmedRow],
+) -> HostResult<BTreeMap<u32, Label>> {
+    let mut classes: BTreeSet<_> = policy.bindings.values().copied().collect();
+    for r in rows {
+        classes.extend(row_classes(&r.row));
+    }
+    classes.remove(&0);
+    classes
+        .into_iter()
+        .map(|id| Ok((id, portable_class(labels, id)?)))
+        .collect()
+}
+
+/// Classes that survive conversion to an unindexed client row.
+fn row_classes(row: &image::Row) -> impl Iterator<Item = u32> + '_ {
+    let derived = row
+        .fields
+        .keys()
+        .any(|field| !row.field_labels.contains_key(field));
+    std::iter::once(row.labels.existence)
+        .chain(row.field_labels.values().copied())
+        .chain(derived.then_some(row.labels.derived))
+        .filter(|&id| id != 0)
+}
+
+fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
+    if id == 0 {
+        return Ok(Label::default());
+    }
+    let shape = labels.class_shape(id).ok_or("Missing durable class")?;
+    portable_shape(shape)
+}
+
+fn portable_shape(shape: &FactoredLabel) -> HostResult<Label> {
+    if !shape.exchange_units().is_empty() {
+        return Err("Non-portable label".into());
+    }
+    Ok(Label {
+        confidentiality: shape.confidentiality().to_vec(),
+        integrity: shape.integrity().to_vec(),
+    })
+}
+
+fn policy_time(seq: &Sequencer) -> HostResult<i64> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    Ok(seq
+        .coarse_time_ms()
+        .max(i64::try_from(now.as_secs())?.saturating_mul(1000)))
+}
+
+fn receipt(request: &AdmittedRequest, generation: u64, disposition: Disposition) -> call::Outcome {
+    call::Outcome {
+        observation: None,
+        event: Some(request.message.client_event_id.clone()),
+        request: None,
+        generation,
+        disposition,
+    }
+}
+
+/// Settle the poisoned retry key without invoking its handler again.
+pub(crate) fn record_fault(
+    store: &mut Store,
+    request: &AdmittedRequest,
+    limits: &crate::queue::Limits,
+) -> HostResult<()> {
+    let mut sequencer = Sequencer::open(
+        store,
+        commonfabric_core_store::sequencer::BatchLimits {
+            max_events: 1,
+            max_bytes: limits.batch_bytes(),
+        },
+    )?;
+    let generation = sequencer.durable().generation;
+    let mut fault = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+        Ok(EventOverlay::new(EventOutcome::Invocation {
+            receipt: Box::new(receipt(request, generation, Disposition::Fault)),
+            applied: false,
+        }))
+    };
+    sequencer.submit(
+        vec![request.queued()],
+        &mut fault,
+        BatchOptions {
+            coarse_time_ms: request.admitted_at_ms(),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
+}
+
+fn refused(class: ReasonClass) -> Disposition {
+    Disposition::Refused {
+        reason: Reason::new(class),
+    }
+}
+
+pub(crate) fn browser(identity: &SpaceIdentity, actor: ActingSession) -> BrowserSession {
+    let id = mint(
+        identity,
+        &Cause::Created {
+            ingress: actor.id.0,
+            site: SiteId(actor.principal.0),
+            ordinal: 0,
+        },
+    );
+    BrowserSession {
+        id: id.as_bytes().to_vec(),
+        principal: subject(actor.principal),
+    }
+}
+
+fn subscription(
+    request: &SubscribeMessage,
+    row: commonfabric_core_store::instances::Instance,
+) -> HostResult<BrowserSubscription> {
+    Ok(BrowserSubscription {
+        id: request.sub_id,
+        space: request.space.clone(),
+        instance: row.id.as_bytes().to_vec(),
+        plan: row.plan,
+        view: ViewId(request.view),
+        params: commonfabric_core_abi::view_parameters(&request.parameters)
+            .ok_or("Invalid parameters")?,
+        window: window(&request.window)?,
+    })
+}
+
+fn window(request: &crate::protocol::ViewWindow) -> HostResult<ViewWindow> {
+    Ok(ViewWindow {
+        after: if request.cursor.is_empty() {
+            None
+        } else {
+            Some(Id::from_bytes(request.cursor.as_slice().try_into()?))
+        },
+        count: Some(request.count),
+    })
+}
+
+pub(crate) fn is_refresh(message: &EventMessage) -> bool {
+    HandlerId(message.handler) == views::REFRESH && message.arguments.is_empty()
+}
+
+impl BrowserBindings {
+    fn event_demands(&self, actor: ActingSession) -> Option<&BTreeMap<u32, Demand>> {
+        if let Some(retry) = &self.retry {
+            let (owner, demands) = retry.demands.get(&actor.id)?;
+            return (*owner == actor).then_some(demands);
+        }
+        let peer = self.peers.get(&actor.id)?;
+        (peer.actor == actor).then_some(&peer.demand)
+    }
+
+    fn report_event(
+        &self,
+        hash: PlanHash,
+        request: &AdmittedRequest,
+        error: &(dyn std::error::Error + 'static),
+    ) {
+        let view = self.peers.get(&request.session.id).and_then(|peer| {
+            peer.demand
+                .values()
+                .find(|d| {
+                    d.subscription.instance == request.target.instance || d.children.contains(&hash)
+                })
+                .map(|d| d.subscription.view)
+        });
+        let phase = if is_refresh(&request.message) {
+            "editor"
+        } else {
+            "event"
+        };
+        report(Some(hash), view, phase, "evaluate", error);
+    }
+
+    fn evaluate(
+        &mut self,
+        verified: commonfabric_core_exec::VerifiedPlan,
+        request: &AdmittedRequest,
+        overlay: &mut OverlayView,
+        labels: &mut LabelStore,
+        worlds: &mut Worlds,
+    ) -> HostResult<EventOverlay> {
+        let actor = request.session;
+        let plan = verified.executable();
+        let head = self
+            .root
+            .as_ref()
+            .ok_or("Missing image")?
+            .positions()
+            .clone();
+        let finish = |disposition| -> HostResult<EventOverlay> {
+            Ok(EventOverlay::new(EventOutcome::Invocation {
+                applied: matches!(disposition, Disposition::Committed { .. }),
+                receipt: Box::new(receipt(request, head.generation, disposition)),
+            }))
+        };
+        let decline = |class| finish(refused(class));
+        if let Some(auth) = self.roots.sessions.get(&actor.id)
+            // The directory checked the grant at admission. A device
+            // linked during this tick was absent at the tick's start.
+            && auth.live(crate::lifecycle::now().max(request.admitted_at_ms() as u64)).is_err()
+        {
+            return decline(ReasonClass::Policy);
+        }
+        let refresh = request.rule.is_none() && is_refresh(&request.message);
+        let required = if refresh { Role::Reader } else { Role::Writer };
+        if role(actor.principal, &self.roots.roles).is_none_or(|r| r < required) {
+            return decline(ReasonClass::NotFound);
+        }
+        if request.rule.is_none()
+            && !refresh
+            && request.message.handler != EDIT
+            && verified
+                .session_handler(HandlerId(request.target.handler))
+                .is_none()
+        {
+            return decline(ReasonClass::NotFound);
+        }
+        if refresh {
+            let policy = self.policy(
+                request.target.instance,
+                plan,
+                labels,
+                actor,
+                request.admitted_at_ms(),
+            )?;
+            let Some(demands) = self.event_demands(actor) else {
+                return decline(ReasonClass::NotFound);
+            };
+            let fields = views::session_fields(
+                plan,
+                &policy,
+                demands
+                    .values()
+                    .filter(|d| d.subscription.instance == request.target.instance)
+                    .flat_map(|d| {
+                        views::controllers(plan, d.subscription.view, d.remote.iter().copied())
+                    }),
+            );
+            let Some(values) = commonfabric_core_abi::Core::session_inputs(
+                &request.message.session_values,
+                &labels.dictionary().public(),
+                &Default::default(),
+            ) else {
+                return decline(ReasonClass::Invalid);
+            };
+            if values.is_empty()
+                || values.iter().any(|((key, field), value)| {
+                    !fields.contains(&FieldUse {
+                        relation: key.relation,
+                        field: *field,
+                    }) || key
+                        != &client::session_key(policy.instance, key.relation, policy.partition)
+                        || !crate::resolve::valid_principals(value)
+                        || !client::valid_input(
+                            plan,
+                            &plan.relations[&key.relation].fields[field].ty,
+                            value,
+                        )
+                })
+            {
+                return decline(ReasonClass::Invalid);
+            }
+            let mut edits = BTreeMap::new();
+            for ((key, field), value) in values {
+                let ty = &plan.relations[&key.relation].fields[&field].ty;
+                let packed = checked(views::Field::pack(plan, ty, &value, labels.dictionary()))?;
+                edits.insert(
+                    FieldUse {
+                        relation: key.relation,
+                        field,
+                    },
+                    packed,
+                );
+            }
+            self.session_edits.insert(request.ingress(), edits);
+            return finish(Disposition::Committed {
+                positions: call::Positions {
+                    space: head.space_position,
+                    user: None,
+                },
+                result: Shown::Value(Stored::Unit),
+                minted: vec![],
+            });
+        }
+        if request.message.evidence.is_some() {
+            return decline(ReasonClass::Evidence);
+        }
+        let rule = request.rule.map(|id| &plan.rules[&id]);
+        let handler = match rule {
+            Some(rule) => rule.handler,
+            None => HandlerId(request.target.handler),
+        };
+        // A reviewed handler needs an authenticated claim in the same
+        // transaction, including when an older plan's handler is remapped.
+        if plan.interface.reviewed_writers.contains(&handler) {
+            return decline(ReasonClass::Evidence);
+        }
+        if plan.interface.owner_handlers.contains(&handler)
+            && role(actor.principal, &self.roots.roles) != Some(Role::Owner)
+        {
+            return decline(ReasonClass::Policy);
+        }
+        let message = &request.message;
+        let mut resolved = BTreeMap::new();
+        for dependency in &message.dependencies {
+            let Some(EventOutcome::Invocation { receipt, .. }) =
+                overlay.predecessor(&actor.principal.0, &request.target.instance, dependency)?
+            else {
+                return decline(ReasonClass::Dependency);
+            };
+            let Disposition::Committed { minted, .. } = receipt.disposition else {
+                return decline(ReasonClass::Dependency);
+            };
+            for item in minted {
+                resolved.insert(
+                    (dependency.clone(), SiteId(item.site), item.ordinal),
+                    item.id,
+                );
+            }
+        }
+        let policy = self.policy(
+            request.target.instance,
+            plan,
+            labels,
+            actor,
+            request.admitted_at_ms(),
+        )?;
+        let upload = worlds.uploads.remove(&request.ingress());
+        let mut guard = worlds.project(
+            &verified,
+            self.viewer(actor, policy.instance, columns::Source::Overlay(overlay)),
+            &policy,
+            labels,
+            self.root.as_ref().ok_or("Missing image")?,
+            Some(overlay),
+        )?;
+        let direct = self.compose_inputs(
+            &mut guard,
+            actor,
+            &browser(&self.connections, actor),
+            &policy,
+            labels,
+            columns::Source::Overlay(overlay),
+            &|id| {
+                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+            },
+            None,
+            0,
+        )?;
+        let projection = &mut *guard;
+        self.roots
+            .check_local(actor, labels, projection.classes.keys().copied())?;
+        self.bind_local_roles(
+            plan,
+            &policy,
+            &browser(&self.connections, actor),
+            projection,
+            |id| {
+                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+            },
+        )?;
+        let dictionary = &mut projection.dictionary;
+        let world = &mut projection.world;
+        let homes = self.roots.attach(actor, plan, world);
+        let (mut session, viewer) =
+            checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        if let Some(directory) = &self.installations[&policy.instance].selection.directory {
+            session.bind_owner(subject(directory.creator).as_str().into());
+        }
+        if let Some(auth) = self.roots.sessions.get(&actor.id) {
+            session.bind_session_key(auth.signer().as_str().into());
+        }
+        if rule.is_none() && message.handler == EDIT {
+            let Some(submission) = Submission::decode(&message.arguments) else {
+                return decline(ReasonClass::Invalid);
+            };
+            let Some(input) = self.editor_input(
+                actor,
+                submission.editor,
+                verified.hash(),
+                &request.target.instance,
+            ) else {
+                return decline(ReasonClass::NotFound);
+            };
+            if !self.roots.can_read(actor)
+                || policy.inputs.get(&input).is_some_and(|f| {
+                    self.installations[&policy.instance].external(f.relation, f.field)
+                })
+                || !world.may_receive_presence(dictionary, &viewer, input)
+            {
+                return decline(ReasonClass::Policy);
+            }
+            let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            dispatch::Edits::seed_text(
+                &dispatch::Transaction {
+                    host: self,
+                    request,
+                    labels,
+                    overlay,
+                    allocations: &Default::default(),
+                },
+                plan,
+                projection,
+                input,
+                &mut result,
+            )?;
+            let dictionary = &mut projection.dictionary;
+            let world = &projection.world;
+            let version = match dispatch::edit_text(
+                &Evaluator::new(
+                    &verified,
+                    world,
+                    &session,
+                    self.identity.as_ref().ok_or("Missing mint")?,
+                    &Default::default(),
+                    &Default::default(),
+                ),
+                dictionary,
+                labels,
+                overlay,
+                &mut result,
+                dispatch::Edit {
+                    input,
+                    base: submission.base,
+                    changes: submission.changes,
+                    history: &projection.history,
+                },
+            ) {
+                Ok(Ok(version)) => version,
+                Ok(Err(commonfabric_core_ir::collaborative::Error::Stale)) => {
+                    return decline(ReasonClass::Expired);
+                }
+                Ok(Err(_)) => return decline(ReasonClass::Invalid),
+                Err(error) if error.is::<binding::Error>() => return Err(error),
+                Err(_) => return decline(ReasonClass::Policy),
+            };
+            let partition = result.upserts.last().ok_or("Missing text row")?.1.partition;
+            let disposition = Disposition::Committed {
+                positions: call::Positions {
+                    space: head.space_position + u64::from(partition == 0),
+                    user: (partition != 0)
+                        .then(|| head.partitions.get(&partition).copied().unwrap_or_default() + 1),
+                },
+                result: Shown::Value(Stored::Int(version.try_into()?)),
+                minted: vec![],
+            };
+            result.commit_decision = EventOutcome::Invocation {
+                applied: true,
+                receipt: Box::new(receipt(request, head.generation, disposition)),
+            };
+            return Ok(result);
+        }
+        let mut home_inputs = homes.bind(
+            &verified,
+            world,
+            &session,
+            self.identity.as_ref().ok_or("Missing mint")?,
+            dictionary,
+        )?;
+        home_inputs.extend(direct);
+        let externals = provider::resolve_external_handles(
+            &verified,
+            world,
+            &session,
+            self.identity.as_ref().ok_or("Missing mint")?,
+            dictionary,
+            &self.roots.homes,
+            self.directory_links.get(&actor.id).map(Arc::as_ref),
+            &|id| Ok(overlay.durable_snapshot().external_instance(id)?),
+            None,
+        )?;
+        let owner = if let Some(bytes) = &message.owning_row {
+            let owner = <&[u8; 32]>::try_from(bytes.as_slice()).ok().or_else(|| {
+                let cause = commonfabric_core_abi::Core::allocation_cause(bytes)?;
+                resolved.get(&(cause.event, cause.site, cause.ordinal))
+            });
+            let Some(owner) = owner else {
+                return decline(ReasonClass::NotFound);
+            };
+            Some(owner)
+        } else {
+            None
+        };
+        let supplied = dictionary.intern(client::supplied_label(subject(actor.principal)))?;
+        let argument = if let Some((event, source)) = &upload {
+            Some(checked(commonfabric_core_exec::across::transfer(
+                event, source, dictionary,
+            ))?)
+        } else if rule.is_none() {
+            let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
+                &message.arguments,
+                &supplied,
+                &resolved,
+            )
+            .filter(crate::resolve::valid_principals) else {
+                return decline(ReasonClass::Invalid);
+            };
+            Some(event)
+        } else {
+            None
+        };
+        let Some(values) = commonfabric_core_abi::Core::session_inputs(
+            &message.session_values,
+            &supplied,
+            &resolved,
+        ) else {
+            return decline(ReasonClass::Invalid);
+        };
+        let definition = &plan.handlers[&handler];
+        let declared = client::session_reads(plan, definition, &policy);
+        for ((row, field), value) in &values {
+            let use_field = FieldUse {
+                relation: row.relation,
+                field: *field,
+            };
+            if !declared.contains(&use_field)
+                || !plan
+                    .relations
+                    .get(&row.relation)
+                    .is_some_and(|r| r.scope == Scope::PerSession)
+                || !world
+                    .inputs
+                    .values()
+                    .any(|pair| pair == &(row.clone(), *field))
+                || !crate::resolve::valid_principals(value)
+                || !client::valid_input(
+                    plan,
+                    &plan.relations[&row.relation].fields[field].ty,
+                    value,
+                )
+            {
+                return decline(ReasonClass::Invalid);
+            }
+        }
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let allocations = Default::default();
+        let mut evaluator = Evaluator::new(
+            &verified,
+            world,
+            &session,
+            self.identity.as_ref().ok_or("Missing mint")?,
+            &bindings,
+            &authority,
+        );
+        if owner.is_some_and(|id| !evaluator.may_name_owner(id, dictionary)) {
+            return decline(ReasonClass::NotFound);
+        }
+        if rule.is_none() {
+            evaluator.origin = EventOrigin::Session;
+        }
+        evaluator.allocations = Some(&allocations);
+        evaluator.session_inputs = Some(&values);
+        let mut fuel = request.fuel();
+        let event = if let Some(rule) = rule {
+            let mut counters = Default::default();
+            let output = match evaluator.query(rule.query, &[], dictionary, fuel, &mut counters) {
+                Ok(output) => output,
+                Err(error) => {
+                    self.report_event(verified.hash(), request, &Failure::new("rule_query", error));
+                    return decline(ReasonClass::Policy);
+                }
+            };
+            fuel = fuel.saturating_sub(counters.fuel_used);
+            if output.existence != dictionary.public()
+                || output.rows.len() != 1
+                || output.rows[0].record.label != dictionary.public()
+            {
+                return decline(ReasonClass::Invalid);
+            }
+            output.rows.into_iter().next().unwrap().record
+        } else {
+            argument.expect("Browser invocation has decoded arguments")
+        };
+        let mut args = vec![event];
+        for &input in definition.state.values() {
+            if let Some(value) = home_inputs.get(&input) {
+                args.push(value.clone());
+                continue;
+            }
+            match evaluator.input(input, dictionary) {
+                Ok(value) => args.push(value),
+                Err(_) => return decline(ReasonClass::NotFound),
+            }
+        }
+        let (execution, observation) =
+            evaluator.invoke_labeled(handler, args, request.ingress(), dictionary, fuel, &viewer);
+        let (mut run, mut disposition) = match execution {
+            Ok(execution) => execution,
+            Err(disposition) => {
+                let mut result = finish(disposition)?;
+                result.commit_decision.record_observation(observation);
+                return Ok(result);
+            }
+        };
+        if run.changes.iter().any(|entry| matches!(&entry.change,
+            Change::Set(row, field, _) if self.installations[&policy.instance].external(row.relation, *field)
+        )) {
+            return decline(ReasonClass::Policy);
+        }
+        if run.observations.fields.keys().any(|key| {
+            plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
+        }) {
+            return decline(ReasonClass::Invalid);
+        }
+        // Stage only the session portion of a mixed handler. A declined
+        // transaction must leave every subscription on its prior controls.
+        if let Some(demands) = self.event_demands(actor) {
+            let inputs = views::session_fields(
+                plan,
+                &policy,
+                demands
+                    .values()
+                    .filter(|d| {
+                        d.subscription.instance == request.target.instance && !d.remote.is_empty()
+                    })
+                    .flat_map(|d| {
+                        views::controllers(plan, d.subscription.view, d.remote.iter().copied())
+                    }),
+            );
+            for entry in &run.changes {
+                if let Change::Set(key, field, value) = &entry.change {
+                    let input = FieldUse {
+                        relation: key.relation,
+                        field: *field,
+                    };
+                    if inputs.contains(&input) && !plan.relations[&key.relation].presence() {
+                        let ty = &plan.relations[&key.relation].fields[field].ty;
+                        let packed = checked(views::Field::pack(plan, ty, value, dictionary))?;
+                        self.session_edits
+                            .entry(request.ingress())
+                            .or_default()
+                            .insert(input, packed);
+                    }
+                }
+            }
+        }
+        run.changes.retain(|entry| match &entry.change {
+            Change::Create(k, _)
+            | Change::Remove(k)
+            | Change::Set(k, ..)
+            | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
+            _ => true,
+        });
+        // Upload evidence is specific to a receipt. Stage the exact shapes
+        // that survived execution, including any destination confidentiality.
+        if upload.is_some() {
+            for entry in &run.changes {
+                match &entry.change {
+                    Change::Set(_, _, value) => {
+                        labels.stage_class(dictionary.resolve(&value.label)?)?;
+                    }
+                    Change::Create(_, row) => {
+                        for value in row.fields.values() {
+                            labels.stage_class(dictionary.resolve(&value.label)?)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let tx = dispatch::Transaction {
+            host: self,
+            request,
+            labels,
+            overlay,
+            allocations: &allocations,
+        };
+        let mut edits = dispatch::Edits::default();
+        let sends = run
+            .changes
+            .iter()
+            .any(|e| matches!(e.change, Change::SendMember(..)));
+        edits.apply(world, policy.partition, &run, None)?;
+        let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        if sends {
+            // An uncommitted provider write must never survive a refusal in the
+            // writer's projection cache. Isolate every participant until commit.
+            let parent = std::mem::take(projection);
+            drop(guard);
+            if let Err(error) = tx.deliver(
+                worlds,
+                verified.hash(),
+                dispatch::Participant {
+                    projection: parent,
+                    edits,
+                },
+                run,
+                fuel,
+                &mut result,
+            ) {
+                if error.is::<binding::Error>() {
+                    return Err(error);
+                }
+                self.report_event(verified.hash(), request, &*error);
+                return decline(ReasonClass::Policy);
+            }
+        } else {
+            edits.persist(&tx, plan, projection, &mut result)?;
+        }
+        if !self.columns.fits(actor.id, overlay, &self.directory_links) {
+            return decline(ReasonClass::Budget);
+        }
+        if let Disposition::Committed { positions, .. } = &mut disposition {
+            let mut touched = result
+                .upserts
+                .iter()
+                .map(|(_, row)| row.partition)
+                .collect::<BTreeSet<_>>();
+            for &(relation, id) in &result.deletes {
+                if let Some(row) = overlay.get(relation, &id)? {
+                    touched.insert(row.partition);
+                }
+            }
+            positions.space = head.space_position + u64::from(touched.contains(&0));
+            if touched.contains(&policy.partition) {
+                positions.user =
+                    Some(head.partitions.get(&policy.partition).copied().unwrap_or(0) + 1);
+            }
+        }
+        result.externals.extend(externals);
+        result.commit_decision = EventOutcome::Invocation {
+            receipt: Box::new(receipt(request, head.generation, disposition)),
+            applied: true,
+        };
+        result.commit_decision.record_observation(observation);
+        Ok(result)
+    }
+
+    fn bind_slots(
+        &self,
+        policy: &mut BrowserPolicy,
+        demand: &Demand,
+        members: &BTreeMap<Id, PlanHash>,
+        rows: &[ConfirmedRow],
+    ) -> HostResult<()> {
+        if demand.projected_only {
+            let plan = self.assets.entries[&demand.subscription.plan]
+                .installed
+                .verified();
+            policy.inputs.retain(|id, f| {
+                plan.relations[&f.relation].scope == Scope::PerSession
+                    || demand.projected_editors.contains_key(id)
+                        && rows.iter().any(|row| {
+                            row.relation == f.relation && row.row.fields.contains_key(&f.field.0)
+                        })
+            });
+        }
+        policy.members.clone_from(members);
+        let children = self
+            .assets
+            .delivery_hashes(demand.children.iter().chain(members.values()).copied())?;
+        for hash in children {
+            let child = self.assets.entries[&hash].installed.verified().executable();
+            let mut inputs = BTreeMap::new();
+            for &[i, r, f] in &self.seed.inputs {
+                let input = InputId(i);
+                let binding = FieldUse {
+                    relation: RelationId(r),
+                    field: FieldId(f),
+                };
+                if child.inputs.contains_key(&input)
+                    && child
+                        .relations
+                        .get(&binding.relation)
+                        .is_some_and(|relation| relation.fields.contains_key(&binding.field))
+                    && inputs
+                        .insert(input, binding.clone())
+                        .is_some_and(|old| old != binding)
+                {
+                    return Err("Ambiguous child state binding".into());
+                }
+            }
+            if demand.children.contains(&hash) && self.assets.installed_plan(hash).is_some() {
+                policy.targets.insert(
+                    hash,
+                    Id::from_bytes(
+                        self.configured_state(child.header.lineage)
+                            .ok_or("Missing child target")?
+                            .owner,
+                    ),
+                );
+            }
+            policy.children.insert(hash, inputs);
+        }
+        Ok(())
+    }
+
+    fn first(
+        &mut self,
+        image: &mut MemoryImage,
+        read: CoreRead,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+    ) -> HostResult<FirstMessage> {
+        if !self.roots.can_read(actor) {
+            return Err("Space read refused".into());
+        }
+        let row = self.resolve_root(read.store(), &request.instance)?;
+        let hash = row.plan;
+        let verified = self
+            .assets
+            .root(hash)
+            .ok_or("Unknown instance")?
+            .installed
+            .verified();
+        let plan = verified.executable();
+        let mut policy = self.policy(
+            *row.id.as_bytes(),
+            plan,
+            read.labels,
+            actor,
+            policy_time(read.sequencer)?,
+        )?;
+        let subscription = subscription(request, row)?;
+        let mut demand = Demand::new(
+            &self.assets,
+            plan,
+            subscription.clone(),
+            &policy,
+            self.installations[&policy.instance]
+                .selection
+                .directory
+                .is_some(),
+        )?;
+        demand.request_id = request.request_id;
+        demand.parameters.clone_from(&request.parameters);
+        demand.role_revision = self.publication.role_revision;
+        if let Some(peer) = self.peers.get(&actor.id) {
+            for other in peer
+                .demand
+                .values()
+                .filter(|d| d.subscription.instance == subscription.instance)
+            {
+                demand.controls.extend(other.controls.clone());
+            }
+        }
+        let session = browser(&self.connections, actor);
+        let store = read.sequencer.store();
+        let labels = &*read.labels;
+        let mut required = BTreeSet::new();
+        for &view in &demand.mounted {
+            let def = &plan.views[&view];
+            let mut relations = demand::collections(plan, def.inputs.iter().cloned());
+            if let Some(QueryNode {
+                operator: Operator::Scan { relation },
+                ..
+            }) = plan.queries[&def.query].nodes.first()
+                && !plan.relations[relation].indexes.is_empty()
+                && image.sequenced().relation(key(plan, *relation)).is_none()
+                && !columns::private(plan)
+                && !demand.display_views.contains(&view)
+                && !self.installations[&policy.instance].selection.scoped()
+                && projection::indexed(
+                    &verified,
+                    def.query,
+                    *relation,
+                    store,
+                    labels,
+                    &policy,
+                    &session,
+                    self.identity.as_ref().unwrap(),
+                    image.sequenced(),
+                    actor,
+                )?
+            {
+                relations.remove(relation);
+            }
+            required.extend(relations);
+        }
+        if demand.project_children {
+            required.extend(&demand.captures);
+        }
+        let mut query = projection::Read {
+            roots: &self.roots,
+            sites: &self.sites,
+            assets: &self.assets,
+            host: self,
+            root: self.root.as_ref().ok_or("Missing image")?,
+            actor,
+            session: &session,
+            labels: read.labels,
+            policy: &policy,
+            identity: self.identity.as_ref().ok_or("Missing identity")?,
+            revisions: &self.revisions,
+            store: read.sequencer.store(),
+        };
+        let prepared = world::promote_with(
+            &self.publication.dependencies,
+            image,
+            store,
+            plan,
+            required,
+            (!demand.remote.is_empty()
+                && !columns::private(plan)
+                && !self.installations[&policy.instance].selection.scoped())
+            .then_some(world::Hydration {
+                worlds: read.worlds,
+                query: &query,
+                verified: &verified,
+                demand: &mut demand,
+            }),
+            None,
+        )?;
+        query.root = image.sequenced();
+        let (projected, applied, mounts) = match prepared {
+            Some(output) => output,
+            None => query.project(&verified, &mut demand, read.worlds)?,
+        };
+        let mut rows = world::rows(
+            image.sequenced(),
+            plan,
+            self.reader(actor.principal, policy.instance),
+            demand.relations.iter().copied(),
+        )?;
+        rows.extend(demand.prediction_rows(
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &session,
+            },
+            image.sequenced(),
+            self.reader(actor.principal, policy.instance),
+            read.labels,
+            &projected,
+        )?);
+        for row in &mut rows {
+            demand.mask_editor(plan, &policy.inputs, row);
+        }
+        policy.mounts = mounts;
+        self.bind_slots(&mut policy, &demand, &applied, &rows)?;
+        let support = demand.support(
+            image.sequenced(),
+            plan,
+            self.reader(actor.principal, policy.instance),
+            &rows,
+        )?;
+        let mut classes = table(read.labels, &policy, &rows)?;
+        classes.extend(table(read.labels, &policy, &support)?);
+        self.roots
+            .check_local(actor, read.labels, classes.keys().copied())?;
+        let classes = classes.into_iter().collect::<Vec<_>>();
+        let peer = self.peers.entry(actor.id).or_insert_with(|| Peer {
+            actor,
+            recipient: Recipient::new(session.clone()),
+            presence_dirty: false,
+            session,
+            demand: BTreeMap::new(),
+        });
+        demand.applied = applied;
+        let plans = self.assets.delivery(
+            std::iter::once(hash).chain(
+                demand
+                    .children
+                    .iter()
+                    .chain(demand.applied.values())
+                    .copied(),
+            ),
+            &request.held_plan_hashes,
+        )?;
+        let pos = read.sequencer.durable();
+        let reader = take_reader(&mut policy);
+        let first = client::First {
+            policy: policy.clone(),
+            request_id: request.request_id,
+            sequence: 1,
+            session: peer.session.clone(),
+            subscription: subscription.clone(),
+            space_position: pos.space_position,
+            user_position: Some(*pos.partition_positions.get(&policy.partition).unwrap_or(&0)),
+            rows,
+            plans,
+        };
+        let release = Release {
+            plan: &verified,
+            session: &peer.session,
+            policy: &policy,
+        };
+        let checked_first = with_release_reader(reader.clone(), || {
+            release.first_views(
+                &first,
+                &support,
+                &classes,
+                request.include_changes,
+                projected,
+            )
+        })
+        .map_err(|error| Failure::new("first_views", error))?;
+        let reply = encode_first(
+            &checked_first,
+            &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
+        )?;
+        checked(peer.recipient.admit(&checked_first))?;
+        self.publication
+            .dependencies
+            .lock()
+            .expect("handle table")
+            .replace(
+                engine::Owner::Subscription(actor.id, request.sub_id),
+                demand.targets_read.clone(),
+            );
+        read.worlds.active.insert(
+            (actor.id, request.sub_id),
+            (plan.header.lineage, policy.instance, actor.principal.0),
+        );
+        peer.demand.insert(request.sub_id, demand);
+        peer.presence_dirty = true;
+        Ok(reply)
+    }
+
+    /// Preserves the viewer's checked reader alternative when the private
+    /// module reference itself becomes opaque on the wire.
+    fn delivery_labels<'a>(
+        roots: &'a roots::Roots,
+        assets: &PlanAssets,
+        peer: &'a Peer,
+        reader: Option<Atom>,
+    ) -> HostResult<impl Fn(&Label) -> Label + 'a> {
+        let expose = roots.projection(peer.actor, &peer.session.principal)?;
+        let mut records = BTreeMap::new();
+        if reader.is_some() {
+            for (_, asset) in assets.installed_plans() {
+                for record in checked(commonfabric_core_exec::cfc::exchange_records(
+                    asset.installed.verified().executable(),
+                    Some(roots.space),
+                ))? {
+                    records.insert(record.reference.clone(), record);
+                }
+            }
+        }
+        let records = records.into_values().collect::<Vec<_>>();
+        Ok(move |label: &Label| {
+            if !records.is_empty()
+                && label
+                    .confidentiality
+                    .iter()
+                    .flatten()
+                    .any(|a| matches!(a, Atom::ModulePolicy(_)))
+                && let Ok(resolved) =
+                    commonfabric_core_kernel::decisions::exchange::evaluate_exchange_rules(
+                        label,
+                        reader.as_slice(),
+                        &records,
+                        commonfabric_core_kernel::DEFAULT_EXCHANGE_FUEL,
+                    )
+            {
+                return expose(&resolved);
+            }
+            expose(label)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refresh(
+        &mut self,
+        id: SessionId,
+        seq: &Sequencer,
+        labels: &mut LabelStore,
+        delivery_time: i64,
+        request: Option<&WindowMessage>,
+        settlements: Vec<client::Settlement>,
+        changed: &[commonfabric_core_store::sequencer::RowKey],
+        worlds: &mut Worlds,
+        refusals: &mut Vec<(SessionId, FirstMessage)>,
+    ) -> HostResult<FrameDelivery> {
+        let mut peer = self.peers.remove(&id).ok_or("Missing session")?;
+        let mut replacements = Vec::new();
+        let result = self.project_peer(
+            &mut peer,
+            seq.store(),
+            seq.durable(),
+            labels,
+            delivery_time,
+            request,
+            settlements,
+            changed,
+            worlds,
+            &mut replacements,
+        );
+        self.finish_peer(peer, seq, labels, worlds, refusals, replacements, result)
+    }
+
+    /// Work on a detached recipient. The sequencer cannot advance while a
+    /// worker borrows the committed head and its clearance inputs.
+    #[allow(clippy::too_many_arguments)]
+    fn project_peer(
+        &self,
+        peer: &mut Peer,
+        store: &Store,
+        head: &commonfabric_core_store::sequencer::SpacePositions,
+        labels: &LabelStore,
+        delivery_time: i64,
+        request: Option<&WindowMessage>,
+        settlements: Vec<client::Settlement>,
+        changed: &[commonfabric_core_store::sequencer::RowKey],
+        worlds: &mut Worlds,
+        replacements: &mut Vec<FirstMessage>,
+    ) -> HostResult<FrameDelivery> {
+        enum Reset {
+            Withdraw,
+            Retire,
+        }
+
+        let mut resets = Vec::new();
+        let mut withdrawn = BTreeMap::new();
+        let mut projections = views::Frames::new();
+        let mut presence_dirty = request.is_some();
+        let previous = request.and_then(|w| {
+            peer.demand
+                .get(&w.sub_id)
+                .map(|d| (w.sub_id, d.subscription.window.clone()))
+        });
+        let mut active = None;
+        let mut states = Vec::new();
+        let result: HostResult<FrameDelivery> = (|| {
+            if !self.roots.can_read(peer.actor) {
+                return Err("Space read refused".into());
+            }
+            let mut classes = BTreeMap::new();
+            let mut new_children = BTreeSet::new();
+            let mut applied_updates = Vec::new();
+
+            let mut reader = None;
+            let mut frame = client::Frame {
+                sequence: 1,
+                deltas: vec![],
+                plans: vec![],
+                settlements,
+            };
+            for (&sub, demand) in &mut peer.demand {
+                if request.is_some_and(|w| w.sub_id != sub) {
+                    continue;
+                }
+                active = Some(sub);
+                let verified = self.assets.entries[&demand.subscription.plan]
+                    .installed
+                    .verified();
+                let plan = verified.executable();
+                let root = self.root.as_ref().ok_or("Missing image")?;
+                let instance = demand.subscription.instance.as_slice().try_into()?;
+                let removed = !self.installations.contains_key(&instance);
+                let policy = if removed {
+                    None
+                } else {
+                    self.reader_policy(instance, plan, labels, peer.actor, delivery_time)?
+                };
+                let unavailable = policy.is_none();
+                let mut policy = match policy {
+                    Some(policy) => policy,
+                    None if demand.projected_only && request.is_none() => {
+                        demand.targets_read.clear();
+                        // Even an empty image must resolve every declared policy.
+                        // Reuse only the declarations already admitted for this
+                        // subscription. Access facts and inputs stay empty.
+                        let prior = peer
+                            .recipient
+                            .policy(sub)
+                            .ok_or("Missing previous policy")?;
+                        let mut empty =
+                            self.base_policy(instance, labels, peer.actor, delivery_time);
+                        empty.bindings.clone_from(&prior.bindings);
+                        empty.floors.clone_from(&prior.floors);
+                        empty.policy_space = prior.policy_space;
+                        empty
+                    }
+                    None => return Err("Instance input unavailable".into()),
+                };
+                let mut edits = Vec::new();
+                if !demand.projected_only {
+                    let viewer = self.reader(peer.actor.principal, instance);
+                    for &(k, id) in changed {
+                        if k.lineage != plan.header.lineage
+                            || !demand.relations.contains(&k.relation)
+                        {
+                            continue;
+                        }
+                        let source = root.relation(k).ok_or("Missing loaded relation")?;
+                        let current = source
+                            .slot(&id)
+                            .and_then(|slot| source.row(slot))
+                            .filter(|row| viewer.visible(plan, k.relation, row))
+                            .map(|row| {
+                                let mut row = confirmed_row(k.relation, row);
+                                demand.mask_editor(
+                                    plan,
+                                    &self.installations[&instance].inputs,
+                                    &mut row,
+                                );
+                                row
+                            });
+                        match (current, peer.recipient.confirmed(sub, &id)) {
+                            (Some(row), prior) if prior.is_none_or(|old| old.row != row.row) => {
+                                edits.push(client::RowEdit::Put(Box::new(row)));
+                            }
+                            (None, Some(_)) => edits.push(client::RowEdit::Remove {
+                                relation: k.relation,
+                                id,
+                            }),
+                            _ => {}
+                        }
+                    }
+                    if !demand.targets.is_empty()
+                        && changed.iter().any(|(k, _)| {
+                            k.lineage == plan.header.lineage
+                                && (demand.relations.contains(&k.relation)
+                                    || demand.targets.contains(&k.relation))
+                        })
+                    {
+                        let rows = world::rows(
+                            root,
+                            plan,
+                            viewer.clone(),
+                            demand.relations.iter().copied(),
+                        )?;
+                        let support = demand.support(root, plan, viewer, &rows)?;
+                        let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
+                        for old in peer
+                            .recipient
+                            .support(sub)
+                            .filter(|r| !ids.contains(&r.row.id))
+                        {
+                            edits.push(client::RowEdit::Remove {
+                                relation: old.relation,
+                                id: old.row.id,
+                            });
+                        }
+                        for row in support {
+                            if peer
+                                .recipient
+                                .confirmed(sub, &row.row.id)
+                                .is_none_or(|old| old.row != row.row)
+                            {
+                                edits.push(client::RowEdit::PutSupport(Box::new(row)));
+                            }
+                        }
+                    }
+                }
+                let role_changed = demand.viewer_role != policy.viewer_role
+                    || ((plan.reads_membership() || demand.project_children)
+                        && demand.role_revision != self.publication.role_revision);
+                if demand.targets_read.iter().any(|target| matches!(target, Target::Handle(handle) if changed.iter().any(|(_,id)|id==handle))) {
+                    demand.links = Default::default();
+                }
+                if role_changed {
+                    demand.links = Default::default();
+                    demand.cache.park();
+                }
+                if let Some(w) = request {
+                    demand.subscription.window = window(&w.window)?;
+                    demand.cache.park();
+                }
+                let mut reset = removed.then_some(Reset::Retire);
+                if !demand.remote.is_empty() {
+                    let projected = if unavailable {
+                        Err(projection::UnavailableProjection.into())
+                    } else {
+                        projection::Read {
+                            roots: &self.roots,
+                            sites: &self.sites,
+                            assets: &self.assets,
+                            host: self,
+                            root,
+                            actor: peer.actor,
+                            session: &peer.session,
+                            labels,
+                            policy: &policy,
+                            identity: self.identity.as_ref().ok_or("Missing identity")?,
+                            revisions: &self.revisions,
+                            store,
+                        }
+                        .project(&verified, demand, worlds)
+                    };
+                    let (current, applied, mounts) = match projected {
+                        // Withdraw the old values, keeping the demand live so a
+                        // restored export can populate the same window again.
+                        Err(error)
+                            if request.is_none()
+                                && (error.is::<projection::UnavailableProjection>()
+                                    || (demand.projected_only
+                                        && error.is::<roots::WishRefused>())) =>
+                        {
+                            if demand.projected_only && !removed {
+                                reset = Some(Reset::Withdraw);
+                            }
+                            demand.cache.park();
+                            demand.links = Default::default();
+                            (demand.empty_views(), Default::default(), None)
+                        }
+                        Err(error) if request.is_none() && error.is::<roots::WishRefused>() => {
+                            reset = Some(Reset::Retire);
+                            edits.clear();
+                            Default::default()
+                        }
+                        result => result?,
+                    };
+                    policy.mounts = mounts;
+                    let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();
+                    new_children.extend(
+                        applied
+                            .values()
+                            .filter(|hash| {
+                                !previous.contains(hash) && !demand.children.contains(hash)
+                            })
+                            .copied(),
+                    );
+                    let rows = if unavailable {
+                        vec![]
+                    } else {
+                        demand.prediction_rows(
+                            Release {
+                                plan: &verified,
+                                policy: &policy,
+                                session: &peer.session,
+                            },
+                            root,
+                            self.reader(peer.actor.principal, instance),
+                            labels,
+                            &current,
+                        )?
+                    };
+                    if !unavailable {
+                        self.bind_slots(&mut policy, demand, &applied, &rows)?;
+                    }
+                    applied_updates.push((sub, applied));
+                    if !demand.prediction.is_empty() || !demand.projected_editors.is_empty() {
+                        let mut removed = peer
+                            .recipient
+                            .confirmed_rows(sub)
+                            .map(|entry| (entry.row.id, entry.relation))
+                            .collect::<BTreeMap<_, _>>();
+                        for row in rows {
+                            removed.remove(&row.row.id);
+                            if peer
+                                .recipient
+                                .confirmed(sub, &row.row.id)
+                                .is_none_or(|old| old.row != row.row)
+                            {
+                                edits.push(client::RowEdit::Put(Box::new(row)));
+                            }
+                        }
+                        edits.extend(
+                            removed
+                                .into_iter()
+                                .map(|(id, relation)| client::RowEdit::Remove { relation, id }),
+                        );
+                    }
+                    presence_dirty |= !demand.projected_editors.is_empty() && !edits.is_empty();
+                    let changes = views::diff(
+                        peer.recipient.views(sub).ok_or("Missing previous output")?,
+                        &current,
+                    );
+                    if !changes.is_empty() {
+                        presence_dirty |= changes.values().flatten().any(|edit| {
+                            matches!(edit, views::Edit::Place { .. } | views::Edit::Remove(_))
+                        });
+                        projections.insert(sub, changes);
+                    }
+                } else if !unavailable {
+                    self.bind_slots(&mut policy, demand, &demand.applied, &[])?;
+                }
+                let policy_changed = role_changed
+                    || peer
+                        .recipient
+                        .policy(sub)
+                        .is_none_or(|prior| prior.mounts != policy.mounts)
+                    || peer.recipient.policy_position(sub) != Some(policy.position);
+                presence_dirty |= policy_changed;
+                let settling_projection = demand.projected_only
+                    && frame
+                        .settlements
+                        .iter()
+                        .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
+                // A local wish observes the root position even when an
+                // optional export remains absent at the new cut.
+                let root_advanced = demand.wishes.iter().any(|i| {
+                    plan.inputs[i]
+                        .wish
+                        .as_ref()
+                        .is_some_and(|w| w.source == WishSource::Space)
+                }) && self
+                    .roots
+                    .local
+                    .get(&peer.actor.principal.0)
+                    .is_some_and(|snapshot| {
+                        changed.iter().any(|(k, _)| k.lineage == snapshot.lineage())
+                    });
+                if request.is_none()
+                    && !root_advanced
+                    && !matches!(reset, Some(Reset::Retire))
+                    && reset.is_some() == demand.withdrawn.is_some()
+                    && !policy_changed
+                    && edits.is_empty()
+                    && !projections.contains_key(&sub)
+                    && !settling_projection
+                    && demand.applied == policy.members
+                {
+                    continue;
+                }
+                let updates = edits
+                    .iter()
+                    .filter_map(|edit| match edit {
+                        client::RowEdit::Put(row) | client::RowEdit::PutSupport(row) => {
+                            Some(row.as_ref().clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                classes.extend(table(labels, &policy, &updates)?);
+                self.roots
+                    .check_local(peer.actor, labels, classes.keys().copied())?;
+                let pos = head;
+                reader = take_reader(&mut policy).or(reader);
+                if let Some(reset) = reset {
+                    resets.push((frame.deltas.len(), reset));
+                }
+                frame.deltas.push(client::ConfirmedDelta {
+                    window: request.map(|w| window(&w.window)).transpose()?,
+                    subscription: sub,
+                    request_id: request.map(|w| w.request_id),
+                    space_position: pos.space_position,
+                    user_position: Some(
+                        *pos.partition_positions.get(&policy.partition).unwrap_or(&0),
+                    ),
+                    policy: Some(policy.clone()),
+                    edits,
+                });
+                states.push((sub, verified, policy));
+            }
+            if frame.deltas.is_empty() && frame.settlements.is_empty() {
+                return Ok(FrameDelivery::default());
+            }
+            active = None;
+            frame.plans = self.assets.delivery(new_children, &[])?;
+            let releases = states
+                .iter()
+                .map(|(sub, plan, policy)| {
+                    (
+                        *sub,
+                        Release {
+                            plan,
+                            session: &peer.session,
+                            policy,
+                        },
+                    )
+                })
+                .collect();
+            let classes = classes.into_iter().collect::<Vec<_>>();
+            let delivery = with_release_reader(reader.clone(), || {
+                CheckedFrame::check_views(&frame, &classes, &peer.recipient, &releases, projections)
+            })
+            .map_err(|error| Failure::new("check_views", error))?;
+            let bytes = {
+                let expose =
+                    Self::delivery_labels(&self.roots, &self.assets, peer, reader.clone())?;
+                // A slow browser can still hold rows absent from the last checked
+                // image. Prepare its empty windows while the release is available.
+                for (index, action) in resets {
+                    let delta = &frame.deltas[index];
+                    let demand = &peer.demand[&delta.subscription];
+                    let release = &releases[&delta.subscription];
+                    let first = client::First {
+                        policy: release.policy.clone(),
+                        session: peer.session.clone(),
+                        subscription: demand.subscription.clone(),
+                        request_id: demand.request_id,
+                        sequence: 1,
+                        space_position: delta.space_position,
+                        user_position: delta.user_position,
+                        rows: vec![],
+                        plans: vec![],
+                    };
+                    let bindings = table(labels, release.policy, &[])?
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    let empty = demand.empty_views();
+                    let checked_first = checked(with_release_reader(reader.clone(), || {
+                        release.first_views(&first, &[], &bindings, false, empty)
+                    }))?;
+                    let reset = encode_first(&checked_first, &expose)?;
+                    match action {
+                        Reset::Retire => replacements.push(reset),
+                        Reset::Withdraw => {
+                            withdrawn.insert(delta.subscription, Box::new(reset));
+                        }
+                    }
+                }
+                commonfabric_core_abi::encode_frame_for(&delivery, &expose)
+                    .ok_or("Invalid frame encoding")?
+            };
+            let ServerMessage::Frame(reply) = ServerMessage::decode(&bytes)? else {
+                return Err("Expected frame".into());
+            };
+            peer.recipient = delivery.into_recipient();
+            for (sub, _, policy) in &states {
+                let demand = peer.demand.get_mut(sub).expect("active demand");
+                demand.withdrawn = withdrawn.remove(sub);
+                demand.viewer_role = policy.viewer_role;
+                demand.role_revision = self.publication.role_revision;
+            }
+            peer.presence_dirty |= presence_dirty;
+            for (sub, applied) in applied_updates {
+                peer.demand.get_mut(&sub).expect("active demand").applied = applied;
+            }
+            Ok(FrameDelivery {
+                dictionaries: reply.dictionaries,
+                deltas: reply.deltas,
+            })
+        })();
+        if let Err(error) = &result {
+            for (&sub, demand) in &peer.demand {
+                if active.map_or_else(
+                    || states.is_empty() || states.iter().any(|(id, _, _)| *id == sub),
+                    |id| id == sub,
+                ) {
+                    report(
+                        Some(demand.subscription.plan),
+                        Some(demand.subscription.view),
+                        "delivery",
+                        "refresh",
+                        &**error,
+                    );
+                }
+            }
+        }
+        if result.is_err()
+            && let Some((id, window)) = previous
+            && let Some(demand) = peer.demand.get_mut(&id)
+        {
+            demand.subscription.window = window;
+            demand.cache.park();
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_peer(
+        &mut self,
+        peer: Peer,
+        seq: &Sequencer,
+        labels: &mut LabelStore,
+        worlds: &mut Worlds,
+        refusals: &mut Vec<(SessionId, FirstMessage)>,
+        replacements: Vec<FirstMessage>,
+        result: HostResult<FrameDelivery>,
+    ) -> HostResult<FrameDelivery> {
+        if result.is_ok() {
+            let mut handles = self.publication.dependencies.lock().expect("handle table");
+            for (&sub, demand) in &peer.demand {
+                handles.replace(
+                    engine::Owner::Subscription(peer.actor.id, sub),
+                    demand.targets_read.clone(),
+                );
+            }
+        }
+        let actor = peer.actor;
+        let id = actor.id;
+        self.peers.insert(id, peer);
+        if result.is_ok() {
+            for replacement in replacements {
+                let sub = replacement.sub_id;
+                self.unsubscribe(
+                    CoreRead {
+                        sequencer: seq,
+                        labels,
+                        worlds,
+                    },
+                    actor,
+                    sub,
+                );
+                refusals.push((id, replacement));
+            }
+        }
+        result
+    }
+}
+
+impl Bindings for BrowserBindings {
+    fn resync_withdrawn(
+        &mut self,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+    ) -> Option<FirstMessage> {
+        let demand = self
+            .peers
+            .get_mut(&actor.id)
+            .filter(|peer| peer.actor == actor && self.roots.can_read(actor))?
+            .demand
+            .get_mut(&request.sub_id)?;
+        let mut first = demand.withdrawn.as_deref()?.clone();
+        first.request_id = request.request_id;
+        demand.request_id = request.request_id;
+        Some(first)
+    }
+
+    fn replace_assets(&mut self, assets: Arc<PlanAssets>) {
+        let mut handles = self.publication.dependencies.lock().expect("handle table");
+        for id in std::mem::take(&mut self.publication.instances).into_keys() {
+            handles.replace(engine::Owner::Instance(id), Default::default());
+        }
+        self.peers.retain(|&id, peer| {
+            peer.demand.retain(|&sub, demand| {
+                if assets.root(demand.subscription.plan).is_some() {
+                    return true;
+                }
+                handles.replace(engine::Owner::Subscription(id, sub), Default::default());
+                peer.recipient.unsubscribe(sub);
+                peer.presence_dirty = true;
+                false
+            });
+            !peer.demand.is_empty()
+        });
+        self.sites.retain(|lineage, _| {
+            self.assets.roots().any(|(hash, asset)| {
+                asset.installed.verified().header.lineage == *lineage
+                    && assets.root(*hash).is_some()
+            })
+        });
+        *self.admission.write().expect("admission assets") = assets.clone();
+        self.assets = assets;
+    }
+
+    fn current_event(&self, event: &AdmittedRequest, hash: PlanHash) -> bool {
+        self.assets.installed_plan(hash).is_some_and(|asset| {
+            let lineage = asset.installed.verified().header.lineage;
+            self.installations
+                .get(&event.target.instance)
+                .is_some_and(|s| s.lineage == lineage)
+        })
+    }
+
+    fn designate(
+        &mut self,
+        store: &mut Store,
+        labels: &LabelStore,
+        image: &mut MemoryImage,
+        actor: ActingSession,
+        event: &[u8],
+        instance: Option<&[u8]>,
+    ) -> HostResult<bool> {
+        let target = if let Some(bytes) = instance {
+            if bytes.is_empty() {
+                return Ok(false);
+            }
+            let Ok(row) = self.resolve_root(store, bytes) else {
+                return Ok(false);
+            };
+            Some(row.id)
+        } else {
+            None
+        };
+        if !commonfabric_core_exec::roles::designate_root(store, actor.principal, event, target)? {
+            return Ok(false);
+        }
+        if self.root_required() {
+            self.prepare_exports(store, image)?;
+            self.publish_roots(store, labels, image.sequenced(), None)?;
+        }
+        Ok(true)
+    }
+
+    fn source_changed(&mut self, read: CoreRead, id: SessionId) -> HostResult<BatchDelivery> {
+        let mut delivery = BatchDelivery::default();
+        if let Some(peer) = self.peers.get_mut(&id) {
+            for demand in peer.demand.values_mut() {
+                demand.links = Default::default();
+            }
+        }
+        if !self.peers.get(&id).is_some_and(|peer| {
+            peer.demand.values().any(|d| {
+                self.assets.root(d.subscription.plan).is_some_and(|asset| {
+                    let plan = asset.installed.verified();
+                    d.projected_only
+                        || plan.reads_membership()
+                        || d.subscription
+                            .instance
+                            .as_slice()
+                            .try_into()
+                            .is_ok_and(|instance| self.has_instances(instance))
+                        || !plan.interface.module_policies.is_empty()
+                        || plan.inputs.values().any(|input| input.wish.is_some())
+                }) || !d.targets_read.is_empty()
+                    || !d.children.is_empty()
+                    || !d.applied.is_empty()
+            })
+        }) {
+            return Ok(delivery);
+        }
+        let delivery_time = policy_time(read.sequencer)?;
+        match self.refresh(
+            id,
+            read.sequencer,
+            read.labels,
+            delivery_time,
+            None,
+            vec![],
+            &[],
+            read.worlds,
+            &mut delivery.refusals,
+        ) {
+            Ok(frame) => {
+                if !frame.deltas.is_empty() {
+                    delivery.frames.insert(id, frame);
+                }
+            }
+            Err(_) => delivery.disconnect.push(id),
+        }
+        Ok(delivery)
+    }
+    fn may_receive_plan(&self, actor: ActingSession, hash: PlanHash) -> bool {
+        if !self.roots.can_read(actor) {
+            return false;
+        }
+        let Some(peer) = self.peers.get(&actor.id).filter(|peer| peer.actor == actor) else {
+            return false;
+        };
+        let roots = peer.demand.values().flat_map(|d| {
+            std::iter::once(d.subscription.plan)
+                .chain(d.children.iter().chain(d.applied.values()).copied())
+        });
+        self.assets
+            .delivery_hashes(roots)
+            .is_ok_and(|plans| plans.contains(&hash))
+    }
+
+    fn preinstall(&mut self, store: &Store) -> HostResult<()> {
+        self.preflight(store)
+    }
+
+    fn load(&mut self, store: &Store) -> HostResult<Option<MemoryImage>> {
+        self.publication.roles =
+            commonfabric_core_exec::space_instance::PublishedRoles::load(store.members())
+                .ok_or("Unavailable role snapshot")?;
+        self.publication.position = LabelStore::open(store)?.position();
+        let mut image = match self.directory_image.take() {
+            Some(image)
+                if image.sequenced().positions() == &store.read(|s| s.image_positions())? =>
+            {
+                image
+            }
+            _ => {
+                self.publication.dependencies = Default::default();
+                self.publication.instances.clear();
+                world::load(store)?
+            }
+        };
+        if self.root_required() {
+            self.prepare_exports(store, &mut image)?;
+            self.publish_roots(store, &LabelStore::open(store)?, image.sequenced(), None)?;
+        }
+        Ok(Some(image))
+    }
+
+    fn prepare_view(
+        &mut self,
+        image: &mut MemoryImage,
+        store: &mut Store,
+        labels: &LabelStore,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+    ) -> HostResult<()> {
+        if !self.roots.can_read(actor) {
+            return Err("Space read refused".into());
+        }
+        let row = self.resolve_root(store, &request.instance)?;
+        let hash = row.plan;
+        let verified = self
+            .assets
+            .root(hash)
+            .ok_or("Unknown instance")?
+            .installed
+            .verified();
+        let plan = verified.executable();
+        let policy = self.policy(
+            *row.id.as_bytes(),
+            plan,
+            labels,
+            actor,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?,
+        )?;
+        let demand = Demand::new(
+            &self.assets,
+            plan,
+            subscription(request, row)?,
+            &policy,
+            self.installations[&policy.instance]
+                .selection
+                .directory
+                .is_some(),
+        )?;
+        self.promote_instances(image, store, policy.instance)?;
+        let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
+        text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
+        if !plan.interface.text_contracts.is_empty()
+            || demand.project_children && !demand.member_interfaces.is_empty()
+        {
+            for (_, asset) in self.assets.installed_plans() {
+                let provider = asset.installed.verified();
+                if provider.interface.provides.keys().any(|id| {
+                    demand.project_children && demand.member_interfaces.contains(id)
+                        || !provider.interface.text_exports.is_empty()
+                            && plan.interface.text_contracts.contains_key(id)
+                }) {
+                    let inputs = self
+                        .installations
+                        .values()
+                        .filter(|s| s.lineage == provider.header.lineage)
+                        .flat_map(|s| s.inputs.values());
+                    world::promote(
+                        &self.publication.dependencies,
+                        image,
+                        store,
+                        &provider,
+                        inputs.map(|f| f.relation).collect(),
+                    )?;
+                }
+            }
+        }
+        world::promote(
+            &self.publication.dependencies,
+            image,
+            store,
+            plan,
+            policy.inputs.values().map(|f| f.relation).collect(),
+        )
+    }
+
+    fn commit_columns(&mut self, report: &BatchReport) {
+        self.columns
+            .release(&self.sessions, &self.directory_links, report);
+        self.sessions.removed(self.roots.space, report);
+    }
+
+    fn prepare_events(
+        &mut self,
+        image: &mut MemoryImage,
+        store: &Store,
+        events: &[AdmittedRequest],
+    ) -> HostResult<()> {
+        self.columns.clear();
+        self.routes.clear();
+        let mut pending = Vec::new();
+        let mut visited = BTreeSet::new();
+        for event in events {
+            let hash = PlanHash(event.queued().plan_hash);
+            if !self.current_event(event, hash) {
+                continue;
+            }
+            let verified = self
+                .assets
+                .installed_plan(hash)
+                .ok_or("Unknown instance")?
+                .installed
+                .verified();
+            let plan = verified.executable();
+            let handler = if let Some(rule) = event.rule {
+                let rule = &plan.rules[&rule];
+                world::promote(
+                    &self.publication.dependencies,
+                    image,
+                    store,
+                    plan,
+                    demand::collections(plan, plan.queries[&rule.query].inputs.iter().cloned()),
+                )?;
+                rule.handler
+            } else if is_refresh(&event.message) || event.message.handler == EDIT {
+                continue;
+            } else {
+                let handler = HandlerId(event.target.handler);
+                if verified.session_handler(handler).is_none() {
+                    continue;
+                }
+                handler
+            };
+            pending.push((event.target.instance, hash, handler));
+        }
+        while let Some((instance, hash, handler)) = pending.pop() {
+            let verified = self.assets.entries[&hash].installed.verified();
+            let plan = verified.executable();
+            if !visited.insert((instance, hash, handler)) {
+                continue;
+            }
+            let Some(state) = self
+                .installations
+                .get(&instance)
+                .filter(|s| s.lineage == plan.header.lineage)
+            else {
+                continue;
+            };
+            self.promote_instances(image, store, instance)?;
+            let mut required = state
+                .inputs
+                .values()
+                .map(|binding| binding.relation)
+                .collect::<BTreeSet<_>>();
+            let effects = &plan.handlers[&handler].effects;
+            required.extend(&effects.reads.relations);
+            required.extend(
+                effects
+                    .reads
+                    .fields
+                    .iter()
+                    .chain(&effects.writes)
+                    .map(|f| f.relation),
+            );
+            required.extend(&effects.creates);
+            required.extend(&effects.removes);
+            for q in &effects.reads.queries {
+                required.extend(demand::collections(
+                    plan,
+                    plan.queries[q].inputs.iter().cloned(),
+                ));
+            }
+            for target in &effects.sends {
+                dispatch::prepare(
+                    store,
+                    state,
+                    &self.assets,
+                    &verified,
+                    target,
+                    &mut self.routes,
+                    &mut pending,
+                )?;
+            }
+            world::promote(&self.publication.dependencies, image, store, plan, required)?;
+        }
+        Ok(())
+    }
+
+    fn rejection(
+        &self,
+        image: &mut MemoryImage,
+        read: CoreRead,
+        request: &AdmittedRequest,
+    ) -> HostResult<Option<Reason>> {
+        let message = &request.message;
+        // Provisional references can only be resolved against the accepted prefix.
+        if request.rule.is_some()
+            || message.handler == EDIT
+            || is_refresh(message)
+            || !message.dependencies.is_empty()
+        {
+            return Ok(None);
+        }
+        let hash = PlanHash(request.queued().plan_hash);
+        if !self.current_event(request, hash) {
+            return Ok(None);
+        }
+        let verified = self.assets.entries[&hash].installed.verified();
+        let plan = verified.executable();
+        let Some(handler) = verified.session_handler(HandlerId(request.target.handler)) else {
+            return Ok(Some(Reason::new(ReasonClass::NotFound)));
+        };
+        let invalid = Some(Reason::new(ReasonClass::Invalid));
+        let event = if let Some(event) = commonfabric_core_abi::event_arguments(
+            &message.arguments,
+            &read.labels.dictionary().public(),
+        )
+        .filter(crate::resolve::valid_principals)
+        {
+            event
+        } else {
+            let mut labels = commonfabric_core_kernel::LabelDictionary::new();
+            let actor = request.session.principal;
+            let supplied = labels.intern(client::supplied_label(subject(actor)))?;
+            let Some(mut event) =
+                commonfabric_core_abi::Core::pending_arguments(&message.arguments, &supplied)
+                    .filter(crate::resolve::valid_principals)
+            else {
+                return Ok(invalid);
+            };
+            // Pending arguments also permit external instance addresses. Only
+            // directory resolution can turn those into authenticated handles.
+            fn external(d: &commonfabric_core_exec::Datum) -> bool {
+                matches!(
+                    &*d.value,
+                    Value::Reference(commonfabric_core_exec::Reference::ExternalInstance(_))
+                ) || d.children().any(external)
+            }
+            if external(&event)
+                || crate::directory::files::admit(
+                    &mut event,
+                    actor,
+                    Some(read.store()),
+                    &mut labels,
+                )
+                .is_none()
+            {
+                return Ok(invalid);
+            }
+            read.worlds
+                .uploads
+                .insert(request.ingress(), (event.clone(), labels));
+            event
+        };
+        let Some(relations) = client::event_relations(plan, handler.argument_row_type, &event)
+        else {
+            return Ok(invalid);
+        };
+        if relations.is_empty() && message.owning_row.is_none() {
+            return Ok(None);
+        }
+        world::promote(
+            &self.publication.dependencies,
+            image,
+            read.sequencer.store(),
+            plan,
+            relations.into_iter().collect(),
+        )?;
+        let actor = request.session;
+        let policy = self.policy(
+            request.target.instance,
+            plan,
+            read.labels,
+            actor,
+            request.admitted_at_ms(),
+        )?;
+        let projection = &mut *read.worlds.project(
+            &verified,
+            self.viewer(
+                actor,
+                policy.instance,
+                columns::Source::Store(read.sequencer.store()),
+            ),
+            &policy,
+            read.labels,
+            image.sequenced(),
+            None,
+        )?;
+        let labels = &mut projection.dictionary;
+        let (session, _) = checked(policy.session(&browser(&self.connections, actor), 0, labels))?;
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let evaluator = Evaluator::new(
+            &verified,
+            &projection.world,
+            &session,
+            self.identity.as_ref().ok_or("Missing mint")?,
+            &bindings,
+            &authority,
+        );
+        if !evaluator.may_name(&event, labels)
+            || message
+                .owning_row
+                .as_ref()
+                .is_some_and(|id| !evaluator.may_name_owner(id, labels))
+        {
+            return Ok(Some(Reason::new(ReasonClass::NotFound)));
+        }
+        Ok(None)
+    }
+
+    fn stage_release(&mut self, root: &image::Root) {
+        self.root = Some(root.clone());
+    }
+
+    fn publish(&mut self, root: &image::Root) {
+        self.root = Some(root.clone());
+        self.publication.publish(&self.roots, root);
+    }
+
+    fn open(&mut self, store: &mut Store) -> HostResult<()> {
+        self.initialize(store)?;
+        self.install_indexes(store)
+    }
+    fn install_indexes(&mut self, store: &mut Store) -> HostResult<()> {
+        text::install(store, &self.assets, &mut self.sites, None)
+    }
+    fn text_sites(&self) -> text::Sites {
+        self.sites.clone()
+    }
+    fn event_preparer(&self) -> EventPreparer {
+        let admission = self.admission.clone();
+        let targets = self
+            .installations
+            .iter()
+            .map(|(&instance, state)| (instance, state.lineage))
+            .collect::<BTreeMap<_, _>>();
+        let supplied = self.supplied.clone();
+        let roles = self.roots.roles.clone();
+        Box::new(move |actor, message| {
+            let required = if is_refresh(message) {
+                Role::Reader
+            } else {
+                Role::Writer
+            };
+            if role(actor.principal, &roles).is_none_or(|r| r < required) {
+                return Err(ReasonClass::NotFound);
+            }
+            let &lineage = targets
+                .get(message.instance.as_slice())
+                .ok_or(ReasonClass::NotFound)?;
+            let assets = admission.read().map_err(|_| ReasonClass::Unavailable)?;
+            let (&hash, asset) = assets
+                .installed_plans()
+                .find(|(_, asset)| asset.installed.verified().header.lineage == lineage)
+                .ok_or(ReasonClass::NotFound)?;
+            let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
+            let verified = asset.installed.verified();
+            let supplier = supplied
+                .read()
+                .map_err(|_| ReasonClass::Unavailable)?
+                .get(&actor.principal)
+                .copied();
+            if assets.root(hash).is_none() && (supplier.is_none() || is_refresh(message)) {
+                return Err(ReasonClass::NotFound);
+            }
+            if is_refresh(message) {
+                if message.evidence.is_some()
+                    || message.owning_row.is_some()
+                    || !message.dependencies.is_empty()
+                    || message.session_values.len() > 65536
+                    || message.session_values.is_empty()
+                {
+                    return Err(ReasonClass::Invalid);
+                }
+                return Ok(EventInput {
+                    plan_hash,
+                    arguments: vec![],
+                    fuel: NonZeroU64::MIN,
+                });
+            }
+            if message.handler == EDIT {
+                if message.evidence.is_some()
+                    || message.owning_row.is_some()
+                    || !message.dependencies.is_empty()
+                    || !message.session_values.is_empty()
+                    || Submission::decode(&message.arguments).is_none()
+                {
+                    return Err(ReasonClass::Invalid);
+                }
+            } else if plan_hash == hash.0 {
+                verified
+                    .session_handler(HandlerId(message.handler))
+                    .ok_or(ReasonClass::NotFound)?;
+                if verified
+                    .interface
+                    .owner_handlers
+                    .contains(&HandlerId(message.handler))
+                    && role(actor.principal, &roles) != Some(Role::Owner)
+                {
+                    return Err(ReasonClass::Policy);
+                }
+            }
+            // Editor operations carry a separate submission, without an
+            // event argument row. Ordinary inputs share the supplier class.
+            let label = if message.handler == EDIT {
+                0
+            } else {
+                supplier.ok_or(ReasonClass::NotFound)?
+            };
+            let mut arguments = vec![LoggedArgument {
+                value: message.arguments.clone(),
+                label,
+            }];
+            if !message.session_values.is_empty() {
+                arguments.push(LoggedArgument {
+                    value: message.session_values.clone(),
+                    label,
+                });
+            }
+            Ok(EventInput {
+                plan_hash,
+                arguments,
+                fuel: NonZeroU64::new(1_000_000).unwrap(),
+            })
+        })
+    }
+    fn subscribe_with_image(
+        &mut self,
+        image: &mut MemoryImage,
+        read: CoreRead,
+        actor: ActingSession,
+        request: SubscribeMessage,
+    ) -> HostResult<ViewReply<FirstMessage>> {
+        Ok(match self.first(image, read, actor, &request) {
+            Ok(reply) => ViewReply::Delivery(reply),
+            Err(error) => {
+                if self
+                    .peers
+                    .get(&actor.id)
+                    .is_some_and(|peer| peer.demand.is_empty())
+                {
+                    self.peers.remove(&actor.id);
+                }
+                diagnostics::subscription(&request, "subscribe", &*error);
+                ViewReply::Refusal(Refusal::Refused)
+            }
+        })
+    }
+    fn window(
+        &mut self,
+        read: CoreRead,
+        actor: ActingSession,
+        request: WindowMessage,
+    ) -> HostResult<ViewReply<FrameDelivery>> {
+        let Ok(value) = window(&request.window) else {
+            return Ok(ViewReply::Refusal(Refusal::Refused));
+        };
+        let Ok(delivery_time) = policy_time(read.sequencer) else {
+            return Ok(ViewReply::Refusal(Refusal::Refused));
+        };
+        let Ok(delivery) = self.refresh(
+            actor.id,
+            read.sequencer,
+            read.labels,
+            delivery_time,
+            Some(&request),
+            vec![],
+            &[],
+            read.worlds,
+            &mut Vec::new(),
+        ) else {
+            return Ok(ViewReply::Refusal(Refusal::Refused));
+        };
+        let demand = self
+            .peers
+            .get_mut(&actor.id)
+            .unwrap()
+            .demand
+            .get_mut(&request.sub_id)
+            .unwrap();
+        demand.subscription.window = value;
+        demand.request_id = request.request_id;
+        Ok(ViewReply::Delivery(delivery))
+    }
+    fn unsubscribe(&mut self, read: CoreRead, actor: ActingSession, sub: u32) {
+        read.worlds.active.remove(&(actor.id, sub));
+        self.publication
+            .dependencies
+            .lock()
+            .expect("handle table")
+            .replace(
+                engine::Owner::Subscription(actor.id, sub),
+                Default::default(),
+            );
+        if let Some(peer) = self.peers.get_mut(&actor.id) {
+            peer.presence_dirty |= peer.demand.remove(&sub).is_some();
+            peer.recipient.unsubscribe(sub);
+            if peer.demand.is_empty() {
+                self.peers.remove(&actor.id);
+            }
+        }
+    }
+    fn invoke(
+        &mut self,
+        verified: commonfabric_core_exec::VerifiedPlan<'_>,
+        request: &AdmittedRequest,
+        overlay: &mut OverlayView,
+        labels: &mut LabelStore,
+        worlds: &mut Worlds,
+    ) -> binding::Result<EventOverlay> {
+        let hash = verified.hash();
+        let scoped = !verified.interface.field_scopes.is_empty();
+        let result = self
+            .evaluate(verified, request, overlay, labels, worlds)
+            .map_err(|error| {
+                self.report_event(hash, request, &*error);
+                error
+                    .downcast::<binding::Error>()
+                    .map(|e| *e)
+                    .unwrap_or(binding::Error::Format("Event preparation failed"))
+            })?;
+        if scoped {
+            // Session-only edits do not advance a row version. Rehydrate
+            // from the accepted prefix before the next event in this batch.
+            worlds.invalidate_instance(request.target.instance);
+        }
+        worlds.observe(&result);
+        Ok(result)
+    }
+
+    fn release(
+        &mut self,
+        resources: SpaceResources,
+        events: &[AdmittedRequest],
+        report: BatchReport,
+    ) -> HostResult<BatchDelivery> {
+        self.release_batch(resources, events, report, false)
+    }
+}
+
+struct PeerProjection {
+    peer: Peer,
+    settlements: Vec<client::Settlement>,
+    replacements: Vec<FirstMessage>,
+    result: Option<HostResult<FrameDelivery>>,
+}
+
+/// All active spaces share the same bounded set of auxiliary workers.
+fn projection_pool() -> Option<&'static rayon_core::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon_core::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism().ok()?.get().min(8);
+        rayon_core::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .thread_name(|_| "row-projection".into())
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+impl BrowserBindings {
+    fn release_batch(
+        &mut self,
+        resources: SpaceResources,
+        events: &[AdmittedRequest],
+        report: BatchReport,
+        exports_changed: bool,
+    ) -> HostResult<BatchDelivery> {
+        let mut delivery = BatchDelivery::default();
+        self.refresh_references(
+            resources.sequencer.store(),
+            resources.labels,
+            resources.worlds,
+            &report,
+        )?;
+        let root = self.root.as_ref().ok_or("Missing image")?;
+        self.publication.changed(root, &report.changed);
+        self.publication
+            .reconcile_instances(resources.sequencer.store())?;
+        self.publication.position = resources.labels.position();
+        for &(key, _) in &report.changed {
+            self.revisions.insert(key, report.durable.batch);
+        }
+        if self.root_required() {
+            let root = root.clone();
+            self.publish_roots(
+                resources.sequencer.store(),
+                resources.labels,
+                &root,
+                Some(&report.changed),
+            )?;
+        }
+        self.publication
+            .publish(&self.roots, self.root.as_ref().ok_or("Missing image")?);
+        let changed_session = self.session_change.take().map(|(id, instance)| {
+            // Editor controls are overlaid and restored for every projection.
+            // Stored occurrence columns are part of the decoded rows.
+            if let Some(instance) = instance {
+                resources.worlds.invalidate_instance(instance);
+            }
+            id
+        });
+        let mut session_edits = std::mem::take(&mut self.session_edits);
+        let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
+        let mut submitted = events.iter();
+        for (ingress, decision) in report.outcomes {
+            let request = submitted
+                .find(|event| event.ingress() == ingress)
+                .ok_or("Mismatched ingress")?;
+            let outcome = Self::redeliver(decision)?;
+            let version = PlanHash(request.queued().plan_hash);
+            let Outcome::Receipt(stored) = &outcome else {
+                return Err("Missing durable receipt".into());
+            };
+            if !matches!(stored.disposition, Disposition::PlanChanged)
+                && let Some(peer) = self.peers.get_mut(&request.session.id)
+                && let Some((&sub, _)) = peer.demand.iter().find(|(_, d)| {
+                    d.subscription.instance == request.target.instance
+                        || d.children.contains(&version)
+                })
+            {
+                let id = request.message.client_event_id.clone();
+                checked(peer.recipient.pending(sub, id.clone()))?;
+                let mut confirmed = Vec::new();
+                let status = if let Disposition::Committed { minted, .. } = &stored.disposition {
+                    confirmed = minted
+                        .iter()
+                        .map(|row| client::Allocation {
+                            site: SiteId(row.site),
+                            ordinal: row.ordinal,
+                            confirmed: row.id,
+                        })
+                        .collect();
+                    if let Some(edits) = session_edits.remove(&ingress) {
+                        for demand in peer
+                            .demand
+                            .values_mut()
+                            .filter(|d| d.subscription.instance == request.target.instance)
+                        {
+                            demand.commit_controls(report.durable.batch, &edits);
+                        }
+                    }
+                    let plan = self.assets.entries[&version].installed.verified();
+                    let root = self.root.as_ref().ok_or("Missing image")?;
+                    for item in &confirmed {
+                        if peer.demand[&sub].subscription.plan != plan.hash()
+                            || !peer.demand[&sub].relations.iter().any(|&r| {
+                                root.relation(key(plan.executable(), r))
+                                    .is_some_and(|source| source.slot(&item.confirmed).is_some())
+                            })
+                        {
+                            checked(peer.recipient.retired(&id, item.confirmed))?;
+                        }
+                    }
+                    client::Outcome::Committed
+                } else {
+                    client::Outcome::Refused
+                };
+                replies
+                    .entry(request.session.id)
+                    .or_default()
+                    .push(client::Settlement {
+                        id,
+                        outcome: status,
+                        allocations: confirmed,
+                    });
+            }
+            delivery.outcomes.push(outcome);
+        }
+        let delivery_time = policy_time(resources.sequencer)?;
+        let mut jobs = Vec::new();
+        for id in self.peers.keys().copied() {
+            // A local wish can lose its supplier without a row write.
+            if !exports_changed
+                && report.changed.is_empty()
+                && changed_session != Some(id)
+                && !replies.contains_key(&id)
+                && events.iter().all(|event| is_refresh(&event.message))
+            {
+                continue;
+            }
+            jobs.push((id, replies.remove(&id).unwrap_or_default()));
+        }
+        // Local views need no server projection. Keep the first projection
+        // on the space thread to reuse the engine's thread-local worlds.
+        let parallel = jobs.len() > 1
+            && jobs
+                .iter()
+                .any(|(id, _)| self.peers[id].demand.values().any(|d| !d.remote.is_empty()));
+        let pool = parallel.then(projection_pool).flatten();
+        let width = pool.map_or(1, |p| p.current_num_threads() + 1);
+        for group in jobs.chunks_mut(width) {
+            let store = resources.sequencer.store();
+            let mut readers = (1..group.len())
+                .map_while(|_| store.projection_reader().ok())
+                .collect::<Vec<_>>();
+            let mut work = group
+                .iter_mut()
+                .map(|(id, settlements)| PeerProjection {
+                    peer: self.peers.remove(id).expect("subscribed peer"),
+                    settlements: std::mem::take(settlements),
+                    replacements: Vec::new(),
+                    result: None,
+                })
+                .collect::<Vec<_>>();
+            let head = resources.sequencer.durable();
+            let labels = &*resources.labels;
+            let project = |job: &mut PeerProjection, store: &Store, worlds: &mut Worlds| {
+                job.result = Some(self.project_peer(
+                    &mut job.peer,
+                    store,
+                    head,
+                    labels,
+                    delivery_time,
+                    None,
+                    std::mem::take(&mut job.settlements),
+                    &report.changed,
+                    worlds,
+                    &mut job.replacements,
+                ));
+            };
+            // A space without separate readers stays on the owner thread.
+            let (local, remote) = work.split_at_mut(group.len() - readers.len());
+            let mut here = || {
+                for job in local.iter_mut() {
+                    project(job, store, resources.worlds);
+                }
+            };
+            if let Some(pool) = pool
+                && !remote.is_empty()
+            {
+                pool.in_place_scope(|scope| {
+                    for (job, reader) in remote.iter_mut().zip(&mut readers) {
+                        let project = &project;
+                        let source = client::member::worker_source();
+                        scope.spawn(move |_| {
+                            let mut run = || project(job, reader.store(), &mut Worlds::default());
+                            if let Some(source) = source {
+                                client::member::with_source(source, run);
+                            } else {
+                                run();
+                            }
+                        });
+                    }
+                    here();
+                });
+            } else {
+                here();
+            }
+            for reader in readers {
+                store.finish_projection(reader);
+            }
+            // Only the sequencer publishes dependency changes and withdrawals,
+            // in subscription order regardless of which worker finished first.
+            for job in work {
+                let id = job.peer.actor.id;
+                match self.finish_peer(
+                    job.peer,
+                    resources.sequencer,
+                    resources.labels,
+                    resources.worlds,
+                    &mut delivery.refusals,
+                    job.replacements,
+                    job.result.expect("joined projection"),
+                ) {
+                    Ok(frame) => {
+                        if !frame.deltas.is_empty() {
+                            delivery.frames.insert(id, frame);
+                        }
+                    }
+                    Err(_) => delivery.disconnect.push(id),
+                }
+            }
+        }
+        Ok(delivery)
+    }
+}
+
+/// A binding supplies the host environment for a verified plan. The space
+/// owns admission, executable selection, ordered overlays and durable commit.
+pub trait Bindings {
+    fn resync_withdrawn(
+        &mut self,
+        _actor: ActingSession,
+        _request: &SubscribeMessage,
+    ) -> Option<FirstMessage> {
+        None
+    }
+
+    fn replace_assets(&mut self, _assets: Arc<PlanAssets>) {}
+    fn install_indexes(&mut self, _store: &mut Store) -> HostResult<()> {
+        Ok(())
+    }
+    fn current_event(&self, _event: &AdmittedRequest, _hash: PlanHash) -> bool {
+        true
+    }
+
+    fn designate(
+        &mut self,
+        _store: &mut Store,
+        _labels: &LabelStore,
+        _image: &mut MemoryImage,
+        _actor: ActingSession,
+        _event: &[u8],
+        _instance: Option<&[u8]>,
+    ) -> HostResult<bool> {
+        Ok(false)
+    }
+
+    fn source_changed(&mut self, _read: CoreRead, _id: SessionId) -> HostResult<BatchDelivery> {
+        Ok(Default::default())
+    }
+    /// Checks the session's live subscriptions, including cached dependencies.
+    fn may_receive_plan(&self, _actor: ActingSession, _hash: PlanHash) -> bool {
+        false
+    }
+
+    fn text_sites(&self) -> text::Sites {
+        Default::default()
+    }
+    fn preinstall(&mut self, _store: &Store) -> HostResult<()> {
+        Ok(())
+    }
+    fn load(&mut self, _store: &Store) -> HostResult<Option<MemoryImage>> {
+        Ok(None)
+    }
+    fn prepare_view(
+        &mut self,
+        _image: &mut MemoryImage,
+        _store: &mut Store,
+        _labels: &LabelStore,
+        _actor: ActingSession,
+        _request: &SubscribeMessage,
+    ) -> HostResult<()> {
+        Ok(())
+    }
+    fn commit_columns(&mut self, _report: &BatchReport) {}
+    fn prepare_events(
+        &mut self,
+        _image: &mut MemoryImage,
+        _store: &Store,
+        _events: &[AdmittedRequest],
+    ) -> HostResult<()> {
+        Ok(())
+    }
+    /// Rejects unnameable targets and malformed arguments before recording a retry key.
+    fn rejection(
+        &self,
+        _image: &mut MemoryImage,
+        _read: CoreRead,
+        _event: &AdmittedRequest,
+    ) -> HostResult<Option<Reason>> {
+        Ok(None)
+    }
+    fn publish(&mut self, _root: &image::Root) {}
+    fn stage_release(&mut self, root: &image::Root) {
+        self.publish(root);
+    }
+
+    fn open(&mut self, store: &mut Store) -> HostResult<()>;
+    fn event_preparer(&self) -> EventPreparer;
+    fn subscribe(
+        &mut self,
+        _read: CoreRead,
+        _actor: ActingSession,
+        _request: SubscribeMessage,
+    ) -> HostResult<ViewReply<FirstMessage>> {
+        Err("Subscription requires an image".into())
+    }
+
+    /// Allows demand-driven promotion during a subscription's durable read.
+    fn subscribe_with_image(
+        &mut self,
+        _image: &mut MemoryImage,
+        read: CoreRead,
+        actor: ActingSession,
+        request: SubscribeMessage,
+    ) -> HostResult<ViewReply<FirstMessage>> {
+        self.subscribe(read, actor, request)
+    }
+    fn window(
+        &mut self,
+        read: CoreRead,
+        actor: ActingSession,
+        request: WindowMessage,
+    ) -> HostResult<ViewReply<FrameDelivery>>;
+    fn unsubscribe(&mut self, read: CoreRead, actor: ActingSession, sub: u32);
+    fn invoke(
+        &mut self,
+        plan: commonfabric_core_exec::VerifiedPlan<'_>,
+        event: &AdmittedRequest,
+        overlay: &mut OverlayView,
+        labels: &mut LabelStore,
+        worlds: &mut Worlds,
+    ) -> binding::Result<EventOverlay>;
+    fn release(
+        &mut self,
+        resources: SpaceResources,
+        events: &[AdmittedRequest],
+        report: BatchReport,
+    ) -> HostResult<BatchDelivery>;
+    fn redeliver(outcome: EventOutcome) -> HostResult<Outcome> {
+        let disposition = match outcome {
+            EventOutcome::Invocation { receipt, .. } => return Ok(Outcome::Receipt(receipt)),
+            EventOutcome::Accepted(_) => return Err("Missing invocation receipt".into()),
+            EventOutcome::Refused(reason) => reason.disposition(),
+        };
+        Ok(Outcome::Receipt(Box::new(call::Outcome {
+            observation: None,
+            event: None,
+            request: None,
+            generation: 0,
+            disposition,
+        })))
+    }
+}
+
+#[cfg(test)]
+pub(crate) type BeforeInvoke = Arc<dyn Fn(usize, &AdmittedRequest) + Send + Sync>;
+
+/// A single writer with verified assets and recipient-specific delivery.
+pub struct ExecSpaceCore<B = BrowserBindings> {
+    assets: Arc<PlanAssets>,
+    bindings: B,
+    source_changed: bool,
+    receipts: ReceiptOwner,
+    image: Option<MemoryImage>,
+    members: Option<crate::plans::ReaderPlans>,
+    observer: Option<Box<dyn Fn(usize, binding::Work) + Send>>,
+    #[cfg(test)]
+    pub(crate) before_invoke: Option<BeforeInvoke>,
+    #[cfg(test)]
+    pub(crate) guard_for_test: Option<fn(&mut EventOverlay)>,
+}
+
+impl ExecSpaceCore {
+    pub(crate) fn projection_thread(&mut self) -> &mut Option<Arc<crate::directory::EngineWorlds>> {
+        &mut self.bindings.worker
+    }
+
+    pub(crate) fn subscription_requests(&self, id: SessionId) -> Vec<(u32, u32)> {
+        self.bindings
+            .peers
+            .get(&id)
+            .into_iter()
+            .flat_map(|peer| peer.demand.iter())
+            .map(|(&sub, demand)| (sub, demand.request_id))
+            .collect()
+    }
+
+    pub(crate) fn session_inputs(&self, id: SessionId, sub: u32) -> BTreeSet<[u8; 32]> {
+        self.bindings
+            .peers
+            .get(&id)
+            .and_then(|peer| peer.demand.get(&sub))
+            .filter(|d| d.withdrawn.is_none())
+            .map(|d| d.session_inputs.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
+        self.bindings.peers.get(&id).is_some_and(|peer| {
+            peer.demand.values().any(|d| {
+                d.subscription.instance == instance && d.subscription.plan == hash
+                    || d.applied.get(&Id::from_bytes(instance)) == Some(&hash)
+                    || d.children.contains(&hash)
+                        && self.assets.installed_plan(hash).is_some_and(|asset| {
+                            self.bindings
+                                .configured_state(asset.installed.verified().header.lineage)
+                                .is_some_and(|state| state.owner == instance)
+                        })
+            })
+        })
+    }
+
+    /// A review binds the root template and its session controls to the
+    /// subscription that actually delivered it on this connection.
+    pub(crate) fn mounted_controls(
+        &self,
+        id: SessionId,
+        instance: [u8; 32],
+        hash: PlanHash,
+    ) -> Option<crate::directory::application::Controls> {
+        let plan = self.assets.installed_plan(hash)?.installed.verified();
+        let view = crate::http::root_view(plan.executable())?;
+        let peer = self.bindings.peers.get(&id)?;
+        if let Some(demand) = peer.demand.values().find(|d| {
+            d.subscription.instance == instance
+                && d.subscription.plan == hash
+                && d.subscription.view == view
+                && d.withdrawn.is_none()
+        }) {
+            return Some(demand.control_values());
+        }
+        // A member window can bind its own template. Its parent controls
+        // belong to a different field namespace.
+        let member = Id::from_bytes(instance);
+        peer.demand
+            .iter()
+            .any(|(&sub, d)| {
+                d.withdrawn.is_none()
+                    && d.applied.get(&member) == Some(&hash)
+                    && peer.recipient.policy(sub).is_some_and(|policy| {
+                        policy.mounts.iter().flatten().any(|mount| {
+                            mount.instance == member && mount.plan == hash && mount.view == view
+                        })
+                    })
+            })
+            .then(Default::default)
+    }
+
+    /// Applies session edits from an authenticated writer before releasing
+    /// the batch to any of this session's mounts.
+    pub(crate) fn commit_controls(
+        &mut self,
+        id: SessionId,
+        instance: [u8; 32],
+        hash: PlanHash,
+        batch: u64,
+        edits: Option<&crate::directory::application::Controls>,
+        columns_changed: bool,
+    ) {
+        self.bindings.session_change = Some((id, columns_changed.then_some(instance)));
+        if let Some(peer) = self.bindings.peers.get_mut(&id) {
+            for demand in peer.demand.values_mut() {
+                if let Some(edits) = edits
+                    && demand.subscription.instance == instance
+                    && demand.subscription.plan == hash
+                {
+                    demand.commit_controls(batch, edits);
+                } else {
+                    // An occurrence can be displayed through nested providers.
+                    demand.cache.park();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn delivered_file(
+        &self,
+        session: SessionId,
+        at: &crate::directory::files::Location,
+    ) -> Option<crate::directory::files::Delivery> {
+        let peer = self.bindings.peers.get(&session)?;
+        peer.demand.iter().find_map(|(&sub, demand)| {
+            let s = &demand.subscription;
+            if s.instance != at.instance {
+                return None;
+            }
+            let file = crate::directory::application::delivered_file(
+                &peer.recipient,
+                sub,
+                at,
+                s.view,
+                false,
+            )?;
+            Some(crate::directory::files::Delivery {
+                hash: s.plan,
+                controls: demand.control_values(),
+                request: SubscribeMessage {
+                    sub_id: sub,
+                    request_id: demand.request_id,
+                    space: s.space.clone(),
+                    instance: s.instance.clone(),
+                    view: s.view.0,
+                    parameters: demand.parameters.clone(),
+                    window: crate::protocol::ViewWindow {
+                        cursor: s
+                            .window
+                            .after
+                            .map(|id| id.as_bytes().to_vec())
+                            .unwrap_or_default(),
+                        count: s.window.count?,
+                    },
+                    held_plan_hashes: vec![],
+                    positions: None,
+                    include_changes: false,
+                },
+                file: file.clone(),
+            })
+        })
+    }
+
+    /// A missing peer after the final unsubscribe needs one empty replacement.
+    /// An unchanged peer needs no label dictionary or materialized world.
+    pub(crate) fn presence_updates(
+        &mut self,
+        actor: ActingSession,
+        space: [u8; 32],
+        cap: commonfabric_core_exec::roles::Role,
+        position: commonfabric_core_kernel::MemoPosition,
+        last: &mut Option<commonfabric_core_kernel::MemoPosition>,
+    ) -> Option<crate::presence::dispatch::Reads> {
+        use commonfabric_core_protocol::presence::{Channel, Owner, Room};
+        let mut reads = crate::presence::dispatch::Reads::new();
+        let Some(peer) = self
+            .bindings
+            .peers
+            .get_mut(&actor.id)
+            .filter(|peer| peer.actor == actor)
+        else {
+            return last.take().map(|_| reads);
+        };
+        if !peer.presence_dirty && *last == Some(position) {
+            return None;
+        }
+        *last = Some(position);
+        peer.presence_dirty = false;
+        for (&id, demand) in &peer.demand {
+            // A policy advancement invalidates a grant even when a replacement
+            // image has not yet passed release.
+            if peer.recipient.policy_position(id) != Some(position) {
+                continue;
+            }
+            let hash = demand.subscription.plan;
+            let Some(asset) = self.assets.entries.get(&hash) else {
+                continue;
+            };
+            let plan = asset.installed.verified();
+            let Ok(grants) = peer.recipient.presence_grants(id, &plan, cap) else {
+                continue;
+            };
+            let Ok(instance) = demand.subscription.instance.as_slice().try_into() else {
+                continue;
+            };
+            for (field, grant) in grants {
+                let relation = &plan.relations[&field.relation];
+                let channel =
+                    if relation.fields[&field.field].storage == StorageClass::CollaborativeText {
+                        Channel::Caret
+                    } else {
+                        Channel::Field
+                    };
+                let owners = if channel == Channel::Caret || relation.presence() {
+                    vec![Owner::Instance(instance)]
+                } else {
+                    peer.recipient
+                        .views(id)
+                        .into_iter()
+                        .flat_map(|views| views.values())
+                        .flat_map(|view| &view.rows)
+                        .filter_map(|row| {
+                            peer.recipient
+                                .confirmed(id, row.id.as_bytes())
+                                .filter(|r| r.relation == field.relation)
+                                .map(|_| Owner::Row(*row.id.as_bytes()))
+                        })
+                        .collect()
+                };
+                for owner in owners {
+                    let room = Room {
+                        space,
+                        owner,
+                        field: field.field.0,
+                        channel,
+                    };
+                    reads
+                        .entry(id)
+                        .or_default()
+                        .insert(room, (hash, grant.clone()));
+                }
+            }
+        }
+        Some(reads)
+    }
+
+    /// Returns an installed plan for the exact bytes read under this writer turn.
+    pub(crate) fn matching_plan(&self, hash: PlanHash, bytes: &[u8]) -> Option<&ExecutablePlan> {
+        let asset = self.assets.installed_plan(hash)?;
+        (asset.bytes.as_ref() == bytes).then(|| asset.installed.verified().executable())
+    }
+
+    /// Binds additional delivery requirements to an invocation site. The host
+    /// supplies these with its installation, never from a client request.
+    pub fn set_outcome_policy(&mut self, target: [u8; 32], policy: OutcomePolicy) {
+        self.receipts.policies.insert(target, policy);
+    }
+
+    /// Provides the deployment key for standalone deliveries without a directory.
+    pub fn bind_deployment(&mut self, host: &commonfabric_core_identity::SigningKey) {
+        self.bindings.roots.standalone_redaction = Some(*host.redaction_key());
+    }
+
+    pub(crate) fn take_subscriptions(
+        &mut self,
+        events: &[AdmittedRequest],
+    ) -> Arc<RetrySubscriptions> {
+        let mut retry = RetrySubscriptions::default();
+        for event in events {
+            if let Some(links) = self.bindings.directory_links.remove(&event.session.id) {
+                retry.links.insert(event.session.id, links);
+            }
+            if let Some(peer) = self.bindings.peers.remove(&event.session.id) {
+                retry
+                    .demands
+                    .insert(peer.actor.id, (peer.actor, peer.demand));
+            }
+        }
+        Arc::new(retry)
+    }
+
+    pub(crate) fn retry_subscriptions(&mut self, subscriptions: Arc<RetrySubscriptions>) {
+        self.bindings
+            .directory_links
+            .clone_from(&subscriptions.links);
+        self.bindings.retry = Some(subscriptions);
+    }
+
+    pub(crate) fn bind_columns(&mut self, sessions: Arc<columns::Sessions>) {
+        self.bindings.sessions = sessions;
+    }
+
+    pub(crate) fn directory_links(&mut self) -> &mut BTreeMap<SessionId, Arc<dyn DirectoryLinks>> {
+        &mut self.bindings.directory_links
+    }
+
+    pub(crate) fn authorities(
+        &mut self,
+    ) -> &mut BTreeMap<SessionId, crate::lifecycle::chain::Verified> {
+        &mut self.bindings.roots.sessions
+    }
+
+    pub(crate) fn opening_actor(&mut self, actor: PrincipalId) {
+        self.bindings.opening_actor = Some(actor);
+    }
+
+    /// Writers covered by `Everyone` can first appear after admission starts.
+    pub(crate) fn prepare_writer(
+        &mut self,
+        store: &mut Store,
+        labels: &mut LabelStore,
+        actor: PrincipalId,
+    ) -> HostResult<()> {
+        if self.update_reader(store, labels, actor)? {
+            self.publish_authority(store, labels, &[])?;
+        } else if !self
+            .bindings
+            .supplied
+            .read()
+            .map_err(|_| "Supplier lock poisoned")?
+            .contains_key(&actor)
+        {
+            self.bindings
+                .register_principals(store, labels, &[], &[actor])?;
+        }
+        Ok(())
+    }
+
+    /// Returns whether the set of readers to publish roots for changed.
+    pub(crate) fn update_reader(
+        &mut self,
+        store: &mut Store,
+        labels: &mut LabelStore,
+        actor: PrincipalId,
+    ) -> HostResult<bool> {
+        let host = &mut self.bindings;
+        let readable = role(actor, &host.roots.roles).is_some_and(Role::can_read);
+        if readable == host.principals.contains(&actor) {
+            return Ok(false);
+        }
+        if readable {
+            host.register_principals(store, labels, &[actor], &[actor])?;
+            host.principals.push(actor);
+        } else {
+            host.principals.retain(|&p| p != actor);
+        }
+        Ok(true)
+    }
+
+    /// Rebuilds authenticated input edges at the directory writer's cut.
+    pub(crate) fn bind_directory_instances(
+        &mut self,
+        space: &commonfabric_core_exec::space_instance::SpaceInstance,
+    ) -> HostResult<()> {
+        self.bindings.directory_lineages = space
+            .rule_instances()
+            .filter(|i| !i.is_root)
+            .map(|i| i.lineage)
+            .collect();
+        self.bindings.directory_instances =
+            Some(space.rule_instances().map(|i| i.instance_id).collect());
+        self.bindings.directory_states(space)?;
+        for peer in self.bindings.peers.values_mut() {
+            for demand in peer.demand.values_mut() {
+                demand.cache.park();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refresh_binding_labels(&self, store: &mut Store) -> HostResult<LabelStore> {
+        self.bindings.prepare_labels(store)
+    }
+
+    pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {
+        self.bindings.roots.standalone_redaction = None;
+        self.bindings.roots.roles = roles;
+        self.bindings.roots.space = space;
+        self.bindings.roots.homes = homes;
+    }
+    pub fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
+        Self::bind(
+            assets.clone(),
+            BrowserBindings::new(assets, principals, seed),
+        )
+    }
+}
+
+impl<B: Bindings> ExecSpaceCore<B> {
+    fn refresh_installation(&mut self, store: &Store) -> HostResult<()> {
+        if self.source_changed {
+            let assets = self.assets.current(store)?;
+            if !Arc::ptr_eq(&assets, &self.assets) {
+                self.bindings.replace_assets(assets.clone());
+                self.assets = assets;
+            }
+            self.source_changed = false;
+        }
+        Ok(())
+    }
+
+    /// Reports binding measurements immediately after each durable batch.
+    pub fn observe_commits(&mut self, observer: impl Fn(usize, binding::Work) + Send + 'static) {
+        self.observer = Some(Box::new(observer));
+    }
+
+    pub fn bind(assets: Arc<PlanAssets>, bindings: B) -> Self {
+        Self {
+            assets,
+            bindings,
+            source_changed: true,
+            receipts: Default::default(),
+            image: None,
+            members: None,
+            observer: None,
+            #[cfg(test)]
+            before_invoke: None,
+            #[cfg(test)]
+            guard_for_test: None,
+        }
+    }
+}
+
+impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
+    fn resync_withdrawn(
+        &mut self,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+    ) -> Option<FirstMessage> {
+        self.bindings.resync_withdrawn(actor, request)
+    }
+
+    fn designate(
+        &mut self,
+        store: &mut Store,
+        labels: &LabelStore,
+        actor: ActingSession,
+        event: &[u8],
+        instance: Option<&[u8]>,
+    ) -> HostResult<bool> {
+        self.refresh_installation(store)?;
+        let Some(image) = self.image.as_mut() else {
+            return Ok(false);
+        };
+        let designated = self
+            .bindings
+            .designate(store, labels, image, actor, event, instance)?;
+        if designated {
+            self.bindings.publish(image.sequenced());
+        }
+        Ok(designated)
+    }
+
+    fn source_changed(&mut self, read: CoreRead, id: SessionId) -> HostResult<BatchDelivery> {
+        self.bindings.source_changed(read, id)
+    }
+    fn pattern_image(&mut self) -> Option<&mut MemoryImage> {
+        self.image.as_mut()
+    }
+
+    fn refresh_indexes(&mut self, store: &mut Store) -> HostResult<()> {
+        if self.source_changed {
+            self.refresh_installation(store)?;
+            self.bindings.install_indexes(store)?;
+        }
+        Ok(())
+    }
+
+    fn pattern_committed(&mut self) {
+        self.source_changed = true;
+        if let Some(image) = &self.image {
+            self.bindings.publish(image.sequenced());
+        }
+    }
+
+    fn may_receive_plan(&self, actor: ActingSession, hash: PlanHash) -> bool {
+        self.bindings.may_receive_plan(actor, hash)
+    }
+
+    fn open(&mut self, store: &mut Store) -> HostResult<()> {
+        self.refresh_installation(store)?;
+        store.prepare_instances()?;
+        self.bindings.preinstall(store)?;
+        self.assets.install(store)?;
+        self.bindings.open(store)?;
+        self.image = self.bindings.load(store)?;
+        if let Some(image) = &self.image {
+            self.bindings.publish(image.sequenced());
+        }
+        Ok(())
+    }
+    fn prepare_view(
+        &mut self,
+        store: &mut Store,
+        labels: &LabelStore,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+    ) -> HostResult<()> {
+        self.refresh_installation(store)?;
+        if let Some(image) = &mut self.image {
+            self.bindings
+                .prepare_view(image, store, labels, actor, request)?;
+            self.bindings.publish(image.sequenced());
+        }
+        Ok(())
+    }
+    fn event_preparer(&self) -> EventPreparer {
+        let prepare = self.bindings.event_preparer();
+        let pending = self.receipts.pending.clone();
+        Box::new(move |actor, event| {
+            let input = prepare(actor, event)?;
+            if let Some(key) = Retry::from_message(actor.principal, event) {
+                pending
+                    .lock()
+                    .expect("outcome admissions")
+                    .insert(key, actor.id);
+            }
+            Ok(input)
+        })
+    }
+    fn subscribe(
+        &mut self,
+        read: CoreRead,
+        actor: ActingSession,
+        request: SubscribeMessage,
+    ) -> HostResult<ViewReply<FirstMessage>> {
+        if let Some(image) = &mut self.image {
+            let result = self
+                .bindings
+                .subscribe_with_image(image, read, actor, request);
+            self.bindings.publish(image.sequenced());
+            result
+        } else {
+            self.bindings.subscribe(read, actor, request)
+        }
+    }
+    fn window(
+        &mut self,
+        read: CoreRead,
+        actor: ActingSession,
+        request: WindowMessage,
+    ) -> HostResult<ViewReply<FrameDelivery>> {
+        self.bindings.window(read, actor, request)
+    }
+    fn unsubscribe(&mut self, read: CoreRead, actor: ActingSession, sub: u32) {
+        self.bindings.unsubscribe(read, actor, sub)
+    }
+    fn redeliver(
+        _: ActingSession,
+        message: &crate::protocol::EventMessage,
+        outcome: &[u8],
+    ) -> HostResult<Outcome> {
+        let mut outcome = B::redeliver(EventOutcome::decode(outcome)?)?;
+        if message.handler == EDIT
+            && let Outcome::Receipt(receipt) = &mut outcome
+        {
+            hide_version(receipt);
+        }
+        Ok(outcome)
+    }
+    fn batch(
+        &mut self,
+        resources: SpaceResources,
+        events: &[AdmittedRequest],
+    ) -> HostResult<BatchDelivery> {
+        if self.observer.is_some() {
+            resources.sequencer.store().take_work();
+        }
+        self.refresh_installation(resources.sequencer.store())?;
+        resources.worlds.uploads.clear();
+        let mut rejected = BTreeMap::new();
+        if let Some(image) = &mut self.image {
+            self.bindings
+                .prepare_events(image, resources.sequencer.store(), events)?;
+            for event in events {
+                let read = CoreRead {
+                    sequencer: resources.sequencer,
+                    labels: resources.labels,
+                    worlds: resources.worlds,
+                };
+                if let Some(reason) = self.bindings.rejection(image, read, event)? {
+                    rejected.insert(event.ingress(), Outcome::Rejected { reason });
+                }
+            }
+            self.bindings.publish(image.sequenced());
+        }
+        let complete = || {
+            let mut pending = self.receipts.pending.lock().expect("outcome admissions");
+            for event in events {
+                if let Some(key) = Retry::from_message(event.session.principal, &event.message) {
+                    pending.remove(&key);
+                }
+            }
+        };
+        resources
+            .worlds
+            .uploads
+            .retain(|id, _| !rejected.contains_key(id));
+        if rejected.len() == events.len() {
+            complete();
+            return Ok(BatchDelivery {
+                outcomes: rejected.into_values().collect(),
+                ..Default::default()
+            });
+        }
+        if self
+            .assets
+            .entries
+            .values()
+            .any(|asset| collaborative::enabled(asset.installed.verified().executable()))
+        {
+            resources.worlds.batch.begin();
+        }
+        let requests = events
+            .iter()
+            .map(|e| (e.ingress(), e))
+            .collect::<BTreeMap<_, _>>();
+        let mut prepare = text::root_writes(
+            resources.sequencer.store(),
+            &self.assets,
+            self.bindings.text_sites(),
+        )?;
+        let indexed = prepare.0.iter().any(|sites| !sites.is_empty());
+        let generation = resources.sequencer.durable().generation;
+        let mut staged = if resources.worlds.uploads.is_empty() {
+            None
+        } else {
+            Some(
+                resources
+                    .sequencer
+                    .store()
+                    .read(|s| Ok(LabelStore::load(s)))??,
+            )
+        };
+        let mut provisional = None;
+        let mut run = |queued: &QueuedEvent, overlay: &mut OverlayView<'_>| {
+            let request = requests[&queued.ingress];
+            #[cfg(test)]
+            if let Some(hook) = &self.before_invoke {
+                hook(events.len(), request);
+            }
+            // An upgrade can commit after admission but before this batch.
+            if !self
+                .bindings
+                .current_event(request, PlanHash(queued.plan_hash))
+            {
+                return Ok(EventOverlay::new(EventOutcome::Invocation {
+                    receipt: Box::new(receipt(request, generation, Disposition::PlanChanged)),
+                    applied: false,
+                }));
+            }
+            let asset = self
+                .assets
+                .entries
+                .get(&PlanHash(queued.plan_hash))
+                .ok_or(binding::Error::Format("Missing executable"))?;
+            let installed = match &mut self.members {
+                Some(cache) if asset.installed.verified().executable().sub_plans.is_empty() => {
+                    cache.load(PlanHash(queued.plan_hash))?
+                }
+                _ => &asset.installed,
+            };
+            let invalid = |_| binding::Error::Format("Cannot stage upload labels");
+            let Some(classes) = &mut staged else {
+                return self.bindings.invoke(
+                    installed.verified(),
+                    request,
+                    overlay,
+                    resources.labels,
+                    resources.worlds,
+                );
+            };
+            // A late refusal frees its provisional IDs for the next event.
+            if provisional
+                .take()
+                .is_some_and(|ingress| !overlay.applied(ingress))
+            {
+                *classes = LabelStore::load(overlay.durable_snapshot()).map_err(invalid)?;
+                for (id, shape) in overlay.staged_classes() {
+                    if classes.stage_class(shape).map_err(invalid)? != *id {
+                        return Err(binding::Error::Format("Upload class changed"));
+                    }
+                }
+            }
+            let first = classes.next_class(0).map_err(invalid)?;
+            let mut result = self.bindings.invoke(
+                installed.verified(),
+                request,
+                overlay,
+                classes,
+                resources.worlds,
+            )?;
+            let end = classes.next_class(0).map_err(invalid)?;
+            if first < end {
+                result.classes = (first..end)
+                    .map(|id| (id, classes.class_shape(id).unwrap().clone()))
+                    .collect();
+                provisional = Some(queued.ingress);
+            }
+            #[cfg(test)]
+            if let Some(guard) = self.guard_for_test {
+                guard(&mut result);
+            }
+            Ok(result)
+        };
+        let queued = events
+            .iter()
+            .filter(|event| !rejected.contains_key(&event.ingress()))
+            .map(AdmittedRequest::queued)
+            .collect();
+        let mut options = BatchOptions {
+            signatures: events
+                .iter()
+                .filter(|e| !rejected.contains_key(&e.ingress()))
+                .filter_map(|e| Some((e.ingress(), e.signature.clone()?)))
+                .collect(),
+            signer_keys: events
+                .iter()
+                .filter(|e| !rejected.contains_key(&e.ingress()))
+                .filter_map(|e| Some((e.ingress(), e.signer.clone()?)))
+                .collect(),
+            coarse_time_ms: events.last().ok_or("Empty turn")?.admitted_at_ms(),
+            ..Default::default()
+        };
+        if indexed {
+            options.derive = Some(&mut prepare);
+        }
+        let report = match &mut self.image {
+            Some(image) => resources
+                .sequencer
+                .submit_with_image(queued, &mut run, options, image),
+            None => resources.sequencer.submit(queued, &mut run, options),
+        };
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => {
+                *resources.worlds = Worlds::default();
+                return Err(error.into());
+            }
+        };
+        self.bindings.commit_columns(&report);
+        resources.worlds.uploads.clear();
+        if staged.is_some() {
+            *resources.labels = LabelStore::open(resources.sequencer.store())?;
+        }
+        complete();
+        if let Some(observer) = &self.observer {
+            observer(events.len(), resources.sequencer.store().take_work());
+        }
+        resources.worlds.committed(&report);
+        if let Some(image) = &self.image {
+            self.bindings.stage_release(image.sequenced());
+        }
+        let mut delivery = self.bindings.release(resources, events, report)?;
+        if !rejected.is_empty() {
+            let mut settled = delivery.outcomes.into_iter();
+            delivery.outcomes = events
+                .iter()
+                .map(|event| {
+                    rejected
+                        .remove(&event.ingress())
+                        .or_else(|| settled.next())
+                        .ok_or("Missing event outcome")
+                })
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(delivery)
+    }
+}
+
+/// The digest preserves the handler and owning row in a fixed-width query.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Retry {
+    pub principal: [u8; 32],
+    pub target: [u8; 32],
+    pub event: [u8; 32],
+}
+
+impl Retry {
+    pub(crate) fn from_message(actor: PrincipalId, event: &EventMessage) -> Option<Self> {
+        Some(Self::new(
+            actor.0,
+            event.outcome_target()?,
+            &event.client_event_id,
+        ))
+    }
+
+    /// Browser gestures use a session ID followed by an ordinal. Give those
+    /// IDs a separate target domain so their digest cannot alias a literal ID.
+    pub(crate) fn new(principal: [u8; 32], mut target: [u8; 32], id: &[u8]) -> Self {
+        use commonfabric_core_ir::bundle::content_hash;
+        let event = id.try_into().unwrap_or_else(|_| {
+            target = content_hash(&target);
+            content_hash(id)
+        });
+        Self {
+            principal,
+            target,
+            event,
+        }
+    }
+}
+
+fn logged_key(event: &commonfabric_core_store::log::LoggedEvent) -> Option<Retry> {
+    let EventOutcome::Invocation { receipt, .. } = &event.outcome else {
+        return None;
+    };
+    Some(Retry::new(
+        event.principal,
+        commonfabric_core_ir::bundle::content_hash(&event.target),
+        receipt.event.as_deref()?,
+    ))
+}
+
+/// Index only locations in retained history. A lookup always decodes the
+/// durable receipt and filters it in the same snapshot as the current labels.
+#[derive(Default)]
+struct ReceiptIndex {
+    through: u64,
+    floor: u64,
+    retained_from_ms: i64,
+    batches: BTreeMap<Retry, u64>,
+}
+
+impl ReceiptIndex {
+    fn lookup(
+        &mut self,
+        snapshot: &binding::Snapshot<'_>,
+        generation: u64,
+        key: Retry,
+    ) -> binding::Result<Option<commonfabric_core_store::log::LoggedEvent>> {
+        use commonfabric_core_store::log;
+        let head = snapshot.image_positions()?;
+        if head.generation != generation {
+            return Err(binding::Error::Format("Space generation changed"));
+        }
+        let floor = log::history_floor(snapshot)?.max(1);
+        if floor > self.floor {
+            // The first retained batch bounds the admission time of all
+            // removed events. A quiet space must not advance its trim time.
+            if floor > 1 {
+                let first = log::read_batch(snapshot, generation, floor)?
+                    .ok_or(binding::Error::Format("Missing retained batch"))?;
+                self.retained_from_ms = first.header.coarse_time_ms;
+            }
+            self.batches.retain(|_, batch| *batch >= floor);
+            self.floor = floor;
+        }
+        let read = |batch| {
+            log::read_batch(snapshot, generation, batch)?
+                .ok_or(binding::Error::Format("Missing retained batch"))
+        };
+        for batch in self.through.saturating_add(1).max(floor)..=head.batch {
+            let record = read(batch)?;
+            for event in &record.events {
+                if let Some(key) = logged_key(event) {
+                    self.batches.insert(key, batch);
+                }
+            }
+            self.through = batch;
+        }
+        let Some(&batch) = self.batches.get(&key) else {
+            return Ok(None);
+        };
+        let record = read(batch)?;
+        record
+            .events
+            .into_iter()
+            .find(|event| logged_key(event) == Some(key))
+            .map(Some)
+            .ok_or(binding::Error::Format("Missing indexed receipt"))
+    }
+}
+
+/// A policy in the target's lineage and an optional read grant on the target.
+/// Both must still be available when the server releases this observation.
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Observation {
+    #[serde(deserialize_with = "deserialize_policy")]
+    pub policy: Option<PolicyId>,
+    pub grant: Option<commonfabric_core_store::labels::GrantId>,
+}
+
+fn deserialize_policy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PolicyId>, D::Error> {
+    <Option<u32> as serde::Deserialize>::deserialize(deserializer).map(|v| v.map(PolicyId))
+}
+
+/// Independent ceilings for the verdict and its value or refusal detail.
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutcomePolicy {
+    pub disposition: Observation,
+    pub detail: Observation,
+}
+
+/// Each worker shares its pending keys with readers on all attached sessions.
+/// The writer removes the key after sync, before releasing the reply.
+type Admissions = Arc<std::sync::Mutex<BTreeMap<Retry, SessionId>>>;
+
+/// The writer closes the shared reader before parking, even when sockets
+/// still hold a handle during shutdown.
+#[derive(Default)]
+struct ReceiptOwner {
+    pending: Admissions,
+    handle: ReceiptHandle,
+    policies: BTreeMap<[u8; 32], OutcomePolicy>,
+}
+
+pub(crate) type ReceiptHandle = Arc<std::sync::Mutex<Option<Receipts>>>;
+
+impl Drop for ReceiptOwner {
+    fn drop(&mut self) {
+        self.handle.lock().expect("receipt reader").take();
+    }
+}
+
+pub(crate) struct Receipts {
+    roles: SpaceRoles,
+    pub(crate) clock_lead_ms: u64,
+    generation: u64,
+    policies: BTreeMap<[u8; 32], OutcomePolicy>,
+    pending: Admissions,
+    reader: Option<binding::Reader>,
+    index: ReceiptIndex,
+}
+
+impl Receipts {
+    pub(crate) fn detached(store: &Store, core: &ExecSpaceCore) -> HostResult<Self> {
+        let generation = store.read(|s| Ok(s.image_positions()?.generation))?;
+        Ok(Self {
+            roles: SpaceRoles::new(store.members()),
+            generation,
+            index: ReceiptIndex::default(),
+            clock_lead_ms: 60_000,
+            pending: core.receipts.pending.clone(),
+            policies: core.receipts.policies.clone(),
+            reader: None,
+        })
+    }
+
+    pub(crate) fn attach(
+        store: &Store,
+        core: &dyn std::any::Any,
+    ) -> HostResult<(u64, ReceiptHandle)> {
+        let Some(core) = core.downcast_ref::<ExecSpaceCore>() else {
+            // Test and non-browser adapters do not store browser invocations.
+            let generation = store.read(|s| Ok(s.image_positions()?.generation))?;
+            return Ok((generation, Default::default()));
+        };
+        let handle = core.receipts.handle.clone();
+        let mut slot = handle.lock().expect("receipt reader");
+        if slot.is_none() {
+            let mut reader = store.reader()?;
+            let generation = reader.read(|s| Ok(s.image_positions()?.generation))?;
+            *slot = Some(Self {
+                roles: SpaceRoles::new(store.members()),
+                generation,
+                index: ReceiptIndex::default(),
+                clock_lead_ms: 60_000,
+                pending: core.receipts.pending.clone(),
+                policies: core.receipts.policies.clone(),
+                reader: Some(reader),
+            });
+        }
+        let generation = slot.as_ref().unwrap().generation;
+        drop(slot);
+        Ok((generation, handle))
+    }
+
+    pub(crate) fn query_in(
+        &mut self,
+        store: &Store,
+        key: Retry,
+        authority: &crate::lifecycle::chain::Verified,
+    ) -> HostResult<crate::protocol::SettledState> {
+        store.read(|s| Ok(self.query_snapshot(s, key, authority)))?
+    }
+
+    /// Shares live authority and admissions with an independent history cursor.
+    pub(crate) fn for_reader(&self) -> Self {
+        Self {
+            roles: self.roles.clone(),
+            generation: self.generation,
+            index: ReceiptIndex::default(),
+            clock_lead_ms: self.clock_lead_ms,
+            pending: self.pending.clone(),
+            policies: self.policies.clone(),
+            reader: None,
+        }
+    }
+
+    fn query_snapshot(
+        &mut self,
+        s: &binding::Snapshot<'_>,
+        key: Retry,
+        authority: &crate::lifecycle::chain::Verified,
+    ) -> HostResult<crate::protocol::SettledState> {
+        use crate::protocol::SettledState;
+        let pending = self
+            .pending
+            .lock()
+            .expect("outcome admissions")
+            .contains_key(&key);
+        if let Some(event) = self.index.lookup(s, self.generation, key)? {
+            let EventOutcome::Invocation { mut receipt, .. } = event.outcome else {
+                return Err(binding::Error::Format("Missing invocation receipt").into());
+            };
+            self.deliver_snapshot(s, key, authority, &event.target, &mut receipt)?;
+            return Ok(SettledState::Found(*receipt));
+        }
+        Ok(if pending {
+            SettledState::Admitted
+        } else {
+            SettledState::NotRecorded {
+                trimmed_before_ms: self.trimmed_before_ms(),
+            }
+        })
+    }
+
+    /// Distinguishes a miss from an ordinary invocation before searching private journals.
+    pub(crate) fn missing_before(
+        &mut self,
+        s: &binding::Snapshot<'_>,
+        key: Retry,
+    ) -> HostResult<Option<i64>> {
+        if self
+            .pending
+            .lock()
+            .expect("outcome admissions")
+            .contains_key(&key)
+            || self.index.lookup(s, self.generation, key)?.is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.trimmed_before_ms()))
+    }
+
+    fn trimmed_before_ms(&self) -> i64 {
+        if self.index.floor <= 1 {
+            0
+        } else {
+            // CALL-18 speaks in client creation times, which may lead
+            // the server clock by the configured admission tolerance.
+            self.index
+                .retained_from_ms
+                .saturating_add_unsigned(self.clock_lead_ms)
+                .saturating_add(1)
+        }
+    }
+
+    pub(crate) fn deliver_snapshot(
+        &self,
+        s: &binding::Snapshot<'_>,
+        key: Retry,
+        authority: &crate::lifecycle::chain::Verified,
+        target_bytes: &[u8],
+        receipt: &mut call::Outcome,
+    ) -> HostResult<std::ops::RangeInclusive<u64>> {
+        let instance = target_bytes
+            .first_chunk()
+            .ok_or(binding::Error::Format("Invalid event target"))?;
+        let target = commonfabric_core_ir::bundle::content_hash(target_bytes);
+        if target_bytes
+            == (commonfabric_core_store::events::EventTarget {
+                instance: *instance,
+                handler: EDIT,
+                owning_row: None,
+            })
+            .encode()
+        {
+            hide_version(receipt);
+        }
+        receipt.event = Some(key.event.to_vec());
+        check_delivery(
+            s,
+            &self.roles,
+            authority,
+            *instance,
+            target,
+            &self.policies,
+            receipt,
+            None,
+        )
+    }
+
+    pub(crate) fn deliver(
+        &mut self,
+        authority: &crate::lifecycle::chain::Verified,
+        instance: [u8; 32],
+        target: [u8; 32],
+        receipt: &mut call::Outcome,
+    ) -> HostResult<()> {
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or("Missing dedicated receipt reader")?;
+        reader
+            .read(|s| {
+                Ok(check_delivery(
+                    s,
+                    &self.roles,
+                    authority,
+                    instance,
+                    target,
+                    &self.policies,
+                    receipt,
+                    None,
+                ))
+            })?
+            .map(|_| ())
+    }
+
+    pub(crate) fn deliver_in(
+        &self,
+        store: &Store,
+        authority: &crate::lifecycle::chain::Verified,
+        instance: [u8; 32],
+        target: [u8; 32],
+        receipt: &mut call::Outcome,
+        assets: Option<&crate::http::RetainedPlans>,
+    ) -> HostResult<()> {
+        store
+            .read(|s| {
+                Ok(check_delivery(
+                    s,
+                    &self.roles,
+                    authority,
+                    instance,
+                    target,
+                    &self.policies,
+                    receipt,
+                    assets,
+                ))
+            })?
+            .map(|_| ())
+    }
+}
+
+/// Only the checked field stream may disclose a text version. The logged
+/// receipt retains it for reconnecting authors.
+pub(crate) fn hide_version(receipt: &mut call::Outcome) {
+    if let Disposition::Committed { result, .. } = &mut receipt.disposition {
+        *result = Shown::Value(Stored::Unit);
+    }
+}
+
+/// Resolves the verified executable plan that declares `key.relation` for `row`.
+/// Prefer the row's owning instance when it belongs to `key.lineage`, then scan
+/// the distinct installed plans of that lineage so bundled patterns sharing a
+/// lineage (for example Planner and Poll) never shadow each other's relations.
+pub(crate) fn plan_for_row(
+    snapshot: &binding::Snapshot<'_>,
+    key: RelationKey,
+    row: &Row,
+) -> binding::Result<Option<(PlanHash, ExecutablePlan)>> {
+    Ok(row_plan(snapshot, key, row, None)?.map(|(hash, plan)| (hash, Arc::unwrap_or_clone(plan))))
+}
+
+fn row_plan(
+    snapshot: &binding::Snapshot<'_>,
+    key: RelationKey,
+    row: &Row,
+    assets: Option<&crate::http::RetainedPlans>,
+) -> binding::Result<Option<(PlanHash, Arc<ExecutablePlan>)>> {
+    let load = |hash: PlanHash| -> binding::Result<Option<(PlanHash, Arc<ExecutablePlan>)>> {
+        let Some(bytes) = snapshot.plan_bytes(hash)? else {
+            return Ok(None);
+        };
+        // Match the snapshot bytes as well as the store key before sharing
+        // the verified executable with receipt visibility checks.
+        if let Some(plan) = assets
+            .and_then(|a| a.for_root(hash))
+            .and_then(|a| a.entries.get(&hash)?.executable(&bytes))
+        {
+            return Ok((plan.header.lineage == key.lineage
+                && plan.relations.contains_key(&key.relation))
+            .then_some((hash, plan)));
+        }
+        let Ok(plan) = decode_executable(&bytes) else {
+            return Ok(None);
+        };
+        if executable_hash(&plan).ok() == Some(hash)
+            && plan.header.lineage == key.lineage
+            && plan.relations.contains_key(&key.relation)
+        {
+            return Ok(Some((hash, Arc::new(plan))));
+        }
+        Ok(None)
+    };
+    if let Some(installed) = snapshot.instance(Id::from_bytes(row.owner))?
+        && installed.lineage == key.lineage
+        && let Some(found) = load(installed.plan)?
+    {
+        return Ok(Some(found));
+    }
+    for hash in snapshot.instance_plans(key.lineage)? {
+        if let Some(found) = load(hash)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// The authenticated viewer and session constraints for a direct row read.
+pub(crate) struct RowAccess<'a> {
+    pub actor: PrincipalId,
+    pub role: Role,
+    pub authority: Option<&'a crate::lifecycle::chain::Verified>,
+}
+
+impl RowAccess<'_> {
+    /// Returns the observable label for a row or one stored field. Only the
+    /// selected value can supply evidence for its integrity requirement.
+    pub(crate) fn effective(
+        &self,
+        snapshot: &binding::Snapshot<'_>,
+        labels: &mut LabelStore,
+        key: RelationKey,
+        row: &Row,
+        plan: &ExecutablePlan,
+        field: Option<FieldId>,
+    ) -> Option<Label> {
+        use commonfabric_core_exec::space_instance::{RowViewer, sender_may_read_row};
+        use commonfabric_core_kernel::{Clearance, make_principal};
+        use commonfabric_core_store::labels::LabelPosition;
+
+        let now = crate::lifecycle::now() / 1000;
+        if plan.header.lineage != key.lineage
+            || row.expiry.is_some_and(|t| t.0 < 0 || (t.0 as u64) < now)
+        {
+            return None;
+        }
+        let relation = plan.relations.get(&key.relation)?;
+        let name = subject(self.actor);
+        let facts = [Atom::User(name.clone())];
+        let principal = make_principal(now, &facts);
+        let mut label = Label::default();
+        let mut stored = |position| {
+            let timed = labels.row_label(snapshot, key, row, position).ok()?;
+            let shape = labels.dictionary().resolve(&timed).ok()?;
+            shape.exchange_units().is_empty().then(|| Label {
+                confidentiality: shape.confidentiality().to_vec(),
+                integrity: shape.integrity().to_vec(),
+            })
+        };
+        let mut floor = vec![];
+        let mut policies = [
+            relation.policies.existence,
+            relation.policies.declared_floor,
+            None,
+        ];
+        for position in [
+            LabelPosition::RowExistence,
+            LabelPosition::RowDeclared,
+            LabelPosition::RowLink,
+        ] {
+            let component = stored(position)?;
+            if position == LabelPosition::RowExistence {
+                label.integrity = component.integrity;
+            }
+            label.confidentiality.extend(component.confidentiality);
+        }
+        if let Some(id) = field {
+            let column = relation.fields.get(&id)?;
+            policies[2] = column.floor;
+            let value = stored(if row.field_labels.contains_key(&id.0) {
+                LabelPosition::Field(id.0)
+            } else {
+                LabelPosition::RowDerived
+            })?;
+            label.integrity = value.integrity;
+            label.confidentiality.extend(value.confidentiality);
+            if row.reference_labels.contains_key(&id.0) {
+                label
+                    .confidentiality
+                    .extend(stored(LabelPosition::RefLink(id.0))?.confidentiality);
+            }
+            if let Some(policy) = column.ty.requires_integrity {
+                floor = integrity_floor(&plan.policies.get(&policy)?.integrity, &name).ok()?;
+                if floor.is_empty() {
+                    return None;
+                }
+            }
+        }
+        for id in policies.into_iter().flatten() {
+            label.confidentiality.extend(
+                confidentiality(plan.policies.get(&id)?, &name)
+                    .ok()?
+                    .confidentiality,
+            );
+        }
+        let clearance = Clearance::new(&principal, &floor, labels.position());
+        let shape = FactoredLabel::try_from(label.clone()).ok()?;
+        let viewer = RowViewer {
+            user: &name,
+            clearance: &clearance,
+        };
+        let role = self.authority.map_or(self.role, |a| self.role.min(a.cap()));
+        (sender_may_read_row(role, viewer, &shape)
+            && self.authority.is_none_or(|a| a.admits_label(&label)))
+        .then_some(label)
+    }
+}
+
+/// Applies the current instance and row ceilings to the observations that
+/// survived execution. A removed reference cannot confer a name on a session.
+#[allow(clippy::too_many_arguments)]
+fn check_delivery(
+    snapshot: &binding::Snapshot<'_>,
+    roles: &SpaceRoles,
+    authority: &crate::lifecycle::chain::Verified,
+    instance: [u8; 32],
+    target: [u8; 32],
+    policies: &BTreeMap<[u8; 32], OutcomePolicy>,
+    receipt: &mut call::Outcome,
+    assets: Option<&crate::http::RetainedPlans>,
+) -> HostResult<std::ops::RangeInclusive<u64>> {
+    let observation = receipt.observation.take();
+    let actor = authority.access_principal();
+    let mut labels = LabelStore::load(snapshot)?;
+    let now = crate::lifecycle::now() / 1000;
+    // A branch lookup can wait for the writer after this snapshot closes.
+    // Carry the interval over which these time checks remain valid.
+    let through = std::cell::Cell::new(u64::MAX);
+    let limit = |last: u64| {
+        if last >= now {
+            through.set(through.get().min(last));
+        }
+    };
+    let observe = |clauses: &[commonfabric_core_kernel::Clause]| {
+        for atom in clauses.iter().flatten() {
+            if let Atom::Expires(last) = atom {
+                limit(*last);
+            }
+        }
+    };
+    let policy = BrowserPolicy {
+        time: now,
+        position: labels.position(),
+        ..Default::default()
+    };
+    let (_, viewer) = checked(policy.session(
+        &BrowserSession {
+            principal: subject(actor),
+            id: vec![],
+        },
+        0,
+        labels.dictionary(),
+    ))?;
+    let instance = Id::from_bytes(instance);
+    let Some(installed) = snapshot.instance(instance)? else {
+        receipt.disposition = Disposition::Undisclosed;
+        return Ok(now..=through.get());
+    };
+    let allows = |label: &FactoredLabel| {
+        observe(label.confidentiality());
+        for unit in label.exchange_units() {
+            for clauses in unit.components() {
+                observe(clauses);
+            }
+        }
+        viewer.allows(label)
+            && authority.admits_label(&Label {
+                confidentiality: label.confidentiality().to_vec(),
+                integrity: label.integrity().to_vec(),
+            })
+    };
+    let permits = |part: Observation| {
+        let name = subject(actor);
+        let granted = part.grant.is_none_or(|id| {
+            labels.grant(&id).is_some_and(|grant| {
+                grant.kind == "read"
+                    && grant.resource == target
+                    && grant.grantee == Atom::User(name.clone())
+                    && grant.deadline.is_none_or(|deadline| {
+                        if now >= deadline.0 {
+                            return false;
+                        }
+                        limit(deadline.0 - 1);
+                        true
+                    })
+            })
+        });
+        granted
+            && part.policy.is_none_or(|id| {
+                labels
+                    .policies()
+                    .get(&(installed.lineage, id))
+                    .and_then(|def| confidentiality(def, &name).ok())
+                    .and_then(|label| FactoredLabel::try_from(label).ok())
+                    .is_some_and(|label| allows(&label))
+            })
+    };
+    let requirements = policies.get(&target).copied().unwrap_or_default();
+    if !permits(requirements.disposition)
+        || snapshot.instance_label(instance)?.is_some_and(|class| {
+            !labels
+                .label(class)
+                .and_then(|label| labels.dictionary().resolve(label).ok())
+                .is_some_and(&allows)
+        })
+    {
+        receipt.disposition = Disposition::Undisclosed;
+        return Ok(now..=through.get());
+    }
+    let mut label = observation.map(|o| o.label).unwrap_or_default();
+    if let Some(id) = requirements.detail.policy
+        && let Some(def) = labels.policies().get(&(installed.lineage, id))
+        && let Ok(policy) = confidentiality(def, &subject(actor))
+    {
+        label.confidentiality = commonfabric_core_kernel::join_confidentiality(
+            &label.confidentiality,
+            &policy.confidentiality,
+        );
+    }
+    // A handler can use the person's private home input through a
+    // reads-for grant. Require the live grant again on every delivery.
+    // It confers no additional access to local rows or outcome policies.
+    let show_detail = permits(requirements.detail)
+        && FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
+            allows(&shape)
+                || (authority.admits_label(&label)
+                    && authority.admits_read_label(&label)
+                    && authority.read_home().is_some_and(|person| {
+                        crate::describe::clearance(person, &labels).allows(&shape)
+                    }))
+        });
+    let mut visible = |id: &[u8; 32]| -> HostResult<bool> {
+        for key in snapshot.relations() {
+            let Some(row) = snapshot.get(key, id)? else {
+                continue;
+            };
+            if row.partition != 0
+                && ((row.owner != actor.0
+                    && row.owner
+                        != commonfabric_core_ir::bundle::content_hash(
+                            &[*instance.as_bytes(), actor.0].concat(),
+                        ))
+                    || row.partition != partition(actor))
+            {
+                return Ok(false);
+            }
+            let Some((_, plan)) = row_plan(snapshot, key, &row, assets)? else {
+                return Ok(false);
+            };
+            let Some(viewer_role) = role(actor, roles) else {
+                return Ok(false);
+            };
+            let access = RowAccess {
+                actor,
+                role: viewer_role,
+                authority: Some(authority),
+            };
+            return Ok(access
+                .effective(snapshot, &mut labels, key, &row, &plan, None)
+                .is_some_and(|label| {
+                    observe(&label.confidentiality);
+                    if let Some(expiry) = row.expiry {
+                        limit(expiry.0 as u64);
+                    }
+                    true
+                }));
+        }
+        Ok(false)
+    };
+    match &mut receipt.disposition {
+        Disposition::Committed { minted, result, .. } => {
+            let mut keep = Vec::new();
+            for row in std::mem::take(minted) {
+                if visible(&row.id)? {
+                    keep.push(row);
+                }
+            }
+            *minted = keep;
+            if let Shown::Value(value) = result
+                && (!show_detail || !references_visible(value, &mut visible)?)
+            {
+                *result = Shown::Withheld;
+            }
+        }
+        Disposition::Refused { reason } => {
+            if !show_detail
+                || matches!(reason.detail(), Some(call::Detail::Row(id)) if !visible(id)?)
+            {
+                *reason = Reason::new(reason.class());
+            }
+        }
+        _ => {}
+    }
+    authority.bind_observation(receipt, label);
+    Ok(now..=through.get())
+}
+
+fn references_visible(
+    value: &Stored,
+    visible: &mut impl FnMut(&[u8; 32]) -> HostResult<bool>,
+) -> HostResult<bool> {
+    match value {
+        Stored::Ref(id) => return visible(id),
+        Stored::Record(fields) => {
+            for item in fields.values() {
+                if !references_visible(item, visible)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Stored::Array(items) => {
+            for item in items.iter().flatten() {
+                if !references_visible(item, visible)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Stored::Union(_, Some(inner)) => return references_visible(inner, visible),
+        _ => {}
+    }
+    Ok(true)
+}

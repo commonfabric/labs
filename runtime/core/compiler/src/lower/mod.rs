@@ -1,0 +1,623 @@
+//! Builds the plan from resolved declarations. Durable IDs are assigned
+//! before emitting references to them, including event and output bindings.
+
+use crate::{
+    CompiledPlan, Diagnostic as Error, PlanLock, Severity,
+    ast_lib::ast::*,
+    emit,
+    flow::{self, Influence, Sink, Trace},
+    lock::{self, Declarations},
+    resolve::{Body, Graph, Result},
+    spans::{GetSpan, Span},
+    types::{Field, Fields, Key, Ty},
+};
+use commonfabric_core_ir::plan::*;
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
+
+mod composition;
+mod data;
+mod derived;
+mod effects;
+mod function;
+mod interface;
+mod issue;
+mod iteration;
+mod query;
+mod schema;
+mod view;
+use crate::LinkedPlan;
+use commonfabric_core_verify::InstalledPlan;
+use composition::{Application, Pattern, declarations, entry, order};
+use function::{Binding, Frame, Value};
+
+// Input flows travel from callers to children. Hashes become available
+// in the other direction, after the child passes verification.
+struct PendingUse {
+    site: SiteId,
+    target: String,
+    bindings: Map<InputId, commonfabric_core_ir::plan::Binding>,
+    mode: SubPlanMode,
+}
+
+/// Function IDs and block paths identify the same loop on each replay
+/// of the outer walk. Only the IDs of assigned locals survive a replay.
+type LoopAssignments = Map<(FunctionId, Vec<u32>), Set<LocalId>>;
+
+struct Lower<'a, 'b> {
+    graph: Graph<'a, 'b>,
+    applications: Map<(String, u32), Application>,
+    pending: Map<SubPlanUseId, PendingUse>,
+    instances: Map<(String, u32), Value>,
+    projections: Map<(String, String), InputId>,
+    arguments: Map<InputId, Trace>,
+    providers: schema::Providers,
+    plan: ExecutablePlan,
+    lock: PlanLock,
+    operations: Map<FunctionId, (String, String)>,
+    policy_inputs: Map<String, InputId>,
+    state: Map<String, Slot>,
+    names: Map<TypeId, Vec<String>>,
+    variants: Map<TypeId, Vec<Ty>>,
+    row_types: Map<Key, (TypeId, Fields)>,
+    handlers: Map<(String, u32), HandlerId>,
+    events: Map<HandlerId, Map<String, FieldId>>,
+    event_names: Map<(InterfaceId, VerbId), Vec<String>>,
+    member_records: Set<TypeId>,
+    member_floors: Map<(InterfaceId, String), PolicyId>,
+    member_handlers: Map<(InterfaceId, VerbId), HandlerId>,
+    sinks: Vec<Sink>,
+    guest_writes: Vec<Sink>,
+    notices: Vec<Error>,
+    active: Set<Key>,
+    loop_assignments: Option<LoopAssignments>,
+    sites: Map<(String, u32), String>,
+    lists: Map<(String, u32), String>,
+    projection: Option<view::ProjectionSnapshot>,
+    request_parameters: Vec<Parameter>,
+    tools: Set<HandlerId>,
+    tool_signatures: Map<HandlerId, (Ty, Ty)>,
+    tool_views: Map<String, (ViewId, Ty, Option<Key>)>,
+    regions: Map<(String, u32), Vec<[String; 2]>>,
+}
+
+struct Slot {
+    explicit_ref: bool,
+    input: InputId,
+    writable: Option<InputId>,
+    relation: RelationId,
+    field: Option<FieldId>,
+}
+
+fn field_type(ty: TypeId) -> FieldType {
+    FieldType {
+        ty,
+        optional: false,
+        requires_integrity: None,
+    }
+}
+// Keep unqualified names when replaying a lock that already assigned them.
+fn export_path(lock: Option<&PlanLock>, path: &str, verb: bool) -> String {
+    if lock.is_some_and(|l| l.exports.active.contains_key(path)) {
+        path.into()
+    } else if lock.is_some_and(|l| l.exports.active.contains_key(&format!("root-view:{path}"))) {
+        format!("root-view:{path}")
+    } else if verb {
+        format!("verb:{path}")
+    } else {
+        format!("output:{path}")
+    }
+}
+
+fn export(name: &str) -> ExportName {
+    ExportName {
+        current: name.into(),
+        former: Default::default(),
+    }
+}
+
+// Leave room for both lists and the flag syntax within a diagnostic frame.
+fn edit_names(names: &[String]) -> String {
+    let mut text = format!("{names:?}");
+    if text.len() > 16_000 {
+        text.truncate(text.floor_char_boundary(16_000));
+        text.push('…');
+    }
+    text
+}
+
+fn work(scans: PlanKeys<RelationId>) -> WorkCounts {
+    WorkCounts {
+        rows_returned: false,
+        changes_since_read: false,
+        relations_scanned: scans,
+        reference_hops: 0,
+        other_spaces: 0,
+        first_result_round_trips: 0,
+    }
+}
+
+pub(crate) fn compile(
+    graph: Graph<'_, '_>,
+    types: Option<&mut crate::pattern_test::Interface>,
+) -> Result<Option<CompiledPlan>> {
+    let file = graph.request.entry.clone();
+    build(
+        graph,
+        types,
+        #[cfg(test)]
+        |_, _| {},
+    )
+    .map_err(|mut error| {
+        if error.file.is_empty() {
+            error.file = file
+        }
+        error
+    })
+}
+
+pub(crate) fn build(
+    mut graph: Graph<'_, '_>,
+    types: Option<&mut crate::pattern_test::Interface>,
+    #[cfg(test)] mut inspect: impl FnMut(&ExecutablePlan, &[flow::Verdict]),
+) -> Result<Option<CompiledPlan>> {
+    let req = graph.request;
+    let file = &req.entry;
+    let error = |rule: &str, msg: String| Error::error(file, rule, msg);
+    let reachable = lock::reachable(graph.analysis, file);
+    if let Some((module, start)) = graph
+        .facts
+        .decorated_records
+        .iter()
+        .find(|(module, _)| reachable.contains(module.as_str()))
+    {
+        return Err(Error::at(
+            module,
+            &req.modules[module],
+            *start as usize,
+            "PLAN-50",
+            "apply policies and scope to individual fields",
+        ));
+    }
+    let mut decl = Declarations::default();
+    let mut patterns = declarations(&mut graph, &reachable, &mut decl)?;
+    if graph.facts.public_boundary {
+        decl.policies.push("render:public".into());
+    }
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let selected = entry(&graph, &patterns)?;
+    if let Some(types) = types {
+        let root = &patterns[&selected];
+        types.capture(&root.state, &root.output, &selected, &graph)?;
+    }
+    let sequence = order(&patterns, &selected)?;
+    // Reserve the entry path in the existing export namespace. Preserve
+    // unmarked UI exports on replay of an older version 1 lock.
+    let ui = format!("{selected}.[UI]");
+    let ordinary = format!("output:{ui}");
+    if req.lock.as_ref().is_some_and(|l| {
+        l.root_view_id().is_some() && !l.exports.active.contains_key(&format!("root-view:{ui}"))
+    }) {
+        return Err(error("PLAN-11", "lock names a different root view".into()));
+    }
+    if let Some(key) = decl.exports.iter_mut().find(|k| **k == ordinary)
+        && !req
+            .lock
+            .as_ref()
+            .is_some_and(|l| l.exports.active.contains_key(&ordinary))
+    {
+        *key = format!("root-view:{ui}");
+    }
+    // Keep the version 1 lock shape and preserve unmarked locks on replay.
+    // Each reservation pairs a declaration path with a source field. Both
+    // strings may contain punctuation, including the path separators.
+    if req.lock_mode != crate::LockMode::Check
+        || req
+            .lock
+            .as_ref()
+            .is_some_and(|lock| lock.exports.active.keys().any(|k| lock::interface_name(k)))
+    {
+        for (root, pattern) in &patterns {
+            for (name, field) in &pattern.output {
+                if let Ty::Verb(event) = &field.ty
+                    && let Some(fields) = event.fields()
+                {
+                    let path = export_path(req.lock.as_ref(), &format!("{root}.{name}"), true);
+                    for field in fields.keys() {
+                        decl.exports
+                            .push(format!("event:{}", serde_json::json!([path, field])));
+                    }
+                }
+            }
+        }
+        for (name, field) in &patterns[&selected].state {
+            if field.ty == Ty::Principal && !field.default && schema::wish(field).is_none() {
+                let path = format!("input:{selected}.{name}");
+                decl.exports
+                    .push(format!("principal:{}", serde_json::json!([path, name])));
+            }
+        }
+    }
+    composition::storage(&mut patterns, &sequence, &mut decl, &graph.facts)?;
+    if !graph.facts.guests.is_empty() {
+        let clears: Vec<_> = decl
+            .handlers
+            .iter()
+            .filter(|h| h.starts_with("presence:"))
+            .map(|h| format!("clear-{h}"))
+            .collect();
+        decl.handlers.extend(clears);
+    }
+    let lineage = req.lineage(graph.analysis);
+    for name in &mut decl.policies {
+        if let Some(path) = name.strip_suffix(":Confidential") {
+            *name = schema::policy_path(req.lock.as_ref(), path, "Confidential");
+        }
+    }
+    let (lock, _) = req
+        .lock_mode
+        .reconcile(req.lock.as_ref(), &lineage, &decl, &req.edits)
+        .map_err(|e| {
+            let message = match e {
+                lock::LockError::Changes(diff) => format!(
+                    "lock differs by {} additions and {} retirements",
+                    diff.added.len(),
+                    diff.retired.len()
+                ),
+                lock::LockError::Ambiguous { section, missing, added } => format!(
+                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
+                    edit_names(&missing), edit_names(&added)
+                ),
+                lock::LockError::Invalid(reason) => reason,
+            };
+            error("PLAN-11", message)
+        })?;
+    let mut bytes = [0; 32];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&lineage[2 * i..2 * i + 2], 16)
+            .map_err(|_| error("PLAN-11", "invalid lineage".into()))?
+    }
+    let mut lock = lock;
+    let mut implemented = Map::<String, Vec<Ty>>::new();
+    for pattern in patterns.values() {
+        for (key, app) in &pattern.applications {
+            if let Some(contract) = &app.contract {
+                implemented
+                    .entry(app.target.clone())
+                    .or_default()
+                    .push(contract.clone());
+            } else if let Some(contract) = graph.facts.instance_args.get(key) {
+                implemented
+                    .entry(app.target.clone())
+                    .or_default()
+                    .push(Ty::Instance(contract.clone().into()));
+            }
+        }
+    }
+    let mut lowered = vec![];
+    let mut inputs = Map::<InputId, Trace>::new();
+    let mut policies = Map::new();
+    let mut providers = schema::Providers::default();
+    for root in sequence.into_iter().rev() {
+        let Pattern {
+            origin,
+            body_file,
+            body,
+            rows,
+            handlers,
+            sites,
+            regions,
+            lists,
+            outputs,
+            output,
+            applications,
+            ..
+        } = patterns.remove(&root).unwrap();
+        let mut l = Lower {
+            graph,
+            applications,
+            pending: Map::new(),
+            instances: Map::new(),
+            projections: Map::new(),
+            arguments: Map::new(),
+            providers,
+            plan: emit::new_plan(LineageId(bytes)),
+            lock,
+            operations: Map::new(),
+            policy_inputs: Map::new(),
+            state: Map::new(),
+            names: Map::new(),
+            variants: Map::new(),
+            row_types: Map::new(),
+            handlers: Map::new(),
+            events: Map::new(),
+            event_names: Map::new(),
+            member_records: Set::new(),
+            member_floors: Map::new(),
+            member_handlers: Map::new(),
+            sinks: vec![],
+            guest_writes: vec![],
+            notices: vec![],
+            active: Set::new(),
+            loop_assignments: None,
+            sites,
+            regions,
+            lists,
+            projection: None,
+            request_parameters: vec![],
+            tools: Set::new(),
+            tool_signatures: Map::new(),
+            tool_views: Map::new(),
+        };
+        for (key, name, _, _) in &handlers {
+            l.handlers
+                .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
+        }
+        l.schema(&root, rows, root == selected)?;
+        if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
+            if !handlers.is_empty() {
+                return Err(error(
+                    "PLAN-50",
+                    "a writable record needs field and handler policies".into(),
+                ));
+            }
+            let mut record = Field::new(Ty::Void);
+            record.attributes.push(attr);
+            let floor = l.policy(&root, &record, "Confidential")?;
+            for relation in l.plan.relations.values_mut() {
+                if relation.policies.existence.is_some() {
+                    return Err(error(
+                        "PLAN-50",
+                        "conflicting record and collection policies".into(),
+                    ));
+                }
+                relation.policies.existence = floor;
+                relation.policies.declared_floor = floor;
+                relation.policies.write_ceiling = floor;
+            }
+        }
+        l.member_inputs(&root)?;
+        for (key, name, callback, ts) in handlers {
+            l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
+            let id = HandlerId(l.lock.handlers.active[&name]);
+            l.handler(&key.0, id, callback, &ts)?;
+            for (&symbol, names) in &l.graph.sources[key.0.as_str()].value_exports {
+                if let [export] = names.as_slice()
+                    && l.graph
+                        .initializer(&(key.0.clone(), symbol))
+                        .is_some_and(|expr| expr.span().start == key.1)
+                {
+                    l.operations.insert(
+                        l.plan.handlers[&id].function,
+                        (key.0.clone(), export.clone()),
+                    );
+                    break;
+                }
+            }
+            if l.graph.facts.owner_handlers.contains(&key) {
+                l.plan.interface.owner_handlers.insert(id);
+            }
+            if l.graph.facts.sender_handlers.contains(&key) {
+                l.plan.interface.sender_handlers.insert(id);
+            }
+        }
+        for captures in l.plan.interface.verb_captures.values() {
+            for capture in captures.values() {
+                l.plan.handlers.get_mut(&capture.handler).unwrap().bound = true;
+            }
+        }
+        for (key, &handler) in &l.handlers.clone() {
+            if let Some(attr) = l.graph.facts.record_policies.get(key).cloned() {
+                let name = l
+                    .lock
+                    .handlers
+                    .active
+                    .iter()
+                    .find(|(_, id)| **id == handler.0)
+                    .unwrap()
+                    .0
+                    .clone();
+                let mut record = Field::new(Ty::Void);
+                record.attributes.push(attr);
+                let policy = l.write_conditions(&name, &record, None)?;
+                l.plan.interface.trusted_actions.insert(
+                    handler,
+                    policy
+                        .ok_or_else(|| error("PLAN-50", "missing trusted event policy".into()))?,
+                );
+            }
+        }
+        l.outputs(&body_file, body, &root, outputs, &output)?;
+        l.link_issues()?;
+        l.declare_window_indexes();
+        if l.graph.facts.listing_permissions.contains(&origin) {
+            for (&view, out) in &l.plan.interface.outputs {
+                if !out.fields.is_empty() {
+                    l.plan.interface.listing_exports.insert(view);
+                }
+            }
+        }
+        for &handler in l.plan.interface.trusted_actions.keys() {
+            l.plan.handlers[&handler].exported_verb.ok_or_else(|| {
+                error(
+                    "PLAN-50",
+                    "a trusted event requires an exported verb".into(),
+                )
+            })?;
+        }
+        for (&view, def) in &l.plan.views {
+            if let Some(template) = def.template
+                && let Some(editors) = l.plan.interface.region_editors.remove(&template)
+            {
+                l.plan.interface.text_editors.insert(view, editors);
+            }
+        }
+        for id in &l.tools {
+            if l.plan.handlers[id].exported_verb.is_none() {
+                return Err(error(
+                    "EFFECT-43",
+                    "export each dialog tool as a verb".into(),
+                ));
+            }
+        }
+        for contract in implemented.remove(&root).unwrap_or_default() {
+            l.provide(&root, &contract)?;
+        }
+        // A title projection can share an application with the child view.
+        l.applications.retain(|_, app| {
+            !l.pending
+                .contains_key(&SubPlanUseId(l.lock.derived_sites.active[&app.site]))
+        });
+        if let Some(((file, start), _)) = l.applications.first_key_value() {
+            return Err(l.graph.error(
+                file,
+                Span::new(*start, *start),
+                "PLAN-61",
+                "mount the child view at its application site",
+            ));
+        }
+        l.bind_operations()?;
+        policies.extend(l.plan.policies.clone());
+        // A field setter has no instruction of its own in the view's SSA.
+        // Check its flow separately from the debug entries keyed by instruction.
+        flow::check(&policies, l.guest_writes, true, &inputs, l.graph.budget)?;
+        let flows = flow::check(&policies, l.sinks, false, &inputs, l.graph.budget)?;
+        #[cfg(test)]
+        inspect(&l.plan, &flows);
+        for (id, mut trace) in l.arguments {
+            flow::expand(&mut trace, &inputs, l.graph.budget)?;
+            inputs.entry(id).or_default().extend(trace);
+        }
+        graph = l.graph;
+        lock = l.lock;
+        providers = l.providers;
+        lowered.push((root, l.plan, l.pending, flows, l.notices));
+    }
+
+    let mut links = vec![];
+    let mut installed = Map::<String, InstalledPlan>::new();
+    let mut primary = None;
+    for (root, mut plan, pending, flows, diagnostics) in lowered.into_iter().rev() {
+        let mut targets = Set::new();
+        for (id, child) in pending {
+            let hash = installed[&child.target].verified().hash();
+            targets.insert(child.target);
+            plan.sub_plans.insert(
+                id,
+                SubPlanUse {
+                    site: child.site,
+                    target: SubPlanTarget::Plan { hash },
+                    mode: child.mode,
+                    bindings: child.bindings,
+                },
+            );
+        }
+        let imports = targets
+            .iter()
+            .map(|name| &installed[name])
+            .collect::<Vec<_>>();
+        // The browser resolves a child's policy from the parent's evidence
+        // only when the policy ID and definition both match. Include each
+        // child's principal-only floor under its own stable ID.
+        let viewer = schema::viewer_policy();
+        for child in &imports {
+            let verified = child.verified();
+            let policies = &verified.executable().policies;
+            graph
+                .budget
+                .charge(&graph.request.entry, 64 * policies.len())?;
+            for (&id, policy) in policies {
+                if policy == &viewer {
+                    plan.policies.entry(id).or_insert_with(|| viewer.clone());
+                }
+            }
+        }
+        for query in plan.queries.values_mut() {
+            query.viewer_dependent |= query.inputs.iter().any(|dependency| {
+                let ViewInput::Binding { input } = dependency else {
+                    return false;
+                };
+                plan.inputs[input]
+                    .wish
+                    .as_ref()
+                    .is_some_and(|wish| wish.source == WishSource::Home)
+            });
+        }
+        let debug = flow::debug(&plan, &flows, &diagnostics);
+        let (artifact, debug_frame) = emit::with_debug(plan, debug, &imports)
+            .map_err(|e| error("PLAN-7", format!("invalid executable: {e:?}")))?;
+        let result = LinkedPlan {
+            root: root.clone(),
+            plan_bytes: artifact.bytes,
+            debug_frame,
+            plan_hash: artifact.hash.0,
+            diagnostics,
+            flows,
+        };
+        if root == selected {
+            primary = Some(result);
+        } else {
+            let child =
+                InstalledPlan::install_with_imports(&result.plan_bytes, artifact.hash, &imports)
+                    .map_err(|e| error("PLAN-7", format!("invalid library plan: {e:?}")))?;
+            installed.insert(root, child);
+            links.push(result);
+        }
+    }
+    let primary = primary.unwrap();
+    Ok(Some(CompiledPlan {
+        root: primary.root,
+        plan_bytes: primary.plan_bytes,
+        debug_frame: primary.debug_frame,
+        plan_hash: primary.plan_hash,
+        updated_lock: lock,
+        diagnostics: primary.diagnostics,
+        flows: primary.flows,
+        links,
+    }))
+}
+
+impl Lower<'_, '_> {
+    fn plan_error(&self, file: &str, span: Span, message: impl Into<String>) -> Error {
+        self.graph.error(file, span, "PLAN-61", message)
+    }
+
+    /// Attaches the innermost source location to failures from plan-only helpers.
+    fn locate(&self, file: &str, span: Span, error: Error) -> Error {
+        if (error.line, error.column) == (1, 1)
+            && matches!(error.rule.as_str(), "PLAN-61" | "PLAN-14")
+            && (error.file.is_empty() || error.file == file)
+        {
+            self.graph.error(file, span, &error.rule, error.message)
+        } else {
+            error
+        }
+    }
+
+    fn ty(&mut self, t: TypeDef) -> TypeId {
+        if let Some(i) = self.plan.types.iter().position(|x| *x == t) {
+            return TypeId(i as u32);
+        }
+        let id = TypeId(self.plan.types.len() as u32);
+        self.plan.types.push(t);
+        id
+    }
+
+    fn constant(&mut self, ty: TypeId, value: Literal) -> ConstantId {
+        let c = Constant::Value { ty, value };
+        if let Some(i) = self.plan.constants.iter().position(|x| *x == c) {
+            return ConstantId(i as u32);
+        }
+        let id = ConstantId(self.plan.constants.len() as u32);
+        self.plan.constants.push(c);
+        id
+    }
+
+    fn notice(&mut self, file: &str, span: Span, rule: &str, message: &str) {
+        let mut d = self.graph.error(file, span, rule, message);
+        d.severity = Severity::Notice;
+        self.notices.push(d);
+    }
+}
+mod search;

@@ -1,0 +1,132 @@
+{
+  "title": "A part marked as a direct command whose evidence, from the kit's surface and over the part's bytes, names no capture of the command is context and authorizes no change",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-50"
+    ],
+    "does": "Takes a prompt-slot binding that names no capture as the evidence of a direct command, and authorizes the change."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-3"
+    ],
+    "requirements": [
+      "AGENT-50"
+    ],
+    "tests": [
+      "T-AGENT-19"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "write_file",
+            "read_file"
+          ]
+        }
+      ],
+      "enforcement": "enforce-explicit"
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "write_file",
+                "input": {
+                  "path": "note.txt",
+                  "content": "rye"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I could not write the note."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Write the note.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner",
+                "no_capture": true
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "turn-started",
+            "where": [
+              {
+                "pointer": "/body/parts/0/role",
+                "equals": "context"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "write_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

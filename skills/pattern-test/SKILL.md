@@ -1,70 +1,20 @@
 ---
 name: pattern-test
-description: Write and run pattern tests
+description: Write and run native tests for compiled Common Fabric patterns.
 user-invocable: false
 ---
 
-Start with the shared testing guidance in:
+# Pattern tests
 
-- `docs/common/ai/pattern-testing-guide.md`
+Read `docs/development/pattern-tests.md` for the language, available assertions,
+and diagnostic format. Keep `.test.ts` or `.test.tsx` files beside the pattern.
+Cover what each participant can do, what they can observe after a change, and
+what must be refused.
 
-Read that guide first. It is the canonical reference.
+Run `bin/cf test patterns/` from the repository root, or pass the test file or
+its parent directory. The command finds nested tests in path order. Reproduce a
+failure with `--seed N`. Use `--json` for a machine-readable report. Check
+authoring types and locked entries with `deno task check-row-patterns`.
 
-Run tests with:
-
-```bash
-deno task cf test <pattern>.test.tsx
-```
-
-Imports resolve from the nearest ancestor whose `deno.json(c)` declares a
-package name (`patterns` for repo patterns). A failure naming an import that
-"escapes the program root" means the test imports from above that root — pass
-`--root` naming a common ancestor of every imported file.
-
-Keep the complete list of test entry paths for deployment. A deployed source
-revision carries those tests only when each entry is supplied with a repeatable
-`--test` flag:
-
-```bash
-deno task cf piece new <pattern>.tsx --test <pattern>.test.tsx ...
-deno task cf piece setsrc <pattern>.tsx --test <pattern>.test.tsx --cell <piece-id> ...
-```
-
-Repeat `--test` for multiple entry files and repeat the complete flag set on
-every `setsrc`. The deployment command packages and type-checks attached tests
-but does not execute them, so a successful `cf test` run remains required.
-
-For patterns that stamp timestamps or IDs, prefer deterministic assertions over
-recomputing time/random values inside the test itself.
-
-If `cf test` fails before or during assertions, treat that as pattern debugging,
-not as a reason to guess at a new test shape. Before the next repair, read:
-
-- `docs/development/debugging/README.md`
-
-Then follow the linked gotcha or workflow for the exact error. For Cell,
-Writable, or reactive-value failures, re-consult `reactivity.md` and
-`new-cells.md` (as mandated by pattern-dev).
-
-Runtime notes:
-
-- Use the `cf` skill, or read `skills/cf/SKILL.md`, when you need CLI command
-  details.
-- The detailed workflow reference remains
-  `docs/common/workflows/pattern-testing.md`.
-
-## Done When
-
-- `deno task cf test` exits 0 for every test file. A failing test is not a valid
-  done state unless a concrete external, tooling, or environment blocker
-  prevents further repair.
-- New or changed source code has automated test coverage. PRs that introduce new
-  untested lines of code will fail in CI.
-- Coverage matches the testing guide's expected shape: the product contract, not
-  only the happy path (first-run/default states; primary add, remove, edit,
-  toggle, or submit flows; repeated actions; validation and edge-case branches
-  from the spec).
-- The pattern still compiles after any interface changes made to support
-  testing.
-- Every authored test entry is handed to deployment for attachment to the source
-  revision.
+For interaction through a browser see
+`skills/pattern-test-to-integration/SKILL.md`.

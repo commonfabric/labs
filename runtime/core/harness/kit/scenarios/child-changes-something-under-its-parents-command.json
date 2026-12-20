@@ -1,0 +1,308 @@
+{
+  "title": "A child whose profile grants changes makes one when its parent's turn holds a direct command, and the endpoint is sent the parent's evidence and the `delegate` call",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-55"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-12",
+      "AH-TOOL-4"
+    ],
+    "requirements": [
+      "AGENT-55",
+      "AGENT-39",
+      "AGENT-41",
+      "TOOL-5"
+    ],
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "helper"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "helper": {
+        "base": "base",
+        "merge": {
+          "loop_tools": [],
+          "providers": [
+            {
+              "name": "bakery",
+              "source": {
+                "tool_endpoint": {
+                  "connect": {
+                    "loopback": "127.0.0.1:0"
+                  },
+                  "secret": {
+                    "value": "placed-by-the-kit"
+                  }
+                }
+              },
+              "trust": "mediator",
+              "required": true,
+              "tools": [
+                "place_order"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Order two loaves.",
+                  "profile": "helper"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "place_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I ordered them."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Ordered."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Order two loaves.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "request": {
+        "number": 2,
+        "tools": {
+          "exactly": [
+            "place_order"
+          ]
+        },
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Order two loaves."
+              ]
+            }
+          }
+        ],
+        "lacks": [
+          {
+            "call": {
+              "tool": "delegate"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 4,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "delegate"
+            }
+          },
+          {
+            "output": {
+              "tool": "delegate",
+              "contains": [
+                "I ordered them."
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "place_order": 1
+        },
+        "calls": [
+          [
+            {
+              "pointer": "/context/delegate"
+            },
+            {
+              "pointer": "/context/evidence/0/influence/subject",
+              "equals": "did:key:z6MkKitOwner"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "child-started",
+            "where": [
+              {
+                "pointer": "/body/child/profile",
+                "equals": "helper"
+              }
+            ]
+          },
+          {
+            "kind": "child-completed",
+            "where": [
+              {
+                "pointer": "/body/child/state",
+                "equals": "completed"
+              }
+            ]
+          },
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/check",
+                "equals": "gate"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "allowed"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "delegate"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "export": {
+        "contains": [
+          "\"delegate\":\"call-"
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Ordered."
+        }
+      }
+    }
+  ]
+}

@@ -363,8 +363,9 @@ gains a source that a declassifier reports as missing today.
    came from. A typed answer carries the labels of everything its subagent
    read. Whatever the runner stores of what an agent wrote is stored with its
    label, clause by clause (§13.13.19.14): a job's result with the label of all
-   the run read (`report.resultLabel`, and `report.resultLabelAssumed`), the text and the tool steps of each
-   turn with the label of the model context they were written in, and each receipt with the label of
+   the run read (`report.resultLabel` and `report.resultLabelAssumed`), the
+   text and the tool steps of each turn with the label of the model context
+   they were written in, and each receipt with the label of
    what decided it and of the main agent's context. Whatever reads them again
    gets the label with them: the job API's views and events, and a follow-up
    job, which goes on from the run only where its read ceiling admits the label.
@@ -658,15 +659,11 @@ mail sender's domain in a declassifier, it asks the Weaver with `site-of`
 
 ### B. The wire between the browser host and the harness
 
-The files are labs
-[`runtime/cf-harness/src/contracts/browser-host.ts`](../../runtime/cf-harness/src/contracts/browser-host.ts)
-and the Weaver's `apple/PillCore/AgentBrowserProtocol.swift`, together with
-the channels that carry the wire: labs
-[`runtime/agent-runner/src/local-jobs/browser-host.ts`](../../runtime/agent-runner/src/local-jobs/browser-host.ts)
-and
-[`runtime/cf-harness/console/browser-host.ts`](../../runtime/cf-harness/console/browser-host.ts),
-the CFS relay (`src/lib/agent_jobs.py`, `/agent-job-browser`), and the
-Weaver's `AgentBrowserPump`.
+For the Rust provider, see the [browser host protocol](../../runtime/core/harness/browsing/README.md)
+and [host implementation](../../runtime/core/harness/browsing/src/host.rs).
+The Weaver integration described below requires a bridge to
+`apple/PillCore/AgentBrowserProtocol.swift` and `AgentBrowserPump` through
+the CFS relay (`src/lib/agent_jobs.py`, `/agent-job-browser`).
 
 **Requests.**
 `{ "id": string, "scope"?: string, "session"?: string, "holdsAccount"?: true, "operation": Operation }`.
@@ -1003,9 +1000,7 @@ which the Weaver reads through `agent.job-status`:
 - each sign-in and each hand-off;
 - each proposed action, with every verdict and the outcome.
 
-The definition that counts is labs
-[`runtime/cf-harness/src/contracts/browsing-receipt.ts`](../../runtime/cf-harness/src/contracts/browsing-receipt.ts).
-Labs and CFS agree on this shape:
+The job host and CFS must agree on the receipt shape.
 
 - A job event kind `receipt`, sent one frame per receipt. The runner's job
   record holds `receipts: Receipt[]`. CFS's `agent.job-status` passes that
@@ -1077,10 +1072,8 @@ Labs and CFS each store copies of the person's words with every payment card
 number in them replaced by the same text, and CFS compares its masked copy of
 a want's words with the masked `request.task` the runner hands back. The
 replacement is therefore part of the contract between the two, and neither
-changes it without the other. The files are labs
-[`runtime/cf-harness/src/browsing/card-numbers.ts`](../../runtime/cf-harness/src/browsing/card-numbers.ts)
-(`describeCardNumbers`) and CFS's `src/lib/card_numbers.py`, which is tested
-against the same cases.
+changes it without the other. Check the host against the cases for
+CFS's `src/lib/card_numbers.py`.
 
 - A card number is replaced by exactly
   `[the payment card number the person wrote, ending NNNN]`, where `NNNN` is
@@ -1187,8 +1180,7 @@ nothing about a release.
 #### Intents in the runner
 
 The runner mints each intent over exactly the words that
-`context.directCommand` marks
-([`runtime/agent-runner/src/local-jobs/store.ts`](../../runtime/agent-runner/src/local-jobs/store.ts)).
+`context.directCommand` marks.
 An intent's id is `intent_` followed by 24 hex digits, and its record is
 `{ "id", "person", "promptDigest", "mintedAt" }`. `person` is the DID that
 `context.directCommand.person` names.
@@ -1224,8 +1216,7 @@ grant's want. Every agent's ceiling admits the run's `browser-task`.
 
 CFS tells the runner of each change to a want that has had a job with
 `POST /wants/<want id>/changed`, on the runner's socket and with its token,
-as every other request is
-([`runtime/agent-runner/src/local-jobs/api.ts`](../../runtime/agent-runner/src/local-jobs/api.ts)).
+as every other request is.
 The body is exactly `{ person, live, grant }`, and the runner refuses any
 other shape with 400 `invalid_request`. Each call is the want's whole state, so
 a repeated call changes nothing. The runner answers 200 whether or not it holds
@@ -1267,9 +1258,8 @@ Nothing decides, before a job starts, whether it will browse (BD33 of the CFC
 specification). A job runs as any job does, and its agent reads what its
 ceiling admits, the person's data included. Where the agent judges that the
 web would help with what the person asked, it **starts a browsing run** with
-the `start_browsing` tool
-([`runtime/cf-harness/src/tools/start-browsing.ts`](../../runtime/cf-harness/src/tools/start-browsing.ts),
-[`runtime/cf-harness/src/browsing/starter.ts`](../../runtime/cf-harness/src/browsing/starter.ts)).
+the `start_browsing` tool. The [Rust browsing provider](../../runtime/core/harness/browsing/README.md)
+uses `delegate` to start a child profile.
 The run's main agent is a child of the job's agent, which is the run's
 **starter**. The run's answer returns to the starter with its whole label,
 and the starter observes it only where its own read ceiling and observation
@@ -1383,7 +1373,6 @@ policy admit that label.
 #### The declassifiers and the release
 
 The main agent's `loom search` tool
-([`runtime/cf-harness/src/tools/loom-search-released.ts`](../../runtime/cf-harness/src/tools/loom-search-released.ts))
 names a locked-down session, and the release goes to the site that session
 reported. The harness calls `search.query` and passes each hit through the
 declassifiers. Each declassifier is a decision over the release (the site
@@ -1593,9 +1582,8 @@ The harness gives no atom to a passage read in a session that an agent of
 the run may have put text into before the read: one it ran `evaluate` in,
 gave input with `fill`, `type`, `select` or `press`, or handed to the
 person, and a locked-down session the run took over from an earlier job.
-`BrowsingSessions` records these per session, before it sends the
-operation, and a session stays recorded for the rest of its life, since a
-page can bring back what was entered from its history or from the
+The harness marks a session before dispatch. It keeps the mark for the
+session's lifetime because a page can bring back what was entered from its history or from the
 session's storage. A run that needs a read the atom can vouch for opens a
 new session. Such a passage keeps its text, label and site, but a reader
 must not present the site as where the text came from.
@@ -1604,7 +1592,7 @@ A passage read by an agent whose context holds an assumed label (CFC
 §14.2.2) is marked `labelAssumed`: its label is then only what is known of
 the label. A browsing run a job's agent starts, a checker given the asker's
 `context`, and a reading run each start with the starting agent's mark,
-since what they are given is labelled by what that agent knows of its own
+since what they are given is labeled by what that agent knows of its own
 label. The runner stores each passage, and each result's label, with
 whether it is assumed, `true` or `false`; a record without the field was
 stored before it, when nothing marked an assumed label, and a reader takes
@@ -1619,6 +1607,15 @@ reader does. It is the address the host reported, which a page's script can
 set by `history.pushState`. Where the host reported only the page's origin,
 as it does for a document opened from a handle's value, or where the harness
 cannot parse the address, the passage keeps no address.
+In the [Rust provider](../../runtime/core/harness/browsing/README.md), a
+role calls `browser_passage` with just the text. The loop considers the role's
+admitted text, DOM and title views, newest first. The provider keeps each
+selection in the private tool outcome. Its `label_assumed` field covers both
+the text and its address. A fresh connection starts a separate session.
+The trusted host reports interventions on other surfaces before the next
+read. The signed export's `cited_passages` projection resolves references
+from the run and its children and keeps each result's assumption mark.
+
 The main agent asks for one with a `{ "type": "passage" }` leaf. The main agent holds the token and never the text: its
 own label takes the presence of the token, as with any typed answer.
 
@@ -1628,17 +1625,17 @@ refuses an input that names one, in any case and spacing, so a passage goes
 into no question, action, need, address or search. When the run completes,
 the runner keeps the passages the answer cites, once each, in the order first
 cited and at most 50 of them, as `passage` events
-`{ ref, site, text, label, address }`, where `label.integrity` holds the
+`{ ref, site, text, label, labelAssumed, address }`, where `label.integrity` holds the
 `BrowserObserved` atom where the passage has one and `address` is
 `{ url, label }` where it has one, and the job's record lists them as
 `passages`, so the address is kept at rest with the job's record under its
-label. Nothing in this runtime reads a stored passage in a later job yet. A passage without `label.integrity`, because the run wrote into its
-session or because it was stored before passages carried the atom, is read
+label. No later job reads stored passages in this runtime. A passage
+without `label.integrity` is read
 by its label alone, with no claim of where it came from. A browsing run's answer is its
 text, since such a run has no result schema.
 CFS's `agent.job-status` passes the list through, and the Weaver shows each
-cited passage as plain quoted text beside its site, with fixed words saying
-that the page wrote it; a token with no entry shows a fixed placeholder. A
+cited passage as plain quoted text beside its site, with a description of the observation where the atom is present,
+without attributing authorship to the site; a token with no entry shows a fixed placeholder. A
 later job of the same person that reads the answer may read a passage's text
 and its `BrowserObserved` where its ceiling and observation policy admit the
 passage's label, which keeps the page's two caveats; reading takes the label

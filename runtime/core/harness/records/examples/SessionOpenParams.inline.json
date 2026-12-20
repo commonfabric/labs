@@ -1,0 +1,81 @@
+{
+  "profile": {
+    "inline": {
+      "model": {
+        "gateway": "primary",
+        "model": "example-small"
+      },
+      "limits": {
+        "model_requests": 3,
+        "tool_calls": 12,
+        "elapsed_ms": 120000,
+        "output_bytes": 65536,
+        "model_attempts": 2
+      },
+      "ceiling": {
+        "confidentiality": [],
+        "integrity": []
+      },
+      "enforcement": "enforce-explicit",
+      "context_replacement": {
+        "when": "never"
+      },
+      "providers": [
+        {
+          "name": "web",
+          "source": {
+            "built_in": {
+              "provider": "web"
+            }
+          },
+          "trust": "labeled-by-origin",
+          "required": true,
+          "tools": [
+            "fetch",
+            "submit_form"
+          ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
+          "destination": {
+            "kind": "open-internet"
+          }
+        },
+        {
+          "name": "browser",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:7801"
+              },
+              "secret": {
+                "value": "example-browser-secret-not-a-real-one"
+              }
+            }
+          },
+          "trust": "unvouched",
+          "required": false,
+          "tools": [
+            "open_page"
+          ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
+          "destination": {
+            "kind": "site",
+            "site": "example.com"
+          }
+        }
+      ],
+      "loop_tools": [
+        "finish"
+      ],
+      "working_directory": "/",
+      "network": {
+        "posture": "general"
+      }
+    }
+  }
+}

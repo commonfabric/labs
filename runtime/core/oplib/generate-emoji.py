@@ -1,0 +1,61 @@
+"""Generate the UTF-16 emoji trie. See base/pattern-language/UNICODE-LICENSE.txt."""
+
+import hashlib
+from pathlib import Path
+import struct
+from urllib.request import urlopen
+
+FILES = {
+    "emoji-sequences": "12cc8267dc33cbd11ed32bcf6fc5dc2ad9c7a77bae1bdfba2f41b1b9b3ead8dd",
+    "emoji-zwj-sequences": "5b25441daed2322b068c5e70cda522946a4f0274df864445a1965a92e5fc5cad",
+}
+PROPERTIES = [
+    "Basic_Emoji",
+    "Emoji_Keycap_Sequence",
+    "RGI_Emoji_Modifier_Sequence",
+    "RGI_Emoji_Flag_Sequence",
+    "RGI_Emoji_Tag_Sequence",
+    "RGI_Emoji_ZWJ_Sequence",
+]
+
+
+def sequences():
+    for name, digest in FILES.items():
+        with urlopen(f"https://www.unicode.org/Public/17.0.0/emoji/{name}.txt") as response:
+            data = response.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(name)
+        for line in data.decode().splitlines():
+            row = line.partition("#")[0].strip()
+            if not row:
+                continue
+            codes, prop, _ = map(str.strip, row.split(";"))
+            mask = 1 << PROPERTIES.index(prop)
+            if ".." in codes:
+                start, end = codes.split("..")
+                for point in range(int(start, 16), int(end, 16) + 1):
+                    yield chr(point), mask
+            else:
+                yield "".join(chr(int(x, 16)) for x in codes.split()), mask
+
+
+def main():
+    root = {}
+    for sequence, mask in sequences():
+        node = root
+        for (unit,) in struct.iter_unpack("<H", sequence.encode("utf-16le")):
+            node = node.setdefault(unit, {})
+        node[None] = mask
+
+    # Breadth-first numbering makes each node's children a contiguous range.
+    queue = [(0, root)]
+    data = bytearray()
+    for unit, node in queue:
+        data.extend(struct.pack("<HHB", unit, len(queue), node.pop(None, 0)))
+        queue.extend(sorted(node.items()))
+    data.extend(struct.pack("<HHB", 0, len(queue), 0))
+    Path(__file__).with_name("emoji.bin").write_bytes(data)
+
+
+if __name__ == "__main__":
+    main()

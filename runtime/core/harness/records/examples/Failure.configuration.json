@@ -1,0 +1,6 @@
+{
+  "class": "configuration",
+  "boundary": "configuration",
+  "message": "The profile allows a tool its provider does not describe.",
+  "field": "providers.0.tools.1"
+}

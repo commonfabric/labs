@@ -1,12 +1,8 @@
 # cf-harness Codex Subscription Authentication — Implementation Plan
 
-Status: Implemented in `cf-harness` and covered by automated tests. Remaining
-shipping gates are live-account smoke tests, security review, and Loom host/UI
-policy wiring.
-
-Validation snapshot (2026-07-29): the repository pins Deno 2.9.4. The aggregate
-root `deno task check` and `deno task test` pass, including the `cf-harness`
-checks and tests.
+The remaining shipping gates are live-account smoke tests, security
+review and Loom host/UI policy wiring. The implementation is described in
+the [model gateway](../../runtime/core/harness/model/README.md).
 
 This plan adds an opt-in way for a `cf-harness` user to use their ChatGPT/Codex
 subscription instead of an OpenAI Platform API key, first through the local CLI
@@ -104,23 +100,6 @@ OpenClaw's substantial adapter and native-tool policy layer demonstrates that
 app-server integration is a runtime redesign, not an authentication shortcut.
 It should be planned separately only if the direct provider later proves
 incompatible or too costly to maintain; it is not the selected path here.
-
-## Current `cf-harness` facts
-
-- `src/gateway/openai-client.ts` speaks only the non-streaming
-  `/v1/chat/completions` shape and supports `bearer` or `none` auth.
-- `src/prompt-loop.ts` builds OpenAI Chat Completions messages and tools
-  directly, calls `OpenAICompatibleGatewayClient`, executes tool calls, and
-  records gateway-specific attempts.
-- The CLI reads `CF_HARNESS_API_KEY` or `OPENAI_API_KEY`, rejects missing keys in
-  bearer mode, and exposes gateway URL/auth flags.
-- Resume reconstructs the next model request from the harness transcript.
-- Parent and child prompt loops share the same gateway client today.
-- Interactive chat constructs the same prompt loop through injected base
-  options, so provider selection can propagate to it later without a second
-  model implementation.
-- The package's value proposition includes a bounded prompt/tool loop and
-  harness-owned CFC mediation. Provider work must preserve those boundaries.
 
 ## Fixed decisions
 
@@ -236,8 +215,7 @@ pre-implementation approval gate.
 
 ### WP1.1 — Define a normalized model client contract
 
-- [x] Add a dependency-light `HarnessModelClient` contract under
-  `runtime/cf-harness/src/model/`.
+- [x] Separate model transport from the loop through a gateway interface.
 - [x] Its input carries the selected model, harness transcript, allowed tool
   descriptors, native-model capabilities, stable run/session id, abort signal,
   and attempt observer.
@@ -250,9 +228,7 @@ pre-implementation approval gate.
 - [x] Keep the normalized result free of raw credentials, raw response headers,
   and unbounded response bodies.
 
-Expected files:
-
-- `runtime/cf-harness/src/model/client.ts`
+See `runtime/core/harness/model/src/gateway.rs`.
 
 ### WP1.2 — Adapt the current gateway without changing behavior
 
@@ -266,11 +242,7 @@ Expected files:
 - [x] Preserve ordered tool execution, model-turn counting, cancellation,
   transcript events, subagent inheritance, and final-answer behavior exactly.
 
-Tests to extend first:
-
-- `runtime/cf-harness/test/prompt-loop.test.ts`
-- `runtime/cf-harness/test/openai-client.test.ts`
-- `runtime/cf-harness/test/interactive-chat-service.test.ts`
+Test the loop and the binary against the scripted model gateway.
 
 ### WP1.3 — Generalize attempt provenance
 
@@ -317,11 +289,8 @@ Tests to extend first:
 - [x] Keep OS keychain support as a follow-up unless a repo-approved,
   dependency-light implementation is available.
 
-Expected files:
-
-- `runtime/cf-harness/src/auth/types.ts`
-- `runtime/cf-harness/src/auth/credential-store.ts`
-- `runtime/cf-harness/test/credential-store.test.ts`
+See `runtime/core/harness/model/src/credentials.rs` and
+`runtime/core/harness/model/src/sign_in.rs`.
 
 ### WP2.2 — Implement browser PKCE login
 
@@ -392,11 +361,8 @@ Expected files:
   attachment contract.
 - [x] Reject unsupported native-model tool ids explicitly in the first slice.
 
-Expected files:
-
-- `runtime/cf-harness/src/model/openai-codex-responses.ts`
-- `runtime/cf-harness/src/model/responses-protocol.ts`
-- `runtime/cf-harness/test/openai-codex-responses.test.ts`
+See `runtime/core/harness/model/src/responses.rs` and the fixtures in
+`runtime/core/harness/model/recordings/codex-responses/`.
 
 ### WP3.2 — Parse SSE into the normalized result
 
@@ -579,8 +545,7 @@ Expected files:
 
 - [x] Run focused auth, transport, prompt-loop, CLI, resume, subagent, and
   interactive-service tests, including the Loom credential-owner boundary.
-- [x] Run `deno task test` from `runtime/cf-harness`; the root
-  `deno task check` does not type-check this package completely.
+- [ ] Run `cargo test --locked -p harness-model` from `runtime/core/`.
 - [ ] Run root formatting, lint, documentation checks, unused-dependency checks,
   and `git diff --check`.
 - [ ] Perform one manual browser-login smoke, one device-login smoke, one tool
@@ -592,13 +557,7 @@ Expected files:
 
 ### WP6.3 — Documentation and rollout
 
-- [x] Update `runtime/cf-harness/README.md` with provider selection, auth
-  commands, local and Loom credential ownership, credential storage warning,
-  logout, model listing, and troubleshooting.
-- [x] Update `runtime/cf-harness/docs/IMPLEMENTATION_PLAN.md` (since archived
-  as `docs/history/packages/cf-harness/docs/IMPLEMENTATION_PLAN.md`) where its
-  gateway auth discussion would otherwise imply that API keys are the only
-  authenticated path.
+- [ ] Verify the provider setup and troubleshooting guidance against the binary.
 - [x] Document that API-key usage and ChatGPT subscription usage have different
   billing, workspace policy, retention, and availability.
 - [ ] Ship local CLI support first, then enable Loom behind explicit user

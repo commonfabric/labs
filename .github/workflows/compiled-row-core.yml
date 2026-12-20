@@ -1,0 +1,557 @@
+name: Compiled row core
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - "bin/cf"
+      - "runtime/core/**"
+      - "runtime/client/**"
+      - "runtime/shell/**"
+      - "runtime/lib-shell/**"
+      - "runtime/ui/**"
+      - "patterns/**"
+      - "runtime/integration/**"
+      - "runtime/harness-console/**"
+      - "runtime/state-inspector/**"
+      - "runtime/fuse/**"
+      - "base/**"
+      - "runtime/navigation/**"
+      - "tasks/check-iframe-bundles.ts"
+      - "tasks/iframe-guest-bundles.ts"
+      - "tasks/pattern-files.ts"
+      - "tasks/check-row-patterns.ts"
+      - "tasks/test-topology/compiled-row.ts"
+      - ".github/row-binaryen/**"
+      - "deno.jsonc"
+      - "deno.lock"
+      - "docs/specs/compiled-row-runtime/**"
+      - "docs/specs/agent-harness/**"
+      - "docs/history/plans/compiled-row-runtime/**"
+      - ".github/workflows/compiled-row-core.yml"
+
+concurrency:
+  group: compiled-row-core-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Keep debug symbols off in CI dev builds so the 30+ crate workspace fits
+  # comfortably on the runner disk and links faster.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  rust:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - &checkout
+        name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - &native-deno
+        name: 🔧 Set up Deno for compiled workload tests
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - name: 🔎 Check host boundary (SERVER-6)
+        working-directory: .
+        run: deno task check-host-boundary
+
+      - name: 🧪 Check compiled row ruling markers
+        working-directory: .
+        run: deno task check-ruling-markers
+
+      # Compare the PR merge commit with its base parent. Only the builds
+      # depend on the paths listed under push, so every PR checks SERVER-6.
+      - &core-changes
+        name: Check for compiled row changes
+        id: changes
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- bin/cf runtime/core runtime/client \
+            patterns runtime/integration runtime/harness-console runtime/state-inspector runtime/fuse \
+            runtime/navigation \
+            tasks/check-iframe-bundles.ts tasks/iframe-guest-bundles.ts tasks/pattern-files.ts \
+            tasks/check-row-patterns.ts tasks/test-topology/compiled-row.ts .github/row-binaryen \
+            base/api/cfc-authoring.ts 'runtime/ui/src/v2/row-components*.ts' \
+            base/pattern-language base/pattern-compiler docs/specs/compiled-row-runtime \
+            docs/specs/agent-harness \
+            docs/history/plans/compiled-row-runtime .github/workflows/compiled-row-core.yml; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+            if git diff --quiet HEAD^1 HEAD -- runtime/shell runtime/lib-shell runtime/ui \
+              deno.jsonc deno.lock; then
+              echo "skip_browser=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - &native-toolchain
+        name: 🔧 Install the workspace toolchain
+        if: &build steps.changes.outputs.unchanged != 'true'
+        run: rustup show
+
+      # One writer per ref keeps the dependency cache shared across jobs.
+      - &rust-cache
+        name: 🔧 Restore Rust dependencies
+        if: *build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: &rust-dependencies
+          workspaces: runtime/core
+          shared-key: compiled-row
+          cache-bin: "false"
+          save-if: ${{ github.job == 'rust' }}
+
+      - name: 🔎 Check the catalog and results script
+        if: *build
+        run: |
+          python3 -B check-test-catalog.py
+          python3 -B -m unittest test_results.py floors/test_check_test_catalog.py
+          python3 -B harness/records/read_examples.py
+
+      - name: 🔎 Check formatting
+        if: *build
+        run: cargo fmt --all --check
+
+      - name: 🏗️ Compile Topics scale fixtures
+        if: *build
+        working-directory: .
+        run: deno run -A --frozen base/pattern-compiler/test/harness/topics-scale.ts --prepare
+
+      - name: 🧪 Run native tests
+        if: *build
+        run: |
+          # Keep the features the server's dev-dependencies contribute to
+          # the workspace even though its tests run on another runner.
+          cargo test --locked --workspace \
+            --exclude commonfabric-core-workloads --exclude commonfabric-core-server \
+            --features commonfabric-core-server/measure,commonfabric-core-store/test-support
+
+      - name: 🧪 Check native pattern language table parity
+        if: *build
+        working-directory: .
+        run: deno test -A --frozen base/pattern-language/test/table-parity.test.ts --shuffle=$(deno task -q test-seed)
+
+      - name: 🧪 Run showcase model tests
+        if: *build
+        working-directory: .
+        run: deno test -A --frozen --shuffle=$(deno task -q test-seed) patterns/showcase/iframe-*/*.test.mts
+
+  rust-server:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - *checkout
+      - *native-deno
+      - *core-changes
+      - *native-toolchain
+      - *rust-cache
+
+      - name: 🧪 Run native server tests
+        if: *build
+        run: |
+          # The server's signed worker fixture launches the sibling binary.
+          cargo build --locked -p harness-binary --bin cf-harness
+          cargo test --locked -p commonfabric-core-server
+
+  rust-workloads:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - *checkout
+      - *native-deno
+      - *core-changes
+      - *native-toolchain
+      - *rust-cache
+
+      - name: 🧪 Run native workload tests
+        if: *build
+        run: cargo test --locked -p commonfabric-core-workloads
+
+      - name: 🔎 Check native and WebAssembly lints
+        if: *build
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --target wasm32-unknown-unknown --all-targets -- -D warnings
+          cargo clippy --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --all-targets -- -D warnings
+
+      - name: 🔎 Compare both ABI builds and reject the UTF-16 mutant
+        if: *build
+        run: bash tests/two_builds/run.sh
+
+      - name: 🧪 Run WebAssembly tests
+        if: *build
+        run: |
+          cargo test --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --lib
+          cargo test --locked --workspace --target wasm32-unknown-unknown --lib
+
+  harness-kit:
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - *checkout
+
+      - name: 🔎 Check for harness changes
+        id: harness
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- runtime/core \
+            docs/specs/agent-harness 'docs/specs/compiled-row-runtime/2[6-9]-*.md' \
+            .github/workflows/compiled-row-core.yml; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 🔧 Install the workspace toolchain
+        if: &kit steps.harness.outputs.unchanged != 'true'
+        run: rustup show
+
+      - name: 🔧 Restore Rust dependencies
+        if: *kit
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: *rust-dependencies
+
+      - name: 🧪 Run the harness kit against the Rust binary
+        if: *kit
+        run: |
+          cargo test --locked -p harness-kit
+          cargo test --locked -p harness-binary --test scenarios
+
+      - name: 🧪 Test the Fabric provider against a signed deployment
+        if: *kit
+        run: |
+          cargo build --locked -p commonfabric-core-cf --bin cf
+          cargo test --locked -p harness-binary --test fabric -- --include-ignored
+
+      - name: 🧪 Run the harness kit against harnesses with defects
+        if: *kit
+        run: cargo test --locked -p harness-binary --features faults --test faults
+
+      - name: 🧪 Check that a release of the harness has no defect
+        if: *kit
+        run: cargo test --locked -p harness-binary --test release -- --ignored
+
+  browser-tools:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *core-changes
+
+      - &browser-deno
+        name: 🔧 Set up Deno
+        if: &browser steps.changes.outputs.skip_browser != 'true'
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - &browser-toolchain
+        name: 🔧 Install the workspace toolchain
+        if: *browser
+        working-directory: runtime/core
+        run: rustup show
+
+      - name: 🔧 Restore Rust dependencies
+        if: *browser
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: compiled-row-release
+          cache-bin: "false"
+
+      - name: 🏗️ Build the release binaries and fixture tools
+        if: *browser
+        run: |
+          deno run -A --frozen runtime/client/scripts/native-fixture.ts "$RUNNER_TEMP/tools"
+          tar -C "$RUNNER_TEMP/tools" -cf "$RUNNER_TEMP/tools.tar" .
+
+      - name: 📤 Upload the browser tools
+        if: *browser
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: browser-tools
+          path: ${{ runner.temp }}/tools.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  client-tools:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *core-changes
+      - *browser-deno
+      - *browser-toolchain
+      - name: 🔧 Restore Rust dependencies
+        if: *browser
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: *rust-dependencies
+      - &chrome
+        name: 🔧 Verify Playwright and its stable Chrome channel
+        if: *browser
+        working-directory: runtime/client
+        run: |
+          deno run -A --frozen playwright-core --version
+          if ! test -x /opt/google/chrome/chrome; then
+            deno run -A --frozen playwright-core install --with-deps chrome
+          fi
+          test -x /opt/google/chrome/chrome
+
+      - name: 🏗️ Build the client test helpers
+        if: *browser
+        working-directory: runtime/core
+        run: |
+          cargo build --locked -p commonfabric-core-abi --example browser_vectors
+          cargo build --locked --manifest-path ../client/integration/native/Cargo.toml --target-dir target
+          tar -cf "$RUNNER_TEMP/screen.tar" -C target/debug row-review -C examples browser_vectors
+          # Select the exact test executable even when Cargo restores older builds.
+          cargo test --locked -p commonfabric-core-server --test space_admin_wire --no-run \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/artifacts.jsonl"
+          wire=$(jq -er 'select(.target.name == "space_admin_wire" and .executable) | .executable' "$RUNNER_TEMP/artifacts.jsonl")
+          cp "$wire" target/debug/space_admin_wire
+          # The test binary embeds Cargo's absolute path to its debug server.
+          tar -cf "$RUNNER_TEMP/wire.tar" target/debug/space_admin_wire target/debug/commonfabric-row-server
+
+      - name: 📤 Upload the screen test helpers
+        if: *browser
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: client-screen-helpers
+          path: ${{ runner.temp }}/screen.tar
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: 📤 Upload the wire test and its server
+        if: *browser
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: client-wire-helpers
+          path: ${{ runner.temp }}/wire.tar
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: 🧪 Run host and protocol tests with the tooling Wasm module
+        if: *browser
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            runtime/client/test/host.test.ts runtime/client/test/protocol.test.ts
+
+      - name: 🧪 Run the harness console browser test
+        if: *browser
+        working-directory: runtime/harness-console
+        run: deno task console-browser-test
+
+      - name: 🧪 Run the offline inspector tests
+        if: *browser
+        working-directory: runtime/core
+        run: |
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          export CARGO_TARGET_DIR="$PWD/target"
+          cd "$GITHUB_WORKSPACE"
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) runtime/state-inspector/row/
+
+  browser-tests:
+    name: ${{ matrix.lane }}
+    needs: [browser-tools, client-tools, wasm-budget]
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [
+          client-and-patterns,
+          client-integration,
+          client-screen,
+          shell,
+          scale-and-compiler,
+        ]
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *core-changes
+      - *browser-deno
+      - *chrome
+      - name: 🔧 Install WebKit for the shell host tests
+        if: &shell steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'shell'
+        working-directory: runtime/client
+        run: |
+          # The native client's web views run WebKit. Deno's Node layer
+          # stops while Playwright unpacks WebKit, so Node installs the
+          # version the package pins.
+          npx -y "$(grep -o 'playwright-core@[0-9.]*' deno.jsonc)" install --with-deps webkit
+
+      - name: 📥 Download the browser tools
+        if: *browser
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: browser-tools
+          path: ${{ runner.temp }}
+
+      - name: 📥 Download the packaged shell
+        if: *browser
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: browser-assets
+          path: ${{ runner.temp }}/release/row-assets
+
+      - name: 📥 Download the screen test helpers
+        if: &screen steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'client-screen'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: client-screen-helpers
+          path: ${{ runner.temp }}
+
+      - name: 🔧 Unpack the screen test helpers
+        if: *screen
+        run: tar -C "$RUNNER_TEMP/release" -xf "$RUNNER_TEMP/screen.tar"
+
+      - name: 📥 Download the wire test and its server
+        if: &client steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'client-and-patterns'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: client-wire-helpers
+          path: ${{ runner.temp }}
+
+      - name: 🔧 Restore the wire test server at its Cargo path
+        if: *client
+        working-directory: runtime/core
+        run: |
+          tar -xf "$RUNNER_TEMP/wire.tar"
+          mv target/debug/space_admin_wire "$RUNNER_TEMP/release/"
+
+      - name: 🔧 Unpack the browser tools
+        if: *browser
+        run: |
+          tar -C "$RUNNER_TEMP/release" -xf "$RUNNER_TEMP/tools.tar"
+          echo "CF_TEST_BIN_DIR=$RUNNER_TEMP/release" >> "$GITHUB_ENV"
+          echo "CF_TEST_BROWSER_WASM=$RUNNER_TEMP/release/row-assets/commonfabric_core_wasm.wasm" >> "$GITHUB_ENV"
+
+      - name: 🔧 Locate the scale fixtures
+        if: steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'scale-and-compiler'
+        run: |
+          # The scale harness resolves browser Wasm beside the release directory.
+          ln -s "$CF_TEST_BIN_DIR/row-assets" "$RUNNER_TEMP/browser"
+          echo "CF_RELEASE_DIR=$CF_TEST_BIN_DIR" >> "$GITHUB_ENV"
+          echo "CF_FIXTURE=$CF_TEST_BIN_DIR/fixtures/runtime/client/demo/fixtures.rs" >> "$GITHUB_ENV"
+
+      - name: 🔎 Check and execute compiled row patterns
+        if: *client
+        run: |
+          deno task check-iframe-bundles
+          deno task check-row-patterns
+          "$CF_TEST_BIN_DIR/cf" test patterns/ --seed "$(deno task -q test-seed)"
+          "$CF_TEST_BIN_DIR/cf" test runtime/core/workloads/mail/main.test.ts --seed "$(deno task -q test-seed)"
+
+      - name: 🧪 Exercise showcase guests in Chrome
+        if: *client
+        run: deno test -A --frozen --shuffle=$(deno task -q test-seed) patterns/showcase/iframe-guests.test.mts
+
+      - name: 🧪 Run native client browser and unit tests
+        if: *client
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            --ignore=runtime/client/integration/ \
+            --ignore=runtime/client/test/host.test.ts \
+            --ignore=runtime/client/test/protocol.test.ts runtime/client/
+
+      - name: 🧪 Run scale, mount, vector and compiler tests
+        if: steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'scale-and-compiler'
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            runtime/fuse/row-mount/ \
+            runtime/core/workloads/tests/ base/pattern-compiler/test/
+
+      - name: 🧪 Run native client integration tests
+        if: steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'client-integration'
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            --ignore=runtime/client/integration/screen.browser.test.ts \
+            --ignore=runtime/client/integration/parity-browser.test.ts \
+            --ignore=runtime/client/integration/trusted.browser.test.ts \
+            --ignore=runtime/client/integration/demo-scrubber.browser.test.ts \
+            runtime/client/integration/
+
+      - name: 🧪 Run screen, parity, trusted interaction and scrubber tests
+        if: *screen
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            runtime/client/integration/screen.browser.test.ts \
+            runtime/client/integration/parity-browser.test.ts \
+            runtime/client/integration/trusted.browser.test.ts \
+            runtime/client/integration/demo-scrubber.browser.test.ts
+
+      - name: 🧪 Run the shell against the native server and packaged assets
+        if: *shell
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            runtime/shell/test/row-shell-browser.test.ts \
+            runtime/shell/test/row-host-browser.test.ts \
+            runtime/shell/test/row-auth-browser.test.ts \
+            runtime/shell/test/row-history-scrubber.test.ts \
+            runtime/shell/test/row-shell-live.test.ts \
+            runtime/shell/test/row-assets.test.ts \
+            runtime/shell/test/row-entry.test.ts
+
+  wasm-budget:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - *checkout
+      - *core-changes
+      - *browser-deno
+      - *browser-toolchain
+
+      - name: 🏗️ Build the browser startup module
+        if: *browser
+        run: |
+          npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
+          export PATH="$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin:$PATH"
+          bash wasm/build-browser.sh "$RUNNER_TEMP/row-browser.wasm"
+
+      - name: 🔎 Enforce the CORE-17 browser startup budget
+        if: *build
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin:$PATH"
+          mv target/browser "$RUNNER_TEMP/first-browser-target"
+          bash wasm/build-browser.sh "$RUNNER_TEMP/rebuilt.wasm"
+          cmp "$RUNNER_TEMP/row-browser.wasm" "$RUNNER_TEMP/rebuilt.wasm" # CORE-18
+          ./check-wasm-size.sh --browser-abi target/browser/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          ./check-wasm-size.sh --enforce --browser-abi "$RUNNER_TEMP/row-browser.wasm"
+          deno run --allow-read --frozen wasm/collaborative.test.mjs "$RUNNER_TEMP/row-browser.wasm"
+
+      - name: 🏗️ Package the shell with the browser startup module
+        if: *browser
+        working-directory: .
+        run: |
+          CF_TEST_BROWSER_WASM="$RUNNER_TEMP/row-browser.wasm" deno task row-assets --out "$RUNNER_TEMP/row-assets"
+          cmp "$RUNNER_TEMP/row-browser.wasm" "$RUNNER_TEMP/row-assets/commonfabric_core_wasm.wasm"
+
+      - name: 📤 Upload the packaged shell
+        if: *browser
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: browser-assets
+          path: ${{ runner.temp }}/row-assets
+          retention-days: 1
+          if-no-files-found: error

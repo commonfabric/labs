@@ -2,7 +2,7 @@ import {
   getLoggerCountsBreakdown,
   getLoggerErrorMessagesBreakdown,
 } from "@commonfabric/logger";
-import type { PendingRequestDiagnostic } from "@commonfabric/runtime-client";
+type PendingRequestDiagnostic = { msgId: number; type: string; ageMs: number };
 
 import { describeThrown } from "./describe-thrown.ts";
 import type { Page } from "./page.ts";

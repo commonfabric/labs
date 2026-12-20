@@ -1,0 +1,375 @@
+/** One-use root prompts for device registration and delegation changes. */
+
+import {
+  type Deployment,
+  DeviceIdentity,
+  generateRecoveryPhrase,
+  readKeyFile,
+  type RecordStatement,
+  registerHome,
+  type RootPrompt,
+  signingKeyFromRecoveryPhrase,
+  signingKeyFromSeed,
+} from "@commonfabric/lib-shell/row";
+
+import {
+  consumeDeviceLinkFragment,
+  type DeviceLinkFragment,
+} from "../lib/device-link.ts";
+import { element } from "./controls.ts";
+import { brandMark } from "./navigation.ts";
+
+const invalidLink =
+  "That sign-in link was invalid and has been cleared from the address bar.";
+
+/** Requires a gesture in the visible dialog before accepting a credential. */
+function button(label: string, run: () => void) {
+  const control = element("button", label);
+  control.onclick = (event) => {
+    if (event.isTrusted && control.closest("dialog:modal")) run();
+  };
+  return control;
+}
+
+/** Gives each prompt its own controls and clears them on every transition. */
+function identityDialog(register: boolean, current?: string, renewing = false) {
+  const result = Promise.withResolvers<
+    Awaited<ReturnType<RootPrompt>> | undefined
+  >();
+  const dialog = element("dialog");
+  dialog.setAttribute("aria-labelledby", "identity-title");
+  const style = element(
+    "style",
+    `
+    .row-auth { box-sizing:border-box; width:min(28rem,94vw); padding:1.5rem;
+      color:var(--font-color); background:var(--shell-surface); border-radius:1rem;
+      font:1rem/1.45 system-ui; border:1px solid var(--shell-divider); box-shadow:0 12px 36px #133b3210 }
+    .row-auth::backdrop { background:var(--bg-primary) }
+    .row-shell ~ .row-auth::backdrop { background:var(--shell-overlay-bg) }
+    .row-auth .row-brand { display:flex; align-items:center; gap:.6rem;
+      font-size:.875rem; font-weight:600; margin-bottom:1.5rem }
+    .row-auth svg { display:block }
+    .row-auth input::file-selector-button { background:var(--shell-highlight); color:var(--shell-accent);
+      border:none; border-radius:5px; padding:.4rem .6rem; cursor:pointer;
+      font:inherit; font-weight:550; margin-right:.6rem }
+    .row-auth h2 { margin:0; font-size:1.35rem }
+    .row-auth p { margin:.75rem 0 }
+    .row-auth button, .row-auth textarea, .row-auth input[type=file] {
+      display:block; box-sizing:border-box; width:100%; font:inherit;
+      border:1px solid light-dark(#a4b6b7,#64748b); border-radius:.5rem; padding:.6rem; margin:.6rem 0 }
+    .row-auth button { cursor:pointer; color:inherit; background:var(--shell-highlight); font-weight:600 }
+    .row-auth button.primary { background:var(--shell-action); color:white; border-color:transparent }
+    .row-auth button:disabled { opacity:.5; cursor:default }
+    .row-auth button:hover:enabled { border-color:var(--font-color) }
+    .row-auth code { display:block; overflow-wrap:anywhere; font-size:.9rem }
+    .row-auth [role=alert] { color:var(--shell-danger) }
+    .row-auth .words { padding:1rem; background:var(--shell-highlight); border-radius:.5rem;
+      font:1rem/1.8 var(--font-primary); user-select:all }
+    .row-auth label { display:block; margin-top:1rem; font-weight:500 }
+  `,
+  );
+  dialog.className = "row-auth";
+  const title = element("h2");
+  title.id = "identity-title";
+  const notice = element("p");
+  notice.setAttribute("role", "alert");
+  const input = element("textarea");
+  const file = element("input");
+  const words = element("p");
+  const cancel = () => result.resolve(undefined);
+  let entropy: Uint8Array | undefined;
+
+  /** Releases the previous screen's credentials before rendering another. */
+  function clear() {
+    entropy?.fill(0);
+    entropy = undefined;
+    input.value = "";
+    file.value = "";
+    words.textContent = "";
+    notice.textContent = "";
+    dialog.replaceChildren();
+  }
+
+  function screen(heading: string, ...content: HTMLElement[]) {
+    title.textContent = heading;
+    const brand = element("div", "Common Fabric");
+    brand.className = "row-brand";
+    brand.prepend(brandMark());
+    dialog.replaceChildren(style, brand, title, ...content);
+    dialog.scrollTop = 0;
+  }
+
+  /** Keeps validation failures in the prompt so the user can correct them. */
+  function submit(phrase: string) {
+    try {
+      result.resolve(signingKeyFromRecoveryPhrase(phrase));
+    } catch (error) {
+      notice.textContent = error instanceof Error
+        ? error.message
+        : "Invalid recovery phrase.";
+    }
+  }
+
+  /** Presents the only copy of a new phrase until the user saves it. */
+  function create() {
+    clear();
+    const { phrase, did } = generateRecoveryPhrase();
+    words.className = "words";
+    words.textContent = phrase;
+    const copy = button("Copy phrase", async () => {
+      try {
+        await navigator.clipboard.writeText(words.textContent);
+        copy.textContent = "Copied";
+      } catch {
+        if (copy.isConnected) {
+          notice.textContent = "Select the words and copy them manually.";
+        }
+      }
+    });
+    const saved = element("input");
+    saved.type = "checkbox";
+    const label = element("label");
+    label.append(saved, " I've saved my recovery phrase");
+    const confirm = button("Create identity & sign in", () => {
+      if (saved.checked) submit(words.textContent);
+    });
+    confirm.disabled = true;
+    confirm.className = "primary";
+    saved.onchange = () => confirm.disabled = !saved.checked;
+    screen(
+      "Save your recovery phrase",
+      element(
+        "p",
+        "Keep these 24 words private and in order. Anyone with them can sign in as you.",
+      ),
+      words,
+      copy,
+      notice,
+      element("code", did),
+      label,
+      confirm,
+      button("Back", () => methods()),
+    );
+  }
+
+  /** Keeps file import available alongside the recovery options. */
+  function methods(message = "") {
+    clear();
+    notice.textContent = message;
+    const use = button("Use Passphrase", () => {
+      clear();
+      input.rows = 4;
+      input.autocomplete = "off";
+      input.autocapitalize = "off";
+      input.spellcheck = false;
+      input.setAttribute("autocorrect", "off");
+      input.setAttribute("aria-label", "24-word recovery phrase");
+      const submitPhrase = button(
+        "Sign in with passphrase",
+        () => submit(input.value),
+      );
+      submitPhrase.className = "primary";
+      screen(
+        "Use Passphrase",
+        element("p", "Enter your 24-word recovery phrase."),
+        input,
+        notice,
+        submitPhrase,
+        button("Back", () => methods()),
+      );
+      input.focus();
+    });
+    use.className = "primary";
+    file.type = "file";
+    file.setAttribute("aria-label", "Identity key file");
+    file.onchange = async () => {
+      const selected = file.files?.[0];
+      if (!selected) return;
+      try {
+        const key = await readKeyFile(selected);
+        if (file.files?.[0] === selected) result.resolve(key);
+      } catch {
+        if (file.files?.[0] !== selected) return;
+        file.value = "";
+        notice.textContent = "Choose a 32-byte identity key file.";
+      }
+    };
+    const label = element("label", "Import Key File");
+    label.append(file);
+    screen(
+      renewing
+        ? "Renew access on this device"
+        : register
+        ? "Sign in on this device"
+        : "Verify your identity",
+      element(
+        "p",
+        renewing
+          ? "Your device access expires within an hour. Sign in again to renew it for 24 hours, or cancel to keep using your remaining time."
+          : register
+          ? "Only a delegated device key is saved in this browser."
+          : "Use your recovery phrase or identity key file to authorize this change.",
+      ),
+      notice,
+      use,
+      ...(register && !renewing ? [button("Create New Identity", create)] : []),
+      label,
+      button("Cancel", cancel),
+    );
+    dialog.oncancel = cancel;
+  }
+
+  /** Replaces an unanswered prompt when another link arrives. */
+  function show(link: DeviceLinkFragment) {
+    if (link.kind !== "entropy") {
+      methods(link.kind === "malformed" ? invalidLink : "");
+    } else {
+      clear();
+      entropy = link.entropy;
+      const did = signingKeyFromSeed(entropy.slice()).did;
+      const back = () => current ? cancel() : methods();
+      const accept = button("Sign in", () => {
+        if (
+          entropy && document.hasFocus() && navigator.userActivation.isActive
+        ) {
+          result.resolve(signingKeyFromSeed(entropy));
+        }
+      });
+      accept.className = "primary";
+      const decline = button("Cancel", back);
+      decline.autofocus = true;
+      screen(
+        "Sign in with linked key?",
+        element(
+          "p",
+          "Continue only if you created this link for your own identity.",
+        ),
+        element("code", did),
+        ...(current && current !== did
+          ? [
+            element("p", "This will replace the identity on this device."),
+            element("code", current),
+          ]
+          : []),
+        accept,
+        decline,
+      );
+      dialog.oncancel = (event) => {
+        event.preventDefault();
+        back();
+      };
+    }
+    if (!dialog.open) {
+      document.body.append(dialog);
+      dialog.showModal();
+    }
+  }
+
+  // A reconnect can replace the page while a link awaits confirmation.
+  const observer = new MutationObserver(() => {
+    if (!dialog.isConnected) cancel();
+  });
+  observer.observe(document.body, { childList: true });
+  dialog.onclose = cancel;
+  globalThis.addEventListener("pagehide", cancel, { once: true });
+  const answer = result.promise.finally(() => {
+    globalThis.removeEventListener("pagehide", cancel);
+    observer.disconnect();
+    clear();
+    dialog.close();
+    dialog.remove();
+  });
+  return { show, answer };
+}
+
+/** Requests an existing root for just one issuance or revocation. */
+export const promptRoot: RootPrompt = async () => {
+  const prompt = identityDialog(false);
+  prompt.show({ kind: "absent" });
+  const key = await prompt.answer;
+  if (!key) throw new Error("Authorization canceled");
+  return key;
+};
+
+/** Queues links during deployment discovery and handles later identity changes. */
+export function deviceLogin(
+  initial: DeviceLinkFragment,
+  report: (error: unknown) => void,
+) {
+  let pending = initial;
+  let active: ReturnType<typeof identityDialog> | undefined;
+  let remember: { server: Deployment; record: RecordStatement } | undefined;
+  let now = () => BigInt(Date.now());
+
+  function discardPending() {
+    if (pending.kind === "entropy") pending.entropy.fill(0);
+    pending = { kind: "absent" };
+  }
+
+  /** Scrubs a new fragment even when a prompt or deployment request is open. */
+  function changed() {
+    const link = consumeDeviceLinkFragment();
+    if (link.kind === "absent") return;
+    if (active) {
+      active.show(link);
+      return;
+    }
+    discardPending();
+    pending = link;
+    if (remember) {
+      signIn(remember.server, remember.record).then((device) => {
+        if (device) location.reload();
+      }).catch(report);
+    }
+  }
+
+  globalThis.addEventListener("hashchange", changed);
+  globalThis.addEventListener("pagehide", dispose, { once: true });
+
+  function dispose() {
+    globalThis.removeEventListener("pagehide", dispose);
+    globalThis.removeEventListener("hashchange", changed);
+    discardPending();
+  }
+
+  /** Starts the delegation lifetime only once the user supplies a signer. */
+  async function signIn(server: Deployment, record: RecordStatement) {
+    try {
+      const current = await DeviceIdentity.restore(localStorage, now);
+      const renewing = !!current && pending.kind === "absent";
+      if (renewing && !current.needsRenewal) return current;
+      active = identityDialog(true, current?.principal, renewing);
+      active.show(pending);
+      pending = { kind: "absent" };
+      const root = await active.answer;
+      if (!root) return;
+      if (renewing && root.did !== current.principal) {
+        throw new Error("Renew access with the original identity.");
+      }
+      await registerHome(server, root);
+      return await DeviceIdentity.link(
+        localStorage,
+        () => Promise.resolve(root),
+        now() + 86_400_000n,
+        record,
+        now,
+      );
+    } finally {
+      active = undefined;
+      discardPending();
+    }
+  }
+
+  return {
+    dispose,
+    discardPending,
+    async authenticate(server: Deployment, record: RecordStatement) {
+      if (server.now) now = server.now;
+      remember = { server, record };
+      const device = await signIn(server, record) ??
+        await DeviceIdentity.restore(localStorage, now);
+      if (!device) throw new Error("Sign-in canceled");
+      return device;
+    },
+  };
+}

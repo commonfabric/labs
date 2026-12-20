@@ -1,933 +1,380 @@
-/** A space default pattern whose ordered panel occurrences own composition. */
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
+
+/**
+ * A Loom: a shared workspace that is one space. The space's member relation
+ * says who belongs; this root keeps the title, the panels, and one row per
+ * member saying how that member appears here.
+ */
 
 import {
-  computed,
+  type AdmitsSender,
+  type BlobRef,
+  type Confidential,
+  type CurrentPrincipal,
   type Default,
   handler,
-  ifElse,
-  NAME,
+  type InstanceRef,
+  isRefused,
+  isUnavailable,
+  members,
+  myRole,
   pattern,
+  type PatternState,
+  type PerSession,
   type PerUser,
-  spaceMembers,
-  spaceOf,
-  type Stream,
+  type Principal,
+  principalOf,
+  type RepresentsCurrentUser,
+  type RequiresOwner,
   UI,
-  type VNode,
-  wish,
-  Writable,
-} from "commonfabric";
-import FabriChatRoom from "../fabrichat/room.tsx";
-import { ensureFileStore } from "../fabrifile/store.tsx";
-import { joinAsViewer } from "../social-space/join-as-viewer.ts";
-import { memberSet, type SpaceMember } from "../social-space/member-set.ts";
-import { participantsLink } from "../social-space/participants.ts";
-import {
-  admitPanel,
-  assertRemovable,
-  externalUrl,
-  insertionIndex,
-  validatePanel,
-} from "./admission.tsx";
-import type {
-  BindMeetingRequest,
-  ChatRoomCell,
-  ChatRoomChoice,
-  LoomInput,
-  LoomOutput,
-  LoomStyle,
-  MeetingAssociationCell,
-  Panel,
-  PanelAdmission,
-  PanelPosition,
-  PanelRetarget,
-  PanelTitle,
-  ParticipantProfile,
-  PortableMeetingIdentity,
-  Presentation,
-  PrivatePanel,
-  ViewerState,
-} from "./schemas.tsx";
-import { addParticipant, rosterProfiles } from "./participants.tsx";
+  type Wish,
+} from "@commonfabric/pattern-language";
 
-type State = {
-  panels: Writable<Writable<Panel>[]>;
-  presentation: Writable<Presentation>;
-};
+import { Note } from "./note.tsx";
 
-/** Return occurrences whose target differs from the complete piece link. */
-function withoutPiece(
-  list: readonly Writable<Panel>[],
-  piece: Writable<unknown>,
-): Writable<Panel>[] {
-  return list.filter((panel) => {
-    const value = panel.get();
-    return value.kind !== "piece" || !value.piece.equalLinks(piece);
+type Private<T> = Confidential<
+  T,
+  readonly [{
+    type: "https://commonfabric.org/cfc/atom/User";
+    subject: CurrentPrincipal;
+  }]
+>;
+
+/** What a member's public profile exports (`patterns/system/profile`). */
+export interface ProfileView {
+  profile?: { principal: Principal; displayName: string; picture?: BlobRef };
+}
+
+/** Panels use their own labels and require no exports from the target. */
+// deno-lint-ignore no-empty-interface -- The compiler checks this empty set of exports structurally.
+export interface Shown {}
+
+/** A panel points at an instance in this space or in another one. */
+export interface Panel {
+  label: string;
+  piece: InstanceRef<Shown>;
+  addedBy: RepresentsCurrentUser<Principal>;
+}
+
+/** How one member appears here. Only that member writes it. */
+export interface Member {
+  principal: RepresentsCurrentUser<Principal>;
+  displayName: string;
+  profile?: InstanceRef<ProfileView>;
+}
+
+interface Hidden {
+  panel: Panel;
+}
+
+export interface LoomState {
+  title: Default<string, "Untitled">;
+  style: Default<string, "plain">;
+  panels: Default<Panel[], []>;
+  people: Default<Member[], []>;
+  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
+  hidden: PerUser<Private<Default<Hidden[], []>>>;
+  draft: PerSession<Default<string, "">>;
+  invitee?: PerSession<Principal>;
+}
+
+type Panels = Pick<LoomState, "panels">;
+
+/** An owner of this space, by its member relation (LANG-129). */
+function isOwner(principal: Principal): boolean {
+  return members().some((m) => m.subject === principal && m.role === "owner");
+}
+
+/** The name of the member's own profile where it names them, else the copy. */
+function shownName(row: Member): string {
+  if (row.profile === undefined) return row.displayName;
+  // Check availability before reading the profile in the viewer's session.
+  if (isUnavailable(row.profile.profile)) return row.displayName;
+  const record = row.profile.profile;
+  if (record === undefined) return row.displayName;
+  if (principalOf(record.principal, "represents-principal") === row.principal) {
+    return record.displayName;
+  }
+  return row.displayName;
+}
+
+/** The adder of a panel, or an owner, may change it. */
+function mayChange(panel: Panel, principal: Principal): void {
+  if (panel.addedBy !== principal && !isOwner(principal)) {
+    throw new Error(
+      "Only whoever added this panel, or an owner, can change it.",
+    );
+  }
+}
+
+const retitle = handler<
+  RequiresOwner<{ title: string }>,
+  Pick<LoomState, "title">
+>(
+  ({ title }, state) => {
+    const text = title.trim();
+    if (text === "") throw new Error("Enter a title.");
+    state.title = text;
+  },
+);
+
+const restyle = handler<
+  RequiresOwner<{ style: string }>,
+  Pick<LoomState, "style">
+>(
+  ({ style }, state) => {
+    state.style = style;
+  },
+);
+
+const addPanel = handler<{ label: string; piece: InstanceRef<Shown> }, Panels>(
+  ({ label, piece }, state, { issuer }) => {
+    const text = label.trim();
+    if (text === "") throw new Error("Enter a label.");
+    state.panels.push({ label: text, piece, addedBy: issuer });
+  },
+);
+
+/** Makes a note in this Loom's space and adds it, so every member can open it. */
+const newPanel = handler<{ label: string }, Panels>(
+  ({ label }, state, { issuer }) => {
+    const text = label.trim();
+    if (text === "") throw new Error("Enter a label.");
+    const piece: InstanceRef<Shown> = Note({ title: text });
+    state.panels.push({ label: text, piece, addedBy: issuer });
+  },
+);
+
+const relabelPanel = handler<{ panel: Panel; label: string }, Panels>(
+  ({ panel, label }, state, { issuer }) => {
+    mayChange(panel, issuer);
+    const text = label.trim();
+    if (text === "" || !state.panels.includes(panel)) {
+      throw new Error("Enter a label for a panel of this Loom.");
+    }
+    panel.label = text;
+  },
+);
+
+const movePanel = handler<{ panel: Panel; after: Panel }, Panels>(
+  ({ panel, after }, state, { issuer }) => {
+    mayChange(panel, issuer);
+    if (!state.panels.includes(panel) || !state.panels.includes(after)) {
+      throw new Error("Both panels must belong to this Loom.");
+    }
+    state.panels.moveAfter(panel, after);
+  },
+);
+
+const removePanel = handler<{ panel: Panel }, Panels>(
+  ({ panel }, state, { issuer }) => {
+    mayChange(panel, issuer);
+    if (state.panels.includes(panel)) state.panels.remove(panel);
+  },
+);
+
+/**
+ * Writes or refreshes the sender's own row. A profile is kept only when it
+ * names the sender, so nobody shows another principal's profile here.
+ */
+const join = handler<
+  AdmitsSender<{ displayName?: string; profile?: InstanceRef<ProfileView> }>,
+  Pick<LoomState, "people" | "profile">
+>(({ displayName, profile }, state, { issuer }) => {
+  const ref = profile ?? state.profile;
+  let fallback = (displayName ?? "").trim();
+  if (ref !== undefined) {
+    const record = ref.profile;
+    if (
+      record === undefined ||
+      principalOf(record.principal, "represents-principal") !== issuer
+    ) {
+      if (profile !== undefined) {
+        throw new Error("That profile does not name you.");
+      }
+    } else if (fallback === "") {
+      fallback = record.displayName.trim();
+    }
+  }
+  if (fallback === "") throw new Error("Enter a name.");
+  const verified = ref !== undefined && ref.profile !== undefined &&
+      principalOf(ref.profile.principal, "represents-principal") === issuer
+    ? ref
+    : undefined;
+  const mine = state.people.find((m) => m.principal === issuer);
+  if (mine !== undefined) state.people.remove(mine);
+  state.people.push({
+    principal: issuer,
+    displayName: fallback,
+    profile: verified,
   });
-}
+});
 
-/** Throws unless `panel` is one of the occurrences in `list`. */
-function assertInLoom(
-  list: readonly Writable<Panel>[],
-  panel: Writable<Panel>,
-): void {
-  if (!list.some((existing) => existing.equals(panel))) {
-    throw new Error("The panel is no longer in this Loom");
-  }
-}
-
-/**
- * Whether `hidden`, the occurrences a viewer has hidden, holds `panel`. A
- * viewer who has never hidden a panel may read no list at all, which hides
- * nothing.
- */
-function isHidden(
-  hidden: readonly Writable<Panel>[] | undefined,
-  panel: Writable<Panel>,
-): boolean {
-  return (hidden ?? []).some((entry) => entry.equals(panel));
-}
-
-/** The shared panels one viewer has not hidden, in the shared order. */
-function shownPanels(
-  shared: readonly Writable<Panel>[],
-  hidden: readonly Writable<Panel>[] | undefined,
-): Writable<Panel>[] {
-  return shared.filter((panel) => !isHidden(hidden, panel));
-}
-
-/**
- * The private panels anchored to `panel`, which a viewer is shown just ahead
- * of it while it is shown, in the order of the private list.
- */
-function privatePanelsBefore(
-  privates: readonly PrivatePanel[] | undefined,
-  panel: Writable<Panel>,
-): Writable<Panel>[] {
-  return (privates ?? [])
-    .filter((entry) => entry.before?.equals(panel) === true)
-    .map((entry) => entry.panel);
-}
-
-/**
- * The private panels a viewer is shown after every shared one: those anchored
- * to none of the panels in `shown`, in the order of the private list.
- */
-function trailingPrivatePanels(
-  shown: readonly Writable<Panel>[],
-  privates: readonly PrivatePanel[] | undefined,
-): Writable<Panel>[] {
-  return (privates ?? [])
-    .filter((entry) =>
-      !shown.some((panel) => entry.before?.equals(panel) === true)
-    )
-    .map((entry) => entry.panel);
-}
-
-/**
- * The panels one viewer is shown: the shared ones they have not hidden, in the
- * shared order, with each of their private panels just ahead of the shared one
- * it is anchored to, or after all of them while that one is not shown. Private
- * panels anchored alike keep the order of the private list.
- */
-function viewerList(
-  shared: readonly Writable<Panel>[],
-  hidden: readonly Writable<Panel>[] | undefined,
-  privates: readonly PrivatePanel[] | undefined,
-): Writable<Panel>[] {
-  const shown = shownPanels(shared, hidden);
-  return [
-    ...shown.flatMap((
-      panel,
-    ) => [...privatePanelsBefore(privates, panel), panel]),
-    ...trailingPrivatePanels(shown, privates),
-  ];
-}
-
-const removePiece = handler<{ piece: Writable<unknown> }, State>(
-  ({ piece }, { panels, presentation }) => {
-    const list = panels.get();
-    const next = withoutPiece(list, piece);
-    // Every occurrence of the piece goes or none does: one that another
-    // principal added refuses the whole unregistration.
-    for (const panel of list) {
-      if (!next.some((kept) => kept.equals(panel))) {
-        assertRemovable(panel, panels);
-      }
+/** Removes the row of a principal the member relation no longer lists. */
+const forget = handler<
+  RequiresOwner<{ member: Member }>,
+  Pick<LoomState, "people">
+>(
+  ({ member }, state) => {
+    if (members().some((m) => m.subject === member.principal)) {
+      throw new Error("That person is still a member.");
     }
-    panels.set(next);
-    const current = presentation.get();
-    presentation.set({
-      stagedPanels: current.stagedPanels.filter((panel) =>
-        next.some((member) => member.equals(panel))
-      ),
-      ...(current.focusedPanel &&
-          next.some((member) => member.equals(current.focusedPanel!))
-        ? { focusedPanel: current.focusedPanel }
-        : {}),
-    });
+    if (state.people.includes(member)) state.people.remove(member);
   },
 );
 
-const removePanel = handler<{ panel: Writable<Panel> }, State>(
-  ({ panel }, { panels, presentation }) => {
-    const list = panels.get();
-    if (list.some((existing) => existing.equals(panel))) {
-      assertRemovable(panel, panels);
+const hide = handler<AdmitsSender<{ panel: Panel }>, Pick<LoomState, "hidden">>(
+  ({ panel }, state) => {
+    if (!state.hidden.some((h) => h.panel === panel)) {
+      state.hidden.push({ panel });
     }
-    panels.set(list.filter((existing) => !existing.equals(panel)));
-    const current = presentation.get();
-    presentation.set({
-      stagedPanels: current.stagedPanels.filter((existing) =>
-        !existing.equals(panel)
-      ),
-      ...(current.focusedPanel && !current.focusedPanel.equals(panel)
-        ? { focusedPanel: current.focusedPanel }
-        : {}),
-    });
   },
 );
 
-const movePanel = handler<PanelPosition, State>(
-  ({ panel, before }, { panels }) => {
-    const list = panels.get();
-    assertInLoom(list, panel);
-    insertionIndex(list, before);
-    if (before?.equals(panel)) return;
-    const next = list.filter((existing) => !existing.equals(panel));
-    next.splice(insertionIndex(next, before), 0, panel);
-    panels.set(next);
+const unhide = handler<
+  AdmitsSender<{ panel: Panel }>,
+  Pick<LoomState, "hidden">
+>(
+  ({ panel }, state) => {
+    for (const h of state.hidden) {
+      if (h.panel === panel) state.hidden.remove(h);
+    }
   },
 );
 
-const setPresentation = handler<Presentation, State>(
-  (event, { panels, presentation }) => {
-    const list = panels.get();
-    const staged = event.stagedPanels;
-    for (let i = 0; i < staged.length; i++) {
-      if (!list.some((panel) => panel.equals(staged[i]))) {
-        throw new Error("A staged panel is no longer in this Loom");
-      }
-      if (staged.slice(0, i).some((panel) => panel.equals(staged[i]))) {
-        throw new Error("Staged panels must be unique");
-      }
-    }
-    if (
-      event.focusedPanel &&
-      !staged.some((panel) => panel.equals(event.focusedPanel!))
-    ) {
-      throw new Error("The focused panel must be staged");
-    }
-    presentation.set({
-      stagedPanels: staged,
-      ...(event.focusedPanel ? { focusedPanel: event.focusedPanel } : {}),
-    });
+/** The step the space control sends after a grant or a revocation (CLIENT-93). */
+const granted = handler<
+  RequiresOwner<{ subject: Principal; role: string }>,
+  Panels
+>(
+  () => {},
+);
+
+const revoked = handler<
+  RequiresOwner<{ subject: Principal; role: string }>,
+  Panels
+>(
+  () => {},
+);
+
+const editDraft = handler<
+  { detail: { value: string } },
+  Pick<LoomState, "draft">
+>(
+  ({ detail }, state) => {
+    state.draft = detail.value;
   },
 );
 
-/**
- * Names `room` as the Loom's chat room, or clears it when the event names
- * none; of the root's other handlers, only `ensureChatRoom` changes it, and
- * only while it names none. The room must live in the Loom's own space, so
- * that its members, the principals its space's access list admits, are the
- * Loom's. The designation is independent of the panels: it persists while no
- * panel shows the room, and a reader that needs to know whether one does looks
- * for the room among the piece panels.
- *
- * @throws When `room` lives in another space.
- */
-const setChatRoom = handler<ChatRoomChoice, { chatRoom: ChatRoomCell }>(
-  ({ room }, { chatRoom }) => {
-    // `chatRoom` holds a record rather than a link, so its space is the
-    // Loom's.
-    if (room !== undefined && spaceOf(room) !== spaceOf(chatRoom)) {
-      throw new Error("The chat room must be in this Loom's space");
-    }
-    chatRoom.set(room === undefined ? {} : { room });
+const pickInvitee = handler<{ value: Principal }, Pick<LoomState, "invitee">>(
+  ({ value }, state) => {
+    state.invitee = value;
   },
 );
 
-/**
- * Names a new FabriChat room as the Loom's chat room, unless the Loom names
- * one already, in which case it changes nothing. The room is the Loom's
- * space's own chat: it lives in that space, is not its root, and has no
- * `about`, so its participants are the ones this root lists. It is not added
- * as a panel, nor to the piece registry, so it never appears as one. Whatever
- * may call `setChatRoom` may call this.
- */
-const ensureChatRoom = handler<void, { chatRoom: ChatRoomCell }>(
-  (_, { chatRoom }) => {
-    if (chatRoom.get().room !== undefined) return;
-    chatRoom.set({ room: FabriChatRoom({}) });
-  },
-);
-
-/** Returns the supported portable keys when `value` carries their full contract. */
-function portableMeetingIdentity(
-  value: unknown,
-): PortableMeetingIdentity | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return undefined;
-  if (!("scheme" in value) || value.scheme !== "ical-uid-slot") {
-    return undefined;
-  }
-  const itemKey = "item_key" in value ? value.item_key : undefined;
-  const occurrenceKey = "occurrence_key" in value
-    ? value.occurrence_key
-    : undefined;
-  if (
-    typeof itemKey !== "string" || itemKey.length !== 64 ||
-    !/^[0-9a-f]{64}$/.test(itemKey) ||
-    typeof occurrenceKey !== "string" || occurrenceKey.length !== 64 ||
-    !/^[0-9a-f]{64}$/.test(occurrenceKey)
-  ) return undefined;
-  return {
-    scheme: "ical-uid-slot",
-    item_key: itemKey,
-    occurrence_key: occurrenceKey,
-  };
-}
-
-/**
- * Binds an empty Loom to one meeting key and confirms a same-key replay.
- * A matching binding can acquire portable evidence once; conflicting evidence
- * leaves the association intact. Legacy replays preserve portable metadata.
- * The identity arrives as raw event data so invalid values remain visible to
- * the validator instead of being omitted by a typed projection.
- * A different key or unrecognized stored value leaves the association intact.
- * The read participates in the handler transaction, so competing bindings
- * retry against the association that committed first. A request whose reply
- * cell is the association itself changes nothing and gets no response, since
- * any response would replace the association. A reply cell within or above the
- * association is not detected: a cell can be compared with another only for
- * identity.
- */
-const bindMeeting = handler<
-  BindMeetingRequest,
-  {
-    meeting: MeetingAssociationCell;
-    storedFields: Writable<
-      Record<string, unknown> | Default<Record<PropertyKey, never>>
-    >;
-  }
->((event, { meeting, storedFields }) => {
-  const { key, portableIdentity, reply } = event;
-  if (reply?.equals(meeting)) return;
-  if (
-    typeof key !== "string" || key.length !== 64 || !/^[0-9a-f]{64}$/.test(key)
-  ) {
-    reply?.set({ status: "invalid-key" });
-    return;
-  }
-  const identity = portableMeetingIdentity(portableIdentity);
-  if ("portableIdentity" in event && identity === undefined) {
-    reply?.set({ status: "invalid-key" });
-    return;
-  }
-  // The untyped field projection retains a malformed `key` that the typed
-  // view would omit, so malformed state cannot look like an empty record.
-  // Only a plain record can: a Fabric special object, such as a temporal
-  // value, is an object with no enumerable keys of its own.
-  const current = storedFields.get();
-  const prototype = typeof current === "object" && current !== null
-    ? Object.getPrototypeOf(current)
-    : undefined;
-  if (prototype !== Object.prototype && prototype !== null) {
-    reply?.set({ status: "invalid-state" });
-    return;
-  }
-  if ("key" in current) {
-    const storedKey = meeting.get()?.key;
-    if (
-      typeof storedKey !== "string" || storedKey.length !== 64 ||
-      !/^[0-9a-f]{64}$/.test(storedKey)
-    ) {
-      reply?.set({ status: "invalid-state" });
-      return;
-    }
-    if (storedKey !== key) {
-      reply?.set({ status: "conflict", key: storedKey });
-      return;
-    }
-    if (identity !== undefined) {
-      if ("portableIdentity" in current) {
-        const storedIdentity = portableMeetingIdentity(
-          meeting.get()?.portableIdentity,
-        );
-        if (storedIdentity === undefined) {
-          reply?.set({ status: "invalid-state" });
-          return;
-        }
-        if (
-          storedIdentity.item_key !== identity.item_key ||
-          storedIdentity.occurrence_key !== identity.occurrence_key
-        ) {
-          reply?.set({ status: "conflict", key: storedKey });
-          return;
-        }
-      } else {
-        meeting.key("portableIdentity").set(identity);
-      }
-    }
-    reply?.set({ status: "already-bound", key: storedKey });
-    return;
-  }
-  if (Object.keys(current).length !== 0) {
-    reply?.set({ status: "invalid-state" });
-    return;
-  }
-  meeting.set(
-    identity === undefined ? { key } : { key, portableIdentity: identity },
+export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
+  const me = viewer;
+  const shown = state.panels.filter((p) =>
+    !state.hidden.some((h) => h.panel === p)
   );
-  reply?.set({ status: "bound", key });
-});
-
-/** The portable appearance a viewer can consume, or no style. */
-function normalizedStyle(selected: LoomStyle): LoomStyle {
-  if (
-    selected === null || !selected || typeof selected.id !== "string" ||
-    /^[a-z][a-z0-9-]{0,63}$/.exec(selected.id)?.[0] !== selected.id ||
-    !["native", "light", "dark"].includes(selected.mode)
-  ) {
-    return null;
-  }
-  return { id: selected.id, mode: selected.mode };
-}
-
-/** Validates and replaces the confirmed appearance in one write. */
-const setStyle = handler<{ style: LoomStyle }, { style: Writable<LoomStyle> }>(
-  (event, { style }) => {
-    const selected = normalizedStyle(event.style);
-    if (event.style !== null && selected === null) {
-      throw new Error("Invalid Loom style identifier or mode");
-    }
-    style.set(selected);
-  },
-);
-
-/** Sets the Loom's title, which is also its name. */
-const retitleLoom = handler<{ title: string }, { title: Writable<string> }>(
-  (event, { title }) => {
-    title.set(event.title);
-  },
-);
-
-/**
- * Sets the title `panel` shows in place of its target's; an empty title
- * clears it, leaving no override for a copy of the panel to carry. Only
- * `titleOverride` is written, so the panel's target and its adder, with the
- * label the root stamped there, stay as they were. Any member may retitle any
- * panel: only removal turns on who added it.
- *
- * @throws When `panel` is not in this Loom.
- */
-const retitlePanel = handler<
-  PanelTitle,
-  { panels: Writable<Writable<Panel>[]> }
->(({ panel, titleOverride }, { panels }) => {
-  assertInLoom(panels.get(), panel);
-  panel.key("titleOverride").set(
-    titleOverride === "" ? undefined : titleOverride,
-  );
-});
-
-/**
- * Points a URL or piece panel at `target` in place, so the occurrence keeps
- * its place in the list, its staging and focus, its title and its adder. Only
- * `kind` and the target's key are written, and a change of kind removes the
- * other kind's key: a write of the whole panel would carry the adder's fields,
- * which only `admitPanel` may write. The target the panel leaves is untouched.
- *
- * @throws When `panel` is not in this Loom, when it is a document, whose
- * content is its producer's, or when `target` names a URL a panel may not hold.
- */
-const retargetPanel = handler<
-  PanelRetarget,
-  { panels: Writable<Writable<Panel>[]> }
->(({ panel, target }, { panels }) => {
-  assertInLoom(panels.get(), panel);
-  const kind = panel.get().kind;
-  if (kind === "document") {
-    throw new Error("A document panel shows its producer's content");
-  }
-  if (target.kind === "url" && externalUrl(target.url) === undefined) {
-    throw new Error("A URL panel requires an HTTP(S) URL without credentials");
-  }
-  if (kind !== target.kind) {
-    panel.update(kind === "url" ? { url: undefined } : { piece: undefined });
-  }
-  if (target.kind === "url") panel.update({ kind: "url", url: target.url });
-  else panel.update({ kind: "piece", piece: target.piece });
-});
-
-/**
- * Hides `panel` from the acting principal's own view of the Loom, in every
- * session of theirs, and from nobody else's; the shared list keeps it.
- * Hiding a panel already hidden changes nothing.
- *
- * @throws When `panel` is not in this Loom.
- */
-const hidePanel = handler<
-  { panel: Writable<Panel> },
-  {
-    panels: Writable<Writable<Panel>[]>;
-    hiddenPanels: Writable<Writable<Panel>[]>;
-  }
->(({ panel }, { panels, hiddenPanels }) => {
-  assertInLoom(panels.get(), panel);
-  hiddenPanels.addUnique(panel);
-});
-
-/**
- * Adds `panel` to the acting principal's private panels, which nobody else is
- * shown, just ahead of `before` among the shared ones, or after all of them.
- * The occurrence must live in a space other than the Loom's: every member may
- * read what the Loom's space holds, so a private panel is private by the access
- * list of the space it lives in. Adding one already among them changes
- * nothing.
- *
- * @throws When `panel` lives in the Loom's space, when it is a URL panel whose
- * URL a panel may not hold, or when `before` is not in this Loom.
- */
-const addPrivatePanel = handler<
-  PanelPosition,
-  {
-    panels: Writable<Writable<Panel>[]>;
-    privatePanels: Writable<PrivatePanel[]>;
-  }
->(({ panel, before }, { panels, privatePanels }) => {
-  if (spaceOf(panel) === spaceOf(panels)) {
-    throw new Error("A private panel must live outside the Loom's space");
-  }
-  validatePanel(panel.get());
-  insertionIndex(panels.get(), before);
-  const list = privatePanels.get() ?? [];
-  if (list.some((entry) => entry.panel.equals(panel))) return;
-  privatePanels.set([
-    ...list,
-    before === undefined ? { panel } : { panel, before },
-  ]);
-});
-
-/**
- * Takes `panel` off the acting principal's private panels. The occurrence
- * itself, in its own space, is left as it is.
- */
-const removePrivatePanel = handler<
-  { panel: Writable<Panel> },
-  { privatePanels: Writable<PrivatePanel[]> }
->(({ panel }, { privatePanels }) => {
-  const list = privatePanels.get() ?? [];
-  const next = list.filter((entry) => !entry.panel.equals(panel));
-  if (next.length !== list.length) privatePanels.set(next);
-});
-
-/**
- * Moves one of the acting principal's private panels to show just ahead of
- * `before`: a shared occurrence, or another of their private panels, whose
- * anchor it then takes. Without `before`, it shows after every shared panel,
- * last among the private panels shown there.
- *
- * @throws When `panel` is not one of the acting principal's private panels, or
- * when `before` is neither in this Loom nor one of them.
- */
-const movePrivatePanel = handler<
-  PanelPosition,
-  {
-    panels: Writable<Writable<Panel>[]>;
-    privatePanels: Writable<PrivatePanel[]>;
-  }
->(({ panel, before }, { panels, privatePanels }) => {
-  const list = privatePanels.get() ?? [];
-  if (!list.some((entry) => entry.panel.equals(panel))) {
-    throw new Error("The panel is not one of your private panels");
-  }
-  const rest = list.filter((entry) => !entry.panel.equals(panel));
-  if (before === undefined) {
-    privatePanels.set([...rest, { panel }]);
-    return;
-  }
-  if (panels.get().some((shared) => shared.equals(before))) {
-    privatePanels.set([...rest, { panel, before }]);
-    return;
-  }
-  const index = rest.findIndex((entry) => entry.panel.equals(before));
-  if (index < 0) {
-    throw new Error("The insertion anchor is no longer in this Loom");
-  }
-  const anchor = rest[index].before;
-  privatePanels.set([
-    ...rest.slice(0, index),
-    anchor === undefined ? { panel } : { panel, before: anchor },
-    ...rest.slice(index),
-  ]);
-});
-
-/**
- * Shows `panel` again in the acting principal's own view. A panel that is not
- * hidden, including one no longer in the Loom, is left alone.
- */
-const unhidePanel = handler<
-  { panel: Writable<Panel> },
-  { hiddenPanels: Writable<Writable<Panel>[]> }
->(({ panel }, { hiddenPanels }) => {
-  hiddenPanels.removeByValue(panel);
-});
-
-/** Present one linked occurrence without reading a piece's protected fields. */
-function renderPanel(panel: Writable<Panel>) {
-  const value = panel.get();
-  if (value.kind === "piece") {
-    return (
-      <cf-vstack gap="2">
-        {value.titleOverride ? <h3>{value.titleOverride}</h3> : null}
-        <cf-cell-link $cell={value.piece}>Open piece</cf-cell-link>
-        <cf-render $cell={value.piece} />
-      </cf-vstack>
-    );
-  }
-  if (value.kind === "url") {
-    const url = externalUrl(value.url);
-    if (url === undefined) {
-      return <p>This panel requires an HTTP(S) URL without credentials.</p>;
-    }
-    return (
-      <cf-vstack gap="2">
-        <h3>{value.titleOverride || url}</h3>
-        <a href={url} target="_blank" rel="noopener noreferrer">
-          Open in new tab
-        </a>
-        <p>If this page cannot be embedded, open it in a new tab.</p>
-        <iframe
-          src={url}
-          title={value.titleOverride || "External page"}
-          sandbox="allow-scripts allow-forms allow-popups"
-          referrerPolicy="no-referrer"
-          style={{ width: "100%", height: "360px", border: "0" }}
-        />
-      </cf-vstack>
-    );
-  }
-  const document = value.content.get()?.source;
-  if (document === undefined) {
-    return <p>This document is unavailable.</p>;
-  }
-  if (document.kind === "page-excerpt") {
-    return (
-      <cf-vstack gap="2">
-        <h3>{value.titleOverride || document.title}</h3>
-        <div style={{ whiteSpace: "pre-wrap" }}>{document.body}</div>
-        <cf-textarea
-          $value={value.content.key("notes")}
-          placeholder="Shared notes"
-        />
-      </cf-vstack>
-    );
-  }
-  return (
-    <cf-vstack gap="2">
-      <h3>{value.titleOverride || document.name}</h3>
-      {document.photo
-        ? <img src={document.photo} alt="" style={{ maxWidth: "96px" }} />
-        : null}
-      {document.channels.map((channel) => (
-        <div>{channel.label || channel.kind}: {channel.value}</div>
-      ))}
-      <cf-textarea
-        $value={value.content.key("notes")}
-        placeholder="Shared notes"
-      />
-    </cf-vstack>
-  );
-}
-
-/**
- * A short name for a hidden panel, without reading a piece's protected fields:
- * its title, else its URL, else its kind.
- */
-function panelLabel(panel: Writable<Panel>): string {
-  const value = panel.get();
-  if (value === undefined) return "A panel no longer in this Loom";
-  if (value.titleOverride) return `Hidden: ${value.titleOverride}`;
-  return value.kind === "url" ? `Hidden: ${value.url}` : `Hidden ${value.kind}`;
-}
-
-/** Standalone view of one linked panel occurrence. */
-export const PanelView = pattern<{ panel: Writable<Panel> }, { [UI]: VNode }>((
-  { panel },
-) => ({
-  [UI]: computed(() => renderPanel(panel)),
-}));
-
-/**
- * The profile `cell` resolves to, or `undefined` when it holds none. A bound
- * profile that has not resolved is an empty cell rather than `undefined`, and
- * linking it would record no profile at all.
- */
-function resolvedProfile(
-  cell: ParticipantProfile | undefined,
-): ParticipantProfile | undefined {
-  const target = cell?.resolveAsCell();
-  return target === undefined || target.get() === undefined
-    ? undefined
-    : target;
-}
-
-/**
- * Duplicates `panel` under the profile this session acts as: the one it
- * claimed in `viewerState`, or else the viewer's `#profile`. With neither, the
- * copy records the principal the duplication acted for. A profile that is not
- * the viewer's own is refused, as `admitPanel` refuses one in any event.
- */
-const duplicateAsViewer = handler<
-  void,
-  {
-    panel: Writable<Panel>;
-    duplicate: Stream<PanelAdmission>;
-    claimed: ParticipantProfile | undefined;
-    wished: ParticipantProfile | undefined;
-  }
->((_, { panel, duplicate, claimed, wished }) => {
-  const profile = resolvedProfile(claimed) ?? resolvedProfile(wished);
-  duplicate.send({ panel, ...(profile === undefined ? {} : { as: profile }) });
-});
-
-const selectPanel = handler<
-  void,
-  { panel: Writable<Panel>; viewerState: Writable<ViewerState> }
->((_, { panel, viewerState }) => {
-  viewerState.key("selectedPanel").set(panel);
-});
-
-export default pattern<LoomInput, LoomOutput>(
-  (
-    {
-      title,
-      style,
-      panels,
-      presentation,
-      participants,
-      chatRoom,
-      fileStore,
-      meeting,
-      hiddenPanels,
-      privatePanels,
-    },
-  ) => {
-    const pieceRegistry = computed(() =>
-      panels.get().flatMap((panel) => {
-        const value = panel.get();
-        return value.kind === "piece" ? [value.piece] : [];
-      })
-    );
-    const roster = computed(() => rosterProfiles(participants));
-    // Only a member may read the space's access list, and a profile lives in
-    // its owner's own space, which may refuse a reader. Both are the reader's
-    // principal's, so the members are derived per user. The binding's name is
-    // its value's cause, the identity of the document that stores it, so
-    // renaming it moves its data.
-    const membersForUser = computed((): PerUser<SpaceMember[]> | undefined =>
-      memberSet(roster, spaceMembers(participants))
-    );
-    const room = computed(() => chatRoom.get().room);
-    const store = computed(() => fileStore.get().store);
-    const viewerPanels = computed(() =>
-      viewerList(panels.get(), hiddenPanels.get(), privatePanels.get())
-    );
-    const trailingPrivates = computed(() =>
-      trailingPrivatePanels(
-        shownPanels(panels.get(), hiddenPanels.get()),
-        privatePanels.get(),
-      )
-    );
-    const state = { panels, presentation };
-    const viewerState = new Writable.perSession<ViewerState>({});
-    const remove = removePanel(state);
-    const move = movePanel(state);
-    const duplicate = admitPanel({ panels, mode: "duplicate" });
-    const viewerProfile = wish<ParticipantProfile>({ query: "#profile" });
-    const join = addParticipant({ roster: participants });
-    const present = setPresentation(state);
-    const hide = hidePanel({ panels, hiddenPanels });
-    const unhide = unhidePanel({ hiddenPanels });
-    const removePrivate = removePrivatePanel({ privatePanels });
+  const roster = members().map((entry) => {
+    const row = state.people.find((p) => p.principal === entry.subject);
     return {
-      [NAME]: title,
-      [UI]: (
-        <cf-theme>
-          <cf-screen>
-            <cf-toolbar slot="header">
-              <h1 slot="start">{title}</h1>
-              <cf-hstack slot="end" gap="2" wrap>
-                <cf-button
-                  onClick={() =>
-                    present.send({ stagedPanels: [...panels.get()] })}
-                >
-                  Stage all
-                </cf-button>
-                <cf-button onClick={() => present.send({ stagedPanels: [] })}>
-                  Clear stage
-                </cf-button>
-                <cf-button
-                  onClick={() =>
-                    present.send({
-                      stagedPanels: [...presentation.get().stagedPanels],
-                    })}
-                >
-                  Clear focus
-                </cf-button>
-              </cf-hstack>
-            </cf-toolbar>
-            <cf-vscroll>
-              <cf-vstack gap="4" padding="4">
-                {panels.map((panel) =>
-                  ifElse(
-                    computed(() => !isHidden(hiddenPanels.get(), panel)),
-                    <cf-vstack gap="4">
-                      {computed(() =>
-                        privatePanelsBefore(privatePanels.get(), panel)
-                      ).map((mine) => (
-                        <cf-card>
-                          <cf-hstack gap="2" wrap>
-                            <span>Only you see this panel</span>
-                            <cf-button
-                              onClick={() =>
-                                removePrivate.send({ panel: mine })}
-                            >
-                              Remove from my view
-                            </cf-button>
-                          </cf-hstack>
-                          {computed(() => renderPanel(mine))}
-                        </cf-card>
-                      ))}
-                      <cf-card>
-                        <cf-hstack gap="2" wrap>
-                          <cf-button
-                            onClick={selectPanel({ panel, viewerState })}
-                          >
-                            {viewerState.key("selectedPanel").equals(panel)
-                              ? "Selected in this session"
-                              : "Select"}
-                          </cf-button>
-                          <cf-button
-                            onClick={duplicateAsViewer({
-                              panel,
-                              duplicate,
-                              claimed: viewerState.key("actingProfile"),
-                              wished: viewerProfile.result,
-                            })}
-                          >
-                            Duplicate
-                          </cf-button>
-                          <cf-button onClick={() => remove.send({ panel })}>
-                            Remove
-                          </cf-button>
-                          <cf-button onClick={() => hide.send({ panel })}>
-                            Hide for me
-                          </cf-button>
-                          <cf-button
-                            onClick={() =>
-                              move.send({ panel, before: panels.get()[0] })}
-                          >
-                            Move first
-                          </cf-button>
-                          <cf-button onClick={() => move.send({ panel })}>
-                            Move last
-                          </cf-button>
-                          <cf-button
-                            disabled={!presentation.get().stagedPanels.some((
-                              member,
-                            ) => member.equals(panel))}
-                            onClick={() =>
-                              present.send({
-                                stagedPanels: [
-                                  ...presentation.get().stagedPanels,
-                                ],
-                                focusedPanel: panel,
-                              })}
-                          >
-                            {presentation.get().focusedPanel?.equals(panel)
-                              ? "Focused for everyone"
-                              : "Focus"}
-                          </cf-button>
-                          <span>
-                            {presentation.get().stagedPanels.some((member) =>
-                                member.equals(panel)
-                              )
-                              ? "Staged for everyone"
-                              : "Not staged"}
-                          </span>
-                        </cf-hstack>
-                        {/* Stateless panel views need no durable child setup by READ viewers. */}
-                        {computed(() => renderPanel(panel))}
-                      </cf-card>
-                    </cf-vstack>,
-                    null,
-                  )
-                )}
-                {trailingPrivates.map((panel) => (
-                  <cf-card>
-                    <cf-hstack gap="2" wrap>
-                      <span>Only you see this panel</span>
-                      <cf-button
-                        onClick={() => removePrivate.send({ panel })}
-                      >
-                        Remove from my view
-                      </cf-button>
-                    </cf-hstack>
-                    {computed(() => renderPanel(panel))}
-                  </cf-card>
-                ))}
-                {hiddenPanels.map((panel) => (
-                  <cf-hstack gap="2">
-                    <span>{computed(() => panelLabel(panel))}</span>
-                    <cf-button onClick={() => unhide.send({ panel })}>
-                      Show
-                    </cf-button>
-                  </cf-hstack>
-                ))}
-              </cf-vstack>
-            </cf-vscroll>
-          </cf-screen>
-        </cf-theme>
-      ),
-      title,
-      style: normalizedStyle(style.get()),
-      panels,
-      presentation,
-      pieceRegistry,
-      viewerState,
-      addPiece: admitPanel({ panels, mode: "piece" }),
-      removePiece: removePiece(state),
-      addPanel: admitPanel({ panels, mode: "panel" }),
-      removePanel: remove,
-      movePanel: move,
-      duplicatePanel: duplicate,
-      setPresentation: present,
-      participants: participantsLink(participants),
-      members: membersForUser,
-      addParticipant: join,
-      joinAsViewer: joinAsViewer({ join, profile: viewerProfile.result }),
-      chatRoom: room,
-      setChatRoom: setChatRoom({ chatRoom }),
-      ensureChatRoom: ensureChatRoom({ chatRoom }),
-      fileStore: store,
-      ensureFileStore: ensureFileStore({ fileStore }),
-      fileStoreRecord: fileStore,
-      meeting,
-      bindMeeting: bindMeeting({ meeting, storedFields: meeting }),
-      setStyle: setStyle({ style }),
-      retitleLoom: retitleLoom({ title }),
-      retitlePanel: retitlePanel({ panels }),
-      retargetPanel: retargetPanel({ panels }),
-      hiddenPanels,
-      viewerPanels,
-      hidePanel: hide,
-      unhidePanel: unhide,
-      privatePanels,
-      addPrivatePanel: addPrivatePanel({ panels, privatePanels }),
-      removePrivatePanel: removePrivate,
-      movePrivatePanel: movePrivatePanel({ panels, privatePanels }),
+      subject: entry.subject,
+      role: entry.role,
+      joined: row !== undefined,
+      name: row === undefined ? "" : shownName(row),
     };
-  },
-);
+  });
+  const rename = retitle(state);
+  return {
+    title: state.title,
+    style: state.style,
+    role: myRole(),
+    canAdminister: myRole() === "owner",
+    panels: shown.map((p) => ({
+      piece: p.piece,
+      label: p.label,
+      addedBy: p.addedBy,
+      mine: p.addedBy === me,
+      open: !isRefused(myRole(p.piece)),
+    })),
+    rows: shown,
+    hiddenRows: state.panels.filter((p) =>
+      state.hidden.some((h) => h.panel === p)
+    ),
+    people: state.people.map((p) => ({
+      principal: p.principal,
+      displayName: p.displayName,
+    })),
+    peopleRows: state.people,
+    roster,
+    retitle: rename,
+    restyle: restyle(state),
+    addPanel: addPanel(state),
+    newPanel: newPanel(state),
+    relabelPanel: relabelPanel(state),
+    movePanel: movePanel(state),
+    removePanel: removePanel(state),
+    join: join(state),
+    forget: forget(state),
+    hide: hide(state),
+    unhide: unhide(state),
+    granted: granted(state),
+    revoked: revoked(state),
+    [UI]: (
+      <section>
+        <h2>{state.title}</h2>
+        {myRole() === "owner" && (
+          <div>
+            <cf-input
+              aria-label="Loom title"
+              value={state.draft}
+              oncf-input={editDraft(state)}
+            />
+            <button
+              type="button"
+              onClick={() => rename({ title: state.draft })}
+            >
+              Rename
+            </button>
+          </div>
+        )}
+        {shown.map((p) =>
+          isRefused(myRole(p.piece))
+            ? <p>{p.label}: only some members can open this</p>
+            : (
+              <details>
+                <summary>{p.label}</summary>
+                {p.piece}
+              </details>
+            )
+        )}
+        <h3>Members</h3>
+        {roster.map((m) => (
+          <p>
+            {m.joined ? m.name : "Not yet joined"} {m.role}{" "}
+            {m.subject !== undefined && <cf-principal value={m.subject} />}
+          </p>
+        ))}
+        {myRole() === "owner" && (
+          <details>
+            <summary>Add a member</summary>
+            <cf-principal-input oncf-change={pickInvitee(state)} />
+            {state.invitee !== undefined && (
+              <cf-space-act
+                act="grant"
+                subject={state.invitee}
+                role="owner"
+                verb="granted"
+              />
+            )}
+          </details>
+        )}
+      </section>
+    ),
+  };
+});
+
+export default Loom;

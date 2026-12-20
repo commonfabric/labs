@@ -1,0 +1,161 @@
+{
+  "about": "The step after a tool call: the request sends the reasoning back before the call, the call under the identifiers the service gave it, and the call's output.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-responses.test.ts, \"reasoning items are replayed on the following turn\"",
+  "format": "responses",
+  "entry": {
+    "stream": false
+  },
+  "request": {
+    "session": "run-responses",
+    "model": {
+      "gateway": "main",
+      "model": "gpt-5.6-terra"
+    },
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read the notes."
+      },
+      {
+        "kind": "model",
+        "calls": [
+          {
+            "call": "call-0123456789abcdef01234567",
+            "tool": "read_file",
+            "input": {}
+          }
+        ],
+        "continuation": {
+          "format": "responses",
+          "model": "gpt-5.6-terra",
+          "output": [
+            {
+              "encrypted_content": "encrypted-reasoning-blob",
+              "id": "rs_1",
+              "type": "reasoning"
+            },
+            {
+              "call_id": "call-1",
+              "id": "fc_1",
+              "type": "function_call"
+            }
+          ]
+        }
+      },
+      {
+        "kind": "outcome",
+        "call": "call-0123456789abcdef01234567",
+        "tool": "read_file",
+        "outcome": {
+          "disposition": {
+            "state": "ok"
+          },
+          "view": {
+            "text": "file contents"
+          }
+        }
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/responses",
+  "sent": {
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "input": [
+      {
+        "content": [
+          {
+            "text": "Read the notes.",
+            "type": "input_text"
+          }
+        ],
+        "role": "user"
+      },
+      {
+        "encrypted_content": "encrypted-reasoning-blob",
+        "id": "rs_1",
+        "type": "reasoning"
+      },
+      {
+        "arguments": "{}",
+        "call_id": "call-1",
+        "id": "fc_1",
+        "name": "read_file",
+        "type": "function_call"
+      },
+      {
+        "call_id": "call-1",
+        "output": "file contents",
+        "type": "function_call_output"
+      }
+    ],
+    "model": "gpt-5.6-terra",
+    "parallel_tool_calls": true,
+    "prompt_cache_key": "run-responses",
+    "store": false,
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "description": "Read a file",
+        "name": "read_file",
+        "parameters": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "strict": null,
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "json": {
+      "id": "resp_1",
+      "object": "response",
+      "output": [
+        {
+          "content": [
+            {
+              "annotations": [],
+              "text": "All set.",
+              "type": "output_text"
+            }
+          ],
+          "id": "msg_2",
+          "role": "assistant",
+          "status": "completed",
+          "type": "message"
+        }
+      ],
+      "status": "completed"
+    }
+  },
+  "expect": {
+    "text": "All set."
+  }
+}

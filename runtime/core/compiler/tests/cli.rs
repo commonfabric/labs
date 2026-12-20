@@ -1,0 +1,242 @@
+//! Checks the developer entry point against the in-process and framed compilers.
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
+    isolated::{read_frame, write_frame},
+};
+use commonfabric_core_ir::plan::{PlanHash, decode_plan};
+use commonfabric_core_verify::{InstalledPlan, verify_plan_with_imports};
+use serde_json::Value;
+
+const BIN: &str = env!("CARGO_BIN_EXE_commonfabric-compiler");
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("compiler-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn compile(entry: &Path, out: &Path, flags: &[&str]) -> Output {
+    Command::new(BIN)
+        .arg("--compile")
+        .arg(entry)
+        .arg("--out-dir")
+        .arg(out)
+        .args(flags)
+        .output()
+        .unwrap()
+}
+
+fn manifest(out: &Path, output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap()
+}
+
+fn frames(out: &Path, artifact: &Value) -> (Vec<u8>, Vec<u8>) {
+    let read = |key: &str| fs::read(out.join(artifact[key].as_str().unwrap())).unwrap();
+    (read("plan"), read("debug"))
+}
+
+#[test]
+fn lunch_poll_files_match_in_process_and_zero_argument_worker_bytes() {
+    let dir = Temp::new("lunch");
+    let out = dir.0.join("compiled");
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../base/pattern-language/survey/lunch-poll/main.tsx");
+    let request = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), fs::read_to_string(&entry).unwrap())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    };
+    let response = compile_in_process(&request);
+    let mut child = Command::new(BIN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write_frame(child.stdin.take().unwrap(), &request.encode().unwrap()).unwrap();
+    let frame = read_frame(child.stdout.take().unwrap()).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(frame, response.encode().unwrap());
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        ..
+    } = response
+    else {
+        panic!()
+    };
+    let summary = manifest(&out, compile(&entry, &out, &[]));
+    assert_eq!(summary["entry"], "main.tsx");
+    assert_eq!(summary["links"], serde_json::json!([]));
+    let root = &summary["root"];
+    assert_eq!(root["root"], plan.root);
+    assert_eq!(
+        root["planHash"],
+        plan.plan_hash.map(|b| format!("{b:02x}")).concat()
+    );
+    assert_eq!(root["flows"], plan.flows.len());
+    assert_eq!(frames(&out, root), (plan.plan_bytes, plan.debug_frame));
+    let lock = out.join(summary["lock"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        plan.updated_lock.to_json().unwrap()
+    );
+    let replay = manifest(
+        &out,
+        compile(&entry, &out, &["--check-lock", lock.to_str().unwrap()]),
+    );
+    assert_eq!(replay["root"], *root);
+}
+
+#[test]
+fn follows_only_reachable_imports_and_reconciles_an_explicit_lock() {
+    let dir = Temp::new("links");
+    let out = dir.0.join("out");
+    let entry = dir.0.join("main.tsx");
+    let lock = dir.0.join("pattern.lock");
+    let file = lock.to_str().unwrap();
+    fs::create_dir(dir.0.join("components")).unwrap();
+    fs::write(
+        dir.0.join("components/index.ts"),
+        "export {Label} from '../label';",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("label.tsx"),
+        r#"
+import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+export const Label=pattern((s:PatternState<{name:string}>)=>({[UI]:<p>{s.name}</p>}));
+"#,
+    )
+    .unwrap();
+    fs::write(dir.0.join("unused.ts"), "invalid syntax!").unwrap();
+    let source = r#"
+import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+import {Label} from './components';
+export const Page=pattern((s:PatternState<{name:string}>)=>({[UI]:<Label name={s.name}/>}));
+"#;
+    fs::write(&entry, source).unwrap();
+    let summary = manifest(&out, compile(&entry, &out, &["--init-lock", file]));
+    assert_eq!(summary["links"].as_array().unwrap().len(), 1);
+    let (child, debug) = frames(&out, &summary["links"][0]);
+    let child_plan = decode_plan(&[child.as_slice(), &debug].concat()).unwrap();
+    let hash = verify_plan_with_imports(&child_plan.executable, &[])
+        .unwrap()
+        .hash();
+    let installed = InstalledPlan::install_with_imports(&child, hash, &[]).unwrap();
+    let (root, debug) = frames(&out, &summary["root"]);
+    let plan = decode_plan(&[root.as_slice(), &debug].concat()).unwrap();
+    let verified = verify_plan_with_imports(&plan.executable, &[&installed]).unwrap();
+    let PlanHash(hash) = verified.hash();
+    assert_eq!(
+        summary["root"]["planHash"],
+        hash.map(|b| format!("{b:02x}")).concat()
+    );
+    let original = fs::read_to_string(&lock).unwrap();
+    let view_id = commonfabric_core_compiler::PlanLock::parse(&original)
+        .unwrap()
+        .root_view_id()
+        .unwrap();
+    assert_eq!(summary["rootViewId"], view_id);
+    assert!(
+        plan.executable.views[&commonfabric_core_ir::plan::ViewId(view_id)]
+            .template
+            .is_some()
+    );
+    let copy = dir.0.join("copy.lock");
+    let other = dir.0.join("other");
+    let independent = manifest(
+        &other,
+        compile(&entry, &other, &["--init-lock", copy.to_str().unwrap()]),
+    );
+    assert_ne!(independent["lineage"], summary["lineage"]);
+    assert!(
+        !compile(&entry, &out, &["--init-lock", file])
+            .status
+            .success()
+    );
+    fs::write(&entry, source.replace("{[UI]", "{value:s.name,[UI]")).unwrap();
+    let failed = compile(&entry, &out, &["--check-lock", file]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("PLAN-11"));
+    assert_eq!(fs::read_to_string(&lock).unwrap(), original);
+    manifest(&out, compile(&entry, &out, &["--lock", file]));
+    let updated = fs::read_to_string(&lock).unwrap();
+    assert_ne!(original, updated);
+    assert_eq!(
+        PlanLock::parse(&updated).unwrap().lineage,
+        PlanLock::parse(&original).unwrap().lineage
+    );
+    manifest(&out, compile(&entry, &out, &["--check-lock", file]));
+}
+
+#[test]
+fn rejects_invalid_imports_and_conflicting_lock_flags_before_publication() {
+    let dir = Temp::new("errors");
+    let entry = dir.0.join("main.ts");
+    let out = dir.0.join("out");
+    for spec in ["./missing", "../outside", "external"] {
+        fs::write(&entry, format!("export * from '{spec}';")).unwrap();
+        let failure = compile(&entry, &out, &[]);
+        assert!(!failure.status.success());
+        let message = String::from_utf8_lossy(&failure.stderr);
+        assert!(
+            message.contains("main.ts:1:") && message.contains("PLAN-3") && message.contains(spec),
+            "{message}"
+        );
+    }
+    let failure = compile(&entry, &out, &["--lock", "one", "--init-lock", "two"]);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("Usage"));
+    assert!(!out.exists());
+}
+
+#[test]
+fn shared_imports_require_a_containing_source_root() {
+    let dir = Temp::new("shared");
+    let child = dir.0.join("child");
+    fs::create_dir(&child).unwrap();
+    let entry = child.join("main.ts");
+    fs::write(&entry, "import { pattern, type PatternState } from '@commonfabric/pattern-language'; import { double } from '../lib.ts'; export default pattern((s:PatternState<{n:number}>)=>({value:double(s.n)}));").unwrap();
+    fs::write(
+        dir.0.join("lib.ts"),
+        "export function double(n:number){return n+n;}",
+    )
+    .unwrap();
+    let out = dir.0.join("out");
+    assert!(!compile(&entry, &out, &[]).status.success());
+    let result = manifest(
+        &out,
+        compile(&entry, &out, &["--root", dir.0.to_str().unwrap()]),
+    );
+    assert_eq!(result["entry"], "child/main.ts");
+    assert!(
+        !compile(&entry, &out, &["--root", out.to_str().unwrap()])
+            .status
+            .success()
+    );
+}

@@ -1,44 +1,38 @@
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
+
+/** Trusted Fact Check Gate Surface with a signed action for each protected write. */
+
 import {
-  computed,
+  type Default,
   handler,
-  NAME,
   pattern,
-  Stream,
+  type PatternState,
   type TrustedActionWriteWithIntegrity,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+  type Verb,
+} from "@commonfabric/pattern-language";
 
+import type { Click } from "./click.ts";
+
+/** Identity of the reviewed surface. */
 export const TRUSTED_FACT_CHECK_GATE_SURFACE = "TrustedFactCheckGateSurface";
+
+/** Evidence that the disclosure was rendered. */
 export const TRUSTED_FACT_CHECK_DISCLAIMER_EVIDENCE =
   "TrustedFactCheckDisclaimerEvidence";
 
+/** Action signed for `releaseFactCheckGate`. */
 const FACT_CHECK_GATE_ACTION = "TrustedApproveFactCheckGate";
 
-export const commitTrustedFactCheckGate = handler<
-  void,
-  {
-    factCheckClaim: Writable<string>;
-    factCheckResult: Writable<string>;
-  }
->((_, { factCheckClaim, factCheckResult }) => {
-  const claim = factCheckClaim.get().trim();
-  factCheckResult.set(
-    claim ? `Fact-check gate opened for: ${claim}` : "",
-  );
-});
+/** Inputs and stored results for Trusted Fact Check Gate Surface. */
+export type TrustedFactCheckGateSurfaceInput = {
+  /** Fact check claim shown for review. */
+  factCheckClaim: Default<string, "">;
 
-export interface TrustedFactCheckGateSurfaceInput {
-  factCheckClaim: Writable<string>;
-  factCheckResult: Writable<string>;
-}
-
-export interface TrustedFactCheckGateSurfaceOutput {
-  [NAME]: string;
-  [UI]: VNode;
+  /** Snapshot committed by `releaseFactCheckGate`. */
   factCheckResult: TrustedActionWriteWithIntegrity<
-    string,
+    Default<string, "">,
     typeof commitTrustedFactCheckGate,
     typeof FACT_CHECK_GATE_ACTION,
     typeof TRUSTED_FACT_CHECK_GATE_SURFACE,
@@ -47,56 +41,51 @@ export interface TrustedFactCheckGateSurfaceOutput {
       typeof TRUSTED_FACT_CHECK_DISCLAIMER_EVIDENCE,
     ]
   >;
-  releaseFactCheckGate: Stream<void>;
-}
+};
 
-export const TrustedFactCheckGateSurface = pattern<
-  TrustedFactCheckGateSurfaceInput,
-  TrustedFactCheckGateSurfaceOutput
->(({ factCheckClaim, factCheckResult }) => {
-  const releaseFactCheckGate = commitTrustedFactCheckGate({
-    factCheckClaim,
-    factCheckResult,
-  });
-
-  return {
-    [NAME]: computed(() => "Trusted Fact Check Gate Surface"),
-    [UI]: (
-      <cf-card
-        id="trusted-fact-check-gate-surface"
-        data-ui-pattern={TRUSTED_FACT_CHECK_GATE_SURFACE}
-        data-ui-event-integrity={`${TRUSTED_FACT_CHECK_GATE_SURFACE} ${TRUSTED_FACT_CHECK_DISCLAIMER_EVIDENCE}`}
-      >
-        <cf-vstack slot="content" gap="3">
-          <cf-heading level={3}>Trusted fact-check gate</cf-heading>
-          <cf-card data-ui-disclosure-kind="trusted-fact-check-disclosure">
-            <cf-vstack slot="content" gap="1">
-              <cf-label>
-                Fact-check the claim before allowing it to leave the trusted
-                boundary.
-              </cf-label>
-            </cf-vstack>
-          </cf-card>
-          <cf-label id="trusted-fact-check-rendered">
-            {TRUSTED_FACT_CHECK_DISCLAIMER_EVIDENCE}
-          </cf-label>
-          <cf-label>{factCheckClaim}</cf-label>
-          <cf-button
-            data-ui-action={FACT_CHECK_GATE_ACTION}
-            onClick={releaseFactCheckGate}
-          >
-            Release after fact-check
-          </cf-button>
-          <cf-card>
-            <cf-vstack slot="content" gap="2">
-              <cf-label>Fact-check result</cf-label>
-              <div id="trusted-fact-check-result">{factCheckResult}</div>
-            </cf-vstack>
-          </cf-card>
-        </cf-vstack>
-      </cf-card>
-    ),
-    factCheckResult,
-    releaseFactCheckGate,
-  };
+/** Releases the claim after the fact-check disclosure. */
+export const commitTrustedFactCheckGate: (
+  state: TrustedFactCheckGateSurfaceInput,
+) => Verb<Click> = handler<Click, TrustedFactCheckGateSurfaceInput>((_, s) => {
+  const claim = s.factCheckClaim.trim();
+  s.factCheckResult = claim !== ""
+    ? `Fact-check gate opened for: ${claim}`
+    : "";
 });
+
+/** Renders the disclosure and controls for Trusted Fact Check Gate Surface. */
+export const TrustedFactCheckGateSurface = pattern((
+  s: PatternState<TrustedFactCheckGateSurfaceInput>,
+) => ({
+  name: "Trusted Fact Check Gate Surface",
+  releaseFactCheckGate: commitTrustedFactCheckGate(s),
+  factCheckResult: s.factCheckResult,
+  [UI]: (
+    <cf-card id="trusted-fact-check-gate-surface">
+      <cf-vstack slot="content" gap="3">
+        <h3>Trusted fact-check gate</h3>
+        <cf-card className="trusted-fact-check-disclosure">
+          <cf-vstack slot="content" gap="1">
+            <span>
+              Fact-check the claim before allowing it to leave the trusted
+              boundary.
+            </span>
+          </cf-vstack>
+        </cf-card>
+        <span id="trusted-fact-check-rendered">
+          {TRUSTED_FACT_CHECK_DISCLAIMER_EVIDENCE}
+        </span>
+        <span>{s.factCheckClaim}</span>
+        <cf-button onClick={commitTrustedFactCheckGate(s)}>
+          Release after fact-check
+        </cf-button>
+        <cf-card>
+          <cf-vstack slot="content" gap="2">
+            <span>Fact-check result</span>
+            <div id="trusted-fact-check-result">{s.factCheckResult}</div>
+          </cf-vstack>
+        </cf-card>
+      </cf-vstack>
+    </cf-card>
+  ),
+}));

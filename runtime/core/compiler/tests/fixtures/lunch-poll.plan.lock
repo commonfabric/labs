@@ -1,0 +1,255 @@
+{
+  "version": 1,
+  "lineage": "6a0d944a05dd00287bed68b3c71f794bbac01e06b957465daacc0361e30faca4",
+  "relations": {
+    "active": {
+      "entry#LunchPoll.options": 1936927154,
+      "entry#LunchPoll.people": 3842450623,
+      "entry#LunchPoll.people.profile/row": 540002363,
+      "entry#LunchPoll.visits": 487392666,
+      "entry#LunchPoll.votes": 3909708596,
+      "entry#LunchPoll/PerSession": 2069942607,
+      "entry#LunchPoll/PerSpace": 1657195043,
+      "entry#LunchPoll/PerUser": 3474901655
+    },
+    "retired": []
+  },
+  "fields": {
+    "487392666": {
+      "active": {
+        "loggedAt": 3208099485,
+        "loggedBy": 2119925131,
+        "title": 54675987,
+        "votes": 237955501
+      },
+      "retired": []
+    },
+    "540002363": {
+      "active": {
+        "name": 419965849,
+        "principal": 393587729
+      },
+      "retired": []
+    },
+    "1657195043": {
+      "active": {
+        "host": 3324115335,
+        "question": 2085788692
+      },
+      "retired": []
+    },
+    "1936927154": {
+      "active": {
+        "addedBy": 2634376248,
+        "imageUrl": 3574992403,
+        "title": 1026454450
+      },
+      "retired": []
+    },
+    "2069942607": {
+      "active": {
+        "confirmReset": 817488760,
+        "optionDraft": 1424007339,
+        "removeTarget": 3843827552
+      },
+      "retired": []
+    },
+    "3474901655": {
+      "active": {
+        "profile": 603295149
+      },
+      "retired": []
+    },
+    "3842450623": {
+      "active": {
+        "issuer": 3525964620,
+        "joinedName": 514759063,
+        "profile": 15203294
+      },
+      "retired": []
+    },
+    "3909708596": {
+      "active": {
+        "mark": 3504000132,
+        "option": 3348315036,
+        "voter": 1620081207
+      },
+      "retired": []
+    }
+  },
+  "derivedSites": {
+    "active": {
+      "entry#LunchPoll/@11/apply:f43fe8c80ad03e50d0d46cf9caa568b191624ac8feccb53b42bef694bef768f4": 1733451948,
+      "entry#LunchPoll/@11/row-member:0bec1b2aaa721e56313ad149a2936ccdb5d576f6d70448440aeef68c579b56c5": 920826079,
+      "entry#LunchPoll/@11/scan:285eb22d3464b9455ea7c12bf0e0663ddc0c11fd630447d28dccf39e28cb3202": 2571686152,
+      "entry#LunchPoll/@11/some:c5d7dabca16720339969b6db0fd1c1d1a2315d96a3c6a17997001b0f9cb2e81e": 2149624756,
+      "entry#LunchPoll/@14/apply:94aacf19330d26d1343acdae1aea9569a9511aaacf3a00c2803918a1d75449af": 3879049557,
+      "entry#LunchPoll/@14/row-member:1377db3dba452c622bba10bb37e4d9f57daf95fd751e906e82f41fd66331e4df": 2046523420,
+      "entry#LunchPoll/@14/scan:daabd93041217c376aa2eb9199a9533df5abf02d0b1765cf0be7eee6ae7456aa": 2879950268,
+      "entry#LunchPoll/@16/@18/group:ebbb2c3b5ddbebb270ee2717fb11a0bbbf530651503c3aa240ac2aee5780d1de": 51628280,
+      "entry#LunchPoll/@16/@18/row-member:ad1de00d074da4aec78efdeff37d454aa5b373b9de91d4815e06c96331a15586": 999627412,
+      "entry#LunchPoll/@16/join:4d7c9da745e91eb892e49403f058ed7b5fe74efefb0d944adaba869d7fadc847": 2733932079,
+      "entry#LunchPoll/@16/row-member:09d0bd5f0d6ed9da90443d6824f78820a1aae6da19b6d6c72b4a32d7f90d1333": 1413410355,
+      "entry#LunchPoll/@16/row-member:8b661912a7246e270d0bbc7aba641c230ce18f17d17b98cb0b951c170e786316": 2494950019,
+      "entry#LunchPoll/@16/row-member:de8fbb47b2875cdc5f781bd4af215f192b85ffd034757fff6e45a85be5f49a9c": 3935565437,
+      "entry#LunchPoll/@16/scan:795439f52ab8731e1e56135d926586becf1abf1a9438e6783cf4fde35bcdb10c": 512728158,
+      "entry#LunchPoll/@23/sort:2e91e77ac7cf0339b98a3ea13287884152167393de0fc9f53c8ea2aee62276ff": 2579916002,
+      "entry#LunchPoll/@26/at:9ea55a02f9aa1647ef33373f2815565583d912b1ccad6f076e2764962309029f": 1599203501,
+      "entry#LunchPoll/@26/count:7937a60f2ba47f3aabe5833de65ef265945a4cd1afce6820239651fd31a0dc80": 2621264855,
+      "entry#LunchPoll/apply:2d4f8b03ef5fb45eb5747e4bf111eb7e423dbd7add6cba6f242eef60a1f3a291": 2781920181,
+      "entry#LunchPoll/apply:352a0aa35c9ec534161d47955ba1c1ba5460f43a1dd97fa75ccc4d69121b41ab": 895972216,
+      "entry#LunchPoll/apply:5106f8b5532c1b0d5328c64e8c5f9b9facba468a03c87152a393c463edf20f0f": 4051835758,
+      "entry#LunchPoll/apply:919577f85d906562504c2f280301ebf06b73139047d4415f83147c90f040d2f3": 4059259684,
+      "entry#LunchPoll/apply:a502e8bc746d3e7cb9faaf7e1887f0fe2e2f074966f85710a2fcf92feafccd04": 1254742996,
+      "entry#LunchPoll/apply:c503fe9bcbbbc6122b78200afcd83f811ca1e0892c65874adcff45204e7d6ff6": 2955792380,
+      "entry#LunchPoll/apply:ec5e19065f71dd193f7852310f5a8813e799388fd5113987edd66daa05b4ff2a": 421901246,
+      "entry#LunchPoll/row-member:0fe7d50cc395e4343f4a8ad159e1899208cf02cdbc94d3803a02d5d005f00532": 4045945117,
+      "entry#LunchPoll/row-member:28a1a816ac848dd70529177e0cd362f858e15926211a718bb7d15e00f445318e": 2361641259,
+      "entry#LunchPoll/row-member:2abd599f11246596afd24087703f37b0ede85582c1b505797c806fa677dc9649": 1497896040,
+      "entry#LunchPoll/row-member:2ce638532b410c6af69e97b1f62f196ade5bf6fb3bff1d61008ddeb235b41542": 4243333683,
+      "entry#LunchPoll/row-member:2d40c28c786687794d7b5ae83423279d5227d362fb05f63a92831576a00649dd": 1063455321,
+      "entry#LunchPoll/row-member:4bc1b2a3a593eef975857f34529d27ba3d42cb976be12503a759232804a43a3e": 3482892089,
+      "entry#LunchPoll/row-member:84e6d13cda24f795dbbd847ac74f8250980e35745aa0085a5aec3bc91e008017": 887940110,
+      "entry#LunchPoll/row-member:da6171c3d56c12b36a10c18303d424d3a0a0293601acf2b96a144fb9d6045e16": 1508486171,
+      "entry#LunchPoll/row-member:fcd2a24a0361315cac50a22642dbc90bf16b7fedaa4570f281280df2b68ddcda": 3062261274,
+      "entry#LunchPoll/scan:45b0842de2b8b76d9c715316fa4d31264221c4c55f2ea545693699a3826e3a5a": 1762882318,
+      "entry#LunchPoll/scan:7395919c83b864a050a0dd555bf82341bc7df12fdeea14cde739667299c087d2": 3244929040,
+      "entry#LunchPoll/scan:931087625142a716110b6a44aac96a0e4c33e8de97fd5e59b769220c481a0aa3": 1515831112,
+      "entry#LunchPoll/scan:c503fe9bcbbbc6122b78200afcd83f811ca1e0892c65874adcff45204e7d6ff6": 2724873646,
+      "entry#LunchPoll/scan:dde36b0481c092c59f9947f39372106be89526dc2fab04bd575d427c226d9152": 1902939234,
+      "entry#LunchPoll/some:62a91371840369b7fa50409069aa46f46dedeb22e880c7b98d25b06073f66531": 2630848693,
+      "entry#addOption/row-create:8a72179b0b88077ba97d2087ed96218e2da1eeab540d72474aba405514989b12": 805708156,
+      "entry#cast/@8/row-member:9f8c995ba861c53535d57f232c7d7ce6102852e237a40dc2d9f1cfe35258c13e": 1426549633,
+      "entry#cast/@8/row-member:b7f496814e37bbdf4b9cdbef43c93d4cff5eee2ceae1d37b5ac91265f8ddae15": 3085290242,
+      "entry#cast/@8/scan:098f3a686208c734531611b37577d439b38773f5e8d1eb4f748e6d56ae5d1a42": 1261767380,
+      "entry#cast/includes:0d9b1289ec8fdf55c411bfb279c1f3fe335914c2c63b6f507b37c07abc6fbdc3": 3038972791,
+      "entry#cast/row-create:036c233f215207f3b035329e9ff3a6e609b7129a93af65bc983290d94cd82384": 1292760676,
+      "entry#cast/row-member:66367ad0ca54585b8739cf9f1efaa2e81f2d39fd770341a99cb40b4f01ca4ef9": 2605442096,
+      "entry#cast/row-member:b46be0cac1205630d08b74ed1fac389ad3daabe2322c5fe0b04c41b994fe6773": 499077359,
+      "entry#cast/row-member:d0c3b99a78cfeae011c9c5bdd829436dd316b3486b9929ec51f396dd057ff47d": 2383431418,
+      "entry#cast/scan:e4477850b1eded10095abce0e03a5843a2fc34e42087617570d1afa724563140": 3075104394,
+      "entry#chooseRemoval/includes:53d5d18598f8462dd90bce6c912549f6583f54ced55e2f5a3b0884690e5ea8f2": 1385030383,
+      "entry#claimHost/row-member:6ac0185a99e6d8f99d463b1ba4397e574f45629a082f1d818f8a95e3dc2e6316": 519987380,
+      "entry#claimHost/scan:2e0b3d394189973594f84ac8b93da5d07821096479ae264ab4fcd19036c77801": 3508767644,
+      "entry#clear/@5/row-member:1fd0b2748c4626e13aab3fac8e3d428943a9a37a8fb8bccbfb04de634c944aff": 389031624,
+      "entry#clear/@5/row-member:bdefd7fe7b0d76d7253904e9d1b4fb5f6a25d25a4463653f4d3fafac0311613c": 2536005509,
+      "entry#clear/@5/scan:2b8e411d63430784d763807de62693b3a96d196dafa797b28bfb7257d57cb8ea": 3367259610,
+      "entry#clearVisits/scan:757198dc3a8c4fddc1e76933c901116b4cd159ac85834a0d9dcefb7feeda9abe": 2392604935,
+      "entry#join/@4/row-member:07067f955a5391cba638ded1dbafab7d5b5b30be84c4d4747ac7693a7ff37098": 618174495,
+      "entry#join/row-create:c3dffee3fd8b2173af1af58b86da2c3f6ee26920ce705548f072dce1c9f7c970": 2814364546,
+      "entry#join/row-member:90488e9be4db68e9154ad0eda630ea6caf9ba6bb269255b389ab20c73241f6c0": 3531295577,
+      "entry#join/scan:2e0b3d394189973594f84ac8b93da5d07821096479ae264ab4fcd19036c77801": 1943773882,
+      "entry#join/scan:87d2302ccfb51438e448a99e1298aa52868b489c64e8940d384415f1a9743092": 2380610110,
+      "entry#logVisit/@10/@13/row-member:a421bd459db887177cd4e93fd603af9697886963be152a3032f409e51a48cb15": 1965051625,
+      "entry#logVisit/@10/@13/scan:0543ed93752e235642027c33d3b5ac20e15a4ea254a3b1cd2adfb4efc5e6090a": 2615328953,
+      "entry#logVisit/@10/includes:bdca88ed8fa5be2b6cee8b6e539e4ef3f6f20ccd98a0da5a4c000abf62342609": 3099547718,
+      "entry#logVisit/@10/row-member:3335f0bb069be48f189f3b72faafbf46624755094901a17d64941311b3bed03d": 2573923941,
+      "entry#logVisit/@10/row-member:4c6baa36013b0d2abcfa730bd26bc0009a8f15eeef83befd62d48a2d846ee148": 1427778312,
+      "entry#logVisit/@10/row-member:8620595291038abec959aa7890e0e09db3563f981274daddd5fbdf2ae8bcab5a": 1563573498,
+      "entry#logVisit/@10/row-member:8e73fa30c720e9763dca7ab57ea55bd3a98a53711766bba0db7d9913c4067be5": 2280567149,
+      "entry#logVisit/@10/row-member:ba224684a9649d11fb46435893c9cd26a95e1035cc6c9077e9d8bd8a43980e56": 393441480,
+      "entry#logVisit/@10/row-member:bdca88ed8fa5be2b6cee8b6e539e4ef3f6f20ccd98a0da5a4c000abf62342609": 840783201,
+      "entry#logVisit/@10/row-member:ddf706a79dc36c703bb5afc2bf91854731209924c98b6072a8f8a34644c6b82e": 1192114517,
+      "entry#logVisit/@10/scan:f09e9e1f5e9d241bb81e1f05181dfbd3942f369b12af67df27480de1c3368b11": 4014882800,
+      "entry#logVisit/@15/row-member:ae4c2cbd9543b5f5070279a6fa92f4710b3f3532d9093a57e3cfa24ccc40e899": 3565855087,
+      "entry#logVisit/@15/scan:f4c65190987d970910f9b32f93cea6ca9ac143bf792e6011ebf009810383ef0f": 3081503263,
+      "entry#logVisit/@7/scan:68acb549c0ba8adbab0a60f18c230f015c863d1183df9eaebc9f9555107ad5fd": 1091967455,
+      "entry#logVisit/@9/row-member:197f09a8d47b111fac5ad182397d860e713f901cc8a89ba92fe7c242850ad706": 2772791985,
+      "entry#logVisit/row-create:8c35ae09cb0429180c4792e664894e0c2aac8aff0cc3d88095784c1a2f86114f": 1713494301,
+      "entry#logVisit/scan:d704d632f4ab0730ff2d756a893ce833e72964635705a4b42c1bee7f2035b31d": 3128021396,
+      "entry#removeOption/includes:53d5d18598f8462dd90bce6c912549f6583f54ced55e2f5a3b0884690e5ea8f2": 953198422,
+      "entry#removeOption/row-member:6efe41edc15f2ee9b812cafc65a3a491657d7f79c1f6aa2c069da65572c69067": 2483885750,
+      "entry#removeOption/scan:c964d4ebf8d52e77856f57a2953c53857f9198e7eb173b6f53bd107c8d252649": 2792563680,
+      "entry#removeVisit/includes:f496d0e494069e43f32b4e6c1ea9393d75c85712728f7ea61ca1c4de279ee5fc": 2241291728,
+      "entry#resetBallot/scan:bb1662f74812be89b0d1c08627905d7dd0e5f7016c7f45425b647ab21fc539c1": 4079195414,
+      "entry#saveImage/includes:0d9b1289ec8fdf55c411bfb279c1f3fe335914c2c63b6f507b37c07abc6fbdc3": 2699155755,
+      "entry#selectedProfile/row-member:71d2a2870f22f734f7ad0d5fe3b04a3009b90abc26079236241ed7cb1aeb6c63": 1784298961
+    },
+    "retired": []
+  },
+  "handlers": {
+    "active": {
+      "entry#addOption": 62212318,
+      "entry#cast": 78239170,
+      "entry#chooseRemoval": 80311024,
+      "entry#claimHost": 1472251788,
+      "entry#clear": 2959057351,
+      "entry#clearVisits": 3610201678,
+      "entry#confirmReset": 4229908838,
+      "entry#join": 882074818,
+      "entry#logVisit": 1671064,
+      "entry#removeOption": 218268715,
+      "entry#removeVisit": 2218757642,
+      "entry#reset": 2982212245,
+      "entry#saveImage": 4150792674,
+      "entry#setOptionDraft": 931666423
+    },
+    "retired": []
+  },
+  "views": {
+    "active": {},
+    "retired": []
+  },
+  "templates": {
+    "active": {},
+    "retired": []
+  },
+  "exports": {
+    "active": {
+      "input:entry#LunchPoll.confirmReset": 812566059,
+      "input:entry#LunchPoll.host": 1310238002,
+      "input:entry#LunchPoll.optionDraft": 2038380767,
+      "input:entry#LunchPoll.options": 2447685030,
+      "input:entry#LunchPoll.people": 4000303688,
+      "input:entry#LunchPoll.profile": 2449202197,
+      "input:entry#LunchPoll.question": 455816069,
+      "input:entry#LunchPoll.removeTarget": 885709830,
+      "input:entry#LunchPoll.visits": 3369443422,
+      "input:entry#LunchPoll.votes": 4033335013,
+      "output:entry#LunchPoll.isHost": 3368338366,
+      "output:entry#LunchPoll.joined": 679789163,
+      "output:entry#LunchPoll.options": 1193078860,
+      "output:entry#LunchPoll.people": 957577898,
+      "output:entry#LunchPoll.ranked": 2814092973,
+      "output:entry#LunchPoll.tallies": 376535673,
+      "output:entry#LunchPoll.today": 18454081,
+      "output:entry#LunchPoll.visits": 3036967076,
+      "output:entry#LunchPoll.votes": 1255576351,
+      "output:entry#LunchPoll.winner": 4212759720,
+      "state:entry#LunchPoll.confirmReset": 1025788738,
+      "state:entry#LunchPoll.host": 3606813784,
+      "state:entry#LunchPoll.optionDraft": 968536912,
+      "state:entry#LunchPoll.profile": 3646110725,
+      "state:entry#LunchPoll.question": 2191922474,
+      "state:entry#LunchPoll.removeTarget": 1192301777,
+      "verb:entry#LunchPoll.addOption": 3787542116,
+      "verb:entry#LunchPoll.cast": 2698655824,
+      "verb:entry#LunchPoll.claimHost": 1930413323,
+      "verb:entry#LunchPoll.clear": 859817040,
+      "verb:entry#LunchPoll.clearVisits": 1228170930,
+      "verb:entry#LunchPoll.join": 1857669434,
+      "verb:entry#LunchPoll.logVisit": 2253435393,
+      "verb:entry#LunchPoll.removeOption": 1836641486,
+      "verb:entry#LunchPoll.removeVisit": 2042841804,
+      "verb:entry#LunchPoll.reset": 1713188146,
+      "verb:entry#LunchPoll.saveImage": 132738288
+    },
+    "retired": []
+  },
+  "policies": {
+    "active": {
+      "entry#LunchPoll.confirmReset:floor": 4054093079,
+      "entry#LunchPoll.optionDraft:floor": 576082373,
+      "entry#LunchPoll.people.profile:representedPrincipal": 2767924036,
+      "entry#LunchPoll.people:authorizedWriters": 2435085647,
+      "entry#LunchPoll.profile:requirement": 131508297,
+      "entry#LunchPoll.removeTarget:floor": 3046870402,
+      "entry#LunchPoll.votes.mark:authorizedWriters": 3624817237,
+      "entry#LunchPoll.votes.mark:authorship": 4145650671,
+      "entry#LunchPoll.votes.option:authorizedWriters": 1480854060,
+      "entry#LunchPoll.votes.voter:authorizedWriters": 4015834647,
+      "entry#LunchPoll/output.people:authorizedWriters": 3656319963
+    },
+    "retired": []
+  }
+}

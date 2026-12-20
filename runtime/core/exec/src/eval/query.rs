@@ -1,0 +1,2973 @@
+//! Recomputing query graph, with per-read work accounting.
+
+use crate::try_map;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeMap;
+use std::{cmp::Ordering, rc::Rc};
+
+use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
+use commonfabric_core_ir::{
+    identity::{Cause, Derivation, Id, mint},
+    plan::*,
+};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_oplib::{
+    Fuel,
+    collections::{MAX_ELEMENTS, MAX_VALUE_BYTES},
+    text::relative_index,
+};
+
+use super::{
+    EvalCounters, Evaluator,
+    order::{self, Key},
+};
+use crate::{Datum, Reference, Refusal, RowKey, Value, cfc};
+
+mod aggregate;
+#[cfg(not(target_arch = "wasm32"))]
+mod display;
+#[cfg(not(target_arch = "wasm32"))]
+type QueryMask = display::Mask;
+#[cfg(target_arch = "wasm32")]
+struct QueryMask;
+#[cfg(not(target_arch = "wasm32"))]
+mod lookup;
+#[cfg(not(target_arch = "wasm32"))]
+mod slice;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use lookup::LookupCache;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use slice::Slices;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod postings;
+mod search;
+
+enum DerivedKey {
+    Group,
+    Distinct,
+    SubKey(Id),
+}
+
+/// A row of a query's output, with its stable identity, values, and order.
+#[derive(Clone)]
+pub struct OutputRow {
+    pub id: Id,
+    pub record: Datum,
+    pub order: Rc<QueryOrder>,
+}
+
+impl OutputRow {
+    /// Looks up a projected column.
+    pub fn field(&self, field: FieldId) -> Result<&Datum, Refusal> {
+        self.fields()?.get(&field.0).ok_or(Refusal::Missing)
+    }
+
+    /// The columns of the result row.
+    pub fn fields(&self) -> Result<&PlanTable<u32, Datum>, Refusal> {
+        record(&self.record)
+    }
+}
+
+pub(super) fn record(value: &Datum) -> Result<&PlanTable<u32, Datum>, Refusal> {
+    match &*value.value {
+        Value::Record(fields) => Ok(fields),
+        _ => Err(Refusal::InvalidInput),
+    }
+}
+
+/// A single fresh read at the host snapshot's position.
+#[derive(Clone)]
+pub struct QueryOutput {
+    pub rows: Vec<OutputRow>,
+    pub existence: TimedLabel,
+    pub cursors: PlanTable<Id, QueryCursor>,
+}
+
+pub(super) fn recompute(
+    evaluator: &Evaluator<'_>,
+    query: QueryId,
+    arguments: &[Datum],
+    branch: TimedLabel,
+    labels: &mut LabelDictionary,
+    budget: u64,
+    counts: &mut EvalCounters,
+) -> Result<QueryOutput, Refusal> {
+    evaluate(
+        evaluator,
+        (query, arguments, None),
+        branch,
+        labels,
+        budget,
+        counts,
+        #[cfg(not(target_arch = "wasm32"))]
+        None,
+    )
+}
+
+/// Each selected group carries its first source row for identity and cursor
+/// construction. Its count comes from the same snapshot's durable partials.
+pub(super) fn evaluate(
+    evaluator: &Evaluator<'_>,
+    (query, arguments, display): (QueryId, &[Datum], Option<(ViewId, &Clearance)>),
+    branch: TimedLabel,
+    labels: &mut LabelDictionary,
+    budget: u64,
+    counts: &mut EvalCounters,
+    #[cfg(not(target_arch = "wasm32"))] grouped_counts: Option<BTreeMap<Id, i64>>,
+) -> Result<QueryOutput, Refusal> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let original = (evaluator.mounted.is_some() || evaluator.slice_view == Some(query))
+        .then(|| (counts.clone(), branch.clone()));
+    counts.query_evaluations += 1;
+    counts.unavailable = None;
+    counts.refused_wish = None;
+    counts.clearance_denied = false;
+    let mut read = Read {
+        evaluator,
+        observation: branch,
+        labels,
+        counts,
+        fuel: Fuel::new(budget),
+        budget,
+        queries: Vec::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        grouped_counts,
+        display,
+        #[cfg(not(target_arch = "wasm32"))]
+        omitted_fuel: 0,
+        row_bytes: 0,
+        unavailable: Vec::new(),
+    };
+    let result = read.query(query, arguments);
+    // VIEW-8 includes the first refusal and its observation. Check headroom
+    // after the final projection, whose cost depends on the returned rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    if read.omitted_fuel != 0
+        && (result.is_err() || read.fuel.remaining() < read.omitted_fuel)
+        && let Some((before, branch)) = original
+    {
+        *read.counts = before;
+        return evaluate(
+            &Evaluator {
+                mounted: None,
+                slice_view: None,
+                ..*evaluator
+            },
+            (query, arguments, display),
+            branch,
+            read.labels,
+            budget,
+            read.counts,
+            None,
+        );
+    }
+    // Comparisons and operation-library calls charge the shared meter directly.
+    if matches!(result, Err(Refusal::Limit)) && read.fuel.exhausted() {
+        read.out_of_fuel();
+    }
+    read.counts.fuel_used += budget - read.fuel.remaining();
+    if let Some(outcome) = &mut read.counts.unavailable {
+        read.observation = cfc::join(read.labels, &read.observation, &outcome.label)?;
+        outcome.label = read.observation.clone();
+    }
+    read.counts.query_fault_label = result.is_err().then(|| read.observation.clone());
+    let (mut rows, cursors) = result?;
+    for row in &mut rows {
+        row.record.label = cfc::join(read.labels, &read.observation, &row.record.label)?;
+    }
+    read.counts.rows_returned += rows.len() as u64;
+    Ok(QueryOutput {
+        rows,
+        existence: read.observation,
+        cursors,
+    })
+}
+
+type Rows = Vec<OutputRow>;
+type Params<'a> = PlanTable<ParameterId, (&'a Parameter, Datum)>;
+type GraphOutput = (Rows, PlanTable<Id, QueryCursor>);
+
+/// Liveness and window planning for one node. The output itself counts as a use.
+#[derive(Clone)]
+struct NodeUse {
+    uses: usize,
+    windowed: bool,
+    fused: Option<(usize, (FieldId, Direction))>,
+}
+
+struct Read<'a, 'b> {
+    evaluator: &'a Evaluator<'a>,
+    labels: &'b mut LabelDictionary,
+    counts: &'b mut EvalCounters,
+    observation: TimedLabel,
+    fuel: Fuel,
+    budget: u64,
+    queries: Vec<QueryId>,
+    #[cfg(not(target_arch = "wasm32"))]
+    grouped_counts: Option<BTreeMap<Id, i64>>,
+    display: Option<(ViewId, &'a Clearance)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    omitted_fuel: u64,
+    row_bytes: usize,
+    unavailable: Vec<Unavailable>,
+}
+
+struct Unavailable {
+    parameter: ParameterId,
+    path: Vec<FieldId>,
+    ty: TypeId,
+    reason: Datum,
+}
+
+impl Read<'_, '_> {
+    fn charge(&mut self, amount: usize) -> Result<(), Refusal> {
+        self.fuel
+            .charge(amount as u64)
+            .map_err(|_| self.out_of_fuel())
+    }
+
+    /// Records which bound refused the evaluation. The first one stands.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn bound(&mut self, limit: Limit, value: u64) -> Refusal {
+        // A nested callback receives only the unspent portion of this read.
+        let value = if limit == Limit::Fuel {
+            self.budget
+        } else {
+            value
+        };
+        self.counts.limit.get_or_insert((limit, value));
+        Refusal::Limit
+    }
+
+    fn out_of_fuel(&mut self) -> Refusal {
+        self.bound(Limit::Fuel, self.budget)
+    }
+
+    // Window inputs may exceed the array length limit. Bound intermediate
+    // storage as rows are produced, including fan-out from joins and flat maps.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn push_row(&mut self, rows: &mut Rows, row: OutputRow) -> Result<(), Refusal> {
+        self.reserve_rows(&row, 1)?;
+        rows.push(row);
+        Ok(())
+    }
+
+    fn reserve_rows(&mut self, row: &OutputRow, count: usize) -> Result<(), Refusal> {
+        self.reserve_values(&row.record.value, count)
+    }
+
+    fn reserve_values(&mut self, value: &Value, count: usize) -> Result<(), Refusal> {
+        const ROW_BYTES: usize = 256;
+        const _: () = assert!(ROW_BYTES >= core::mem::size_of::<OutputRow>());
+        self.row_bytes = self.row_bytes.saturating_add(
+            ROW_BYTES
+                .saturating_add(value.allocation_bytes())
+                .saturating_mul(count),
+        );
+        if self.row_bytes > MAX_VALUE_BYTES {
+            return Err(self.bound(Limit::ValueBytes, MAX_VALUE_BYTES as u64));
+        }
+        Ok(())
+    }
+
+    fn observe(&mut self, label: &TimedLabel) -> Result<(), Refusal> {
+        let clearance = self.evaluator.session.clearance();
+        self.observation = cfc::join(self.labels, &self.observation, label)?;
+        // RULING-PENDING(LABEL-92)
+        if !self
+            .labels
+            .can_access_id(clearance, label)
+            .map_err(|_| Refusal::Refused)?
+        {
+            self.counts.clearance_denied = true;
+            return Err(cfc::Cause::Clearance.refused());
+        }
+        Ok(())
+    }
+
+    fn value(&mut self, value: &Datum) -> Result<(), Refusal> {
+        if !cfc::readable(value, self.evaluator.session.clearance(), self.labels)
+            .map_err(|_| Refusal::Refused)?
+        {
+            self.counts.clearance_denied = true;
+            return Err(cfc::Cause::Clearance.refused());
+        }
+        self.observe(&value.label)
+    }
+
+    fn query(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
+        const MAX_QUERIES: usize = 16;
+        if self.queries.len() >= MAX_QUERIES || self.queries.contains(&id) {
+            return Err(self.bound(Limit::CallDepth, MAX_QUERIES as u64));
+        }
+        self.queries.push(id);
+        let parent = std::mem::take(&mut self.unavailable);
+        let result = self.graph(id, arguments);
+        self.unavailable = parent;
+        self.queries.pop();
+        result
+    }
+
+    fn parameters<'q>(
+        &mut self,
+        id: QueryId,
+        query: &'q QueryDef,
+        arguments: &[Datum],
+    ) -> Result<(Params<'q>, QueryMask), Refusal> {
+        let mut caller = arguments.iter();
+        let mut params = Vec::new();
+        for parameter in &query.parameters {
+            self.charge(1)?;
+            let value = self
+                .evaluator
+                .query_parameter(id, parameter, &mut caller, self.labels)?;
+            if matches!(*value.value, Value::Reason(_))
+                && matches!(parameter.source,ParameterSource::Input{input} if self.evaluator.plan.inputs[&input].wish.is_some())
+            {
+                self.unavailable.push(Unavailable {
+                    parameter: parameter.id,
+                    path: vec![],
+                    ty: parameter.ty,
+                    reason: value.clone(),
+                });
+                params.push((parameter.id, (parameter, value)));
+                continue;
+            }
+            super::types::check(self.evaluator.plan(), parameter.ty, &value)?;
+            if let Some(reason) = self.evaluator.world.reasons.get(&parameter.id) {
+                if !matches!(*reason.value, Value::Reason(_)) {
+                    return Err(Refusal::Refused);
+                }
+                self.unavailable.push(Unavailable {
+                    parameter: parameter.id,
+                    path: vec![],
+                    ty: parameter.ty,
+                    reason: reason.clone(),
+                });
+            } else {
+                self.availability(parameter.id, &mut Vec::new(), parameter.ty, &value)?;
+            }
+            params.push((parameter.id, (parameter, value)));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mask: QueryMask = self
+            .display
+            .take()
+            .map(|(view, display)| self.mask_display(view, display, query, &mut params))
+            .transpose()?
+            .unwrap_or_default();
+        #[cfg(target_arch = "wasm32")]
+        let mask = {
+            debug_assert!(self.display.is_none());
+            QueryMask
+        };
+        let params: Params = crate::table(params);
+        if caller.next().is_some() {
+            return Err(Refusal::InvalidInput);
+        }
+        let reasons = self
+            .unavailable
+            .iter()
+            .filter(|input| {
+                !query
+                    .guards
+                    .iter()
+                    .any(|g| g.parameter == input.parameter && g.path == input.path)
+            })
+            .inspect(|entry| {
+                if entry.path.is_empty()
+                    && let ParameterSource::Input { input } = params[&entry.parameter].0.source
+                    && self.evaluator.plan.inputs[&input].wish.is_some()
+                    && !self.evaluator.world.inputs.contains_key(&input)
+                {
+                    self.counts.refused_wish = Some(input);
+                }
+            })
+            .filter_map(|input| crate::availability::Unavailable::from_datum(&input.reason));
+        if let Some(reason) = crate::availability::Unavailable::first(reasons) {
+            self.counts.unavailable = Some(reason);
+            return Err(Refusal::Refused);
+        }
+        Ok((params, mask))
+    }
+
+    /// The complete world bounds every per-space scan. Each merge has
+    /// at most ceil(log2(n)) levels with at most n comparisons per level.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cover_scan(
+        &mut self,
+        relation: RelationId,
+        copies: usize,
+        per_row: u64,
+        per_level: u64,
+    ) -> Result<(), Refusal> {
+        let n = self.evaluator.world.rows.len();
+        let levels = u64::from(n.max(1).next_power_of_two().ilog2());
+        self.omitted_fuel = (n as u64)
+            .saturating_mul(per_row.saturating_add(levels * per_level))
+            .saturating_add(1);
+        self.reserve_values(
+            &Value::Reference(Reference::Row(RowKey::start(relation))),
+            n.saturating_mul(copies),
+        )
+    }
+
+    /// A verified slice with a final item projection can read its prefix
+    /// directly. Keep the authored predicate and projection on those rows.
+    /// Only public key streams can omit the other rows' observations.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn window_prefix(&mut self, id: QueryId, params: &Params<'_>) -> Option<Vec<Id>> {
+        use super::indexed::WindowRead;
+        use commonfabric_core_store::schema::Index;
+
+        let e = self.evaluator;
+        let (query, access) = e.mounted?;
+        let source = access.source;
+        if id != query
+            || self.queries.len() != 1
+            || self.counts.observations.is_some()
+            || e.derivations.is_some()
+            || !self.unavailable.is_empty()
+            || !e.world.positions.is_empty()
+            || !e.world.reasons.is_empty()
+        {
+            return None;
+        }
+        let plan = e.plan();
+        let declared = plan.interface.index_reads.get(&id)?;
+        let read = commonfabric_core_verify::row_lookup(plan, id)?;
+        let relation = read.relation;
+        let def = &plan.relations[&relation];
+        let spec = read.window?;
+        if !matches!(
+            plan.types[plan.queries[&id].nodes[0].row_type.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::RowRef { .. }
+            }
+        ) || !e.world.references.is_empty()
+            || read.grouped.is_some()
+            || def.scope != Scope::PerSpace
+            || plan.queries[&id].row_set_mode != RowSetMode::Strict
+            || plan.interface.listing_reads.contains_key(&id)
+            || source.relation().lineage != plan.header.lineage
+            || source.relation().relation != relation
+        {
+            return None;
+        }
+        let membership = cfc::membership(e.world, relation, self.labels).ok()?;
+        if !self
+            .labels
+            .can_access_id(e.session.clearance(), &membership)
+            .ok()?
+        {
+            return None;
+        }
+        let public = self.labels.public();
+        if access.classes.get(&0) != Some(&public) {
+            return None;
+        }
+        for field in read
+            .sort
+            .as_ref()
+            .map(|s| s.0)
+            .into_iter()
+            .chain(read.equality.as_ref().map(|eq| eq.field))
+        {
+            if def.fields[&field].ty.requires_integrity.is_some()
+                || e.world.field_labels.get(&(relation, field))? != &public
+                || plan
+                    .interface
+                    .field_scopes
+                    .contains_key(&FieldUse { relation, field })
+            {
+                return None;
+            }
+        }
+        let mut argument = |arg: &QueryArgument| {
+            let value = match arg {
+                QueryArgument::Constant { id } => {
+                    e.constant_with_label(*id, &self.observation).ok()?
+                }
+                QueryArgument::Parameter { id } => {
+                    let (parameter, value) = params.get(id)?;
+                    if self.parameter_integrity(parameter).ok()?.is_some() {
+                        return None;
+                    }
+                    value.clone()
+                }
+                _ => return None,
+            };
+            cfc::readable(&value, e.session.clearance(), self.labels)
+                .ok()?
+                .then_some(value)
+        };
+        let count = argument(&spec.count)?;
+        let Value::Number(n) = *count.value else {
+            return None;
+        };
+        let end = f64::from_bits(n.bits());
+        if !(1.0..=MAX_ELEMENTS as f64).contains(&end) || end.fract() != 0.0 {
+            return None;
+        }
+        if let Some(offset) = &spec.offset {
+            let offset = argument(offset)?;
+            if !matches!(*offset.value, Value::Number(n) if f64::from_bits(n.bits()) == 0.0) {
+                return None;
+            }
+        }
+        let mut prefix = Vec::new();
+        if let Some(eq) = read.equality {
+            let value = argument(&eq.argument)?;
+            if eq.member.is_some()
+                || !matches!(*value.value, Value::Number(n) if f64::from_bits(n.bits()).is_finite() && f64::from_bits(n.bits()) != 0.)
+            {
+                return None;
+            }
+            prefix.push(Some(
+                crate::client::encode_field(plan, def.fields[&eq.field].ty.ty, &value).ok()?,
+            ));
+        }
+        let index = Index::Declared(declared.index.0);
+        let now = e.session.event_time();
+        let classes = source.classes(index, now).ok()?;
+        if classes != [0] {
+            return None;
+        }
+        if read.sort.is_some() {
+            // Subtraction ties NaN with every rank. Only the full input
+            // order can reproduce the comparator in that case.
+            let mut unordered = prefix.clone();
+            unordered.push(Some(commonfabric_core_store::schema::Value::number(
+                f64::NAN,
+            )));
+            let mut probe = WindowRead::new(index, 1);
+            probe.now = now;
+            probe.prefix = &unordered;
+            if !probe.public_ids(source)?.is_empty() {
+                return None;
+            }
+        }
+        let mut seek = WindowRead::new(index, end as usize);
+        seek.now = now;
+        seek.prefix = &prefix;
+        let mut rows = seek.public_ids(source)?;
+        if rows.is_empty() && !prefix.is_empty() {
+            // A miss still evaluates the predicate and observes the bound.
+            seek.prefix = &[];
+            seek.count = 1;
+            rows = seek.public_ids(source)?;
+        }
+        rows.iter()
+            .map(|row| {
+                let id = Id::from_bytes(*row);
+                e.world
+                    .rows
+                    .contains_key(&RowKey { relation, id })
+                    .then_some(id)
+            })
+            .collect()
+    }
+
+    fn graph(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
+        let query = self
+            .evaluator
+            .plan()
+            .queries
+            .get(&id)
+            .ok_or(Refusal::Missing)?;
+
+        let (params, _mask) = self.parameters(id, query, arguments)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mask = _mask;
+        let end = query.output.node.0 as usize;
+        self.charge(end + 1)?;
+        let mut demand = vec![
+            NodeUse {
+                uses: 0,
+                windowed: true,
+                fused: None
+            };
+            end + 1
+        ];
+        demand[end].uses = 1;
+        demand[end].windowed = false;
+        for index in (0..=end).rev() {
+            if demand[index].uses != 0 {
+                let op = &query.nodes[index].operator;
+                // A final one-to-one map feeds a paged output directly.
+                let windowed = demand[index].windowed
+                    || matches!(op, Operator::Window { .. })
+                    || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
+                visit_inputs(op, |edge| {
+                    let source = &mut demand[edge.node.0 as usize];
+                    source.uses += 1;
+                    source.windowed &= windowed;
+                });
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        for scan in mask.scans {
+            demand[scan].uses = 0;
+        }
+        self.scope_legacy_guards(query, &demand)?;
+        let mut results: Vec<Rows> = Vec::with_capacity(end + 1);
+        // Only a single consumer can take ownership of a sort's order.
+        for (i, node) in query.nodes.iter().take(end + 1).enumerate() {
+            if let Operator::Window { from, spec } = &node.operator {
+                let source = from.node.0 as usize;
+                if demand[i].uses != 0
+                    && demand[source].uses == 1
+                    && let Operator::Sort { from, compare } = &query.nodes[source].operator
+                    && let Some(key) = commonfabric_core_verify::numeric_window_sort(
+                        self.evaluator.plan(),
+                        *compare,
+                        spec,
+                    )
+                {
+                    demand[source].uses = 0;
+                    demand[i].fused = Some((from.node.0 as usize, key));
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if demand.get(1).is_some_and(|node| node.uses != 0)
+            && let Some(prepared) = self.evaluator.prepared_search
+            && prepared.query == id
+        {
+            results.push(vec![]);
+            results.push(self.search_hits(prepared, query)?);
+        } else if demand.get(1).is_some_and(|node| node.uses != 0)
+            && let Some(source) = self.evaluator.postings
+            && let Some(site) = source.sites.get(&id)
+            && (site.scan_only || !source.expired.contains(&site.relation))
+        {
+            results.push(vec![]);
+            let prepared = self
+                .select(source, site, id, &params, None)?
+                .ok_or(Refusal::Missing)?;
+            results.push(self.search_hits(&prepared, query)?);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let sliced = results.len() == 2 && postings::slice(query).is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        if results.is_empty()
+            && demand[0].uses == 1
+            && let Operator::Scan { relation } = query.nodes[0].operator
+            && let Some(prefix) = self.window_prefix(id, &params)
+        {
+            // The verified chain can copy references twice (scan and
+            // equality). Allow 32 units per row for scalar equality and
+            // node charges, and 32 per level for scan ordering, the five
+            // instruction numeric comparator and the two-key window.
+            self.cover_scan(relation, 2, 32, 32)?;
+            self.charge(1)?;
+            self.existence(relation)?;
+            let mut rows = Vec::with_capacity(prefix.len());
+            for id in prefix {
+                self.counts.index_rows += 1;
+                self.charge(1)?;
+                let key = RowKey { relation, id };
+                let row = self.scan_row(&key, &self.evaluator.world.rows[&key], true)?;
+                self.push_row(&mut rows, row)?;
+            }
+            self.charge(rows.len())?;
+            results.push(rows);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if results.is_empty()
+            && end >= 2
+            && demand[0].uses == 1
+            && demand[1].uses == 1
+            && demand[2].uses != 0
+            && self.evaluator.slice_view == Some(id)
+        {
+            let saved = (
+                self.observation.clone(),
+                self.counts.clone(),
+                self.fuel.remaining(),
+                self.row_bytes,
+            );
+            if let Some(rows) = self.indexed_slice(query, &params) {
+                results.extend([vec![], vec![], rows]);
+            } else {
+                self.omitted_fuel = 0;
+                self.observation = saved.0;
+                *self.counts = saved.1;
+                self.fuel = Fuel::new(saved.2);
+                self.row_bytes = saved.3;
+            }
+        }
+        let mut filtered: Option<Rows> = None;
+        for (i, node) in query
+            .nodes
+            .iter()
+            .enumerate()
+            .take(end + 1)
+            .skip(results.len())
+        {
+            let usage = &demand[i];
+            let mut rows = if let Some(rows) = filtered.take() {
+                rows
+            } else if let Some((source, key)) = usage.fused.clone() {
+                let Operator::Window { spec, .. } = &node.operator else {
+                    unreachable!()
+                };
+                self.charge(2)?;
+                self.window(&results[source], spec, &params, Some(key))?
+            } else if usage.uses != 0 {
+                self.charge(1)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if usage.uses == 1
+                    && demand.get(i + 1).is_some_and(|node| node.uses != 0)
+                    && let Operator::Scan { relation } = node.operator
+                    && let Some(rows) =
+                        self.indexed_filter(query, i, relation, usage.windowed, &params)
+                {
+                    // The lookup charges both nodes and the full scan output.
+                    // The filter output still passes the graph's size checks.
+                    results.push(Vec::new());
+                    filtered = Some(rows);
+                    continue;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if i == 2 && sliced {
+                    let mut rows = std::mem::take(&mut results[1]);
+                    let spec = postings::slice(query).ok_or(Refusal::InvalidInput)?;
+                    for row in &mut rows {
+                        row.order = self.window_order(spec, row.id, row.order.clone(), &|_| {
+                            Err(Refusal::InvalidInput)
+                        })?;
+                    }
+                    self.charge(rows.len())?;
+                    results.push(rows);
+                    continue;
+                }
+                self.node(
+                    id,
+                    query,
+                    node,
+                    &results,
+                    &params,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if i == end { mask.reads.clone() } else { None },
+                )?
+            } else {
+                Vec::new()
+            };
+            // Apply a provider-approved omission only at the requested edge.
+            // In particular it must not pull older rows into a bounded window.
+            if self.evaluator.plan.interface.listing_reads.get(&id) == Some(&NodeId(i as u32)) {
+                self.charge(rows.len())?;
+                let mut kept = Vec::new();
+                for row in rows {
+                    let key = row_key(&row.record)?;
+                    // LABEL-41 keeps the private audit separate from the result.
+                    if !self
+                        .evaluator
+                        .world
+                        .listing_omissions
+                        .contains_key(&(id, key.clone()))
+                    {
+                        kept.push(row)
+                    }
+                }
+                rows = kept;
+            }
+            // A view returns rows, including when its caller will page them.
+            // Only values assembled for another operation have an array bound.
+            // Intermediate references can instead travel as a scan.
+            let references = matches!(
+                self.evaluator.plan.types[node.row_type.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            );
+            // A scan feeding only the final one-to-one projection also
+            // stays in rows. Neither operator builds a language array.
+            let projected_scan = matches!(node.operator, Operator::Scan { .. })
+                && usage.uses == 1
+                && matches!(&query.nodes[end].operator,
+                    Operator::Map { from, sub_key: None, .. }
+                    | Operator::Project { from, filter: false, .. } if from.node.0 as usize == i);
+            if i != end
+                && !usage.windowed
+                && rows.len() > MAX_ELEMENTS
+                && !references
+                && !projected_scan
+            {
+                return Err(self.bound(Limit::Elements, MAX_ELEMENTS as u64));
+            }
+            self.charge(rows.len())?;
+            results.push(rows);
+        }
+        let mut cursors = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !mask.fields.is_empty() {
+            for row in results.last_mut().ok_or(Refusal::InvalidInput)? {
+                let Value::Record(fields) = Rc::make_mut(&mut row.record.value) else {
+                    return Err(Refusal::InvalidInput);
+                };
+                for key in &mask.fields {
+                    fields.insert(*key, Datum::new(Value::Undefined, self.labels.public()));
+                }
+            }
+        }
+        let rows = results.pop().ok_or(Refusal::InvalidInput)?;
+        if let Operator::Window { spec, .. } = &query.nodes[end].operator {
+            for row in &rows {
+                let QueryOrder::Tuple { keys, .. } = &*row.order else {
+                    return Err(Refusal::InvalidInput);
+                };
+                let [fields @ .., input_order, _] = keys.as_slice() else {
+                    return Err(Refusal::InvalidInput);
+                };
+                let mut values = PlanTable::new();
+                for (key, part) in spec.order.iter().zip(fields) {
+                    if let (OrderColumn::Field { field }, QueryOrder::Field { value, .. }) =
+                        (&key.column, &**part)
+                    {
+                        values.insert(*field, value.clone());
+                    }
+                }
+                cursors.push((
+                    row.id,
+                    QueryCursor {
+                        id: row.id,
+                        input_order: Rc::clone(input_order),
+                        fields: values,
+                    },
+                ));
+            }
+        }
+        Ok((rows, crate::table(cursors)))
+    }
+
+    /// Keeps host reason scopes for verified consumers without explicit guard operands.
+    fn scope_legacy_guards(&mut self, query: &QueryDef, demand: &[NodeUse]) -> Result<(), Refusal> {
+        if self.unavailable.is_empty() {
+            return Ok(());
+        }
+        let mut explicit = Vec::new();
+        for (node, usage) in query.nodes.iter().zip(demand) {
+            if usage.uses != 0
+                && let Operator::ApplyWithArguments {
+                    arguments,
+                    function,
+                    ..
+                } = &node.operator
+            {
+                self.charge(arguments.len())?;
+                for argument in arguments {
+                    if let QueryArgument::GuardedParameter { id, path, .. } = argument {
+                        self.charge(path.len())?;
+                        explicit.push((*function, *id, path.as_slice()));
+                    }
+                }
+            }
+        }
+        self.charge(query.guards.len())?;
+        let explicit: PlanKeys<_> = explicit.into_iter().collect();
+        let legacy = query
+            .guards
+            .iter()
+            .filter(|g| !explicit.contains(&(g.consumer, g.parameter, g.path.as_slice())))
+            .map(|g| (g.parameter, g.path.as_slice()))
+            .collect::<PlanKeys<_>>();
+        self.unavailable
+            .retain(|input| legacy.contains(&(input.parameter, input.path.as_slice())));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn node(
+        &mut self,
+        id: QueryId,
+        query: &QueryDef,
+        node: &QueryNode,
+        graph: &[Rows],
+        params: &Params<'_>,
+        #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
+    ) -> Result<Rows, Refusal> {
+        let rows = |from: &QueryEdge| graph[from.node.0 as usize].as_slice();
+        match &node.operator {
+            Operator::Project { from, .. }
+            | Operator::Lookup { from, .. }
+            | Operator::Filter { from, .. }
+            | Operator::Map { from, .. } => self.transform(
+                &node.operator,
+                rows(from),
+                graph,
+                params,
+                #[cfg(not(target_arch = "wasm32"))]
+                display_reads,
+            ),
+            Operator::FirstRows {
+                from,
+                key,
+                compare,
+                site,
+            } => {
+                let mut groups = crate::Positions::default();
+                let mut output = Vec::<OutputRow>::new();
+                for row in rows(from) {
+                    self.charge(1)?;
+                    let group = self.unary(*key, &row.record)?;
+                    let id = self.derive(*site, &group, DerivedKey::Distinct)?;
+                    let i = crate::position(&mut groups, id, output.len());
+                    if i == output.len() {
+                        // A singleton still contributes the label of the rank.
+                        if let Some(compare) = compare {
+                            let result = self
+                                .function(*compare, vec![row.record.clone(), row.record.clone()])?;
+                            self.observe(&result.label)?;
+                        }
+                        let record = if compare.is_some() {
+                            row.record.clone()
+                        } else {
+                            group
+                        };
+                        self.push_row(
+                            &mut output,
+                            OutputRow {
+                                id,
+                                record,
+                                order: if compare.is_some() {
+                                    ordinal(i)
+                                } else {
+                                    row.order.clone()
+                                },
+                            },
+                        )?;
+                    } else if let Some(compare) = compare {
+                        let result = self.function(
+                            *compare,
+                            vec![row.record.clone(), output[i].record.clone()],
+                        )?;
+                        self.observe(&result.label)?;
+                        if crate::runtime::numeric::as_number(&result.value)
+                            .map_err(|_| Refusal::InvalidInput)?
+                            < 0.
+                        {
+                            output[i].record = row.record.clone();
+                        }
+                    }
+                }
+                if compare.is_none() {
+                    for row in &mut output {
+                        row.record = self.canonical_distinct(row.record.clone())?;
+                    }
+                }
+                Ok(output)
+            }
+            Operator::Sort { from, compare } => {
+                let input = rows(from);
+                let sorted = crate::merge_order(self, input.len(), Self::charge, |read, i, j| {
+                    let (a, b) = (&input[i].record, &input[j].record);
+                    read.observe(&a.label)?;
+                    read.observe(&b.label)?;
+                    Ok(match (&*a.value, &*b.value) {
+                        (_, Value::Undefined) => false,
+                        (Value::Undefined, _) => true,
+                        _ => {
+                            let result = read.function(*compare, vec![a.clone(), b.clone()])?;
+                            read.observe(&result.label)?;
+                            crate::runtime::numeric::as_number(&result.value)
+                                .map_err(|_| Refusal::InvalidInput)?
+                                > 0.0
+                        }
+                    })
+                })?;
+                Ok(crate::map_vec(
+                    sorted.into_iter().enumerate(),
+                    |(i, source)| OutputRow {
+                        id: input[source].id,
+                        record: input[source].record.clone(),
+                        order: ordinal(i),
+                    },
+                ))
+            }
+            op if self.evaluator.plan().member_scan(op).is_some() => {
+                let args = self.evaluator.plan().member_scan(op).unwrap();
+                let target = args
+                    .first()
+                    .map(|arg| self.argument(arg, params))
+                    .transpose()?;
+                if let Some(value) = &target {
+                    self.value(value)?;
+                }
+                let list = self
+                    .evaluator
+                    .world
+                    .space_members(
+                        self.evaluator.session,
+                        target.as_ref().map(|d| d.value.as_ref()),
+                    )
+                    .map_err(|_| Refusal::Refused)?;
+                self.observe(&list.label)?;
+                self.charge(list.rows.len())?;
+                let mut rows = vec![];
+                for (i, (id, row)) in list.rows.iter().enumerate() {
+                    self.push_row(
+                        &mut rows,
+                        OutputRow {
+                            id: *id,
+                            record: row.clone(),
+                            order: ordinal(i),
+                        },
+                    )?;
+                }
+                Ok(rows)
+            }
+            Operator::Present { field } => self.present(
+                field,
+                matches!(
+                    &self.evaluator.plan.types[node.row_type.0 as usize],
+                    TypeDef::Record { fields } if fields.len() == 4
+                ),
+            ),
+            Operator::Scan { relation } => self.scan(
+                *relation,
+                matches!(
+                    self.evaluator.plan.types[node.row_type.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. }
+                    }
+                ),
+            ),
+            Operator::Input { input, arguments } => {
+                if arguments.is_empty() && self.evaluator.bindings.contains_key(input) {
+                    return self.binding(*input);
+                }
+                #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+                if arguments.is_empty() && self.evaluator.plan.inputs[input].wish.is_some() {
+                    let output =
+                        self.evaluator
+                            .wish_rows(*input, self.labels)
+                            .inspect_err(|_| {
+                                self.counts.refused_wish = Some(*input);
+                            })?;
+                    return self.bound_output(output);
+                }
+                let mut values = PlanTable::new();
+                for (id, argument) in arguments {
+                    let value = self.argument(argument, params)?;
+                    self.value(&value)?;
+                    values.insert(*id, value);
+                }
+                let provider = self.evaluator.query_bindings.ok_or(Refusal::Missing)?;
+                self.bound_output(provider.input(*input, &values)?)
+            }
+            Operator::PointRead {
+                relation,
+                reference,
+            } => {
+                let key = self.argument(reference, params)?;
+                let row = self.lookup(&key, Some(*relation))?;
+                Ok(self.point(row_key(&key)?.id, row))
+            }
+            Operator::CollectionPointRead {
+                collection,
+                reference,
+            } => {
+                let key = self.argument(reference, params)?;
+                if let CollectionSource::Relation { relation } = collection {
+                    let id = row_key(&key)?.id;
+                    let row = self.lookup(&key, Some(*relation))?;
+                    return Ok(self.point(id, row));
+                }
+                self.value(&key)?;
+                self.counts.lookups += 1;
+                let id = row_key(&key)?.id;
+                let collection = match collection {
+                    CollectionSource::Binding { input } => self.binding(*input)?,
+                    CollectionSource::Query { query } => self.query(*query, &[])?.0,
+                    CollectionSource::Field { field } => {
+                        let provider = self.evaluator.query_bindings.ok_or(Refusal::Missing)?;
+                        self.bound_output(provider.collection_point(field, &key)?)?
+                    }
+                    CollectionSource::Relation { .. } => unreachable!("direct point read"),
+                };
+                Ok(self.point(id, collection.into_iter().find(|row| row.id == id)))
+            }
+            Operator::Join {
+                left,
+                right,
+                on,
+                kind,
+                site,
+            } => self.join(rows(left), rows(right), right.row_type, on, kind, *site),
+            Operator::Group {
+                from,
+                key,
+                aggregates,
+                site,
+            } => self.group(rows(from), *key, aggregates, (*site, node.row_type)),
+            Operator::Distinct { from, key, site } => {
+                self.distinct(rows(from), *key, *site, node.row_type)
+            }
+            Operator::Window { from, spec } => self.window(rows(from), spec, params, None),
+            Operator::Union { sources } => {
+                let mut output = Vec::new();
+                let listing = self
+                    .evaluator
+                    .plan
+                    .interface
+                    .listing_reads
+                    .get(&id)
+                    .copied();
+                let mut seen = std::collections::BTreeSet::new();
+                let mut branch = 0;
+                for input in union_inputs(&query.nodes, sources, listing) {
+                    self.charge(1)?;
+                    let Some(from) = input else { continue };
+                    let index = branch;
+                    branch += 1;
+                    let position = ordinal(index);
+                    self.charge(rows(from).len())?;
+                    for row in rows(from) {
+                        self.push_row(
+                            &mut output,
+                            OutputRow {
+                                id: if seen.insert(row.id) {
+                                    row.id
+                                } else {
+                                    commonfabric_core_ir::identity::union_duplicate(
+                                        self.evaluator.identity,
+                                        graph.len(),
+                                        row.id,
+                                        index,
+                                    )
+                                },
+                                order: ascending(position.clone(), row.order.clone()),
+                                record: row.record.clone(),
+                            },
+                        )?;
+                    }
+                }
+                Ok(output)
+            }
+            Operator::Apply { sources, function } => {
+                let (args, inputs) = self.query_arrays(*function, sources, graph)?;
+                let (result, _) = self.call_observed(*function, args, &[], inputs)?;
+                let mut site = self.evaluator.plan().header.lineage.0;
+                let ordinal = (graph.len() as u32).to_le_bytes();
+                for (index, byte) in id.0.to_le_bytes().into_iter().chain(ordinal).enumerate() {
+                    site[index] ^= byte;
+                }
+                self.applied_rows(result, SiteId(site), false)
+            }
+            Operator::ApplyWithArguments {
+                sources,
+                arguments,
+                function,
+                site,
+            } => {
+                let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
+                let guarded = self.append_arguments(&mut args, arguments, params)?;
+                let (result, _) = self.call_observed(*function, args, &guarded, inputs)?;
+                self.applied_rows(result, *site, true)
+            }
+            Operator::IndexedSearch {
+                sources,
+                target,
+                function,
+                ..
+            } => self.indexed_search(query, graph, params, sources, target, *function),
+            Operator::RecomputedSearch {
+                from,
+                target,
+                function,
+                direction,
+            } => self.recomputed_search(graph, params, from, target, *function, direction),
+            Operator::TextSearch {
+                from,
+                index,
+                text,
+                mode,
+                prefix,
+            } => {
+                let text = self.argument(text, params)?;
+                self.text_search(
+                    rows(from),
+                    search::index(query, from, *index, self.evaluator.plan())?,
+                    &text,
+                    mode,
+                    *prefix,
+                )
+            }
+            Operator::Nearest {
+                from,
+                index,
+                target,
+            } => {
+                let target = self.argument(target, params)?;
+                self.nearest(
+                    rows(from),
+                    search::index(query, from, *index, self.evaluator.plan())?,
+                    &target,
+                )
+            }
+            Operator::PerRow { from, .. }
+            | Operator::PerRowRef { from, .. }
+            | Operator::Members { from, .. } => {
+                let provider = self.evaluator.query_bindings.ok_or(Refusal::Missing)?;
+                self.bound_output(provider.project(&node.operator, rows(from))?)
+            }
+        }
+    }
+
+    /// Preserves input order and identity unless a map expands a row.
+    /// Project arguments belong to the operator, even for an empty input.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn transform(
+        &mut self,
+        operator: &Operator,
+        input: &[OutputRow],
+        graph: &[Rows],
+        params: &Params<'_>,
+        #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
+    ) -> Result<Rows, Refusal> {
+        let mut output = Vec::new();
+        let (args, guarded, inputs) = match operator {
+            Operator::Project {
+                function,
+                sources,
+                arguments,
+                ..
+            } => {
+                let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
+                let guarded = self.append_arguments(&mut args, arguments, params)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let inputs = if input.len() > 1
+                    && !args.is_empty()
+                    && inputs.scans.is_empty()
+                    && self.counts.observations.is_none()
+                    && self.evaluator.derivations.is_none()
+                    && self.unavailable.is_empty()
+                {
+                    let block = &self.evaluator.plan().functions[function.0 as usize].body;
+                    QueryInputs {
+                        projection: crate::runtime::Projection::for_block(block),
+                        ..inputs
+                    }
+                } else {
+                    inputs
+                };
+                (args, guarded, inputs)
+            }
+            _ => (Vec::new(), Vec::new(), QueryInputs::default()),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let inputs = QueryInputs {
+            display_reads,
+            ..inputs
+        };
+        for row in input {
+            let record = match operator {
+                Operator::Project {
+                    function, filter, ..
+                } => {
+                    let Some(record) =
+                        self.project_row(*function, &args, &guarded, *filter, row, inputs.clone())?
+                    else {
+                        continue;
+                    };
+                    record
+                }
+                Operator::Lookup { field, .. } => {
+                    self.lookup(row.field(*field)?, None)?
+                        .unwrap_or_else(|| self.no_match(row.id))
+                        .record
+                }
+                Operator::Filter { predicate, .. } => {
+                    if !self.predicate(*predicate, row)? {
+                        continue;
+                    }
+                    row.record.clone()
+                }
+                Operator::Map {
+                    function, sub_key, ..
+                } => {
+                    let (record, _) = self.call_observed(
+                        *function,
+                        vec![row.record.clone()],
+                        &[],
+                        inputs.clone(),
+                    )?;
+                    if let Some(key) = sub_key {
+                        let items = self.array_items(&record)?;
+                        for (index, item) in items.iter().enumerate() {
+                            let value = self.unary(key.key, item)?;
+                            let id = self.derive(key.site, &value, DerivedKey::SubKey(row.id))?;
+                            self.push_row(
+                                &mut output,
+                                OutputRow {
+                                    id,
+                                    record: item.clone(),
+                                    order: ascending(row.order.clone(), ordinal(index)),
+                                },
+                            )?;
+                        }
+                        continue;
+                    }
+                    record
+                }
+                _ => unreachable!("Row transformation"),
+            };
+            self.push_row(
+                &mut output,
+                OutputRow {
+                    id: row.id,
+                    order: row.order.clone(),
+                    record,
+                },
+            )?;
+            if matches!(operator, Operator::Project { first: true, .. }) {
+                break;
+            }
+        }
+        Ok(output)
+    }
+
+    /// Observes the array shape and charges for visiting every element.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn array_items<'a>(&mut self, result: &'a Datum) -> Result<&'a [Datum], Refusal> {
+        self.observe(&result.label)?;
+        let Value::Array(items) = &*result.value else {
+            return Err(Refusal::InvalidInput);
+        };
+        self.charge(items.len())?;
+        Ok(items)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn project_row(
+        &mut self,
+        function: FunctionId,
+        args: &[Datum],
+        guarded: &[usize],
+        filter: bool,
+        row: &OutputRow,
+        inputs: QueryInputs,
+    ) -> Result<Option<Datum>, Refusal> {
+        self.charge(args.len() + 1)?;
+        let mut bound = args.to_vec();
+        bound.push(row.record.clone());
+        let (result, _) = self.call_observed(function, bound, guarded, inputs)?;
+        let record = if filter {
+            self.observe(&result.label)?;
+            match *result.value {
+                Value::Bool(false) => return Ok(None),
+                Value::Bool(true) => row.record.clone(),
+                _ => return Err(Refusal::InvalidInput),
+            }
+        } else {
+            result
+        };
+        Ok(Some(record))
+    }
+
+    /// Preserves the two positional identity schemes for untraced apply output.
+    fn applied_rows(
+        &mut self,
+        result: Datum,
+        site: SiteId,
+        distinct: bool,
+    ) -> Result<Rows, Refusal> {
+        let items = self.array_items(&result)?;
+        Ok(crate::map_vec(
+            items.iter().enumerate(),
+            |(index, record)| {
+                let key = commonfabric_core_ir::identity::IdentityKey::Integer(index as i64);
+                let from = if distinct {
+                    Derivation::Distinct(key)
+                } else {
+                    Derivation::SubKey {
+                        input: Id::from_bytes([0; 32]),
+                        key,
+                    }
+                };
+                OutputRow {
+                    id: mint(self.evaluator.identity, &Cause::Derived { site, from }),
+                    record: record.clone(),
+                    order: ordinal(index),
+                }
+            },
+        ))
+    }
+
+    /// Passes large relation inputs as ordered keys. The parameter's array
+    /// shape and each reference are checked before entering the machine.
+    fn query_arrays(
+        &mut self,
+        function: FunctionId,
+        sources: &[QueryEdge],
+        graph: &[Rows],
+    ) -> Result<(Vec<Datum>, QueryInputs), Refusal> {
+        let mut inputs = QueryInputs::default();
+        let mut bytes = 0usize;
+        self.charge(sources.len())?;
+        let mut args = Vec::with_capacity(sources.len());
+        for source in sources {
+            let rows = &graph[source.node.0 as usize];
+            self.charge(rows.len())?;
+            bytes = bytes.saturating_add(rows.len().saturating_mul(128));
+            if bytes > MAX_VALUE_BYTES {
+                return Err(self.bound(Limit::ValueBytes, MAX_VALUE_BYTES as u64));
+            }
+            let items = if rows.len() > MAX_ELEMENTS {
+                let plan = self.evaluator.plan();
+                let ty = plan.functions[function.0 as usize].body.parameters[args.len()];
+                let TypeDef::Array { element } = plan.types[ty.0 as usize] else {
+                    return Err(Refusal::InvalidInput);
+                };
+                if rows.len() >= super::types::MAX_INPUT_NODES {
+                    return Err(self.bound(Limit::Rows, super::types::MAX_INPUT_NODES as u64));
+                }
+                let keys = try_map(rows, |row| {
+                    super::types::check_bound(
+                        plan,
+                        element,
+                        &row.record,
+                        Some(self.evaluator.world),
+                    )?;
+                    Ok((row_key(&row.record)?.clone(), row.record.label.clone()))
+                })?;
+                inputs.scans.push((args.len(), Rc::new(keys)));
+                Vec::new()
+            } else {
+                crate::map_vec(rows, |row| row.record.clone())
+            };
+            args.push(Datum::new(Value::Array(items), self.observation.clone()));
+        }
+        Ok((args, inputs))
+    }
+
+    /// Records guarded argument positions after the leading source arrays.
+    fn append_arguments(
+        &mut self,
+        args: &mut Vec<Datum>,
+        arguments: &[QueryArgument],
+        params: &Params<'_>,
+    ) -> Result<Vec<usize>, Refusal> {
+        let mut guarded = Vec::new();
+        for argument in arguments {
+            if matches!(argument, QueryArgument::GuardedParameter { .. }) {
+                guarded.push(args.len());
+            }
+            args.push(self.argument(argument, params)?);
+        }
+        Ok(guarded)
+    }
+
+    fn bound_output(&mut self, output: QueryOutput) -> Result<Rows, Refusal> {
+        self.observe(&output.existence)?;
+        self.observe_rows(&output.rows)?;
+        Ok(output.rows)
+    }
+
+    fn binding(&mut self, input: InputId) -> Result<Rows, Refusal> {
+        let rows = self
+            .evaluator
+            .bindings
+            .get(&input)
+            .ok_or(Refusal::Missing)?;
+        self.observe_rows(rows)?;
+        Ok(rows.clone())
+    }
+
+    fn observe_rows(&mut self, rows: &[OutputRow]) -> Result<(), Refusal> {
+        self.charge(rows.len())?;
+        for row in rows {
+            self.observe(&row.record.label)?;
+        }
+        Ok(())
+    }
+
+    fn existence(&mut self, relation: RelationId) -> Result<(), Refusal> {
+        let label = cfc::membership(self.evaluator.world, relation, self.labels)?;
+        self.observe(&label)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn present(&mut self, field: &FieldUse, numbered: bool) -> Result<Rows, Refusal> {
+        let world = self.evaluator.world;
+        let label = world
+            .field_labels
+            .get(&(field.relation, field.field))
+            .ok_or(Refusal::Refused)?;
+        self.observe(label)?;
+        let mut rows = Vec::new();
+        let viewer = self
+            .evaluator
+            .session
+            .parameter(&ParameterSource::Viewer, self.labels);
+        let mut entry = |number: u64, principal: Text, value: &Datum| -> Result<(), Refusal> {
+            self.charge(1)?;
+            let mut bytes = [0; 32];
+            bytes[24..].copy_from_slice(&number.to_be_bytes());
+            let id = Id::from_bytes(bytes);
+            let mut fields: PlanTable<_, _> = [
+                (0, Datum::new(Value::Bool(number == 0), label.clone())),
+                (1, Datum::new(Value::Principal(principal), label.clone())),
+                (2, value.clone()),
+            ]
+            .into();
+            if numbered {
+                fields.insert(
+                    3,
+                    Datum::new(Value::Number(Number::new(number as f64)), label.clone()),
+                );
+            }
+            self.push_row(
+                &mut rows,
+                OutputRow {
+                    id,
+                    record: Datum::new(Value::Record(fields), label.clone()),
+                    order: Rc::new(QueryOrder::Scan {
+                        occurrence: None,
+                        id,
+                    }),
+                },
+            )
+        };
+        if let Some((_, row)) = world
+            .rows
+            .range(RowKey::start(field.relation)..)
+            .next()
+            .filter(|(k, _)| k.relation == field.relation)
+            && let Some(value) = row.fields.get(&field.field)
+            && !matches!(*value.value, Value::Undefined)
+            && let Some(viewer) = viewer
+            && let Value::Principal(principal) = &*viewer.value
+        {
+            let inner = match &*value.value {
+                Value::Some(v) => v,
+                _ => value,
+            };
+            entry(0, principal.clone(), inner)?;
+        }
+        if let Some(remote) = world.presence.get(field) {
+            for (&number, (principal, value)) in remote {
+                entry(number, principal.clone(), value)?;
+            }
+        }
+        Ok(rows)
+    }
+
+    fn scan(&mut self, relation: RelationId, references: bool) -> Result<Rows, Refusal> {
+        let skip = self.queries.last().is_some_and(|id| {
+            self.evaluator.plan().queries[id].row_set_mode == RowSetMode::Skip
+                && !self.evaluator.plan.interface.listing_reads.contains_key(id)
+        });
+        if skip {
+            if !self.evaluator.plan().relations[&relation].allow_skip {
+                return Err(Refusal::Refused);
+            }
+            self.observe(
+                self.evaluator
+                    .world
+                    .existence
+                    .get(&relation)
+                    .ok_or(Refusal::Refused)?,
+            )?;
+        } else {
+            self.existence(relation)?;
+        }
+        if let Some(trace) = &mut self.counts.observations {
+            trace.scans.insert(relation);
+        }
+        let mut output = Vec::new();
+        let world = self.evaluator.world;
+        for (key, row) in world
+            .rows
+            .range(RowKey::start(relation)..)
+            .take_while(|(key, _)| key.relation == relation)
+        {
+            if !self.evaluator.in_scope(key) {
+                continue;
+            }
+            self.counts.rows_scanned += 1;
+            self.charge(1)?;
+            if skip {
+                let before = self.observation.clone();
+                match self.scan_row(key, row, references) {
+                    Ok(item)
+                        if cfc::readable(
+                            &item.record,
+                            self.evaluator.session.clearance(),
+                            self.labels,
+                        )
+                        .map_err(|_| Refusal::Refused)? =>
+                    {
+                        self.push_row(&mut output, item)?;
+                    }
+                    Err(Refusal::Refused) if self.counts.unavailable.is_some() => {
+                        if self
+                            .counts
+                            .unavailable
+                            .as_ref()
+                            .is_some_and(|r| r.reason == crate::availability::Reason::Refused)
+                        {
+                            self.counts.unavailable = None;
+                            self.observation = before;
+                            self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
+                        } else {
+                            return Err(Refusal::Refused);
+                        }
+                    }
+                    Ok(_) | Err(Refusal::Refused) => {
+                        self.observation = before;
+                        self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                let next = self.scan_row(key, row, references)?;
+                self.push_row(&mut output, next)?;
+            }
+        }
+        sort_rows(&mut output, &mut self.fuel)?;
+        Ok(output)
+    }
+
+    fn scan_row(
+        &mut self,
+        key: &RowKey,
+        row: &crate::Row,
+        references: bool,
+    ) -> Result<OutputRow, Refusal> {
+        self.observe(&row.existence)?;
+        let occurrence = self.evaluator.world.row_order.get(key);
+        if let Some((_, label)) = occurrence {
+            self.observe(label)?;
+        }
+        let value = if references {
+            Value::Reference(Reference::Row(key.clone()))
+        } else {
+            self.row_fields(key, row)?
+        };
+        Ok(OutputRow {
+            id: key.id,
+            record: Datum::new(value, self.observation.clone()),
+            order: Rc::new(QueryOrder::Scan {
+                occurrence: occurrence.map(|x| x.0),
+                id: key.id,
+            }),
+        })
+    }
+
+    fn row_fields(&mut self, key: &RowKey, row: &crate::Row) -> Result<Value, Refusal> {
+        let definition = self
+            .evaluator
+            .plan()
+            .relations
+            .get(&key.relation)
+            .ok_or(Refusal::InvalidInput)?;
+        let mut fields = PlanTable::new();
+        for (field, column) in &definition.fields {
+            self.charge(1)?;
+            let value = cfc::project_field(
+                self.evaluator.world,
+                (key.relation, *field),
+                &column.ty,
+                row.fields.get(field),
+                self.labels,
+            )?;
+            let mut remaining = self.fuel.remaining();
+            let reason = crate::availability::nested(&value, self.labels, &mut remaining, 0)
+                .map_err(|error| {
+                    use crate::availability::TraversalError;
+                    match error {
+                        TraversalError::Depth => self.bound(
+                            Limit::ValueDepth,
+                            commonfabric_core_oplib::collections::MAX_DEPTH as u64,
+                        ),
+                        TraversalError::Fuel => self.out_of_fuel(),
+                        TraversalError::Policy => Refusal::Refused,
+                    }
+                })?;
+            self.charge((self.fuel.remaining() - remaining).saturating_sub(1) as usize)?;
+            if let Some(reason) = reason {
+                self.counts.unavailable = crate::availability::Unavailable::first(
+                    self.counts.unavailable.take().into_iter().chain([reason]),
+                );
+            }
+            fields.insert(field.0, value);
+        }
+        if self.counts.unavailable.is_some() {
+            return Err(Refusal::Refused);
+        }
+        if let Some(trace) = &mut self.counts.observations {
+            for (field, value) in &fields {
+                trace
+                    .fields
+                    .insert((key.clone(), FieldId(*field)), value.clone());
+            }
+        }
+        Ok(Value::Record(fields))
+    }
+
+    /// Point reads always contribute one row, including a labeled miss.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn point(&self, id: Id, row: Option<OutputRow>) -> Rows {
+        vec![row.unwrap_or_else(|| self.no_match(id))]
+    }
+
+    fn no_match(&self, id: Id) -> OutputRow {
+        OutputRow {
+            id,
+            record: Datum::new(Value::Undefined, self.observation.clone()),
+            order: Rc::new(QueryOrder::Identity(id)),
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        value: &Datum,
+        relation: Option<RelationId>,
+    ) -> Result<Option<OutputRow>, Refusal> {
+        self.value(value)?;
+        if *value.value == Value::Undefined {
+            return Ok(None);
+        }
+        self.charge(1)?;
+        self.counts.lookups += 1;
+        let key = row_key(value)?;
+        if let Some(trace) = &mut self.counts.observations {
+            trace.rows.insert(key.clone());
+        }
+        if relation.is_some_and(|rel| rel != key.relation) {
+            return Err(Refusal::InvalidInput);
+        }
+        self.existence(key.relation)?;
+        if !self.evaluator.in_scope(key) {
+            return Ok(None);
+        }
+        if let Some(tombstone) = self.evaluator.world.tombstones.get(key) {
+            self.observe(tombstone)?;
+        }
+        self.evaluator
+            .world
+            .rows
+            .get(key)
+            .map(|row| self.scan_row(key, row, false))
+            .transpose()
+    }
+
+    fn argument(
+        &mut self,
+        argument: &QueryArgument,
+        params: &Params<'_>,
+    ) -> Result<Datum, Refusal> {
+        match argument {
+            QueryArgument::Parameter { id } => self.parameter(*id, params),
+            QueryArgument::GuardedParameter { id, path, .. } => {
+                self.guarded_parameter(*id, path, params)
+            }
+            QueryArgument::Constant { id } => {
+                self.evaluator.constant_with_label(*id, &self.observation)
+            }
+            QueryArgument::Compute { function } => self.function(*function, Vec::new()),
+            QueryArgument::ComputeWithParameter { id, function } => {
+                let value = self.parameter(*id, params)?;
+                self.function(*function, vec![value])
+            }
+            QueryArgument::Column { .. } => Err(Refusal::InvalidInput),
+        }
+    }
+
+    fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
+        let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
+        if self.evaluator.world.reasons.contains_key(&id)
+            || !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
+        {
+            return Err(Refusal::Refused);
+        }
+        Ok(value.clone())
+    }
+
+    fn parameter_integrity(&self, declaration: &Parameter) -> Result<Option<PolicyId>, Refusal> {
+        let ParameterSource::Input { input } = declaration.source else {
+            return Ok(None);
+        };
+        if self.evaluator.plan.inputs[&input].wish.is_some()
+            && !self.evaluator.world.inputs.contains_key(&input)
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .evaluator
+            .plan()
+            .inputs
+            .get(&input)
+            .ok_or(Refusal::InvalidInput)?
+            .requires_integrity)
+    }
+
+    fn meets_integrity(
+        &mut self,
+        requirement: Option<PolicyId>,
+        value: &Datum,
+    ) -> Result<bool, Refusal> {
+        let Some(requirement) = requirement else {
+            return Ok(true);
+        };
+        let floor = self
+            .evaluator
+            .world
+            .integrity
+            .get(&requirement)
+            .ok_or(Refusal::Refused)?;
+        self.observe(&value.label)?;
+        self.labels
+            .satisfies_integrity_id(floor, &value.label)
+            .map_err(|_| Refusal::Refused)
+    }
+
+    fn guarded_integrity(
+        &mut self,
+        requirement: Option<PolicyId>,
+        value: Datum,
+    ) -> Result<Datum, Refusal> {
+        if self.meets_integrity(requirement, &value)? {
+            Ok(value)
+        } else {
+            Ok(Datum::new(
+                Value::Reason(UnavailableReason::Refused),
+                self.observation.clone(),
+            ))
+        }
+    }
+
+    /// Projects the verified path and passes its unavailable reason to the consumer.
+    fn guarded_parameter(
+        &mut self,
+        id: ParameterId,
+        path: &[FieldId],
+        params: &Params<'_>,
+    ) -> Result<Datum, Refusal> {
+        let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
+        let mut ty = declaration.ty;
+        let mut value = match self.evaluator.world.reasons.get(&id) {
+            Some(reason) => reason.clone(),
+            None => {
+                self.guarded_integrity(self.parameter_integrity(declaration)?, value.clone())?
+            }
+        };
+        for field in path {
+            self.charge(1)?;
+            self.observe(&value.label)?;
+            if let Value::Some(child) = &*value.value {
+                value = child.clone();
+                self.observe(&value.label)?;
+            }
+            if matches!(*value.value, Value::Reason(_) | Value::Undefined) {
+                break;
+            }
+            let fields = record(&value)?;
+            let declared = match self.evaluator.plan().types.get(ty.0 as usize) {
+                Some(TypeDef::Row { fields }) => fields.get(field),
+                Some(TypeDef::Record { fields }) => fields.get(&field.0),
+                _ => None,
+            }
+            .ok_or(Refusal::InvalidInput)?;
+            ty = declared.ty;
+            value = match fields.get(&field.0) {
+                Some(value) => value.clone(),
+                None if declared.optional => Datum::new(Value::Undefined, value.label),
+                None => return Err(Refusal::InvalidInput),
+            };
+            if let Value::Some(child) = &*value.value {
+                self.observe(&value.label)?;
+                value = child.clone();
+            }
+            value = self.guarded_integrity(declared.requires_integrity, value)?;
+        }
+        value.label = cfc::join(self.labels, &self.observation, &value.label)?;
+        Ok(value)
+    }
+
+    fn availability(
+        &mut self,
+        parameter: ParameterId,
+        path: &mut Vec<FieldId>,
+        ty: TypeId,
+        value: &Datum,
+    ) -> Result<(), Refusal> {
+        let first = self.unavailable.len();
+        match (&self.evaluator.plan().types[ty.0 as usize], &*value.value) {
+            (
+                TypeDef::Optional { value: inner } | TypeDef::Available { value: inner },
+                Value::Some(child),
+            ) => self.availability(parameter, path, *inner, child)?,
+            (TypeDef::Record { fields }, Value::Record(values)) => {
+                for (key, child) in values {
+                    path.push(FieldId(*key));
+                    self.availability(parameter, path, fields[key].ty, child)?;
+                    path.pop();
+                }
+            }
+            (TypeDef::Available { .. }, Value::Reason(_)) => {
+                self.unavailable.push(Unavailable {
+                    parameter,
+                    path: path.clone(),
+                    ty,
+                    reason: value.clone(),
+                });
+            }
+            (TypeDef::Row { fields }, Value::Record(values)) => {
+                for (key, child) in values {
+                    path.push(FieldId(*key));
+                    self.availability(parameter, path, fields[&FieldId(*key)].ty, child)?;
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+        for entry in &mut self.unavailable[first..] {
+            entry.reason.label = cfc::join(self.labels, &value.label, &entry.reason.label)?;
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn unary(&mut self, id: FunctionId, argument: &Datum) -> Result<Datum, Refusal> {
+        self.function(id, vec![argument.clone()])
+    }
+
+    fn function(&mut self, id: FunctionId, args: Vec<Datum>) -> Result<Datum, Refusal> {
+        self.call(id, args, &[])
+    }
+
+    fn call(
+        &mut self,
+        id: FunctionId,
+        args: Vec<Datum>,
+        guarded: &[usize],
+    ) -> Result<Datum, Refusal> {
+        self.call_observed(id, args, guarded, QueryInputs::default())
+            .map(|(value, _)| value)
+    }
+
+    fn call_observed(
+        &mut self,
+        id: FunctionId,
+        args: Vec<Datum>,
+        guarded: &[usize],
+        mut inputs: QueryInputs,
+    ) -> Result<(Datum, Option<FunctionId>), Refusal> {
+        inputs.trace_reads = self.counts.observations.is_some();
+        let mut scoped;
+        let evaluator = if self.unavailable.is_empty() {
+            if self.evaluator.world.reasons.is_empty() {
+                None
+            } else {
+                scoped = self.evaluator.world.clone();
+                scoped.reasons.clear();
+                Some(Evaluator {
+                    world: &scoped,
+                    ..*self.evaluator
+                })
+            }
+        } else {
+            let plan = self.evaluator.plan();
+            let query = &plan.queries[self.queries.last().ok_or(Refusal::Refused)?];
+            let parameters = &plan.functions[id.0 as usize].body.parameters;
+            scoped = self.evaluator.world.clone();
+            scoped.reasons.clear();
+            for input in &self.unavailable {
+                if !query.guards.iter().any(|g| {
+                    g.consumer == id && g.parameter == input.parameter && g.path == input.path
+                }) {
+                    return Err(Refusal::Refused);
+                }
+                let mut slots = parameters
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ty)| **ty == input.ty);
+                let (index, _) = slots.next().ok_or(Refusal::Refused)?;
+                if slots.next().is_some()
+                    || scoped
+                        .reasons
+                        .insert(ParameterId(index as u32), input.reason.clone())
+                        .is_some()
+                {
+                    return Err(Refusal::Refused);
+                }
+            }
+            for reason in scoped.reasons.values() {
+                self.value(reason)?;
+            }
+            Some(Evaluator {
+                world: &scoped,
+                ..*self.evaluator
+            })
+        };
+        let (run, shared) = evaluator.as_ref().unwrap_or(self.evaluator).function_in(
+            id,
+            args,
+            guarded,
+            ExecutionOrigin::Query {
+                branch: self.observation.clone(),
+                legacy_reasons: !self.unavailable.is_empty(),
+                inputs,
+            },
+            self.labels,
+            self.fuel.remaining(),
+        )?;
+        if let Some(trace) = &mut self.counts.observations {
+            trace.extend_reads(run.observations);
+        }
+        self.counts.function_steps += run.fuel_used;
+        if self.fuel.charge(run.fuel_used).is_err() {
+            return Err(self.out_of_fuel());
+        }
+        self.observe(&run.fuel_label)?;
+        if let Some((limit, value)) = run.bound {
+            self.bound(limit, value);
+        }
+        let value = run.result.map_err(|fault| cfc::query_fault(fault.fault))?;
+        Ok((value, shared))
+    }
+
+    fn predicate(&mut self, function: FunctionId, row: &OutputRow) -> Result<bool, Refusal> {
+        let (value, shared) = self.call_observed(
+            function,
+            vec![row.record.clone()],
+            &[],
+            QueryInputs::default(),
+        )?;
+        if let Some(source) = shared {
+            self.evaluator.record_reuse(source);
+        } else {
+            self.observe(&value.label)?;
+        }
+        match *value.value {
+            Value::Bool(result) => Ok(result),
+            _ => Err(Refusal::InvalidInput),
+        }
+    }
+
+    fn derive(&mut self, site: SiteId, value: &Datum, derive: DerivedKey) -> Result<Id, Refusal> {
+        self.value(value)?;
+        Ok(Key::new(&value.value)?.with(|key| {
+            let from = match derive {
+                DerivedKey::Group => Derivation::Group(key),
+                DerivedKey::Distinct => Derivation::Distinct(key),
+                DerivedKey::SubKey(input) => Derivation::SubKey { input, key },
+            };
+            mint(self.evaluator.identity, &Cause::Derived { site, from })
+        }))
+    }
+
+    fn window_bounds(
+        &mut self,
+        spec: &Window,
+        params: &Params<'_>,
+        length: impl Into<Option<usize>>,
+    ) -> Result<(usize, usize), Refusal> {
+        Ok(if spec.anchor == WindowAnchor::Slice {
+            let start = match &spec.offset {
+                Some(start) => self.slice_index(start, params, 0.)?,
+                None => 0.,
+            };
+            let end = self.slice_index(&spec.count, params, f64::INFINITY)?;
+            // Without the original length, use the length that maximizes
+            // the slice. An absolute end caps it even for a negative start.
+            let length = length.into().unwrap_or_else(|| {
+                let max = u32::MAX as usize;
+                if end.trunc() < 0. {
+                    max
+                } else {
+                    (end as usize).min(max)
+                }
+            });
+            let offset = relative_index(start, length);
+            let end = relative_index(end, length);
+            (offset, end.saturating_sub(offset))
+        } else {
+            let count = self.argument(&spec.count, params)?;
+            self.value(&count)?;
+            let count = size(&count)?;
+            let offset = if let Some(offset) = &spec.offset {
+                let value = self.argument(offset, params)?;
+                self.value(&value)?;
+                size(&value)?
+            } else {
+                0
+            };
+            (offset, count)
+        })
+    }
+
+    fn window(
+        &mut self,
+        rows: &[OutputRow],
+        spec: &Window,
+        params: &Params<'_>,
+        sort: Option<(FieldId, Direction)>,
+    ) -> Result<Rows, Refusal> {
+        let (offset, count) = self.window_bounds(spec, params, rows.len())?;
+        let limit = offset.saturating_add(count).min(rows.len());
+        // Compare only keys and carry the input index through the merge.
+        // The record and its identity are needed only for retained rows.
+        enum WindowKey {
+            Numeric(Option<f64>),
+            Ordered(Rc<QueryOrder>),
+        }
+        let prefix =
+            if sort.is_some() || matches!(spec.anchor, WindowAnchor::Start | WindowAnchor::Slice) {
+                limit
+            } else {
+                rows.len()
+            };
+        self.charge(rows.len())?;
+        let ranked = commonfabric_core_oplib::collections::sorted_prefix(
+            self,
+            rows.len(),
+            prefix,
+            |this, i| {
+                let row = &rows[i];
+                let key = match &sort {
+                    // A singleton never invokes the authored comparator.
+                    Some(_) if rows.len() == 1 => WindowKey::Numeric(Some(0.0)),
+                    Some((field, _)) => {
+                        this.observe(&row.record.label)?;
+                        WindowKey::Numeric(numeric_key(row, *field, |key| this.value(key))?)
+                    }
+                    None => WindowKey::Ordered(this.window_order(
+                        spec,
+                        row.id,
+                        row.order.clone(),
+                        &|field| row.field(field).cloned(),
+                    )?),
+                };
+                Ok((key, i))
+            },
+            |this, (a, _), (b, _)| match (a, b, &sort) {
+                (WindowKey::Numeric(a), WindowKey::Numeric(b), Some((_, direction))) => {
+                    this.charge(1)?;
+                    Ok(numeric_order(*a, *b, direction))
+                }
+                (WindowKey::Ordered(a), WindowKey::Ordered(b), None) => {
+                    order::compare(a, b, &mut this.fuel)
+                }
+                _ => unreachable!("All rows use the same window ordering"),
+            },
+        )?;
+        let skip = if sort.is_some() { offset } else { 0 };
+        let mut sorted = Vec::with_capacity(ranked.len().saturating_sub(skip));
+        for (position, (key, i)) in ranked.into_iter().enumerate().skip(skip) {
+            let row = &rows[i];
+            let order = match key {
+                WindowKey::Numeric(_) => {
+                    self.window_order(spec, row.id, ordinal(position), &|field| {
+                        row.field(field).cloned()
+                    })?
+                }
+                WindowKey::Ordered(order) => order,
+            };
+            sorted.push(OutputRow {
+                id: row.id,
+                record: row.record.clone(),
+                order,
+            });
+        }
+        if sort.is_some() {
+            return Ok(sorted);
+        }
+        let start = match &spec.anchor {
+            WindowAnchor::Start | WindowAnchor::Slice => 0,
+            WindowAnchor::End => {
+                sorted.reverse();
+                0
+            }
+            WindowAnchor::Cursor { value } => {
+                let value = self.argument(value, params)?;
+                self.value(&value)?;
+                let token = match &*value.value {
+                    Value::Bytes(token) | Value::Opaque(token) => token,
+                    _ => return Err(Refusal::InvalidInput),
+                };
+                let cursor = self
+                    .evaluator
+                    .world
+                    .cursors
+                    .get(token)
+                    .ok_or(Refusal::Refused)?;
+                let position =
+                    self.window_order(spec, cursor.id, cursor.input_order.clone(), &|field| {
+                        cursor.fields.get(&field).cloned().ok_or(Refusal::Refused)
+                    })?;
+                let mut start = 0;
+                let mut end = sorted.len();
+                while start < end {
+                    let middle = start + (end - start) / 2;
+                    if order::compare(&sorted[middle].order, &position, &mut self.fuel)?
+                        == Ordering::Greater
+                    {
+                        end = middle;
+                    } else {
+                        start = middle + 1;
+                    }
+                }
+                start
+            }
+        };
+        let start = start.saturating_add(offset).min(sorted.len());
+        sorted.truncate(start.saturating_add(count));
+        sorted.drain(..start);
+        Ok(sorted)
+    }
+
+    fn slice_index(
+        &mut self,
+        argument: &QueryArgument,
+        params: &Params<'_>,
+        missing: f64,
+    ) -> Result<f64, Refusal> {
+        let bound = self.argument(argument, params)?;
+        self.observe(&bound.label)?;
+        let value = match &*bound.value {
+            Value::Undefined => return Ok(missing),
+            Value::Some(value) => {
+                self.observe(&value.label)?;
+                &value.value
+            }
+            value => value,
+        };
+        crate::runtime::numeric::index(value).map_err(|_| Refusal::InvalidInput)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn window_order(
+        &mut self,
+        spec: &Window,
+        id: Id,
+        input: Rc<QueryOrder>,
+        field_value: &dyn Fn(FieldId) -> Result<Datum, Refusal>,
+    ) -> Result<Rc<QueryOrder>, Refusal> {
+        let mut keys = Vec::with_capacity(spec.order.len() + 2);
+        for key in &spec.order {
+            let part = match key.column {
+                OrderColumn::Field { field } => {
+                    let value = field_value(field)?;
+                    self.value(&value)?;
+                    Rc::new(QueryOrder::Field {
+                        value,
+                        direction: key.direction.clone(),
+                    })
+                }
+                OrderColumn::InputOrder => tuple(vec![input.clone()], key.direction.clone()),
+                OrderColumn::RowIdentity => tuple(
+                    vec![Rc::new(QueryOrder::Identity(id))],
+                    key.direction.clone(),
+                ),
+            };
+            keys.push(part);
+        }
+        keys.push(input);
+        keys.push(Rc::new(QueryOrder::Identity(id)));
+        // End reads start at the opposite side of the specified direction.
+        Ok(tuple(keys, spec.direction.clone()))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn join(
+        &mut self,
+        left: &[OutputRow],
+        right: &[OutputRow],
+        right_type: TypeId,
+        on: &[JoinKey],
+        kind: &JoinKind,
+        site: SiteId,
+    ) -> Result<Rows, Refusal> {
+        for key in on {
+            for row in left {
+                self.value(row.field(key.left)?)?;
+            }
+            for row in right {
+                self.value(row.field(key.right)?)?;
+            }
+        }
+        let mut output = Vec::new();
+        let index = JoinIndex::build(left, right, on);
+        for (i, l) in left.iter().enumerate() {
+            let mut matched = false;
+            let mut emit = |read: &mut Self, r: &OutputRow| {
+                matched = true;
+                read.charge(1)?;
+                let next = read.join_row(l, Some(r), right_type, kind, site)?;
+                read.push_row(&mut output, next)
+            };
+            if let Some((matches, cost)) = index
+                .as_ref()
+                .and_then(|index| index.probe(i, self.fuel.remaining()))
+            {
+                let before = self.fuel.remaining();
+                self.fuel.charge(cost).map_err(|_| Refusal::Limit)?;
+                for &j in matches {
+                    if let Err(error) = emit(self, &right[j]) {
+                        // A fan-out can hit the intermediate byte bound partway
+                        // through a bucket. Charge only through the failing pair.
+                        self.fuel = Fuel::new(before);
+                        for r in &right[..=j] {
+                            if join_equal(l, r, on, &mut self.fuel)? {
+                                self.charge(1)?;
+                            }
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                // Replay a partial final probe or ill-typed host input in pair
+                // order so short-circuiting and the first refusal stay exact.
+                for r in right {
+                    if join_equal(l, r, on, &mut self.fuel)? {
+                        emit(self, r)?;
+                    }
+                }
+            }
+            if !matched && matches!(kind, JoinKind::Left { .. }) {
+                let next = self.join_row(l, None, right_type, kind, site)?;
+                self.push_row(&mut output, next)?;
+            }
+        }
+        Ok(output)
+    }
+
+    fn join_row(
+        &mut self,
+        left: &OutputRow,
+        right: Option<&OutputRow>,
+        right_type: TypeId,
+        kind: &JoinKind,
+        site: SiteId,
+    ) -> Result<OutputRow, Refusal> {
+        let id = mint(
+            self.evaluator.identity,
+            &Cause::Derived {
+                site,
+                from: Derivation::Join {
+                    left: left.id,
+                    right: right.map(|row| row.id),
+                },
+            },
+        );
+        let mut fields = left.fields()?.clone();
+        if let Some(right) = right {
+            fields.extend(right.fields()?.iter().map(|(&id, v)| (id, v.clone())));
+        } else {
+            for field in columns(self.evaluator.plan(), right_type)?.keys() {
+                fields.insert(
+                    *field,
+                    Datum::new(Value::Undefined, self.observation.clone()),
+                );
+            }
+        }
+        if let JoinKind::Left { matched } = kind {
+            fields.insert(
+                matched.0,
+                Datum::new(Value::Bool(right.is_some()), self.observation.clone()),
+            );
+        }
+        let mut keys = vec![left.order.clone()];
+        if let Some(right) = right {
+            keys.push(right.order.clone());
+        }
+        Ok(OutputRow {
+            id,
+            order: tuple(keys, Direction::Ascending),
+            record: Datum::new(Value::Record(fields), self.observation.clone()),
+        })
+    }
+}
+
+/// Runs the reference comparison, including its short-circuit fuel charges.
+fn join_equal(
+    l: &OutputRow,
+    r: &OutputRow,
+    on: &[JoinKey],
+    fuel: &mut Fuel,
+) -> Result<bool, Refusal> {
+    fuel.charge(1).map_err(|_| Refusal::Limit)?;
+    for key in on {
+        if order::values(&l.field(key.left)?.value, &r.field(key.right)?.value, fuel)?
+            != Ordering::Equal
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Borrowed equality keys for the scalar types admitted by the verifier.
+#[derive(Hash, Eq, Ord, PartialEq, PartialOrd)]
+enum Atom<'a> {
+    Absent,
+    Integer(i64),
+    Number(u64),
+    Bytes(&'a [u8]),
+    Row(u32, Id),
+}
+
+/// Returns the key and the operand's variable comparison cost. The verifier
+/// fixes one type per key. Validate host values against the first present one.
+fn atom<'a>(value: &'a Value, sample: &mut Option<&'a Value>) -> Option<(Atom<'a>, u64)> {
+    if matches!(value, Value::Undefined) {
+        return Some((Atom::Absent, 0));
+    }
+    let mut fuel = Fuel::new(u64::MAX);
+    order::values(sample.get_or_insert(value), value, &mut fuel).ok()?;
+    let key = match value {
+        Value::Bool(v) => Atom::Integer(i64::from(*v)),
+        Value::Int(v) | Value::Time(v) | Value::Date(v) => Atom::Integer(*v),
+        Value::Decimal { coefficient, .. } => Atom::Integer(*coefficient),
+        Value::Enum(v) => Atom::Integer(i64::from(*v)),
+        Value::Number(v) => Atom::Number(if f64::from_bits(v.bits()) == 0.0 {
+            0
+        } else {
+            v.bits()
+        }),
+        Value::Reference(Reference::Row(row)) => Atom::Row(row.relation.0, row.id),
+        Value::Text(v) | Value::Principal(v) => {
+            let bytes = v.index_key();
+            return Some((Atom::Bytes(bytes), bytes.len().max(1) as u64));
+        }
+        Value::Bytes(v) | Value::Opaque(v) => return Some((Atom::Bytes(&v.0), v.0.len() as u64)),
+        _ => return None,
+    };
+    Some((key, 0))
+}
+
+/// Pair comparisons reaching one key after all earlier keys matched.
+#[derive(Clone, Default)]
+struct Prefix {
+    rows: u64,
+    present: u64,
+    bytes: u64,
+}
+
+/// Right input positions in encounter order, with one bucket and fuel cost
+/// per left row. Bucket zero denotes an absent prefix.
+struct JoinIndex {
+    matches: Vec<Vec<usize>>,
+    probes: Vec<(usize, u64)>,
+}
+
+impl JoinIndex {
+    /// Returns a whole probe only when both comparisons and emissions fit.
+    /// A partial probe must charge them in their original interleaved order.
+    fn probe(&self, i: usize, remaining: u64) -> Option<(&[usize], u64)> {
+        let (group, cost) = self.probes[i];
+        let matches = &self.matches[group];
+        (cost.checked_add(matches.len() as u64)? <= remaining).then_some((matches, cost))
+    }
+
+    /// Refines equal prefixes one column at a time. Only positions survive
+    /// refinement, so temporary storage is linear even for composite keys.
+    fn build(left: &[OutputRow], right: &[OutputRow], on: &[JoinKey]) -> Option<Self> {
+        let mut probes = vec![(1, right.len() as u64); left.len()];
+        let mut groups = vec![1; right.len()];
+        let mut size = 2;
+        for key in on {
+            let mut costs = vec![Prefix::default(); size];
+            let mut buckets = crate::positions(right.len());
+            let mut sample = None;
+            for (row, group) in right.iter().zip(&mut groups) {
+                let (part, bytes) = atom(&row.field(key.right).ok()?.value, &mut sample)?;
+                let cost = &mut costs[*group];
+                cost.rows += 1;
+                cost.present += u64::from(part != Atom::Absent);
+                cost.bytes += bytes;
+                let next = buckets.len() + 1;
+                *group = crate::position(&mut buckets, (*group, part), next);
+            }
+            for (row, (group, cost)) in left.iter().zip(&mut probes) {
+                if *group == 0 {
+                    continue;
+                }
+                let (part, bytes) = atom(&row.field(key.left).ok()?.value, &mut sample)?;
+                let prefix = &costs[*group];
+                *cost += prefix.rows;
+                if part != Atom::Absent {
+                    *cost += prefix.present * bytes + prefix.bytes;
+                }
+                *group = buckets.get(&(*group, part)).copied().unwrap_or(0);
+            }
+            size = buckets.len() + 1;
+        }
+        let mut matches = vec![Vec::new(); size];
+        for (i, group) in groups.into_iter().enumerate() {
+            matches[group].push(i);
+        }
+        Some(Self { matches, probes })
+    }
+}
+
+/// Sorts scan positions using the reference merge order and comparison budget.
+fn sorted_positions<T>(
+    rows: &[T],
+    fuel: &mut Fuel,
+    key: fn(&T) -> &QueryOrder,
+) -> Result<Vec<usize>, Refusal> {
+    fn merge<T>(
+        rows: &[T],
+        key: fn(&T) -> &QueryOrder,
+        indices: &mut [usize],
+        scratch: &mut [usize],
+        fuel: &mut Fuel,
+    ) -> Result<(), Refusal> {
+        if indices.len() < 2 {
+            return Ok(());
+        }
+        let (left, right) = indices.split_at_mut(indices.len() / 2);
+        merge(rows, key, left, scratch, fuel)?;
+        merge(rows, key, right, scratch, fuel)?;
+        let (mut l, mut r) = (0, 0);
+        for slot in &mut scratch[..left.len() + right.len()] {
+            if r == right.len()
+                || (l < left.len()
+                    && order::compare(key(&rows[left[l]]), key(&rows[right[r]]), fuel)?
+                        != Ordering::Greater)
+            {
+                *slot = left[l];
+                l += 1;
+            } else {
+                *slot = right[r];
+                r += 1;
+            }
+        }
+        indices.copy_from_slice(&scratch[..indices.len()]);
+        Ok(())
+    }
+    let mut indices = (0..rows.len()).collect::<Vec<_>>();
+    merge(rows, key, &mut indices, &mut vec![0; rows.len()], fuel)?;
+    Ok(indices)
+}
+
+/// Permutes records once so labels stay shared throughout the merge.
+fn sort_rows(rows: &mut [OutputRow], fuel: &mut Fuel) -> Result<(), Refusal> {
+    let indices = sorted_positions(rows, fuel, |row| &row.order)?;
+    let mut destinations = vec![0; rows.len()];
+    for (to, from) in indices.into_iter().enumerate() {
+        destinations[from] = to;
+    }
+    for i in 0..rows.len() {
+        while destinations[i] != i {
+            let to = destinations[i];
+            rows.swap(i, to);
+            destinations.swap(i, to);
+        }
+    }
+    Ok(())
+}
+
+fn row_key(datum: &Datum) -> Result<&RowKey, Refusal> {
+    match &*datum.value {
+        Value::Reference(Reference::Row(row)) => Ok(row),
+        Value::Some(value) => row_key(value),
+        _ => Err(Refusal::InvalidInput),
+    }
+}
+
+pub(super) fn size(value: &Datum) -> Result<usize, Refusal> {
+    match *value.value {
+        Value::Int(value) if value >= 0 => Ok((value as u64).min(u64::from(u32::MAX)) as usize),
+        Value::Number(value) => {
+            let value = f64::from_bits(value.bits());
+            if value.is_finite() && value >= 0.0 && value.fract() == 0.0 {
+                Ok(value.min(f64::from(u32::MAX)) as usize)
+            } else {
+                Err(Refusal::InvalidInput)
+            }
+        }
+        _ => Err(Refusal::InvalidInput),
+    }
+}
+
+fn columns(plan: &ExecutablePlan, ty: TypeId) -> Result<PlanTable<u32, TypeId>, Refusal> {
+    let mut columns = PlanTable::new();
+    match plan.types.get(ty.0 as usize) {
+        Some(TypeDef::Row { fields }) => {
+            for (id, ty) in fields {
+                columns.insert(id.0, ty.ty);
+            }
+        }
+        Some(TypeDef::Record { fields }) => {
+            for (&id, ty) in fields {
+                columns.insert(id, ty.ty);
+            }
+        }
+        _ => return Err(Refusal::InvalidInput),
+    }
+    Ok(columns)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn ordinal(index: usize) -> Rc<QueryOrder> {
+    Rc::new(QueryOrder::Ordinal(index as u64))
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn ascending(first: Rc<QueryOrder>, second: Rc<QueryOrder>) -> Rc<QueryOrder> {
+    tuple(vec![first, second], Direction::Ascending)
+}
+
+fn tuple(keys: Vec<Rc<QueryOrder>>, direction: Direction) -> Rc<QueryOrder> {
+    Rc::new(QueryOrder::Tuple { keys, direction })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
+    let mut edges = Vec::new();
+    visit_inputs(operator, |edge| edges.push(edge));
+    edges
+}
+
+/// Visits dependencies in declaration order without a per-node allocation.
+fn visit_inputs<'a>(operator: &'a Operator, mut visit: impl FnMut(&'a QueryEdge)) {
+    match operator {
+        Operator::Project { from, sources, .. } => {
+            visit(from);
+            sources.iter().for_each(visit);
+        }
+        Operator::FirstRows { from, .. }
+        | Operator::Sort { from, .. }
+        | Operator::Lookup { from, .. }
+        | Operator::Filter { from, .. }
+        | Operator::Map { from, .. }
+        | Operator::Group { from, .. }
+        | Operator::Window { from, .. }
+        | Operator::Distinct { from, .. }
+        | Operator::PerRow { from, .. }
+        | Operator::PerRowRef { from, .. }
+        | Operator::Members { from, .. }
+        | Operator::TextSearch { from, .. }
+        | Operator::Nearest { from, .. }
+        | Operator::RecomputedSearch { from, .. } => visit(from),
+        Operator::Join { left, right, .. } => {
+            visit(left);
+            visit(right);
+        }
+        Operator::Union { sources }
+        | Operator::Apply { sources, .. }
+        | Operator::ApplyWithArguments { sources, .. } => sources.iter().for_each(visit),
+        Operator::IndexedSearch { sources, .. } => {
+            for source in sources {
+                visit(&source.from);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Evaluator<'_> {
+    fn query_parameter(
+        &self,
+        id: QueryId,
+        parameter: &Parameter,
+        caller: &mut std::slice::Iter<'_, Datum>,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
+        self.parameter_value(id, parameter, caller, labels)?
+            .ok_or(Refusal::InvalidInput)
+    }
+
+    /// Resolves parameters in signature order. A label expression can
+    /// advance past an absent parameter to select a later one.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn parameter_value(
+        &self,
+        id: QueryId,
+        parameter: &Parameter,
+        caller: &mut std::slice::Iter<'_, Datum>,
+        labels: &mut LabelDictionary,
+    ) -> Result<Option<Datum>, Refusal> {
+        Ok(match parameter.source {
+            ParameterSource::Caller => caller.next().cloned(),
+            #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+            ParameterSource::Input { input }
+                if !self.world.inputs.contains_key(&input)
+                    && !self
+                        .world
+                        .query_parameters
+                        .contains_key(&(id, parameter.id))
+                    && self.plan.inputs[&input].wish.is_some() =>
+            {
+                let value = match self.wish(input, labels) {
+                    Ok(value) => value,
+                    Err(crate::wish::Unavailable::Integrity)
+                        if matches!(
+                            self.plan.types[parameter.ty.0 as usize],
+                            TypeDef::Optional { .. }
+                        ) =>
+                    {
+                        Datum::new(Value::Undefined, labels.public())
+                    }
+                    Err(_) => {
+                        Datum::new(Value::Reason(UnavailableReason::Refused), labels.public())
+                    }
+                };
+                Some(value)
+            }
+            ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
+                Some(self.input(input, labels)?)
+            }
+            _ => self
+                .session
+                .parameter(&parameter.source, labels)
+                .or_else(|| {
+                    self.world
+                        .query_parameters
+                        .get(&(id, parameter.id))
+                        .cloned()
+                }),
+        })
+    }
+
+    /// Resolves only the arguments consumed by the template window.
+    fn window_parameters(
+        &self,
+        query: QueryId,
+        window: &Window,
+        caller: &[Datum],
+        labels: &mut LabelDictionary,
+        delivered: bool,
+    ) -> Result<Params<'_>, Refusal> {
+        let cursor = match &window.anchor {
+            WindowAnchor::Cursor { value } if !delivered => Some(value),
+            _ => None,
+        };
+        let referenced = |arg: &QueryArgument| match arg {
+            QueryArgument::Parameter { id }
+            | QueryArgument::GuardedParameter { id, .. }
+            | QueryArgument::ComputeWithParameter { id, .. } => Some(*id),
+            QueryArgument::Constant { .. }
+            | QueryArgument::Compute { .. }
+            | QueryArgument::Column { .. } => None,
+        };
+        let ids = [
+            referenced(&window.count),
+            window.offset.as_ref().and_then(referenced),
+            cursor.and_then(referenced),
+        ];
+        let mut args = caller.iter();
+        let mut params = Vec::new();
+        for parameter in &self.plan().queries[&query].parameters {
+            if ids.contains(&Some(parameter.id)) {
+                let value = self.query_parameter(query, parameter, &mut args, labels)?;
+                params.push((parameter.id, (parameter, value)));
+            } else if parameter.source == ParameterSource::Caller {
+                args.next();
+            }
+        }
+        Ok(crate::table(params))
+    }
+
+    fn window_read<'a, 'b>(
+        &'a self,
+        output: &QueryOutput,
+        labels: &'b mut LabelDictionary,
+        fuel: u64,
+        counters: &'b mut EvalCounters,
+    ) -> Read<'a, 'b> {
+        Read {
+            evaluator: self,
+            observation: output.existence.clone(),
+            labels,
+            counts: counters,
+            fuel: Fuel::new(fuel),
+            budget: fuel,
+            queries: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            grouped_counts: None,
+            display: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            omitted_fuel: 0,
+            row_bytes: 0,
+            unavailable: Vec::new(),
+        }
+    }
+
+    /// Checks the row bound before exposing an explicit window. The sender
+    /// has already applied the offset and cursor.
+    pub(crate) fn delivered_window(
+        &self,
+        query: QueryId,
+        window: &Window,
+        caller: &[Datum],
+        labels: &mut LabelDictionary,
+        fuel: u64,
+        counters: &mut EvalCounters,
+    ) -> Result<Option<&QueryOutput>, Refusal> {
+        if self.delivered.is_none() {
+            return Ok(None);
+        }
+        let slot = crate::client::views::window_id(self.plan(), window)?;
+        let Some(output) = self.delivered_slot(query, slot, caller) else {
+            return Ok(None);
+        };
+        let params = self.window_parameters(query, window, caller, labels, true)?;
+        let mut read = self.window_read(output, labels, fuel, counters);
+        let (_, count) = read.window_bounds(window, &params, None)?;
+        if output.rows.len() > count {
+            return Err(Refusal::Refused);
+        }
+        Ok(Some(output))
+    }
+
+    /// Returns the checked delivery or derives the window from the query rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn template_window(
+        &self,
+        query: QueryId,
+        window: &Window,
+        caller: &[Datum],
+        output: &QueryOutput,
+        labels: &mut LabelDictionary,
+        fuel: u64,
+        counters: &mut EvalCounters,
+    ) -> Result<QueryOutput, Refusal> {
+        if let Some(output) =
+            self.delivered_window(query, window, caller, labels, fuel, counters)?
+        {
+            return Ok(output.clone());
+        }
+        self.window_from_rows(query, window, caller, output, labels, fuel, counters)
+    }
+
+    /// Applies the window to unwindowed rows when there is no explicit delivery.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn window_from_rows(
+        &self,
+        query: QueryId,
+        window: &Window,
+        caller: &[Datum],
+        output: &QueryOutput,
+        labels: &mut LabelDictionary,
+        fuel: u64,
+        counters: &mut EvalCounters,
+    ) -> Result<QueryOutput, Refusal> {
+        let params = self.window_parameters(query, window, caller, labels, false)?;
+        let mut read = self.window_read(output, labels, fuel, counters);
+        let rows = read.window(&output.rows, window, &params, None)?;
+        Ok(QueryOutput {
+            rows,
+            existence: read.observation,
+            cursors: PlanTable::new(),
+        })
+    }
+}
+
+fn numeric_key(
+    row: &OutputRow,
+    field: FieldId,
+    observe: impl FnOnce(&Datum) -> Result<(), Refusal>,
+) -> Result<Option<f64>, Refusal> {
+    if matches!(*row.record.value, Value::Undefined) {
+        return Ok(None);
+    }
+    let value = row.field(field)?;
+    observe(value)?;
+    if matches!(*value.value, Value::Undefined) {
+        return Ok(None);
+    }
+    crate::runtime::numeric::as_number(&value.value)
+        .map(Some)
+        .map_err(|_| Refusal::InvalidInput)
+}
+
+fn numeric_order(a: Option<f64>, b: Option<f64>, direction: &Direction) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let order = a.partial_cmp(&b).unwrap_or(Ordering::Equal);
+            if *direction == Direction::Descending {
+                order.reverse()
+            } else {
+                order
+            }
+        }
+        _ => a.is_none().cmp(&b.is_none()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_buckets_match_pair_order_and_short_circuit_fuel() {
+        use commonfabric_core_oplib::text::Text;
+        let label = LabelDictionary::new().public();
+        let row = |n: u8, text: Option<&str>, number: f64| {
+            let id = Id::from_bytes([n; 32]);
+            let a = text.map_or(Value::Undefined, |s| {
+                Value::Text(Text::from_utf16(&s.encode_utf16().collect::<Vec<_>>()))
+            });
+            let b = Value::Number(Number::new(number));
+            OutputRow {
+                id,
+                order: Rc::new(QueryOrder::Identity(id)),
+                record: Datum::new(
+                    Value::Record(
+                        [
+                            (0, Datum::new(a, label.clone())),
+                            (1, Datum::new(b, label.clone())),
+                        ]
+                        .into(),
+                    ),
+                    label.clone(),
+                ),
+            }
+        };
+        let rows = [
+            row(8, Some("one"), 0.0),
+            row(4, None, f64::NAN),
+            row(1, Some("one"), -0.0),
+            row(2, Some(""), 0.0),
+            row(9, Some("one"), 3.0),
+            row(5, None, f64::NAN),
+        ];
+        let keys = [0, 1].map(|field| JoinKey {
+            left: FieldId(field),
+            right: FieldId(field),
+        });
+        let index = JoinIndex::build(&rows, &rows, &keys).unwrap();
+        for (i, l) in rows.iter().enumerate() {
+            let (group, cost) = index.probes[i];
+            let mut fuel = Fuel::new(1000);
+            let pairs = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| join_equal(l, r, &keys, &mut fuel).unwrap().then_some(i))
+                .collect::<Vec<_>>();
+            assert_eq!(index.matches[group], pairs);
+            assert_eq!(cost, 1000 - fuel.remaining());
+            let total = cost + pairs.len() as u64;
+            assert_eq!(index.probe(i, total), Some((pairs.as_slice(), cost)));
+            assert!(index.probe(i, total - 1).is_none());
+        }
+    }
+
+    #[test]
+    fn unmatched_point_reads_sort_last_in_both_directions() {
+        let id = format!("cfrow1:{:064x}", 1).parse().unwrap();
+        let row = OutputRow {
+            id,
+            order: Rc::new(QueryOrder::Identity(id)),
+            record: Datum::new(Value::Undefined, LabelDictionary::new().public()),
+        };
+        let missing = numeric_key(&row, FieldId(1), |_| panic!()).unwrap();
+        for direction in [Direction::Ascending, Direction::Descending] {
+            assert_eq!(
+                numeric_order(missing, Some(1.), &direction),
+                Ordering::Greater
+            );
+            assert_eq!(numeric_order(Some(1.), missing, &direction), Ordering::Less);
+            assert_eq!(numeric_order(missing, missing, &direction), Ordering::Equal);
+        }
+    }
+}

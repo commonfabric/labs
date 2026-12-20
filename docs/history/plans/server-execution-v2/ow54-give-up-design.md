@@ -3,7 +3,7 @@ status: historical
 created: 2026-08-26
 archived: 2026-08-26
 reason: "Executed plan; bounded terminal cover and explicit event recovery shipped."
-superseded-by: docs/specs/server-side-execution/events.md
+superseded-by: docs/history/specs/server-side-execution/v2/events.md
 ---
 
 # OW54 — terminal cover for a served event that cannot run

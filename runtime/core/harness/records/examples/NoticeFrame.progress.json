@@ -1,0 +1,12 @@
+{
+  "follow": "req_3",
+  "notice": {
+    "session": "ses_7f3a",
+    "run": "run_1",
+    "kind": "tool-progress",
+    "body": {
+      "call": "run_1:resp_2:1",
+      "message": "Wrote 3 of 12 pages."
+    }
+  }
+}

@@ -1,0 +1,1624 @@
+[
+  {
+    "test": "T-ADDR-1",
+    "case": "deployment",
+    "mode": "strict",
+    "input": "cf://host",
+    "parts": {
+      "authority": {
+        "host": "host",
+        "port": null
+      },
+      "space": null,
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://host",
+    "component": "cf%3A%2F%2Fhost"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "nondefault port",
+    "mode": "strict",
+    "input": "cf://host:8443",
+    "parts": {
+      "authority": {
+        "host": "host",
+        "port": 8443
+      },
+      "space": null,
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://host:8443",
+    "component": "cf%3A%2F%2Fhost%3A8443"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "IPv4",
+    "mode": "strict",
+    "input": "cf://127.0.0.1",
+    "parts": {
+      "authority": {
+        "host": "127.0.0.1",
+        "port": null
+      },
+      "space": null,
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://127.0.0.1",
+    "component": "cf%3A%2F%2F127.0.0.1"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "IPv4 with maximum port",
+    "mode": "strict",
+    "input": "cf://192.0.2.1:65535",
+    "parts": {
+      "authority": {
+        "host": "192.0.2.1",
+        "port": 65535
+      },
+      "space": null,
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://192.0.2.1:65535",
+    "component": "cf%3A%2F%2F192.0.2.1%3A65535"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "IPv6",
+    "mode": "strict",
+    "input": "cf://[::1]",
+    "parts": {
+      "authority": {
+        "host": "[::1]",
+        "port": null
+      },
+      "space": null,
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://[::1]",
+    "component": "cf%3A%2F%2F%5B%3A%3A1%5D"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "IPv6 with port",
+    "mode": "strict",
+    "input": "cf://[::1]:8443",
+    "parts": {
+      "authority": {
+        "host": "[::1]",
+        "port": 8443
+      },
+      "space": null,
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://[::1]:8443",
+    "component": "cf%3A%2F%2F%5B%3A%3A1%5D%3A8443"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "IPvFuture literal",
+    "mode": "strict",
+    "input": "cf://[v1.site:a]",
+    "parts": {
+      "authority": {
+        "host": "[v1.site:a]",
+        "port": null
+      },
+      "space": null,
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://[v1.site:a]",
+    "component": "cf%3A%2F%2F%5Bv1.site%3Aa%5D"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "registered name with sub-delimiters",
+    "mode": "strict",
+    "input": "cf://a!$&'()*+,;=b",
+    "parts": {
+      "authority": {
+        "host": "a!$&'()*+,;=b",
+        "port": null
+      },
+      "space": null,
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://a!$&'()*+,;=b",
+    "component": "cf%3A%2F%2Fa%21%24%26%27%28%29%2A%2B%2C%3B%3Db"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "UTF-8 registered name",
+    "mode": "strict",
+    "input": "cf://caf%C3%A9.example",
+    "parts": {
+      "authority": {
+        "host": "caf%C3%A9.example",
+        "port": null
+      },
+      "space": null,
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://caf%C3%A9.example",
+    "component": "cf%3A%2F%2Fcaf%25C3%25A9.example"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "space",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "named entity",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "orders"
+      },
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Forders"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "hyphenated name",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/lunch-poll-2",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "lunch-poll-2"
+      },
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/lunch-poll-2",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Flunch-poll-2"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "80 character name",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+      },
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Fzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "numeric name",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/123",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "123"
+      },
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/123",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2F123"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "space instance",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/~space/members",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "spaceInstance"
+      },
+      "tokens": [
+        "members"
+      ]
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/~space/members",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2F~space%2Fmembers"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "root instance",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/~root",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "root"
+      },
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/~root",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2F~root"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "row identifier",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "row",
+        "id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Fcfrow1%3A000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "export",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/add",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "orders"
+      },
+      "tokens": [
+        "add"
+      ]
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/add",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Forders%2Fadd"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "nested field and index",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f/tasters/0/name",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "row",
+        "id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "tokens": [
+        "tasters",
+        "0",
+        "name"
+      ]
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f/tasters/0/name",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Fcfrow1%3A000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f%2Ftasters%2F0%2Fname"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "unreserved punctuation",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f/A_z-0.~",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "row",
+        "id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "tokens": [
+        "A_z-0.~"
+      ]
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f/A_z-0.~",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Fcfrow1%3A000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f%2FA_z-0.~"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "escaped UTF-8 and space",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/caf%C3%A9%20%F0%9F%8D%9E",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "orders"
+      },
+      "tokens": [
+        "café 🍞"
+      ]
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/caf%C3%A9%20%F0%9F%8D%9E",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Forders%2Fcaf%25C3%25A9%2520%25F0%259F%258D%259E"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "escaped delimiters",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f/a%2Fb/%3F%23%40%3A%25/%21%2A%28%29%27",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "row",
+        "id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "tokens": [
+        "a/b",
+        "?#@:%",
+        "!*()'"
+      ]
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f/a%2Fb/%3F%23%40%3A%25/%21%2A%28%29%27",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Fcfrow1%3A000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f%2Fa%252Fb%2F%253F%2523%2540%253A%2525%2F%2521%252A%2528%2529%2527"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "encoded slash as data",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f/%252F/%2F",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "row",
+        "id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "tokens": [
+        "%2F",
+        "/"
+      ]
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f/%252F/%2F",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Fcfrow1%3A000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f%2F%25252F%2F%252F"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "2048 bytes",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "orders"
+      },
+      "tokens": [
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      ]
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Forders%2Fxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "replace last segment",
+    "mode": "lenient",
+    "input": "add",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "add"
+      },
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/add",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Fadd"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "current directory",
+    "mode": "lenient",
+    "input": "./orders/add",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "orders"
+      },
+      "tokens": [
+        "add"
+      ]
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/add",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Forders%2Fadd"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "absolute path",
+    "mode": "lenient",
+    "input": "/did:peer:3zQmZPqPypZcjZxwAi7WcDGnHvk767bVkiraf9PwTJKksLzM",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmZPqPypZcjZxwAi7WcDGnHvk767bVkiraf9PwTJKksLzM",
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmZPqPypZcjZxwAi7WcDGnHvk767bVkiraf9PwTJKksLzM",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmZPqPypZcjZxwAi7WcDGnHvk767bVkiraf9PwTJKksLzM"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "parent directory",
+    "mode": "lenient",
+    "input": "../products",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/add",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "products"
+      },
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/products",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Fproducts"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "parent above deployment",
+    "mode": "lenient",
+    "input": "../../did:peer:3zQmZPqPypZcjZxwAi7WcDGnHvk767bVkiraf9PwTJKksLzM",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmZPqPypZcjZxwAi7WcDGnHvk767bVkiraf9PwTJKksLzM",
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmZPqPypZcjZxwAi7WcDGnHvk767bVkiraf9PwTJKksLzM",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmZPqPypZcjZxwAi7WcDGnHvk767bVkiraf9PwTJKksLzM"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "empty reference",
+    "mode": "lenient",
+    "input": "",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "orders"
+      },
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Forders"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "relative to deployment",
+    "mode": "lenient",
+    "input": "./did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+    "base": "cf://bakery.example",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "relative to escaped field",
+    "mode": "lenient",
+    "input": "title",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f/a%2Fb/name",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "row",
+        "id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "tokens": [
+        "a/b",
+        "title"
+      ]
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f/a%2Fb/title",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Fcfrow1%3A000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f%2Fa%252Fb%2Ftitle"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "scheme and host case with default port",
+    "mode": "lenient",
+    "input": "CF://BAKERY.Example:443/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "orders"
+      },
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Forders"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "IPv6 normalization",
+    "mode": "lenient",
+    "input": "cf://[2001:0DB8::A]:08443",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "parts": {
+      "authority": {
+        "host": "[2001:db8::a]",
+        "port": 8443
+      },
+      "space": null,
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://[2001:db8::a]:8443",
+    "component": "cf%3A%2F%2F%5B2001%3Adb8%3A%3Aa%5D%3A8443"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "IPv4-mapped IPv6",
+    "mode": "lenient",
+    "input": "cf://[::ffff:192.0.2.1]",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "parts": {
+      "authority": {
+        "host": "[::ffff:c000:201]",
+        "port": null
+      },
+      "space": null,
+      "entity": null,
+      "tokens": []
+    },
+    "canonical": "cf://[::ffff:c000:201]",
+    "component": "cf%3A%2F%2F%5B%3A%3Affff%3Ac000%3A201%5D"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "escaped unreserved and lowercase escape",
+    "mode": "lenient",
+    "input": "./orders/%61%2fb",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "orders"
+      },
+      "tokens": [
+        "a/b"
+      ]
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/a%2Fb",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Forders%2Fa%252Fb"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "absolute dot segments",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/items/../orders",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "parts": {
+      "authority": {
+        "host": "bakery.example",
+        "port": null
+      },
+      "space": "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+      "entity": {
+        "kind": "name",
+        "name": "orders"
+      },
+      "tokens": []
+    },
+    "canonical": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "component": "cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL%2Forders"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "uppercase scheme",
+    "mode": "strict",
+    "input": "CF://host",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "uppercase host",
+    "mode": "strict",
+    "input": "cf://Host",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "default port",
+    "mode": "strict",
+    "input": "cf://host:443",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "padded port",
+    "mode": "strict",
+    "input": "cf://host:08443",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "uppercase IPv6",
+    "mode": "strict",
+    "input": "cf://[2001:DB8::1]",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "deployment trailing slash",
+    "mode": "strict",
+    "input": "cf://bakery.example/",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "trailing slash",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "dot token",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/./add",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "double dot token",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/../add",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "lowercase escape",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/%2f",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "escaped unreserved",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/%41",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "relative reference",
+    "mode": "strict",
+    "input": "add",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "empty authority",
+    "mode": "strict",
+    "input": "cf://",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "empty authority",
+    "mode": "lenient",
+    "input": "cf://",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "absent host",
+    "mode": "strict",
+    "input": "cf://:8443",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "absent host",
+    "mode": "lenient",
+    "input": "cf://:8443",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "missing host",
+    "mode": "strict",
+    "input": "cf:///did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "missing host",
+    "mode": "lenient",
+    "input": "cf:///did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "foreign scheme",
+    "mode": "strict",
+    "input": "https://host",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "foreign scheme",
+    "mode": "lenient",
+    "input": "https://host",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "userinfo",
+    "mode": "strict",
+    "input": "cf://user@host",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "userinfo",
+    "mode": "lenient",
+    "input": "cf://user@host",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "empty port",
+    "mode": "strict",
+    "input": "cf://host:",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "empty port",
+    "mode": "lenient",
+    "input": "cf://host:",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "zero port",
+    "mode": "strict",
+    "input": "cf://host:0",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "zero port",
+    "mode": "lenient",
+    "input": "cf://host:0",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "oversize port",
+    "mode": "strict",
+    "input": "cf://host:99999",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "oversize port",
+    "mode": "lenient",
+    "input": "cf://host:99999",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "signed port",
+    "mode": "strict",
+    "input": "cf://host:+1",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "signed port",
+    "mode": "lenient",
+    "input": "cf://host:+1",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "nondigit port",
+    "mode": "strict",
+    "input": "cf://host:abc",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "nondigit port",
+    "mode": "lenient",
+    "input": "cf://host:abc",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "bare IPv6",
+    "mode": "strict",
+    "input": "cf://::1",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "bare IPv6",
+    "mode": "lenient",
+    "input": "cf://::1",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "unclosed literal",
+    "mode": "strict",
+    "input": "cf://[::1",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "unclosed literal",
+    "mode": "lenient",
+    "input": "cf://[::1",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid IPv6",
+    "mode": "strict",
+    "input": "cf://[1::2::3]",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid IPv6",
+    "mode": "lenient",
+    "input": "cf://[1::2::3]",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "literal suffix",
+    "mode": "strict",
+    "input": "cf://[::1]x",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "literal suffix",
+    "mode": "lenient",
+    "input": "cf://[::1]x",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "bracketed hostname",
+    "mode": "strict",
+    "input": "cf://[host]",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "bracketed hostname",
+    "mode": "lenient",
+    "input": "cf://[host]",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "host whitespace",
+    "mode": "strict",
+    "input": "cf://a b",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "host whitespace",
+    "mode": "lenient",
+    "input": "cf://a b",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid host escape",
+    "mode": "strict",
+    "input": "cf://host%zz",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid host escape",
+    "mode": "lenient",
+    "input": "cf://host%zz",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "query",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders?a=1",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "query",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders?a=1",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "fragment",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/add#x",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "fragment",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/add#x",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "empty token",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/a//b",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "empty token",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/a//b",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "empty entity",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL//add",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "empty entity",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL//add",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "short peer identifier",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmBakerySpace",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "short peer identifier",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmBakerySpace",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "wrong multihash",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQm11111111111111111111111111111111111111111111",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "wrong multihash",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQm11111111111111111111111111111111111111111111",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid base58",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJi0",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid base58",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJi0",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "uppercase name",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/Orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "uppercase name",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/Orders",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "81 character name",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "81 character name",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "underscore in name",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/a_b",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "underscore in name",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/a_b",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "leading hyphen",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/-orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "leading hyphen",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/-orders",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "trailing hyphen",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders-",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "trailing hyphen",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders-",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "empty word",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/a--b",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "empty word",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/a--b",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "unknown reserved entity",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/~other",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "unknown reserved entity",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/~other",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "escaped entity",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/%61",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "escaped entity",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/%61",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "uppercase row hex",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1F",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "uppercase row hex",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1F",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "63 digit row",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "63 digit row",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "65 digit row",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "65 digit row",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "nonhex row",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1g",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "nonhex row",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1g",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "raw colon",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/a:b",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "raw colon",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/a:b",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "raw space",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/a b",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "raw space",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/a b",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "raw Unicode",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/é",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "raw Unicode",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/é",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "truncated escape",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/%2",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "truncated escape",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/%2",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid escape",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/%xx",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid escape",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/%xx",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid UTF-8",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/%C3%28",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid UTF-8",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/%C3%28",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "encoded dot token",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/%2E",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "encoded dot token",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/%2E",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "2049 bytes",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "2049 bytes",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "oversize resolved address",
+    "mode": "lenient",
+    "input": "./orders/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid UTF-8 before parent segment",
+    "mode": "lenient",
+    "input": "./orders/%FF/../add",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-1",
+    "case": "invalid escape before parent segment",
+    "mode": "lenient",
+    "input": "./orders/%zz/../add",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "scheme-less cell",
+    "mode": "strict",
+    "input": "//bakery/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "scheme-less cell",
+    "mode": "lenient",
+    "input": "//bakery/orders",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "scheme-less authority",
+    "mode": "strict",
+    "input": "//bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "scheme-less authority",
+    "mode": "lenient",
+    "input": "//bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "missing scheme",
+    "mode": "strict",
+    "input": "bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "missing scheme",
+    "mode": "lenient",
+    "input": "bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "member",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders#argument",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "member",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders#argument",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "scope qualifier",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders@user",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "scope qualifier",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders@user",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "version qualifier",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders@pin=123",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "version qualifier",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders@pin=123",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "space name",
+    "mode": "strict",
+    "input": "cf://bakery.example/my-space",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "space name",
+    "mode": "lenient",
+    "input": "cf://bakery.example/my-space",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "Ed25519 space",
+    "mode": "strict",
+    "input": "cf://bakery.example/did:key:z6MkgwKKVdGMXumSZmYtVmW65DwSoTNs8wRyMp87b9KaLskx",
+    "refusal": "not an address"
+  },
+  {
+    "test": "T-ADDR-8",
+    "case": "Ed25519 space",
+    "mode": "lenient",
+    "input": "cf://bakery.example/did:key:z6MkgwKKVdGMXumSZmYtVmW65DwSoTNs8wRyMp87b9KaLskx",
+    "base": "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/orders",
+    "refusal": "not an address"
+  }
+]

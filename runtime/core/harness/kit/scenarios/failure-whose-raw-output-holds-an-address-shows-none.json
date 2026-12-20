@@ -1,0 +1,188 @@
+{
+  "title": "A failure shows the model no address that its raw output or its list of resources holds",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-32"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-REF-4",
+      "AH-TOOL-10"
+    ],
+    "requirements": [
+      "AGENT-32"
+    ],
+    "tests": [
+      "T-AGENT-8"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "spaces": [
+                "did:key:z6MkShop"
+              ]
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "find_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "find_order",
+            "title": "find_order",
+            "description": "The kit's tool find_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "find_order",
+            "outcome": {
+              "disposition": {
+                "state": "failed",
+                "class": "unreadable",
+                "correctable": false
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "the order "
+                  },
+                  {
+                    "referent": 0
+                  },
+                  {
+                    "text": " could not be read"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "referents": [
+                {
+                  "identity": "of:kit-order-7781",
+                  "space": "did:key:z6MkShop",
+                  "kind": "order",
+                  "shape": "an order of two loaves"
+                }
+              ],
+              "raw": {
+                "inline": "of:kit-order-7781 is damaged"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "find_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "It failed."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Find the order."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "every_request": {
+        "lacks_text": [
+          "of:kit-order-7781"
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "find_order",
+              "contains": [
+                "could not be read"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "export": {
+        "contains": [
+          "of:kit-order-7781"
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

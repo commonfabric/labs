@@ -1,0 +1,1031 @@
+//! Server-side execution of independently installed instances in one space.
+
+use super::*;
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::{
+    Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
+    cfc::Session,
+    eval::{EvalCounters, EventOrigin, QueryOutput},
+    runtime::{Destination, Run, WritePolicy, collaborative::TextState},
+};
+use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
+
+mod members;
+pub use commonfabric_core_compiler::PlanLock as Lock;
+pub use members::*;
+
+/// Resolves a structural contract against this declaration's own installed lock.
+pub struct Declaration<'a> {
+    pub plan: VerifiedPlan<'a>,
+    pub lock: &'a PlanLock,
+    pub name: &'a str,
+}
+
+impl Declaration<'_> {
+    pub fn input(&self, name: &str) -> HostResult<InputId> {
+        let key = format!("input:{}.{}", self.name, name);
+        let id = InputId(*self.lock.exports.active.get(&key).ok_or("Missing input")?);
+        self.plan.inputs.get(&id).ok_or("Uninstalled input")?;
+        Ok(id)
+    }
+
+    pub fn relation(&self, name: &str) -> HostResult<RelationId> {
+        let key = format!("{}.{name}", self.name);
+        let id = RelationId(
+            *self
+                .lock
+                .relations
+                .active
+                .get(&key)
+                .ok_or("Missing relation")?,
+        );
+        self.plan.relations.get(&id).ok_or("Uninstalled relation")?;
+        Ok(id)
+    }
+
+    pub fn field(&self, relation: RelationId, name: &str) -> HostResult<FieldId> {
+        let id = FieldId(
+            *self
+                .lock
+                .fields
+                .get(&relation.0)
+                .and_then(|f| f.active.get(name))
+                .ok_or("Missing field")?,
+        );
+        self.plan
+            .relations
+            .get(&relation)
+            .and_then(|r| r.fields.get(&id))
+            .ok_or("Uninstalled field")?;
+        Ok(id)
+    }
+
+    pub fn output(&self, name: &str) -> HostResult<ViewId> {
+        self.plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, o)| o.name.current == Text::from(name))
+            .map(|(&id, _)| id)
+            .ok_or_else(|| "Missing output".into())
+    }
+
+    pub fn handler(&self, name: &str) -> HostResult<HandlerId> {
+        let module = self.name.split_once('#').ok_or("Bad declaration")?.0;
+        let id = HandlerId(
+            *self
+                .lock
+                .handlers
+                .active
+                .get(&format!("{module}#{name}"))
+                .ok_or("Missing handler")?,
+        );
+        self.plan.handlers.get(&id).ok_or("Uninstalled handler")?;
+        Ok(id)
+    }
+}
+
+fn roster(value: &Datum) -> HostResult<Vec<String>> {
+    fn principal(d: &Datum) -> HostResult<String> {
+        let Value::Principal(p) = &*d.value else {
+            return Err("Expected principal".into());
+        };
+        Ok(String::from_utf16(&p.to_utf16())?)
+    }
+    match &*value.value {
+        Value::Array(items) => items.iter().map(principal).collect(),
+        _ => Ok(vec![principal(value)?]),
+    }
+}
+
+type Slot = (RowKey, FieldId);
+#[derive(Clone)]
+struct Local {
+    datum: Datum,
+    position: Option<(Slot, u64)>,
+}
+type PartitionValues = BTreeMap<Slot, Local>;
+
+/// Holds the committed rows of one instance. Per-session slots are discarded on disconnect.
+#[derive(Clone)]
+pub struct State {
+    pub id: Id,
+    hash: PlanHash,
+    base: World,
+    private_fields: BTreeMap<Slot, commonfabric_core_kernel::TimedLabel>,
+    revision: u64,
+    users: BTreeMap<String, PartitionValues>,
+    sessions: BTreeMap<(String, Vec<u8>), PartitionValues>,
+    arguments: BTreeMap<InputId, Datum>,
+}
+
+impl State {
+    /// Builds singleton bindings from trusted installation inputs and plan defaults.
+    pub fn new(
+        decl: &Declaration,
+        id: Id,
+        mut inputs: BTreeMap<InputId, Datum>,
+        labels: &LabelDictionary,
+    ) -> HostResult<Self> {
+        let plan = decl.plan.executable();
+        if decl.lock.lineage != crate::auth::hex(&plan.header.lineage.0) {
+            return Err("Lock lineage mismatch".into());
+        }
+        let mut base = World::default();
+        for (&r, rel) in &plan.relations {
+            let path = format!("{}/{}", decl.name, rel.scope_name());
+            if decl.lock.relations.active.get(&path) != Some(&r.0) {
+                continue;
+            }
+            let key = client::session_key(*id.as_bytes(), r, 0);
+            let mut fields = BTreeMap::new();
+            for (name, &raw) in &decl.lock.fields[&r.0].active {
+                let f = FieldId(raw);
+                let col = rel.fields.get(&f).ok_or("Unknown state field")?;
+                let input = decl.input(name)?;
+                let value = if let Some(v) = inputs.remove(&input) {
+                    v
+                } else if let Some(c) = col.default {
+                    let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
+                        return Err("Bad default".into());
+                    };
+                    commonfabric_core_exec::eval::constant_datum(value, &labels.public())
+                } else if col.ty.optional || plan.inputs[&input].wish.is_some() {
+                    Datum::new(Value::Undefined, labels.public())
+                } else {
+                    return Err(format!("Missing {}.{name}", decl.name).into());
+                };
+                if !client::valid_input(plan, &col.ty, &value) {
+                    return Err(format!("Invalid {}.{name}", decl.name).into());
+                }
+                fields.insert(f, value);
+                let address = (key.clone(), f);
+                if col.storage == StorageClass::CollaborativeText {
+                    base.text.insert(address.clone(), TextState::default());
+                }
+                base.inputs.insert(input, address.clone());
+                if let Some(&state) = decl
+                    .lock
+                    .exports
+                    .active
+                    .get(&format!("state:{}.{}", decl.name, name))
+                {
+                    base.inputs.insert(InputId(state), address);
+                }
+            }
+            base.rows.insert(
+                key,
+                LiveRow {
+                    existence: labels.public(),
+                    fields,
+                },
+            );
+        }
+        for (&input, def) in &plan.inputs {
+            if let TypeDef::Reference {
+                kind: RefKind::Collection { row_type },
+            } = plan.types[def.ty.0 as usize]
+                && !inputs.contains_key(&input)
+            {
+                let handle =
+                    client::session_key(*id.as_bytes(), RelationId(row_type.0), input.0).id;
+                inputs.insert(
+                    input,
+                    Datum::new(Value::Reference(Reference::Handle(handle)), labels.public()),
+                );
+            }
+        }
+        for (&input, value) in &inputs {
+            let def = plan.inputs.get(&input).ok_or("Unknown bound input")?;
+            if !client::valid_input(
+                plan,
+                &FieldType {
+                    ty: def.ty,
+                    optional: false,
+                    requires_integrity: def.requires_integrity,
+                },
+                value,
+            ) {
+                return Err("Invalid bound argument".into());
+            }
+        }
+        Ok(Self {
+            id,
+            private_fields: Default::default(),
+            revision: 0,
+            hash: decl.plan.hash(),
+            base,
+            users: Default::default(),
+            sessions: Default::default(),
+            arguments: inputs,
+        })
+    }
+
+    /// Registers an installation-specific audience for a stored flag before
+    /// the first event. Both the read floor and the write sink carry it.
+    pub fn with_flag_audience(
+        mut self,
+        decl: &Declaration,
+        input: InputId,
+        audience: commonfabric_core_kernel::TimedLabel,
+    ) -> HostResult<Self> {
+        let address = self.base.inputs.get(&input).ok_or("Unbound flag")?;
+        if self.revision != 0
+            || self.hash != decl.plan.hash()
+            || !matches!(
+                decl.plan.types[decl.plan.inputs[&input].ty.0 as usize],
+                TypeDef::Bool
+            )
+        {
+            return Err("Invalid flag audience".into());
+        }
+        self.private_fields.insert(address.clone(), audience);
+        Ok(self)
+    }
+
+    pub fn disconnect(&mut self, actor: &BrowserSession) {
+        self.sessions
+            .remove(&(actor.principal.clone(), actor.id.clone()));
+        self.revision += 1;
+    }
+
+    /// Projects only the current actor's partitions, resolving policy at the supplied epoch.
+    pub fn snapshot(
+        &self,
+        decl: &Declaration,
+        actor: &BrowserSession,
+        time: u64,
+        position: MemoPosition,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<Frame> {
+        self.snapshot_for(
+            decl,
+            actor,
+            &BrowserPolicy {
+                time,
+                position,
+                ..Default::default()
+            },
+            labels,
+        )
+    }
+
+    /// Resolves provider policies in the viewer's space and partition.
+    pub fn snapshot_for(
+        &self,
+        decl: &Declaration,
+        actor: &BrowserSession,
+        viewer: &BrowserPolicy,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<Frame> {
+        if self.hash != decl.plan.hash() || actor.principal.is_empty() || actor.id.is_empty() {
+            return Err("Invalid session or plan".into());
+        }
+        let plan = decl.plan.executable();
+        let mut policy = BrowserPolicy {
+            instance: *self.id.as_bytes(),
+            position: viewer.position,
+            time: viewer.time,
+            viewer_role: viewer.viewer_role,
+            partition: viewer.partition,
+            policy_space: viewer.policy_space,
+            space_members: viewer.space_members.clone(),
+            access: viewer.access.clone(),
+            ..Default::default()
+        };
+        policy
+            .access
+            .facts
+            .push(Atom::User(actor.principal.clone()));
+        let mut classes = BTreeMap::new();
+        let mut roles = BTreeMap::new();
+        for (&id, def) in &plan.policies {
+            for param in def
+                .confidentiality
+                .clauses
+                .iter()
+                .flat_map(|c| &c.alternatives)
+                .flat_map(|a| &a.parameters)
+            {
+                if let AtomParameter::Input { input } = param {
+                    let (row, field) = self.base.inputs.get(input).ok_or("Missing role")?;
+                    roles.insert(*input, roster(&self.base.rows[row].fields[field])?);
+                }
+            }
+            let class = u32::try_from(classes.len() + 1)?;
+            classes.insert(
+                class,
+                labels.intern(audience(def, &actor.principal, &roles)?)?,
+            );
+            policy.bindings.insert(id, class);
+            let floor = integrity_floor(&def.integrity, &actor.principal)?;
+            if !floor.is_empty() {
+                policy.floors.insert(id, floor);
+            }
+        }
+        let (session, _) = checked(policy.session(actor, 0, labels))?;
+        let mut world = checked(client::materialize(&policy, plan, [], labels, &classes))?;
+        world.inputs = self.base.inputs.clone();
+        world.rows = self.base.rows.clone();
+        world.row_order = self.base.row_order.clone();
+        // A confidentiality floor on a certified singleton is part of that field's
+        // label. Joining with an unrelated, uncertified value would discard its evidence.
+        for (input, (key, field)) in &self.base.inputs {
+            let Some(requirement) = plan.inputs[input].requires_integrity else {
+                continue;
+            };
+            let value = &world.rows[key].fields[field];
+            let floor = world
+                .integrity
+                .get(&requirement)
+                .ok_or("Missing integrity floor")?;
+            if !labels.satisfies_integrity_id(floor, &value.label)? {
+                continue;
+            }
+            let declared = world
+                .field_labels
+                .get_mut(&(key.relation, *field))
+                .ok_or("Missing field floor")?;
+            let shape = labels.resolve(declared)?;
+            let certified = commonfabric_core_kernel::FactoredLabel::new(
+                Label {
+                    confidentiality: shape.confidentiality().to_vec(),
+                    integrity: labels.resolve(&value.label)?.integrity().to_vec(),
+                },
+                shape.exchange_units().to_vec(),
+            )?;
+            *declared = labels.intern(certified)?;
+        }
+        for ((key, field), audience) in &self.private_fields {
+            let floor = world
+                .field_labels
+                .get_mut(&(key.relation, *field))
+                .ok_or("Unknown flag")?;
+            *floor = labels.join_ids(floor, audience)?;
+            let sink = world
+                .destinations
+                .get_mut(&Destination::Field(key.relation, *field))
+                .ok_or("Missing flag destination")?;
+            sink.ceiling = labels.join_ids(&sink.ceiling, audience)?;
+        }
+        let mut hidden = Vec::new();
+        for (key, row) in &world.rows {
+            if plan.interface.listing_relations.contains(&key.relation)
+                && !labels.can_access_id(session.clearance(), &row.existence)?
+            {
+                hidden.push(key.clone());
+            }
+        }
+        for key in &hidden {
+            world.rows.remove(key);
+            world.row_order.remove(key);
+        }
+        if !hidden.is_empty() {
+            let mut visible = world
+                .row_order
+                .iter()
+                .map(|(key, (n, _))| (key.relation, *n, key.clone()))
+                .collect::<Vec<_>>();
+            visible.sort();
+            let mut counts = BTreeMap::<RelationId, u64>::new();
+            for (r, _, key) in visible {
+                let n = counts.entry(r).or_default();
+                world.row_order.get_mut(&key).unwrap().0 = *n;
+                *n += 1;
+            }
+        }
+        let mut positions = vec![];
+        world.text = self.base.text.clone();
+        world.positions = self.base.positions.clone();
+        for (row, data) in &mut *world.rows {
+            if plan.relations[&row.relation].scope != Scope::PerSpace {
+                world
+                    .partitions
+                    .insert(row.clone(), policy.partition.to_le_bytes().to_vec());
+            }
+            for (field, v) in &mut data.fields {
+                let column = FieldUse {
+                    relation: row.relation,
+                    field: *field,
+                };
+                let rel = &plan.relations[&row.relation];
+                let slot = (row.clone(), *field);
+                let values = match plan
+                    .interface
+                    .field_scopes
+                    .get(&column)
+                    .copied()
+                    .unwrap_or(rel.scope)
+                {
+                    Scope::PerSpace => continue,
+                    Scope::PerSession => self
+                        .sessions
+                        .get(&(actor.principal.clone(), actor.id.clone())),
+                    Scope::PerUser => self.users.get(&actor.principal),
+                };
+                if let Some(stored) = values.and_then(|m| m.get(&slot)) {
+                    *v = stored.datum.clone();
+                    if let Some((source, version)) = &stored.position {
+                        positions.push((slot, source.clone(), *version));
+                    }
+                }
+            }
+        }
+        for (holder, source, version) in positions {
+            checked(world.restore_position(holder, &source, version))?;
+        }
+        Frame::prepare(plan, &mut world, labels)?;
+        Ok(Frame {
+            read_only: false,
+            origin: EventOrigin::default(),
+            world,
+            hidden,
+            session,
+            revision: self.revision,
+            arguments: self.arguments.clone(),
+            actor: actor.clone(),
+            instance: self.id,
+            hash: self.hash,
+        })
+    }
+
+    /// Commits the admitted overlay. Scoped fields retain only their defaults in shared rows.
+    pub fn commit(&mut self, decl: &Declaration, frame: Frame, run: &Run) -> HostResult<()> {
+        if frame.read_only
+            || self.revision != frame.revision
+            || frame.instance != self.id
+            || frame.hash != self.hash
+            || self.hash != decl.plan.hash()
+            || run.result.is_err()
+        {
+            return Err("Invalid transaction".into());
+        }
+        let plan = decl.plan.executable();
+        let mut world = frame.world;
+        // Append against the committed order, including confidential occurrences.
+        // Only the viewer projection uses dense positions after filtering.
+        world.row_order = self.base.row_order.clone();
+        for key in frame.hidden {
+            world.rows.insert(key.clone(), self.base.rows[&key].clone());
+        }
+        apply_rows(&mut world, &run.changes, &0u32.to_le_bytes());
+        for entry in &run.changes {
+            if let Change::Remove(key) = &entry.change {
+                for values in self.users.values_mut().chain(self.sessions.values_mut()) {
+                    values.retain(|(row, _), _| row != key);
+                }
+            }
+        }
+        for (row, data) in &mut *world.rows {
+            let rel = &plan.relations[&row.relation];
+            for (&field, v) in &mut data.fields {
+                let column = FieldUse {
+                    relation: row.relation,
+                    field,
+                };
+                let values = match plan
+                    .interface
+                    .field_scopes
+                    .get(&column)
+                    .copied()
+                    .unwrap_or(rel.scope)
+                {
+                    Scope::PerSpace => continue,
+                    Scope::PerSession => self
+                        .sessions
+                        .entry((frame.actor.principal.clone(), frame.actor.id.clone()))
+                        .or_default(),
+                    Scope::PerUser => self.users.entry(frame.actor.principal.clone()).or_default(),
+                };
+                let initial = rel.fields[&field]
+                    .default
+                    .and_then(|c| match &plan.constants[c.0 as usize] {
+                        Constant::Value { value, .. } => Some(
+                            commonfabric_core_exec::eval::constant_datum(value, &data.existence),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| Datum::new(Value::Undefined, data.existence.clone()));
+                let slot = (row.clone(), field);
+                let position = world.positions.remove(&slot).map(|source| {
+                    let state = world.text.get_mut(&source).unwrap();
+                    state.anchors.retain(|(_, holder, _), _| holder != &slot);
+                    (source, state.version())
+                });
+                values.insert(
+                    slot,
+                    Local {
+                        datum: std::mem::replace(v, initial),
+                        position,
+                    },
+                );
+            }
+        }
+
+        self.revision += 1;
+        self.base.rows = world.rows;
+        self.base.row_order = world.row_order;
+        self.base.text = world.text;
+        self.base.positions = world.positions;
+        Ok(())
+    }
+}
+
+/// An instance-local snapshot used by the space writer before publishing a transaction.
+pub struct Frame {
+    read_only: bool,
+    /// Who sent the event that `run()` executes, as in `Evaluator`.
+    pub origin: EventOrigin,
+    pub world: World,
+    pub session: Session,
+    arguments: BTreeMap<InputId, Datum>,
+    revision: u64,
+    hidden: Vec<RowKey>,
+    actor: BrowserSession,
+    instance: Id,
+    hash: PlanHash,
+}
+
+impl Frame {
+    pub(crate) fn bound_arguments(&self) -> &BTreeMap<InputId, Datum> {
+        &self.arguments
+    }
+
+    pub(crate) fn prepare(
+        plan: &ExecutablePlan,
+        world: &mut World,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<()> {
+        world
+            .scoped_fields
+            .extend(plan.interface.field_scopes.keys().cloned());
+        Self::prepare_creations(plan, world, labels)
+    }
+
+    /// Sets each creation site's write ceiling from the verified plan and captured rows.
+    pub fn prepare_creations(
+        plan: &ExecutablePlan,
+        world: &mut World,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<()> {
+        for &site in plan.sub_plans.keys() {
+            let mut ceiling = labels.public();
+            if let Some(captures) = plan.interface.verb_captures.get(&site) {
+                for capture in captures.values() {
+                    let TypeDef::Reference {
+                        kind: RefKind::RowRef { row_type },
+                    } = plan.types[plan.inputs[&capture.input].ty.0 as usize]
+                    else {
+                        return Err("Invalid capture".into());
+                    };
+                    let (&rel, _) = plan
+                        .relations
+                        .iter()
+                        .find(|(_, r)| r.row_type == row_type)
+                        .ok_or("Invalid captured relation")?;
+                    ceiling = labels.join_ids(&ceiling, &world.existence[&rel])?;
+                }
+            }
+            world.destinations.insert(
+                Destination::Instance(site),
+                WritePolicy {
+                    ceiling,
+                    integrity: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Attaches a verified directory snapshot to the same provider operations
+    /// used for native instance composition.
+    pub fn directory(
+        hash: PlanHash,
+        instance: Id,
+        actor: BrowserSession,
+        session: Session,
+        world: World,
+        revision: u64,
+    ) -> Self {
+        Self {
+            read_only: false,
+            origin: EventOrigin::default(),
+            world,
+            session,
+            arguments: Default::default(),
+            revision,
+            hidden: vec![],
+            actor,
+            instance,
+            hash,
+        }
+    }
+
+    pub fn run(
+        &self,
+        decl: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        handler: HandlerId,
+        event: Datum,
+        ingress: u64,
+    ) -> HostResult<Run> {
+        if self.read_only || self.hash != decl.plan.hash() {
+            return Err("Plan changed".into());
+        }
+        let plan = decl.plan.executable();
+        let def = plan.handlers.get(&handler).ok_or("Missing handler")?;
+        let bindings = Default::default();
+        let authority = Default::default();
+        let mut eval = Evaluator::new(
+            &decl.plan,
+            &self.world,
+            &self.session,
+            identity,
+            &bindings,
+            &authority,
+        );
+        eval.origin = self.origin;
+        let mut args = vec![event];
+        for &input in def.state.values() {
+            args.push(if let Some(v) = self.arguments.get(&input) {
+                v.clone()
+            } else {
+                checked(eval.input(input, labels)).map_err(|e| format!("Input {input:?}: {e}"))?
+            });
+        }
+        checked(eval.run_handler(handler, args, ingress, labels, 16_777_216))
+    }
+
+    pub fn query(
+        &self,
+        decl: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        query: QueryId,
+        counters: &mut EvalCounters,
+    ) -> HostResult<QueryOutput> {
+        if self.hash != decl.plan.hash() {
+            return Err("Plan changed".into());
+        }
+        checked(
+            Evaluator::new(
+                &decl.plan,
+                &self.world,
+                &self.session,
+                identity,
+                &Default::default(),
+                &Default::default(),
+            )
+            .query(query, &[], labels, 16_777_216, counters),
+        )
+    }
+}
+
+impl State {
+    /// Supplies an ordered collection during instance creation, using the provider's permanent field IDs.
+    pub fn with_collection(
+        mut self,
+        decl: &Declaration,
+        relation: RelationId,
+        rows: Vec<PlanTable<FieldId, Datum>>,
+        identity: &SpaceIdentity,
+        labels: &LabelDictionary,
+    ) -> HostResult<Self> {
+        let def = decl
+            .plan
+            .relations
+            .get(&relation)
+            .ok_or("Missing collection")?;
+        if self.hash != decl.plan.hash()
+            || self.base.rows.keys().any(|key| key.relation == relation)
+            || !matches!(def.kind, RowKind::Record)
+        {
+            return Err("Invalid collection binding".into());
+        }
+        for (i, mut fields) in rows.into_iter().enumerate() {
+            for (field, column) in &def.fields {
+                if !fields.contains_key(field)
+                    && let Some(c) = column.default
+                    && let Constant::Value { value, .. } = &decl.plan.constants[c.0 as usize]
+                {
+                    fields.insert(
+                        *field,
+                        commonfabric_core_exec::eval::constant_datum(value, &labels.public()),
+                    );
+                }
+                if !fields.get(field).map_or(column.ty.optional, |v| {
+                    client::valid_input(decl.plan.executable(), &column.ty, v)
+                }) {
+                    return Err("Invalid collection field".into());
+                }
+            }
+            if fields.keys().any(|f| !def.fields.contains_key(f)) {
+                return Err("Unknown field".into());
+            }
+            let id = mint(
+                identity,
+                &Cause::Occurrence {
+                    collection: self.id,
+                    ingress: relation.0.into(),
+                    ordinal: i as u64,
+                },
+            );
+            let key = RowKey { relation, id };
+            self.base
+                .row_order
+                .insert(key.clone(), (i as u64, labels.public()));
+            self.base.rows.insert(
+                key,
+                LiveRow {
+                    fields,
+                    existence: labels.public(),
+                },
+            );
+        }
+        Ok(self)
+    }
+
+    /// Checks a statically named creation site and its shared collection inputs.
+    pub fn instantiate(
+        &self,
+        source: &Declaration,
+        provider: &Declaration,
+        entry: &commonfabric_core_exec::runtime::Staged,
+        labels: &LabelDictionary,
+    ) -> HostResult<State> {
+        let Change::CreateInstance { target, instance } = &entry.change else {
+            return Err("Expected creation".into());
+        };
+        let (
+            Value::Reference(Reference::Pattern { use_id, bindings }),
+            Value::Reference(Reference::Handle(id)),
+        ) = (&*target.value, &*instance.value)
+        else {
+            return Err("Invalid creation".into());
+        };
+        let site = source
+            .plan
+            .sub_plans
+            .get(use_id)
+            .ok_or("Unknown creation site")?;
+        if self.hash != source.plan.hash()
+            || entry.destination != Destination::Instance(*use_id)
+            || site.target
+                != (SubPlanTarget::Plan {
+                    hash: provider.plan.hash(),
+                })
+        {
+            return Err("Wrong provider".into());
+        }
+        let mut state = State::new(provider, *id, bindings.clone(), labels)?;
+        for (&input, binding) in bindings {
+            if let TypeDef::Reference {
+                kind: RefKind::Collection { row_type },
+            } = provider.plan.types[provider.plan.inputs[&input].ty.0 as usize]
+            {
+                let relation = provider
+                    .plan
+                    .relations
+                    .iter()
+                    .find(|(_, r)| r.row_type == row_type)
+                    .ok_or("Missing collection")?
+                    .0;
+                if !self.arguments.values().any(|v| v.value == binding.value)
+                    || source.plan.relations.get(relation).is_none_or(|r| {
+                        r.fields
+                            .keys()
+                            .ne(provider.plan.relations[relation].fields.keys())
+                    })
+                {
+                    return Err("Invalid collection source".into());
+                }
+                for (key, row) in &self.base.rows {
+                    if key.relation == *relation {
+                        state.base.rows.insert(key.clone(), row.clone());
+                        state
+                            .base
+                            .row_order
+                            .insert(key.clone(), self.base.row_order[key].clone());
+                    }
+                }
+            }
+        }
+        Ok(state)
+    }
+}
+
+impl Frame {
+    /// Resolves the recipient's own handler ID by the name in the sender contract.
+    pub fn receive(
+        &mut self,
+        source: &Declaration,
+        provider: &Declaration,
+        entry: &commonfabric_core_exec::runtime::Staged,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<(HandlerId, Datum)> {
+        let Change::SendMember(target, interface, verb, event) = &entry.change else {
+            return Err("Expected member send".into());
+        };
+        if self.hash != provider.plan.hash()
+            || entry.destination != Destination::Member(*interface, *verb)
+            || *target.value != Value::Reference(Reference::Handle(self.instance))
+        {
+            return Err("Wrong destination".into());
+        }
+        let expected = source
+            .plan
+            .interface
+            .requires
+            .get(interface)
+            .and_then(|i| i.verbs.get(verb))
+            .ok_or("Missing contract")?;
+        let mut candidates = provider
+            .plan
+            .interface
+            .verbs
+            .values()
+            .filter(|v| v.name.accepts(&expected.name));
+        let export = candidates.next().ok_or("Missing verb")?;
+        if candidates.next().is_some()
+            || export.caller_requirements.is_some()
+            || !provider.accepts_event(export.argument_row_type, source, expected.argument_row_type)
+            || !source
+                .plan
+                .accepts_export(expected.result, &provider.plan, export.result)
+        {
+            return Err("Incompatible verb".into());
+        }
+        let mut event = commonfabric_core_exec::members::member_argument(
+            &provider.plan,
+            export.argument_row_type,
+            event,
+        )
+        .map_err(|_| "Invalid verb argument")?;
+        let (TypeDef::Row { fields }, Value::Record(values)) = (
+            &provider.plan.types[export.argument_row_type.0 as usize],
+            &*event.value,
+        ) else {
+            return Err("Invalid verb argument".into());
+        };
+        for (field, ty) in fields {
+            if let TypeDef::Reference {
+                kind: RefKind::PatternRef { interface },
+            } = provider.plan.types[ty.ty.0 as usize]
+            {
+                let value = values.get(&field.0).ok_or("Missing configured reference")?;
+                if ty.optional && matches!(*value.value, Value::Undefined) {
+                    continue;
+                }
+                let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
+                    return Err("Expected pattern".into());
+                };
+                if !matches!(
+                    source.plan.sub_plans.get(use_id).map(|s| &s.target),
+                    Some(SubPlanTarget::Plan { .. })
+                ) || provider.plan.sub_plans.contains_key(use_id)
+                {
+                    return Err("Unknown pattern import".into());
+                }
+                self.world
+                    .configured
+                    .insert((interface, *use_id), value.clone());
+            }
+        }
+        let selection = labels.join_ids(&entry.label, &target.label)?;
+        event.label = labels.join_ids(&event.label, &selection)?;
+        Ok((export.handler, event))
+    }
+}
+
+impl Declaration<'_> {
+    fn accepts_event(&self, local: TypeId, source: &Declaration, remote: TypeId) -> bool {
+        commonfabric_core_verify::upgrade::accepts_arguments_with(
+            &source.plan,
+            remote,
+            &self.plan,
+            local,
+            |field, other| {
+                if field.requires_integrity.is_some() || other.requires_integrity.is_some() {
+                    return false;
+                }
+                match (
+                    &self.plan.types[field.ty.0 as usize],
+                    &source.plan.types[other.ty.0 as usize],
+                ) {
+                    (
+                        TypeDef::Reference {
+                            kind: RefKind::Instance { interface: a },
+                        },
+                        TypeDef::Reference {
+                            kind: RefKind::Instance { interface: b },
+                        },
+                    )
+                    | (
+                        TypeDef::Reference {
+                            kind: RefKind::PatternRef { interface: a },
+                        },
+                        TypeDef::Reference {
+                            kind: RefKind::PatternRef { interface: b },
+                        },
+                    ) => self.lock.exports.active.iter().any(|(path, &i)| {
+                        path.starts_with("interface:")
+                            && i == a.0
+                            && source.lock.exports.active.get(path) == Some(&b.0)
+                    }),
+                    _ => self.plan.accepts_export(field.ty, &source.plan, other.ty),
+                }
+            },
+        )
+    }
+}
+
+impl State {
+    /// Maps a confirmed editor submission through intervening versions before VM admission.
+    pub fn edit(
+        &mut self,
+        decl: &Declaration,
+        frame: Frame,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        editor: (TemplateId, HoleId),
+        submission: (u64, Vec<commonfabric_core_ir::collaborative::Change>),
+    ) -> HostResult<u64> {
+        let input = *decl
+            .plan
+            .interface
+            .region_editors
+            .get(&editor.0)
+            .and_then(|e| e.get(&editor.1))
+            .ok_or("Unbound editor")?;
+        if frame.read_only
+            || self.revision != frame.revision
+            || self.id != frame.instance
+            || self.hash != frame.hash
+            || decl.plan.hash() != self.hash
+            || !frame
+                .world
+                .may_receive_presence(labels, frame.session.clearance(), input)
+        {
+            return Err("Editor unavailable".into());
+        }
+        let address = &frame.world.inputs[&input];
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(
+            &decl.plan,
+            &frame.world,
+            &frame.session,
+            identity,
+            &bindings,
+            &authority,
+        );
+        let (run, _) = mapped_edit(&evaluator, labels, input, submission)
+            .map_err(|_| "Invalid editor submission")?;
+        self.revision += 1;
+        apply_rows(&mut self.base, &run.changes, &[]);
+        Ok(self.base.text[address].version())
+    }
+}
+mod capture;
+pub use capture::Captured;
+mod review;
+pub use review::{Challenge, Confirmation};
+mod setter;
+pub use setter::{Setter, WriterGrant};
+mod collection;
+pub use collection::Collection;
+
+/// Maps the submitted offsets at the checked field's durable version.
+pub(crate) fn mapped_edit(
+    evaluator: &Evaluator,
+    labels: &mut LabelDictionary,
+    input: InputId,
+    (base, changes): (u64, Vec<commonfabric_core_ir::collaborative::Change>),
+) -> Result<(Run, u64), crate::protocol::ReasonClass> {
+    use crate::protocol::ReasonClass;
+    use commonfabric_core_exec::runtime::collaborative::TextWrite;
+    use commonfabric_core_ir::collaborative::Edit;
+    let world = evaluator.world;
+    let address = world.inputs.get(&input).ok_or(ReasonClass::NotFound)?;
+    let Value::Text(previous) = &*world.rows[&address.0].fields[&address.1].value else {
+        return Err(ReasonClass::Invalid);
+    };
+    let history = world.text.get(address).ok_or(ReasonClass::Invalid)?;
+    let prior = history
+        .edits
+        .get(
+            base.checked_sub(history.floor)
+                .ok_or(ReasonClass::Expired)? as usize..,
+        )
+        .ok_or(ReasonClass::Invalid)?;
+    let units = previous.to_utf16();
+    let len = prior.first().map_or(units.len() as u32, Edit::input_len);
+    let edit = Edit::new(len, changes)
+        .and_then(|e| prior.iter().try_fold(e, |e, p| e.map(p, false)))
+        .map_err(|_| ReasonClass::Invalid)?;
+    let next = Text::from_utf16(&edit.apply(&units).map_err(|_| ReasonClass::Invalid)?);
+    let mut run = evaluator.text_run(input, next, labels)?;
+    run.changes[0].text = Some(TextWrite::Edit(edit));
+    Ok((run, history.version() + 1))
+}

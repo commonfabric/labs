@@ -1,0 +1,3096 @@
+//! A query returns one projected row for a scalar output or a JSX frame.
+//! The template and event bindings refer only to fields of that projection.
+use super::*;
+use crate::limits::Budget;
+use commonfabric_core_ir::plan::Function;
+mod application;
+mod guest;
+mod list;
+mod selection;
+mod style;
+
+const COLLECTION_MUTATION: &str =
+    "A keyed JSX list cannot replay a source across a collection mutation or local assignment.";
+
+pub(super) enum ComputedBound {
+    Query(QueryArgument, Option<Parameter>, Trace),
+    Snapshot(&'static str),
+}
+
+pub(super) struct ProjectionSnapshot {
+    base: Frame,
+    params: Vec<Parameter>,
+    start: (usize, usize),
+}
+
+impl ProjectionSnapshot {
+    fn new(f: &Frame, params: &[Parameter], budget: &mut Budget) -> Result<Self> {
+        // Frame clones share the allocation counter, which advances as
+        // enclosing guards allocate their own collections.
+        Ok(Self {
+            base: f.clone_with_budget(budget)?,
+            params: params.to_vec(),
+            start: f.callback_start(),
+        })
+    }
+}
+
+struct Projection {
+    item: bool,
+    view: ViewId,
+    values: Vec<(FieldId, Value)>,
+    holes: Map<HoleId, Hole>,
+    affected: Map<InputId, Set<HoleId>>,
+    nodes: u32,
+    disclosures: Vec<Vec<ValueId>>,
+    editors: PlanMap<HoleId, InputId>,
+    deferred: Map<FieldId, TypeId>,
+}
+
+impl Projection {
+    fn new(view: ViewId) -> Self {
+        Self {
+            view,
+            item: false,
+            values: vec![],
+            holes: Map::new(),
+            affected: Map::new(),
+            nodes: 0,
+            disclosures: vec![],
+            editors: PlanMap::new(),
+            deferred: Map::new(),
+        }
+    }
+
+    fn column(&mut self, v: Value) -> FieldId {
+        let field = FieldId(self.values.len() as u32);
+        self.values.push((field, v));
+        field
+    }
+
+    fn hole(&mut self, v: Value, sink: SinkClass) -> HoleId {
+        let id = HoleId(self.holes.len() as u32);
+        let ty = v.ty;
+        let field = self.column(v);
+        self.holes.insert(id, Hole { field, ty, sink });
+        id
+    }
+}
+
+impl<'a> Lower<'a, '_> {
+    pub(super) fn verb(&self, f: &Frame, e: &Expression) -> Result<Option<HandlerId>> {
+        if let Some(Binding::Verb(id)) = self.binding(f, e) {
+            return Ok(Some(id));
+        }
+        let Expression::CallExpression(c) = e.get_inner_expression() else {
+            return Ok(None);
+        };
+        if !matches!(self.graph.operation(&f.file, c)?, Ty::Handler(..)) {
+            return Ok(None);
+        }
+        if let Expression::Identifier(id) = c.callee.get_inner_expression()
+            && let Some(key) = self.graph.target(&f.file, id)
+            && let Some(Expression::CallExpression(init)) = self.graph.initializer(&key)
+            && let Some(handler) = self.handlers.get(&(key.0, init.span.start))
+            && let [arg] = c.arguments.as_slice()
+            && let Some(Binding::State) = arg.as_expression().and_then(|x| self.binding(f, x))
+        {
+            return Ok(Some(*handler));
+        }
+        Err(self.graph.error(
+            &f.file,
+            c.span,
+            "PLAN-18",
+            "bind the declared handler to the pattern state",
+        ))
+    }
+
+    fn member_event(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        m: &'a StaticMemberExpression<'a>,
+        call: Option<&'a CallExpression<'a>>,
+    ) -> Result<EventBinding> {
+        let v = self.expr(f, &m.object)?;
+        let (member, interface, verb, ty) = self.member_verb(f, v, m.property.name.as_str())?;
+        let handler = self.member_handlers[&(interface, verb)];
+        let TypeDef::Row { mut fields } = self.plan.types[ty.0 as usize].clone() else {
+            return Err(f.fail("expected an event row"));
+        };
+        let receiver = FieldId(fields.len() as u32);
+        let mut arguments = Map::new();
+        if let Some(c) = call {
+            for (field, v) in self.event_values(f, interface, verb, ty, c)? {
+                arguments.insert(field, EventArgument::Column { field: p.column(v) });
+            }
+        } else {
+            for (i, n) in self.event_names[&(interface, verb)].iter().enumerate() {
+                arguments.insert(
+                    FieldId(i as u32),
+                    EventArgument::Payload {
+                        name: n.as_str().into(),
+                    },
+                );
+            }
+        }
+        fields.insert(receiver, field_type(member.ty));
+        arguments.insert(
+            receiver,
+            EventArgument::Column {
+                field: p.column(member.clone()),
+            },
+        );
+        let argument_row_type = self.ty(TypeDef::Row {
+            fields: fields.clone(),
+        });
+        if !self.plan.handlers.contains_key(&handler) {
+            let mut inner = self.frame(&f.file, false);
+            let row = inner.param(argument_row_type);
+            let mut values = Map::new();
+            for (field, def) in fields {
+                let trace = [self.influence(&inner, "event", m.span, None, true)].into();
+                values.insert(
+                    field,
+                    inner.push(def.ty, Operation::RowGet { row: row.id, field }, trace),
+                );
+            }
+            let target = values.remove(&receiver).unwrap();
+            let event = self.event_record(&mut inner, ty, values);
+            self.send_member(&mut inner, m.span, target, interface, verb, event);
+            let result = self.ty(TypeDef::Unit);
+            let function = self.finish(inner, result, true)?;
+            let effects = self.plan.functions[function.0 as usize].effects.clone();
+            self.plan.handlers.insert(
+                handler,
+                HandlerDef {
+                    function,
+                    argument_row_type,
+                    state: Map::new(),
+                    result,
+                    exported_verb: None,
+                    bound: true,
+                    effects,
+                },
+            );
+        }
+        Ok(EventBinding {
+            target: EventBindingTarget::Handler { handler },
+            argument_row_type,
+            arguments,
+            lookups: vec![],
+            session_reads: Set::new(),
+            prediction: Prediction::ConfirmedOnly,
+        })
+    }
+
+    fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {
+        if self.plan.interface.reviewed_writers.contains(&id)
+            || self.plan.interface.owner_handlers.contains(&id)
+            || self.plan.interface.trusted_actions.contains_key(&id)
+            || self.plan.interface.event_floors.contains_key(&id)
+            || self.plan.interface.member_requirements.contains_key(&id)
+            || h.state.values().any(|id| {
+                self.plan.inputs[id].wish.is_some()
+                    || self.plan.inputs[id].requires_integrity.is_some()
+            })
+        {
+            return Prediction::ConfirmedOnly;
+        }
+        let effects = &h.effects;
+        let session = |id: &RelationId| self.plan.relations[id].session_local(&self.plan.policies);
+        let external = !effects.sends.is_empty()
+            || !effects.effects.is_empty()
+            || !effects.creates_instances.is_empty();
+        let direct = !effects.writes.is_empty()
+            || !effects.creates.is_empty()
+            || !effects.removes.is_empty();
+        let slot = |param| {
+            let input = h.state.get(param)?;
+            self.state
+                .values()
+                .find(|slot| slot.writable == Some(*input))
+        };
+        let writes = &effects.writes_through_parameters;
+        let local = !external
+            && !effects.context.contains(&ContextValue::SessionKey)
+            && !effects.context.contains(&ContextValue::Time)
+            && !effects.context.contains(&ContextValue::Random)
+            && effects.reads.queries.iter().all(|q| {
+                self.plan
+                    .queries
+                    .get(q)
+                    .is_some_and(QueryDef::reads_presence)
+            })
+            && effects.reads.inputs.iter().all(|input| {
+                effects
+                    .reads
+                    .through_parameters
+                    .keys()
+                    .any(|param| h.state.get(param) == Some(input))
+            })
+            && effects.reads.relations.iter().all(session)
+            && effects
+                .reads
+                .fields
+                .iter()
+                .all(|field| session(&field.relation))
+            && effects.reads.through_parameters.keys().all(|param| {
+                slot(param).is_some_and(|slot| !slot.explicit_ref && session(&slot.relation))
+            })
+            && (direct || !writes.is_empty())
+            && effects.writes.iter().all(|field| session(&field.relation))
+            && effects.creates.iter().chain(&effects.removes).all(session)
+            && writes.keys().all(|param| {
+                slot(param).is_some_and(|slot| !slot.explicit_ref && session(&slot.relation))
+            });
+        // Singleton inputs are present in the browser image. Collection reads,
+        // external references and server context can require a larger snapshot.
+        let predict = !external
+            && !direct
+            && !writes.is_empty()
+            && effects.context.is_empty()
+            && effects.reads.queries.is_empty()
+            && effects.reads.relations.is_empty()
+            && effects.reads.fields.is_empty()
+            && writes
+                .keys()
+                .chain(effects.reads.through_parameters.keys())
+                .all(|param| {
+                    let Some(slot) = slot(param) else {
+                        return false;
+                    };
+                    let Some(field) = slot.field else {
+                        return false;
+                    };
+                    let relation = &self.plan.relations[&slot.relation];
+                    let column = &relation.fields[&field];
+                    !slot.explicit_ref
+                        && column.floor.is_none()
+                        && column.write_ceiling.is_none()
+                        && column.ty.requires_integrity.is_none()
+                        && relation.policies.authorized_writers.is_none()
+                });
+        if local {
+            Prediction::SessionLocal
+        } else if predict {
+            Prediction::Predict { holes: Set::new() }
+        } else {
+            Prediction::ConfirmedOnly
+        }
+    }
+
+    /// Recognizes `event => send(event.detail)` on a message input. Only the
+    /// bound parameter may supply the payload, with the component's exact shape.
+    fn forwards_message(
+        &self,
+        f: &Frame,
+        arrow: &ArrowFunctionExpression,
+        call: &CallExpression,
+    ) -> Result<bool> {
+        let [param] = arrow.params.items.as_slice() else {
+            return Ok(false);
+        };
+        let [Argument::StaticMemberExpression(member)] = call.arguments.as_slice() else {
+            return Ok(false);
+        };
+        let Expression::Identifier(id) = &member.object else {
+            return Ok(false);
+        };
+        let Some(symbol) = param
+            .pattern
+            .get_binding_identifier()
+            .and_then(|i| i.symbol_id.get())
+        else {
+            return Ok(false);
+        };
+        if arrow.r#async
+            || arrow.params.rest.is_some()
+            || param.initializer.is_some()
+            || member.property.name != "detail"
+            || member.optional
+            || self
+                .graph
+                .symbol(&f.file, id)
+                .is_none_or(|key| key.1 != symbol)
+        {
+            return Ok(false);
+        }
+        let Ty::Verb(event) = self.graph.operation(&f.file, call)? else {
+            return Ok(false);
+        };
+        Ok(event.fields().is_some_and(|fields| {
+            fields.len() == 1
+                && fields
+                    .get("message")
+                    .is_some_and(|field| field.ty == Ty::String)
+        }))
+    }
+
+    /// A direct event binding uses the same local write path as a handler.
+    fn presence_event(
+        &mut self,
+        f: &Frame,
+        name: &str,
+        span: Span,
+        clear: bool,
+    ) -> Result<EventBinding> {
+        let slot = &self.state[name];
+        let input = slot
+            .writable
+            .ok_or_else(|| f.fail("expected writable presence"))?;
+        let path = self
+            .lock
+            .relations
+            .active
+            .iter()
+            .find(|(_, id)| **id == slot.relation.0)
+            .ok_or_else(|| f.fail("unknown presence relation"))?
+            .0;
+        let prefix = if clear { "clear-presence" } else { "presence" };
+        let handler = HandlerId(self.lock.handlers.active[&format!("{prefix}:{path}.{name}")]);
+        let ty = self.plan.relations[&slot.relation].fields[&slot.field.unwrap()]
+            .ty
+            .ty;
+        let record = matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. });
+        let fields: Map<_, _> = match &self.plan.types[ty.0 as usize] {
+            _ if clear => Map::new(),
+            TypeDef::Record { fields } => fields
+                .iter()
+                // Native events supply scalars. An optional row reference
+                // can only be populated by a pattern handler.
+                .filter(|(_, field)| {
+                    !field.optional
+                        || !matches!(
+                            self.plan.types[field.ty.0 as usize],
+                            TypeDef::Reference { .. }
+                        )
+                })
+                .map(|(&id, field)| (FieldId(id), field.clone()))
+                .collect(),
+            _ => [(FieldId(0), field_type(ty))].into(),
+        };
+        let arguments = fields
+            .keys()
+            .map(|&id| {
+                let key = if record {
+                    self.names[&ty][id.0 as usize].as_str()
+                } else {
+                    "value"
+                };
+                (id, EventArgument::Payload { name: key.into() })
+            })
+            .collect();
+        let argument_row_type = self.ty(TypeDef::Row {
+            fields: fields.clone(),
+        });
+        if !self.plan.handlers.contains_key(&handler) {
+            let mut inner = self.frame(&f.file, false);
+            let row = inner.param(argument_row_type);
+            let reference = inner.param(self.plan.inputs[&input].ty);
+            let state = [(ParameterId(reference.id.0), input)].into();
+            inner.slots.insert(name.into(), reference);
+            let mut values = Map::new();
+            for (field, def) in fields {
+                let trace = [self.influence(&inner, "event", span, None, true)].into();
+                let argument = self.read_type(&def);
+                values.insert(
+                    field,
+                    inner.push(argument, Operation::RowGet { row: row.id, field }, trace),
+                );
+            }
+            let value = if clear {
+                inner.push(self.optional(ty), Operation::OptionalNone, Trace::new())
+            } else if record {
+                self.event_record(&mut inner, ty, values)
+            } else {
+                values.remove(&FieldId(0)).unwrap()
+            };
+            self.write(&mut inner, name, span, value)?;
+            let result = self.ty(TypeDef::Unit);
+            let function = self.finish(inner, result, true)?;
+            let effects = self.plan.functions[function.0 as usize].effects.clone();
+            self.plan.handlers.insert(
+                handler,
+                HandlerDef {
+                    function,
+                    argument_row_type,
+                    state,
+                    result,
+                    exported_verb: None,
+                    bound: true,
+                    effects,
+                },
+            );
+        }
+        Ok(EventBinding {
+            target: EventBindingTarget::Handler { handler },
+            argument_row_type,
+            arguments,
+            lookups: vec![],
+            session_reads: Set::new(),
+            prediction: Prediction::SessionLocal,
+        })
+    }
+
+    fn event(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        e: &'a Expression<'a>,
+        event: &Text,
+    ) -> Result<EventBinding> {
+        let (handler, invocation) = if let Expression::ArrowFunctionExpression(a) =
+            e.get_inner_expression()
+        {
+            let Some(Expression::CallExpression(c)) = Body::arrow(a)
+                .returned()
+                .map(Expression::get_inner_expression)
+            else {
+                return Err(f.fail("call a bound handler in the event"));
+            };
+            if a.expression && event.index_key() == b"cf-send" && self.forwards_message(f, a, c)? {
+                (self.verb(f, &c.callee)?, None)
+            } else {
+                if !a.expression || !a.params.items.is_empty() {
+                    return Err(f.fail("use a parameterless event arrow"));
+                }
+                (self.verb(f, &c.callee)?, Some(c))
+            }
+        } else if let Expression::CallExpression(c) = e.get_inner_expression()
+            && matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_))
+        {
+            (self.verb(f, &c.callee)?, Some(c))
+        } else {
+            (self.verb(f, e)?, None)
+        };
+        if handler.is_none() {
+            let callee = invocation.map_or(e, |c| &c.callee);
+            if let Some(Binding::Field(name)) = self.binding(f, callee)
+                && let Some(slot) = self.state.get(&name)
+                && self.plan.relations[&slot.relation].presence()
+            {
+                return self.presence_event(f, &name, callee.span(), false);
+            }
+            if let Some(Binding::Field(name)) = self.binding(f, callee)
+                && let Some(slot) = self.state.get(&name)
+                && let TypeDef::Reference {
+                    kind: RefKind::Verb { signature },
+                } = self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize]
+            {
+                let input = slot.input;
+                let TypeDef::Signature { parameters, .. } = &self.plan.types[signature.0 as usize]
+                else {
+                    return Err(f.fail("invalid verb"));
+                };
+                let argument_row_type = parameters[0];
+                let TypeDef::Row { fields } = self.plan.types[argument_row_type.0 as usize].clone()
+                else {
+                    return Err(f.fail("expected an event row"));
+                };
+                let mut arguments = Map::new();
+                let call = invocation.ok_or_else(|| f.fail("supply the verb arguments"))?;
+                let Ty::Verb(event) = self.graph.operation(&f.file, call)? else {
+                    return Err(f.fail("expected a verb"));
+                };
+                let names = event
+                    .fields()
+                    .ok_or_else(|| f.fail("expected a record event"))?
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let [Argument::ObjectExpression(record)] = call.arguments.as_slice() else {
+                    return Err(f.fail("pass a record event"));
+                };
+                for prop in &record.properties {
+                    let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+                        return Err(f.fail("name each event field"));
+                    };
+                    let key = prop
+                        .key
+                        .static_name()
+                        .ok_or_else(|| f.fail("expected a named event argument"))?;
+                    let id = FieldId(
+                        names
+                            .iter()
+                            .position(|n| n == &key)
+                            .ok_or_else(|| f.fail("unknown event field"))?
+                            as u32,
+                    );
+                    let value = self.expected(f, &prop.value, fields[&id].ty)?;
+                    arguments.insert(
+                        id,
+                        EventArgument::Column {
+                            field: p.column(value),
+                        },
+                    );
+                }
+                return Ok(EventBinding {
+                    target: EventBindingTarget::VerbRef {
+                        reference: commonfabric_core_ir::plan::Binding::Input { input },
+                    },
+                    argument_row_type,
+                    arguments,
+                    lookups: vec![],
+                    session_reads: Set::new(),
+                    prediction: Prediction::ConfirmedOnly,
+                });
+            }
+            if let Expression::StaticMemberExpression(m) = callee.get_inner_expression()
+                && matches!(
+                    self.graph.checked(&f.file, m.object.span())?,
+                    Ty::Instance(_)
+                )
+            {
+                return self.member_event(f, p, m, invocation.map(|v| &**v));
+            }
+        }
+        let handler = handler.ok_or_else(|| {
+            self.graph
+                .error(&f.file, e.span(), "PLAN-18", "unresolved event handler")
+        })?;
+        self.plan.handlers.get_mut(&handler).unwrap().bound = true;
+        let h = &self.plan.handlers[&handler];
+        // Only the server can admit an upload receipt into the event.
+        let prediction = if event.index_key() == b"cf-files" {
+            Prediction::ConfirmedOnly
+        } else {
+            self.event_prediction(handler, h)
+        };
+        let argument_row_type = h.argument_row_type;
+        let mut session_reads = Set::new();
+        for (param, fields) in &h.effects.reads.through_parameters {
+            for slot in self.state.values() {
+                if slot.writable.as_ref() == h.state.get(param)
+                    && self.plan.relations[&slot.relation].scope == Scope::PerSession
+                {
+                    for &field in fields {
+                        session_reads.insert(FieldUse {
+                            relation: slot.relation,
+                            field,
+                        });
+                    }
+                }
+            }
+        }
+        let lookups = h
+            .effects
+            .reads
+            .queries
+            .iter()
+            .map(|&query| EventLookup {
+                query,
+                parameters: Map::new(),
+            })
+            .collect();
+        let event_fields = self.events[&handler].clone();
+        let mut arguments = Map::new();
+        if let Some(c) = invocation {
+            if let [arg] = c.arguments.as_slice()
+                && let Some(Expression::ObjectExpression(o)) = arg.as_expression()
+            {
+                for prop in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+                        return Err(f.fail("name each event field"));
+                    };
+                    let key = prop
+                        .key
+                        .static_name()
+                        .filter(|_| !prop.computed)
+                        .ok_or_else(|| f.fail("name each event field"))?;
+                    let id = *event_fields
+                        .get(key.as_ref())
+                        .ok_or_else(|| f.fail("unknown event field"))?;
+                    let TypeDef::Row { fields } = &self.plan.types[argument_row_type.0 as usize]
+                    else {
+                        return Err(f.fail("invalid event row"));
+                    };
+                    let want = self.read_type(&fields[&id].clone());
+                    let value = self.expected(f, &prop.value, want)?;
+                    // LANG-122 admits literals independently of the disclosure set.
+                    // Keep them in the signed template, including inside a region.
+                    let argument = if self.plan.interface.reviewed_writers.contains(&handler)
+                        && let Some(Operation::Constant { constant }) = f.definition(value.id)
+                    {
+                        EventArgument::Constant { value: *constant }
+                    } else {
+                        EventArgument::Column {
+                            field: p.column(value),
+                        }
+                    };
+                    if arguments.insert(id, argument).is_some() {
+                        return Err(f.fail("duplicate event field"));
+                    }
+                }
+            } else if !c.arguments.is_empty() {
+                return Err(f.fail("use a record literal for the event"));
+            }
+        } else {
+            for (name, id) in event_fields {
+                arguments.insert(
+                    id,
+                    EventArgument::Payload {
+                        name: name.as_str().into(),
+                    },
+                );
+            }
+        }
+        if prediction == Prediction::ConfirmedOnly {
+            self.notice(
+                &f.file,
+                e.span(),
+                "CLIENT-50",
+                "The server confirms this event before the view updates.",
+            );
+        }
+        Ok(EventBinding {
+            target: EventBindingTarget::Handler { handler },
+            argument_row_type,
+            arguments,
+            lookups,
+            session_reads,
+            prediction,
+        })
+    }
+
+    // A button can precede the holes its handler updates in the same template.
+    fn prediction_holes(&self, node: &mut TemplateNode, affected: &Map<InputId, Set<HoleId>>) {
+        let (events, children): (_, &mut [TemplateNode]) = match node {
+            TemplateNode::Element {
+                events, children, ..
+            }
+            | TemplateNode::Component {
+                events, children, ..
+            } => (Some(events), children),
+            TemplateNode::Guest { events, .. } => (Some(events), &mut []),
+            TemplateNode::Fragment { children } => (None, children),
+            _ => return,
+        };
+        if let Some(events) = events {
+            for event in events.values_mut() {
+                let (EventBindingTarget::Handler { handler }, Prediction::Predict { holes }) =
+                    (&event.target, &mut event.prediction)
+                else {
+                    continue;
+                };
+                let h = &self.plan.handlers[handler];
+                for param in h.effects.writes_through_parameters.keys() {
+                    if let Some(ids) = affected.get(&h.state[param]) {
+                        holes.extend(ids);
+                    }
+                }
+            }
+        }
+        for child in children {
+            self.prediction_holes(child, affected);
+        }
+    }
+
+    fn install_template(
+        &mut self,
+        frame: Option<&Frame>,
+        id: TemplateId,
+        mut root: TemplateNode,
+        p: &mut Projection,
+    ) -> Result<()> {
+        // Each spelling of item.title may emit another RowResolve and
+        // RowGet. Match the owner parameter and column, never the value.
+        let column = |value: ValueId| {
+            let frame = frame?;
+            let op = |id| frame.definition(id);
+            let Operation::RowGet { row, field } = op(value)? else {
+                return None;
+            };
+            let row = match op(*row) {
+                Some(Operation::RowResolve { row, .. }) => *row,
+                _ => *row,
+            };
+            Some((row, *field))
+        };
+        let same = |a, b| a == b || column(a).is_some_and(|v| column(b) == Some(v));
+        let mut pending = vec![&mut root];
+        while let Some(item) = pending.pop() {
+            match item {
+                TemplateNode::Element {
+                    events, children, ..
+                }
+                | TemplateNode::Component {
+                    events, children, ..
+                } => {
+                    for event in events.values_mut() {
+                        let EventBindingTarget::Reviewed {
+                            node, discloses, ..
+                        } = &mut event.target
+                        else {
+                            continue;
+                        };
+                        for value in &p.disclosures[*node as usize] {
+                            let (&id, hole) = p
+                                .holes
+                                .iter()
+                                .find(|(_, hole)| {
+                                    !matches!(
+                                        hole.sink,
+                                        SinkClass::InsideLink
+                                            | SinkClass::OutsideLink
+                                            | SinkClass::Title
+                                    ) && same(p.values[hole.field.0 as usize].1.id, *value)
+                                })
+                                .ok_or_else(|| {
+                                    Error::error(
+                                        "",
+                                        "LANG-122",
+                                        "a disclosed value must fill a hole in the same template",
+                                    )
+                                })?;
+                            discloses.insert(id);
+                            for arg in event.arguments.values_mut() {
+                                if let EventArgument::Column { field } = arg
+                                    && same(p.values[field.0 as usize].1.id, *value)
+                                {
+                                    *field = hole.field;
+                                }
+                            }
+                        }
+                    }
+                    pending.extend(children);
+                }
+                TemplateNode::Fragment { children } => pending.extend(children),
+                _ => {}
+            }
+        }
+        for (&id, hole) in &p.holes {
+            if matches!(hole.sink, SinkClass::Trusted { .. } | SinkClass::Title) {
+                continue;
+            }
+            let (_, value) = &p.values[hole.field.0 as usize];
+            for read in &value.trace {
+                if let Some(input) = self.state.get(&read.read).and_then(|slot| slot.writable) {
+                    p.affected.entry(input).or_default().insert(id);
+                }
+            }
+        }
+        self.prediction_holes(&mut root, &p.affected);
+        if !p.editors.is_empty() {
+            self.plan
+                .interface
+                .region_editors
+                .insert(id, std::mem::take(&mut p.editors));
+        }
+        self.plan.templates.insert(
+            id,
+            TemplateDef {
+                view: p.view,
+                root,
+                holes: std::mem::take(&mut p.holes),
+            },
+        );
+        for node in 0..p.nodes {
+            self.plan.labels.insert(
+                LabelTarget::TemplateExistence { template: id, node },
+                LabelExpr::Dynamic,
+            );
+        }
+        Ok(())
+    }
+
+    /// Mounts one provider projection behind a parameterless interface row.
+    /// The nested view owns the typed holes, captures and region selectors,
+    /// which can differ even between providers of the same interface.
+    pub(super) fn member_view(
+        &mut self,
+        local: ViewId,
+        alias: ViewId,
+        row_type: TypeId,
+    ) -> Result<()> {
+        let query = QueryId(alias.0);
+        let template = TemplateId(alias.0);
+        let mut frame = self.frame(&self.graph.request.entry, true);
+        let rows = self.literal(
+            &mut frame,
+            TypeDef::Array { element: row_type },
+            Literal::Array {
+                elements: vec![Literal::Record { fields: vec![] }],
+            },
+        );
+        frame.block.exit = Exit::Return {
+            value: Some(rows.id),
+        };
+        let function = self.finish(frame, rows.ty, false)?;
+        let node = NodeId(0);
+        self.plan.queries.insert(
+            query,
+            QueryDef {
+                parameters: vec![],
+                nodes: vec![QueryNode {
+                    row_type,
+                    operator: Operator::Apply {
+                        sources: vec![],
+                        function,
+                    },
+                }],
+                output: QueryEdge { node, row_type },
+                viewer_dependent: false,
+                inputs: Set::new(),
+                identity: ElementIdentity::Untraced,
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+                guards: vec![],
+            },
+        );
+        for target in [
+            LabelTarget::ElementOrder { query, node },
+            LabelTarget::ElementExistence { query, node },
+        ] {
+            self.plan.labels.insert(target, LabelExpr::Dynamic);
+        }
+        let view = &self.plan.views[&local];
+        let item = view
+            .template
+            .ok_or_else(|| Error::error("", "PLAN-14", "missing provider template"))?;
+        let key = ElementIdentity::Input {
+            from: self.plan.queries[&view.query].output.node,
+        };
+        self.plan.views.insert(
+            alias,
+            ViewDef {
+                query,
+                row_type,
+                demand: Demand::Maintained,
+                inputs: Set::new(),
+                kept: None,
+                template: Some(template),
+                label: view.label.clone(),
+            },
+        );
+        let root = TemplateNode::List {
+            view: local,
+            window: self.window(None, None),
+            item,
+            key,
+        };
+        let mut projection = Projection::new(alias);
+        projection.nodes = 1;
+        self.install_template(None, template, root, &mut projection)?;
+        Ok(())
+    }
+
+    fn template_root(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        e: Option<&'a Expression<'a>>,
+    ) -> Result<TemplateNode> {
+        match e.map(Expression::get_inner_expression) {
+            Some(Expression::JSXElement(x)) => self.element(f, p, x),
+            Some(e) if self.regions.contains_key(&(f.file.clone(), e.span().start)) => {
+                let ids = self.regions[&(f.file.clone(), e.span().start)][0]
+                    .each_ref()
+                    .map(|path| TemplateId(self.lock.templates.active[path]));
+                self.region(f, p, e, ids)
+            }
+            Some(e) if matches!(self.graph.checked(&f.file, e.span())?, Ty::Instance(_)) => {
+                let v = self.expr(f, e)?;
+                self.mount(f, p, v)
+            }
+            Some(Expression::ComputedMemberExpression(m)) => self.child_call(f, p, m),
+            Some(Expression::JSXFragment(x)) => {
+                p.nodes += 1;
+                Ok(TemplateNode::Fragment {
+                    children: self.children(f, p, &x.children)?,
+                })
+            }
+            Some(Expression::CallExpression(c))
+                if self.lists.contains_key(&(f.file.clone(), c.span.start)) =>
+            {
+                self.list(f, p, c)
+            }
+            None => {
+                p.nodes += 1;
+                Ok(TemplateNode::Fragment { children: vec![] })
+            }
+            Some(other) => {
+                Err(self
+                    .graph
+                    .error(&f.file, other.span(), "PLAN-61", "return JSX for UI"))
+            }
+        }
+    }
+
+    fn projection_field(&self, ty: TypeId, deferred: bool) -> FieldType {
+        if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
+            && (self.is_instance(value)
+                || self.plan.types[value.0 as usize] == TypeDef::Blob
+                || deferred && self.plan.types[value.0 as usize] == TypeDef::Principal)
+        {
+            FieldType {
+                optional: true,
+                ..field_type(value)
+            }
+        } else {
+            field_type(ty)
+        }
+    }
+
+    fn inactive_value(&self, f: &Frame, ty: TypeId) -> Result<Literal> {
+        Ok(match &self.plan.types[ty.0 as usize] {
+            TypeDef::Bool => Literal::Bool { value: false },
+            TypeDef::Int => Literal::Int { value: 0 },
+            TypeDef::Number => Literal::Number {
+                value: Number::new(0.),
+            },
+            TypeDef::String => Literal::String { value: "".into() },
+            TypeDef::Optional { .. } => Literal::None,
+            TypeDef::Array { .. } => Literal::Array { elements: vec![] },
+            TypeDef::Enum { cases } => Literal::Enum {
+                tag: *cases.keys().next().ok_or_else(|| f.fail("empty enum"))?,
+            },
+            _ => return Err(f.fail("bind the event reference before the conditional")),
+        })
+    }
+
+    fn region(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        e: &'a Expression<'a>,
+        ids: [TemplateId; 2],
+    ) -> Result<TemplateNode> {
+        let (test, branches) = match e {
+            Expression::ConditionalExpression(c) => {
+                (&c.test, [Some(&c.alternate), Some(&c.consequent)])
+            }
+            Expression::LogicalExpression(l) if l.operator.as_str() == "&&" => {
+                (&l.left, [None, Some(&l.right)])
+            }
+            _ => return Err(f.fail("expected a conditional JSX child")),
+        };
+        self.branch_template(f, p, test, ids, |this, inner, arm, i| {
+            this.template_root(inner, arm, branches[i])
+        })
+    }
+
+    fn branch_template(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        test: &'a Expression<'a>,
+        ids: [TemplateId; 2],
+        mut build: impl FnMut(&mut Self, &mut Frame, &mut Projection, usize) -> Result<TemplateNode>,
+    ) -> Result<TemplateNode> {
+        let condition = self.expr(f, test)?;
+        let condition = self.truthy(f, condition)?;
+        p.nodes += 1;
+        let selector = p.hole(condition.clone(), SinkClass::Text);
+        for (index, id) in ids.into_iter().enumerate() {
+            let mut arm = Projection::new(p.view);
+            arm.item = p.item;
+            let start = p.values.len();
+            arm.values = std::mem::take(&mut p.values);
+            let mut inner = self.branch_frame(f, (1 - index) as u32)?;
+            inner.branch.extend(condition.trace.iter().cloned());
+            self.narrow_wish(&mut inner, test, index == 1)?;
+            let root = build(self, &mut inner, &mut arm, index)?;
+            f.merge_bindings(&inner, self.graph.budget)?;
+            self.install_template(Some(&inner), id, root, &mut arm)?;
+            // The renderer refreshes the active arm through its selector,
+            // including when only a value inside that arm changes.
+            for input in arm.affected.into_keys() {
+                p.affected.entry(input).or_default().insert(selector);
+            }
+            p.values = arm.values;
+            p.deferred.extend(arm.deferred);
+            // A region shares its parent's row. Evaluate its computed columns
+            // together on the selected edge, leaving unused holes inert.
+            let mut computed = p.values[start..]
+                .iter_mut()
+                .filter(|(_, v)| v.id.0 as usize >= f.types.len())
+                .collect::<Vec<_>>();
+            if computed.is_empty() {
+                continue;
+            }
+            let mut inactive = self.branch_frame(f, index as u32)?;
+            let mut empty = vec![];
+            for (field, v) in &mut computed {
+                if matches!(
+                    self.plan.types[v.ty.0 as usize],
+                    TypeDef::Blob
+                        | TypeDef::Principal
+                        | TypeDef::Reference { .. }
+                        | TypeDef::Record { .. }
+                        | TypeDef::Union { .. }
+                ) {
+                    p.deferred.insert(*field, v.ty);
+                    let ty = self.optional(v.ty);
+                    *v = self.cast_value(&mut inner, v.clone(), ty, test.span())?;
+                }
+                let literal = self.inactive_value(f, v.ty)?;
+                let constant = self.constant(v.ty, literal);
+                empty.push(inactive.push(v.ty, Operation::Constant { constant }, Trace::new()));
+            }
+            let values = computed.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();
+            let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
+            let record = self.value_record(&mut inner, ty, &values);
+            let blank = self.value_record(&mut inactive, ty, &empty);
+            let mut yes = Box::new(inner.arm(ty, Some(record.id)));
+            let mut no = Box::new(inactive.arm(ty, Some(blank.id)));
+            if index == 0 {
+                std::mem::swap(&mut yes, &mut no)
+            }
+            let selected = f.push(
+                ty,
+                Operation::If {
+                    condition: condition.id,
+                    yes,
+                    no,
+                },
+                condition.trace.clone(),
+            );
+            for (field, (_, v)) in computed.iter_mut().enumerate() {
+                v.id = f.column(&selected, field as u32, v.ty).id;
+                v.trace.extend(condition.trace.clone());
+            }
+        }
+        Ok(TemplateNode::Region {
+            selector,
+            arms: [(0, ids[0]), (1, ids[1])].into(),
+            default: None,
+        })
+    }
+
+    fn children(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        children: &'a [JSXChild<'a>],
+    ) -> Result<Vec<TemplateNode>> {
+        let mut nodes = vec![];
+        for child in children {
+            match child {
+                JSXChild::Element(x) => nodes.push(self.element(f, p, x)?),
+                JSXChild::Fragment(x) => nodes.extend(self.children(f, p, &x.children)?),
+                JSXChild::Text(t) => {
+                    let text = t.value.to_string();
+                    let lines = text.lines().collect::<Vec<_>>();
+                    let value = lines
+                        .iter()
+                        .enumerate()
+                        .map(|(i, line)| {
+                            let line = if i > 0 { line.trim_start() } else { line };
+                            if i + 1 < lines.len() {
+                                line.trim_end()
+                            } else {
+                                line
+                            }
+                        })
+                        .filter(|x| !x.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !value.is_empty() {
+                        p.nodes += 1;
+                        nodes.push(TemplateNode::Text {
+                            value: crate::frontend::jsx_text(&value).as_str().into(),
+                        });
+                    }
+                }
+                JSXChild::ExpressionContainer(c) => {
+                    if let Some(e) = c.expression.as_expression() {
+                        let inner = e.get_inner_expression();
+                        if let Expression::StaticMemberExpression(m) = inner
+                            && let Some(output) = self.slot_output(f, p, m)?
+                        {
+                            nodes.push(output);
+                            continue;
+                        }
+                        if matches!(
+                            self.graph.checked(&f.file, inner.span())?,
+                            Ty::View | Ty::Instance(_)
+                        ) || self
+                            .lists
+                            .contains_key(&(f.file.clone(), inner.span().start))
+                        {
+                            nodes.push(self.template_root(f, p, Some(inner))?);
+                            continue;
+                        }
+                        let v = self.expr(f, e)?;
+                        p.nodes += 1;
+                        nodes.push(TemplateNode::Hole {
+                            hole: p.hole(v, SinkClass::Text),
+                        });
+                    }
+                }
+                _ => return Err(f.fail("unsupported JSX child")),
+            }
+        }
+        Ok(nodes)
+    }
+
+    fn mount(&mut self, f: &mut Frame, p: &mut Projection, v: Value) -> Result<TemplateNode> {
+        let (member, interface) = self.instance(f, v)?;
+        p.nodes += 1;
+        Ok(TemplateNode::MemberView {
+            member: p.hole(
+                member,
+                SinkClass::ComponentProperty {
+                    property: "member".into(),
+                },
+            ),
+            interface,
+            view: ViewId(interface.0),
+        })
+    }
+
+    fn element(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        x: &'a JSXElement<'a>,
+    ) -> Result<TemplateNode> {
+        let open = &x.opening_element;
+        if let Some((declaration, contract)) = self
+            .graph
+            .facts
+            .guests
+            .get(&(f.file.clone(), open.span.start))
+            .cloned()
+        {
+            return self.guest(
+                f,
+                p,
+                x,
+                declaration.frame(&self.graph.request.modules)?,
+                &contract,
+            );
+        }
+        if let Some(symbol) = self.graph.sources[f.file.as_str()]
+            .refs
+            .get(&open.name.span().start)
+            && let Some(binding) = f.env.get(&(f.file.clone(), *symbol)).cloned()
+        {
+            let v = match binding {
+                Binding::Local(v) => Some(std::rc::Rc::unwrap_or_clone(v)),
+                Binding::Field(n) => Some(self.read(f, &n, open.span)?),
+                _ => None,
+            };
+            if let Some(v) = v
+                && self.is_instance(v.ty)
+            {
+                return self.mount(f, p, v);
+            }
+        }
+        let JSXElementName::Identifier(id) = &open.name else {
+            return self.child_element(f, p, x);
+        };
+        let Some(paths) = self.regions.get(&(f.file.clone(), open.span.start)) else {
+            return self.element_body(f, p, x, id.name.as_str(), &mut vec![]);
+        };
+        let ids = paths
+            .iter()
+            .map(|pair| {
+                pair.each_ref()
+                    .map(|path| TemplateId(self.lock.templates.active[path]))
+            })
+            .collect::<Vec<_>>();
+        // The template owns a static event map. Share the element's ordinary
+        // holes and children across its arms, evaluating event arguments only
+        // in the arm that binds them.
+        let mut shared = Projection::new(p.view);
+        shared.item = p.item;
+        shared.values = std::mem::take(&mut p.values);
+        let mut events = vec![];
+        let node = self.element_body(f, &mut shared, x, id.name.as_str(), &mut events)?;
+        p.values = std::mem::take(&mut shared.values);
+        p.deferred.append(&mut shared.deferred);
+        self.event_tree(f, p, &mut ids.into_iter(), &shared, &node, events)
+    }
+
+    fn event_tree(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        ids: &mut impl Iterator<Item = [TemplateId; 2]>,
+        shared: &Projection,
+        node: &TemplateNode,
+        mut pending: Vec<(Text, &'a Expression<'a>)>,
+    ) -> Result<TemplateNode> {
+        if let Some((index, c)) =
+            pending
+                .iter()
+                .enumerate()
+                .find_map(|(i, (_, expr))| match *expr {
+                    Expression::ConditionalExpression(c) => Some((i, c)),
+                    _ => None,
+                })
+        {
+            let pair = ids.next().ok_or_else(|| f.fail("missing event region"))?;
+            return self.branch_template(f, p, &c.test, pair, |this, inner, arm, i| {
+                pending[index].1 = [&c.alternate, &c.consequent][i].get_inner_expression();
+                this.event_tree(inner, arm, ids, shared, node, pending.clone())
+            });
+        }
+        p.holes.clone_from(&shared.holes);
+        p.nodes = shared.nodes;
+        p.affected.clone_from(&shared.affected);
+        let mut node = node.clone();
+        let (TemplateNode::Element { events, .. } | TemplateNode::Component { events, .. }) =
+            &mut node
+        else {
+            unreachable!()
+        };
+        for (key, e) in pending {
+            if !self.undefined(f, e) {
+                let binding = self.event(f, p, e, &key)?;
+                events.insert(key, binding);
+            }
+        }
+        Ok(node)
+    }
+
+    fn element_body(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        x: &'a JSXElement<'a>,
+        tag: &str,
+        choices: &mut Vec<(Text, &'a Expression<'a>)>,
+    ) -> Result<TemplateNode> {
+        let open = &x.opening_element;
+        let mut principal = None;
+        let component = tag.starts_with("cf-");
+        let mut disclosed = None;
+        let mut attributes = Map::new();
+        let mut events = Map::new();
+        p.nodes += 1;
+        for attr in &open.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                return Err(f.fail("name each JSX attribute"));
+            };
+            let JSXAttributeName::Identifier(id) = &a.name else {
+                return Err(f.fail("use a named attribute"));
+            };
+            let key = id.name.as_str();
+            let key = match key {
+                "$value" if tag == "cf-code-editor" || tag.starts_with("cf-cfc-") => "value",
+                "$author" | "$terms" | "$policy" | "$output" => &key[1..],
+                "$cell" | "$profile" | "$messages" | "$previewMessage" => &key[1..],
+                "className" => "class",
+                "strokeWidth" => "stroke-width",
+                "strokeLinecap" => "stroke-linecap",
+                "strokeLinejoin" => "stroke-linejoin",
+                "fillRule" => "fill-rule",
+                _ => key,
+            };
+            let value = match &a.value {
+                _ if tag == "cf-cfc-render-boundary" && key == "maxConfidentiality" => {
+                    let element = self.ty(TypeDef::String);
+                    let ty = self.ty(TypeDef::Array { element });
+                    Attribute::Constant {
+                        value: self.constant(ty, Literal::Array { elements: vec![] }),
+                    }
+                }
+                Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                    let e = c
+                        .expression
+                        .as_expression()
+                        .ok_or_else(|| f.fail("empty JSX expression"))?;
+                    if key == "discloses" {
+                        let Expression::ArrayExpression(array) = e else {
+                            return Err(f.fail("expected a disclosure set"));
+                        };
+                        let mut values = vec![];
+                        for item in &array.elements {
+                            values.push(
+                                self.expr(
+                                    f,
+                                    item.as_expression()
+                                        .ok_or_else(|| f.fail("expected a view value"))?,
+                                )?
+                                .id,
+                            );
+                        }
+                        disclosed = Some(values);
+                        continue;
+                    }
+                    if let Some(event) = key.strip_prefix("on") {
+                        let event = event.to_ascii_lowercase().as_str().into();
+                        let e = e.get_inner_expression();
+                        if matches!(e, Expression::ConditionalExpression(_)) {
+                            choices.push((event, e));
+                            continue;
+                        }
+                        if self.undefined(f, e) {
+                            continue;
+                        }
+                        let binding = self.event(f, p, e, &event)?;
+                        if events.insert(event, binding).is_some() {
+                            return Err(f.fail("duplicate event"));
+                        }
+                        continue;
+                    }
+                    if tag == "cf-principal" && key == "value" {
+                        p.nodes += 1;
+                        let value = self.expr(f, e)?;
+                        principal = Some(p.hole(self.present(f, value)?, SinkClass::Text));
+                        continue;
+                    }
+                    if key == "style" {
+                        self.style(f, p, e)?
+                    } else {
+                        let mut value = if key == "href" && self.undefined(f, e) {
+                            let string = self.ty(TypeDef::String);
+                            let optional = self.optional(string);
+                            self.expected(f, e, optional)?
+                        } else {
+                            self.expr(f, e)?
+                        };
+                        let sink = if key == "src"
+                            && self.plan.types[value.ty.0 as usize] == TypeDef::Blob
+                        {
+                            SinkClass::BlobSource
+                        } else if key == "href" {
+                            if self.member_records.contains(&value.ty) {
+                                value = self.instance(f, value)?.0;
+                            }
+                            let mut ty = value.ty;
+                            if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+                                ty = value;
+                            }
+                            match self.plan.types[ty.0 as usize] {
+                                TypeDef::Reference {
+                                    kind: RefKind::Instance { .. } | RefKind::RowRef { .. },
+                                } => SinkClass::InsideLink,
+                                TypeDef::String => SinkClass::OutsideLink,
+                                _ => {
+                                    return Err(
+                                        f.fail("expected a row, instance or string for href")
+                                    );
+                                }
+                            }
+                        } else if key == "src" {
+                            SinkClass::Url
+                        } else if component || matches!(key, "disabled" | "value" | "checked") {
+                            SinkClass::ComponentProperty {
+                                property: key.into(),
+                            }
+                        } else {
+                            SinkClass::Attribute
+                        };
+                        if matches!(key, "cell" | "profile")
+                            && self.member_records.contains(&value.ty)
+                        {
+                            value = self.instance(f, value)?.0;
+                        }
+                        let hole = p.hole(value, sink);
+                        if tag == "cf-code-editor" && id.name == "$value" {
+                            let Some(Binding::Field(name)) = self.binding(f, e) else {
+                                return Err(f.fail("bind the editor to a stored Text field"));
+                            };
+                            let slot = &self.state[&name];
+                            p.editors.insert(
+                                hole,
+                                slot.writable
+                                    .ok_or_else(|| f.fail("editor needs a writable field"))?,
+                            );
+                        }
+                        Attribute::Hole { hole }
+                    }
+                }
+                Some(JSXAttributeValue::StringLiteral(l)) if key == "href" => {
+                    let value = self.literal(
+                        f,
+                        TypeDef::String,
+                        Literal::String {
+                            value: crate::frontend::jsx_attribute(l),
+                        },
+                    );
+                    Attribute::Hole {
+                        hole: p.hole(value, SinkClass::OutsideLink),
+                    }
+                }
+                Some(JSXAttributeValue::StringLiteral(l)) => {
+                    let ty = self.ty(TypeDef::String);
+                    Attribute::Constant {
+                        value: self.constant(
+                            ty,
+                            Literal::String {
+                                value: crate::frontend::jsx_attribute(l),
+                            },
+                        ),
+                    }
+                }
+                None => {
+                    let ty = self.ty(TypeDef::Bool);
+                    Attribute::Constant {
+                        value: self.constant(ty, Literal::Bool { value: true }),
+                    }
+                }
+                _ => return Err(f.fail("unsupported attribute value")),
+            };
+            if attributes.insert(key.into(), value).is_some() {
+                return Err(f.fail("duplicate attribute"));
+            }
+        }
+        let mut reviewed = false;
+        for binding in events.values_mut() {
+            if let EventBindingTarget::Handler { handler } = binding.target
+                && self.plan.interface.reviewed_writers.contains(&handler)
+            {
+                let node = p.disclosures.len() as u32;
+                p.disclosures.push(disclosed.clone().unwrap_or_default());
+                binding.target = EventBindingTarget::Reviewed {
+                    handler,
+                    node,
+                    discloses: Set::new(),
+                };
+                reviewed = true;
+            }
+        }
+        if !reviewed && disclosed.is_some() {
+            return Err(f.fail("discloses requires a reviewed event"));
+        }
+        let first_child = HoleId(p.holes.len() as u32);
+        let children = if let Some(hole) = principal {
+            vec![TemplateNode::Hole { hole }]
+        } else {
+            self.children(f, p, &x.children)?
+        };
+        if tag == "cf-cfc-render-boundary" {
+            let policy = PolicyId(self.lock.policies.active["render:public"]);
+            self.plan.policies.insert(policy, schema::empty_policy());
+            for (_, hole) in p.holes.range_mut(first_child..) {
+                if hole.sink == SinkClass::Text {
+                    hole.sink = SinkClass::Trusted { policy };
+                }
+            }
+        }
+        Ok(if component {
+            TemplateNode::Component {
+                component: tag.into(),
+                properties: attributes,
+                events,
+                children,
+            }
+        } else {
+            TemplateNode::Element {
+                tag: tag.into(),
+                attributes,
+                events,
+                children,
+            }
+        })
+    }
+
+    pub(super) fn fork_projection(&mut self, f: &mut Frame) {
+        let locals = self.plan.functions[f.id.0 as usize].locals.clone();
+        f.id = self.frame(&f.file, true).id;
+        self.plan.functions[f.id.0 as usize].locals = locals;
+    }
+
+    // A window expression is evaluated once for the query. Compact the
+    // enclosing projection so only its actual input reaches the window.
+    pub(super) fn computed_bound(
+        &mut self,
+        mut f: Frame,
+        e: &'a Expression<'a>,
+        next: Option<ParameterId>,
+    ) -> Result<ComputedBound> {
+        self.graph.budget.charge(
+            &f.file,
+            64 * (1 + f.types.len() + f.env.len() + f.block.instructions.len()),
+        )?;
+        self.fork_projection(&mut f);
+        let start = f.callback_start();
+        let value = self.expr(&mut f, e)?;
+        let wrote_capture = f.wrote_capture(start, self.graph.budget)?;
+        if self.plan.types[value.ty.0 as usize] != TypeDef::Number {
+            return Err(f.fail("use a numeric slice bound"));
+        }
+        f.block.exit = Exit::Return {
+            value: Some(value.id),
+        };
+        let live = compact_block(&self.plan.functions, &mut f.block, None)?;
+        let count = f.block.parameters.len();
+        let parameter = f.slots.iter().find_map(|(name, slot)| {
+            let state = self.state.get(name)?;
+            (state.field.is_some() && live.contains_key(&slot.id)).then_some(Parameter {
+                id: next.unwrap_or(ParameterId(slot.id.0)),
+                ty: slot.ty,
+                source: ParameterSource::Input { input: state.input },
+            })
+        });
+        let function = self.finish(f, value.ty, false)?;
+        if wrote_capture {
+            return Ok(ComputedBound::Snapshot(COLLECTION_MUTATION));
+        }
+        if count > 1 || count == 1 && parameter.is_none() {
+            return Ok(ComputedBound::Snapshot(
+                "Use at most one scalar input per list slice bound, or slice an array snapshot.",
+            ));
+        }
+        let argument = match &parameter {
+            Some(p) => QueryArgument::ComputeWithParameter { id: p.id, function },
+            None => QueryArgument::Compute { function },
+        };
+        Ok(ComputedBound::Query(argument, parameter, value.trace))
+    }
+
+    pub(super) fn member_inputs(&mut self, root: &str) -> Result<()> {
+        for (name, slot) in &self.state {
+            let ty = self.plan.inputs[&slot.input].ty;
+            if let TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } = self.plan.types[ty.0 as usize]
+            {
+                for field in self.plan.interface.requires[&interface].outputs.values() {
+                    let label = String::from_utf16(&field.name.current.to_utf16())
+                        .map_err(|_| Error::error("", "PLAN-14", "invalid output name"))?;
+                    let input =
+                        InputId(self.lock.exports.active[&format!("member:{root}.{name}.{label}")]);
+                    let ty = if field.ty.optional {
+                        let ty = TypeDef::Optional { value: field.ty.ty };
+                        TypeId(
+                            self.plan
+                                .types
+                                .iter()
+                                .position(|t| *t == ty)
+                                .unwrap_or_else(|| {
+                                    self.plan.types.push(ty);
+                                    self.plan.types.len() - 1
+                                }) as u32,
+                        )
+                    } else {
+                        field.ty.ty
+                    };
+                    self.plan.inputs.insert(
+                        input,
+                        InputDef {
+                            wish: None,
+                            scope: None,
+                            ty,
+                            kind: if matches!(
+                                self.plan.types[ty.0 as usize],
+                                TypeDef::Reference { .. }
+                            ) {
+                                InputKind::Reference {
+                                    reads: Set::new(),
+                                    writes: Set::new(),
+                                }
+                            } else {
+                                InputKind::Value
+                            },
+                            default: None,
+                            requires_integrity: field.ty.requires_integrity,
+                        },
+                    );
+                    self.projections.insert((name.clone(), label), input);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn outputs(
+        &mut self,
+        file: &str,
+        body: Body<'a>,
+        root: &str,
+        outputs: Map<String, &'a Expression<'a>>,
+        declared: &Fields,
+    ) -> Result<()> {
+        let mut f = self.frame(file, true);
+        let mut parameters = vec![];
+        let mut inputs = Set::new();
+        let mut collections = Map::new();
+        let mut instance_sources = Map::new();
+        for (key, app) in &self.applications {
+            if let Some(t) = self.graph.facts.instance_args.get(key) {
+                instance_sources.insert(
+                    key.clone(),
+                    (
+                        SubPlanUseId(self.lock.derived_sites.active[&app.site]),
+                        t.clone(),
+                    ),
+                );
+            }
+        }
+        let mut handles = Map::new();
+        for (start, (sub_plan, t)) in instance_sources {
+            let interface = self.contract(None, &t)?;
+            let element = self.ty(TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            });
+            let ty = self.ty(TypeDef::Array { element });
+            let array = f.param(ty);
+            parameters.push(Parameter {
+                id: ParameterId(array.id.0),
+                source: ParameterSource::Caller,
+                ty,
+            });
+            handles.insert(ParameterId(array.id.0), (sub_plan, element));
+            self.instances.insert(start, array);
+        }
+        // Apply receives source arrays before scalar query arguments.
+        for (name, input, relation) in self
+            .state
+            .iter()
+            .filter(|(_, s)| s.field.is_none())
+            .map(|(n, s)| (n.clone(), s.input, s.relation))
+            .collect::<Vec<_>>()
+        {
+            let row_type = self.plan.relations[&relation].row_type;
+            let element = self.ty(TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            });
+            let ty = if self.plan.inputs[&input].wish.is_some() {
+                self.plan.inputs[&input].ty
+            } else {
+                self.ty(TypeDef::Array { element })
+            };
+            let v = f.param(ty);
+            parameters.push(Parameter {
+                id: ParameterId(v.id.0),
+                source: ParameterSource::Input { input },
+                ty,
+            });
+            collections.insert(input, relation);
+            f.slots.insert(name, v);
+        }
+        for (name, slot) in &self.state {
+            if slot.field.is_none() {
+                continue;
+            }
+            let input = slot.input;
+            let ty = self.plan.inputs[&input].ty;
+            let v = f.param(ty);
+            parameters.push(Parameter {
+                id: ParameterId(v.id.0),
+                source: ParameterSource::Input { input },
+                ty,
+            });
+            inputs.insert(ViewInput::Binding { input });
+            f.slots.insert(name.clone(), v);
+        }
+        // Guards consume the availability wrapper. Compaction keeps this
+        // argument only in projections that actually test the input.
+        let mut guard_slots = Map::new();
+        for (name, input) in self
+            .state
+            .iter()
+            .map(|(n, s)| (n.clone(), s.input))
+            .collect::<Vec<_>>()
+        {
+            let def = &self.plan.inputs[&input];
+            if def.wish.is_none() {
+                continue;
+            }
+            let ty = def.ty;
+            let available = self.ty(TypeDef::Available { value: ty });
+            let v = f.param(available);
+            guard_slots.insert(input, v.id);
+            parameters.push(Parameter {
+                id: ParameterId(v.id.0),
+                source: ParameterSource::Input { input },
+                ty,
+            });
+            f.slots.insert(format!("?{name}"), v);
+        }
+        for (name, slot) in &self.state {
+            let ty = self.plan.inputs[&slot.input].ty;
+            if let TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } = self.plan.types[ty.0 as usize]
+            {
+                for field in self.plan.interface.requires[&interface].outputs.values() {
+                    let label = String::from_utf16(&field.name.current.to_utf16())
+                        .map_err(|_| f.fail("invalid output name"))?;
+                    let input = self.projections[&(name.clone(), label.clone())];
+                    let ty = self.plan.inputs[&input].ty;
+                    let value = f.param(ty);
+                    f.slots.insert(format!("{name}.{label}"), value.clone());
+                    parameters.push(Parameter {
+                        id: ParameterId(value.id.0),
+                        source: ParameterSource::Input { input },
+                        ty,
+                    });
+                    inputs.insert(ViewInput::Binding { input });
+                }
+            }
+        }
+        if let Some(param) = body.params.items.first() {
+            if param.initializer.is_some() {
+                return Err(f.fail("use declared defaults"));
+            }
+            f.bind(&param.pattern, Binding::State)?;
+        }
+        if let Some(param) = body.params.items.get(1) {
+            if param.initializer.is_some() {
+                return Err(f.fail("use the supplied pattern context"));
+            }
+            f.bind(&param.pattern, Binding::Context)?;
+        }
+        // A role read implicitly uses the viewer. Compaction removes unused parameters.
+        if body.params.items.len() > 1
+            || !self.graph.facts.guests.is_empty()
+            || self.graph.facts.calls.values().any(
+                |(_, t, _)| matches!(t, Ty::Author(name) if name == "myRole" || name == "members"),
+            )
+        {
+            for (name, definition, source, input) in [
+                (
+                    "viewer",
+                    TypeDef::Principal,
+                    ParameterSource::Viewer,
+                    ViewInput::Viewer,
+                ),
+                (
+                    "utcDay",
+                    TypeDef::Date,
+                    ParameterSource::CurrentDate,
+                    ViewInput::CurrentDate,
+                ),
+            ] {
+                let ty = self.ty(definition);
+                let v = f.param(ty);
+                parameters.push(Parameter {
+                    id: ParameterId(v.id.0),
+                    source,
+                    ty,
+                });
+                inputs.insert(input);
+                f.context.insert(name.into(), v);
+            }
+        }
+        // Allocate caller arguments before the body emits instructions. Each
+        // projection keeps only its own parameters during SSA compaction.
+        let mut queries = Map::new();
+        for (name, expr) in &outputs {
+            let symbol = match expr.get_inner_expression() {
+                Expression::Identifier(id) => self.graph.symbol(file, id),
+                _ => None,
+            };
+            let Some(&number) = self.lock.views.active.get(&format!("{root}.{name}")) else {
+                continue;
+            };
+            let Some(ty) = declared
+                .get(name)
+                .map(|d| &d.ty)
+                .or_else(|| self.graph.checked(file, expr.span()).ok())
+            else {
+                continue;
+            };
+            self.tool_views
+                .insert(name.clone(), (ViewId(number), ty.clone(), symbol.clone()));
+            if let Ty::Function(args, _, false) = ty {
+                let Expression::ArrowFunctionExpression(arrow) = symbol
+                    .as_ref()
+                    .and_then(|key| self.graph.initializer(key))
+                    .unwrap_or_else(|| expr.get_inner_expression())
+                else {
+                    return Err(f.fail("expected a query arrow"));
+                };
+                let ([arg], [param]) = (args.as_slice(), arrow.params.items.as_slice()) else {
+                    return Err(f.fail("expected one query parameter"));
+                };
+                let ty = self.scalar(&arg.clone())?;
+                let v = f.param(ty);
+                parameters.push(Parameter {
+                    id: ParameterId(v.id.0),
+                    source: ParameterSource::Caller,
+                    ty,
+                });
+                queries.insert(name.clone(), (arrow, param, v));
+            }
+        }
+        self.response_inputs(&mut f, &mut parameters, &mut inputs)?;
+        for st in &body.body.statements[..body.body.statements.len() - 1] {
+            if let Statement::ExpressionStatement(statement) = st
+                && let Expression::CallExpression(call) =
+                    statement.expression.get_inner_expression()
+                && matches!(self.graph.operation(file,call)?, Ty::Author(name) if name=="onInsert")
+            {
+                let [Argument::CallExpression(source), handler] = call.arguments.as_slice() else {
+                    return Err(f.fail("use onInsert(members(), handler(state))"));
+                };
+                if !source.arguments.is_empty()
+                    || !matches!(self.graph.operation(file,source)?,Ty::Author(name) if name=="members")
+                {
+                    return Err(
+                        f.fail("use the current space's members() as the insertion trigger")
+                    );
+                }
+                let handler = self
+                    .verb(
+                        &f,
+                        handler
+                            .as_expression()
+                            .ok_or_else(|| f.fail("expected a bound handler"))?,
+                    )?
+                    .ok_or_else(|| f.fail("expected a bound handler"))?;
+                self.member_rule(&f, handler)?;
+                continue;
+            }
+            self.statement(&mut f, st)?
+        }
+        if !self.lists.is_empty()
+            || !self.sites.is_empty()
+            || !collections.is_empty()
+            || self
+                .graph
+                .facts
+                .calls
+                .values()
+                .any(|(_, t, _)| matches!(t,Ty::Author(name) if name=="members"))
+        {
+            self.projection = Some(ProjectionSnapshot::new(&f, &parameters, self.graph.budget)?);
+        }
+        let base = f;
+        let mut first = true;
+        let title = outputs.get("[TITLE]").copied();
+        for (name, e) in outputs {
+            let path = format!("{root}.{name}");
+            if declared.get(&name).is_some_and(|field| {
+                field
+                    .attributes
+                    .iter()
+                    .any(|(role, _)| schema::write_attribute(role))
+            }) {
+                let source = if let Expression::CallExpression(call) = e.get_inner_expression()
+                    && call.arguments.is_empty()
+                    && let Expression::StaticMemberExpression(m) = &call.callee
+                    && m.property.name == "get"
+                {
+                    &m.object
+                } else {
+                    e
+                };
+                if !matches!(self.binding(&base, source), Some(Binding::Field(ref key)) if key == &name)
+                    || self
+                        .state
+                        .get(&name)
+                        .is_none_or(|slot| slot.field.is_none())
+                {
+                    return Err(self.graph.error(
+                        file,
+                        e.span(),
+                        "PLAN-50",
+                        "write policy requires a direct export of the stored field",
+                    ));
+                }
+            }
+            let verb = self.verb(&base, e)?;
+            let key = export_path(Some(&self.lock), &path, verb.is_some());
+            let id = *self.lock.exports.active.get(&key).ok_or_else(|| {
+                self.graph.error(
+                    file,
+                    e.span(),
+                    "PLAN-18",
+                    "expected a declared verb binding",
+                )
+            })?;
+            if let Some(handler) = verb {
+                let h = self.plan.handlers.get_mut(&handler).unwrap();
+                if h.exported_verb.replace(VerbId(id)).is_some() {
+                    return Err(base.fail("export each handler once"));
+                }
+                self.plan.interface.verbs.insert(
+                    VerbId(id),
+                    ExportVerb {
+                        name: export(&name),
+                        handler,
+                        argument_row_type: h.argument_row_type,
+                        result: h.result,
+                        effects: h.effects.clone(),
+                        caller_requirements: None,
+                        work: work(h.effects.reads.relations.clone()),
+                    },
+                );
+                continue;
+            }
+            self.graph.budget.charge(
+                file,
+                64 * (1 + base.block.instructions.len() + base.env.len() + base.slots.len()),
+            )?;
+            let mut f = base.clone_with_budget(self.graph.budget)?;
+            if !first {
+                self.fork_projection(&mut f);
+            }
+            first = false;
+            let mut inputs = inputs.clone();
+            let mut parameters = parameters.clone();
+            let view = ViewId(self.lock.views.active[&path]);
+            let mut projection = Projection::new(view);
+            let declared_text = declared.get(&name).is_some_and(|field| {
+                matches!(&field.ty, Ty::Text)
+                    || matches!(&field.ty,Ty::Writable(t) if **t==Ty::Text)
+            });
+            if let Some(Binding::Field(source)) = self.binding(&f, e)
+                && let Some(slot) = self.state.get(&source)
+                && let Some(field) = slot.field
+                && self.plan.relations[&slot.relation].fields[&field].storage
+                    == StorageClass::CollaborativeText
+                && (declared_text || !declared.contains_key(&name))
+            {
+                let writable = declared
+                    .get(&name)
+                    .is_some_and(|field| matches!(field.ty, Ty::Writable(_)));
+                let input = if writable {
+                    slot.writable
+                        .ok_or_else(|| f.fail("missing writable text binding"))?
+                } else {
+                    slot.input
+                };
+                self.plan.interface.text_exports.insert(view, input);
+            } else if declared_text {
+                return Err(f.fail("a Text export requires a stored text field"));
+            }
+            let caller = if let Some((arrow, param, v)) = queries.remove(&name) {
+                self.bind_value(&mut f, &param.pattern, v)?;
+                let body = Body::arrow(arrow);
+                let returned = body
+                    .returned()
+                    .ok_or_else(|| f.fail("expected a query return value"))?;
+                for st in &body.body.statements[..body.body.statements.len() - 1] {
+                    self.statement(&mut f, st)?;
+                }
+                Some(returned)
+            } else {
+                None
+            };
+            let collection_output = match e.get_inner_expression() {
+                Expression::CallExpression(c) => {
+                    matches!(self.graph.operation(file,c)?,Ty::Method(_,method) if matches!(method.as_str(),"map"|"some"|"every"))
+                }
+                Expression::StaticMemberExpression(m) if m.property.name == "length" => {
+                    matches!(m.object.get_inner_expression(),Expression::CallExpression(c) if matches!(self.graph.operation(file,c)?,Ty::Method(t,method) if matches!(&**t, Ty::Array(..)) && matches!(method.as_str(),"filter"|"toSorted"|"toReversed"|"slice")))
+                }
+                _ => false,
+            };
+            let query = QueryId(id);
+            let pipeline = if name == "[UI]" {
+                None
+            } else if let Some(returned) = caller
+                && self.caller_collection(&f, returned, &parameters)?
+            {
+                let saved = self.projection.replace(ProjectionSnapshot::new(
+                    &f,
+                    &parameters,
+                    self.graph.budget,
+                )?);
+                let result = self.pipeline_output(&mut f, returned, query, &path)?;
+                self.projection = saved;
+                result
+            } else if caller.is_some() {
+                None
+            } else {
+                self.pipeline_output(&mut f, e, query, &path)?
+            };
+            let window = pipeline.as_ref().and_then(|p| p.window.clone());
+            let untraced = pipeline.as_ref().is_some_and(|p| p.untraced);
+            let mapped = pipeline.as_ref().is_some_and(|v| v.mapped);
+            if name != "[UI]"
+                && pipeline.is_none()
+                && collection_output
+                && !self
+                    .graph
+                    .facts
+                    .issue_attributes
+                    .keys()
+                    .any(|(module, start)| {
+                        module == file && (e.span().start..e.span().end).contains(start)
+                    })
+                && base.block.instructions.is_empty()
+            {
+                if declared
+                    .get(&name)
+                    .is_some_and(|d| !d.attributes.is_empty())
+                {
+                    return Err(self.graph.error(
+                        file,
+                        e.span(),
+                        "PLAN-50",
+                        "unsupported collection output policy",
+                    ));
+                }
+                if self.collection_output(&f, e, &name, view, id)? {
+                    continue;
+                }
+            }
+            let mut fields = Map::new();
+            let mut template = None;
+            let mut collection_type = None;
+            let (value, dynamic) = if name == "[UI]" {
+                if let Some(title) = title
+                    && !self.undefined(&f, title)
+                {
+                    let value = self.expr(&mut f, title)?;
+                    projection.hole(value, SinkClass::Title);
+                }
+                let root = self.template_root(&mut f, &mut projection, Some(e))?;
+                self.ui_issues(&f, &parameters, &inputs)?;
+                let tid = TemplateId(self.lock.templates.active[&path]);
+                template = Some(tid);
+                self.install_template(Some(&f), tid, root, &mut projection)?;
+                (
+                    projection
+                        .values
+                        .iter()
+                        .flat_map(|(_, v)| v.trace.iter().cloned())
+                        .collect(),
+                    true,
+                )
+            } else {
+                let value = match &pipeline {
+                    Some(v) => v.value.clone(),
+                    None if name == "[TITLE]" && self.undefined(&f, e) => {
+                        let string = self.ty(TypeDef::String);
+                        let optional = self.optional(string);
+                        self.expected(&mut f, e, optional)?
+                    }
+                    None => self.expr(&mut f, caller.unwrap_or(e))?,
+                };
+                // A record window orders the exported columns themselves.
+                // Keep their numeric positions in the source record layout.
+                if window.is_some()
+                    && self.names.contains_key(&value.ty)
+                    && let TypeDef::Record { fields: columns } =
+                        self.plan.types[value.ty.0 as usize].clone()
+                {
+                    let trace = value.trace.clone();
+                    for (index, column) in columns {
+                        let field = FieldId(index);
+                        let ty = self.read_type(&column);
+                        let name = &self.names[&value.ty][index as usize];
+                        fields.insert(
+                            ExportFieldId(index),
+                            ExportField {
+                                name: export(name),
+                                field,
+                                ty: self.projection_field(ty, false),
+                            },
+                        );
+                        projection.values.push((field, f.column(&value, index, ty)));
+                    }
+                    (trace, false)
+                } else if let Some(row_type) =
+                    pipeline.as_ref().and_then(|pipe| pipe.collection_type)
+                {
+                    let (relation, row) = self.resolve_row(&mut f, value)?;
+                    collection_type = Some(row_type);
+                    let names = self.lock.fields[&relation.0].active.clone();
+                    for (name, number) in names {
+                        let field = FieldId(number);
+                        let ty = self.plan.relations[&relation].fields[&field].ty.clone();
+                        let read = self.read_type(&ty);
+                        let column = f.push(
+                            read,
+                            Operation::RowGet { row: row.id, field },
+                            row.trace.clone(),
+                        );
+                        fields.insert(
+                            ExportFieldId(number),
+                            ExportField {
+                                name: export(&name),
+                                field,
+                                ty,
+                            },
+                        );
+                        projection.values.push((field, column));
+                    }
+                    (row.trace, false)
+                } else {
+                    let field = FieldId(id);
+                    fields.insert(
+                        ExportFieldId(id),
+                        ExportField {
+                            name: export(&name),
+                            field,
+                            ty: self.projection_field(value.ty, false),
+                        },
+                    );
+                    let trace = value.trace.clone();
+                    projection.values.push((field, value));
+                    (trace, false)
+                }
+            };
+            let mut ceiling = vec![];
+            if let Some(field) = declared.get(&name) {
+                for role in ["Confidential", "MaxConfidentiality"] {
+                    ceiling.extend(self.policy(&path, field, role)?)
+                }
+                if field.attributes.iter().any(|(role, _)| {
+                    !schema::write_attribute(role)
+                        && !matches!(
+                            role.as_str(),
+                            "Confidential"
+                                | "Default"
+                                | "PerSpace"
+                                | "PerUser"
+                                | "PerSession"
+                                | "Presence"
+                        )
+                }) {
+                    return Err(self.graph.error(
+                        file,
+                        e.span(),
+                        "PLAN-50",
+                        "use Confidential for an output label",
+                    ));
+                }
+            }
+            let label = ceiling
+                .first()
+                .map(|&policy| LabelExpr::Declared { policy })
+                .unwrap_or(LabelExpr::Dynamic);
+            if !ceiling.is_empty() {
+                inputs.insert(ViewInput::PolicyPosition);
+            }
+            let exports = fields;
+            let mut fields = Map::new();
+            let mut entries = vec![];
+            let output = projection.values.first().map(|(_, v)| (v.id, e));
+            for (id, v) in projection.values {
+                if fields
+                    .insert(
+                        id,
+                        self.projection_field(v.ty, projection.deferred.contains_key(&id)),
+                    )
+                    .is_some()
+                {
+                    return Err(f.fail("duplicate projection field"));
+                }
+                entries.push(RecordEntry {
+                    field: id.0,
+                    value: v.id,
+                });
+            }
+            let row_type = collection_type.unwrap_or_else(|| {
+                self.ty(TypeDef::Row {
+                    fields: fields.clone(),
+                })
+            });
+            self.resolve_captures(file, view, row_type, projection.deferred)?;
+            let row = f.push(
+                row_type,
+                Operation::RecordNew { fields: entries },
+                Trace::new(),
+            );
+            let (result, returned) = if mapped {
+                (row_type, row.id)
+            } else {
+                let result = self.ty(TypeDef::Array { element: row_type });
+                let array = f.push(
+                    result,
+                    Operation::ArrayNew {
+                        elements: vec![row.id],
+                    },
+                    Trace::new(),
+                );
+                (result, array.id)
+            };
+            f.block.exit = Exit::Return {
+                value: Some(returned),
+            };
+            let mut nodes = vec![];
+            let mut sources = vec![];
+            let live = if let Some(v) = pipeline {
+                inputs.retain(|i| matches!(i, ViewInput::PolicyPosition));
+                inputs.extend(v.inputs);
+                parameters = v.parameters;
+                nodes = v.nodes;
+                sources.push(v.edge);
+                Map::new()
+            } else {
+                compact(
+                    &self.plan.functions,
+                    &mut f.block,
+                    &mut inputs,
+                    &mut parameters,
+                )?
+            };
+            // A response projection also depends on its request and the
+            // stored row selected by the request key.
+            for rule in self.plan.rules.values() {
+                if let Some(site) = self.plan.views.values().find(|v| v.query == rule.query)
+                    && site
+                        .inputs
+                        .difference(&self.plan.queries[&rule.query].inputs)
+                        .any(|v| matches!(v, ViewInput::Binding { .. }) && inputs.contains(v))
+                {
+                    inputs.extend(site.inputs.iter().cloned());
+                }
+            }
+            let indexed = !sources.is_empty();
+            let mut site = f.site();
+            site.instruction -= if mapped { 1 } else { 2 };
+            self.sinks.push(Sink {
+                write: false,
+                destination: Trace::new(),
+                site,
+                at: self.graph.error(file, e.span(), "D18", "output"),
+                name: format!("output {name}"),
+                value,
+                branch: f.branch.clone(),
+                ceiling,
+                dynamic,
+            });
+            let mut scans = Set::new();
+            let mut bound = vec![];
+            parameters.retain(|p| {
+                if p.source == ParameterSource::Caller
+                    && let Some(&source) = handles.iter().find_map(|(id, source)| {
+                        (live.get(&ValueId(id.0)) == Some(&ValueId(p.id.0))).then_some(source)
+                    })
+                {
+                    bound.push(source);
+                    false
+                } else {
+                    true
+                }
+            });
+            if parameters.iter().any(|p| {
+                let ParameterSource::Input { input } = p.source else {
+                    return false;
+                };
+                collections.contains_key(&input)
+                    && self.plan.inputs[&input].wish.is_some()
+                    && guard_slots
+                        .get(&input)
+                        .is_none_or(|slot| !live.contains_key(slot))
+            }) {
+                return Err(base.fail("handle refusal before reading a wished collection"));
+            }
+            let prefix = bound.len();
+            parameters.retain(|p| {
+                if let ParameterSource::Input { input } = p.source
+                    && self.plan.inputs[&input].wish.is_none()
+                    && let Some(&relation) = collections.get(&input)
+                {
+                    let node = NodeId(nodes.len() as u32);
+                    let rel = &self.plan.relations[&relation];
+                    let row_type = self.plan.types.iter().position(|t|matches!(t,TypeDef::Reference{kind:RefKind::RowRef{row_type}} if *row_type==rel.row_type)).map(|id|TypeId(id as u32)).unwrap();
+                    nodes.push(QueryNode {
+                        row_type,
+                        operator: Operator::Scan { relation },
+                    });
+                    sources.push(QueryEdge { node, row_type });
+                    scans.insert(relation);
+                    self.plan.labels.insert(
+                        LabelTarget::ElementExistence { query, node },
+                        LabelExpr::Existence { relation },
+                    );
+                    self.plan.labels.insert(
+                        LabelTarget::ElementOrder { query, node },
+                        LabelExpr::Existence { relation },
+                    );
+                    return false;
+                }
+                true
+            });
+            for (i, (sub_plan, ty)) in bound.into_iter().enumerate() {
+                let owner = RelationId(self.lock.relations.active[&format!("{root}/PerSpace")]);
+                let row_type = self.plan.relations[&owner].row_type;
+                inputs.insert(ViewInput::Relation { relation: owner });
+                let node = NodeId(nodes.len() as u32);
+                let scan = QueryNode {
+                    row_type,
+                    operator: Operator::Scan { relation: owner },
+                };
+                let from = QueryEdge { node, row_type };
+                let source = QueryId(sub_plan.0);
+                self.plan.queries.insert(
+                    source,
+                    QueryDef {
+                        parameters: parameters.clone(),
+                        nodes: vec![scan.clone()],
+                        output: QueryEdge {
+                            node: NodeId(0),
+                            row_type,
+                        },
+                        inputs: inputs.clone(),
+                        viewer_dependent: inputs.contains(&ViewInput::Viewer),
+                        identity: ElementIdentity::Input { from: NodeId(0) },
+                        row_set_mode: RowSetMode::Strict,
+                        evaluation: Evaluation::Recompute,
+                        guards: vec![],
+                    },
+                );
+                nodes.push(scan);
+                let node = NodeId(nodes.len() as u32);
+                nodes.push(QueryNode {
+                    row_type: ty,
+                    operator: Operator::PerRow { from, sub_plan },
+                });
+                sources.insert(i, QueryEdge { node, row_type: ty });
+            }
+            if prefix == 0 && !indexed && template.is_none() && !f.has_writes() {
+                self.select_sources(
+                    &base,
+                    output,
+                    &live,
+                    &mut f.block,
+                    (&mut nodes, &mut sources, query),
+                )?;
+            }
+            let function = self.finish(f, result, false)?;
+            for nested in &self.plan.functions[function.0 as usize]
+                .effects
+                .reads
+                .queries
+            {
+                inputs.extend(self.plan.queries[nested].inputs.iter().cloned());
+            }
+            for &relation in &self.plan.functions[function.0 as usize]
+                .effects
+                .reads
+                .relations
+            {
+                inputs.insert(ViewInput::Relation { relation });
+            }
+            for &relation in &scans {
+                inputs.insert(ViewInput::Relation { relation });
+                self.plan
+                    .interface
+                    .relation_work
+                    .insert(relation, work(scans.clone()));
+                self.notice(
+                    file,
+                    body.body.span,
+                    "VIEW-11",
+                    "Recomputing this projection scans an unbounded collection.",
+                );
+            }
+
+            let site = self
+                .lock
+                .site_id(&format!("{path}/apply"))
+                .map_err(|_| Error::error(file, "PLAN-12", "missing projection site"))?;
+            let mut guards = vec![];
+            let operator = if mapped {
+                Operator::Map {
+                    from: sources.remove(0),
+                    function,
+                    sub_key: None,
+                }
+            } else if indexed {
+                Operator::Apply { sources, function }
+            } else {
+                let arguments = parameters
+                    .iter()
+                    .map(|p| {
+                        if let ParameterSource::Input { input } = p.source {
+                            inputs.insert(ViewInput::Binding { input });
+                            if let Some(slot) = guard_slots.get(&input).and_then(|id| live.get(id))
+                            {
+                                guards.push(GuardedInput {
+                                    parameter: p.id,
+                                    path: vec![],
+                                    consumer: function,
+                                });
+                                return QueryArgument::GuardedParameter {
+                                    id: p.id,
+                                    path: vec![],
+                                    available: slot.0 == p.id.0,
+                                };
+                            }
+                        }
+                        QueryArgument::Parameter { id: p.id }
+                    })
+                    .collect();
+                Operator::ApplyWithArguments {
+                    sources,
+                    arguments,
+                    function,
+                    site,
+                }
+            };
+            let projection_node = NodeId(nodes.len() as u32);
+            nodes.push(QueryNode { row_type, operator });
+            let mut node = projection_node;
+            if let Some(spec) = window {
+                let from = QueryEdge { node, row_type };
+                node = NodeId(nodes.len() as u32);
+                nodes.push(QueryNode {
+                    row_type,
+                    operator: Operator::Window { from, spec },
+                });
+            }
+            let derived = if prefix == 0 && !indexed && scans.is_empty() {
+                self.plan.functions[function.0 as usize]
+                    .result_label
+                    .clone()
+            } else {
+                LabelExpr::Dynamic
+            };
+            for index in projection_node.0..=node.0 {
+                let node = NodeId(index);
+                for &field in fields.keys() {
+                    self.plan.labels.insert(
+                        LabelTarget::OperatorColumn { query, node, field },
+                        derived.clone(),
+                    );
+                }
+                self.plan.labels.insert(
+                    LabelTarget::ElementOrder { query, node },
+                    LabelExpr::Dynamic,
+                );
+                self.plan.labels.insert(
+                    LabelTarget::ElementExistence { query, node },
+                    LabelExpr::Dynamic,
+                );
+            }
+            let identity = nodes
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, node)| match node.operator {
+                    Operator::FirstRows { key, site, .. } => {
+                        Some(ElementIdentity::Distinct { key, site })
+                    }
+                    Operator::Union { .. } => Some(ElementIdentity::Input {
+                        from: NodeId(i as u32),
+                    }),
+                    _ => None,
+                })
+                .unwrap_or(ElementIdentity::Input { from: NodeId(0) });
+            self.plan.queries.insert(
+                query,
+                QueryDef {
+                    parameters: parameters.clone(),
+                    nodes,
+                    output: QueryEdge { node, row_type },
+                    viewer_dependent: inputs.contains(&ViewInput::Viewer),
+                    inputs: inputs.clone(),
+                    identity: if mapped && !untraced {
+                        identity
+                    } else {
+                        ElementIdentity::Untraced
+                    },
+                    row_set_mode: RowSetMode::Strict,
+                    evaluation: Evaluation::Recompute,
+                    guards,
+                },
+            );
+            if self.plan.queries[&query]
+                .nodes
+                .iter()
+                .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }))
+                && commonfabric_core_verify::row_lookup(&self.plan, query).is_none()
+            {
+                self.notice(
+                    file,
+                    e.span(),
+                    "VIEW-11",
+                    "The filter scans the collection.",
+                );
+            }
+            self.plan.views.insert(
+                view,
+                ViewDef {
+                    query,
+                    row_type,
+                    demand: Demand::Maintained,
+                    inputs: inputs.clone(),
+                    kept: None,
+                    template,
+                    label: label.clone(),
+                },
+            );
+            let def = &self.plan.queries[&query];
+            if !def.presence_fields(&self.plan).is_empty() {
+                if template.is_some() {
+                    // Room projections belong only to the live view.
+                    continue;
+                }
+                return Err(self.graph.error(
+                    file,
+                    e.span(),
+                    "LANG-132",
+                    format!("Output `{name}` reads presence. Use `present()` in the UI and remove this export."),
+                ));
+            }
+            if template.is_some() {
+                self.plan.interface.queries.insert(
+                    ExportQueryId(view.0),
+                    ExportQuery {
+                        name: export(&name),
+                        query,
+                        parameters: def.parameters.clone(),
+                        row_type,
+                        work: work(
+                            def.inputs
+                                .iter()
+                                .filter_map(|i| {
+                                    if let ViewInput::Relation { relation } = i {
+                                        Some(*relation)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect(),
+                        ),
+                    },
+                );
+            } else {
+                self.plan.interface.outputs.insert(
+                    view,
+                    ExportOutput {
+                        name: export(&name),
+                        row_type,
+                        fields: exports,
+                        label,
+                    },
+                );
+            }
+        }
+        if first {
+            if !base.block.instructions.is_empty() {
+                return Err(base.fail("return the derived value in the pattern output"));
+            }
+            self.plan.functions.pop();
+        }
+        Ok(())
+    }
+}
+
+/// Traces a projection's returned row and local mutations backwards so an
+/// unrelated column cannot introduce a binding or a label.
+pub(super) fn compact(
+    functions: &[Function],
+    block: &mut Block,
+    inputs: &mut Set<ViewInput>,
+    parameters: &mut Vec<Parameter>,
+) -> Result<Map<ValueId, ValueId>> {
+    let ids = compact_block(functions, block, None)?;
+    parameters.retain_mut(|p| {
+        if let Some(new) = ids.get(&ValueId(p.id.0)) {
+            p.id = ParameterId(new.0);
+            true
+        } else {
+            match p.source {
+                ParameterSource::Input { input } => inputs.remove(&ViewInput::Binding { input }),
+                ParameterSource::Viewer => inputs.remove(&ViewInput::Viewer),
+                ParameterSource::CurrentDate => inputs.remove(&ViewInput::CurrentDate),
+                _ => false,
+            };
+            false
+        }
+    });
+    Ok(ids)
+}
+
+fn collection_target(op: &Operation) -> Option<ValueId> {
+    use Operation::*;
+    match op {
+        ArrayPush { array, .. }
+        | ArraySet { array, .. }
+        | ArrayPop { array }
+        | ArrayShift { array }
+        | ArraySplice { array, .. }
+        | ArrayReverse { array }
+        | ArrayFill { array, .. }
+        | ArraySort { array, .. } => Some(*array),
+        MapSet { map, .. } | MapDelete { map, .. } | MapClear { map } => Some(*map),
+        SetAdd { set, .. } | SetDelete { set, .. } | SetClear { set } => Some(*set),
+        _ => None,
+    }
+}
+
+// The loop guard leaves with the current accumulator, even for empty input.
+fn loop_result(body: &Block) -> Option<&ValueId> {
+    body.instructions.iter().find_map(|i| {
+        if let Operation::If { yes, .. } = &i.operation
+            && let Exit::Branch { target } = &yes.body.exit
+            && target.kind == BranchKind::Leave
+            && let [result] = target.arguments.as_slice()
+        {
+            return yes.arguments.get(result.0 as usize);
+        }
+        None
+    })
+}
+
+/// A collection is private when all its aliases are confined to the
+/// computation being discarded. Elements of a fresh array can still be shared.
+struct ProjectionEffects<'a> {
+    functions: &'a [Function],
+    visiting: Set<FunctionId>,
+    check_writes: bool,
+}
+
+impl<'a> ProjectionEffects<'a> {
+    fn new(functions: &'a [Function]) -> Self {
+        Self {
+            functions,
+            visiting: Set::new(),
+            check_writes: true,
+        }
+    }
+
+    /// Replacing a whole frame can discard its private collections. The
+    /// allocation analysis checks their writes against each replayed source.
+    fn can_replace_frame(mut self, frame: &Frame) -> bool {
+        self.check_writes = false;
+        frame.last_unknown_write == 0 && self.block(&frame.block, Set::new()).is_continue()
+    }
+
+    fn call_has_effects(&mut self, function: FunctionId, private: Set<ValueId>) -> bool {
+        if !self.visiting.insert(function) {
+            return true;
+        }
+        let body = &self.functions[function.0 as usize].body;
+        let observable = self.block(body, private).is_break();
+        self.visiting.remove(&function);
+        observable
+    }
+
+    /// Stop at a fault or a write through a shared alias. Otherwise report
+    /// whether every path yields a private collection.
+    fn block(
+        &mut self,
+        block: &Block,
+        mut private: Set<ValueId>,
+    ) -> std::ops::ControlFlow<(), bool> {
+        if matches!(block.exit, Exit::Fault { .. }) {
+            return std::ops::ControlFlow::Break(());
+        }
+        let mut next = block.parameters.len() as u32;
+        for ins in &block.instructions {
+            let local = self.operation(&ins.operation, &|id| private.contains(id))?;
+            if ins.result.is_some() {
+                if local {
+                    private.insert(ValueId(next));
+                }
+                next += 1;
+            }
+        }
+        std::ops::ControlFlow::Continue(
+            matches!(&block.exit, Exit::Yield { value: Some(id) } if private.contains(id)),
+        )
+    }
+
+    fn operation(
+        &mut self,
+        op: &Operation,
+        private: &dyn Fn(&ValueId) -> bool,
+    ) -> std::ops::ControlFlow<(), bool> {
+        use Operation::*;
+        use std::ops::ControlFlow::{Break, Continue};
+        let forwarded = |args: &[ValueId]| {
+            args.iter()
+                .enumerate()
+                .filter(|(_, arg)| private(arg))
+                .map(|(i, _)| ValueId(i as u32))
+                .collect::<Set<_>>()
+        };
+        let mut effect = |arm: &Arm| self.block(&arm.body, forwarded(&arm.arguments));
+        let local = match op {
+            Block { arm } => effect(arm)?,
+            // Visit both arms for effects even when the first yields a captured value.
+            If { yes, no, .. } => effect(yes)? & effect(no)?,
+            Switch { arms, default, .. } => {
+                let mut all_private = true;
+                for arm in arms.values().chain(default.as_deref()) {
+                    all_private &= effect(arm)?;
+                }
+                all_private
+            }
+            Loop { initial, body } => {
+                let mut locals = forwarded(initial);
+                // A reducer can replace its accumulator with a captured value.
+                if let Exit::Branch { target } = &body.exit {
+                    locals.retain(|id| target.arguments.get(id.0 as usize) == Some(id));
+                }
+                let private_result = loop_result(body).is_some_and(|id| locals.contains(id));
+                self.block(body, locals)?;
+                private_result
+            }
+            Call {
+                function,
+                arguments,
+            } => {
+                if self.call_has_effects(*function, forwarded(arguments)) {
+                    return Break(());
+                }
+                false
+            }
+            // The sort receiver is a shallow copy. Both comparator parameters
+            // can refer to collections that predate the copy.
+            ArraySort { compare, .. } if self.call_has_effects(*compare, Set::new()) => {
+                return Break(());
+            }
+            op if self.check_writes && collection_target(op).is_some_and(|id| !private(&id)) => {
+                return Break(());
+            }
+            op => {
+                function::allocates_collection(op)
+                    || matches!(
+                        op,
+                        MapSet { .. } | SetAdd { .. } | ArrayReverse { .. } | ArraySort { .. }
+                    )
+            }
+        };
+        Continue(local)
+    }
+}
+
+// A failed optional unwrap is part of its value expression. Keep a
+// statement guard, but a dead map's value need not be computed per row.
+fn needs_iteration(block: &Block) -> bool {
+    if matches!(block.exit, Exit::Return { .. } | Exit::Fault { .. })
+        || block.exit == Exit::InvalidValue && block.result.is_none()
+    {
+        return true;
+    }
+    block.instructions.iter().any(|i| match &i.operation {
+        Operation::LocalSet { .. } | Operation::Switch { .. } | Operation::Loop { .. } => true,
+        Operation::If { yes, no, .. } => needs_iteration(&yes.body) || needs_iteration(&no.body),
+        Operation::Block { arm } => needs_iteration(&arm.body),
+        _ => false,
+    })
+}
+
+/// Compacts forwarded arguments along with the receiving block. Unchanged
+/// loop arguments on the back edge alone do not keep a parameter alive.
+fn compact_block(
+    functions: &[Function],
+    block: &mut Block,
+    keep: Option<ValueId>,
+) -> Result<Map<ValueId, ValueId>> {
+    let mut live = Set::from_iter(keep);
+    match &block.exit {
+        Exit::Return { value } | Exit::Yield { value } => live.extend(value),
+        Exit::InvalidValue => {}
+        Exit::Fault { reason } => {
+            live.insert(*reason);
+        }
+        Exit::Branch { target } => {
+            for (i, &arg) in target.arguments.iter().enumerate() {
+                if target.kind != BranchKind::Continue || i as u32 != arg.0 {
+                    live.insert(arg);
+                }
+            }
+        }
+        _ => return Err(Error::error("", "PLAN-61", "unsupported projection exit")),
+    }
+    // A dead slot can alias a live collection. A fresh allocation is
+    // private at its first use if no later operation reads it. An earlier
+    // use could have stored it in a record or another collection.
+    let mut first_use = Map::new();
+    let mut next = block.parameters.len() as u32;
+    for (index, ins) in block.instructions.iter_mut().enumerate() {
+        // An arm or loop initially forwards every slot. Prune those
+        // arguments before counting uses so unused forwarding does not
+        // make a fresh accumulator look shared.
+        let arm = |a: &mut Arm| -> Result<()> {
+            let ids = compact_block(functions, &mut a.body, None)?;
+            prune(&mut a.arguments, &ids);
+            Ok(())
+        };
+        match &mut ins.operation {
+            Operation::Block { arm: a } => arm(a)?,
+            Operation::If { yes, no, .. } => {
+                arm(yes)?;
+                arm(no)?;
+            }
+            Operation::Switch { arms, default, .. } => {
+                for a in arms.values_mut() {
+                    arm(a)?
+                }
+                if let Some(a) = default {
+                    arm(a)?
+                }
+            }
+            Operation::Loop { initial, body } => {
+                let ids = compact_block(functions, body, None)?;
+                prune(initial, &ids);
+            }
+            _ => {}
+        }
+        operands(&mut ins.operation, |arg| {
+            if let Some(first) = first_use.get_mut(arg) {
+                *first = index.min(*first);
+            }
+        })?;
+        if ins.result.is_some() {
+            if function::allocates_collection(&ins.operation) {
+                first_use.insert(ValueId(next), usize::MAX);
+            }
+            next += 1;
+        }
+    }
+    let mut effects = ProjectionEffects::new(functions);
+    let mut retained = vec![];
+    for (index, ins) in block.instructions.iter_mut().enumerate().rev() {
+        if ins.result.is_some() {
+            next -= 1
+        }
+        // Projection sorts always reorder a copy, including the array of
+        // wrapped row handles built by a mapping loop.
+        let private = |id: &ValueId| {
+            !live.contains(id)
+                && (first_use.get(id) == Some(&index)
+                    || matches!(&ins.operation, Operation::ArraySort { array, .. } if array == id))
+        };
+        let used = match &ins.operation {
+            Operation::Loop { body, .. } if ins.result.is_none() => needs_iteration(body),
+            Operation::Call { .. } if ins.result.is_none() => false,
+            _ => ins.result.is_none() || live.contains(&ValueId(next)),
+        } || effects.operation(&ins.operation, &private).is_break();
+        retained.push(used);
+        if !used {
+            continue;
+        }
+        if ins.result.is_some() {
+            live.insert(ValueId(next));
+        }
+        operands(&mut ins.operation, |v| {
+            live.insert(*v);
+        })?;
+    }
+    let ids = live
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (v, ValueId(i as u32)))
+        .collect::<Map<_, _>>();
+    prune(&mut block.parameters, &ids);
+    block.instructions.retain(|_| retained.pop().unwrap());
+    let rename = |v: &mut ValueId| *v = ids[v];
+    for ins in &mut block.instructions {
+        operands(&mut ins.operation, rename)?
+    }
+    match &mut block.exit {
+        Exit::Return { value } | Exit::Yield { value } => value.iter_mut().for_each(rename),
+        Exit::InvalidValue => {}
+        Exit::Fault { reason } => rename(reason),
+        Exit::Branch { target } => {
+            if target.kind == BranchKind::Continue {
+                prune(&mut target.arguments, &ids)
+            }
+            target.arguments.iter_mut().for_each(rename)
+        }
+        _ => unreachable!(),
+    }
+    Ok(ids)
+}
+
+pub(super) fn compact_helper(
+    functions: &[Function],
+    block: &mut Block,
+    arguments: &mut Vec<ValueId>,
+) -> Result<()> {
+    let ids = compact_block(functions, block, None)?;
+    prune(arguments, &ids);
+    Ok(())
+}
+
+fn prune<T>(slots: &mut Vec<T>, ids: &Map<ValueId, ValueId>) {
+    let mut index = 0;
+    slots.retain(|_| {
+        index += 1;
+        ids.contains_key(&ValueId(index - 1))
+    })
+}
+
+fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<()> {
+    use Operation::*;
+    match op {
+        RowSeek { values, .. } => values.iter_mut().for_each(visit),
+        Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+        Block { arm } => arm.arguments.iter_mut().for_each(visit),
+        If { condition, yes, no } => {
+            visit(condition);
+            yes.arguments
+                .iter_mut()
+                .chain(&mut no.arguments)
+                .for_each(visit)
+        }
+        Switch {
+            value,
+            arms,
+            default,
+        } => {
+            visit(value);
+            for a in arms.values_mut().chain(default.as_deref_mut()) {
+                a.arguments.iter_mut().for_each(&mut visit)
+            }
+        }
+        Loop { initial, .. } => initial.iter_mut().for_each(visit),
+        RequireIntegrity {
+            value: left,
+            meets: right,
+        }
+        | NumberArithmetic { left, right, .. }
+        | NumberCompare { left, right, .. }
+        | IntCompare { left, right, .. }
+        | IntArithmetic { left, right, .. }
+        | EnumEq { left, right }
+        | BoolEq { left, right }
+        | BlobEq { left, right }
+        | RefEq { left, right }
+        | ArrayPush {
+            array: left,
+            value: right,
+        }
+        | ArrayGet {
+            array: left,
+            index: right,
+            ..
+        }
+        | MapGet {
+            map: left,
+            key: right,
+        }
+        | MapHas {
+            map: left,
+            key: right,
+        }
+        | MapDelete {
+            map: left,
+            key: right,
+        }
+        | SetDelete {
+            set: left,
+            value: right,
+        }
+        | SetHas {
+            set: left,
+            value: right,
+        }
+        | SetAdd {
+            set: left,
+            value: right,
+        }
+        | SearchRanks {
+            keys: left,
+            target: right,
+            ..
+        } => {
+            visit(left);
+            visit(right)
+        }
+        LabelMeets { value, .. }
+        | FieldGet { reference: value }
+        | ToVector { numbers: value }
+        | ContextNumber { value }
+        | ReasonIs { value, .. }
+        | OptionalIsSome { value }
+        | OptionalSome { value }
+        | OptionalGet { value }
+        | Not { value }
+        | BlobType { value }
+        | BlobSize { value }
+        | NumberNegate { value }
+        | ArrayLen { array: value }
+        | Convert { value, .. }
+        | RowProbe { row: value, .. }
+        | RowResolve { row: value, .. }
+        | RowGet { row: value, .. }
+        | RecordGet { record: value, .. }
+        | SetValues { set: value }
+        | MapEntries { map: value }
+        | SetSize { set: value }
+        | SetClear { set: value }
+        | MapClear { map: value }
+        | ArrayPop { array: value }
+        | ArrayShift { array: value }
+        | Embedding { text: value, .. }
+        | LocalSet { value, .. }
+        | UnionGet { union: value, .. }
+        | UnionNew { value, .. }
+        | ArrayReverse { array: value } => visit(value),
+        Issue {
+            event, key, owner, ..
+        } => {
+            visit(event);
+            visit(key);
+            if let Some(owner) = owner {
+                visit(owner);
+            }
+        }
+        MyRole { viewer, reference } => {
+            visit(viewer);
+            if let Some(reference) = reference {
+                visit(reference);
+            }
+        }
+        PrincipalOf {
+            values: elements, ..
+        }
+        | ArrayNew { elements }
+        | ArrayConcat { arrays: elements }
+        | Library {
+            arguments: elements,
+            ..
+        }
+        | Query {
+            arguments: elements,
+            ..
+        }
+        | Call {
+            arguments: elements,
+            ..
+        }
+        | SetNew { values: elements } => elements.iter_mut().for_each(visit),
+        RecordNew { fields } => fields.iter_mut().for_each(|field| visit(&mut field.value)),
+        ArraySort {
+            array, captures, ..
+        } => {
+            visit(array);
+            captures.iter_mut().for_each(visit)
+        }
+        ArraySet {
+            array,
+            index,
+            value,
+        } => {
+            visit(array);
+            visit(index);
+            visit(value)
+        }
+        ArraySplice {
+            array,
+            start,
+            delete,
+            insert,
+        } => {
+            visit(array);
+            visit(start);
+            visit(delete);
+            insert.iter_mut().for_each(visit)
+        }
+        ArrayFill {
+            array,
+            value,
+            start,
+            end,
+        } => {
+            visit(array);
+            visit(value);
+            visit(start);
+            end.iter_mut().for_each(visit)
+        }
+        ArraySlice { array, start, end } => {
+            visit(array);
+            visit(start);
+            end.iter_mut().for_each(visit)
+        }
+        MapNew { entries } => {
+            for e in entries {
+                visit(&mut e.key);
+                visit(&mut e.value)
+            }
+        }
+        MapSet { map, key, value } => {
+            visit(map);
+            visit(key);
+            visit(value)
+        }
+        _ => {
+            return Err(Error::error(
+                "",
+                "PLAN-61",
+                "unsupported projection operation",
+            ));
+        }
+    }
+    Ok(())
+}

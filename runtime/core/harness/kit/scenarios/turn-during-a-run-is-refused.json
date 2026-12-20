@@ -1,0 +1,92 @@
+{
+  "title": "A turn started while a run of the session is in flight is refused, and the run in flight is not disturbed",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-INT-2"
+    ],
+    "requirements": [
+      "RUN-3"
+    ],
+    "tests": [
+      "T-RUN-2"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "First turn."
+          }
+        },
+        "hold": true
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Wait."
+          }
+        ]
+      }
+    },
+    {
+      "await_request": {
+        "count": 1
+      }
+    },
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "A second turn."
+          }
+        ],
+        "refused": true
+      }
+    },
+    {
+      "release": {
+        "step": 1
+      }
+    },
+    {
+      "await_run_end": {}
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 1
+      }
+    },
+    {
+      "every_request": {
+        "lacks_text": [
+          "A second turn."
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "First turn."
+        }
+      }
+    }
+  ]
+}

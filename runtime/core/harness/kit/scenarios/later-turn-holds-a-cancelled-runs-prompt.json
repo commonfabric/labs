@@ -1,0 +1,122 @@
+{
+  "title": "The context a later turn starts with holds the prompt of an earlier run that was cancelled",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-49"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Too late."
+          }
+        },
+        "hold": true
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Second turn."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Wait for the bread."
+          }
+        ]
+      }
+    },
+    {
+      "await_request": {
+        "count": 1
+      }
+    },
+    {
+      "cancel": {}
+    },
+    {
+      "await_close": {
+        "step": 1
+      }
+    },
+    {
+      "await_run_end": {}
+    },
+    {
+      "release": {
+        "step": 1
+      }
+    },
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Go on."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Wait for the bread."
+              ]
+            }
+          },
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Go on."
+              ]
+            }
+          }
+        ],
+        "lacks_text": [
+          "Too late."
+        ]
+      }
+    },
+    {
+      "run": {
+        "number": 2,
+        "state": "completed",
+        "message": {
+          "equals": "Second turn."
+        }
+      }
+    }
+  ]
+}

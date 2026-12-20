@@ -31,7 +31,7 @@ import {
 } from "@commonfabric/test-support/records";
 import { pinShuffleSeed } from "@commonfabric/test-support/shuffle";
 import { maxOf } from "@commonfabric/collections/math";
-import { cachedBinaries, type LabsCapability } from "./ci-capabilities.ts";
+import type { LabsCapability } from "./ci-capabilities.ts";
 import {
   openCapabilities,
   type OpenedCapabilities,
@@ -92,7 +92,6 @@ import type { Suite } from "@commonfabric/ci/suite";
 import { wholeUnits } from "@commonfabric/ci/topology";
 import { LABS } from "./ci-repository.ts";
 import { LABS_LOCAL } from "./local-recording.ts";
-import { BUILDING_SUITE } from "./test-topology/binaries.ts";
 import { changeReach, MODULE_EXTENSIONS } from "./typecheck.ts";
 
 /**
@@ -332,8 +331,7 @@ export async function machineLacks(
 /**
  * What opening each capability a run on a workstation opens is projected to
  * take, by the manifest's cost model: what a lane is charged for opening
- * it, and, for one that builds a binary, what the test building that binary
- * takes, since such a run builds it afresh where a lane mostly restores it.
+ * it.
  */
 export function setupCosts(
   manifest: Manifest,
@@ -347,17 +345,6 @@ export function setupCosts(
         ? 0
         : manifest.calibration.setupCost[id] ?? 0,
     );
-  }
-  for (const entry of manifest.entries) {
-    for (const [id, capability] of registry) {
-      if (capability.builds === undefined) continue;
-      if (
-        entry.suite === BUILDING_SUITE[capability.builds] &&
-        entry.unit === cachedBinaries()[capability.builds].build
-      ) {
-        costs.set(id, (costs.get(id) ?? 0) + entry.cost);
-      }
-    }
   }
   return costs;
 }

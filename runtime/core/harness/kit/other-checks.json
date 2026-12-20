@@ -1,0 +1,638 @@
+[
+  {
+    "id": "AGENT-1",
+    "check": "A reading of each crate's manifest against the table of layers",
+    "package": "H.5"
+  },
+  {
+    "id": "AGENT-2",
+    "check": "T-AGENT-1, a search of the loop crate's manifest and source",
+    "package": "H.3"
+  },
+  {
+    "id": "AGENT-3",
+    "check": "T-AGENT-2, a generated comparison with the kernel and a search of the harness's crates",
+    "package": "H.3"
+  },
+  {
+    "id": "AGENT-4",
+    "check": "T-TOOL-6, a check of the dependency graph of the harness's crates",
+    "package": "H.7"
+  },
+  {
+    "id": "AGENT-5",
+    "check": "A run of the first tier on a machine whose path holds no JavaScript runtime",
+    "package": "H.5"
+  },
+  {
+    "id": "TOOL-26",
+    "check": "The build of the sandbox provider on Linux and on macOS in continuous integration",
+    "package": "H.6"
+  },
+  {
+    "id": "TOOL-46",
+    "check": "T-AGENT-1, a search of the loop crate's manifest and source",
+    "package": "H.3"
+  },
+  {
+    "id": "RUN-6",
+    "check": "Message framing, request identifiers and unsupported methods in `tests/protocol.rs` and `tests/console.rs` of `harness-binary`, and T-RUN-10 in `runtime/harness-console`",
+    "package": "H.14"
+  },
+  {
+    "id": "RUN-12",
+    "check": "Entry secrets and session visibility in `tests/protocol.rs` and `tests/console.rs` of `harness-binary`, and T-RUN-10 in `runtime/harness-console`",
+    "package": "H.14"
+  },
+  {
+    "id": "RUN-17",
+    "check": "T-RUN-8, validation of every message and file against the committed schemas",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-21",
+    "check": "A reading of the files of the harness's home and of their modes",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-22",
+    "check": "T-RUN-10, a load of the console's pages and a search of their source",
+    "package": "H.14"
+  },
+  {
+    "id": "AH-DIAG-3",
+    "check": "A reading of the conformance statement",
+    "package": "H.15"
+  },
+  {
+    "id": "AH-CFC-1",
+    "check": "T-AGENT-2, a generated comparison with the kernel and a search of the harness's crates",
+    "package": "H.3"
+  },
+  {
+    "id": "AGENT-24",
+    "check": "T-AGENT-14, two sessions of one process with different attribution, in `tests/protocol.rs` of `harness-binary`, and what a gateway's entry says of attribution, in the tests of `harness-model`",
+    "package": "H.5"
+  },
+  {
+    "id": "AGENT-25",
+    "check": "A follow's notices during a response, and the one stored message after them, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-ART-4",
+    "check": "T-RUN-5, as for RUN-5",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-ART-5",
+    "check": "T-RUN-5, a log with an event missing, in `tests/store.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-CAP-1",
+    "check": "T-RUN-15, `describe` with no model request, in `tests/commands.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-CAP-3",
+    "check": "T-RUN-15, a method the description does not list, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-DIAG-4",
+    "check": "T-AGENT-14, as for AGENT-24",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-INT-1",
+    "check": "T-RUN-3 and T-RUN-4, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-INT-3",
+    "check": "T-RUN-3, a reconnection after 500 events, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-INT-4",
+    "check": "T-RUN-5, as for RUN-5",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-4",
+    "check": "T-RUN-4, one key presented twice, also after a restart, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-5",
+    "check": "T-RUN-5, a changed store and a changed configuration, in `tests/store.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-11",
+    "check": "T-RUN-7, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-16",
+    "check": "A second process at one store, in `tests/store.rs` of `harness-binary`, and the tests of `harness-store`",
+    "package": "H.5"
+  },
+  {
+    "id": "TOOL-1",
+    "check": "An idle session whose providers are opened again, in `tests/protocol.rs` of `harness-binary`, and providers that describe other tools or do not open, in the tests of `harness-loop`",
+    "package": "H.5"
+  },
+  {
+    "id": "AGENT-47",
+    "part": "A resume that refuses a configuration that differs from the snapshot, and a log that is incomplete or does not parse.",
+    "check": "T-RUN-5, a changed store and a changed configuration, in `tests/store.rs` of `harness-binary` and `tests/durability.rs` of `harness-loop`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-REF-2",
+    "part": "A token of another session.",
+    "check": "T-AGENT-8, in `tests/handles.rs` of `harness-loop`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-7",
+    "part": "`connect`, `describe`, `session.get`, `session.list`, and `events.stop`.",
+    "check": "`tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-8",
+    "part": "A caller that reconnects, two follows on one connection, and notices.",
+    "check": "T-RUN-3, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-14",
+    "part": "A profile that fails its schema.",
+    "check": "T-RUN-14, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-25",
+    "part": "`run` with a session's identifier, a configuration that resumes nothing, a log that cannot be read, a session that is refused a restore, and a provider that cannot be reached.",
+    "check": "`tests/commands.rs`, `tests/protocol.rs`, and `tests/store.rs` of `harness-binary`, and `tests/turn.rs` of `harness-loop`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-26",
+    "part": "The entries of the socket, with their commands, credential owners, and default labels, and the command line.",
+    "check": "`tests/protocol.rs` and `tests/commands.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "TOOL-6",
+    "part": "The attachment bytes of an external tool outcome.",
+    "check": "T-TOOL-9, the model request and exported file in `tests/release.rs` of `harness-reference-endpoint`, and validation and recovery in `tests/provider.rs` of `harness-external-tools`",
+    "package": "H.12"
+  },
+  {
+    "id": "AGENT-14",
+    "check": "T-RUN-13 and T-AGENT-17 inject a containment failure at the process boundary in harness-binary/tests/sandbox.rs.",
+    "package": "H.6",
+    "part": "Containment failure while launching a command."
+  },
+  {
+    "id": "AGENT-18",
+    "check": "T-RUN-2 and T-AGENT-15 close a session while its command and child are running in harness-binary/tests/sandbox.rs.",
+    "package": "H.6",
+    "part": "That canceling a command ends every process of its container."
+  },
+  {
+    "id": "AGENT-52",
+    "check": "T-TOOL-15 checks the work root under a mount with a real command and a file call in harness-binary/tests/sandbox.rs.",
+    "package": "H.6"
+  },
+  {
+    "id": "AH-CAP-2",
+    "check": "T-RUN-15 checks the capabilities of the binary, the parent and a child in harness-binary/tests/sandbox.rs and tests/commands.rs.",
+    "package": "H.6"
+  },
+  {
+    "id": "AH-CFC-2",
+    "check": "T-TOOL-7 redirects descriptor 4 on a real command and tests forged stdout in harness-binary/tests/sandbox.rs. Malformed records are checked in harness-sandbox/src/cfc.rs.",
+    "package": "H.6",
+    "part": "The result descriptor is absent while stdout holds a forged record."
+  },
+  {
+    "id": "AH-CONT-5",
+    "check": "T-TOOL-15 checks the work root under a mount with a real command and a file call in harness-binary/tests/sandbox.rs.",
+    "package": "H.6"
+  },
+  {
+    "id": "AH-DEL-2",
+    "check": "T-RUN-15 checks the capabilities of the binary, the parent and a child in harness-binary/tests/sandbox.rs and tests/commands.rs.",
+    "package": "H.6",
+    "part": "The sandbox tools and host powers of a child profile."
+  },
+  {
+    "id": "AH-INT-5",
+    "check": "T-RUN-2 and T-AGENT-15 close a session while its command and child are running in harness-binary/tests/sandbox.rs.",
+    "package": "H.6",
+    "part": "A session close stops the container before returning."
+  },
+  {
+    "id": "AH-LIFE-3",
+    "check": "T-RUN-2 and T-AGENT-15 close a session while its command and child are running in harness-binary/tests/sandbox.rs.",
+    "package": "H.6",
+    "part": "Canceling a command that started a child process."
+  },
+  {
+    "id": "RUN-2",
+    "check": "T-RUN-15 checks the capabilities of the binary, the parent and a child in harness-binary/tests/sandbox.rs and tests/commands.rs.",
+    "package": "H.6"
+  },
+  {
+    "id": "TOOL-23",
+    "check": "T-TOOL-7 redirects descriptor 4 on a real command and tests forged stdout in harness-binary/tests/sandbox.rs. Malformed records are checked in harness-sandbox/src/cfc.rs.",
+    "package": "H.6",
+    "part": "Missing or malformed evidence."
+  },
+  {
+    "id": "TOOL-25",
+    "check": "T-RUN-2 and T-AGENT-15 close a session while its command and child are running in harness-binary/tests/sandbox.rs.",
+    "package": "H.6",
+    "part": "Canceling an active container and its child."
+  },
+  {
+    "id": "AH-CONT-4",
+    "part": "Constrained forwarding to one loopback port on Linux and refusal of constrained forwarding on macOS.",
+    "check": "T-TOOL-15 in harness-binary/tests/sandbox.rs.",
+    "package": "H.6"
+  },
+  {
+    "id": "AGENT-29",
+    "part": "The server mediates Fabric calls.",
+    "check": "T-AGENT-6 and T-TOOL-16 check the event without evidence and the server's write floor (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "package": "H.7"
+  },
+  {
+    "id": "AGENT-41",
+    "part": "The child states its own read ceiling to the engine.",
+    "check": "T-AGENT-10 checks the read bounds in both signed opens and the child's and parent's orders (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "package": "H.7"
+  },
+  {
+    "id": "RUN-9",
+    "part": "The event of a tool described again.",
+    "check": "T-RUN-9 checks the replacement schema and subsequent call after a plan change (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-13",
+    "check": "T-TOOL-13 checks the signed handshake, read bound, required feature, expiry and reconnect refusal (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-14",
+    "check": "T-TOOL-4 checks the target's offered verbs and query against the signed peer (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-15",
+    "check": "T-TOOL-15 describes, reads and successfully calls a second bakery by handle (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-16",
+    "check": "T-AGENT-4 checks the quoted author description in a model request (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-17",
+    "check": "T-TOOL-4 checks labeled rows and handles from a subscription (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-18",
+    "check": "T-TOOL-5 and T-TOOL-16 exercise the receipt, retry and recovery cases (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-19",
+    "check": "T-TOOL-14 follows the Home proposal to a decline or the person's event (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-20",
+    "check": "T-TOOL-6 checks save diagnostics and T-TOOL-20 creates, lists, uses and removes a second instance (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "package": "H.7"
+  },
+  {
+    "id": "AGENT-44",
+    "part": "Research as a child profile with its own tools, records and limits.",
+    "check": "T-TOOL-17 delegates documentation search to a configured research profile and checks its limits and separate records (harness-binary, tests/knowledge.rs).",
+    "package": "H.10"
+  },
+  {
+    "id": "TOOL-33",
+    "check": "T-TOOL-17 checks quoted documentation, index search, source and feedback through handles, and counts the gateway requests (harness-binary, tests/knowledge.rs).",
+    "package": "H.10"
+  },
+  {
+    "id": "TOOL-34",
+    "check": "T-TOOL-17 verifies signed requests and signature refusal against the kit index (harness-binary, tests/knowledge.rs). T-TOOL-6 checks Fabric save diagnostics in tests/fabric/peer.rs and the dependency graph in tests/source.rs of harness-binary.",
+    "package": "H.10"
+  },
+  {
+    "id": "AGENT-30",
+    "check": "T-AGENT-7 and T-TOOL-12 check that reading a skill grants no direct command, that checking script approval is a read and that execution requires evidence. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "A skill whose text asks for a change."
+  },
+  {
+    "id": "AH-CFC-12",
+    "check": "T-AGENT-10 and T-TOOL-12 start a child, check its catalog against its own profile and compare the parent's tools. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "The skills of a child's profile."
+  },
+  {
+    "id": "AH-CONT-3",
+    "check": "T-TOOL-12 checks the separate host tool, its operator approval and the acquired script's read-only sandbox mount. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "AH-TOOL-2",
+    "check": "T-TOOL-2 and T-TOOL-12 compare the offered tools before and after reading a skill that requests another tool. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "A skill that asks for a tool its profile does not allow (T-TOOL-12)."
+  },
+  {
+    "id": "AH-TOOL-7",
+    "check": "T-RUN-15 and T-TOOL-12 check the host tools of both parent and child separately from the sandbox tools. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "RUN-13",
+    "check": "T-RUN-15 describes a named child's skills and T-AGENT-10 checks the catalog the child actually receives. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "A profile's skills. `tests/protocol.rs` of `harness-binary` opens profiles by name and refuses one a connection may not send."
+  },
+  {
+    "id": "TOOL-4",
+    "check": "T-TOOL-2 and T-TOOL-12 check fixed tools and the two effect classes of run_skill_script. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "A skill that asks for a tool its profile does not allow (T-TOOL-12), and a tool that states its class for each call."
+  },
+  {
+    "id": "TOOL-8",
+    "check": "T-TOOL-3 checks the assigned label in harness-loop/tests/turn.rs. T-TOOL-8 checks the observed origin in harness-web/src/tests.rs and the required trust kind in harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "A provider that is labeled by origin (T-TOOL-3, with the web provider)."
+  },
+  {
+    "id": "TOOL-11",
+    "check": "T-TOOL-12 and T-RUN-15 check the separate host process, its cleared environment and the host tools listed by profile. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "TOOL-27",
+    "check": "T-TOOL-8 and the fetch bounds of T-HTEST-5 use a scripted resolver, connector and HTTP server in harness-web/src/tests.rs. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "Address classification, connection pinning, redirect validation and response bounds."
+  },
+  {
+    "id": "TOOL-28",
+    "check": "T-TOOL-8 checks the observed URLs, digest, confidentiality and kernel receipt in harness-web/src/tests.rs and rejects other trust kinds. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "TOOL-30",
+    "check": "T-TOOL-12 checks quoted skill reads, tool stability, path containment, changed files and withholding. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "TOOL-31",
+    "check": "T-TOOL-12 checks the shell command and read-only bind in the launcher bundle, runs the script with runsc when installed and checks the separate host grant. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "TOOL-32",
+    "check": "T-TOOL-12 installs a commit from a fixture registry under its content digest in the home and refuses changed content. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "AH-DIAG-1",
+    "part": "The mediator and sandbox boundaries.",
+    "check": "T-RUN-13 checks that the public failure omits the mediator's detail (harness-binary, tests/fabric/peer.rs and tests/fabric.rs). T-RUN-13 in tests/sandbox.rs also checks that a driver failure names the sandbox and keeps the diagnostic out of the protocol.",
+    "package": "H.7"
+  },
+  {
+    "id": "RUN-23",
+    "part": "The mediator and sandbox boundaries.",
+    "check": "T-RUN-13 checks the mediator boundary and authority class at reconnect (harness-binary, tests/fabric/peer.rs and tests/fabric.rs). T-RUN-13 in tests/sandbox.rs also checks that a driver failure names the sandbox and keeps the diagnostic out of the protocol.",
+    "package": "H.7"
+  },
+  {
+    "id": "AGENT-26",
+    "check": "T-AGENT-5 and T-AGENT-6 compare sandbox results and failures across two worlds and pass values to and from a space in harness-binary tests/fabric/peer.rs (G-053 and G-055). That peer also checks composed addresses (G-054) and quoted descriptions (G-056). The kit checks the destination of a withheld handle (G-057) and that address-shaped text mints no handle (G-058). The model service ceiling refusal is in harness-loop tests/turn.rs.",
+    "package": "H.8",
+    "part": "One ceiling across both built-in providers."
+  },
+  {
+    "id": "AGENT-34",
+    "check": "T-RUN-6 compares followers and checks that the control protocol withholds raw evidence, labels, handle entries and resource locators in harness-binary tests/protocol.rs.",
+    "package": "H.8",
+    "part": "Disclosure to a caller of the control protocol."
+  },
+  {
+    "id": "AGENT-37",
+    "check": "T-RUN-6 compares followers and checks that the control protocol withholds raw evidence, labels, handle entries and resource locators in harness-binary tests/protocol.rs.",
+    "package": "H.8",
+    "part": "Disclosure to a caller of the control protocol."
+  },
+  {
+    "id": "AGENT-43",
+    "check": "T-AGENT-11 includes agent_43_a_failure_of_the_store_in_a_child_stops_its_parent_as_one_in_the_parent_does in harness-loop tests/durability.rs.",
+    "package": "H.8",
+    "part": "A failure of the store in a child."
+  },
+  {
+    "id": "AH-ART-1",
+    "check": "T-RUN-9 compares the records to the log and rejects missing projections in harness-binary tests/audit.rs.",
+    "package": "H.8",
+    "part": "Completeness."
+  },
+  {
+    "id": "AH-ART-2",
+    "check": "T-RUN-9 interrupts the process during an output write and compares each published file in harness-binary tests/audit.rs.",
+    "package": "H.8"
+  },
+  {
+    "id": "AH-ART-3",
+    "check": "T-RUN-9 checks output paths and symbolic links in harness-binary src/export.rs and tests/audit.rs.",
+    "package": "H.8"
+  },
+  {
+    "id": "AH-CFC-16",
+    "check": "T-RUN-9 rejects a missing basis in harness-binary tests/audit.rs.",
+    "package": "H.8",
+    "part": "Decision evidence."
+  },
+  {
+    "id": "AH-CFC-17",
+    "check": "T-RUN-6 compares followers and checks that the control protocol withholds raw evidence, labels, handle entries and resource locators in harness-binary tests/protocol.rs.",
+    "package": "H.8"
+  },
+  {
+    "id": "AH-CFC-19",
+    "check": "T-RUN-6 compares followers and checks that the control protocol withholds raw evidence, labels, handle entries and resource locators in harness-binary tests/protocol.rs.",
+    "package": "H.8"
+  },
+  {
+    "id": "RUN-1",
+    "check": "T-RUN-1 covers the other commands in harness-binary tests/commands.rs and standalone audit in tests/audit.rs.",
+    "package": "H.8",
+    "part": "The command line."
+  },
+  {
+    "id": "RUN-10",
+    "check": "T-RUN-6 compares followers and checks that the control protocol withholds raw evidence, labels, handle entries and resource locators in harness-binary tests/protocol.rs.",
+    "package": "H.8",
+    "part": "Disclosure to a caller of the control protocol."
+  },
+  {
+    "id": "RUN-18",
+    "check": "T-RUN-9 verifies child directories, projections, output digests and atomic publication in harness-binary tests/scenarios.rs and tests/audit.rs.",
+    "package": "H.8",
+    "part": "Atomic publication and child records."
+  },
+  {
+    "id": "RUN-19",
+    "check": "T-RUN-9 seeds defects in harness-binary tests/audit.rs. HTEST-13 runs the audit for every binary export in harness-kit src/binary.rs.",
+    "package": "H.8",
+    "part": "Injected defects and all exports."
+  },
+  {
+    "id": "RUN-20",
+    "check": "T-RUN-9 in harness-binary tests/audit.rs verifies the age, failed and successful archive, store removal event and file removal.",
+    "package": "H.8"
+  },
+  {
+    "id": "RUN-3",
+    "part": "A job started by a pattern goes on independently of a control connection.",
+    "check": "T-RUN-1 compares the event log and export of a pattern job with those of run. See tests/worker.rs of harness-binary.",
+    "package": "H.13"
+  },
+  {
+    "id": "RUN-15",
+    "check": "T-RUN-12 races two delegated workers, checks requester and prompt authority, renews a bounded lease and records one result. It also checks refusal at the lease cap and write floor. See tests/worker.rs of harness-binary.",
+    "package": "H.13"
+  },
+  {
+    "id": "RUN-27",
+    "check": "T-RUN-12 restarts under a live claim and after takeover, withholds a renewal through expiry and checks supersession, claimant history and the new prompt. See tests/worker.rs of harness-binary.",
+    "package": "H.13"
+  },
+  {
+    "id": "RUN-28",
+    "check": "RUN-28 checks that a request for progress receives the latest report per interval and a refusal leaves the run in flight. See tests/worker.rs of harness-binary.",
+    "package": "H.13"
+  },
+  {
+    "id": "AGENT-17",
+    "part": "Renewal and refusal of the renewed token.",
+    "check": "T-AGENT-16 in harness-binary tests/gateway.rs checks the attempts after a dropped renewal, a refused grant and a second refusal. T-AGENT-12 sweeps the stream faults in the kit.",
+    "package": "H.4"
+  },
+  {
+    "id": "AGENT-19",
+    "part": "Service compaction and the choice between compaction and a summary.",
+    "check": "T-AGENT-18 in harness-binary tests/gateway.rs compares the same context at two thresholds and checks the request after replacement for each format.",
+    "package": "H.4"
+  },
+  {
+    "id": "AGENT-20",
+    "check": "T-HTEST-6 in harness-model tests/t_htest_6.rs replays the recorded requests, parts, messages, tool calls, failures and usage. The format and output limit checks are in tests/formats.rs and tests/failures.rs.",
+    "package": "H.4"
+  },
+  {
+    "id": "AGENT-22",
+    "part": "Origin binding, redirects, plaintext and the account a renewal names.",
+    "check": "T-AGENT-3 in harness-binary tests/gateway.rs checks two loopback origins, a 307, plaintext refusal and the stored sign-in after renewal.",
+    "package": "H.4"
+  },
+  {
+    "id": "AGENT-23",
+    "part": "The meaning of each counter in recorded traffic.",
+    "check": "T-HTEST-6 and T-AGENT-20 in harness-model tests/t_htest_6.rs compare each reported counter with the traffic, including omitted counters and usage on a failed attempt.",
+    "package": "H.4"
+  },
+  {
+    "id": "AH-INV-5",
+    "part": "The credential stays at its origin and with its account.",
+    "check": "T-AGENT-3 in harness-binary tests/gateway.rs checks the requests at both origins and the credential file after a renewal names another account.",
+    "package": "H.4"
+  },
+  {
+    "id": "AH-LIFE-7",
+    "part": "The configured share of the model context and the service request it triggers.",
+    "check": "T-AGENT-18 in harness-binary tests/gateway.rs checks the profile description and snapshot against the threshold that selects service compaction.",
+    "package": "H.4"
+  },
+  {
+    "id": "AH-USAGE-3",
+    "check": "T-HTEST-6 in harness-model tests/t_htest_6.rs compares all three adapter formats with their recorded counters and pairs synthetic Anthropic Messages and Gemini GenerateContent streams with compatible gateway traffic.",
+    "package": "H.4"
+  },
+  {
+    "id": "AH-CFC-4",
+    "part": "Browser observations and skill text.",
+    "check": "T-AGENT-7 checks the external ingest receipt and the gate with and without direct command evidence in harness-binary/tests/browsing.rs. tests/providers.rs checks skill text.",
+    "package": "H.11"
+  },
+  {
+    "id": "AH-CFC-13",
+    "part": "A child role's observations of its own page.",
+    "check": "T-AGENT-10 checks separate connections and records, a withheld page, a typed return and the parent's subsequent destination refusal in harness-binary/tests/browsing.rs.",
+    "package": "H.11"
+  },
+  {
+    "id": "TOOL-29",
+    "check": "T-TOOL-11 checks the gateway request with native search enabled and disabled and its absence from function tools in harness-binary/tests/browsing.rs.",
+    "package": "H.11"
+  },
+  {
+    "id": "TOOL-35",
+    "check": "T-TOOL-11 inspects the kit host's site-bound operations in harness-binary/tests/browsing.rs. harness-browsing/tests/browsing.rs checks typed results, bounds and connection cleanup.",
+    "package": "H.11"
+  },
+  {
+    "id": "TOOL-36",
+    "check": "T-AGENT-10 and T-TOOL-11 exercise a delegated browsing task and reader with separate tools, records and typed results in harness-binary/tests/browsing.rs.",
+    "package": "H.11"
+  },
+  {
+    "id": "TOOL-37",
+    "check": "T-TOOL-11 compares host requests for an allowed and refused held value. T-AGENT-10 checks the reader's ceiling in harness-binary/tests/browsing.rs.",
+    "package": "H.11"
+  },
+  {
+    "id": "TOOL-38",
+    "check": "T-TOOL-11 varies the site's configured release label for the same held value and checks the exact bytes disclosed in harness-binary/tests/browsing.rs.",
+    "package": "H.11"
+  },
+  {
+    "id": "AGENT-45",
+    "check": "T-HTEST-3 in harness-binary/tests/t_htest_3.rs checks the write budget across session lengths and store sizes. harness-store/tests/write_budget.rs also checks 100 steps including checkpoint writes.",
+    "package": "H.15"
+  },
+  {
+    "id": "AGENT-46",
+    "part": "One durable sync covers all waiting sessions.",
+    "check": "harness-store/tests/group_commit.rs blocks the WAL sync and checks all waiters. The floors run checks the T-HTEST-4 resident memory limits and the timing targets.",
+    "package": "H.15"
+  },
+  {
+    "id": "AH-CFC-15",
+    "part": "An owner and retirement condition for every deviation.",
+    "check": "The conformance statement table is checked by harness-kit coverage::tests::htest_11_this_checkout_passes.",
+    "package": "H.15"
+  }
+]

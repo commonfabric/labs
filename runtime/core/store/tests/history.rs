@@ -1,0 +1,1260 @@
+//! T-LIFE-8 against a file-backed store, including close and reopen.
+
+#![cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#![forbid(unsafe_code)]
+
+use std::{collections::BTreeMap, path::Path};
+
+use commonfabric_core_ir::plan::{
+    self, AtomParameter, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IntegrityExpr,
+    LineageId, PolicyAtom, PolicyDef, PolicyId, RelationDef, RelationId, RelationSource, RowKind,
+    Scope, StorageClass, Text, TypeDef, TypeId, atom_kind, executable_hash,
+};
+use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+use commonfabric_core_store::{
+    binding::{Row, RowLabels, SenderLimits, Store},
+    events::{AdmissionConfig, EventAdmission, PrincipalId},
+    history::{
+        Branch, Error, Input, Location, SkipReason, UndoReport, merge_branch, recover, undo,
+    },
+    labels::{ConsumedClaim, Grant, LabelStore, PolicyKey},
+    log::{self, EventOutcome, LoggedArgument, RefusalReason},
+    members::{Role, Subject},
+    outbox::{self, Egress, Outbox, OutboxResponse},
+    schema::{Index, RelationKey, Value, outcome::ReasonClass},
+    sequencer::{
+        BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
+    },
+};
+
+const OWNER: PrincipalId = PrincipalId([1; 32]);
+const WRITER: PrincipalId = PrincipalId([2; 32]);
+const R: RelationKey = RelationKey {
+    lineage: LineageId([3; 32]),
+    relation: RelationId(1),
+};
+const P: PolicyKey = (R.lineage, PolicyId(1));
+const CLAIM: ConsumedClaim = ConsumedClaim {
+    class: 0,
+    id: [9; 32],
+};
+
+fn declaration(readers: &[&str], author: Option<&str>) -> PolicyDef {
+    let atom = |kind, name: &str| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Principal {
+            value: Text::from(name),
+        }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    PolicyDef {
+        confidentiality: plan::Confidentiality {
+            clauses: readers
+                .iter()
+                .map(|name| plan::PolicyClause {
+                    alternatives: [atom(atom_kind::USER, name)].into(),
+                })
+                .collect(),
+        },
+        integrity: author.map_or(IntegrityExpr::None, |name| IntegrityExpr::Atom {
+            atom: atom(atom_kind::AUTHORED_BY, name),
+        }),
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    }
+}
+
+fn plan() -> ExecutablePlan {
+    let fields: BTreeMap<_, _> = [(1, 0), (2, 0), (3, 1)]
+        .into_iter()
+        .map(|(id, ty)| {
+            (
+                FieldId(id),
+                FieldDef {
+                    ty: FieldType {
+                        ty: TypeId(ty),
+                        optional: true,
+                        requires_integrity: None,
+                    },
+                    storage: StorageClass::Column,
+                    nested_path: None,
+                    default: None,
+                    floor: (id == 1).then_some(P.1),
+                    write_ceiling: None,
+                },
+            )
+        })
+        .collect();
+    ExecutablePlan {
+        header: Header {
+            format_version: 1,
+            language_version: 1,
+            execution_profile: commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE,
+            lineage: R.lineage,
+        },
+        types: vec![
+            TypeDef::Int,
+            TypeDef::Bytes,
+            TypeDef::Row {
+                fields: fields.iter().map(|(&id, f)| (id, f.ty.clone())).collect(),
+            },
+        ],
+        relations: BTreeMap::from([(
+            R.relation,
+            RelationDef {
+                row_type: TypeId(2),
+                kind: RowKind::Record,
+                scope: Scope::PerSpace,
+                fields,
+                owner_column: None,
+                policies: Default::default(),
+                allow_skip: false,
+                indexes: Default::default(),
+                source: RelationSource::Stored,
+            },
+        )]),
+        policies: BTreeMap::from([(P.1, declaration(&[], None))]),
+        inputs: Default::default(),
+        queries: Default::default(),
+        views: Default::default(),
+        constants: vec![],
+        functions: vec![],
+        handlers: Default::default(),
+        rules: Default::default(),
+        effects: Default::default(),
+        templates: Default::default(),
+        sub_plans: Default::default(),
+        labels: Default::default(),
+        interface: Default::default(),
+    }
+}
+
+fn setup(path: &Path) -> Store {
+    let mut s = Store::open(path).unwrap();
+    s.install_plan(&plan()).unwrap();
+    for (actor, role) in [(OWNER, Role::Owner), (WRITER, Role::Writer)] {
+        s.set_member(Subject::Principal(actor), Some(role)).unwrap();
+    }
+    declare(&mut s, declaration(&[], None));
+    s
+}
+
+fn declare(s: &mut Store, def: PolicyDef) {
+    LabelStore::open(s)
+        .unwrap()
+        .write(s, |tx| tx.record_policy(P, def))
+        .unwrap();
+}
+
+fn row(id: u8, n: i64) -> Row {
+    Row {
+        id: [id; 32],
+        partition: 0,
+        owner: OWNER.0,
+        issuer: None,
+        labels: RowLabels::default(),
+        expiry: None,
+        version: 0,
+        occurrence: None,
+        fields: BTreeMap::from([(1, Value::Int(n))]),
+        field_labels: BTreeMap::new(),
+        reference_labels: BTreeMap::new(),
+        visibility: BTreeMap::from([(Index::Owner, 0)]),
+    }
+}
+
+fn get(s: &Store, id: u8) -> Option<Row> {
+    s.reader()
+        .unwrap()
+        .read(|snap| snap.get(R, &[id; 32]))
+        .unwrap()
+}
+
+fn batch(s: &Store, id: u64) -> Option<log::BatchRecord> {
+    s.reader()
+        .unwrap()
+        .read(|snap| log::read_batch(snap, 0, id))
+        .unwrap()
+}
+
+fn input(ingress: u64) -> Input {
+    Input {
+        actor: OWNER,
+        ingress,
+        now_ms: 100,
+        plan_hash: executable_hash(&plan()).unwrap().0,
+        author: None,
+    }
+}
+
+fn event(ingress: u64) -> QueuedEvent {
+    QueuedEvent {
+        ingress,
+        principal: WRITER.0,
+        target: b"edit".to_vec(),
+        retry_key: None,
+        plan_hash: input(ingress).plan_hash,
+        arguments: vec![LoggedArgument {
+            value: vec![ingress as u8],
+            label: 0,
+        }],
+        evidence: None,
+        admitted_at_ms: 10,
+        random_seed: [0; 32],
+    }
+}
+
+fn writes(rows: Vec<Row>, deletes: &[u8]) -> EventOverlay {
+    let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+    overlay.upserts = rows.into_iter().map(|row| (R, row)).collect();
+    overlay.deletes = deletes.iter().map(|&id| (R, [id; 32])).collect();
+    overlay
+}
+
+fn submit(s: &mut Store, ingress: u64, overlay: EventOverlay) -> EventOutcome {
+    submit_input(s, event(ingress), overlay)
+}
+
+fn submit_input(s: &mut Store, input: QueuedEvent, overlay: EventOverlay) -> EventOutcome {
+    let mut overlay = Some(overlay);
+    Sequencer::open(s, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![input],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+            BatchOptions::default(),
+        )
+        .unwrap()
+        .outcomes
+        .remove(0)
+        .1
+}
+
+fn location(id: u8, field: Option<u32>) -> Location {
+    Location {
+        relation: R,
+        id: [id; 32],
+        field,
+    }
+}
+
+#[test]
+fn upgrade_preserves_builtin_history_without_a_handler_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = setup(&path);
+    let builtin = |ingress| Input {
+        plan_hash: [0; 32],
+        ..input(ingress)
+    };
+    submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+    undo(&mut store, 1, builtin(2)).unwrap();
+    recover(&mut store, 1, builtin(3)).unwrap();
+    let mut branch = Branch::fork(&mut store, OWNER, 42, 3).unwrap();
+    branch
+        .tighten(&mut store, OWNER, P, declaration(&["member"], None))
+        .unwrap();
+    let report = merge_branch(&mut store, &branch, builtin(4), |_, _| panic!()).unwrap();
+    assert_eq!(report.policy_batch, Some(4));
+    let history = |s: &Store| (2..=4).map(|i| batch(s, i).unwrap()).collect::<Vec<_>>();
+    let before = history(&store);
+    assert!(
+        before
+            .iter()
+            .all(|b| b.events[0].outcome.applied() && b.events[0].plan_hash == [0; 32])
+    );
+    store.park().unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE meta SET v=x'35' WHERE k='format'", [])
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(history(&store), before);
+}
+
+#[test]
+fn undo_columns_and_redo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test");
+    let mut s = setup(&path);
+    let mut original = row(1, 10);
+    original.fields.insert(3, Value::Bytes(vec![7; 2048]));
+    submit(&mut s, 1, writes(vec![original.clone()], &[]));
+    let mut update = row(1, 20);
+    update.fields.insert(2, Value::Int(42));
+    let mut original_event = event(2);
+    original_event.principal = OWNER.0;
+    submit_input(&mut s, original_event, writes(vec![update.clone()], &[]));
+    let mut intervening = update.clone();
+    intervening.fields.insert(1, Value::Int(30));
+    submit(&mut s, 3, writes(vec![intervening], &[]));
+    submit(&mut s, 4, writes(vec![update.clone()], &[]));
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    let report = undo(&mut s, 2, input(5)).unwrap();
+    assert_eq!(
+        report.restored,
+        [location(1, Some(2)), location(1, Some(3))]
+    );
+    assert_eq!(
+        report.skipped,
+        [(
+            location(1, Some(1)),
+            SkipReason::ModifiedSince { by_batch: 3 }
+        )]
+    );
+    let result = get(&s, 1).unwrap();
+    assert_eq!(result.version, 5);
+    assert_eq!(result.fields[&1], Value::Int(20));
+    assert!(!result.fields.contains_key(&2));
+    assert_eq!(result.fields[&3], original.fields[&3]);
+    let record = batch(&s, 5).unwrap();
+    assert_eq!(record.events[0].principal, OWNER.0);
+    let EventOutcome::Accepted(bytes) = &record.events[0].outcome else {
+        panic!()
+    };
+    assert_eq!(rmp_serde::from_slice::<UndoReport>(bytes).unwrap(), report);
+    undo(&mut s, 5, input(6)).unwrap();
+    assert_eq!(get(&s, 1).unwrap().fields, update.fields);
+}
+
+#[test]
+fn undo_row_lifetimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1), row(2, 2)], &[]));
+    submit(&mut s, 2, writes(vec![row(3, 3), row(4, 4)], &[1, 2]));
+    submit(&mut s, 3, writes(vec![row(2, 20), row(4, 40)], &[]));
+    let report = undo(&mut s, 2, input(4)).unwrap();
+    assert_eq!(report.restored, [location(1, None), location(3, None)]);
+    assert_eq!(
+        report.skipped,
+        [2, 4].map(|id| (
+            location(id, None),
+            SkipReason::ModifiedSince { by_batch: 3 }
+        ))
+    );
+    assert!(get(&s, 3).is_none());
+    for (id, n) in [(1, 1), (2, 20), (4, 40)] {
+        assert_eq!(get(&s, id).unwrap().fields, row(id, n).fields);
+    }
+}
+
+fn sender(mut overlay: EventOverlay, limits: SenderLimits) -> EventOverlay {
+    overlay.sender_limits = Some(limits);
+    overlay
+}
+
+#[test]
+fn t_share_10_recovery_and_undo_restore_the_original_sender_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test");
+    let mut s = setup(&path);
+    let limits = SenderLimits {
+        rows_per_principal: 1,
+        ..Default::default()
+    };
+    let send = |id| sender(writes(vec![row(id, 1)], &[]), limits);
+    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    assert!(submit(&mut s, 1, send(1)).applied());
+    assert!(submit(&mut s, 2, writes(vec![], &[1])).applied());
+    undo(&mut s, 2, input(3)).unwrap();
+    assert_eq!(submit(&mut s, 4, send(2)), budget);
+    assert!(submit(&mut s, 5, writes(vec![], &[1])).applied());
+    assert!(submit(&mut s, 6, send(2)).applied());
+    s.park().unwrap();
+    let mut s = Store::open(&path).unwrap();
+    recover(&mut s, 1, input(7)).unwrap();
+    assert!(get(&s, 1).is_some());
+    assert!(get(&s, 2).is_none());
+    assert_eq!(submit(&mut s, 8, send(3)), budget);
+    // Reusing a deleted key for a member row starts a new lifetime.
+    assert!(submit(&mut s, 9, writes(vec![], &[1])).applied());
+    assert!(submit(&mut s, 10, writes(vec![row(1, 7)], &[])).applied());
+    assert!(submit(&mut s, 11, send(3)).applied());
+    recover(&mut s, 1, input(12)).unwrap();
+    assert_eq!(submit(&mut s, 13, send(4)), budget);
+}
+
+#[test]
+fn t_share_10_updates_charge_the_live_size_and_refusal_discards_the_entire_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    let limits = SenderLimits {
+        bytes_per_principal: 1500,
+        ..Default::default()
+    };
+    let sized = |id, len| {
+        let mut r = row(id, 1);
+        r.fields.insert(3, Value::Bytes(vec![0; len]));
+        r
+    };
+    let send = |rows| sender(writes(rows, &[]), limits);
+    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    assert!(submit(&mut s, 1, send(vec![sized(1, 600)])).applied());
+    assert!(submit(&mut s, 2, send(vec![sized(1, 1200)])).applied());
+    assert_eq!(submit(&mut s, 3, send(vec![sized(1, 1500)])), budget);
+    assert_eq!(
+        submit(&mut s, 4, send(vec![sized(1, 800), sized(2, 800)])),
+        budget
+    );
+    assert_eq!(get(&s, 1).unwrap().fields, sized(1, 1200).fields);
+    assert!(get(&s, 2).is_none());
+    assert!(submit(&mut s, 5, writes(vec![sized(1, 600)], &[])).applied());
+    assert!(submit(&mut s, 6, send(vec![sized(2, 600)])).applied());
+    assert_eq!(submit(&mut s, 7, send(vec![row(3, 1)])), budget);
+    assert!(submit(&mut s, 8, writes(vec![sized(1, 2000)], &[])).applied());
+    // Another principal still has its own byte allowance.
+    let mut other = event(9);
+    other.principal = [9; 32];
+    assert!(submit_input(&mut s, other, send(vec![row(3, 1)])).applied());
+    assert!(submit(&mut s, 10, writes(vec![], &[1, 2, 3])).applied());
+    let zero = SenderLimits {
+        bytes: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        submit(&mut s, 11, sender(writes(vec![row(3, 1)], &[]), zero)),
+        budget
+    );
+    assert!(submit(&mut s, 12, writes(vec![row(3, 1)], &[])).applied());
+    // Editing a member-created row leaves it outside the sender budget.
+    assert!(submit(&mut s, 13, sender(writes(vec![sized(3, 2000)], &[]), zero)).applied());
+}
+
+#[test]
+fn t_share_10_accepted_prefix_counts_once_and_replay_keeps_sender_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(&dir.path().join("source"));
+    let limits = SenderLimits {
+        rows: 1,
+        ..Default::default()
+    };
+    let put = |n| sender(writes(vec![row(n, 1)], &[]), limits);
+    let batch = Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            (1..=4).map(event).collect(),
+            &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+                Ok(match event.ingress {
+                    3 => writes(vec![], &[1]),
+                    n => put(n as u8),
+                })
+            },
+            BatchOptions::default(),
+        )
+        .unwrap();
+    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    assert_eq!(batch.outcomes[1].1, budget);
+    assert_eq!(batch.accepted, 3);
+    assert_eq!(batch.changed, [(R, [4; 32])]);
+    let mut replay = setup(&dir.path().join("replay"));
+    store
+        .read(|source| {
+            Sequencer::open(&mut replay, BatchLimits::default())?.replay_batch(
+                source,
+                0,
+                1,
+                &mut |_, event, _| {
+                    Ok(match event.ingress {
+                        3 => writes(vec![], &[1]),
+                        n => sender(
+                            writes(vec![row(n as u8, 1)], &[]),
+                            SenderLimits { rows: 0, ..limits },
+                        ),
+                    })
+                },
+                BatchOptions::default(),
+            )
+        })
+        .unwrap();
+    assert_eq!(submit(&mut replay, 5, put(5)), budget);
+}
+
+#[test]
+fn fresh_labels_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test");
+    let mut s = setup(&path);
+    let mut original = row(1, 1);
+    let old = LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User("old".into())]],
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: "old".into(),
+                    message_id: Some("old-message".into()),
+                }],
+            })
+        })
+        .unwrap();
+    original.labels.integrity = old;
+    original.field_labels.insert(1, old);
+    submit(&mut s, 1, writes(vec![original], &[]));
+    submit(&mut s, 2, writes(vec![row(1, 2)], &[]));
+    declare(&mut s, declaration(&["new"], None));
+    undo(&mut s, 2, input(3)).unwrap();
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    for ingress in [None, Some(4)] {
+        if let Some(id) = ingress {
+            recover(&mut s, 1, input(id)).unwrap();
+        }
+        let row = get(&s, 1).unwrap();
+        let labels = LabelStore::open(&s).unwrap();
+        let value = labels.class_shape(row.field_labels[&1]).unwrap();
+        assert_eq!(
+            value.confidentiality(),
+            &[
+                vec![Atom::User("new".into())],
+                vec![Atom::User("old".into())]
+            ]
+        );
+        assert!(value.integrity().is_empty());
+        assert!(
+            labels
+                .class_shape(row.labels.integrity)
+                .unwrap()
+                .integrity()
+                .is_empty()
+        );
+    }
+}
+
+fn grant(id: u8) -> Grant {
+    Grant {
+        id: [id; 32],
+        kind: "send".into(),
+        resource: [8; 32],
+        grantee: Atom::User("member".into()),
+        deadline: Some(commonfabric_core_store::TimestampSecs(200)),
+    }
+}
+
+fn effect() -> OutboxEntry {
+    OutboxEntry {
+        idempotency_key: [5; 32],
+        sink: vec![8; 32],
+        payload: vec![1],
+        label: 0,
+        principal: WRITER.0,
+        expires_at_ms: 200,
+    }
+}
+
+#[test]
+fn branch_snapshot_and_live_authority() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test");
+    let mut s = setup(&path);
+    LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| tx.record_grant(grant(1)))
+        .unwrap();
+    submit(&mut s, 1, writes(vec![row(1, 10), row(2, 20)], &[]));
+    let mut b = Branch::fork(&mut s, WRITER, 7, 1).unwrap();
+    let stale = Branch::open(&s, WRITER, 7).unwrap();
+    submit(&mut s, 2, writes(vec![row(1, 100)], &[]));
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    assert_eq!(
+        b.get(&s, WRITER, &public, R, &[1; 32])
+            .unwrap()
+            .unwrap()
+            .fields,
+        row(1, 10).fields
+    );
+    let mut local = row(3, 30);
+    local.fields.insert(3, Value::Bytes(vec![9; 1024]));
+    let mut overlay = writes(vec![local.clone()], &[2]);
+    overlay.outbox.push(effect());
+    b.record(&mut s, event(3), overlay).unwrap();
+    assert!(matches!(
+        stale.get(&s, WRITER, &public, R, &[1; 32]),
+        Err(Error::StaleBranch)
+    ));
+    b.tighten(&mut s, OWNER, P, declaration(&["member"], None))
+        .unwrap();
+    assert!(matches!(
+        b.get(&s, WRITER, &public, R, &[1; 32]),
+        Err(Error::Unauthorized(_))
+    ));
+    assert_eq!(
+        LabelStore::open(&s).unwrap().policies()[&P],
+        declaration(&[], None)
+    );
+    let grantee = |id| Atom::User(if id == WRITER { "member" } else { "owner" }.into());
+    assert!(!b.allows(&s, OWNER, grantee, &grant(1), 10, None).unwrap());
+    assert!(
+        b.allows(&s, WRITER, grantee, &grant(1), 10, Some(&CLAIM))
+            .unwrap()
+    );
+    assert!(
+        b.allows(&s, WRITER, grantee, &grant(1), 199_999, None)
+            .unwrap()
+    );
+    assert!(
+        !b.allows(&s, WRITER, grantee, &grant(1), 200_000, None)
+            .unwrap()
+    );
+    LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| tx.record_consumed_claim(CLAIM))
+        .unwrap();
+    assert!(
+        !b.allows(&s, WRITER, grantee, &grant(1), 10, Some(&CLAIM))
+            .unwrap()
+    );
+    assert!(b.allows(&s, WRITER, grantee, &grant(1), 10, None).unwrap());
+    LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| tx.record_revocation(grant(1).id))
+        .unwrap();
+    assert!(!b.allows(&s, WRITER, grantee, &grant(1), 10, None).unwrap());
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    let b = Branch::open(&s, WRITER, 7).unwrap();
+    let private = Clearance::new(
+        &make_principal(10, &[Atom::User("member".into())]),
+        &[],
+        Default::default(),
+    );
+    assert_eq!(b.base_batch(), 1);
+    assert_eq!(
+        b.get(&s, WRITER, &private, R, &[3; 32]).unwrap().unwrap(),
+        &local
+    );
+    assert!(b.get(&s, WRITER, &private, R, &[2; 32]).unwrap().is_none());
+    assert_eq!(b.events()[0].arguments, event(3).arguments);
+    assert_eq!(b.effects()[0].payload, effect().payload);
+    assert!(get(&s, 3).is_none());
+    assert!(get(&s, 2).is_some());
+    assert_eq!(get(&s, 1).unwrap().fields, row(1, 100).fields);
+    s.set_member(Subject::Principal(WRITER), None).unwrap();
+    assert!(matches!(
+        b.get(&s, WRITER, &private, R, &[1; 32]),
+        Err(Error::Unauthorized(_))
+    ));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM outbox", [], |r| r.get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn merge_replays_past_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test");
+    let mut s = setup(&path);
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let mut b = Branch::fork(&mut s, OWNER, 3, 1).unwrap();
+    LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| {
+            for i in 2..=4 {
+                tx.record_grant(grant(i))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for i in 2..=4 {
+        b.record(&mut s, event(i), writes(vec![row(1, 999)], &[]))
+            .unwrap();
+    }
+    b.tighten(&mut s, OWNER, P, declaration(&["member"], None))
+        .unwrap();
+    LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| tx.record_revocation(grant(3).id))
+        .unwrap();
+    let denial = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+    let result = merge_branch(&mut s, &b, input(5), |store, e| {
+        assert_eq!(
+            LabelStore::open(store).unwrap().policies()[&P],
+            declaration(&["member"], None)
+        );
+        let mut current = get(store, 1).unwrap();
+        let Value::Int(n) = current.fields[&1] else {
+            panic!()
+        };
+        current
+            .fields
+            .insert(1, Value::Int(n + i64::from(e.arguments[0].value[0])));
+        let mut overlay = writes(vec![current], &[]);
+        if LabelStore::open(store)
+            .unwrap()
+            .grant(&grant(e.arguments[0].value[0]).id)
+            .is_none()
+        {
+            overlay.commit_decision = denial.clone();
+        }
+        let mut replay = event(e.ingress + 4);
+        replay.arguments.clone_from(&e.arguments);
+        replay.principal = e.principal;
+        replay.target.clone_from(&e.target);
+        Ok(submit_input(store, replay, overlay))
+    })
+    .unwrap();
+    assert_eq!(result.policy_batch, Some(2));
+    assert_eq!(
+        result
+            .outcomes
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        [2, 3, 4]
+    );
+    assert_eq!(result.outcomes[1].1, denial);
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(batch(&s, 4).unwrap().events[0].outcome, denial);
+    assert_eq!(batch(&s, 5).unwrap().events[0].ingress, 8);
+    assert_eq!(
+        batch(&s, 5).unwrap().events[0].arguments,
+        b.events()[2].arguments
+    );
+    assert_eq!(get(&s, 1).unwrap().fields, row(1, 7).fields);
+}
+
+#[test]
+fn merge_rechecks_both_floors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let mut b = Branch::fork(&mut s, OWNER, 3, 1).unwrap();
+    b.tighten(&mut s, OWNER, P, declaration(&["a"], Some("owner")))
+        .unwrap();
+    for weaker in [declaration(&[], Some("owner")), declaration(&["a"], None)] {
+        assert!(matches!(
+            b.tighten(&mut s, OWNER, P, weaker),
+            Err(Error::PolicyLoosening(P))
+        ));
+    }
+    assert!(matches!(
+        merge_branch(&mut s, &b, input(2), |_, _| panic!()),
+        Err(Error::Floors(_))
+    ));
+    let stronger = declaration(&["a", "b"], Some("owner"));
+    declare(&mut s, stronger.clone());
+    assert!(matches!(
+        merge_branch(&mut s, &b, input(2), |_, _| panic!()),
+        Err(Error::PolicyLoosening(P))
+    ));
+    assert_eq!(LabelStore::open(&s).unwrap().policies()[&P], stronger);
+    assert!(batch(&s, 2).is_none());
+}
+
+#[test]
+fn recovery_refuses_all_failing_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    let mut expired = row(3, 3);
+    expired.expiry = Some(commonfabric_core_store::TimestampSecs(0));
+    let mut passing = row(4, 4);
+    passing.fields.clear();
+    let old = LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![],
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: "owner".into(),
+                    message_id: None,
+                }],
+            })
+        })
+        .unwrap();
+    let mut trusted = row(1, 1);
+    trusted.field_labels.insert(1, old);
+    submit(
+        &mut s,
+        1,
+        writes(vec![trusted, row(2, 2), expired, passing], &[]),
+    );
+    submit(&mut s, 2, writes(vec![row(1, 99), row(5, 5)], &[2, 3, 4]));
+    declare(&mut s, declaration(&[], Some("owner")));
+    let before = s.reader().unwrap().read(|s| s.scan_relation(R)).unwrap();
+    let Err(Error::RecoveryRefused(report)) = recover(&mut s, 1, input(3)) else {
+        panic!()
+    };
+    assert_eq!(
+        report
+            .failures
+            .iter()
+            .map(|f| (f.location, f.policy))
+            .collect::<Vec<_>>(),
+        [1, 2].map(|id| (location(id, Some(1)), P))
+    );
+    assert!(matches!(undo(&mut s, 2, input(3)), Err(Error::Floors(_))));
+    assert!(batch(&s, 3).is_none());
+    assert_eq!(
+        s.reader().unwrap().read(|s| s.scan_relation(R)).unwrap(),
+        before
+    );
+    let mut request = input(3);
+    request.author = Some(|id| {
+        assert_eq!(id, OWNER);
+        "owner".into()
+    });
+    let report = recover(&mut s, 1, request).unwrap();
+    assert_eq!(report.restored, 3);
+    assert_eq!(report.expired, [location(3, None)]);
+    assert_eq!(report.removed, 1);
+    assert!(get(&s, 5).is_none());
+}
+
+#[test]
+fn owner_and_retention_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    for i in 1..=3 {
+        submit(&mut s, i, writes(vec![row(1, i as i64)], &[]));
+    }
+    let mut nonowner = input(4);
+    nonowner.actor = WRITER;
+    for role in [
+        Some(Role::Writer),
+        Some(Role::Reader),
+        Some(Role::Sender),
+        None,
+    ] {
+        s.set_member(Subject::Principal(WRITER), role).unwrap();
+        assert!(matches!(
+            recover(&mut s, 1, nonowner),
+            Err(Error::Unauthorized(WRITER))
+        ));
+        if role != Some(Role::Writer) {
+            assert!(matches!(
+                undo(&mut s, 1, nonowner),
+                Err(Error::Unauthorized(WRITER))
+            ));
+        }
+    }
+    for floor in 1..=2 {
+        assert_eq!(log::trim_batch_log(&mut s, 2).unwrap(), floor);
+    }
+    for target in [0, 1, 4, u64::MAX] {
+        assert!(matches!(
+            recover(&mut s, target, input(4)),
+            Err(Error::OutsideHistory {
+                floor: 2,
+                head: 3,
+                ..
+            })
+        ));
+        assert!(matches!(
+            undo(&mut s, target, input(4)),
+            Err(Error::OutsideHistory {
+                floor: 2,
+                head: 3,
+                ..
+            })
+        ));
+    }
+    assert!(batch(&s, 4).is_none());
+    assert_eq!(get(&s, 1).unwrap().fields, row(1, 3).fields);
+    recover(&mut s, 2, input(4)).unwrap();
+    assert_eq!(get(&s, 1).unwrap().fields, row(1, 2).fields);
+    assert_eq!(undo(&mut s, 2, input(5)).unwrap().skipped.len(), 1);
+}
+
+fn outbox(s: Store) -> Outbox {
+    Outbox::open(EventAdmission::open(s, AdmissionConfig::default(), 0, |_| Ok(())).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn authority_and_egress_survive_both_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test");
+    let mut s = setup(&path);
+    let mut expired = row(2, 2);
+    expired.expiry = Some(commonfabric_core_store::TimestampSecs(0));
+    submit(&mut s, 1, writes(vec![row(1, 1), expired], &[]));
+    let mut overlay = writes(vec![row(1, 10), row(3, 3)], &[]);
+    overlay.outbox.push(effect());
+    submit(&mut s, 2, overlay);
+    LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| {
+            tx.record_grant(grant(1))?;
+            tx.record_revocation(grant(1).id)?;
+            tx.record_grant(grant(2))?;
+            tx.record_consumed_claim(CLAIM)
+        })
+        .unwrap();
+    s.set_member(Subject::Principal(WRITER), Some(Role::Reader))
+        .unwrap();
+    let key = effect().idempotency_key;
+    s.write(|writer| {
+        outbox::bind(
+            writer,
+            2,
+            key,
+            10,
+            false,
+            &outbox::Binding {
+                grant: grant(2).id,
+                idempotent: true,
+                response_label: Default::default(),
+                instance: [1; 32],
+                handler: 1,
+                owning_row: None,
+            },
+        )
+    })
+    .unwrap();
+    let mut queue = outbox(s);
+    let pending = queue.request(key).unwrap().unwrap();
+    queue.reserve(&pending, 11).unwrap();
+    assert!(matches!(
+        queue.reserve(&pending, 11),
+        Err(commonfabric_core_store::binding::Error::Format(_))
+    ));
+    let sent = Egress {
+        response: OutboxResponse::Ok(vec![22]),
+        recorded_at_ms: 12,
+        retry: false,
+    };
+    queue
+        .record(&queue.request(key).unwrap().unwrap(), sent.clone())
+        .unwrap();
+    undo(queue.store_mut(), 2, input(3)).unwrap();
+    for pass in 0..2 {
+        drop(queue);
+        queue = outbox(Store::open(&path).unwrap());
+        let labels = LabelStore::open(queue.store()).unwrap();
+        assert_eq!(labels.grant(&grant(1).id), None);
+        assert_eq!(labels.grant(&grant(2).id), Some(&grant(2)));
+        assert!(labels.is_consumed(&CLAIM));
+        assert_eq!(
+            queue
+                .store()
+                .members()
+                .get(Subject::Principal(WRITER))
+                .unwrap()
+                .role,
+            Role::Reader
+        );
+        assert_eq!(queue.request(key).unwrap().unwrap().attempt, 1);
+        assert_eq!(queue.egress(key, 1).unwrap(), Some(sent.clone()));
+        assert_eq!(get(queue.store(), 1).unwrap().fields, row(1, 1).fields);
+        assert!(get(queue.store(), 3).is_none());
+        if pass == 0 {
+            submit(
+                queue.store_mut(),
+                4,
+                writes(vec![row(1, 20), row(3, 30)], &[]),
+            );
+            let result = recover(queue.store_mut(), 1, input(5)).unwrap();
+            assert_eq!((result.batch, result.restored, result.removed), (5, 1, 2));
+            assert_eq!(result.expired, [location(2, None)]);
+        }
+    }
+    assert!(get(queue.store(), 2).is_none());
+}
+
+#[test]
+fn undo_skips_unsequenced_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1), row(2, 2)], &[]));
+    submit(&mut s, 2, writes(vec![row(1, 10), row(2, 20)], &[]));
+    s.write(|writer| {
+        writer.upsert(R, &row(1, 90))?;
+        writer.delete(R, &[2; 32])?;
+        Ok(())
+    })
+    .unwrap();
+    let report = undo(&mut s, 2, input(3)).unwrap();
+    assert!(report.restored.is_empty());
+    assert_eq!(
+        report.skipped,
+        [
+            (location(1, Some(1)), SkipReason::LiveMismatch),
+            (location(2, None), SkipReason::LiveMismatch)
+        ]
+    );
+    assert_eq!(get(&s, 1).unwrap().fields, row(1, 90).fields);
+    assert!(get(&s, 2).is_none());
+}
+
+#[test]
+fn branch_denial_discards_writes_and_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    let mut branch = Branch::fork(&mut s, OWNER, 9, 0).unwrap();
+    branch
+        .tighten(&mut s, OWNER, P, declaration(&[], Some("member")))
+        .unwrap();
+    let mut overlay = writes(vec![row(1, 9)], &[]);
+    overlay.outbox.push(effect());
+    branch.record(&mut s, event(1), overlay).unwrap();
+    let mut branch = Branch::open(&s, WRITER, 9).unwrap();
+    assert!(!branch.events()[0].outcome.applied());
+    assert!(branch.effects().is_empty());
+    s.set_member(Subject::Principal(WRITER), Some(Role::Reader))
+        .unwrap();
+    assert!(matches!(
+        branch.record(&mut s, event(2), writes(vec![], &[])),
+        Err(Error::Unauthorized(WRITER))
+    ));
+    let result = merge_branch(&mut s, &branch, input(3), |_, _| panic!()).unwrap();
+    assert!(!result.outcomes[0].1.applied());
+    assert!(get(&s, 1).is_none());
+}
+
+#[test]
+fn failed_commit_rolls_back_policy_and_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let before = get(&s, 1);
+    let mut branch = Branch::fork(&mut s, OWNER, 42, 1).unwrap();
+    branch
+        .tighten(&mut s, OWNER, P, declaration(&["secret"], None))
+        .unwrap();
+    // An occupied ingress fails after the sequencer has staged the rows.
+    assert!(matches!(
+        merge_branch(&mut s, &branch, input(1), |_, _| panic!()),
+        Err(Error::Store(_))
+    ));
+    assert_eq!(get(&s, 1), before);
+    assert!(batch(&s, 2).is_none());
+    let labels = LabelStore::open(&s).unwrap();
+    assert_eq!(labels.policies()[&P], declaration(&[], None));
+    assert!(labels.class_shape(1).is_none());
+}
+
+#[test]
+fn recovery_observes_the_exact_expiry_millisecond() {
+    for (now_ms, expired) in [(199_999, false), (200_000, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = setup(&dir.path().join("history"));
+        let mut timed = row(1, 1);
+        timed.expiry = Some(commonfabric_core_store::TimestampSecs(200));
+        submit(&mut s, 1, writes(vec![timed], &[]));
+        submit(&mut s, 2, writes(vec![], &[1]));
+        let report = recover(&mut s, 1, Input { now_ms, ..input(3) }).unwrap();
+        assert_eq!(report.expired.len(), usize::from(expired));
+        assert_eq!(report.restored, if expired { 0 } else { 1 });
+    }
+}
+
+#[test]
+fn branch_step_replay_restores_the_signer_and_shared_argument() {
+    use commonfabric_core_store::{
+        signers::{self, SignedBy},
+        space::Provenance,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = setup(&dir.path().join("source"));
+    let mut dest = setup(&dir.path().join("dest"));
+    submit(&mut source, 1, writes(vec![], &[]));
+    let mut branch = Branch::fork(&mut source, WRITER, 7, 1).unwrap();
+    let mut input = event(2);
+    input.arguments[0].value = vec![9; 8192];
+    let mut local = row(3, 30);
+    local
+        .fields
+        .insert(3, Value::Bytes(input.arguments[0].value.clone()));
+    let proof = SignedBy {
+        key: [5; commonfabric_core_identity::PUBLIC_KEY_LEN],
+        signature: vec![6; commonfabric_core_identity::SIGNATURE_LEN],
+    };
+    let provenance = Provenance {
+        delegate: PrincipalId([8; 32]),
+        delegation_ids: vec![[1; 16], [2; 16]],
+    };
+    branch
+        .record_with_signer(
+            &mut source,
+            input,
+            writes(vec![local], &[]),
+            Some(proof.clone()),
+            Some(provenance.clone()),
+        )
+        .unwrap();
+    let drain = |store: &mut Store, keep_from| {
+        let policy = commonfabric_core_store::binding::Retention {
+            keep_from,
+            now_ms: 10_000,
+            retry_window_ms: 0,
+            vacuum_pages: 64,
+        };
+        while store.retain_and_reclaim(policy).unwrap().cleanup_pending {}
+    };
+    // The snapshot only has the step left to supply its large value.
+    source.write(|w| w.discard_branch(7)).unwrap();
+    drain(&mut source, 1);
+    for _ in 0..2 {
+        source
+            .read(|snapshot| {
+                Sequencer::open(&mut dest, BatchLimits::default())?.replay_batch(
+                    snapshot,
+                    0,
+                    1,
+                    &mut |_, _, _| Ok(writes(vec![], &[])),
+                    BatchOptions::default(),
+                )
+            })
+            .unwrap();
+    }
+    let restored = Branch::open(&dest, WRITER, 7).unwrap();
+    assert_eq!(restored.events(), branch.events());
+    let event = &restored.events()[0];
+    assert_eq!(event.provenance, Some(provenance));
+    assert_eq!(event.signature.as_ref(), Some(&proof.signature));
+    assert_eq!(
+        dest.read(|s| signers::by_id(s, event.signer_id.unwrap()))
+            .unwrap(),
+        Some(proof.key)
+    );
+
+    dest.write(|w| w.discard_branch(7)).unwrap();
+    for (store, name) in [(&mut dest, "dest"), (&mut source, "source")] {
+        drain(store, 1);
+        let db = rusqlite::Connection::open(dir.path().join(name)).unwrap();
+        let refs = || {
+            db.query_row("SELECT coalesce(sum(refs),0) FROM blobs", [], |r| {
+                r.get::<_, u64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(refs(), 1);
+        submit(store, 3, writes(vec![], &[]));
+        submit(store, 4, writes(vec![], &[]));
+        drain(store, 3);
+        assert_eq!(refs(), 0);
+    }
+}
+
+#[test]
+fn embedded_branch_steps_recover_without_a_source_blob() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    use commonfabric_core_store::history::RecordedBranchEffect;
+    use serde_bytes::ByteBuf;
+
+    #[derive(serde::Serialize)]
+    enum LegacyEntry<'a> {
+        Event {
+            event: &'a log::LoggedEvent,
+            changes: Vec<log::PriorRowChange>,
+            effects: Vec<RecordedBranchEffect>,
+        },
+    }
+
+    #[derive(serde::Serialize)]
+    enum LegacyStep {
+        Branch(u64, u64, ByteBuf, Vec<ByteBuf>),
+        ReservedBranch(u64, u64, ByteBuf, Vec<ByteBuf>, u64),
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source");
+    let mut source = setup(&path);
+    submit(&mut source, 1, writes(vec![], &[]));
+    let mut branch = Branch::fork(&mut source, WRITER, 7, 1).unwrap();
+    let mut input = event(2);
+    input.arguments[0].value = vec![9; 8192];
+    branch
+        .record(&mut source, input, writes(vec![], &[]))
+        .unwrap();
+    drop(source);
+
+    // A deletion captures a complete row image, including the blob address.
+    // Only the embedded step can supply its bytes during recovery.
+    let body = vec![7; 8192];
+    let mut local = row(3, 30);
+    local.fields.insert(3, Value::Bytes(body.clone()));
+    let mut rows = setup(&dir.path().join("rows"));
+    submit(&mut rows, 1, writes(vec![local.clone()], &[]));
+    submit(&mut rows, 2, writes(vec![], &[3]));
+    let entry = rmp_serde::to_vec(&LegacyEntry::Event {
+        event: &branch.events()[0],
+        changes: batch(&rows, 2).unwrap().prior_rows,
+        effects: vec![],
+    })
+    .unwrap();
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DELETE FROM meta WHERE k LIKE 'branch/%'", [])
+        .unwrap();
+    db.execute("DELETE FROM blobs", []).unwrap();
+    for (name, step) in [
+        (
+            "original",
+            LegacyStep::Branch(7, 1, entry.clone().into(), vec![body.clone().into()]),
+        ),
+        (
+            "reserved",
+            LegacyStep::ReservedBranch(7, 1, entry.into(), vec![body.into()], 2),
+        ),
+    ] {
+        db.execute(
+            "UPDATE meta SET v=? WHERE k=(SELECT max(k) FROM meta WHERE k LIKE 'step/%')",
+            [rmp_serde::to_vec(&step).unwrap()],
+        )
+        .unwrap();
+        let mut dest = setup(&dir.path().join(name));
+        Store::open(&path)
+            .unwrap()
+            .read(|snapshot| {
+                Sequencer::open(&mut dest, BatchLimits::default())?.replay_batch(
+                    snapshot,
+                    0,
+                    1,
+                    &mut |_, _, _| Ok(writes(vec![], &[])),
+                    BatchOptions::default(),
+                )
+            })
+            .unwrap();
+        let restored = Branch::open(&dest, WRITER, 7).unwrap();
+        assert_eq!(restored.events(), branch.events());
+        let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+        let recovered = restored
+            .get(&dest, WRITER, &public, R, &local.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.fields, local.fields);
+    }
+}
+
+#[test]
+fn branch_member_absence_respects_a_separate_membership_ceiling() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let mut store = Store::open_in_memory().unwrap();
+    let mut plan = plan();
+    let ceiling = (R.lineage, PolicyId(2));
+    plan.policies.insert(ceiling.1, declaration(&[], None));
+    plan.relations
+        .get_mut(&R.relation)
+        .unwrap()
+        .policies
+        .write_ceiling = Some(ceiling.1);
+    store.install_plan(&plan).unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    assert!(
+        branch
+            .member_source(&store, OWNER, &public, R, &[7; 32])
+            .unwrap()
+            .is_none()
+    );
+    branch
+        .tighten(&mut store, OWNER, ceiling, declaration(&["secret"], None))
+        .unwrap();
+    assert!(matches!(
+        branch.member_source(&store, OWNER, &public, R, &[7; 32]),
+        Err(Error::Unauthorized(OWNER))
+    ));
+}

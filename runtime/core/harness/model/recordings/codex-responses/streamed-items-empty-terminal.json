@@ -1,0 +1,100 @@
+{
+  "about": "The Codex service sends each item in its own event and an empty output in the last one.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-codex-responses.test.ts, \"Codex Responses client recovers streamed output items when store:false empties the terminal output\"",
+  "format": "codex-responses",
+  "request": {
+    "session": "run-stream",
+    "model": {
+      "gateway": "main",
+      "model": "gpt-5.4"
+    },
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "explore"
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/backend-api/codex/responses",
+  "sent": {
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "input": [
+      {
+        "content": [
+          {
+            "text": "explore",
+            "type": "input_text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "instructions": "You are a helpful assistant.",
+    "model": "gpt-5.4",
+    "parallel_tool_calls": true,
+    "prompt_cache_key": "run-stream",
+    "reasoning": {
+      "summary": "auto"
+    },
+    "store": false,
+    "stream": true,
+    "tool_choice": "auto"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "item": {
+          "content": [
+            {
+              "text": "on it",
+              "type": "output_text"
+            }
+          ],
+          "id": "msg_1",
+          "role": "assistant",
+          "type": "message"
+        },
+        "type": "response.output_item.done"
+      },
+      {
+        "item": {
+          "arguments": "{\"command\":\"uname -a\"}",
+          "call_id": "call_1",
+          "id": "fc_1",
+          "name": "bash",
+          "type": "function_call"
+        },
+        "type": "response.output_item.done"
+      },
+      {
+        "response": {
+          "id": "resp_stream",
+          "output": [],
+          "status": "completed"
+        },
+        "type": "response.completed"
+      }
+    ]
+  },
+  "expect": {
+    "text": "on it",
+    "calls": [
+      {
+        "tool": "bash",
+        "input": {
+          "command": "uname -a"
+        }
+      }
+    ],
+    "continuation": true
+  }
+}

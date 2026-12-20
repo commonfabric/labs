@@ -6,7 +6,7 @@ allowed-tools: Bash(agent-browser:*)
 
 Start with the shared manual testing guidance in:
 
-- `docs/common/ai/manual-testing-guide.md`
+- `docs/development/UI_TESTING.md`
 
 Read that guide first. It is the canonical reference.
 
@@ -131,30 +131,19 @@ agent-browser open https://app.example.com/dashboard
 This recipe needs `--session`, `upload`, and `eval`, which the cf-harness
 profile does not allow — run it only in host or interactive sessions.
 
-For Common Fabric tests that touch `PerUser`, `PerSession`, favorites, drafts,
-or home-space state, import the same CLI key used by `deno task cf` into the
-browser session via `Import CLI Key`.
+Run `bin/cf dev` in the checkout and use the key selected by the server. For the
+default development key, compare the signed-in principal with
+`bin/cf identity --key "$HOME/.cf/dev.key"`.
 
 ```bash
-agent-browser --session cf-shared open http://localhost:8000/<space>/<piece>
+agent-browser --session cf-shared open http://127.0.0.1:8090/
 agent-browser --session cf-shared snapshot -i
-# Click Login, then Import CLI Key.
-agent-browser --session cf-shared upload @<choose-file-ref> "$CF_IDENTITY"
-agent-browser --session cf-shared click @<import-key-ref>
-agent-browser --session cf-shared wait --fn "globalThis.app.state().identity"
-agent-browser --session cf-shared eval "globalThis.app.state().identity?.did()"
+agent-browser --session cf-shared upload @<choose-file-ref> "$HOME/.cf/dev.key"
+agent-browser --session cf-shared snapshot -i
 ```
 
-The last command prints the DID the page is signed in as; compare it with:
-
-```bash
-deno run -A runtime/cli/mod.ts id did "$CF_IDENTITY"
-```
-
-Use distinct `--session` names when comparing identities. A different identity
-should still see unscoped/`PerSpace` data in the same space, but `PerUser` and
-`PerSession` fields resolve to separate instances and may look empty/default.
-See `docs/features/shared-identity.md` for the full workflow.
+Use distinct sessions for distinct identities. Only upload a development key to
+a trusted local server.
 
 ### Data extraction
 

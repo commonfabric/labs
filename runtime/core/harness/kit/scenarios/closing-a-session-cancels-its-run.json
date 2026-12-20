@@ -1,0 +1,103 @@
+{
+  "title": "Closing a session while a run is in flight closes the connection of the run's model request, cancels the run, and then closes the session, which is the last event",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-INT-5"
+    ],
+    "requirements": [
+      "RUN-7",
+      "AGENT-18"
+    ],
+    "tests": [
+      "T-RUN-2"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Too late."
+          }
+        },
+        "hold": true
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Wait."
+          }
+        ]
+      }
+    },
+    {
+      "await_request": {
+        "count": 1
+      }
+    },
+    {
+      "close": {}
+    },
+    {
+      "await_close": {
+        "step": 1
+      }
+    },
+    {
+      "await_run_end": {}
+    },
+    {
+      "release": {
+        "step": 1
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 1
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "turn-started"
+          },
+          {
+            "kind": "run-cancelled"
+          },
+          {
+            "kind": "session-closed"
+          }
+        ],
+        "lacks": [
+          {
+            "kind": "run-completed"
+          }
+        ],
+        "last": {
+          "kind": "session-closed"
+        }
+      }
+    },
+    {
+      "run": {
+        "state": "cancelled"
+      }
+    }
+  ]
+}

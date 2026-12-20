@@ -1,67 +1,59 @@
-export interface TapeAnnotation {
+/** Shared projection and the events accepted from the frame. */
+
+import type { Principal } from "@commonfabric/pattern-language";
+
+/** The range changes as a pair, independently of label and text. */
+
+export interface Annotation {
   id: string;
-  range: {
-    startSeconds: number;
-    endSeconds: number;
-  };
+  startSeconds: number;
+  endSeconds: number;
   label: string;
   note: string;
-  authorId: string;
   initialConfidence: number;
+  author?: Principal;
 }
 
-export interface ConfidenceAssessment {
+/** Independent readings retained in arrival order. */
+
+export interface Assessment {
   id: string;
   annotationId: string;
-  reviewerId: string;
+  reviewer: Principal;
   confidence: number;
 }
 
-export interface IframeInputData {
-  title: string;
-  recordingLabel: string;
-  durationSeconds: number;
+/** The frame receives only these inputs and capabilities. */
+
+export interface Contract {
+  inputs: {
+    annotations: Annotation[];
+    assessments: Assessment[];
+    selected: string;
+    lastAssessment: string;
+    started: boolean;
+  };
+  // deno-lint-ignore ban-types -- the guest asks for identity alone
+  self: {};
+  verbs: {
+    start: void;
+    annotate: {
+      newId: string;
+      startSeconds: number;
+      endSeconds: number;
+      label: string;
+      note: string;
+      initialConfidence: number;
+    };
+    edit: {
+      annotation: Annotation;
+      rangeChanged: boolean;
+      startSeconds: number;
+      endSeconds: number;
+      label: string;
+      note: string;
+    };
+    select: { annotation: Annotation };
+    assess: { annotation: Annotation; id: string; confidence: number };
+  };
 }
-
-export interface IframeStateData {
-  annotations: TapeAnnotation[];
-  assessments: ConfidenceAssessment[];
-}
-
-export interface IframeOutputData {
-  selectedAnnotationId: string | null;
-  lastAssessmentId: string | null;
-}
-
-export const DEFAULT_INPUT: IframeInputData = {
-  title: "Shared Tape Lab",
-  recordingLabel: "Synthetic marsh at dusk",
-  durationSeconds: 18,
-};
-
-export const DEFAULT_STATE: IframeStateData = {
-  annotations: [
-    {
-      id: "seed-frog-cluster",
-      range: { startSeconds: 3.2, endSeconds: 5.8 },
-      label: "Frog cluster",
-      note: "Three short calls above the low water tone.",
-      authorId: "field-guide",
-      initialConfidence: 0.82,
-    },
-    {
-      id: "seed-wing-rustle",
-      range: { startSeconds: 10.4, endSeconds: 12.1 },
-      label: "Wing rustle",
-      note: "A dry flutter crosses the right side of the sound field.",
-      authorId: "field-guide",
-      initialConfidence: 0.64,
-    },
-  ],
-  assessments: [],
-};
-
-export const DEFAULT_OUTPUT: IframeOutputData = {
-  selectedAnnotationId: null,
-  lastAssessmentId: null,
-};

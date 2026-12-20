@@ -414,7 +414,8 @@ describe("rapids-workflows", () => {
   it("publishes Labs binaries from CI without independently deploying a server", async () => {
     const ci = await workflow("deno.yml");
     expect(ci.jobs["attest-binaries"]).toBeDefined();
-    expect(ci.jobs["deploy-shell-staging"]).toBeDefined();
+    expect(ci.jobs["build-cf"]).toBeDefined();
+    expect(ci.jobs["deploy-shell-staging"]).toBeUndefined();
     expect(ci.jobs["deploy-rapids"]).toBeUndefined();
     for (const job of Object.values(ci.jobs)) {
       for (const step of job.steps) {

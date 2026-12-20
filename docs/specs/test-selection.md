@@ -949,7 +949,7 @@ reached in its member against what the same set reached on the default
 branch. A gate is a test in everything selection reads. It has an
 identity, of kind `gate`, owned by the member whose lines it counts and
 named for its set, the suite whose units it judges and that member, such as
-`coverage-gate workspace-unit/runtime/memory`. Two sets never share a gate's
+`coverage-gate workspace-unit/runtime/navigation`. Two sets never share a gate's
 identity, since two members can share an owner. Every run that reaches its
 verdict records it, and the publisher scores those records like any other
 identity's. A gate therefore earns a place in a pull request by its new real

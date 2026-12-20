@@ -1,0 +1,2037 @@
+//! Reads class-led windows and stores rows with their visibility keys.
+
+#![forbid(unsafe_code)]
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    sync::Arc,
+};
+
+use rusqlite::{Params, Row as SqlRow, params, params_from_iter, types::Value as Sql};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    LabelClassId,
+    schema::{
+        Access, Column, Index, RelationKey, Schema, Value, index_id, index_name, key,
+        packed::{Layout, Slot},
+        physical_index,
+    },
+};
+
+use super::{Catalog, Error, Result, Snapshot, Writer, connection::Database};
+
+pub(crate) const BLOB_THRESHOLD: usize = 512;
+const RANGE: usize = 512;
+const PRESENT: u8 = 0;
+const EXTERNAL: u8 = 1;
+const EXTERNAL_PREFIX_LEN: usize = 1 + BLOB_THRESHOLD + 1;
+const EXTERNAL_KEY_LEN: usize = EXTERNAL_PREFIX_LEN + 32;
+
+/// Labels that apply to a row as a whole.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RowLabels {
+    pub declared: LabelClassId,
+    pub derived: LabelClassId,
+    pub integrity: LabelClassId,
+    pub existence: LabelClassId,
+    pub link: LabelClassId,
+}
+
+/// Overrides for a reference's own label and integrity.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReferenceLabels {
+    pub link: LabelClassId,
+    pub supplier: LabelClassId,
+    pub requirement: LabelClassId,
+}
+
+/// A materialized row keyed by permanent field IDs for the trusted executor.
+/// A nested field with its own identifier occupies a separate slot from its root.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
+pub struct Row {
+    pub id: [u8; 32],
+    pub partition: u32,
+    pub owner: [u8; 32],
+    pub issuer: Option<[u8; 32]>,
+    pub labels: RowLabels,
+    pub expiry: Option<crate::TimestampSecs<i64>>,
+    pub version: i64,
+    pub occurrence: Option<Vec<u8>>,
+    pub fields: BTreeMap<u32, Value>,
+    pub field_labels: BTreeMap<u32, LabelClassId>,
+    pub reference_labels: BTreeMap<u32, ReferenceLabels>,
+    /// Decisions supplied by the kernel-facing writer, one class per index.
+    pub visibility: BTreeMap<Index, LabelClassId>,
+}
+
+impl Row {
+    /// STORE-73 includes only existence and the fields that decide this key.
+    /// The caller resolves class IDs in the dictionary of the current write.
+    pub fn index_label<'a>(
+        &self,
+        relation: &commonfabric_core_ir::plan::RelationDef,
+        index: Index,
+        resolve: impl Fn(u32) -> Option<&'a commonfabric_core_kernel::FactoredLabel>,
+    ) -> Option<commonfabric_core_kernel::FactoredLabel> {
+        use commonfabric_core_ir::plan::{IndexDef, OrderColumn, RelationSource, SearchIndexId};
+        let mut label = resolve(self.labels.existence)?.clone();
+        let mut include = |id: u32| {
+            let field = self
+                .field_labels
+                .get(&id)
+                .copied()
+                .unwrap_or(self.labels.derived);
+            label = label.join(resolve(field)?);
+            if matches!(self.fields.get(&id), Some(Value::Ref(_)))
+                || self.reference_labels.contains_key(&id)
+            {
+                let link = self
+                    .reference_labels
+                    .get(&id)
+                    .map_or(self.labels.link, |r| r.link);
+                label = label.join(resolve(link)?);
+            }
+            Some(())
+        };
+        match index {
+            Index::Owner => (),
+            Index::Inverse(id) => include(id)?,
+            Index::Declared(id) => match relation.indexes.get(&SearchIndexId(id))? {
+                IndexDef::Owner => (),
+                IndexDef::Inverse { reference } => include(reference.0)?,
+                IndexDef::Ordered { keys } => {
+                    for key in keys {
+                        match key.column {
+                            OrderColumn::Field { field } => include(field.0)?,
+                            OrderColumn::InputOrder => {
+                                if let RelationSource::Occurrences { order, .. } = relation.source {
+                                    include(order.0)?;
+                                }
+                            }
+                            OrderColumn::RowIdentity => (),
+                        }
+                    }
+                }
+                _ => return None,
+            },
+        }
+        Some(label)
+    }
+}
+
+/// A bounded seek over a single visibility class approved by the kernel.
+pub struct Window<'a> {
+    pub index: Index,
+    pub class: LabelClassId,
+    /// Equality predicates over consecutive leading index keys. `None` matches absence.
+    pub prefix: &'a [Option<Value>],
+    pub reverse: bool,
+    pub limit: u32,
+}
+
+/// Input for a second representation of a relation. Headers precede all
+/// decoded batches so references can resolve across batches. Each row
+/// belongs to one batch and batches may arrive out of order.
+pub enum ScanBatch<'a> {
+    Headers(&'a mut dyn Iterator<Item = ScanHeader>),
+    Rows(&'a [Row]),
+}
+
+/// Row identity, partition, and owner, before decoding field values.
+pub type ScanHeader = ([u8; 32], u32, [u8; 32]);
+
+#[derive(Clone, Copy)]
+pub(super) enum Observer<'a> {
+    Inline(&'a dyn Fn(ScanBatch<'_>)),
+    Parallel(&'a (dyn Fn(ScanBatch<'_>) + Sync)),
+}
+
+impl super::Reader {
+    /// Builds an image and exposes the scan to a concurrent consumer.
+    /// Observations are provisional until the load and installation succeed.
+    pub fn load_relation(
+        &mut self,
+        arena: &crate::image::MemoryAccounting,
+        relation: RelationKey,
+        columns: &crate::image::RelationColumnSpec,
+        observe: impl Fn(ScanBatch<'_>) + Sync,
+    ) -> Result<(
+        crate::image::Positions,
+        std::sync::Arc<crate::image::RelationImage>,
+    )> {
+        self.read(|s| {
+            let snapshot = Snapshot {
+                db: s.db,
+                catalog: s.catalog,
+                combined: s.combined,
+                observe: Some(Observer::Parallel(&observe)),
+            };
+            arena.load_relation_from_snapshot(&snapshot, relation, columns)
+        })
+    }
+}
+
+impl Snapshot<'_> {
+    /// Stops after one decoder range when deciding whether to share a scan.
+    pub fn multiple_ranges(&self, relation: RelationKey) -> Result<bool> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        Ok(!self
+            .db
+            .query(
+                &format!("SELECT 1 FROM {table} LIMIT 1 OFFSET {RANGE}"),
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty())
+    }
+
+    /// Hydrates on the caller's snapshot without parallel reader or decoder tasks.
+    pub fn load_inline(
+        &self,
+        arena: &crate::image::MemoryAccounting,
+        relation: RelationKey,
+        columns: &crate::image::RelationColumnSpec,
+        observe: impl FnMut(ScanBatch<'_>),
+    ) -> Result<(crate::image::Positions, Arc<crate::image::RelationImage>)> {
+        let observe = std::cell::RefCell::new(observe);
+        let snapshot = Snapshot {
+            observe: Some(Observer::Inline(&|batch| observe.borrow_mut()(batch))),
+            ..*self
+        };
+        arena.load_relation_from_snapshot(&snapshot, relation, columns)
+    }
+
+    /// Returns one row by primary identifier if present.
+    pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        previous_row(self.db, &table, id, schema)?
+            .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
+            .transpose()
+    }
+
+    /// Checks whether a new text site can start with no postings.
+    pub fn relation_is_empty(&self, relation: RelationKey) -> Result<bool> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        Ok(self
+            .db
+            .query(&format!("SELECT 1 FROM {table} LIMIT 1"), [], |_| Ok(()))?
+            .is_empty())
+    }
+
+    /// Reads a bounded backfill batch in stable identifier order (SEARCH-46).
+    pub fn text_backfill(&self, relation: RelationKey, after: &[u8]) -> Result<Vec<Row>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        let sql = format!(
+            "SELECT {} FROM {table} WHERE id > ? ORDER BY id LIMIT 1024",
+            schema.value_columns().join(", ")
+        );
+        let mut rows = Vec::new();
+        let mut bytes = 0;
+        self.db.scan(&sql, [after], |raw| {
+            let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
+            bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
+            rows.push(row);
+            // Finish the crossing row so even one oversized document advances the cursor.
+            Ok(bytes < 8 * 1024 * 1024)
+        })?;
+        Ok(rows)
+    }
+
+    /// Seeks a live prefix of a fixed-width index without reading row payloads.
+    pub fn window_ids(
+        &self,
+        relation: RelationKey,
+        window: Window<'_>,
+        now: i64,
+    ) -> Result<Vec<([u8; 32], u32)>> {
+        let schema = self.catalog.schema(relation)?;
+        let Some((query, access)) = window_query(relation, schema, &window, None)? else {
+            return Ok(vec![]);
+        };
+        if access.keys.iter().any(|&(column,_)| matches!(column, Column::Field(id) if schema.fields[&id].kind.external_column())) {
+            return Err(Error::Format("External order keys require a full window seek"));
+        }
+        let query = query.constrain("(expiry IS NULL OR expiry >= ?)", [integer(now)]);
+        let order = schema.order(access, window.reverse, window.prefix.len());
+        self.db.query(
+            &query.select("id, part", &order),
+            query.params(window.limit as usize),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
+    /// Loads every row in an installed relation inside the snapshot.
+    pub fn scan_relation(&self, relation: RelationKey) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_batches(relation, |batch| {
+            rows.extend(batch);
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// Delivers decoded ranges in identifier order while keeping all blob
+    /// lookups on the snapshot's connection. A failed scan invalidates all
+    /// provisional ranges, including those already observed by the caller.
+    pub(crate) fn scan_batches(
+        &self,
+        relation: RelationKey,
+        mut consume: impl FnMut(Vec<Row>) -> Result<()>,
+    ) -> Result<()> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        let select = format!(
+            "SELECT {} FROM {table} ORDER BY id",
+            schema.value_columns().join(", ")
+        );
+
+        let mut ranges = Vec::<Vec<RawRow>>::new();
+        self.db.scan(&select, [], |raw| {
+            if ranges.last().is_none_or(|rows| rows.len() == RANGE) {
+                ranges.push(Vec::new());
+            }
+            ranges.last_mut().unwrap().push(read_row(raw, schema)?);
+            Ok(true)
+        })?;
+        let (inline, parallel) = match self.observe {
+            Some(Observer::Inline(visit)) => (Some(visit), None),
+            Some(Observer::Parallel(visit)) => (None, Some(visit)),
+            None => (None, None),
+        };
+        if let Some(visit) = inline.or(parallel.map(|visit| visit as &dyn Fn(ScanBatch<'_>))) {
+            visit(ScanBatch::Headers(
+                &mut ranges
+                    .iter()
+                    .flatten()
+                    .map(|r| (r.row.id, r.row.partition, r.row.owner)),
+            ));
+        }
+        let catalog = self.catalog;
+        let table = table.as_str();
+        // Only blobs needed again must survive a range. Keep a single
+        // seek per distinct hash without pinning all payloads until EOF.
+        let mut last = HashMap::new();
+        let mut addresses = Vec::with_capacity(ranges.len());
+        for (i, part) in ranges.iter().enumerate() {
+            let mut keys = Vec::new();
+            for row in part {
+                row.visit_blobs(catalog, table, schema, |hash| keys.push(hash))?;
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            last.extend(keys.iter().map(|&hash| (hash, i)));
+            addresses.push(keys);
+        }
+        let mut fetched = HashMap::new();
+        let count = ranges.len();
+        let mut attempts = vec![0; count];
+        let width = if count <= 1 || inline.is_some() {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+        };
+        let result = std::thread::scope(|scope| -> Result<()> {
+            let mut tasks = VecDeque::<std::thread::ScopedJoinHandle<'_, Result<Vec<Row>>>>::new();
+            for (i, ((part, keys), attempted)) in ranges
+                .into_iter()
+                .zip(addresses)
+                .zip(&mut attempts)
+                .enumerate()
+            {
+                if tasks.len() == width {
+                    consume(
+                        tasks
+                            .pop_front()
+                            .unwrap()
+                            .join()
+                            .map_err(|_| Error::Format("Row decoder failed"))??,
+                    )?;
+                }
+                let values = BlobCache::fetch(self.db, keys, &mut fetched)?;
+                for (hash, _) in &values {
+                    if last[hash] == i {
+                        fetched.remove(hash);
+                    }
+                }
+                let decode = move || -> Result<Vec<Row>> {
+                    let mut blobs = BlobCache::verify(values);
+                    let decoded = part
+                        .into_iter()
+                        .map(|row| {
+                            *attempted += 1;
+                            row.decode_with_blobs(None, catalog, table, schema, &mut blobs)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    if let Some(visit) = parallel {
+                        visit(ScanBatch::Rows(&decoded));
+                    }
+                    Ok(decoded)
+                };
+                if width == 1 {
+                    let decoded = decode()?;
+                    if let Some(visit) = inline {
+                        visit(ScanBatch::Rows(&decoded));
+                    }
+                    consume(decoded)?;
+                    continue;
+                }
+                if i + 1 == count {
+                    let last = decode();
+                    for task in tasks {
+                        consume(
+                            task.join()
+                                .map_err(|_| Error::Format("Row decoder failed"))??,
+                        )?;
+                    }
+                    consume(last?)?;
+                    break;
+                }
+                tasks.push_back(std::thread::Builder::new().spawn_scoped(scope, decode)?);
+            }
+            Ok(())
+        });
+        let rows_decoded = attempts.into_iter().sum();
+        self.db.include_work(super::Work {
+            rows_decoded,
+            hydration_rows: if self.observe.is_some() {
+                rows_decoded
+            } else {
+                0
+            },
+            ..Default::default()
+        });
+        result
+    }
+
+    /// Returns up to the requested number of rows in one class and key range.
+    pub fn window(&self, relation: RelationKey, window: Window<'_>) -> Result<Vec<Row>> {
+        self.scoped_window(relation, window, None)
+    }
+
+    /// Restricts the ordered range before LIMIT and decoding. A projection
+    /// keeps a row through its expiry second, as client materialization does.
+    pub fn scoped_window(
+        &self,
+        relation: RelationKey,
+        window: Window<'_>,
+        scope: Option<(&[u8; 32], i64)>,
+    ) -> Result<Vec<Row>> {
+        let schema = self.catalog.schema(relation)?;
+        let Some((query, access)) = window_query(relation, schema, &window, scope)? else {
+            return Ok(Vec::new());
+        };
+        if window.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut read = WindowRead {
+            db: self.db,
+            schema,
+            access,
+            reverse: window.reverse,
+            limit: window.limit as usize,
+            columns: schema.value_columns().join(", "),
+            blobs: BlobCache::default(),
+            rows: Vec::new(),
+        };
+        read.seek(&query, window.prefix.len())?;
+        let table = schema.table(relation);
+        read.rows
+            .into_iter()
+            .map(|raw| {
+                raw.decode_with_blobs(Some(self.db), self.catalog, &table, schema, &mut read.blobs)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+struct Seek {
+    source: String,
+    filters: String,
+    parameters: Vec<Sql>,
+}
+
+impl Seek {
+    fn scoped(self, scope: Option<(&[u8; 32], i64)>) -> Self {
+        match scope {
+            None => self,
+            Some((owner, now)) => self.constrain(
+                "owner = ? AND part = 0 AND (expiry IS NULL OR expiry >= ?)",
+                [blob(owner), integer(now)],
+            ),
+        }
+    }
+
+    fn constrain(mut self, filter: &str, parameters: impl IntoIterator<Item = Sql>) -> Self {
+        self.filters.push_str(" AND ");
+        self.filters.push_str(filter);
+        self.parameters.extend(parameters);
+        self
+    }
+
+    fn select(&self, columns: &str, order: &str) -> String {
+        let order = if order.is_empty() {
+            String::new()
+        } else {
+            format!(" ORDER BY {order}")
+        };
+        format!(
+            "SELECT {columns} FROM {} WHERE {}{order} LIMIT ?",
+            self.source, self.filters
+        )
+    }
+
+    fn params(&self, limit: usize) -> impl Params + '_ {
+        params_from_iter(
+            self.parameters
+                .iter()
+                .cloned()
+                .chain([integer(limit as i64)]),
+        )
+    }
+}
+
+/// Directory reads fix the owner and partition. The reverse index also
+/// lets class discovery jump to the next class within this owner, even
+/// when the owner has no rows and siblings have many distinct classes.
+pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<String> {
+    let mut indexes = Vec::new();
+    let table = schema.table(relation);
+    for (column, condition) in schema.projection_labels() {
+        indexes.push(format!(
+            "CREATE INDEX IF NOT EXISTS {table}_admit_{column} ON {table} (owner, {column}) WHERE {condition}"
+        ));
+    }
+    for (name, access) in &schema.indexes {
+        let by_owner = access.keys == [(Column::Owner, false)];
+        for reverse in [false, true] {
+            if by_owner && !reverse {
+                // The global index already starts with visibility and owner.
+                continue;
+            }
+            let physical = physical_index(&table, name, reverse);
+            let prefix = if reverse {
+                format!("owner, v_{name}")
+            } else {
+                format!("v_{name}, owner")
+            };
+            let order = schema.order(access, reverse, usize::from(by_owner));
+            indexes.push(format!(
+                "CREATE INDEX IF NOT EXISTS {physical}_scoped ON {table} ({prefix}, {order}) WHERE part=0"
+            ));
+        }
+    }
+    indexes
+}
+
+/// Global windows need key order across owners. Directory windows fix
+/// both the visibility class and owner before the first order component.
+pub(super) fn cover_windows(
+    db: &Database,
+    plan: &commonfabric_core_ir::plan::ExecutablePlan,
+    relation: RelationKey,
+    schema: &Schema,
+) -> Result<()> {
+    use commonfabric_core_ir::plan::{IndexDef, Operator};
+    let table = schema.table(relation);
+    for ddl in projection_indexes(relation, schema) {
+        db.batch(&ddl)?;
+    }
+    for (&id, definition) in &plan.relations[&relation.relation].indexes {
+        let IndexDef::Ordered { keys } = definition else {
+            continue;
+        };
+        if !plan.queries.values().any(|query| {
+            query.nodes.iter().any(|node| {
+                let Operator::Window { from, spec } = &node.operator else {
+                    return false;
+                };
+                let input = query.nodes.get(from.node.0 as usize);
+                spec.order == *keys
+                    && matches!(
+                        input.map(|n| &n.operator),
+                        Some(Operator::Scan { relation: source }) if *source == relation.relation
+                    )
+            })
+        }) {
+            continue;
+        }
+        let name = index_name(Index::Declared(id.0));
+        let base = physical_index(&table, &name, false);
+        let access = &schema.indexes[&name];
+        let order = schema.order(access, false, 0);
+        let visibility = format!("v_{name}");
+        for scoped in [false, true] {
+            let physical = if scoped {
+                format!("{base}_scoped")
+            } else {
+                base.clone()
+            };
+            let mut payload = schema.value_columns();
+            payload.retain(|column| {
+                column != "id"
+                    && (!scoped || column != "owner")
+                    && column != &visibility
+                    && !access
+                        .keys
+                        .iter()
+                        .any(|&(key, _)| schema.column(key).1 == *column)
+            });
+            let ddl = if scoped {
+                format!(
+                    "CREATE INDEX {physical} ON {table} (v_{name}, owner, {order}, {}) WHERE part=0",
+                    payload.join(", ")
+                )
+            } else {
+                format!(
+                    "CREATE INDEX {physical} ON {table} (v_{name}, {order}, {})",
+                    payload.join(", ")
+                )
+            };
+            let current = db.query(
+                "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?",
+                [&physical],
+                |row| row.get::<_, String>(0),
+            )?;
+            if current.first() != Some(&ddl) {
+                db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn window_query<'a>(
+    relation: RelationKey,
+    schema: &'a Schema,
+    window: &Window<'_>,
+    scope: Option<(&[u8; 32], i64)>,
+) -> Result<Option<(Seek, &'a Access)>> {
+    let table = schema.table(relation);
+    let name = index_name(window.index);
+    let Some(access) = schema.indexes.get(&name) else {
+        return Err(Error::Format("Index is absent from the installed relation"));
+    };
+    if window.prefix.len() > access.keys.len() {
+        return Err(Error::Format("Seek prefix exceeds its index key"));
+    }
+    let mut parameters = vec![integer(window.class)];
+    let mut filters = vec![format!("v_{name} = ?")];
+    for (&(column, _), value) in access.keys.iter().zip(window.prefix) {
+        let (name, order, kind) = schema.column(column);
+        if matches!(column, Column::Field(_) | Column::Occurrence) {
+            filters.push(format!("({name} IS NULL) = ?"));
+            parameters.push(integer(key::presence(value.as_ref())));
+        }
+        if let Some(value) = value {
+            if let Column::Field(id) = column
+                && !schema.fields[&id].accepts(value)
+            {
+                return Err(key::InvalidKey.into());
+            }
+            let stored = kind.store(value)?;
+            if matches!(column, Column::Field(_)) && kind.external_column() {
+                parameters.push(Sql::Blob(column_key(&stored, external_hash(&stored))));
+            } else {
+                parameters.push(Sql::Blob(kind.order_bytes(&stored).to_vec()));
+            }
+            filters.push(format!("{order} = ?"));
+        } else if matches!(column, Column::Owner | Column::Id) {
+            return Ok(None);
+        } else {
+            filters.push(format!("{order} IS NULL"));
+        }
+    }
+    let mut physical = physical_index(&table, &name, window.reverse);
+    if scope.is_some() && (window.reverse || access.keys != [(Column::Owner, false)]) {
+        physical.push_str("_scoped");
+    }
+    Ok(Some((
+        Seek {
+            source: format!("{table} INDEXED BY {physical}"),
+            filters: filters.join(" AND "),
+            parameters,
+        }
+        .scoped(scope),
+        access,
+    )))
+}
+
+struct WindowRead<'a> {
+    db: &'a Database,
+    schema: &'a Schema,
+    access: &'a Access,
+    reverse: bool,
+    limit: usize,
+    columns: String,
+    blobs: BlobCache,
+    rows: Vec<RawRow>,
+}
+
+impl WindowRead<'_> {
+    fn external(&self, column: Column) -> bool {
+        matches!(column, Column::Field(id) if self.schema.fields[&id].kind.external_column())
+    }
+
+    fn remaining(&self) -> usize {
+        self.limit - self.rows.len()
+    }
+
+    fn seek(&mut self, query: &Seek, position: usize) -> Result<()> {
+        if !self.access.keys[position..]
+            .iter()
+            .any(|&(column, _)| self.external(column))
+        {
+            let order = self.schema.order(self.access, self.reverse, position);
+            self.rows.extend(select_rows(
+                self.db,
+                &query.select(&self.columns, &order),
+                query.params(self.remaining()),
+                self.schema,
+            )?);
+            return Ok(());
+        }
+
+        let (column, descending) = self.access.keys[position];
+        let (name, key, _) = self.schema.column(column);
+        let nullable = matches!(column, Column::Field(_) | Column::Occurrence);
+        let present = if nullable {
+            query
+                .clone()
+                .constrain(&format!("({name} IS NULL) = 0"), [])
+        } else {
+            query.clone()
+        };
+        let descending = descending ^ self.reverse;
+        let direction = if descending { "DESC" } else { "ASC" };
+        let order = format!("{key} {direction}");
+        let after = if descending { "<" } else { ">" };
+        let mut next = present.clone();
+
+        while self.remaining() > 0 {
+            let Some(value) = self.first_key(&next, &key, &order)? else {
+                break;
+            };
+            if self.external(column) && external_prefix(&value).is_some() {
+                // The prefix and external tag bound a contiguous run of hash keys.
+                let low = value[..EXTERNAL_PREFIX_LEN].to_vec();
+                let mut high = low.clone();
+                high[EXTERNAL_PREFIX_LEN - 1] += 1;
+                let group = if descending {
+                    present
+                        .clone()
+                        .constrain(&format!("{key} >= ?"), [blob(&low)])
+                } else {
+                    present
+                        .clone()
+                        .constrain(&format!("{key} < ?"), [blob(&high)])
+                };
+                let keys = self.external_keys(&group, &key, &order, after, value, descending)?;
+                for value in keys {
+                    self.seek(
+                        &present
+                            .clone()
+                            .constrain(&format!("{key} = ?"), [Sql::Blob(value)]),
+                        position + 1,
+                    )?;
+                    if self.remaining() == 0 {
+                        break;
+                    }
+                }
+                next = if descending {
+                    present
+                        .clone()
+                        .constrain(&format!("{key} < ?"), [Sql::Blob(low)])
+                } else {
+                    present
+                        .clone()
+                        .constrain(&format!("{key} >= ?"), [Sql::Blob(high)])
+                };
+            } else {
+                self.seek(
+                    &present
+                        .clone()
+                        .constrain(&format!("{key} = ?"), [blob(&value)]),
+                    position + 1,
+                )?;
+                next = present
+                    .clone()
+                    .constrain(&format!("{key} {after} ?"), [Sql::Blob(value)]);
+            }
+        }
+
+        if nullable && self.remaining() > 0 {
+            let absent = query
+                .clone()
+                .constrain(&format!("({name} IS NULL) = 1 AND {key} IS NULL"), []);
+            if !self
+                .db
+                .query(&absent.select("1", ""), absent.params(1), |_| Ok(()))?
+                .is_empty()
+            {
+                self.seek(&absent, position + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn first_key(&self, query: &Seek, key: &str, order: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .db
+            .query(&query.select(key, order), query.params(1), |row| row.get(0))?
+            .pop())
+    }
+
+    fn external_keys(
+        &mut self,
+        group: &Seek,
+        key: &str,
+        order: &str,
+        after: &str,
+        first: Vec<u8>,
+        descending: bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut keys = vec![first];
+        loop {
+            // A strict bound jumps over every row with the same hash.
+            let next = group.clone().constrain(
+                &format!("{key} {after} ?"),
+                [blob(keys.last().expect("first group key"))],
+            );
+            let Some(value) = self.first_key(&next, key, order)? else {
+                break;
+            };
+            keys.push(value);
+        }
+        if keys.len() > 1 {
+            for key in &keys {
+                load_column(self.db, &mut self.blobs, key)?;
+            }
+            keys.sort_unstable_by(|left, right| {
+                let left = &self.blobs.bytes[&left[EXTERNAL_PREFIX_LEN..]];
+                let right = &self.blobs.bytes[&right[EXTERNAL_PREFIX_LEN..]];
+                if descending {
+                    right.cmp(left)
+                } else {
+                    left.cmp(right)
+                }
+            });
+        }
+        Ok(keys)
+    }
+}
+
+impl Writer<'_> {
+    /// Returns one row by primary identifier inside the active write transaction.
+    pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        previous_row(self.db, &table, id, schema)?
+            .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
+            .transpose()
+    }
+
+    /// Inserts or replaces a row and clears its prior exact deadline bindings.
+    pub fn upsert(&self, relation: RelationKey, row: &Row) -> Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Row(
+                relation.lineage.0,
+                relation.relation.0,
+                Box::new(row.clone()),
+            )
+        });
+        self.write_row(relation, row, None)
+    }
+
+    /// Inserts a row absent in the sequencer snapshot. The primary key
+    /// checks absence again inside the writer transaction.
+    pub(crate) fn insert_new(
+        &self,
+        relation: RelationKey,
+        row: &Row,
+        sql: &mut String,
+    ) -> Result<()> {
+        self.write_row(relation, row, Some(sql))
+    }
+
+    fn write_row(
+        &self,
+        relation: RelationKey,
+        row: &Row,
+        insert: Option<&mut String>,
+    ) -> Result<()> {
+        self.row_operation(|| {
+            let schema = self.catalog.schema(relation)?;
+            let table = schema.table(relation);
+            let aggregates = self.catalog.aggregates.contains_key(&relation);
+            let files = schema.can_hold_files();
+            if aggregates || files {
+                let prior = if insert.is_none() {
+                    self.get(relation, &row.id)?
+                } else {
+                    None
+                };
+                if files {
+                    super::files::change(self.db, prior.as_ref(), Some(row))?;
+                }
+                if aggregates {
+                    self.update_aggregates(relation, prior.as_ref(), Some(row))?;
+                }
+            }
+            if insert.is_none() {
+                super::sender::refresh(self.db, relation, schema, row)?;
+            }
+            write_values(self.db, self.catalog, &table, &table, schema, row, insert)?;
+            clear_row_deadlines(self.db, relation, &row.id)
+        })
+    }
+
+    /// Deletes a row and releases its large value references and deadline bindings.
+    pub fn delete(&self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
+        self.row_operation(|| {
+            let schema = self.catalog.schema(relation)?;
+            let table = schema.table(relation);
+            let Some(prior) = previous_row(self.db, &table, id, schema)? else {
+                return Ok(false);
+            };
+            let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
+            let aggregates = self.catalog.aggregates.contains_key(&relation);
+            let files = schema.can_hold_files();
+            if aggregates || files {
+                let before = prior.decode(self.db, self.catalog, &table, schema)?;
+                if files {
+                    super::files::change(self.db, Some(&before), None)?;
+                }
+                if aggregates {
+                    self.update_aggregates(relation, Some(&before), None)?;
+                }
+            }
+            self.db
+                .execute(&format!("DELETE FROM {table} WHERE id = ?"), [id])?;
+            for hash in hashes {
+                release_blob(self.db, &hash)?;
+            }
+            super::sender::remove(self.db, (relation, *id))?;
+            clear_row_deadlines(self.db, relation, id)?;
+            if self.catalog.collaborative {
+                crate::sequencer::text::remove(self.db, relation, *id)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Finds expiry candidates for the engine in expiry order.
+    pub fn expiring(
+        &self,
+        relation: RelationKey,
+        through: i64,
+        limit: u32,
+    ) -> Result<Vec<[u8; 32]>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        self.db.query(
+            &format!(
+                "SELECT id FROM {table} INDEXED BY {table}_exp
+                WHERE expiry IS NOT NULL AND expiry <= ? ORDER BY expiry, id LIMIT ?"
+            ),
+            params![through, limit],
+            |row| row.get(0),
+        )
+    }
+}
+
+fn clear_row_deadlines(db: &Database, relation: RelationKey, id: &[u8; 32]) -> Result<()> {
+    db.execute(
+        "DELETE FROM label_deadlines WHERE lineage = ? AND relation = ? AND row_id = ?",
+        params![relation.lineage.0, relation.relation.0, id],
+    )?;
+    Ok(())
+}
+
+pub(super) struct RawRow {
+    row: Row,
+    payload: Vec<u8>,
+    columns: BTreeMap<u32, Vec<u8>>,
+}
+
+impl RawRow {
+    pub(super) fn decode(
+        self,
+        db: &Database,
+        catalog: &Catalog,
+        table: &str,
+        schema: &Schema,
+    ) -> Result<Row> {
+        self.decode_with_blobs(Some(db), catalog, table, schema, &mut BlobCache::default())
+    }
+
+    fn decode_with_blobs(
+        self,
+        db: Option<&Database>,
+        catalog: &Catalog,
+        table: &str,
+        schema: &Schema,
+        blobs: &mut BlobCache,
+    ) -> Result<Row> {
+        let mut row = self.row;
+        if let Some(db) = db {
+            db.record_decode();
+        }
+        let layout = catalog.layout(table, Layout::payload_layout(&self.payload)?)?;
+        let mut query_error = None;
+        let unpacked = layout.decode_with(&self.payload, |hash, kind| match blobs.get(db, hash) {
+            Ok(bytes) => bytes.map(|bytes| kind.load(bytes)),
+            Err(error) => {
+                query_error = Some(error);
+                None
+            }
+        });
+        if let Some(error) = query_error {
+            return Err(error);
+        }
+        row.fields = unpacked?;
+        for (&field, value) in &self.columns {
+            let kind = schema.fields[&field].kind;
+            let stored = if kind.external_column() {
+                column_bytes(db, blobs, value)?
+            } else {
+                value.as_slice()
+            };
+            row.fields.insert(field, kind.load(stored)?);
+        }
+        Ok(row)
+    }
+
+    pub(super) fn blob_hashes(
+        &self,
+        catalog: &Catalog,
+        table: &str,
+        schema: &Schema,
+    ) -> Result<BTreeSet<[u8; 32]>> {
+        let mut hashes = BTreeSet::new();
+        self.visit_blobs(catalog, table, schema, |hash| {
+            hashes.insert(hash);
+        })?;
+        Ok(hashes)
+    }
+
+    fn visit_blobs(
+        &self,
+        catalog: &Catalog,
+        table: &str,
+        schema: &Schema,
+        mut visit: impl FnMut([u8; 32]),
+    ) -> Result<()> {
+        let layout = catalog.layout(table, Layout::payload_layout(&self.payload)?)?;
+        layout.slots(&self.payload, |_, _, _, slot| {
+            if let Slot::External(hash) = slot {
+                visit(*hash);
+            }
+        })?;
+        for (&field, bytes) in &self.columns {
+            if schema.fields[&field].kind.external_column()
+                && let Slot::External(hash) = column_slot(bytes)?
+            {
+                visit(*hash);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn select_rows(
+    db: &Database,
+    sql: &str,
+    parameters: impl Params,
+    schema: &Schema,
+) -> Result<Vec<RawRow>> {
+    db.query(sql, parameters, |raw| read_row(raw, schema))
+}
+
+fn read_row(raw: &SqlRow<'_>, schema: &Schema) -> rusqlite::Result<RawRow> {
+    let mut row = Row {
+        id: raw.get(0)?,
+        partition: raw.get(1)?,
+        owner: raw.get(2)?,
+        issuer: raw.get(3)?,
+        labels: RowLabels {
+            declared: raw.get(4)?,
+            derived: raw.get(5)?,
+            integrity: raw.get(6)?,
+            existence: raw.get(7)?,
+            link: raw.get(8)?,
+        },
+        expiry: raw.get::<_, Option<i64>>(9)?.map(crate::TimestampSecs),
+        version: raw.get(10)?,
+        occurrence: raw.get(11)?,
+        fields: BTreeMap::new(),
+        field_labels: BTreeMap::new(),
+        reference_labels: BTreeMap::new(),
+        visibility: BTreeMap::new(),
+    };
+    let mut columns = BTreeMap::new();
+    let mut slot = crate::schema::HEADER.len();
+    for (&id, def) in &schema.fields {
+        if def.column {
+            if let Some(value) = raw.get(slot)? {
+                columns.insert(id, value);
+            }
+            slot += 1;
+        }
+        if let Some(label) = raw.get(slot)? {
+            row.field_labels.insert(id, label);
+        }
+        slot += 1;
+        if def.reference {
+            if let Some(bytes) = raw.get::<_, Option<[u8; 12]>>(slot)? {
+                row.reference_labels.insert(
+                    id,
+                    ReferenceLabels {
+                        link: u32::from_be_bytes(bytes[0..4].try_into().expect("four bytes")),
+                        supplier: u32::from_be_bytes(bytes[4..8].try_into().expect("four bytes")),
+                        requirement: u32::from_be_bytes(
+                            bytes[8..12].try_into().expect("four bytes"),
+                        ),
+                    },
+                );
+            }
+            slot += 1;
+        }
+    }
+    for name in schema.indexes.keys() {
+        row.visibility.insert(index_id(name), raw.get(slot)?);
+        slot += 1;
+    }
+    Ok(RawRow {
+        row,
+        payload: raw.get(12)?,
+        columns,
+    })
+}
+
+pub(super) fn upsert(
+    db: &Database,
+    catalog: &Catalog,
+    relation: &str,
+    table: &str,
+    schema: &Schema,
+    row: &Row,
+) -> Result<()> {
+    write_values(db, catalog, relation, table, schema, row, None)
+}
+
+fn write_values(
+    db: &Database,
+    catalog: &Catalog,
+    relation: &str,
+    table: &str,
+    schema: &Schema,
+    row: &Row,
+    insert: Option<&mut String>,
+) -> Result<()> {
+    if row
+        .fields
+        .keys()
+        .chain(row.field_labels.keys())
+        .any(|id| !schema.fields.contains_key(id))
+        || row.reference_labels.keys().any(|id| {
+            !schema.fields.get(id).is_some_and(|field| field.reference)
+                || !row.fields.contains_key(id)
+        })
+    {
+        return Err(Error::Format(
+            "Row contains a value or label outside its relation schema",
+        ));
+    }
+    if row.visibility.len() != schema.indexes.len() {
+        return Err(Error::Format(
+            "A row must carry exactly one visibility class per index",
+        ));
+    }
+    let mut fields = Cow::Borrowed(&row.fields);
+    schema
+        .normalize_values(&mut fields)
+        .map_err(Error::Format)?;
+    let packed = fields
+        .iter()
+        .filter(|(id, _)| !schema.fields[id].column)
+        .map(|(&id, value)| (id, value.clone()))
+        .collect();
+    let layout = catalog.layout(relation, schema.layout)?;
+    let mut blobs = BTreeMap::<[u8; 32], Vec<u8>>::new();
+    let mut externalize = |bytes: &[u8]| {
+        let hash = external_hash(bytes)?;
+        blobs.entry(hash).or_insert_with(|| bytes.to_vec());
+        Some(hash)
+    };
+    let payload = layout.encode(&packed, &mut externalize)?;
+    let change_blobs = insert.is_none()
+        && (schema
+            .fields
+            .values()
+            .any(|field| field.column && field.kind.external_column())
+            || catalog
+                .layouts
+                .values()
+                .any(|(owner, layout)| owner == relation && !layout.fields().is_empty()));
+    let prior = if change_blobs {
+        previous_row(db, table, &row.id, schema)?
+    } else {
+        None
+    };
+    // SQLite rewrites both directions of every index whose columns
+    // appear in SET. Skip unchanged keys when updating a packed field.
+    let mut unchanged = BTreeSet::new();
+    if let Some(prior) = &prior {
+        // Partial indexes also depend on columns used by their predicates.
+        if prior.row.partition == row.partition {
+            unchanged.insert("part".to_owned());
+        }
+        if prior.row.labels.existence == row.labels.existence {
+            unchanged.insert("exist".to_owned());
+        }
+        if prior.row.labels.derived == row.labels.derived {
+            unchanged.insert("deriv".to_owned());
+        }
+        if prior.row.owner == row.owner {
+            unchanged.insert("owner".to_owned());
+        }
+        if prior.row.occurrence == row.occurrence {
+            unchanged.insert("occurrence".to_owned());
+        }
+    }
+    let mut values = vec![
+        blob(&row.id),
+        integer(row.partition),
+        blob(&row.owner),
+        row.issuer.as_ref().map_or(Sql::Null, |id| blob(id)),
+        integer(row.labels.declared),
+        integer(row.labels.derived),
+        integer(row.labels.integrity),
+        integer(row.labels.existence),
+        integer(row.labels.link),
+        row.expiry.map_or(Sql::Null, |t| integer(t.0)),
+        integer(row.version),
+        row.occurrence.as_ref().map_or(Sql::Null, |key| blob(key)),
+        Sql::Blob(payload),
+    ];
+    for (&id, field) in &schema.fields {
+        if field.column {
+            let value = fields
+                .get(&id)
+                .map(|value| field.kind.store(value))
+                .transpose()?;
+            let stored = value.map(|bytes| {
+                if field.kind.external_column() {
+                    column_key(&bytes, externalize(&bytes))
+                } else {
+                    bytes
+                }
+            });
+            if prior
+                .as_ref()
+                .is_some_and(|prior| prior.columns.get(&id) == stored.as_ref())
+            {
+                unchanged.insert(format!("f_{id}"));
+            }
+            values.push(stored.map_or(Sql::Null, Sql::Blob));
+        }
+        if prior
+            .as_ref()
+            .is_some_and(|prior| prior.row.field_labels.get(&id) == row.field_labels.get(&id))
+        {
+            unchanged.insert(format!("l_{id}"));
+        }
+        values.push(
+            row.field_labels
+                .get(&id)
+                .copied()
+                .map_or(Sql::Null, integer),
+        );
+        if field.reference {
+            let labels = row.reference_labels.get(&id).map_or(Sql::Null, |label| {
+                Sql::Blob(
+                    [label.link, label.supplier, label.requirement]
+                        .into_iter()
+                        .flat_map(u32::to_be_bytes)
+                        .collect(),
+                )
+            });
+            values.push(labels);
+        }
+    }
+    for name in schema.indexes.keys() {
+        let label = row
+            .visibility
+            .get(&index_id(name))
+            .ok_or(Error::Format("A row is missing an index visibility class"))?;
+        if prior
+            .as_ref()
+            .is_some_and(|prior| prior.row.visibility[&index_id(name)] == *label)
+        {
+            unchanged.insert(format!("v_{name}"));
+        }
+        values.push(integer(*label));
+    }
+    let mut old = prior
+        .as_ref()
+        .map(|prior| prior.blob_hashes(catalog, relation, schema))
+        .transpose()?
+        .unwrap_or_default();
+    for (hash, bytes) in blobs {
+        if !old.remove(&hash) {
+            retain_blob(db, &hash, &bytes)?;
+        }
+    }
+
+    if let Some(sql) = insert {
+        if sql.is_empty() {
+            let columns = schema.value_columns();
+            *sql = format!(
+                "INSERT INTO {table} ({}) VALUES ({})",
+                columns.join(", "),
+                vec!["?"; columns.len()].join(", ")
+            );
+        }
+        db.execute(sql, params_from_iter(values))?;
+        return Ok(());
+    }
+    let columns = schema.value_columns();
+    let placeholders = vec!["?"; columns.len()].join(", ");
+    let updates = columns[1..]
+        .iter()
+        .filter(|name| !unchanged.contains(*name))
+        .map(|name| format!("{name} = excluded.{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    db.execute(
+        &format!(
+            "INSERT INTO {table} ({}) VALUES ({placeholders})
+            ON CONFLICT (id) DO UPDATE SET {updates}",
+            columns.join(", ")
+        ),
+        params_from_iter(values),
+    )?;
+    for hash in old {
+        release_blob(db, &hash)?;
+    }
+    Ok(())
+}
+
+/// Encodes the bytes SQLite compares and the reference used to load large values.
+pub(crate) fn column_key(bytes: &[u8], hash: Option<[u8; 32]>) -> Vec<u8> {
+    let mut key = Vec::with_capacity(hash.map_or(1 + bytes.len(), |_| EXTERNAL_KEY_LEN));
+    key.push(PRESENT);
+    if let Some(hash) = hash {
+        key.extend(&bytes[..BLOB_THRESHOLD]);
+        key.push(EXTERNAL);
+        key.extend(hash);
+    } else {
+        key.extend(bytes);
+    }
+    key
+}
+
+/// Returns the durable blob address for an oversized stored value.
+pub(crate) fn external_hash(bytes: &[u8]) -> Option<[u8; 32]> {
+    (bytes.len() > BLOB_THRESHOLD).then(|| Sha256::digest(bytes).into())
+}
+
+fn external_prefix(value: &[u8]) -> Option<&[u8]> {
+    (value.len() == EXTERNAL_KEY_LEN
+        && value[0] == PRESENT
+        && value[EXTERNAL_PREFIX_LEN - 1] == EXTERNAL)
+        .then(|| &value[1..1 + BLOB_THRESHOLD])
+}
+
+pub(crate) fn column_hash(bytes: &[u8]) -> Result<[u8; 32]> {
+    match column_slot(&column_key(bytes, None))? {
+        Slot::External(hash) => Ok(*hash),
+        _ => Err(Error::Format("Expected an external column")),
+    }
+}
+
+fn column_slot(value: &[u8]) -> Result<Slot<'_>> {
+    match value.split_first() {
+        Some((&PRESENT, bytes)) if bytes.len() <= BLOB_THRESHOLD => Ok(Slot::Inline(bytes)),
+        _ if external_prefix(value).is_some() => Ok(Slot::External(
+            value[EXTERNAL_PREFIX_LEN..]
+                .try_into()
+                .expect("digest length"),
+        )),
+        _ => Err(Error::Format("Invalid column value tag or length")),
+    }
+}
+
+type BlobBytes = Option<Arc<[u8]>>;
+type BlobEntry = ([u8; 32], BlobBytes);
+
+#[derive(Default)]
+pub(crate) struct BlobCache {
+    bytes: HashMap<[u8; 32], BlobBytes>,
+}
+
+const FETCH_BLOB: &str = "SELECT bytes FROM blobs WHERE hash = ?";
+
+impl BlobCache {
+    /// Keep a single seek per address, even across decode ranges. The
+    /// reader retains the bytes and each worker verifies its own input.
+    fn fetch(
+        db: &Database,
+        keys: Vec<[u8; 32]>,
+        fetched: &mut HashMap<[u8; 32], BlobBytes>,
+    ) -> Result<Vec<BlobEntry>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        fetched.reserve(keys.len());
+        let mut values = Vec::with_capacity(keys.len());
+        db.run(|conn| {
+            let mut statement = conn.prepare_cached(FETCH_BLOB)?;
+            for hash in keys {
+                let value = match fetched.entry(hash) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let mut bytes = None;
+                        db.visit_rows(&mut statement, [&hash], |row| {
+                            bytes = Some(Arc::from(blob_bytes(row)?));
+                            Ok(false)
+                        })?;
+                        entry.insert(bytes)
+                    }
+                };
+                values.push((hash, value.clone()));
+            }
+            Ok(())
+        })?;
+        Ok(values)
+    }
+
+    fn verify(values: Vec<BlobEntry>) -> Self {
+        Self {
+            bytes: values
+                .into_iter()
+                .map(|(hash, bytes)| (hash, bytes.filter(|v| Sha256::digest(v).as_slice() == hash)))
+                .collect(),
+        }
+    }
+
+    fn get(&mut self, db: Option<&Database>, hash: &[u8; 32]) -> Result<Option<&[u8]>> {
+        let bytes = match self.bytes.entry(*hash) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let Some(bytes) =
+                    verified_blob(db.ok_or(Error::Format("Missing scanned blob"))?, hash)?
+                else {
+                    return Ok(None);
+                };
+                entry.insert(Some(bytes))
+            }
+        };
+        Ok(bytes.as_deref())
+    }
+}
+
+pub(crate) fn load_column<'a>(
+    db: &Database,
+    blobs: &'a mut BlobCache,
+    value: &'a [u8],
+) -> Result<&'a [u8]> {
+    column_bytes(Some(db), blobs, value)
+}
+
+fn column_bytes<'a>(
+    db: Option<&Database>,
+    blobs: &'a mut BlobCache,
+    value: &'a [u8],
+) -> Result<&'a [u8]> {
+    match column_slot(value)? {
+        Slot::Inline(bytes) => Ok(bytes),
+        Slot::External(hash) => {
+            let bytes = blobs.get(db, hash)?.ok_or(Error::Format(
+                "A column references an invalid or unknown large value",
+            ))?;
+            let prefix = &value[1..1 + BLOB_THRESHOLD];
+            if bytes.len() <= BLOB_THRESHOLD || !bytes.starts_with(prefix) {
+                return Err(Error::Format("External column bytes differ from their key"));
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+/// Loads a blob whose bytes match its address.
+pub(crate) fn fetch_blob(db: &Database, hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+    verified_blob(db, hash)
+}
+
+fn blob_bytes<'a>(row: &'a SqlRow<'_>) -> Result<&'a [u8]> {
+    row.get_ref(0)?
+        .as_blob()
+        .map_err(|_| Error::Format("Invalid blob bytes"))
+}
+
+fn verified_blob<T: for<'a> From<&'a [u8]>>(db: &Database, hash: &[u8; 32]) -> Result<Option<T>> {
+    let mut value = None;
+    db.scan(FETCH_BLOB, [hash], |row| {
+        let bytes = blob_bytes(row)?;
+        if Sha256::digest(bytes).as_slice() == hash {
+            value = Some(T::from(bytes));
+        }
+        Ok(false)
+    })?;
+    Ok(value)
+}
+
+/// Adds a durable reference to a blob, checking its identity and reference count.
+pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Result<()> {
+    if db.execute(
+        "INSERT INTO blobs (hash, refs, bytes) VALUES (?, 1, ?)
+         ON CONFLICT(hash) DO UPDATE SET refs = refs + 1
+         WHERE bytes = excluded.bytes AND refs < 9223372036854775807",
+        params![hash, bytes],
+    )? != 1
+    {
+        return Err(Error::Format(
+            "Blob hash collision or reference count overflow",
+        ));
+    }
+    Ok(())
+}
+
+/// Releases one durable blob reference and removes the blob when it is unheld.
+pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
+    release_references(db, hash, 1)
+}
+
+pub(super) fn release_references(db: &Database, hash: &[u8; 32], refs: u64) -> Result<()> {
+    if db.execute(
+        "DELETE FROM blobs WHERE hash = ? AND refs = ?",
+        params![hash, refs],
+    )? == 0
+        && db.execute(
+            "UPDATE blobs SET refs = refs - ?1 WHERE hash = ?2 AND refs > ?1",
+            params![refs, hash],
+        )? == 0
+    {
+        return Err(Error::Format("A row references an unknown large value"));
+    }
+    Ok(())
+}
+
+fn previous_row(
+    db: &Database,
+    table: &str,
+    id: &[u8; 32],
+    schema: &Schema,
+) -> Result<Option<RawRow>> {
+    select_rows(
+        db,
+        &format!(
+            "SELECT {} FROM {table} WHERE id = ?",
+            schema.value_columns().join(", ")
+        ),
+        [id],
+        schema,
+    )
+    .map(|mut rows| rows.pop())
+}
+
+fn integer(value: impl Into<i64>) -> Sql {
+    Sql::Integer(value.into())
+}
+
+fn blob(value: &[u8]) -> Sql {
+    Sql::Blob(value.to_vec())
+}
+
+impl Snapshot<'_> {
+    /// Jumps over each complete class using the leading index component.
+    pub fn live_classes(&self, relation: RelationKey, index: Index, now: i64) -> Result<Vec<u32>> {
+        self.index_classes(relation, index, now, None)
+    }
+
+    /// Checks the labels that projection admission would see on every
+    /// owned row, including non-key fields. Reads no field values.
+    pub fn projection_admitted(
+        &self,
+        relation: RelationKey,
+        owner: &[u8; 32],
+        admits: impl Fn(u32) -> bool,
+    ) -> Result<bool> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        let mut checked = BTreeSet::new();
+        for (column, condition) in schema.projection_labels() {
+            let sql = format!(
+                "SELECT {column} FROM {table} WHERE owner=? AND {condition}
+                 AND {column}>? ORDER BY {column} LIMIT 1"
+            );
+            let mut previous = -1i64;
+            while let Some(class) = self
+                .db
+                .query(&sql, params![owner, previous], |r| r.get::<_, u32>(0))?
+                .pop()
+            {
+                if checked.insert(class) && !admits(class) {
+                    return Ok(false);
+                }
+                previous = class.into();
+            }
+        }
+        Ok(true)
+    }
+
+    /// The classes contributing to a projection, including rows whose
+    /// expiry falls in the current second.
+    pub fn projection_classes(
+        &self,
+        relation: RelationKey,
+        index: Index,
+        now: i64,
+        owner: &[u8; 32],
+    ) -> Result<Vec<u32>> {
+        self.index_classes(relation, index, now, Some(owner))
+    }
+
+    fn index_classes(
+        &self,
+        relation: RelationKey,
+        index: Index,
+        now: i64,
+        owner: Option<&[u8; 32]>,
+    ) -> Result<Vec<u32>> {
+        let name = index_name(index);
+        let schema = self.catalog.schema(relation)?;
+        if !schema.indexes.contains_key(&name) {
+            return Err(Error::Format("Unknown index"));
+        }
+        let table = schema.table(relation);
+        let physical = if owner.is_some() {
+            format!("{}_scoped", physical_index(&table, &name, true))
+        } else {
+            physical_index(&table, &name, false)
+        };
+        let scope = if owner.is_some() {
+            "(expiry IS NULL OR expiry>=?2) AND part=0 AND owner=?3"
+        } else {
+            "(expiry IS NULL OR expiry>=?2) AND ?3 IS NULL"
+        };
+        let sql = format!(
+            "SELECT v_{name} FROM {table} INDEXED BY {physical}
+            WHERE v_{name}>?1 AND {scope} ORDER BY v_{name} LIMIT 1"
+        );
+        let mut classes = vec![];
+        let mut previous = -1i64;
+        while let Some(class) = self
+            .db
+            .query(&sql, params![previous, now, owner], |r| r.get::<_, u32>(0))?
+            .pop()
+        {
+            classes.push(class);
+            previous = class.into();
+        }
+        Ok(classes)
+    }
+
+    /// Seeks the end of an owned collection at the projection's expiry time.
+    pub fn seek_append_position(
+        &self,
+        relation: RelationKey,
+        owner: &[u8; 32],
+        now: i64,
+    ) -> Result<u64> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        let missing = format!(
+            "SELECT 1 FROM {table} WHERE owner=? AND part=0 AND occurrence IS NULL AND (expiry IS NULL OR expiry>=?) LIMIT 1"
+        );
+        if !self
+            .db
+            .query(&missing, params![owner, now], |_| Ok(()))?
+            .is_empty()
+        {
+            return Ok(u64::MAX);
+        }
+        let sql = format!(
+            "SELECT occurrence FROM {table} WHERE owner=? AND part=0 AND (expiry IS NULL OR expiry>=?) ORDER BY occurrence DESC LIMIT 1"
+        );
+        let last = self
+            .db
+            .query(&sql, params![owner, now], |row| {
+                row.get::<_, Option<[u8; 8]>>(0)
+            })?
+            .pop();
+        match last {
+            None => Ok(0),
+            Some(Some(bytes)) => Ok(u64::from_be_bytes(bytes).saturating_add(1)),
+            Some(None) => Err(Error::Format("Missing occurrence")),
+        }
+    }
+
+    /// Returns the first free position after the rows that `owner` holds in a
+    /// partition of the relation, or `None` where one of them has no position
+    /// or can expire. The pass over the table reads no field of a row.
+    pub fn append_position(
+        &self,
+        relation: RelationKey,
+        owner: &[u8; 32],
+        partition: u32,
+    ) -> Result<Option<u64>> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        let sql = format!(
+            "SELECT MAX(occurrence), COUNT(*) = COUNT(occurrence) AND COUNT(expiry) = 0
+             FROM {table} WHERE owner = ? AND part = ?"
+        );
+        let (last, plain) = self
+            .db
+            .query(&sql, params![owner, partition], |row| {
+                Ok((row.get::<_, Option<[u8; 8]>>(0)?, row.get::<_, bool>(1)?))
+            })?
+            .pop()
+            .ok_or(Error::Format("Missing relation positions"))?;
+        Ok(match last {
+            _ if !plain => None,
+            Some(last) => u64::from_be_bytes(last).checked_add(1),
+            None => Some(0),
+        })
+    }
+
+    /// Returns the first live deadline through the engine's partial index.
+    pub fn next_expiry(&self, relation: RelationKey, after: i64) -> Result<Option<i64>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        let sql = format!(
+            "SELECT expiry FROM {table} INDEXED BY {table}_exp
+             WHERE expiry > ? ORDER BY expiry LIMIT 1"
+        );
+        Ok(self.db.query(&sql, [after], |row| row.get(0))?.pop())
+    }
+
+    /// Reads full order keys for merging independent class seeks.
+    pub fn ordered_page(
+        &self,
+        relation: RelationKey,
+        window: Window<'_>,
+        after: Option<&crate::image::Cursor>,
+    ) -> Result<Vec<(Vec<u8>, crate::image::Cursor, Row)>> {
+        self.scoped_ordered_page(relation, window, after, None)
+    }
+
+    /// Applies the projection scope to both the first page and every
+    /// suffix seek when advancing a class in the merge.
+    pub fn scoped_ordered_page(
+        &self,
+        relation: RelationKey,
+        window: Window<'_>,
+        after: Option<&crate::image::Cursor>,
+        scope: Option<(&[u8; 32], i64)>,
+    ) -> Result<Vec<(Vec<u8>, crate::image::Cursor, Row)>> {
+        use crate::image::Cursor;
+        let schema = self.catalog.schema(relation)?;
+        let Some((query, access)) = window_query(relation, schema, &window, scope)? else {
+            return Ok(vec![]);
+        };
+        let encode = |cursor: &Cursor| {
+            cursor
+                .encode(
+                    access
+                        .keys
+                        .iter()
+                        .map(|&(col, desc)| (schema.column(col).2, desc ^ window.reverse)),
+                )
+                .map_err(|_| Error::Format("Invalid index cursor"))
+        };
+        let start = after.map(encode).transpose()?;
+        let mut read = WindowRead {
+            db: self.db,
+            schema,
+            access,
+            reverse: window.reverse,
+            limit: window.limit as usize,
+            columns: schema.value_columns().join(", "),
+            blobs: BlobCache::default(),
+            rows: vec![],
+        };
+        if let Some(cursor) = after {
+            read.resume(relation, &window, cursor, scope)?;
+        } else {
+            read.seek(&query, window.prefix.len())?;
+        }
+        let table = schema.table(relation);
+        let mut result = Vec::new();
+        for raw in read.rows {
+            let row = raw.decode_with_blobs(
+                Some(self.db),
+                self.catalog,
+                &table,
+                schema,
+                &mut read.blobs,
+            )?;
+            let values = access
+                .keys
+                .iter()
+                .map(|&(col, _)| match col {
+                    Column::Field(f) => row.fields.get(&f).cloned(),
+                    Column::Id => Some(Value::Ref(row.id)),
+                    Column::Owner => Some(Value::Ref(row.owner)),
+                    Column::Occurrence => row.occurrence.clone().map(Value::Bytes),
+                })
+                .collect();
+            let cursor = Cursor { values, id: row.id };
+            let key = encode(&cursor)?;
+            if start.as_ref().is_none_or(|s| key > *s) {
+                result.push((key, cursor, row));
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl WindowRead<'_> {
+    // Seek successive disjoint suffixes, longest equal prefix first. This keeps
+    // missing values last even for mixed ascending and descending components.
+    fn resume(
+        &mut self,
+        relation: RelationKey,
+        window: &Window<'_>,
+        cursor: &crate::image::Cursor,
+        scope: Option<(&[u8; 32], i64)>,
+    ) -> Result<()> {
+        for ((&(column, _), value), expected) in self
+            .access
+            .keys
+            .iter()
+            .zip(&cursor.values)
+            .zip(window.prefix)
+        {
+            let kind = self.schema.column(column).2;
+            if key::encode(kind, value.as_ref(), false)?
+                != key::encode(kind, expected.as_ref(), false)?
+            {
+                return Err(Error::Format("Cursor outside index prefix"));
+            }
+        }
+        for pos in (window.prefix.len()..=self.access.keys.len()).rev() {
+            if self.remaining() == 0 {
+                break;
+            }
+            let Some((seek, _)) = window_query(
+                relation,
+                self.schema,
+                &Window {
+                    prefix: &cursor.values[..pos],
+                    ..*window
+                },
+                scope,
+            )?
+            else {
+                continue;
+            };
+            let Some(&(column, desc)) = self.access.keys.get(pos) else {
+                self.seek(
+                    &seek.constrain("id > ?", [Sql::Blob(cursor.id.to_vec())]),
+                    pos,
+                )?;
+                continue;
+            };
+            let Some(value) = &cursor.values[pos] else {
+                continue;
+            };
+            let (name, key, kind) = self.schema.column(column);
+            let stored = kind.store(value)?;
+            let bytes = kind.order_bytes(&stored);
+            let op = if desc ^ self.reverse { "<" } else { ">" };
+            let boundary = if self.external(column) {
+                column_key(bytes, external_hash(bytes))
+            } else {
+                bytes.to_vec()
+            };
+            let nullable = matches!(column, Column::Field(_) | Column::Occurrence);
+            let present = if nullable {
+                seek.clone().constrain(&format!("({name} IS NULL) = 0"), [])
+            } else {
+                seek.clone()
+            };
+            let rest = if self.external(column) && external_prefix(&boundary).is_some() {
+                let low = &boundary[..EXTERNAL_PREFIX_LEN];
+                let mut high = low.to_vec();
+                high[EXTERNAL_PREFIX_LEN - 1] += 1;
+                let run = present.clone().constrain(
+                    &format!("{key} >= ? AND {key} < ?"),
+                    [blob(low), blob(&high)],
+                );
+                let desc = desc ^ self.reverse;
+                let order = format!("{key} {}", if desc { "DESC" } else { "ASC" });
+                if let Some(first) = self.first_key(&run, &key, &order)? {
+                    for physical in self.external_keys(&run, &key, &order, op, first, desc)? {
+                        let full = load_column(self.db, &mut self.blobs, &physical)?;
+                        if (desc && full < bytes) || (!desc && full > bytes) {
+                            self.seek(
+                                &present
+                                    .clone()
+                                    .constrain(&format!("{key} = ?"), [blob(&physical)]),
+                                pos + 1,
+                            )?;
+                            if self.remaining() == 0 {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                if desc {
+                    present.constrain(&format!("{key} < ?"), [blob(low)])
+                } else {
+                    present.constrain(&format!("{key} >= ?"), [blob(&high)])
+                }
+            } else {
+                present.constrain(&format!("{key} {op} ?"), [Sql::Blob(boundary)])
+            };
+            self.seek(&rest, pos)?;
+            if nullable && self.remaining() > 0 {
+                self.seek(
+                    &seek.constrain(&format!("({name} IS NULL) = 1"), []),
+                    pos + 1,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use commonfabric_core_ir::plan::{LineageId, RelationId};
+    use rusqlite::OpenFlags;
+
+    use super::*;
+
+    #[test]
+    fn text_backfill_stops_stepping_sqlite_at_the_decoded_byte_bound() -> Result<()> {
+        let relation = RelationKey {
+            lineage: LineageId([1; 32]),
+            relation: RelationId(1),
+        };
+        let schema = Schema {
+            layout: 1,
+            generation: 0,
+            fields: Default::default(),
+            indexes: Default::default(),
+        };
+        let table = schema.table(relation);
+        let layout = Layout::new(1, [(1, key::Kind::Bytes)].into());
+        let bytes = layout.encode(&[(1, Value::Bytes(vec![1; 1024 * 1024]))].into(), |_| None)?;
+        let db = Database::open(
+            Path::new(":memory:"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )?;
+        db.batch(&schema.create_table(&table))?;
+        for id in 1..=12u8 {
+            db.execute(
+                &format!(
+                    "INSERT INTO {table} VALUES (?,0,zeroblob(32),NULL,0,0,0,0,0,NULL,0,NULL,?)"
+                ),
+                params![[id; 32], bytes],
+            )?;
+        }
+        let catalog = Catalog {
+            schemas: [(relation, schema)].into(),
+            layouts: [(1, (table, layout))].into(),
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            db: &db,
+            catalog: &catalog,
+            observe: None,
+            combined: None,
+        };
+        db.take_work();
+        let page = snapshot.text_backfill(relation, &[])?;
+        assert_eq!(page.len(), 8);
+        assert_eq!(db.take_work().rows_read, 8);
+        let rest = snapshot.text_backfill(relation, &page.last().unwrap().id)?;
+        assert_eq!(rest.len(), 4);
+        assert_eq!(rest[0].id, [9; 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn t_store_9_explain_uses_an_index_seek_with_no_temporary_sort() {
+        let relation = RelationKey {
+            lineage: LineageId([42; 32]),
+            relation: RelationId(29),
+        };
+        let index = Index::Declared(17);
+        let schema = Schema {
+            layout: 0,
+            generation: 0,
+            fields: BTreeMap::new(),
+            indexes: BTreeMap::from([(
+                index_name(index),
+                Access {
+                    keys: vec![(Column::Occurrence, false), (Column::Id, false)],
+                },
+            )]),
+        };
+        let db = Database::open(
+            Path::new(":memory:"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )
+        .unwrap();
+        let collations = db
+            .query("PRAGMA collation_list", [], |row| row.get::<_, String>(1))
+            .unwrap();
+        assert_eq!(
+            collations.into_iter().collect::<BTreeSet<_>>(),
+            ["BINARY", "NOCASE", "RTRIM"].map(str::to_owned).into(),
+        );
+        let table = schema.table(relation);
+        db.batch(&schema.create_table(&table)).unwrap();
+        for ddl in schema.create_indexes(&table) {
+            db.batch(&ddl).unwrap();
+        }
+        for prefix in [None, Some(Value::Bytes(vec![1, 2, 3]))] {
+            for reverse in [false, true] {
+                let (query, access) = window_query(
+                    relation,
+                    &schema,
+                    &Window {
+                        index,
+                        class: 3,
+                        prefix: std::slice::from_ref(&prefix),
+                        reverse,
+                        limit: 50,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                let order = schema.order(access, reverse, 1);
+                let sql = query.select(&schema.value_columns().join(", "), &order);
+                let details = db
+                    .query(
+                        &format!("EXPLAIN QUERY PLAN {sql}"),
+                        query.params(50),
+                        |row| row.get::<_, String>(3),
+                    )
+                    .unwrap();
+                let physical = physical_index(&table, &index_name(index), reverse);
+                assert!(
+                    details.iter().any(|line| line
+                        .contains(&format!("SEARCH {table} USING INDEX {physical}"))
+                        && line.contains("v_x17=? AND <expr>=? AND occurrence=?")),
+                    "{details:?}"
+                );
+                assert!(
+                    !details.iter().any(|line| line.contains("TEMP B-TREE")),
+                    "{details:?}"
+                );
+            }
+        }
+    }
+}

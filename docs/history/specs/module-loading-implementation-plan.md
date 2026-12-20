@@ -13,7 +13,7 @@ reason: "Executed plan; the ESM module-record loader is the only loader."
 > compilation cache) have been removed; flag/AMD references below are
 > historical design context.
 
-Companion to [module-loading.md](../../specs/module-loading.md). That document specifies the
+Companion to [module-loading.md](module-loading.md). That document specifies the
 *what* and *why*; this one specifies the *how*: ordered, reviewable engineering
 steps with the files each touches, exit criteria, and validation commands.
 

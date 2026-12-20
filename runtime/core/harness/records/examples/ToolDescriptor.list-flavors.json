@@ -1,0 +1,13 @@
+{
+  "name": "list_flavors",
+  "title": "List flavors",
+  "description": "Lists the breads the bakery sells today.",
+  "input_schema": {
+    "type": "object",
+    "properties": {}
+  },
+  "effect": "read",
+  "concurrent": true,
+  "repeatable_for_ms": 60000,
+  "runs_in": "service"
+}

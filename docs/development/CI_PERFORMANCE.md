@@ -7,7 +7,7 @@ to move.
 
 ## Current Posture
 
-CI runs every test through lanes. `.github/workflows/deno.yml` names no suite.
+CI runs the Deno suites through lanes. `.github/workflows/deno.yml` names no suite.
 Each job of its `tests` matrix is a lane and runs `tasks/ci.ts lane`, which
 reads the test topology, packs the work into lanes by what each test has cost
 before, and runs its own share. A job ahead of the lanes counts how many a run
@@ -233,107 +233,6 @@ that reaches the chart without a recognized marker is counted as "other", drawn
 in gray, and listed on standard error when the script runs, so a missing marker
 is easy to find and fix.
 
-## Cache Keys And Post-Job Saves
-
-The combined `actions/cache` action restores during setup and saves in a
-post-job step. GitHub evaluates expressions in the action's inputs again for
-that save. A `hashFiles()` call written directly in `with.key` therefore walks
-the checkout twice: once before the work and once after it.
-
-When a job writes a large generated tree under the checkout, that second walk
-can become much more expensive than the first. The lanes are the important case
-here: raw V8 coverage can contain hundreds of thousands of files by the time
-post-job steps run.
-
-Resolve any workspace-wide dependency hash in an ordinary setup step and write
-it to `GITHUB_OUTPUT`. Give the cache action that step output as its key. The
-post-job save can reevaluate the output reference safely because its value was
-fixed before the job populated the workspace. The `deno-setup` composite action
-uses this shape for the shared Deno dependency cache, and the lanes use it for
-their own caches: `tasks/binary-cache-key.ts` resolves the key each built
-Toolshed binary is kept under, `.ci-cache/binaries/<name>` with the exact key
-`lane-binary-<name>-<binary cache key>`, and the compiler fingerprint keys the
-pattern compile byte cache. Each binary has an entry of its own because a lane
-builds only the ones it needs, and one entry holding both would keep whichever
-the first lane to save happened to build. A lane restores only what it will
-read: its `🗺️ Plan the lane` step names every capability the lane opens as its
-`capabilities` output, and each of these steps, and the step resolving its key,
-runs only where that list holds the capability reading the cache.
-
-A lane uses a binary it restores without asking what it was built from, so the
-binary cache key has to cover everything a binary is made from. It is a SHA-256
-of `git ls-files --stage` over `BINARY_SOURCES` in `tasks/build-binaries.ts`,
-which gives the mode, object id and path of each tracked file, and of the JSON
-of what `cachedBinaries()` in `tasks/ci-capabilities.ts` returns, which names
-each cached binary's build and the variables baked into it. A path a build reads
-belongs in `BINARY_SOURCES`, and `tasks/build-binaries.test.ts` fails on a path
-the build reads, or a module or asset a binary embeds, that the list does not
-cover. A lane builds a binary it caches with a cleared environment. Only
-`BUILD_HOST_VARIABLES` pass through from the lane, and none of them may reach a
-binary; a test in the same file loads the shell's configuration with those
-variables denied. Every other variable is unset unless `cachedBinaries()` sets
-it, and no lane build sets `COMMIT_SHA`, since a cached binary serves every
-commit with the same sources.
-
-### The Pattern Compile Cache Key
-
-The lane jobs restore a pattern compile byte cache from `.ci-cache/compile` in
-one `actions/cache` step, keyed `cc-lane-<fingerprint>-tests-<lane>-<hash>` with
-the restore prefix `cc-lane-<fingerprint>-`, where the hash is a `hashFiles()`
-over `patterns` and `runtime/generated-patterns`. The fingerprint is
-the compiler-input fingerprint, which moves with every input that can change
-what the compiler emits. A cache entry CI names by it therefore holds bytes the
-compiler now running emitted, and an entry from any other compiler is one the
-lanes never ask for. (A shipped build's own version axis,
-`compileCache:cf/esm-compile/<version>/<identity>`, is coarser on purpose: it
-is a hash of what the compiler emits for a fixed corpus, baked in at build time,
-so it stays put across compiler changes that compile the corpus to the same
-documents. The lanes'
-test binaries take the input fingerprint instead, which costs no corpus
-compile; `CF_COMPILE_CACHE_VERSION` in `tasks/build-binaries.ts` is the
-switch.) The prefix lets
-a lane restore a cache another lane or an earlier commit saved. That costs only
-the restore time, because a compiled pattern is reused only where its source is
-unchanged. The hash of the pattern sources is what makes a
-lane that restored an older entry save a fresher one: an entry an exact key hits
-is never saved again. Unlike the fingerprint, that hash is written in the key as
-a `hashFiles()` call over those two trees alone, so the post-job save walks them
-a second time and nothing else.
-
-The fingerprint is not written into the workflow as a literal. The lane job
-resolves it in a setup step, through the `./.github/actions/compile-cache-key`
-composite action, which runs `tasks/compile-cache-key.ts` and offers the value
-as its `fingerprint` output. The cache step then references that step's output.
-This is the shape [Cache Keys And Post-Job Saves](#cache-keys-and-post-job-saves)
-prescribes, and it buys two things here. The
-post-job save re-evaluates the key without walking the fingerprinted trees a
-second time. And the CI key is the one value `tasks/compile-cache-key.ts`
-defines, computed once, rather than a second description of the same list of
-inputs that can drift from it.
-
-`COMPILE_FINGERPRINT_INPUTS` in
-`runtime/runner/src/compilation-cache/compiler-fingerprint.deno.ts` is the list
-being hashed, and it is the only place that list is written down. Changing what
-shapes the emitted bytes means editing it there; nothing in the workflow
-enumerates those inputs, so nothing in the workflow has to be changed to match.
-That module's own source is in the list, so changing how the fingerprint is
-computed moves it too.
-
-Each lane records whether it found the cache restored: the `compile-cache`
-capability in `tasks/ci-capabilities.ts` reports its coverage incomparable when
-it found no cache, and the lane writes that into `coverage-incomparable.txt`
-beside its coverage reports.
-[COVERAGE.md](COVERAGE.md#incomparable-coverage-and-cold-runs) says what reads
-it and why a cold run's coverage differs.
-
-What the workflow is held to is where the value comes from. "a lane keeps each
-binary under an exact key and its compile cache by compiler" in
-`tasks/ci-workflow.test.ts` fails when the compile cache's key or restore prefix
-does not carry the action's output, or when the job resolves it after the cache
-step — which would leave the key holding an empty segment and collapse entries
-from different compilers onto one another. The action fails the job outright if
-the script prints nothing, so an empty segment cannot reach a key.
-
 ## Step And Job Timeouts
 
 Every work step in `.github/workflows/deno.yml` carries its own
@@ -422,34 +321,6 @@ fewer than ten minutes separate the step's anchor from its job's.
 
 ## Serial Test Files
 
-A slow package may be running many independent test modules one after another.
-Deno's `--parallel` mode can reduce that package's wall time, but only after
-checking for tests that share process-wide state.
-
-Deno runs each parallel test file on its own thread of a single process, so
-"process-wide state" means state every file shares: environment variables,
-replaced globals, and the current directory. A test that only configures a CLI
-it spawns shares nothing — `cf` in `runtime/cli/test/utils.ts` takes the
-command's environment as an argument and gives it nothing else, so those tests
-stay in the parallel group.
-
-Among the serial CLI tests, and why each is serial:
-
-- `test/completion-output.serial.test.ts`,
-  `test/completion-providers.serial.test.ts`,
-  `test/inspect-remote.serial.test.ts`, `test/log-level.serial.test.ts`,
-  `test/main-command.serial.test.ts`,
-  `test/test-runner-compile-byte-cache.serial.test.ts`,
-  `test/test-runner-pattern-coverage.serial.test.ts`, and
-  `test/wish-command.serial.test.ts` set an environment variable that the test
-  process itself then reads, so another file setting the same name would
-  decide what they read.
-- `test/json-command.serial.test.ts` and
-  `test/runtime-creation.serial.test.ts` replace globals — the console methods
-  and runtime prototype methods.
-
-A serial CLI test file is named `*.serial.test.ts`. The package's `deno-test`
-task passes `tasks/run-test-batches.ts` a `--serial` option naming that pattern,
-so the runner runs those files after the rest, in a `deno test` without
-`--parallel`, and runs the rest of the package's test modules with `--parallel`.
-A lane that selects some of the CLI's files splits them the same way.
+Use `--serial` in the batch runner for files that need exclusive access to
+a shared resource. [Test selection](test-selection.md#units-that-run-whole)
+describes how the topology checks these groups.

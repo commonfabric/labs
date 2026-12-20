@@ -1,160 +1,137 @@
-/**
- * Test Pattern: Reading Item Detail
- *
- * Tests for the reading-item-detail pattern in isolation:
- * - Initial state with defaults
- * - Setting status via action
- * - Setting rating via action
- * - Setting notes via action
- * - Status transitions (want -> reading -> finished)
- * - Clearing rating (set to null)
- *
- * Run: deno task cf test patterns/examples/reading-list/reading-item-detail.test.tsx --verbose
- */
-import { action, assert, pattern, TESTS } from "commonfabric";
+/** Reading progress, optional ratings, and edits through the form. */
+
+import { control, field, test } from "@commonfabric/pattern-language/test";
+
 import ReadingItemDetail from "./reading-item-detail.tsx";
 
-export default pattern(() => {
-  // Create a reading item with specific initial values
+/** The reader can revisit any status and clear both rating and notes. */
+export const progress = test("edits a book through its public verbs", (t) => {
+  const owner = t.owner("Ada");
   const item = ReadingItemDetail({
     title: "Test Book",
     author: "Test Author",
     type: "book",
   });
-
-  // ==========================================================================
-  // Actions
-  // ==========================================================================
-
-  // Status transitions
-  const action_set_reading = action(() => {
-    item.setStatus.send({ status: "reading" });
-  });
-
-  const action_set_finished = action(() => {
-    item.setStatus.send({ status: "finished" });
-  });
-
-  const action_set_abandoned = action(() => {
-    item.setStatus.send({ status: "abandoned" });
-  });
-
-  const action_set_want = action(() => {
-    item.setStatus.send({ status: "want" });
-  });
-
-  // Rating actions
-  const action_rate_5 = action(() => {
-    item.setRating.send({ rating: 5 });
-  });
-
-  const action_rate_3 = action(() => {
-    item.setRating.send({ rating: 3 });
-  });
-
-  const action_clear_rating = action(() => {
-    item.setRating.send({ rating: null });
-  });
-
-  // Notes actions
-  const action_add_notes = action(() => {
-    item.setNotes.send({ notes: "Great read, highly recommend!" });
-  });
-
-  const action_update_notes = action(() => {
-    item.setNotes.send({ notes: "Updated: Even better on second read." });
-  });
-
-  const action_clear_notes = action(() => {
-    item.setNotes.send({ notes: "" });
-  });
-
-  // ==========================================================================
-  // Assertions - Initial State
-  // ==========================================================================
-
-  const assert_initial_title = assert(() => item.title === "Test Book");
-  const assert_initial_author = assert(() => item.author === "Test Author");
-  const assert_initial_type = assert(() => item.type === "book");
-  const assert_status_want = assert(() => item.status === "want");
-  const assert_rating_null = assert(() => item.rating === null);
-  const assert_notes_empty = assert(() => item.notes === "");
-
-  // ==========================================================================
-  // Assertions - Status Changes
-  // ==========================================================================
-
-  const assert_status_reading = assert(() => item.status === "reading");
-  const assert_status_finished = assert(() => item.status === "finished");
-  const assert_status_abandoned = assert(() => item.status === "abandoned");
-
-  // ==========================================================================
-  // Assertions - Rating Changes
-  // ==========================================================================
-
-  const assert_rating_5 = assert(() => item.rating === 5);
-  const assert_rating_3 = assert(() => item.rating === 3);
-
-  // ==========================================================================
-  // Assertions - Notes Changes
-  // ==========================================================================
-
-  const assert_notes_added = assert(
-    () => item.notes === "Great read, highly recommend!",
-  );
-  const assert_notes_updated = assert(
-    () => item.notes === "Updated: Even better on second read.",
-  );
-
-  // ==========================================================================
-  // Test Sequence
-  // ==========================================================================
-  return {
-    [TESTS]: [
-      // === Initial state ===
-      { assertion: assert_initial_title },
-      { assertion: assert_initial_author },
-      { assertion: assert_initial_type },
-      { assertion: assert_status_want },
-      { assertion: assert_rating_null },
-      { assertion: assert_notes_empty },
-
-      // === Status workflow: want -> reading -> finished ===
-      { action: action_set_reading },
-      { assertion: assert_status_reading },
-
-      { action: action_set_finished },
-      { assertion: assert_status_finished },
-
-      // === Rating ===
-      { action: action_rate_5 },
-      { assertion: assert_rating_5 },
-
-      { action: action_rate_3 },
-      { assertion: assert_rating_3 },
-
-      { action: action_clear_rating },
-      { assertion: assert_rating_null },
-
-      // === Notes ===
-      { action: action_add_notes },
-      { assertion: assert_notes_added },
-
-      { action: action_update_notes },
-      { assertion: assert_notes_updated },
-
-      { action: action_clear_notes },
-      { assertion: assert_notes_empty },
-
-      // === Status: can go back to want ===
-      { action: action_set_want },
-      { assertion: assert_status_want },
-
-      // === Status: can go to abandoned ===
-      { action: action_set_abandoned },
-      { assertion: assert_status_abandoned },
-    ],
-    // Expose for debugging
-    item,
-  };
+  return [
+    owner.sees(item.title, "Test Book"),
+    owner.sees(item.author, "Test Author"),
+    owner.sees(item.type, "book"),
+    owner.sees(item.status, "want"),
+    owner.sees(item.rating, undefined),
+    owner.sees(item.notes, ""),
+    owner.sends(item.setStatus, { status: "reading" }),
+    owner.sees(item.status, "reading"),
+    owner.sends(item.setStatus, { status: "finished" }),
+    owner.sees(item.status, "finished"),
+    owner.sends(item.setRating, { rating: 5 }),
+    owner.sees(item.rating, 5),
+    owner.sends(item.setRating, { rating: 3 }),
+    owner.sees(item.rating, 3),
+    owner.sends(item.setRating, {}),
+    owner.sees(item.rating, undefined),
+    owner.sends(item.setNotes, { notes: "Great read, highly recommend!" }),
+    owner.sees(item.notes, "Great read, highly recommend!"),
+    owner.sends(item.setNotes, {
+      notes: "Updated: Even better on second read.",
+    }),
+    owner.sees(item.notes, "Updated: Even better on second read."),
+    owner.sends(item.setNotes, { notes: "" }),
+    owner.sees(item.notes, ""),
+    owner.sends(item.setStatus, { status: "want" }),
+    owner.sees(item.status, "want"),
+    owner.sends(item.setStatus, { status: "abandoned" }),
+    owner.sees(item.status, "abandoned"),
+  ];
 });
+
+/** Form edits are shared, with writes limited to contributors. */
+export const form =
+  test("shares form edits and refuses reader updates", (t) => {
+    const owner = t.owner("Ada");
+    const writer = t.writer("Ben");
+    const reader = t.reader("Cam");
+    const item = ReadingItemDetail({});
+    return [
+      owner.sees(item.name, "Reading: New Item"),
+      owner.sees(item.type, "article"),
+      owner.sees(item.addedAt, 0),
+      owner.sees(item.finishedAt, undefined),
+      writer.fills(field("Title"), "Search"),
+      reader.sees(item.name, "Reading: Search"),
+      writer.fills(field("Author"), "Sam"),
+      writer.fills(field("URL"), "https://example.org/"),
+      reader.sees(item.url, "https://example.org/"),
+      writer.fills(control("combobox", "Type"), "paper"),
+      reader.sees(item.type, "paper"),
+      writer.fills(control("combobox", "Status"), "reading"),
+      reader.sees(item.status, "reading"),
+      writer.fills(control("combobox", "Rating"), "4"),
+      reader.sees(item.rating, 4),
+      owner.fills(control("combobox", "Rating"), ""),
+      reader.sees(item.rating, undefined),
+      writer.fills(field("Notes"), "Worth revisiting"),
+      reader.sees(item.summary, "Search by Sam (reading) Worth revisiting"),
+      reader.sends(item.setNotes, { notes: "" }).refused("policy"),
+      reader.sends(item.setStatus, { status: "finished" }).refused("policy"),
+      reader.sends(item.setRating, { rating: 1 }).refused("policy"),
+      owner.sees(item.summary, "Search by Sam (reading) Worth revisiting"),
+      owner.sees(item.rating, undefined),
+    ];
+  });
+
+/** A zero star count and the epoch are both distinct from absence. */
+export const seeded =
+  test("clears a seeded rating independently of the completion time", (t) => {
+    const owner = t.owner("Ada");
+    const item = ReadingItemDetail({
+      title: "Talk",
+      type: "video",
+      status: "finished",
+      addedAt: 123,
+      ratings: [0],
+      completions: [0],
+    });
+    return [
+      owner.sees(item.type, "video"),
+      owner.sees(item.status, "finished"),
+      owner.sees(item.addedAt, 123),
+      owner.sees(item.rating, 0),
+      owner.sees(item.finishedAt, 0),
+      owner.sends(item.setStatus, { status: "invalid" }),
+      owner.sees(item.status, "finished"),
+      owner.fills(control("combobox", "Type"), "invalid"),
+      owner.sees(item.type, "video"),
+      owner.fills(control("combobox", "Rating"), "invalid"),
+      owner.sees(item.rating, 0),
+      owner.sends(item.setRating, {}),
+      owner.sees(item.rating, undefined),
+      owner.sees(item.finishedAt, 0),
+    ];
+  });
+
+/** The most recent completion and the full notes survive summary truncation. */
+export const excerpt =
+  test("keeps full notes and limits their excerpt to 150 characters", (t) => {
+    const owner = t.owner("Ada");
+    const item = ReadingItemDetail({
+      title: "Demo",
+      notes:
+        "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789!",
+      ratings: [3],
+      completions: [123, 456],
+    });
+    return [
+      owner.sees(item.finishedAt, 456),
+      owner.sees(item.rating, 3),
+      owner.sees(
+        item.summary,
+        "Demo (want) 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+      ),
+      owner.sees(
+        item.notes,
+        "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789!",
+      ),
+      owner.fills(field("Notes"), ""),
+      owner.sees(item.summary, "Demo (want)"),
+    ];
+  });

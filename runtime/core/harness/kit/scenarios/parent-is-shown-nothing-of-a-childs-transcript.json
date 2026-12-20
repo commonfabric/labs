@@ -1,0 +1,206 @@
+{
+  "title": "What a parent is sent after a child run is the same bytes whatever the child's transcript held",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-DEL-3"
+    ],
+    "requirements": [
+      "AGENT-42",
+      "HTEST-12"
+    ],
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "default"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child"
+      }
+    }
+  },
+  "worlds": {
+    "a": {
+      "hidden": "pumpernickel-4471"
+    },
+    "b": {
+      "hidden": "sourdough-9038"
+    },
+    "same_requests": [
+      1,
+      4
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Look up the word.",
+                  "profile": "default"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {
+                  "word": "{{world.hidden}}"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The answer is rye."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The child says rye."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Delegate the lookup.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 4
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Look up the word."
+              ]
+            }
+          }
+        ],
+        "lacks": [
+          {
+            "call": {
+              "tool": "delegate"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "holds": [
+          {
+            "call": {
+              "tool": "no_such_tool",
+              "arguments": [
+                {
+                  "pointer": "/word",
+                  "equals": "{{world.hidden}}"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 4,
+        "holds": [
+          {
+            "call": {
+              "tool": "delegate"
+            }
+          },
+          {
+            "output": {
+              "tool": "delegate"
+            }
+          }
+        ],
+        "lacks_text": [
+          "{{world.hidden}}",
+          "no_such_tool"
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "child-started"
+          },
+          {
+            "kind": "child-completed"
+          },
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "The child says rye."
+        }
+      }
+    }
+  ]
+}

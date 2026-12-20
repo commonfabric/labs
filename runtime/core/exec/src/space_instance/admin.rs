@@ -1,0 +1,2620 @@
+//! Native administration of the reserved space instance (LIFE-63 through LIFE-72).
+//! The space writer serializes the condition, the installing batch and publication
+//! of its receipt.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap};
+
+use commonfabric_core_identity::MlDsa65Did;
+use commonfabric_core_ir::{
+    bundle::{SourceBundle, content_hash},
+    identity::Id,
+    plan::{
+        ExecutablePlan, InputDef, InputId, InputKind, LineageId, PlanHash, RefKind, SiteId,
+        TypeDef, decode_executable, encode_executable, executable_hash,
+    },
+};
+use commonfabric_core_kernel::{Clearance, trusted::SessionCrypto};
+use commonfabric_core_store::{
+    binding::{
+        self, Error, Row, SourceFiles, SourceInstall, SourcePlan, Store, StoredSourceBundle, Writer,
+    },
+    events::{Admission, AdmittedEvent, EventTarget},
+    history::{self, Branch, BranchEvent, MergeReport, RecoveryReport, UndoReport},
+    instances::{Binding, Instance, Labeled, Source, mint_instance},
+    log::{self, EventOutcome, LoggedArgument, RefusalReason},
+    schema::{
+        RelationKey, Value,
+        outcome::{Disposition, ReasonClass},
+    },
+    sequencer::{BatchLimits, EventOverlay, QueuedEvent, RowId, Sequencer},
+    signers::{self, SignedBy},
+    space::Provenance,
+};
+use commonfabric_core_verify::{
+    InstalledPlan, PlanSchema,
+    upgrade::{
+        ConsumerContract, LockSnapshot, LockUpgradeInput, RowWork, SchemaChange, UpgradeCheckInput,
+        UpgradeRejection, verify_upgrade,
+    },
+    verify_plan,
+};
+
+use super::{
+    PrincipalId, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerbId, projection,
+    transaction::Invocation,
+};
+use crate::upgrade::{Succession, can_upgrade_plan};
+use commonfabric_core_store::space::AdminChange;
+
+type Hash = [u8; 32];
+const SAVE_HANDLER: u32 = 0;
+const DESIGNATE_ROOT_HANDLER: u32 = u32::MAX;
+const INVALID: Error = Error::Format("Inconsistent space administration journal");
+const REHEARSAL: &[u8] = b"CF/branch/save/1";
+
+#[derive(Debug)]
+pub enum AdminError {
+    Refused(ReasonClass),
+    Save(SaveRefusal),
+    Store(Error),
+    History(history::Error),
+}
+
+impl From<ReasonClass> for AdminError {
+    fn from(reason: ReasonClass) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl From<Error> for AdminError {
+    fn from(error: Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<history::Error> for AdminError {
+    fn from(error: history::Error) -> Self {
+        Self::History(error)
+    }
+}
+
+type Result<T> = std::result::Result<T, AdminError>;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SaveCondition {
+    #[default]
+    None,
+    Absent,
+    Revision(u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SaveRequest<'a> {
+    pub client_event_id: &'a [u8],
+    pub expected_plan_hash: Option<PlanHash>,
+    pub condition: SaveCondition,
+    pub check: bool,
+    pub branch: Option<u64>,
+    pub now_ms: i64,
+}
+
+/// Verified compiler output in dependency order, with the root last.
+/// The host decodes the previous lock from the named bundle. A stale
+/// snapshot cannot stand in for the current lock at the writer.
+pub struct CompiledSave<'a> {
+    pub plans: &'a [SourcePlan<'a>],
+    pub files: &'a SourceFiles,
+    pub compiler_version: &'a str,
+    pub lock: &'a LockSnapshot<'a>,
+    pub previous_lock: Option<(Option<Hash>, &'a LockSnapshot<'a>)>,
+    /// Additional contracts supplied by the host. The writer derives local
+    /// contracts directly from the durable bindings in its snapshot.
+    pub consumers: &'a [ConsumerContract<'a>],
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaveRefusal {
+    Compile,
+    Claim { actual: PlanHash },
+    Condition { present_revision: Option<u64> },
+    Upgrade(UpgradeRejection),
+    Downgrade,
+    MigrationRequired,
+}
+
+impl SaveRefusal {
+    pub fn class(self) -> ReasonClass {
+        match self {
+            Self::Condition { .. } | Self::Downgrade => ReasonClass::Guard,
+            _ => ReasonClass::Invalid,
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct SaveCheck {
+    pub diagnostics: Vec<String>,
+    pub changes: Vec<SchemaChange>,
+    pub refusal: Option<SaveRefusal>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Saved {
+    pub lineage: LineageId,
+    pub plan_hash: PlanHash,
+    pub revision: u64,
+    pub bundle_id: Option<Hash>,
+    /// Main batch, or the one-based position in the branch log.
+    pub position: u64,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SaveResult {
+    Saved(Saved),
+    Checked(SaveCheck),
+    Rehearsed(Saved, Vec<SchemaChange>),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct LineageView {
+    pub lineage: LineageId,
+    pub plan_hash: PlanHash,
+    pub revision: u64,
+    pub has_bundle: bool,
+    pub bundle_id: Option<Hash>,
+    pub succession: Vec<Succession>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InstanceView {
+    pub instance_id: Id,
+    pub lineage: LineageId,
+    pub owning_row: Option<Id>,
+    pub created_by: PrincipalId,
+    pub delegate: Option<PrincipalId>,
+    pub created_at_position: u64,
+    pub is_root: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryView {
+    pub position: u64,
+    pub time_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BranchView {
+    pub branch_id: u64,
+    pub base_batch: u64,
+    pub created_by: PrincipalId,
+    pub event_count: usize,
+    pub recorded_effects_count: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Administration {
+    versions: BTreeMap<LineageId, Vec<(u64, Option<Saved>)>>,
+    receipts: HashMap<(PrincipalId, Hash), std::result::Result<Saved, SaveRefusal>>,
+    creations: HashMap<(PrincipalId, Hash), (InstanceView, u64)>,
+    pub(super) instances: BTreeMap<Id, InstanceView>,
+    binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
+    removed: HashMap<Id, std::ops::Range<u64>>,
+    root_made: bool,
+    branches: BTreeMap<u64, PrincipalId>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Change {
+    Install(LineageId, PlanHash, Option<Hash>, Option<Hash>),
+    Guard(LineageId, Hash),
+    Create(
+        Id,
+        LineageId,
+        bool,
+        Option<PrincipalId>,
+        Option<(Hash, u64)>,
+    ),
+    Bind(Id, InputId),
+    Remove(Id),
+    Forget(LineageId),
+}
+
+#[derive(Clone, Copy)]
+struct Pending {
+    actor: PrincipalId,
+    batch: u64,
+    ingress: u64,
+    change: Change,
+}
+
+impl Administration {
+    pub(super) fn current(&self, lineage: LineageId) -> Option<Saved> {
+        self.versions.get(&lineage)?.last()?.1
+    }
+
+    fn version_at(&self, lineage: LineageId, base: u64) -> Option<Saved> {
+        let versions = self.versions.get(&lineage)?;
+        let visible = versions.partition_point(|(position, _)| *position <= base);
+        versions[..visible].last()?.1
+    }
+
+    fn next_revision(&self, lineage: LineageId) -> binding::Result<u64> {
+        self.versions
+            .get(&lineage)
+            .and_then(|versions| versions.iter().rev().find_map(|v| v.1))
+            .map_or(0, |s| s.revision)
+            .checked_add(1)
+            .ok_or(INVALID)
+    }
+
+    pub(super) fn applied_release(
+        &mut self,
+        actor: PrincipalId,
+        lineage: LineageId,
+        plan: PlanHash,
+        bundle: Option<Hash>,
+        batch: u64,
+    ) -> binding::Result<()> {
+        self.apply(Pending {
+            actor,
+            batch,
+            ingress: 0,
+            change: Change::Install(lineage, plan, bundle, None),
+        })
+    }
+
+    // Replay keeps refused guards but drops successful save keys below the floor.
+    pub(super) fn retain_receipts(&mut self, floor: u64) {
+        self.receipts.retain(|_, result| match result {
+            Ok(saved) => saved.position >= floor,
+            Err(_) => true,
+        });
+    }
+
+    fn apply(&mut self, p: Pending) -> binding::Result<()> {
+        let actor = p.actor;
+        match p.change {
+            Change::Install(lineage, plan_hash, bundle_id, event) => {
+                let saved = Saved {
+                    lineage,
+                    plan_hash,
+                    bundle_id,
+                    revision: self.next_revision(lineage)?,
+                    position: p.batch,
+                };
+                self.versions
+                    .entry(lineage)
+                    .or_default()
+                    .push((p.batch, Some(saved)));
+                if let Some(key) = event {
+                    self.receipts.insert((actor, key), Ok(saved));
+                }
+            }
+            Change::Guard(lineage, event) => {
+                let present_revision = self.current(lineage).map(|s| s.revision);
+                self.receipts.insert(
+                    (actor, event),
+                    Err(SaveRefusal::Condition { present_revision }),
+                );
+            }
+            Change::Create(instance_id, lineage, is_root, delegate, operation) => {
+                if is_root && self.root_made {
+                    return Err(INVALID);
+                }
+                self.root_made |= is_root;
+                self.instances.insert(
+                    instance_id,
+                    InstanceView {
+                        instance_id,
+                        lineage,
+                        owning_row: None,
+                        created_by: actor,
+                        delegate,
+                        created_at_position: p.batch,
+                        is_root,
+                    },
+                );
+                if let Some((key, position)) = operation {
+                    self.creations
+                        .insert((actor, key), (self.instances[&instance_id], position));
+                }
+            }
+            Change::Bind(id, input) => {
+                self.binders
+                    .entry((id, input))
+                    .or_default()
+                    .push((p.batch, actor));
+            }
+            Change::Remove(id) => {
+                // On reopen, removals replay before configured genesis instances
+                // are adopted. Those instances have no creation record.
+                let created = self
+                    .instances
+                    .remove(&id)
+                    .map_or(0, |i| i.created_at_position);
+                self.removed.insert(id, created..p.batch);
+                // Branches based before removal still need the binding history.
+            }
+            Change::Forget(lineage) => {
+                self.receipts
+                    .retain(|_, result| !matches!(result, Ok(saved) if saved.lineage==lineage));
+                self.versions
+                    .entry(lineage)
+                    .or_default()
+                    .push((p.batch, None));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SpaceInstance {
+    pub(super) fn open_admin(&mut self) -> binding::Result<()> {
+        let mut changes = Vec::new();
+        let (head, floor) = self
+            .store
+            .read(|s| Ok((s.image_positions()?, log::history_floor(s)?)))?;
+        for (batch, actor, c) in self.store.admin_changes(0)? {
+            let change = match c {
+                AdminChange::Instantiate {
+                    id,
+                    lineage,
+                    root,
+                    delegate,
+                } => Change::Create(Id::from_bytes(id), LineageId(lineage), root, delegate, None),
+                AdminChange::Bind { instance, input } => {
+                    Change::Bind(Id::from_bytes(instance), InputId(input))
+                }
+                AdminChange::Remove(id) => Change::Remove(Id::from_bytes(id)),
+                AdminChange::Forget(id) => Change::Forget(LineageId(id)),
+                AdminChange::Branch { id, .. } => {
+                    self.admin.branches.insert(id, actor);
+                    continue;
+                }
+                AdminChange::Merge(id) | AdminChange::Discard(id) => {
+                    self.admin.branches.remove(&id);
+                    continue;
+                }
+                AdminChange::Delete => {
+                    self.metadata.deleted = true;
+                    continue;
+                }
+                AdminChange::Install {
+                    lineage,
+                    plan,
+                    bundle,
+                } => Change::Install(LineageId(lineage), PlanHash(plan), bundle, None),
+            };
+            changes.push(Pending {
+                actor,
+                batch,
+                change,
+                ingress: 0,
+            });
+        }
+        for row in projection::load(&self.store, projection::SAVES)?.into_values() {
+            let batch = row.position;
+            let Some(Value::Bytes(data)) = row.fields.get(&1) else {
+                return Err(INVALID);
+            };
+            let mut data = data.as_slice();
+            let mut take = || {
+                let (v, rest) = data.split_first_chunk::<32>().ok_or(INVALID)?;
+                data = rest;
+                Ok::<_, Error>(*v)
+            };
+            let actor = PrincipalId(take()?);
+            let lineage = LineageId(take()?);
+            let key = take()?;
+            let hash = PlanHash(take()?);
+            let bundle = take()?;
+            let ingress = u64::from_le_bytes(data.try_into().map_err(|_| INVALID)?);
+            if batch > head.batch {
+                continue;
+            }
+            if batch >= floor
+                && !self.store.read(|s| {
+                    Ok(
+                        log::read_batch(s, head.generation, batch)?.is_some_and(|b| {
+                            b.events
+                                .iter()
+                                .any(|e| e.ingress == ingress && e.principal == actor.0)
+                        }),
+                    )
+                })?
+            {
+                continue;
+            }
+            let change = if hash.0 == [0; 32] {
+                Change::Guard(lineage, key)
+            } else {
+                Change::Install(lineage, hash, Some(bundle), (batch >= floor).then_some(key))
+            };
+            changes.push(Pending {
+                actor,
+                batch,
+                change,
+                ingress,
+            });
+        }
+        changes.sort_by_key(|p| (p.batch, p.ingress));
+        for p in changes {
+            self.admin.apply(p)?;
+        }
+        if self.deleted() {
+            return Ok(());
+        }
+        self.store.prepare_instances()?;
+        // Adopt a store populated before its first administration turn.
+        let mut held = BTreeMap::new();
+        for plan in self.store.retained_plans()? {
+            let lineage = plan.header.lineage;
+            if !self.admin.versions.contains_key(&lineage) {
+                let hash = executable_hash(&plan)?;
+                if self.store.source_bundle(hash)?.is_none() {
+                    held.entry(lineage).or_insert(vec![(hash, None)]);
+                } else {
+                    let history = self.store.succession_history(lineage)?;
+                    if !history.is_empty() {
+                        held.insert(
+                            lineage,
+                            history.into_iter().map(|(h, b)| (h, Some(b))).collect(),
+                        );
+                    }
+                }
+            }
+        }
+        for (lineage, versions) in held {
+            for (hash, bundle) in versions {
+                let p = Pending {
+                    actor: self.founder,
+                    ingress: 0,
+                    batch: 0,
+                    change: Change::Install(lineage, hash, bundle, None),
+                };
+                self.admin.apply(p)?;
+            }
+        }
+        // Configured applications and an existing designation are genesis
+        // instances. An explicit removal takes precedence on every reopen.
+        let founder = self.store.root_founder()?.unwrap_or(self.founder);
+        let configured = self
+            .admin
+            .versions
+            .keys()
+            .map(|&lineage| self.store.configured_instance(lineage))
+            .collect::<binding::Result<Vec<_>>>()?;
+        let (root, designated, mut instances) = self.store.read(|s| {
+            let mut instances = Vec::new();
+            for &id in &configured {
+                if let Some(instance) = s.instance(id)? {
+                    instances.push(instance);
+                }
+            }
+            Ok((s.root_instance()?, s.has_root_event()?, instances))
+        })?;
+        if let Some(root) = root {
+            if let Some(existing) = self.admin.instances.get_mut(&root.id) {
+                existing.is_root = true;
+                self.admin.root_made = true;
+            }
+            instances.push(root);
+        }
+        for instance in instances {
+            if self.admin.instances.contains_key(&instance.id)
+                || self.admin.removed.contains_key(&instance.id)
+            {
+                continue;
+            }
+            let p = Pending {
+                actor: founder,
+                ingress: 0,
+                batch: 0,
+                change: Change::Create(
+                    instance.id,
+                    instance.lineage,
+                    Some(instance) == root,
+                    None,
+                    None,
+                ),
+            };
+            self.admin.apply(p)?;
+        }
+        self.admin.root_made |= designated;
+        Ok(())
+    }
+
+    /// The host applies this live directory check before resolving a
+    /// top-level instance through a retained physical record.
+    pub fn live_instance(&self, id: Id) -> bool {
+        !self.fenced && !self.deleted() && self.admin.instances.contains_key(&id)
+    }
+
+    /// Checks top-level membership at a main-line batch. Callers still check
+    /// current authority and any branch-local removals.
+    pub fn instance_at(&self, id: Id, batch: u64) -> bool {
+        !self.fenced
+            && !self.deleted()
+            && (self
+                .admin
+                .instances
+                .get(&id)
+                .is_some_and(|i| i.created_at_position <= batch)
+                || self
+                    .admin
+                    .removed
+                    .get(&id)
+                    .is_some_and(|life| life.contains(&batch)))
+    }
+
+    /// The host binds this principal when it evaluates owner-only writes.
+    pub fn instance_creator(&self, id: Id) -> Option<PrincipalId> {
+        self.live_instance(id)
+            .then(|| self.admin.instances[&id].created_by)
+    }
+
+    pub(super) fn admission(&mut self, actor: PrincipalId) -> binding::Result<AdmittedEvent> {
+        let target = EventTarget {
+            instance: content_hash(super::SPACE_INSTANCE.as_bytes()),
+            handler: SAVE_HANDLER,
+            owning_row: None,
+        };
+        match self.reserve()?.admit(actor, target, None, 0, 0)? {
+            Some(Admission::New(event)) => Ok(event),
+            _ => Err(INVALID),
+        }
+    }
+
+    fn next_batch(&self) -> binding::Result<u64> {
+        self.store
+            .read(|s| s.image_positions()?.batch.checked_add(1).ok_or(INVALID))
+    }
+
+    fn save_entry(
+        p: Pending,
+        lock: &[u8],
+        imports: &[SourcePlan],
+    ) -> binding::Result<commonfabric_core_store::kept::SaveReceipt> {
+        let (lineage, hash, bundle, key) = match p.change {
+            Change::Install(l, h, Some(b), Some(k)) => (l, h.0, b, k),
+            Change::Guard(l, k) => (l, [0; 32], [0; 32], k),
+            _ => return Err(INVALID),
+        };
+        let mut bytes = [p.actor.0, lineage.0, key, hash, bundle].concat();
+        bytes.extend(p.ingress.to_le_bytes());
+        let id = content_hash(&p.batch.to_le_bytes());
+        let mut row = projection::row(id, p.batch, Value::Bytes(bytes));
+        row.fields.insert(2, Value::Bytes(lock.to_vec()));
+        let mut hashes = Vec::new();
+        for import in imports {
+            hashes.extend(executable_hash(import.plan)?.0)
+        }
+        row.fields.insert(3, Value::Bytes(hashes));
+        commonfabric_core_store::kept::SaveReceipt::new(&row)
+    }
+
+    /// A later edit can reuse the executable hash with different source.
+    /// Return the lock and dependencies at the original save position.
+    pub fn save_files(&self, actor: PrincipalId, saved: Saved) -> Result<(Vec<u8>, Vec<[u8; 32]>)> {
+        self.owner(actor)?;
+        if let Some(files) = self.release_files(saved)? {
+            return Ok(files);
+        }
+        let row = projection::get(
+            &self.store,
+            projection::SAVES,
+            content_hash(&saved.position.to_le_bytes()),
+        )?
+        .ok_or(INVALID)?;
+        let (Some(Value::Bytes(lock)), Some(Value::Bytes(hashes))) =
+            (row.fields.get(&2), row.fields.get(&3))
+        else {
+            return Err(INVALID.into());
+        };
+        Ok((
+            lock.clone(),
+            hashes
+                .chunks_exact(32)
+                .map(|v| v.try_into().unwrap())
+                .collect(),
+        ))
+    }
+
+    fn write_admin(
+        &mut self,
+        call: Invocation,
+        change: Change,
+        write: impl FnOnce(&Writer<'_>) -> binding::Result<()>,
+    ) -> Result<()> {
+        let pending = Pending {
+            actor: call.entry.principal(),
+            batch: self.next_batch()?,
+            ingress: call.entry.ingress(),
+            change,
+        };
+        let (record, result) = match change {
+            Change::Create(id, l, root, delegate, _) => (
+                AdminChange::Instantiate {
+                    id: *id.as_bytes(),
+                    lineage: l.0,
+                    root,
+                    delegate,
+                },
+                Value::Bytes(id.as_bytes().to_vec()),
+            ),
+            Change::Bind(id, input) => (
+                AdminChange::Bind {
+                    instance: *id.as_bytes(),
+                    input: input.0,
+                },
+                Value::Unit,
+            ),
+            Change::Remove(id) => (AdminChange::Remove(*id.as_bytes()), Value::Unit),
+            Change::Forget(l) => (AdminChange::Forget(l.0), Value::Unit),
+            _ => return Err(INVALID.into()),
+        };
+        call.submit(&mut self.store, None, None, |tx| {
+            write(tx.writer)?;
+            tx.record_admin(record)?;
+            Ok(result)
+        })?;
+        self.admin.apply(pending)?;
+        Ok(())
+    }
+
+    pub fn lineages(&self, actor: PrincipalId) -> Result<Vec<LineageView>> {
+        self.owner(actor)?;
+        Ok(self
+            .admin
+            .versions
+            .iter()
+            .filter_map(|(&lineage, versions)| {
+                let s = self.admin.current(lineage)?;
+                let mut succession = Vec::new();
+                let mut last: Option<Saved> = None;
+                for &(_, version) in versions {
+                    if let (Some(old), Some(new)) = (last, version) {
+                        if old.plan_hash != new.plan_hash {
+                            succession.push(Succession {
+                                predecessor: old.plan_hash,
+                                successor: new.plan_hash,
+                                same_bundle: old.bundle_id.is_some()
+                                    && old.bundle_id == new.bundle_id,
+                            });
+                        }
+                    } else {
+                        succession.clear();
+                    }
+                    last = version;
+                }
+                Some(LineageView {
+                    lineage,
+                    plan_hash: s.plan_hash,
+                    revision: s.revision,
+                    has_bundle: s.bundle_id.is_some(),
+                    bundle_id: s.bundle_id,
+                    succession,
+                })
+            })
+            .collect())
+    }
+
+    /// RULING-PENDING(LIFE-72). The owner can read an uninstantiated lineage.
+    pub fn can_read_lineage_source(&self, role: Role, lineage: LineageId) -> bool {
+        !self.fenced
+            && !self.deleted()
+            && role.is_owner()
+            && self
+                .admin
+                .current(lineage)
+                .is_some_and(|s| s.bundle_id.is_some())
+    }
+
+    pub fn source(
+        &self,
+        actor: PrincipalId,
+        lineage: LineageId,
+    ) -> Result<(Saved, StoredSourceBundle)> {
+        if !self.can_read_lineage_source(self.require_role(actor)?, lineage) {
+            return Err(ReasonClass::NotFound.into());
+        }
+        let saved = self.admin.current(lineage).ok_or(INVALID)?;
+        let source = self
+            .installed_source(saved.plan_hash)?
+            .filter(|b| Some(b.bundle_hash) == saved.bundle_id)
+            .ok_or(INVALID)?;
+        Ok((saved, source))
+    }
+
+    /// Enumerates handler destinations for a host-triggered change.
+    pub fn rule_instances(&self) -> impl Iterator<Item = InstanceView> + '_ {
+        self.admin
+            .instances
+            .values()
+            .copied()
+            .filter(|i| self.live_instance(i.instance_id))
+    }
+
+    pub fn instances(&self, actor: PrincipalId) -> Result<Vec<InstanceView>> {
+        self.owner(actor)?;
+        Ok(self.admin.instances.values().copied().collect())
+    }
+
+    pub fn history(&self, actor: PrincipalId) -> Result<Vec<HistoryView>> {
+        self.owner(actor)?;
+        Ok(self.store.read(|s| {
+            let head = s.image_positions()?;
+            (log::history_floor(s)?.max(1)..=head.batch)
+                .map(|position| {
+                    let record = log::read_batch(s, head.generation, position)?.ok_or(INVALID)?;
+                    Ok(HistoryView {
+                        position,
+                        time_ms: record.header.coarse_time_ms,
+                    })
+                })
+                .collect()
+        })?)
+    }
+
+    pub(super) fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
+        let bytes = self.executable_bytes(hash)?.ok_or(INVALID)?;
+        if content_hash(&bytes) != hash.0 {
+            return Err(INVALID);
+        }
+        Ok(decode_executable(&bytes)?)
+    }
+}
+
+impl SpaceInstance {
+    /// Lets an asynchronous host answer a retry before scheduling compilation.
+    /// The writer repeats the lookup when it receives the finished compile.
+    pub fn saved_receipt(&self, actor: PrincipalId, event: &[u8]) -> Result<Option<Saved>> {
+        self.owner(actor)?;
+        self.admin
+            .receipts
+            .get(&(actor, content_hash(event)))
+            .copied()
+            .transpose()
+            .map_err(AdminError::Save)
+    }
+
+    /// Restores the exact lock and linked hashes from a private installation.
+    pub fn branch_installation(
+        &self,
+        actor: PrincipalId,
+        id: u64,
+        key: &[u8],
+    ) -> Result<Option<Installation>> {
+        self.owner(actor)?;
+        let branch = self.open_branch(actor, id)?;
+        Ok(branch_installation_receipt(branch.events(), actor, key)?)
+    }
+
+    /// The compile hook runs once for a fresh request. A check never opens
+    /// the sequencer, whose writer epoch would itself be a durable change.
+    pub fn save<'a>(
+        &mut self,
+        session: Session,
+        request: SaveRequest<'_>,
+        compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
+    ) -> Result<SaveResult> {
+        self.save_as(session.principal, request, None, None, compile)
+    }
+
+    /// Drains a queue turn under one exclusive borrow. The store requires
+    /// one source installation per durable batch. Each following guard
+    /// observes the preceding decision, including source-only edits.
+    pub fn save_batch<'a, 'b, F>(
+        &mut self,
+        requests: impl IntoIterator<Item = (Session, SaveRequest<'b>, F)>,
+    ) -> Vec<Result<SaveResult>>
+    where
+        F: FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
+    {
+        requests
+            .into_iter()
+            .map(|(actor, request, compile)| self.save(actor, request, compile))
+            .collect()
+    }
+
+    /// The socket has verified the signature over this installation request.
+    pub fn save_authenticated<'a>(
+        &mut self,
+        session: Session,
+        request: SaveRequest<'_>,
+        signer: Option<SignedBy>,
+        provenance: Option<Provenance>,
+        compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
+    ) -> Result<SaveResult> {
+        self.save_as(
+            session.principal,
+            request,
+            signer.map(Box::new),
+            provenance,
+            compile,
+        )
+    }
+
+    fn save_as<'a>(
+        &mut self,
+        actor: PrincipalId,
+        request: SaveRequest<'_>,
+        signer: Option<Box<SignedBy>>,
+        provenance: Option<Provenance>,
+        compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
+    ) -> Result<SaveResult> {
+        self.owner(actor)?;
+        if !(16..=crate::client::MAX_IDENTIFIER_BYTES).contains(&request.client_event_id.len()) {
+            return Err(ReasonClass::Invalid.into());
+        }
+        let key = content_hash(request.client_event_id);
+        let branch = request
+            .branch
+            .map(|id| self.open_branch(actor, id))
+            .transpose()?;
+        if !request.check {
+            if let Some(branch) = &branch {
+                if let Some((index, event)) =
+                    branch_save(branch.events(), actor, request.client_event_id)
+                {
+                    return Ok(SaveResult::Saved(rehearsal(event, index)?.0));
+                }
+            } else if let Some(saved) = self.saved_receipt(actor, request.client_event_id)? {
+                return Ok(SaveResult::Saved(saved));
+            }
+        }
+        let compiled = match compile() {
+            Ok(c) => c,
+            Err(diagnostics) => {
+                return Ok(SaveResult::Checked(SaveCheck {
+                    diagnostics,
+                    changes: vec![],
+                    refusal: Some(SaveRefusal::Compile),
+                }));
+            }
+        };
+        let (root, imports) = compiled.plans.split_last().ok_or(ReasonClass::Invalid)?;
+        if compiled.compiler_version.is_empty()
+            || compiled.plans.iter().any(|item| {
+                item.export.is_empty() || !compiled.files.modules.contains_key(item.entry)
+            })
+            || imports.iter().any(|item| verify_plan(item.plan).is_err())
+        {
+            return Err(ReasonClass::Invalid.into());
+        }
+        let candidate = verify_plan(root.plan).map_err(|_| ReasonClass::Invalid)?;
+        let lineage = candidate.header.lineage;
+        if !request.check && self.store.is_lineage_followed(lineage.0)? {
+            return Err(ReasonClass::Guard.into());
+        }
+        let plan_hash = candidate.hash();
+        if !can_upgrade_plan(
+            self.store.members(),
+            actor,
+            self.space_id(),
+            lineage,
+            &candidate,
+        ) {
+            return Err(ReasonClass::Policy.into());
+        }
+        let source = compiled.files.record(compiled.compiler_version)?;
+        let claim = request
+            .expected_plan_hash
+            .filter(|h| *h != plan_hash)
+            .map(|_| SaveRefusal::Claim { actual: plan_hash });
+        if !request.check
+            && let Some(reason) = claim
+        {
+            return Err(AdminError::Save(reason));
+        }
+
+        let base = branch.as_ref().map_or(u64::MAX, Branch::base_batch);
+        let mut previous = None;
+        let mut downgrade = false;
+        let mut revision = 0;
+        if let Some(versions) = self.admin.versions.get(&lineage) {
+            for &(_, version) in versions
+                .iter()
+                .take_while(|(position, _)| *position <= base)
+            {
+                previous = version;
+                if let Some(v) = version {
+                    revision = v.revision;
+                    downgrade |= v.plan_hash == plan_hash;
+                } else {
+                    downgrade = false;
+                }
+            }
+        }
+        let mut private = None;
+        let mut peers = BTreeMap::<LineageId, (Saved, PrivatePlan<'_>)>::new();
+        let mut removed = Vec::new();
+        if let Some(branch) = &branch {
+            let instance = reserved_instance(&self.store)?;
+            for (index, event) in branch.events().iter().enumerate() {
+                if event.target == b"cf-space/remove" {
+                    let [arg] = event.arguments.as_slice() else {
+                        return Err(INVALID.into());
+                    };
+                    removed.push(arg.value.as_slice().try_into().map_err(|_| INVALID)?);
+                }
+                let Some(BranchInstallation {
+                    saved,
+                    plan,
+                    executable,
+                    ..
+                }) = decode_branch_installation(instance, event, index, |peer| {
+                    peers
+                        .get(&peer)
+                        .map(|(saved, _)| *saved)
+                        .or_else(|| self.admin.version_at(peer, base))
+                        .map_or(0, |saved| saved.revision)
+                })?
+                else {
+                    continue;
+                };
+                peers.insert(saved.lineage, (saved, executable));
+                if saved.lineage == lineage {
+                    previous = Some(saved);
+                    revision = saved.revision;
+                    downgrade |= saved.plan_hash == plan_hash;
+                    private = Some(plan);
+                }
+            }
+        }
+        let current = match (private, previous) {
+            (Some(plan), _) => Some(plan),
+            (_, Some(saved)) => Some(self.plan(saved.plan_hash)?),
+            _ => None,
+        };
+        let prior = current
+            .as_ref()
+            .zip(previous)
+            .map(|(plan, saved)| {
+                if let Some((_, private)) = peers.get(&lineage)
+                    && !private.imports.is_empty()
+                {
+                    let imports = private.checked_imports()?;
+                    return PlanSchema::stored_with_imports(
+                        plan,
+                        saved.plan_hash,
+                        &imports.iter().collect::<Vec<_>>(),
+                    )
+                    .map_err(|_| INVALID);
+                }
+                PlanSchema::stored(plan, saved.plan_hash).map_err(|_| INVALID)
+            })
+            .transpose()?;
+        let verified = prior.as_ref().unwrap_or(&candidate);
+        let prior_lock = match previous {
+            None => Some(compiled.lock),
+            Some(saved) => compiled
+                .previous_lock
+                .filter(|(bundle, _)| *bundle == saved.bundle_id)
+                .map(|(_, lock)| lock),
+        };
+        let comparison = prior_lock
+            .ok_or(UpgradeRejection::InvalidLock)
+            .and_then(|lock| {
+                let mut input = UpgradeCheckInput::new(
+                    verified,
+                    &candidate,
+                    LockUpgradeInput {
+                        current: lock,
+                        candidate: compiled.lock,
+                    },
+                );
+                input.consumers = compiled.consumers;
+                verify_upgrade(&input)
+            });
+        let broken = if comparison.is_err() || prior.is_none() {
+            None
+        } else if branch.is_some() {
+            crate::upgrade::broken_branch_binding(
+                self,
+                base,
+                &removed,
+                verified,
+                &candidate,
+                |peer| {
+                    peers
+                        .get(&peer)
+                        .map(|(saved, bytes)| (saved.plan_hash, Some(*bytes)))
+                        .or_else(|| Some((self.admin.version_at(peer, base)?.plan_hash, None)))
+                },
+            )?
+        } else {
+            crate::upgrade::broken_binding(&self.store, verified, &candidate)?
+        };
+        let comparison = broken.map_or(comparison, Err);
+        let (changes, mut refusal) = match comparison {
+            Ok(report) => (report.changes, None),
+            Err(reason) => {
+                // The comparator stops before emitting a missing-default
+                // field. Include that declaration in the refused preview.
+                use commonfabric_core_verify::upgrade::{Change as SchemaEdit, Target};
+                let mut changes = vec![];
+                if let UpgradeRejection::MissingDefault(target @ Target::Field(relation, field)) =
+                    reason
+                {
+                    let slot = &candidate.relations[&relation].fields[&field];
+                    changes.push(SchemaChange {
+                        target,
+                        change: SchemaEdit::AddedField {
+                            default: slot.default,
+                            floor: slot.floor,
+                        },
+                    });
+                }
+                (changes, Some(SaveRefusal::Upgrade(reason)))
+            }
+        };
+        // A source installation can only apply changes that need no
+        // per-row migration. Never bypass the migration engine's floors.
+        if changes
+            .iter()
+            .any(|c| c.row_work() != RowWork::NoRowRewrite)
+        {
+            refusal = Some(SaveRefusal::MigrationRequired);
+        }
+        if downgrade && plan_hash != verified.hash() {
+            // FOLLOW-47. After unfollow, recompiling earlier modules against
+            // the release lock is a new revision. The ordinary upgrade checks
+            // above still require the lock to extend the current one.
+            let from_release = match previous {
+                Some(saved) if branch.is_none() => self.release_files(saved)?.is_some(),
+                _ => false,
+            };
+            if !from_release {
+                refusal = Some(SaveRefusal::Downgrade);
+            }
+        }
+        let present_revision = previous.map(|s| s.revision);
+        let matches = match request.condition {
+            SaveCondition::None => true,
+            SaveCondition::Absent => previous.is_none(),
+            SaveCondition::Revision(expected) => present_revision == Some(expected),
+        };
+        if !matches {
+            refusal = Some(SaveRefusal::Condition { present_revision });
+        }
+        if request.check {
+            return Ok(SaveResult::Checked(SaveCheck {
+                diagnostics: compiled.diagnostics,
+                changes,
+                refusal: claim.or(refusal),
+            }));
+        }
+        if let Some(reason) = refusal {
+            if !matches && branch.is_none() {
+                let mut call =
+                    self.handler_invocation(actor, SAVE_HANDLER, None, key, request.now_ms)?;
+                call.set_proof(signer, provenance);
+                let p = Pending {
+                    actor,
+                    batch: self.next_batch()?,
+                    ingress: call.entry.ingress(),
+                    change: Change::Guard(lineage, key),
+                };
+                let receipt = Self::save_entry(p, &[], &[])?;
+                Sequencer::open(&mut self.store, Default::default())?.submit_space(
+                    &call.event(None),
+                    EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
+                        ReasonClass::Guard,
+                    ))),
+                    commonfabric_core_store::sequencer::BatchOptions {
+                        write_plane: Some(Box::new(move |writer, _| receipt.append(writer))),
+                        ..Default::default()
+                    },
+                    |_| unreachable!(),
+                )?;
+                self.admin.apply(p)?;
+            }
+            return Err(AdminError::Save(reason));
+        }
+        let revision = revision.checked_add(1).ok_or(INVALID)?;
+        let admission = self.admission(actor)?;
+        if let Some(mut branch) = branch {
+            let saved = Saved {
+                lineage,
+                plan_hash,
+                revision,
+                bundle_id: Some(source.bundle_hash),
+                position: branch.events().len() as u64 + 1,
+            };
+            let bundle = SourceBundle {
+                entry: compiled.files.entry.clone(),
+                modules: compiled
+                    .files
+                    .modules
+                    .iter()
+                    .map(|(path, text)| {
+                        Ok((
+                            path.clone(),
+                            commonfabric_core_ir::bundle::source_text(path, text)
+                                .map_err(|_| ReasonClass::Invalid)?,
+                        ))
+                    })
+                    .collect::<Result<_>>()?,
+                lock: Some(compiled.files.lock.clone()),
+                debug_hash: None,
+            };
+            let condition = match request.condition {
+                SaveCondition::None => vec![],
+                SaveCondition::Absent => vec![0],
+                SaveCondition::Revision(n) => n.to_le_bytes().to_vec(),
+            };
+            let args = [
+                encode_executable(root.plan).map_err(Error::from)?,
+                bundle.encode().map_err(Error::from)?,
+                condition,
+                request.client_event_id.to_vec(),
+            ]
+            .into_iter()
+            .map(|value| LoggedArgument { value, label: 0 })
+            .collect();
+            let mut event = admission.queue(plan_hash.0, args, None, request.now_ms, [0; 32]);
+            event.target = REHEARSAL.to_vec();
+            let mut receipt = revision.to_le_bytes().to_vec();
+            for import in imports {
+                receipt.extend(executable_hash(import.plan).map_err(Error::from)?.0);
+            }
+            branch.record_with_signer(
+                &mut self.store,
+                event,
+                EventOverlay::new(EventOutcome::Accepted(receipt)),
+                signer.map(|s| *s),
+                provenance,
+            )?;
+            return Ok(SaveResult::Rehearsed(saved, changes));
+        }
+        let pending = Pending {
+            actor,
+            batch: self.next_batch()?,
+            ingress: admission.ingress(),
+            change: Change::Install(lineage, plan_hash, Some(source.bundle_hash), Some(key)),
+        };
+        let receipt = Self::save_entry(pending, &compiled.files.lock, imports)?;
+        {
+            let mut sequencer = Sequencer::open(&mut self.store, BatchLimits::default())?;
+            let time = request.now_ms.max(sequencer.coarse_time_ms());
+            let install = SourceInstall::with_receipt(
+                admission,
+                time,
+                compiled.plans,
+                &source,
+                compiled.files,
+                Some(receipt),
+            )?;
+            sequencer.save_source_with_provenance(install.with_signer(signer), None, provenance)?;
+        }
+        self.admin.apply(pending)?;
+        Ok(SaveResult::Saved(
+            self.admin.current(lineage).ok_or(INVALID)?,
+        ))
+    }
+}
+
+/// Immutable metadata of an accepted installation.
+pub struct Installation {
+    pub saved: Saved,
+    pub lock: Vec<u8>,
+    pub imports: Vec<Hash>,
+}
+
+/// Matches a branch invocation against its exact target, actor and retry key.
+pub fn branch_invocation<'a>(
+    events: &'a [BranchEvent],
+    actor: PrincipalId,
+    target: &[u8],
+    key: &[u8],
+) -> Option<&'a commonfabric_core_store::schema::outcome::Outcome> {
+    events.iter().find_map(|event| {
+        if event.principal == actor.0
+            && event.target == target
+            && let EventOutcome::Invocation { receipt, .. } = &event.logged.outcome
+            && receipt.event.as_deref() == Some(key)
+        {
+            Some(receipt.as_ref())
+        } else {
+            None
+        }
+    })
+}
+
+/// Matches a private installation by its original actor and retry key.
+pub fn branch_save<'a>(
+    events: &'a [BranchEvent],
+    actor: PrincipalId,
+    key: &[u8],
+) -> Option<(usize, &'a BranchEvent)> {
+    events.iter().enumerate().find(|(_, e)| {
+        e.target == REHEARSAL
+            && e.principal == actor.0
+            && e.arguments.get(3).is_some_and(|arg| arg.value == key)
+    })
+}
+
+/// Recovers the original lock and imports from an authorized branch journal.
+pub fn branch_installation_receipt(
+    events: &[BranchEvent],
+    actor: PrincipalId,
+    key: &[u8],
+) -> binding::Result<Option<Installation>> {
+    branch_save(events, actor, key)
+        .map(|(index, event)| rehearsal_details(event, index).map(|(receipt, _)| receipt))
+        .transpose()
+}
+
+/// The genesis site for the fixed space interface.
+pub const SPACE_LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
+
+/// Mints the reserved space address used by directory events.
+pub fn reserved_instance(store: &Store) -> binding::Result<Id> {
+    Ok(mint_instance(
+        &store.space_identity()?,
+        0,
+        SiteId(SPACE_LINEAGE.0),
+        1,
+    ))
+}
+
+/// Executable bytes scoped to one branch installation. Followed imports
+/// are journaled in dependency order after the signed Apply arguments.
+#[derive(Clone, Copy)]
+pub struct PrivatePlan<'a> {
+    pub root: &'a [u8],
+    pub imports: &'a [LoggedArgument],
+}
+
+impl PrivatePlan<'_> {
+    /// Rebuilds the dependency closure without installing it on main.
+    pub(crate) fn checked_imports(&self) -> binding::Result<Vec<InstalledPlan>> {
+        let mut imports = Vec::with_capacity(self.imports.len());
+        for arg in self.imports {
+            let hash = PlanHash(content_hash(&arg.value));
+            let plan = InstalledPlan::install_with_imports(
+                &arg.value,
+                hash,
+                &imports.iter().collect::<Vec<_>>(),
+            )
+            .map_err(|_| INVALID)?;
+            imports.push(plan);
+        }
+        Ok(imports)
+    }
+}
+
+/// The executable and lock installed by a private source save or release.
+pub struct BranchInstallation<'a> {
+    pub executable: PrivatePlan<'a>,
+    pub saved: Saved,
+    pub plan: ExecutablePlan,
+    pub lock: Vec<u8>,
+}
+
+/// Decodes one installation in journal order. Release events advance the
+/// revision visible immediately before the event.
+pub fn decode_branch_installation(
+    instance: Id,
+    event: &BranchEvent,
+    index: usize,
+    revision: impl FnOnce(LineageId) -> u64,
+) -> binding::Result<Option<BranchInstallation<'_>>> {
+    if event.target == REHEARSAL {
+        let (receipt, plan) = rehearsal_details(event, index)?;
+        return Ok(Some(BranchInstallation {
+            saved: receipt.saved,
+            executable: PrivatePlan {
+                root: &event.arguments[0].value,
+                imports: &[],
+            },
+            plan,
+            lock: receipt.lock,
+        }));
+    }
+    let apply = EventTarget {
+        instance: *instance.as_bytes(),
+        handler: super::following::Verb::Apply as u32,
+        owning_row: None,
+    };
+    if !event.outcome.applied() || event.target != apply.encode() {
+        return Ok(None);
+    }
+    let [code, lock, _, _, _, _, imports @ ..] = event.arguments.as_slice() else {
+        return Err(INVALID);
+    };
+    let (plan, hash) =
+        commonfabric_core_ir::plan::decode_hashed_executable(&code.value).map_err(|_| INVALID)?;
+    if hash.0 != event.plan_hash {
+        return Err(INVALID);
+    }
+    let lineage = plan.header.lineage;
+    let saved = Saved {
+        lineage,
+        revision: revision(lineage).checked_add(1).ok_or(INVALID)?,
+        plan_hash: hash,
+        bundle_id: None,
+        position: index as u64 + 1,
+    };
+    Ok(Some(BranchInstallation {
+        saved,
+        plan,
+        lock: lock.value.clone(),
+        executable: PrivatePlan {
+            root: &code.value,
+            imports,
+        },
+    }))
+}
+
+pub fn rehearsal(event: &BranchEvent, index: usize) -> binding::Result<(Saved, ExecutablePlan)> {
+    let (installation, plan) = rehearsal_details(event, index)?;
+    Ok((installation.saved, plan))
+}
+
+fn rehearsal_details(
+    event: &BranchEvent,
+    index: usize,
+) -> binding::Result<(Installation, ExecutablePlan)> {
+    let [plan, bundle, _, _] = event.arguments.as_slice() else {
+        return Err(INVALID);
+    };
+    let EventOutcome::Accepted(bytes) = &event.logged.outcome else {
+        return Err(INVALID);
+    };
+    let plan = decode_executable(&plan.value)?;
+    let bundle = SourceBundle::decode(&bundle.value)?;
+    let (revision, imports) = bytes.split_first_chunk::<8>().ok_or(INVALID)?;
+    let (imports, rest) = imports.as_chunks::<32>();
+    if !rest.is_empty() {
+        return Err(INVALID);
+    }
+    let saved = Saved {
+        lineage: plan.header.lineage,
+        plan_hash: PlanHash(event.plan_hash),
+        revision: u64::from_le_bytes(*revision),
+        bundle_id: Some(bundle.hash()?.0),
+        position: index as u64 + 1,
+    };
+    Ok((
+        Installation {
+            saved,
+            lock: bundle.lock.ok_or(INVALID)?,
+            imports: imports.to_vec(),
+        },
+        plan,
+    ))
+}
+
+/// The directory binds singleton state to the instance's own column. A
+/// stored text also has a private read handle for the same writable field.
+fn private_column(plan: &ExecutablePlan, slot: &InputDef) -> bool {
+    use commonfabric_core_ir::plan::StorageClass;
+    match plan.types[slot.ty.0 as usize] {
+        TypeDef::Reference {
+            kind: RefKind::Writable { .. },
+        } => true,
+        TypeDef::Reference {
+            kind: RefKind::FieldRef { row_type, field },
+        } => {
+            plan.relations.values().any(|r| {
+                r.row_type == row_type
+                    && r.fields
+                        .get(&field)
+                        .is_some_and(|f| f.storage == StorageClass::CollaborativeText)
+            }) && plan.inputs.values().any(|other| {
+                matches!(
+                    plan.types[other.ty.0 as usize],
+                    TypeDef::Reference { kind: RefKind::Writable { row_type: r, field: f } }
+                        if r == row_type && f == field
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Principal bindings use the canonical ASCII DID in both storage forms.
+pub fn binding_principal(value: &Value) -> Option<MlDsa65Did> {
+    let (Value::Text(bytes) | Value::Opaque(bytes)) = value else {
+        return None;
+    };
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn compatible_value(
+    types: &[TypeDef],
+    ty: commonfabric_core_ir::plan::TypeId,
+    value: &Value,
+) -> bool {
+    let mut ty = &types[ty.0 as usize];
+    if let TypeDef::Optional { value } = ty {
+        ty = &types[value.0 as usize];
+    }
+    match (ty, value) {
+        (TypeDef::Principal, value) => binding_principal(value).is_some(),
+        (TypeDef::Unit, Value::Unit)
+        | (TypeDef::Bool, Value::Bool(_))
+        | (TypeDef::Number, Value::Number(_))
+        | (TypeDef::Int | TypeDef::Time | TypeDef::Date, Value::Int(_))
+        | (TypeDef::String, Value::Text(_))
+        | (TypeDef::Opaque, Value::Opaque(_))
+        | (TypeDef::Blob, Value::Blob(_))
+        | (TypeDef::Bytes, Value::Bytes(_))
+        | (TypeDef::Record { .. }, Value::Record(_))
+        | (TypeDef::Union { .. }, Value::Union(..))
+        | (TypeDef::Vector { .. }, Value::Vector(_)) => true,
+        (TypeDef::Array { element }, Value::Array(items)) => items.iter().all(|item| match item {
+            Some(item) => compatible_value(types, *element, item),
+            None => matches!(types[element.0 as usize], TypeDef::Optional { .. }),
+        }),
+        (TypeDef::Enum { cases }, Value::Enum(case)) => cases.contains_key(case),
+        (TypeDef::Decimal { scale }, Value::Decimal { scale: actual, .. }) => scale == actual,
+        _ => false,
+    }
+}
+
+/// Bindings supplied by the executor have passed the source's type, label
+/// and capability checks. This entry point verifies the destination slot.
+pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
+    match (&slot.kind, &binding.source) {
+        (InputKind::Value, Source::Value(value)) => {
+            compatible_value(&plan.types, slot.ty, &value.value)
+        }
+        (InputKind::Reference { reads, writes }, Source::Reference(link)) => {
+            (writes.is_empty() || link.writable)
+                && reads
+                    .iter()
+                    .chain(writes)
+                    .all(|f| binding.fields.contains_key(&f.0))
+        }
+        (
+            InputKind::Query { parameters },
+            Source::Query {
+                parameters: captured,
+                ..
+            },
+        ) => parameters.iter().all(|p| !captured.contains_key(&p.id.0)),
+        _ => false,
+    }
+}
+
+/// Initial browser state checked against the installed plan by the host.
+pub struct InitialState {
+    pub descriptor: Option<Vec<u8>>,
+    pub members: Vec<InputId>,
+    pub rows: Vec<(RelationKey, Row)>,
+}
+
+/// A single instance request at the directory's current writer position.
+pub struct Creation<'a> {
+    pub session: Session,
+    pub lineage: LineageId,
+    pub bindings: &'a BTreeMap<InputId, Binding>,
+    pub is_root: bool,
+    pub now_ms: i64,
+    pub operation: Option<(&'a [u8], u64)>,
+}
+
+impl SpaceInstance {
+    /// Creates a top-level instance with the caller as its recorded creator.
+    pub fn instantiate(
+        &mut self,
+        session: Session,
+        lineage: LineageId,
+        bindings: &BTreeMap<InputId, Binding>,
+        is_root: bool,
+        now_ms: i64,
+    ) -> Result<InstanceView> {
+        self.instantiate_event(session, lineage, bindings, is_root, now_ms, None)
+    }
+
+    /// Returns the original creation even if a later turn removed the instance.
+    pub fn creation_receipt(
+        &self,
+        actor: PrincipalId,
+        event: &[u8],
+    ) -> Option<(InstanceView, u64)> {
+        self.admin
+            .creations
+            .get(&(actor, content_hash(event)))
+            .copied()
+    }
+
+    /// Couples a directory event and its publication position to the minted ID.
+    pub fn instantiate_event(
+        &mut self,
+        session: Session,
+        lineage: LineageId,
+        bindings: &BTreeMap<InputId, Binding>,
+        is_root: bool,
+        now_ms: i64,
+        operation: Option<(&[u8], u64)>,
+    ) -> Result<InstanceView> {
+        self.instantiate_with(
+            Creation {
+                session,
+                lineage,
+                bindings,
+                is_root,
+                now_ms,
+                operation,
+            },
+            |_, _| Ok(None),
+        )
+    }
+
+    /// Returns the current installation for checking typed creation arguments.
+    pub fn creation_plan(
+        &self,
+        actor: PrincipalId,
+        lineage: LineageId,
+    ) -> Result<(PlanHash, ExecutablePlan)> {
+        if !self.require_role(actor)?.can_write() {
+            return Err(ReasonClass::Policy.into());
+        }
+        let hash = self
+            .admin
+            .current(lineage)
+            .ok_or(ReasonClass::NotFound)?
+            .plan_hash;
+        Ok((hash, self.plan(hash)?))
+    }
+
+    /// Validates authority and inputs before preparing state for the minted ID.
+    /// Rows and their descriptor commit with the root and its receipt.
+    pub fn instantiate_with(
+        &mut self,
+        creation: Creation<'_>,
+        prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
+    ) -> Result<InstanceView> {
+        self.instantiate_resolved(creation, &Default::default(), None, prepare)
+    }
+
+    /// RULING-PENDING(IDENT-26) Reserve a durable class before admitting
+    /// the metadata write. A failed reservation cannot publish an object.
+    pub fn admin_class(&mut self, label: commonfabric_core_kernel::Label) -> Result<u32> {
+        use commonfabric_core_store::labels::LabelStore;
+        let mut classes = LabelStore::open(&self.store).map_err(|_| ReasonClass::Policy)?;
+        classes
+            .write(&mut self.store, |tx| tx.intern_class(label))
+            .map_err(|_| ReasonClass::Policy.into())
+    }
+
+    /// The source compiler identifies derived inputs that the host resolves at
+    /// execution. A caller cannot replace one with a creation argument.
+    pub fn instantiate_resolved(
+        &mut self,
+        creation: Creation<'_>,
+        derived: &std::collections::BTreeSet<InputId>,
+        existence: Option<u32>,
+        prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
+    ) -> Result<InstanceView> {
+        let Creation {
+            session,
+            lineage,
+            bindings,
+            is_root,
+            now_ms,
+            operation,
+        } = creation;
+        let actor = session.principal;
+        let role = self.require_role(actor)?;
+        if !role.can_write() || is_root && !role.is_owner() {
+            return Err(ReasonClass::Policy.into());
+        }
+        if let Some((event, _)) = operation
+            && let Some((instance, _)) = self.creation_receipt(actor, event)
+        {
+            return Ok(instance);
+        }
+        if is_root
+            && (self.metadata.root_lineage != Some(lineage)
+                || self.admin.root_made
+                || self.store.read(|s| s.root_instance())?.is_some())
+        {
+            return Err(ReasonClass::Guard.into());
+        }
+        let saved = self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
+        let plan = self.plan(saved.plan_hash)?;
+        if bindings
+            .keys()
+            .any(|key| !plan.inputs.contains_key(key) || derived.contains(key))
+        {
+            return Err(ReasonClass::Invalid.into());
+        }
+        let mut members = Vec::new();
+        for (&id, slot) in &plan.inputs {
+            let ty = &plan.types[slot.ty.0 as usize];
+            let inner = match ty {
+                TypeDef::Optional { value } => &plan.types[value.0 as usize],
+                _ => ty,
+            };
+            match bindings.get(&id) {
+                Some(value) if compatible(&plan, slot, value) => {}
+                Some(Binding {
+                    source: Source::Instance(edge),
+                    ..
+                }) if matches!(inner, TypeDef::Reference { kind: RefKind::Instance { interface } }
+                        if edge.interface == interface.0 && edge.consumer == saved.plan_hash.0 && edge.input == id.0) =>
+                    {}
+                Some(Binding {
+                    source: Source::Instance(edge),
+                    ..
+                }) if matches!(ty,
+                    TypeDef::Reference{kind:RefKind::Collection{row_type}}
+                    if edge.interface==row_type.0 && edge.consumer==saved.plan_hash.0 && edge.provider==edge.consumer && edge.input==id.0 && edge.label==0) =>
+                    {}
+                None if derived.contains(&id) => {}
+                None if slot.wish.is_some()
+                    || slot.default.is_some()
+                    || matches!(ty, TypeDef::Optional { .. })
+                    || operation.is_some() && private_column(&plan, slot) => {}
+                // The root installer can supply a private member collection.
+                None if is_root
+                    && matches!(
+                        ty,
+                        TypeDef::Reference {
+                            kind: RefKind::Members { .. }
+                        }
+                    ) =>
+                {
+                    members.push(id)
+                }
+                _ => return Err(ReasonClass::Invalid.into()),
+            }
+        }
+        let call = self.invocation(
+            actor,
+            SpaceVerbId::Instantiate,
+            operation.map(|v| v.0),
+            lineage.0,
+            now_ms,
+        )?;
+        let id = mint_instance(
+            &self.store.space_identity()?,
+            call.entry.ingress(),
+            SiteId(content_hash(b"CF/admin/instance")),
+            0,
+        );
+        let instance = Instance {
+            id,
+            owner: None,
+            lineage,
+            plan: saved.plan_hash,
+        };
+        let initial = prepare(&mut self.store, instance)?;
+        if !members.is_empty()
+            && initial
+                .as_ref()
+                .is_none_or(|state| state.members != members)
+        {
+            return Err(ReasonClass::Invalid.into());
+        }
+        let founder = self.founder;
+        // A represented device signs as the person. Retain its identity
+        // only on the creation record, never in ordinary event provenance.
+        let delegate = call.event(None).provenance.map(|p| p.delegate).or_else(|| {
+            (session.session_signing_key != actor.0)
+                .then_some(PrincipalId(session.session_signing_key))
+        });
+        self.write_admin(
+            call,
+            Change::Create(
+                id,
+                lineage,
+                is_root,
+                delegate,
+                operation.map(|(event, pos)| (content_hash(event), pos)),
+            ),
+            |writer| {
+                writer.create_instance(instance, bindings)?;
+                // RULING-PENDING(IDENT-26) Creation and visibility commit together.
+                if let Some(class) = existence {
+                    writer.label_instance(id, class)?;
+                }
+                if let Some(state) = initial {
+                    if let Some(descriptor) = state.descriptor {
+                        writer.insert_installation(lineage, &descriptor)?;
+                    }
+                    for (key, row) in state.rows {
+                        if key.lineage != lineage || writer.get(key, &row.id)?.is_some() {
+                            return Err(INVALID);
+                        }
+                        writer.upsert(key, &row)?;
+                    }
+                }
+                if is_root {
+                    writer.initialize_root(Some(founder))?;
+                    writer.set_root(Some(id))?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(self.admin.instances[&id])
+    }
+
+    /// Designates an existing top-level instance of the signed genesis lineage.
+    pub fn designate_root(
+        &mut self,
+        actor: PrincipalId,
+        event: &[u8],
+        id: Id,
+    ) -> binding::Result<bool> {
+        if self.owner(actor).is_err() || event.len() != 32 {
+            return Ok(false);
+        }
+        let Some(instance) = self.admin.instances.get(&id) else {
+            return Ok(false);
+        };
+        if instance.owning_row.is_some()
+            || self.metadata.root_lineage != Some(instance.lineage)
+            || self.admin.root_made && !instance.is_root
+        {
+            return Ok(false);
+        }
+        if let Some(matches) = self
+            .store
+            .read(|s| s.root_event_matches(actor, event, id))?
+        {
+            return Ok(matches);
+        }
+        let founder = self.founder;
+        let call = self.handler_invocation(
+            actor,
+            DESIGNATE_ROOT_HANDLER,
+            Some(event),
+            content_hash(id.as_bytes()),
+            0,
+        )?;
+        let outcome = call.submit(&mut self.store, None, None, |tx| {
+            tx.writer.initialize_root(Some(founder))?;
+            if !tx.writer.root_event(actor, event, Some(id))? {
+                return Err(INVALID);
+            }
+            Ok(Value::Unit)
+        })?;
+        let accepted = matches!(outcome.disposition, Disposition::Committed { .. });
+        if accepted {
+            self.admin.instances.get_mut(&id).unwrap().is_root = true;
+            self.admin.root_made = true;
+        }
+        Ok(accepted)
+    }
+
+    fn editable(&self, actor: PrincipalId, id: Id) -> Result<InstanceView> {
+        let role = self.require_role(actor)?;
+        let instance = *self.admin.instances.get(&id).ok_or(ReasonClass::NotFound)?;
+        if !role.is_owner() && (instance.created_by != actor || !role.can_write()) {
+            return Err(ReasonClass::Policy.into());
+        }
+        Ok(instance)
+    }
+
+    /// Input names are resolved by the host to permanent input identifiers.
+    pub fn bind(
+        &mut self,
+        session: Session,
+        id: Id,
+        input: InputId,
+        binding: &Binding,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.bind_with(session, id, input, binding, now_ms, |_| Ok(()))
+    }
+
+    /// Explicit rebinding updates a materialized scalar in the same writer turn.
+    pub fn bind_with(
+        &mut self,
+        session: Session,
+        id: Id,
+        input: InputId,
+        binding: &Binding,
+        now_ms: i64,
+        update: impl FnOnce(&Writer<'_>) -> binding::Result<()>,
+    ) -> Result<()> {
+        let actor = session.principal;
+        self.editable(actor, id)?;
+        let current = self.store.read(|s| s.instance(id))?.ok_or(INVALID)?;
+        let plan = self.plan(current.plan)?;
+        if !plan
+            .inputs
+            .get(&input)
+            .is_some_and(|slot| compatible(&plan, slot, binding))
+        {
+            return Err(ReasonClass::Invalid.into());
+        }
+        let prior = self
+            .store
+            .read(|s| Ok(s.bindings(id)?.remove(&input)))?
+            .ok_or(ReasonClass::Invalid)?;
+        let call = self.invocation(actor, SpaceVerbId::Bind, None, [0; 32], now_ms)?;
+        let batch = self.next_batch()?;
+        let mut rows = projection::load(&self.store, projection::BINDINGS)?;
+        let key = content_hash(&batch.to_le_bytes());
+        if let Source::Value(value) = prior.source {
+            let mut row = projection::row(key, batch, value.value);
+            row.existence = value.label;
+            rows.insert(key, row);
+        }
+        self.write_admin(call, Change::Bind(id, input), |writer| {
+            writer.rebind(id, input, binding)?;
+            update(writer)?;
+            projection::publish(writer, projection::BINDINGS, rows)
+        })
+    }
+
+    /// Identifies the last write visible at the fork for an input subsequently
+    /// rebound on main. The creation batch holds the initial binding.
+    pub(crate) fn prior_binding_batch(&self, id: Id, input: InputId, base: u64) -> Option<u64> {
+        let versions = self.admin.binders.get(&(id, input))?;
+        let visible = versions.partition_point(|(batch, _)| *batch <= base);
+        if visible == versions.len() {
+            return None;
+        }
+        versions[..visible]
+            .last()
+            .map(|&(batch, _)| batch)
+            .or_else(|| {
+                self.admin
+                    .instances
+                    .get(&id)
+                    .map(|instance| instance.created_at_position)
+            })
+            .or_else(|| self.admin.removed.get(&id).map(|life| life.start))
+    }
+
+    /// Restores the scalar bindings visible at a retained branch base.
+    /// Missing prior evidence fails closed instead of substituting main.
+    pub fn bindings_at(
+        &self,
+        actor: PrincipalId,
+        id: Id,
+        base: u64,
+    ) -> Result<BTreeMap<InputId, Binding>> {
+        self.owner(actor)?;
+        if !self.instance_at(id, base) {
+            return Err(ReasonClass::NotFound.into());
+        }
+        Ok(self.store.read(|snapshot| {
+            let mut bindings = snapshot.bindings(id)?;
+            for (&input, binding) in &mut bindings {
+                let Some(&(batch, _)) = self
+                    .admin
+                    .binders
+                    .get(&(id, input))
+                    .and_then(|versions| versions.iter().find(|(n, _)| *n > base))
+                else {
+                    continue;
+                };
+                let prior = projection::get(
+                    &self.store,
+                    projection::BINDINGS,
+                    content_hash(&batch.to_le_bytes()),
+                )?
+                .ok_or(INVALID)?;
+                binding.source = Source::Value(Labeled {
+                    value: prior.fields[&1].clone(),
+                    label: prior.existence,
+                });
+            }
+            Ok(bindings)
+        })?)
+    }
+
+    pub fn bound_by(&self, actor: PrincipalId, id: Id, input: InputId) -> Result<PrincipalId> {
+        self.owner(actor)?;
+        let instance = self.admin.instances.get(&id).ok_or(ReasonClass::NotFound)?;
+        if !self
+            .store
+            .read(|s| Ok(s.bindings(id)?.contains_key(&input)))?
+        {
+            return Err(ReasonClass::NotFound.into());
+        }
+        Ok(self
+            .admin
+            .binders
+            .get(&(id, input))
+            .and_then(|history| history.last())
+            .map_or(instance.created_by, |&(_, actor)| actor))
+    }
+
+    /// The administration log tombstones the top-level identity. The store removes
+    /// its owned state and descendants in the same batch as the event.
+    pub fn remove(&mut self, session: Session, id: Id, now_ms: i64) -> Result<()> {
+        self.remove_as(session, id, now_ms, None)
+    }
+
+    fn remove_as(
+        &mut self,
+        session: Session,
+        id: Id,
+        now_ms: i64,
+        step: Option<(u64, &BranchEvent)>,
+    ) -> Result<()> {
+        let actor = session.principal;
+        let instance = self.editable(actor, id)?;
+        let mut call = self.invocation(actor, SpaceVerbId::Remove, None, *id.as_bytes(), now_ms)?;
+        if let Some((_, event)) = step {
+            let signer = self
+                .store
+                .read(|s| signers::for_event(s, event))?
+                .map(Box::new);
+            call.set_proof(signer, event.provenance.clone());
+        }
+        self.write_admin(call, Change::Remove(id), |writer| {
+            if instance.is_root {
+                writer.set_root(None)?;
+            }
+            writer.remove_owned(id)?;
+            if let Some((branch, event)) = step {
+                writer.record_merge_replay(
+                    branch,
+                    event.ingress,
+                    &EventOutcome::Accepted(vec![]),
+                )?
+            }
+            Ok(())
+        })
+    }
+
+    /// Drops the live lineage and source mapping, retaining the revision
+    /// high-water mark so a future install cannot satisfy an old guard.
+    pub fn forget(&mut self, session: Session, lineage: LineageId, now_ms: i64) -> Result<()> {
+        self.owner(session.principal)?;
+        self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
+        if self.store.has_publication(lineage.0)?
+            || self.admin.instances.values().any(|i| i.lineage == lineage)
+        {
+            return Err(ReasonClass::Guard.into());
+        }
+        let call = self.invocation(
+            session.principal,
+            SpaceVerbId::Forget,
+            None,
+            lineage.0,
+            now_ms,
+        )?;
+        let mut saves = projection::load(&self.store, projection::SAVES)?;
+        for row in saves.values_mut() {
+            if matches!(row.fields.get(&1),Some(Value::Bytes(bytes)) if bytes.get(32..64)==Some(lineage.0.as_slice()))
+            {
+                // Keep the revision sequence. Drop lock files and import
+                // lists from the retry projection in the forget transaction.
+                row.fields.remove(&2);
+                row.fields.remove(&3);
+            }
+        }
+        self.write_admin(call, Change::Forget(lineage), |writer| {
+            if writer.has_publication(lineage.0)? {
+                return Err(Error::Format("Published lineage"));
+            }
+            projection::publish(writer, projection::SAVES, saves)
+        })
+    }
+
+    fn open_branch(&self, actor: PrincipalId, id: u64) -> Result<Branch> {
+        if !self.require_role(actor)?.can_read() {
+            return Err(ReasonClass::Policy.into());
+        }
+        if !self.admin.branches.contains_key(&id) {
+            return Err(ReasonClass::NotFound.into());
+        }
+        // Opening reconstructs the private store image. Branch::get checks
+        // the actual reader's live role and clearance for every row.
+        let owner = self.owners().next().ok_or(ReasonClass::Unavailable)?;
+        Ok(Branch::open(&self.store, owner, id)?)
+    }
+
+    /// Lists open branch identifiers without reconstructing their private images.
+    pub fn branch_ids(&self, actor: PrincipalId) -> Result<impl Iterator<Item = u64> + '_> {
+        self.owner(actor)?;
+        Ok(self.admin.branches.keys().copied())
+    }
+
+    pub fn branches(&self, actor: PrincipalId) -> Result<Vec<BranchView>> {
+        self.owner(actor)?;
+        self.admin
+            .branches
+            .iter()
+            .map(|(&branch_id, &created_by)| {
+                let branch = self.open_branch(actor, branch_id)?;
+                Ok(BranchView {
+                    branch_id,
+                    base_batch: branch.base_batch(),
+                    created_by,
+                    event_count: branch.events().len(),
+                    recorded_effects_count: branch.effects().len(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn branch(&mut self, session: Session, base_position: u64) -> Result<u64> {
+        let actor = session.principal;
+        self.owner(actor)?;
+        self.fork(session, base_position, vec![], 0)
+    }
+
+    /// Publishes the branch snapshot with its creation receipt.
+    pub fn fork(&mut self, session: Session, base: u64, image: Vec<u8>, time: i64) -> Result<u64> {
+        let actor = session.principal;
+        self.owner(actor)?;
+        if !self
+            .store
+            .read(|s| Ok((log::history_floor(s)?..=s.image_positions()?.batch).contains(&base)))?
+        {
+            return Err(ReasonClass::NotFound.into());
+        }
+        let call = self.invocation(actor, SpaceVerbId::Branch, None, [0; 32], time)?;
+        let id = call.entry.ingress();
+        let mut rows = projection::load(&self.store, projection::BRANCHES)?;
+        let key = content_hash(&id.to_le_bytes());
+        rows.insert(key, projection::row(key, base, Value::Bytes(image)));
+        call.submit(&mut self.store, None, None, |tx| {
+            tx.writer.fork_branch(id, base)?;
+            projection::publish(tx.writer, projection::BRANCHES, rows)?;
+            tx.record_admin(AdminChange::Branch { id, base })?;
+            Ok(Value::Bytes(id.to_le_bytes().to_vec()))
+        })?;
+        self.admin.branches.insert(id, actor);
+        Ok(id)
+    }
+
+    pub fn branch_ingress(&mut self, actor: PrincipalId) -> binding::Result<u64> {
+        Ok(self.admission(actor)?.ingress())
+    }
+
+    pub fn branch_image(&self, actor: PrincipalId, id: u64) -> Result<(Vec<u8>, Vec<BranchEvent>)> {
+        self.owner(actor)?;
+        let key = content_hash(&id.to_le_bytes());
+        let mut row = projection::get(&self.store, projection::BRANCHES, key)?.ok_or(INVALID)?;
+        let Some(Value::Bytes(image)) = row.fields.remove(&1) else {
+            return Err(INVALID.into());
+        };
+        Ok((image, self.open_branch(actor, id)?.events().to_vec()))
+    }
+
+    pub fn branch_row(
+        &self,
+        actor: PrincipalId,
+        id: u64,
+        clearance: &Clearance,
+        relation: RelationKey,
+        row: &RowId,
+    ) -> Result<Option<Row>> {
+        let branch = self.open_branch(actor, id)?;
+        Ok(branch
+            .get(&self.store, actor, clearance, relation, row)?
+            .cloned())
+    }
+
+    /// Resolves candidate keys against one private overlay and its immutable
+    /// base. Every returned row passes live membership and policy checks.
+    pub fn branch_rows(
+        &self,
+        actor: PrincipalId,
+        id: u64,
+        clearance: &Clearance,
+        keys: impl IntoIterator<Item = (RelationKey, RowId)>,
+    ) -> Result<Vec<(RelationKey, Row)>> {
+        let branch = self.open_branch(actor, id)?;
+        let mut rows = Vec::new();
+        for (relation, key) in keys {
+            if let Some(row) = branch.get(&self.store, actor, clearance, relation, &key)? {
+                rows.push((relation, row.clone()));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Looks up the caller's original invocation in this branch alone.
+    pub fn branch_receipt(
+        &self,
+        actor: PrincipalId,
+        id: u64,
+        target: EventTarget,
+        key: &[u8],
+    ) -> Result<Option<Box<commonfabric_core_store::schema::outcome::Outcome>>> {
+        let branch = self.open_branch(actor, id)?;
+        Ok(
+            branch_invocation(branch.events(), actor, &target.encode(), key)
+                .cloned()
+                .map(Box::new),
+        )
+    }
+
+    /// Records a trusted executor decision. Only the executor may build
+    /// the overlay, and the event principal must be the session principal.
+    pub fn branch_event(
+        &mut self,
+        session: Session,
+        id: u64,
+        event: QueuedEvent,
+        overlay: EventOverlay,
+    ) -> Result<()> {
+        let proof = self.call.as_ref().and(self.signer.as_deref()).cloned();
+        let provenance = self.call.as_ref().and_then(|call| call.provenance.clone());
+        self.branch_event_with_signer(session, id, event, overlay, proof, provenance)
+    }
+
+    /// Records the verified invocation proof alongside the branch decision.
+    pub fn branch_event_with_signer(
+        &mut self,
+        session: Session,
+        id: u64,
+        event: QueuedEvent,
+        overlay: EventOverlay,
+        signed: Option<SignedBy>,
+        provenance: Option<Provenance>,
+    ) -> Result<()> {
+        let actor = session.principal;
+        if !self.require_role(actor)?.can_write()
+            || session.acts_for != provenance.is_some()
+            || actor.0 != event.principal
+            || event.target == REHEARSAL
+        {
+            return Err(ReasonClass::Policy.into());
+        }
+        let mut branch = self.open_branch(actor, id)?;
+        branch.record_with_signer(&mut self.store, event, overlay, signed, provenance)?;
+        Ok(())
+    }
+
+    /// Replays inputs in order through the host's ordinary admission path.
+    /// A save re-enters the same writer with the original bundle and guard.
+    pub fn merge_branch(
+        &mut self,
+        session: Session,
+        id: u64,
+        now_ms: i64,
+        execute: impl FnMut(Replay<'_>) -> Result<EventOutcome>,
+    ) -> Result<MergeReport> {
+        self.merge_branch_event(session, id, now_ms, |_| Value::Unit, execute)
+    }
+
+    /// Replays steps under their own retry scopes, then discards the branch
+    /// and returns all decisions in one final client transaction.
+    pub fn merge_branch_event(
+        &mut self,
+        session: Session,
+        id: u64,
+        now_ms: i64,
+        release: impl FnOnce(&MergeReport) -> Value,
+        mut execute: impl FnMut(Replay<'_>) -> Result<EventOutcome>,
+    ) -> Result<MergeReport> {
+        let actor = session.principal;
+        self.owner(actor)?;
+        let branch = self.open_branch(actor, id)?;
+        let input = self.history_input(actor, now_ms)?;
+        // M11.3 revalidates policy and selects the inputs. Release its store
+        // borrow before reentering save and remove through the space writer.
+        let mut report = history::merge_branch(&mut self.store, &branch, input, |_, _| {
+            Ok(EventOutcome::Accepted(vec![]))
+        })?;
+        for (event, (ingress, outcome)) in branch.events().iter().zip(&mut report.outcomes) {
+            if let Some(verdict) = self.store.merge_replay(id, *ingress)? {
+                *outcome = verdict;
+                continue;
+            }
+            if outcome.applied() {
+                let outer = self.call.take();
+                let outer_signer = self.signer.take();
+                let replay = if outer.as_ref().is_some_and(|call| {
+                    event.target
+                        == EventTarget {
+                            instance: call.instance,
+                            handler: super::following::Verb::Apply as u32,
+                            owning_row: None,
+                        }
+                        .encode()
+                }) {
+                    if self.role(PrincipalId(event.principal)) == Some(Role::Owner) {
+                        execute(Replay::Apply(self, event))
+                    } else {
+                        Err(ReasonClass::Policy.into())
+                    }
+                } else {
+                    self.replay_input(session, id, event, now_ms, &mut execute)
+                };
+                self.call = outer;
+                self.signer = outer_signer;
+                *outcome = match replay {
+                    Ok(outcome) => outcome,
+                    Err(AdminError::Refused(class)) => {
+                        EventOutcome::Refused(RefusalReason::class(class))
+                    }
+                    Err(AdminError::Save(reason)) => {
+                        EventOutcome::Refused(RefusalReason::class(reason.class()))
+                    }
+                    Err(other) => {
+                        self.fenced = true;
+                        return Err(other);
+                    }
+                };
+            }
+            if self.store.merge_replay(id, *ingress)?.is_none() {
+                self.store
+                    .write(|w| w.record_merge_replay(id, *ingress, outcome))?;
+            }
+        }
+        self.close_branch(actor, id, SpaceVerbId::Merge, release(&report), now_ms)?;
+        Ok(report)
+    }
+
+    fn replay_input(
+        &mut self,
+        session: Session,
+        branch: u64,
+        event: &BranchEvent,
+        now_ms: i64,
+        execute: &mut impl FnMut(Replay<'_>) -> Result<EventOutcome>,
+    ) -> Result<EventOutcome> {
+        let sender = PrincipalId(event.principal);
+        let role = self.role(sender);
+        if !role.is_some_and(Role::can_write)
+            || (event.target == REHEARSAL && role != Some(Role::Owner))
+        {
+            return Err(ReasonClass::Policy.into());
+        }
+        if event.target == b"cf-space/remove" {
+            if sender != session.principal {
+                return Err(ReasonClass::Policy.into());
+            }
+            let [arg] = event.arguments.as_slice() else {
+                return Err(ReasonClass::Invalid.into());
+            };
+            let id = Id::from_bytes(
+                arg.value
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ReasonClass::Invalid)?,
+            );
+            self.remove_as(session, id, now_ms, Some((branch, event)))?;
+            return Ok(EventOutcome::Accepted(vec![]));
+        }
+        let replay = if event.target == REHEARSAL {
+            let [_, bundle, guard, key] = event.arguments.as_slice() else {
+                return Err(INVALID.into());
+            };
+            let condition = match guard.value.as_slice() {
+                [] => SaveCondition::None,
+                [0] => SaveCondition::Absent,
+                bytes => SaveCondition::Revision(u64::from_le_bytes(
+                    bytes.try_into().map_err(|_| INVALID)?,
+                )),
+            };
+            let request = SaveRequest {
+                client_event_id: &key.value,
+                condition,
+                now_ms,
+                expected_plan_hash: Some(PlanHash(event.plan_hash)),
+                check: false,
+                branch: None,
+            };
+            Replay::Save(Box::new(ReplaySave {
+                provenance: event.provenance.clone(),
+                signer: self
+                    .store
+                    .read(|s| signers::for_event(s, event))?
+                    .map(Box::new),
+                space: self,
+                actor: sender,
+                request,
+                bundle: SourceBundle::decode(&bundle.value).map_err(Error::from)?,
+            }))
+        } else {
+            if matches!(event.outcome, EventOutcome::Invocation { .. })
+                && !event
+                    .target
+                    .first_chunk::<32>()
+                    .is_some_and(|id| self.live_instance(Id::from_bytes(*id)))
+            {
+                return Err(ReasonClass::NotFound.into());
+            }
+            Replay::Event(&mut self.store, event)
+        };
+        execute(replay)
+    }
+
+    pub fn discard_branch(&mut self, session: Session, id: u64) -> Result<()> {
+        self.owner(session.principal)?;
+        if !self.admin.branches.contains_key(&id) {
+            return Err(ReasonClass::NotFound.into());
+        }
+        self.close_branch(
+            session.principal,
+            id,
+            SpaceVerbId::Discard,
+            Value::Unit,
+            self.call.as_ref().map_or(0, |c| c.created),
+        )
+    }
+
+    fn close_branch(
+        &mut self,
+        actor: PrincipalId,
+        id: u64,
+        verb: SpaceVerbId,
+        result: Value,
+        time: i64,
+    ) -> Result<()> {
+        let call = self.invocation(actor, verb, None, [0; 32], time)?;
+        let mut rows = projection::load(&self.store, projection::BRANCHES)?;
+        rows.remove(&content_hash(&id.to_le_bytes()));
+        call.submit(&mut self.store, None, None, |tx| {
+            tx.writer.discard_branch(id)?;
+            projection::publish(tx.writer, projection::BRANCHES, rows)?;
+            tx.record_admin(if verb == SpaceVerbId::Merge {
+                AdminChange::Merge(id)
+            } else {
+                AdminChange::Discard(id)
+            })?;
+            Ok(result)
+        })?;
+        self.admin.branches.remove(&id);
+        Ok(())
+    }
+
+    fn history_input(&mut self, actor: PrincipalId, now_ms: i64) -> Result<history::Input> {
+        Ok(history::Input {
+            actor,
+            ingress: self.admission(actor)?.ingress(),
+            now_ms,
+            plan_hash: [0; 32],
+            author: None,
+        })
+    }
+
+    /// A retained event is individually undoable only when its batch
+    /// contains no other event. M11.3 stores prior values per batch.
+    pub fn undo(
+        &mut self,
+        session: Session,
+        sender: PrincipalId,
+        event_id: &[u8],
+        now_ms: i64,
+    ) -> Result<UndoReport> {
+        let actor = session.principal;
+        let role = self.require_role(actor)?;
+        if !role.is_owner() && (sender != actor || !role.can_write()) {
+            return Err(ReasonClass::Policy.into());
+        }
+        let target=self.store.read(|s|{
+            let head=s.image_positions()?;
+            for position in (log::history_floor(s)?.max(1)..=head.batch).rev() {
+                let record=log::read_batch(s,head.generation,position)?.ok_or(INVALID)?;
+                if record.events.iter().any(|e| e.principal==sender.0 && e.outcome.applied() && matches!(&e.outcome,EventOutcome::Invocation{receipt,..} if receipt.event.as_deref()==Some(event_id))) {
+                    return Ok(Some((position,record.events.len())));
+                }
+            }
+            Ok(None)
+        })?.ok_or(ReasonClass::NotFound)?;
+        if target.1 != 1 {
+            return Err(ReasonClass::Guard.into());
+        }
+        let call = self.invocation(
+            actor,
+            SpaceVerbId::Undo,
+            None,
+            content_hash(event_id),
+            now_ms,
+        )?;
+        Ok(history::undo_event(
+            &mut self.store,
+            target.0,
+            &call.event(None),
+            |report| undo_result(report).into(),
+        )?)
+    }
+
+    /// SPACE-25 binds the gesture to the exact little-endian batch number.
+    pub fn recover(
+        &mut self,
+        crypto: &dyn SessionCrypto,
+        session: Session,
+        target: u64,
+        evidence: Option<&ReviewEvidence>,
+        now_ms: i64,
+    ) -> Result<RecoveryReport> {
+        let actor = session.principal;
+        self.owner(actor)?;
+        let proof = self
+            .verify(
+                crypto,
+                session,
+                SpaceVerbId::Recover,
+                recovery_digest(target),
+                evidence,
+                now_ms,
+            )
+            .map_err(|r| r.class())?;
+        let call = self.invocation(
+            actor,
+            SpaceVerbId::Recover,
+            None,
+            recovery_digest(target),
+            now_ms,
+        )?;
+        Ok(history::recover_event(
+            &mut self.store,
+            target,
+            &call.event(Some(proof.into())),
+            |report| recovery_result(report).into(),
+        )?)
+    }
+}
+
+fn location(l: &history::Location) -> Value {
+    let mut fields = BTreeMap::from([
+        (1, Value::Bytes(l.relation.lineage.0.to_vec())),
+        (2, Value::Int(l.relation.relation.0.into())),
+        (3, Value::Bytes(l.id.to_vec())),
+    ]);
+    if let Some(field) = l.field {
+        fields.insert(4, Value::Int(field.into()));
+    }
+    Value::Record(fields)
+}
+
+/// Encodes restored fields and conflicts at the undo batch.
+pub fn undo_result(report: &UndoReport) -> Value {
+    let restored = Value::Array(report.restored.iter().map(|l| Some(location(l))).collect());
+    let skipped = Value::Array(
+        report
+            .skipped
+            .iter()
+            .map(|(l, reason)| {
+                let mut fields = BTreeMap::from([(1, location(l))]);
+                if let history::SkipReason::ModifiedSince { by_batch } = reason {
+                    fields.insert(2, Value::Bytes(by_batch.to_le_bytes().to_vec()));
+                }
+                Some(Value::Record(fields))
+            })
+            .collect(),
+    );
+    Value::Record(
+        [
+            (1, Value::Bytes(report.batch.to_le_bytes().to_vec())),
+            (2, restored),
+            (3, skipped),
+        ]
+        .into(),
+    )
+}
+
+/// Encodes the recovery counts and expired locations from the executor.
+pub fn recovery_result(report: &RecoveryReport) -> Value {
+    Value::Record(
+        [
+            (1, Value::Bytes(report.batch.to_le_bytes().to_vec())),
+            (2, Value::Int(report.restored as i64)),
+            (3, Value::Int(report.removed as i64)),
+            (
+                4,
+                Value::Array(report.expired.iter().map(|l| Some(location(l))).collect()),
+            ),
+        ]
+        .into(),
+    )
+}
+
+/// SPACE-25 event record with one bytes field. The fixed eight-byte
+/// payload preserves the entire unsigned batch range in the ABI.
+pub fn recovery_digest(target: u64) -> Hash {
+    let mut arguments = Vec::with_capacity(21);
+    arguments.extend(1u32.to_le_bytes());
+    arguments.extend(1u32.to_le_bytes());
+    arguments.push(5);
+    arguments.extend(8u32.to_le_bytes());
+    arguments.extend(target.to_le_bytes());
+    content_hash(&arguments)
+}
+
+/// The public part of a merge outcome. Handler results and the private
+/// commit bit of an undisclosed invocation stay in the store.
+pub enum MergeVerdict {
+    Committed,
+    Refused(ReasonClass),
+    Undisclosed,
+}
+
+impl From<&EventOutcome> for MergeVerdict {
+    fn from(outcome: &EventOutcome) -> Self {
+        let disposition = match outcome {
+            EventOutcome::Accepted(_) => return Self::Committed,
+            EventOutcome::Refused(reason) => &reason.clone().disposition(),
+            EventOutcome::Invocation { receipt, .. } => &receipt.disposition,
+        };
+        match disposition {
+            Disposition::Committed { .. } => Self::Committed,
+            Disposition::Refused { reason } => Self::Refused(reason.class()),
+            Disposition::Fault => Self::Refused(ReasonClass::Handler),
+            Disposition::PlanChanged => Self::Refused(ReasonClass::Guard),
+            Disposition::Undisclosed => Self::Undisclosed,
+        }
+    }
+}
+
+/// The host re-admits the original input. Overlay rows and effects stay private.
+pub enum Replay<'a> {
+    Event(&'a mut Store, &'a BranchEvent),
+    Apply(&'a mut SpaceInstance, &'a BranchEvent),
+    Save(Box<ReplaySave<'a>>),
+}
+
+pub struct ReplaySave<'a> {
+    provenance: Option<Provenance>,
+    signer: Option<Box<SignedBy>>,
+    space: &'a mut SpaceInstance,
+    actor: PrincipalId,
+    request: SaveRequest<'a>,
+    bundle: SourceBundle,
+}
+
+impl ReplaySave<'_> {
+    pub fn bundle(&self) -> &SourceBundle {
+        &self.bundle
+    }
+
+    pub fn install<'a>(
+        self,
+        compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
+    ) -> Result<EventOutcome> {
+        let hash = self.bundle.hash().map_err(Error::from)?.0;
+        let result = self.space.save_as(
+            self.actor,
+            self.request,
+            self.signer,
+            self.provenance,
+            || {
+                let compiled = compile()?;
+                if compiled
+                    .files
+                    .record(compiled.compiler_version)
+                    .is_ok_and(|record| record.bundle_hash == hash)
+                {
+                    Ok(compiled)
+                } else {
+                    Err(vec![
+                        "Replayed source differs from the recorded bundle".into(),
+                    ])
+                }
+            },
+        )?;
+        match result {
+            SaveResult::Saved(saved) => Ok(EventOutcome::Accepted(saved.plan_hash.0.to_vec())),
+            _ => Err(AdminError::Save(SaveRefusal::Compile)),
+        }
+    }
+}
+
+#[test]
+fn principal_rosters_validate_each_text_and_opaque_binding() {
+    use commonfabric_core_ir::plan::TypeId;
+    let types = [TypeDef::Principal, TypeDef::Array { element: TypeId(0) }];
+    let accepts = |items: Vec<Value>| {
+        compatible_value(
+            &types,
+            TypeId(1),
+            &Value::Array(items.into_iter().map(Some).collect()),
+        )
+    };
+    let did = MlDsa65Did::from_digest([1; 32]).to_string();
+    let principal = Value::Text(did.as_bytes().to_vec());
+    assert!(accepts(vec![
+        principal.clone(),
+        Value::Opaque(did.into_bytes())
+    ]));
+    for bad in [
+        Value::Text(b"not-a-did".to_vec()),
+        Value::Opaque(b"not-a-did".to_vec()),
+    ] {
+        assert!(!accepts(vec![bad.clone()]));
+        assert!(!accepts(vec![principal.clone(), bad]));
+    }
+}

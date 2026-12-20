@@ -1,0 +1,18 @@
+[package]
+name = "harness-records"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A label that records prompt influence exists only in the kernel's native
+# build, so the crate is empty on WebAssembly and needs nothing there.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonfabric-core-kernel = { path = "../../kernel", features = ["serde"] }
+schemars = { version = "1", default-features = false, features = ["derive", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+
+# The tests read each address an example writes with the address parser.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+commonfabric-core-address = { path = "../../address" }

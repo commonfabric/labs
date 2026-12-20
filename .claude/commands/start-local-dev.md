@@ -1,1 +1,1 @@
-Read `docs/development/LOCAL_DEV_SERVERS.md`. (use `dev-local` for shell, not `dev`)
+Read `docs/development/LOCAL_DEV_SERVERS.md` and run `bin/cf dev`.

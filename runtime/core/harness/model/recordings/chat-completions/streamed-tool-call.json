@@ -1,0 +1,177 @@
+{
+  "about": "A streamed response with text and a tool call, a chunk that reports the usage, and the `[DONE]` that ends the stream.",
+  "origin": "constructed",
+  "source": "runtime/core/harness/kit/src/wire.rs, `chat_stream`, which is the kit's form of the stream",
+  "format": "chat-completions",
+  "request": {
+    "session": "run-chat",
+    "model": {
+      "gateway": "main",
+      "model": "gemini-3.5-flash"
+    },
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read the notes."
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/chat/completions",
+  "sent": {
+    "messages": [
+      {
+        "content": "Read the notes.",
+        "role": "user"
+      }
+    ],
+    "model": "gemini-3.5-flash",
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "function": {
+          "description": "Read a file",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "choices": [
+          {
+            "delta": {
+              "role": "assistant"
+            },
+            "finish_reason": null,
+            "index": 0
+          }
+        ],
+        "created": 0,
+        "id": "chatcmpl_kit_1",
+        "model": "gemini-3.5-flash",
+        "object": "chat.completion.chunk"
+      },
+      {
+        "choices": [
+          {
+            "delta": {
+              "content": "Reading the notes."
+            },
+            "finish_reason": null,
+            "index": 0
+          }
+        ],
+        "created": 0,
+        "id": "chatcmpl_kit_1",
+        "model": "gemini-3.5-flash",
+        "object": "chat.completion.chunk"
+      },
+      {
+        "choices": [
+          {
+            "delta": {
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"path\":\"notes.txt\"}",
+                    "name": "read_file"
+                  },
+                  "id": "call_kit_1_0",
+                  "index": 0,
+                  "type": "function"
+                }
+              ]
+            },
+            "finish_reason": null,
+            "index": 0
+          }
+        ],
+        "created": 0,
+        "id": "chatcmpl_kit_1",
+        "model": "gemini-3.5-flash",
+        "object": "chat.completion.chunk"
+      },
+      {
+        "choices": [
+          {
+            "delta": {},
+            "finish_reason": "tool_calls",
+            "index": 0
+          }
+        ],
+        "created": 0,
+        "id": "chatcmpl_kit_1",
+        "model": "gemini-3.5-flash",
+        "object": "chat.completion.chunk"
+      },
+      {
+        "choices": [],
+        "created": 0,
+        "id": "chatcmpl_kit_1",
+        "model": "gemini-3.5-flash",
+        "object": "chat.completion.chunk",
+        "usage": {
+          "completion_tokens": 12,
+          "prompt_tokens": 30,
+          "total_tokens": 42
+        }
+      },
+      "[DONE]"
+    ]
+  },
+  "expect": {
+    "text": "Reading the notes.",
+    "calls": [
+      {
+        "tool": "read_file",
+        "input": {
+          "path": "notes.txt"
+        }
+      }
+    ],
+    "parts": [
+      "Reading the notes."
+    ],
+    "tokens": {
+      "input": 30,
+      "output": 12
+    },
+    "model": "gemini-3.5-flash",
+    "context_tokens": 42,
+    "continuation": true
+  }
+}

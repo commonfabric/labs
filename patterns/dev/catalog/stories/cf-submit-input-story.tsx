@@ -1,41 +1,28 @@
-import { NAME, pattern, UI, type VNode } from "commonfabric";
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
 
-// deno-lint-ignore no-empty-interface
-interface SubmitInputStoryInput {}
-export interface SubmitInputStoryOutput {
-  [NAME]: string;
-  [UI]: VNode;
-  controls: VNode;
-}
+/** Presents the trusted submit control and its event contract. */
 
-export default pattern<SubmitInputStoryInput, SubmitInputStoryOutput>(() => {
+import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+
+// deno-lint-ignore ban-types -- This story has no configurable fields.
+export default pattern((_s: PatternState<{}>) => {
+  const controls =
+    "No interactive controls. The submit button's trusted click carries the typed text in event.target.value. Use it when submitting must authorize an owner-protected write.";
   return {
-    [NAME]: "cf-submit-input Story",
+    name: "cf-submit-input Story",
+    controls,
     [UI]: (
-      <div
-        style={{
-          padding: "1rem",
-          display: "flex",
-          flexDirection: "column",
-          gap: "16px",
-          maxWidth: "400px",
-        }}
-      >
+      <section style="display:grid;gap:1rem;max-width:400px;padding:1rem">
         <cf-submit-input
-          inputId="story-submit-input"
+          role="group"
+          aria-label="Create profile"
+          id="story-submit-input"
           placeholder="Your name..."
           buttonText="Create profile"
         />
-      </div>
-    ),
-    controls: (
-      <div style={{ color: "#6b7280", fontSize: "13px", padding: "8px 12px" }}>
-        No interactive controls. The submit button's real (trusted) click
-        bubbles to the host carrying the typed text as event.target.value, so a
-        pattern reads it off the trusted gesture — unlike cf-message-input's
-        synthetic cf-send event. Use it when the submit must authorize an
-        owner-protected write (e.g. creating a profile).
-      </div>
+        <aside role="note">{controls}</aside>
+      </section>
     ),
   };
 });

@@ -16,6 +16,14 @@ export {
 } from "./cdp-profiler.ts";
 export { dismissDialogs, Page, pipeConsole } from "./page.ts";
 export * from "./presentation/mod.ts";
+export {
+  callRowVerb,
+  fileRowTopics,
+  installRowPair,
+  installRowPattern,
+  openRowScalar,
+  seedRowTopicChildren,
+} from "./row-harness.ts";
 export * as env from "./env.ts";
-export { createLegacyTestSpace, createTestSpace } from "./test-space.ts";
+export { createTestSpace } from "./test-space.ts";
 export * from "./utils.ts";

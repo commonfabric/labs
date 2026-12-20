@@ -1,0 +1,250 @@
+/** Boots the production HTML in Chrome against a signed native directory. */
+
+import { readBrowserDevice } from "./row-device.fixture.ts";
+import { expect } from "@std/expect";
+import { dirname } from "@std/path";
+
+import { sha256 } from "@commonfabric/content-hash";
+import { encodeControl, type EndSession } from "@commonfabric/client/protocol";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { chrome, run } from "../../client/integration/browser.ts";
+import { assetPath } from "../../client/src/boot/manifest.ts";
+import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import { rowLocation } from "../src/row/location.ts";
+import {
+  installBuild,
+  invite,
+  publishFiles,
+  withDirectory,
+} from "./row-shell-directory.ts";
+
+const encode = (s: string) => new TextEncoder().encode(s);
+
+/** The replacement marker is served only as part of the verified build. */
+async function replacement(dir: string) {
+  return publishFiles(dir, {
+    "index.html": await Deno.readFile(dir + "/index.html"),
+    "main.js": encode('document.body.textContent = "Replacement running";'),
+    "worker.js": encode("postMessage(1)"),
+    "commonfabric_core_wasm.wasm": Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0),
+  });
+}
+
+/** Serves the browser module and production bootstrap at the test routes. */
+async function install(dir: string) {
+  const source = await run(Deno.execPath(), [
+    "bundle",
+    "--platform",
+    "browser",
+    "runtime/shell/src/row/start.ts",
+  ]);
+  const html = await Deno.readTextFile(
+    new URL("../public/index.html", import.meta.url),
+  );
+  const js = encode(source);
+  const page = encode(
+    html.replace(
+      'src="/scripts/bootstrap.js"',
+      'data-worker="" data-wasm="" src="' +
+        assetPath("main.js", sha256(js).toHex()) + '"',
+    ),
+  );
+  await Deno.mkdir(dir, { recursive: true });
+  await Deno.writeFile(dir + "/index.html", page);
+  return publishFiles(dir, {
+    "index.html": page,
+    "main.js": js,
+    "worker.js": encode("postMessage(1)"),
+    "commonfabric_core_wasm.wasm": Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0),
+  });
+}
+
+describe("Shipped row shell", () => {
+  it("opens the owner's member, source and history panels on a signed space", async () => {
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const owner = new SigningKey(seed);
+    await withDirectory(owner, owner.did, async (server, _, dir) => {
+      const link = await invite(server, owner);
+      const address = link.searchParams.get("address")!.replace(
+        /~space$/,
+        "~root",
+      );
+      const route = rowLocation(link, {
+        address,
+        embed: false,
+        panel: "members",
+      });
+      const path = dirname(dir) + "/identity.key";
+      await Deno.writeFile(path, seed, { mode: 0o600 });
+      await chrome(async (page) => {
+        await page.goto(route.href);
+        await page.getByLabel("Identity key file").setInputFiles(path);
+        await page.getByRole("button", { name: "Withdraw" }).waitFor();
+        expect(await page.locator("main").innerText()).toContain(
+          "Join as writer",
+        );
+        const minutes = page.getByLabel("Lifetime in minutes");
+        const inviteLink = page.getByRole("button", {
+          name: "Make single-use link",
+        });
+        await minutes.fill("");
+        await inviteLink.click();
+        await page.getByText("Enter a positive invitation lifetime in minutes.")
+          .waitFor();
+        await minutes.fill("1.000123");
+        await page.getByLabel("Space name", { exact: true }).fill("Bakery");
+        await page.getByLabel("Inviter name", { exact: true }).fill("Zoë");
+        await inviteLink.click();
+        const review = await page.getByRole("dialog").innerText();
+        expect(review).toContain("Bakery");
+        expect(review).toContain("Zoë");
+        await page.getByRole("dialog").getByRole("button", { name: "Cancel" })
+          .click();
+        await page.getByRole("link", { name: "Inspector" }).click();
+        await page.getByRole("button", { name: "Show source history" })
+          .waitFor();
+        await page.getByRole("link", { name: "History" }).click();
+        await page.getByLabel("History position").waitFor();
+      });
+    }, installBuild("../shell/src/row/start.ts"));
+  });
+
+  for (
+    const end of [
+      { kind: "refused", reason: "update-required", features: [] },
+      { kind: "closing", reason: "features" },
+    ] satisfies EndSession[]
+  ) {
+    it(
+      "loads the verified build on " + end.kind + " " + end.reason,
+      async () => {
+        const owner = new SigningKey();
+        const seed = crypto.getRandomValues(new Uint8Array(32));
+        const guest = new SigningKey(seed);
+        await withDirectory(
+          owner,
+          guest.did,
+          async (server, _, dir) => {
+            const invitation = await invite(server, owner);
+            await chrome(async (page) => {
+              page.setDefaultTimeout(10000);
+              const errors: string[] = [];
+              page.on("pageerror", (error) => errors.push(error.message));
+              const state = {
+                address: invitation.searchParams.get("address")!.replace(
+                  /~space$/,
+                  "~root",
+                ),
+                embed: false,
+              };
+              // Preserve the real server's challenge, origin and subprotocol.
+              // Substitute a refusal at welcome or end the authenticated session.
+              await page.addInitScript(({ refuse, control }) => {
+                const Native = globalThis.WebSocket;
+                let registration = true;
+                globalThis.WebSocket = class extends Native {
+                  constructor(
+                    url: string | URL,
+                    protocols?: string | string[],
+                  ) {
+                    super(url, protocols);
+                    // Let the root session register Home before the device opens.
+                    if (refuse && registration) {
+                      registration = false;
+                      return;
+                    }
+                    const finish = () =>
+                      this.dispatchEvent(
+                        new MessageEvent("message", {
+                          data: Uint8Array.from(control).buffer,
+                        }),
+                      );
+                    if (refuse) {
+                      this.addEventListener("message", (event) => {
+                        if (new Uint8Array(event.data)[5] === 15) {
+                          event.stopImmediatePropagation();
+                          finish();
+                        }
+                      });
+                    } else {
+                      globalThis.addEventListener("end-session", finish, {
+                        once: true,
+                      });
+                    }
+                  }
+                };
+              }, {
+                refuse: end.kind === "refused",
+                control: [...encodeControl(end)],
+              });
+              let sockets = 0;
+              page.on("websocket", () => sockets++);
+              await page.goto(invitation.href);
+              await page.getByText("Join a space").waitFor();
+              expect(page.url()).toBe(server.url + "/join");
+              expect(sockets).toBe(0);
+              const location = rowLocation(invitation, state).href;
+              if (end.kind === "closing") {
+                await page.getByRole("button", { name: "Preview invitation" })
+                  .click();
+              } else {
+                await page.goto(location);
+              }
+              await replacement(dir);
+              const path = dirname(dir) + "/identity.key";
+              await Deno.writeFile(path, seed, { mode: 0o600 });
+              await page.getByLabel("Identity key file").setInputFiles(path);
+              if (end.kind === "closing") {
+                await page.getByText(/Join as writer|Invitation unavailable/)
+                  .waitFor();
+                const preview = await page.locator("pre").innerText();
+                expect(preview).toContain("Role writer");
+                expect(preview).toContain("From " + owner.did);
+                expect(preview).toContain("Café");
+                expect(preview).toContain("Renée");
+                expect(await page.evaluate(() => JSON.stringify(localStorage)))
+                  .not.toContain(invitation.hash.slice(1));
+                // Reload during the same HTTP Date second as the device link.
+                const statement =
+                  (await page.evaluate(readBrowserDevice)).chain[0];
+                const { notBefore } = decodeDelegation(
+                  Uint8Array.fromBase64(statement),
+                );
+                await page.route("**/.well-known/cf-server", async (route) => {
+                  const response = await route.fetch();
+                  await route.fulfill({
+                    response,
+                    headers: {
+                      ...response.headers(),
+                      date: new Date(Number(notBefore)).toUTCString(),
+                    },
+                  });
+                });
+                await page.goto(location);
+                await page.getByText("Address not found").waitFor();
+                expect(
+                  await page.getByRole("link", { name: "History" }).count(),
+                )
+                  .toBe(1);
+                await page.evaluate(() =>
+                  dispatchEvent(new Event("end-session"))
+                );
+              }
+              await page.getByText("Replacement running").waitFor();
+              expect(
+                await page.evaluate(() => history.state.cfUpdate),
+              ).toBeUndefined();
+              expect(
+                await page.evaluate(() => typeof history.state.cfTab),
+              ).toBe("string");
+              expect(errors).toEqual([]);
+            });
+          },
+          install,
+          true,
+        );
+      },
+    );
+  }
+});

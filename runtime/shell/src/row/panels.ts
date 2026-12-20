@@ -1,0 +1,706 @@
+/** Routes canonical locations to the authenticated directory and space views. */
+
+import {
+  type DeviceConnection,
+  type DeviceIdentity,
+  didFromDigest,
+  interfaceView,
+  newSpace,
+  type RowDriver,
+  type RowSession,
+} from "@commonfabric/lib-shell/row";
+import type { ViewSubscription } from "@commonfabric/client";
+import { parseAddressStrict } from "@commonfabric/client/address";
+import {
+  type Described,
+  type ResultValue,
+  spaceArguments,
+  spaceVerbs,
+} from "@commonfabric/client/protocol";
+
+import { action, element } from "./controls.ts";
+import {
+  HistoryScrubberController,
+  mountHistoryScrubber,
+} from "./history-scrubber.ts";
+import {
+  acceptRowOffer,
+  joinRowSpace,
+  leaveRowSpace,
+  resumeRun,
+} from "./leave.ts";
+import { type RowLocation, rowLocation } from "./location.ts";
+import { committed, membersPanel } from "./members.ts";
+import {
+  type Connect,
+  directoryFor,
+  localSpace,
+  membershipTarget,
+  rootTitle,
+} from "./membership.ts";
+import { shellStyles, spaceNavigation } from "./navigation.ts";
+import {
+  type Mount,
+  mountWithHistory,
+  previewExport,
+  projectionFor,
+} from "./pattern-history.ts";
+import { proposalsPanel } from "./proposals.ts";
+import { resumeSpaceAct } from "./space-act.ts";
+
+export { type Connect, directoryFor, localSpace } from "./membership.ts";
+
+/** Displays released exports and upgrades by saving an earlier source against the current head. */
+function inspect(
+  panel: HTMLElement,
+  driver: RowDriver,
+  description: Described,
+) {
+  panel.append(element("h2", "Inspector"), element("p", description.planHash));
+  for (const item of description.exports) {
+    const line = element("details");
+    line.append(
+      element("summary", item.kind + " · " + item.name),
+      element("pre", JSON.stringify(item, null, 2)),
+    );
+    panel.append(line);
+  }
+  action(panel, "Show source history", async () => {
+    const { result } = await driver.source(description.planHash);
+    if (result.kind !== "found") throw new Error("Source unavailable");
+    panel.append(
+      element(
+        "pre",
+        new TextDecoder().decode(result.modules.get(result.entry)),
+      ),
+    );
+    for (const version of result.history ?? []) {
+      if (version.planHash === description.planHash) continue;
+      action(panel, "Restore source " + version.planHash, async () => {
+        const old = (await driver.source(version.planHash)).result;
+        if (old.kind !== "found" || old.bundleHash !== version.bundleHash) {
+          throw new Error("Source unavailable");
+        }
+        const saved = await driver.save(
+          { entry: old.entry, modules: old.modules, lock: result.lock },
+          "update",
+          description.planHash,
+        );
+        if (
+          saved.result.kind !== "accepted" ||
+          saved.result.outcome.kind !== "committed"
+        ) throw new Error("Upgrade refused");
+        location.reload();
+      });
+    }
+  });
+}
+
+/** Offers to instantiate an installed lineage only to owners of an empty space. */
+async function empty(panel: HTMLElement, driver: RowDriver, instance: string) {
+  panel.append(
+    element("h2", "This space has no root instance"),
+    element(
+      "p",
+      "Open an instance directly using its address.",
+    ),
+  );
+  const api = await driver.describe(instance);
+  if (!api.exports.some((e) => e.name === "lineages")) return;
+  const space = await driver.read(2, { instance }, api);
+  const metadata = space.edits.find((edit) => edit.kind === "update");
+  const root = metadata?.fields.get(2)?.value;
+  if (root?.kind !== "bytes") return;
+  const rows = await driver.read(8, { instance }, api);
+  for (const edit of rows.edits) {
+    if (edit.kind !== "update") continue;
+    const lineage = edit.fields.get(1)?.value;
+    if (
+      lineage?.kind !== "bytes" || lineage.value.toHex() !== root.value.toHex()
+    ) continue;
+    action(panel, "Set root " + lineage.value.toHex(), async () => {
+      const args = spaceArguments(
+        new Map<number, ResultValue>([
+          [1, lineage],
+          [2, { kind: "record", fields: new Map() }],
+          [3, { kind: "bool", value: true }],
+        ]),
+      );
+      committed(await driver.call(spaceVerbs.instantiate, args, { instance }));
+      location.reload();
+    });
+  }
+}
+
+/** Persona switching and creation callbacks supplied by the shell entry. */
+export interface IdentityControls {
+  listPersonas(): Promise<
+    {
+      principal: string;
+      label: string;
+      profileAddress: string;
+    }[]
+  >;
+  switchIdentity(principal?: string): Promise<void>;
+  createPersona(): Promise<void>;
+}
+
+/** Mounts one cross-space view inline inside a host container. */
+export type MountInline = (
+  root: HTMLElement,
+  sub: ViewSubscription,
+  address: string,
+) => Promise<(() => Promise<void>) | undefined>;
+
+/** Watches `.cf-inline-space[aria-label]` hosts and mounts their target spaces. */
+function watchInlineSpaces(
+  app: HTMLElement,
+  hostSpace: string,
+  personalSpace: string,
+  connect: Connect,
+  mountInline: MountInline,
+): () => Promise<void> {
+  const active = new Map<
+    Element,
+    {
+      address: string;
+      targetSpace: string;
+      container: HTMLElement;
+      close?: () => Promise<void>;
+      acquired?: boolean;
+      token: number;
+    }
+  >();
+  const spaceConnections = new Map<
+    string,
+    { connection: DeviceConnection; refs: number }
+  >();
+  let seq = 0;
+  let disposed = false;
+
+  const releaseConnection = (space: string) => {
+    const held = spaceConnections.get(space);
+    if (!held) return;
+    held.refs -= 1;
+    if (held.refs <= 0) {
+      spaceConnections.delete(space);
+      if (space !== hostSpace && space !== personalSpace) {
+        held.connection.socket.close();
+      }
+    }
+  };
+
+  const teardown = async (host: Element): Promise<void> => {
+    const state = active.get(host);
+    if (!state) return;
+    active.delete(host);
+    state.token = -1;
+    state.container.remove();
+    try {
+      await state.close?.();
+    } finally {
+      if (state.acquired) releaseConnection(state.targetSpace);
+    }
+  };
+
+  const showFailure = (
+    host: Element,
+    entry: { container: HTMLElement; token: number },
+    token: number,
+    message: string,
+  ) => {
+    if (disposed || active.get(host)?.token !== token) return;
+    const retry = element("button", "Retry");
+    retry.type = "button";
+    retry.addEventListener("click", () => {
+      if (active.get(host) === entry) {
+        void teardown(host).then(() => sync());
+      }
+    });
+    entry.container.replaceChildren(element("p", message), retry);
+  };
+
+  const sync = () => {
+    if (disposed) return;
+    const present = new Set(
+      app.querySelectorAll(".cf-inline-space[aria-label]"),
+    );
+    for (const host of [...active.keys()]) {
+      if (!present.has(host)) void teardown(host);
+    }
+    for (const host of present) {
+      const address = (host.getAttribute("aria-label") ?? "").trim();
+      let targetSpace = "";
+      try {
+        targetSpace = localSpace(address);
+      } catch {
+        targetSpace = "";
+      }
+      if (!targetSpace || targetSpace === hostSpace) {
+        void teardown(host);
+        continue;
+      }
+      const existing = active.get(host);
+      if (existing && existing.address === address) continue;
+      void teardown(host);
+      const container = document.createElement("div");
+      container.className = "row-inline-space";
+      host.append(container);
+      const token = ++seq;
+      const entry = { address, targetSpace, container, token } as {
+        address: string;
+        targetSpace: string;
+        container: HTMLElement;
+        close?: () => Promise<void>;
+        acquired?: boolean;
+        token: number;
+      };
+      active.set(host, entry);
+      void (async () => {
+        try {
+          const connection = await connect(targetSpace);
+          if (disposed || active.get(host)?.token !== token) {
+            if (
+              !spaceConnections.has(targetSpace) &&
+              targetSpace !== hostSpace && targetSpace !== personalSpace
+            ) {
+              connection.socket.close();
+            }
+            return;
+          }
+          const held = spaceConnections.get(targetSpace);
+          if (held) held.refs += 1;
+          else spaceConnections.set(targetSpace, { connection, refs: 1 });
+          entry.acquired = true;
+          const resolved = await connection.driver.resolve(address);
+          if (disposed || active.get(host)?.token !== token) return;
+          if (resolved.kind !== "found") {
+            showFailure(host, entry, token, "Inline space unavailable.");
+            return;
+          }
+          const instance = resolved.target.kind === "row" &&
+              resolved.target.instance || resolved.entity;
+          const description = await connection.driver.describe(instance);
+          if (disposed || active.get(host)?.token !== token) return;
+          const ui = interfaceView(resolved, description);
+          if (!ui) {
+            showFailure(host, entry, token, "Inline space view unavailable.");
+            return;
+          }
+          const close = await mountInline(container, ui, address);
+          if (disposed || active.get(host)?.token !== token) {
+            await close?.();
+            return;
+          }
+          entry.close = close;
+        } catch (error) {
+          showFailure(
+            host,
+            entry,
+            token,
+            error instanceof Error
+              ? error.message
+              : "Inline space unavailable.",
+          );
+        }
+      })();
+    }
+  };
+
+  const observer = new MutationObserver(() => sync());
+  observer.observe(app, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["aria-label", "class"],
+  });
+  sync();
+  return async () => {
+    disposed = true;
+    observer.disconnect();
+    await Promise.all([...active.keys()].map((host) => teardown(host)));
+  };
+}
+
+/** Mounts a fresh subscription, reusing the same event journal across reconnects. */
+export async function displayPanels(
+  state: RowLocation,
+  device: DeviceIdentity,
+  session: RowSession,
+  connect: Connect,
+  mount?: Mount,
+  identitiesControl?: IdentityControls,
+  mountInline?: MountInline,
+) {
+  const principal = device.principal;
+  const did = localSpace(state.address);
+  const root = (space: string) => `cf://${location.host}/${space}/~root`;
+  const url = (address: string, panel?: RowLocation["panel"]) =>
+    rowLocation(new URL(location.href), { address, panel, embed: state.embed })
+      .href;
+  const app = element("main");
+  if (state.panel) app.className = "row-panel";
+  const notices = element("section");
+  const page = element("div");
+  page.className = "row-shell";
+  const directoryFirst = did === principal || !!state.panel;
+  const link = (label: string, href: string) => {
+    const anchor = element("a", label);
+    anchor.href = href;
+    return anchor;
+  };
+  const directory = (owner = principal) =>
+    directoryFor(connect, principal, owner);
+  const target = async (space: string, instance: string) =>
+    membershipTarget(
+      (await connect(space)).driver,
+      principal,
+      location.host,
+      space,
+      instance,
+    );
+  const connecting = connect(did);
+  const { nav, menu, list, title, identities, historyLink } = spaceNavigation(
+    state.panel,
+    did === principal,
+    url(root(principal)),
+    create,
+    (panel) => url(panel === "history" ? state.address : root(did), panel),
+  );
+  if (identitiesControl) {
+    identities.append(element("h2", "Acting as"));
+    const primaryLabel = principal === device.rootPrincipal
+      ? "Primary identity (active)"
+      : "Primary identity";
+    action(identities, primaryLabel, () => identitiesControl.switchIdentity());
+    const personaList = element("div");
+    identities.append(personaList);
+    action(
+      identities,
+      "New persona profile",
+      () => identitiesControl.createPersona(),
+    );
+    identitiesControl.listPersonas().then((personas) => {
+      if (!personaList.isConnected) return;
+      for (const persona of personas) {
+        const tag = (persona.label || "Persona") +
+          (persona.principal === principal ? " (active)" : "");
+        action(
+          personaList,
+          tag,
+          () => identitiesControl.switchIdentity(persona.principal),
+        );
+      }
+    }).catch((error) => {
+      if (!notices.isConnected) return;
+      notices.append(
+        element(
+          "p",
+          error instanceof Error ? error.message : "Could not load personas.",
+        ),
+      );
+    });
+  }
+  page.append(element("style", shellStyles), nav, menu);
+  // Late invitations and pending actions must leave the pattern in place.
+  if (directoryFirst) page.append(notices, app);
+  else page.append(app, notices);
+  document.body.replaceChildren(page);
+
+  const connection = await connecting;
+  const { driver } = connection;
+  let liveRootTitle: string | undefined;
+  let currentLink: HTMLAnchorElement | undefined;
+
+  function labelSpace(link: HTMLAnchorElement, value?: string) {
+    // A menu read can finish after the root starts publishing titles.
+    const label = liveRootTitle !== undefined && link === currentLink
+      ? liveRootTitle
+      : value;
+    link.textContent = label?.trim() || "Space · " + link.title.slice(-6);
+  }
+
+  // A closed picker and rows below its scroll window need no reads. The
+  // directory socket can serve these snapshots without opening more sessions.
+  const reading = new WeakSet<Element>();
+  const titles = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting || reading.has(entry.target)) continue;
+      const link = entry.target as HTMLAnchorElement;
+      reading.add(link);
+      rootTitle(driver, link.title).then(
+        (value) => labelSpace(link, value),
+        () => labelSpace(link),
+      ).finally(() => reading.delete(link));
+    }
+  }, { root: menu });
+
+  async function create() {
+    const creator = await connecting;
+    const genesis = newSpace(principal);
+    const reply = await creator.exchange({
+      kind: "create",
+      requestId: creator.nextRequest(),
+      genesis,
+    });
+    if (reply.kind !== "created" || reply.result.kind !== "created") {
+      throw new Error("Creation refused");
+    }
+    const space = didFromDigest(Uint8Array.fromHex(genesis.space));
+    const href = url(root(space));
+    list.before(link("Open new space", href));
+    await joinRowSpace(
+      await target(space, reply.result.spaceInstance),
+      await directory(),
+    );
+    location.assign(href);
+  }
+  if (!state.embed && did === principal) {
+    await proposalsPanel(notices, device, connection);
+  }
+
+  /** Returns whether recovery could have changed access to this address. */
+  async function populateSidebar(recordVisit: boolean) {
+    let pendingHere = false;
+    try {
+      const personal = await directory();
+      if (!state.embed && self === top) {
+        for (const pending of await personal.pendingSpaceActs()) {
+          action(notices, "Resume space action", async () => {
+            await resumeSpaceAct(device, connect, personal, pending);
+            location.reload();
+          });
+        }
+      }
+      const pending = await personal.pending();
+      pendingHere = pending.some((run) => run.did === did);
+      for (const run of pending) {
+        if (!notices.isConnected) return pendingHere;
+        try {
+          const status = await resumeRun(
+            personal,
+            await target(run.did, run.instance),
+            run.id,
+          );
+          if (status === "needs-secret") {
+            notices.append(
+              element(
+                "p",
+                "Join pending. Reopen the original invitation link for " +
+                  run.did,
+              ),
+            );
+          }
+        } catch (error) {
+          notices.append(
+            element("p", run.kind + " pending · " + String(error)),
+          );
+        }
+      }
+      const spaces = await personal.spaces();
+      const showSpace = (space: typeof spaces[number]) => {
+        const line = element("p");
+        const destination = link("", url(root(space.did)));
+        destination.title = space.did;
+        destination.dir = "auto";
+        const saved = space.name.trim();
+        if (!saved && space.did === did) currentLink = destination;
+        labelSpace(destination, saved);
+        if (
+          !saved && (liveRootTitle === undefined || destination !== currentLink)
+        ) {
+          titles.observe(destination);
+        }
+        if (space.did === did) {
+          destination.setAttribute("aria-current", "location");
+        }
+        const summary = element("span");
+        summary.append(destination, element("small", space.role));
+        line.append(summary);
+        action(line, "Leave", async () => {
+          const instance = await (await connect(space.did)).driver
+            .spaceInstance();
+          await leaveRowSpace(await target(space.did, instance), personal);
+          location.assign(url(root(principal)));
+        });
+        list.append(line);
+      };
+      spaces.forEach(showSpace);
+      if (
+        recordVisit && !state.embed && self === top && notices.isConnected &&
+        !pendingHere && !spaces.some((space) => space.did === did)
+      ) {
+        // Access through everyone alone has no membership identifier for
+        // Home to record (SHARE-21).
+        try {
+          const visited = await target(did, await driver.spaceInstance());
+          const entry = await visited.me();
+          if (notices.isConnected && entry && entry.role !== "sender") {
+            await joinRowSpace(visited, personal);
+            const saved = (await personal.spaces()).find((s) => s.did === did);
+            if (saved) showSpace(saved);
+          }
+        } catch (error) {
+          notices.append(
+            element("p", "Could not list this space · " + String(error)),
+          );
+        }
+      }
+      for (const offer of await personal.offers()) {
+        const sender = [offer.fromName.trim(), offer.fromPrincipal]
+          .filter(Boolean).join(" ");
+        const line = element(
+          "p",
+          [offer.title, offer.note, offer.did, "from " + sender]
+            .filter((part) => part !== "").join(" · ") + " ",
+        );
+        action(line, "Accept invitation", async () => {
+          await acceptRowOffer(
+            await target(offer.did, offer.instance),
+            personal,
+            offer.delivery,
+          );
+          location.assign(url(root(offer.did)));
+        });
+        action(line, "Dismiss", async () => {
+          await personal.dismiss(offer.delivery);
+          line.remove();
+        });
+        notices.append(line);
+      }
+    } catch (error) {
+      notices.append(element("p", String(error)));
+    }
+    return pendingHere;
+  }
+
+  const address = parseAddressStrict(state.address).entity
+    ? state.address
+    : root(did);
+  // Home recovery can retire its own engine. On other spaces, a pending
+  // join can make an initially missing address accessible.
+  const initial = directoryFirst ? undefined : await driver.resolve(address);
+  const deferSidebar = initial?.kind === "found";
+  const retry = !deferSidebar && await populateSidebar(false);
+  if (state.panel === "members") {
+    await membersPanel(app, device, connection, did, directory);
+    return;
+  }
+  const result = initial && !retry ? initial : await driver.resolve(address);
+  if (result.kind === "unavailable") throw new Error("Server unavailable");
+  if (result.kind === "notFound") {
+    const reserved = await driver.resolve(
+      root(did).replace(/~root$/, "~space"),
+    );
+    if (reserved.kind === "unavailable") throw new Error("Server unavailable");
+    if (reserved.kind === "found" && address === root(did)) {
+      await empty(app, driver, reserved.entity);
+    } else app.append(element("h2", "Address not found"));
+    return;
+  }
+  const instance = result.target.kind === "row" && result.target.instance ||
+    result.entity;
+  try {
+    const description = await driver.describe(instance);
+    if (state.panel === "inspector") {
+      inspect(app, driver, description);
+      return;
+    }
+    const designation = result.target;
+    const ui = interfaceView(result, description);
+    const history = state.panel === "history";
+    if ((!state.panel || history) && ui && mount) {
+      app.classList.remove("row-panel");
+      if (
+        address === root(did) &&
+        description.exports.some((e) => e.kind === "title")
+      ) {
+        liveRootTitle = "";
+        if (currentLink) titles.unobserve(currentLink);
+      }
+      const showTitle = (value: string | undefined, preview = false) => {
+        title.textContent = value || "";
+        if (!preview && liveRootTitle !== undefined) {
+          liveRootTitle = value ?? "";
+          if (currentLink) labelSpace(currentLink);
+        }
+      };
+      const unmountHistory = await mountWithHistory(
+        app,
+        driver,
+        address,
+        ui,
+        mount,
+        showTitle,
+        historyLink,
+        state,
+      );
+      if (!history && mountInline) {
+        const stopInline = watchInlineSpaces(
+          app,
+          did,
+          principal,
+          connect,
+          mountInline,
+        );
+        return async () => {
+          await stopInline();
+          await unmountHistory?.();
+        };
+      }
+      return unmountHistory;
+    }
+    const requested = designation.kind === "export"
+      ? description.exports.find((e) =>
+        e.id === designation.export && e.kind === designation.what
+      )
+      : undefined;
+    let view = requested;
+    if (history) {
+      // Keep explicitly addressed projections editable on a rehearsal branch.
+      if (
+        !view || view.parameters.length ||
+        (view.kind !== "view" && view.kind !== "output")
+      ) {
+        view = previewExport(description);
+      }
+    } else if (designation.kind !== "export") {
+      view = description.exports.find((e) => e.kind === "view");
+    }
+    if (!view || view.kind === "verb") {
+      if (history) {
+        app.append(
+          element("h2", "Space history"),
+          element(
+            "p",
+            "This pattern has no view or output to preview without arguments.",
+          ),
+        );
+      } else inspect(app, driver, description);
+      return;
+    }
+    const output = history && view.kind === "output" && view !== requested;
+    const projection = projectionFor(app, driver, instance, view, output);
+    if (history) {
+      const toolbar = element("header");
+      app.before(toolbar);
+      const controller = new HistoryScrubberController(driver, projection);
+      return await mountHistoryScrubber(toolbar, controller, () => {
+        location.assign(url(state.address));
+        return Promise.resolve();
+      });
+    }
+    await projection.show(undefined, async (handler, args, binding) => {
+      const event = driver.event(handler, args, undefined, binding);
+      return await session.invoke(
+        event,
+        description.exports.find((e) => e.kind === "verb" && e.id === handler)
+          ?.name ?? "Action",
+      );
+    }, () => {});
+    globalThis.addEventListener("pagehide", projection.close, { once: true });
+  } finally {
+    // Let the session resume journaled actions without waiting for Home.
+    if (deferSidebar && notices.isConnected) void populateSidebar(true);
+  }
+}

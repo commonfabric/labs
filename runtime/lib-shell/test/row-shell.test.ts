@@ -1,0 +1,856 @@
+import { boundWelcome, savedDevice } from "./device.fixture.ts";
+import type { PendingEvents } from "../../client/src/host/pending-events.ts";
+import { binaryRecords } from "@commonfabric/client/host";
+import { expect } from "@std/expect";
+
+import { sha256 } from "@commonfabric/content-hash";
+import {
+  type Bytes,
+  decodeClientMessage,
+  decodeControl,
+  encodeControl,
+  encodeMessage,
+  type EventMessage,
+  type EventOutcome,
+  type FirstMessage,
+} from "@commonfabric/client/protocol";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import {
+  assetPath,
+  browserSupport,
+  buildManifest,
+} from "../../client/src/boot/manifest.ts";
+import { RowDisconnected } from "../../client/src/driver/connection.ts";
+import {
+  decodeDelegation,
+  decodeRevocation,
+  encodeDelegation,
+  fullScope,
+  issueDelegation,
+  SigningKey,
+  verifyChain,
+  verifyPrincipalSignature,
+  verifyRevocation,
+} from "../../client/src/identity/mod.ts";
+import {
+  createRoom,
+  DeviceIdentity,
+  guestChannel,
+  type RecoveryPeer,
+  RowSession,
+  type UnconfirmedAction,
+} from "../src/row/mod.ts";
+
+const origin = new URL("https://server.invalid/");
+const encoder = new TextEncoder();
+
+/** Records every byte written, including overwritten entries. */
+type Queue = ReturnType<PendingEvents["snapshot"]>;
+function disk() {
+  const queues = new Map<string, Queue>();
+  const data = new Map<string, string>();
+  const writes: string[] = [];
+  return {
+    data,
+    writes,
+    queues,
+    read: (key: string) => queues.get(key),
+    write(key: string, records: Queue | undefined) {
+      if (records === undefined) queues.delete(key);
+      else queues.set(key, records);
+    },
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem(key: string, value: string) {
+      writes.push(key, value);
+      data.set(key, value);
+    },
+    removeItem: (key: string) => data.delete(key),
+  };
+}
+
+/** Serves a signed two-build description and the newest build's exact assets. */
+function deployment(tamper = false) {
+  const key = new SigningKey();
+  const files = {
+    "index.html": encoder.encode("<main></main>"),
+    "main.js": encoder.encode("export {}"),
+    "map.js": encoder.encode("export const lazy = true"),
+    "worker.js": encoder.encode("postMessage(1)"),
+    "commonfabric_core_wasm.wasm": Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0),
+  };
+  const manifest = buildManifest(files);
+  const bytes = encoder.encode(JSON.stringify(manifest));
+  const path = assetPath("build-manifest.json", sha256(bytes).toHex());
+  const body = {
+    builds: [{ manifest: path }, { manifest: "old" }],
+    identity: key.did,
+  };
+  const signature = key.sign(
+    encoder.encode(
+      "cf-row/description\0" + origin.host + "\0" + JSON.stringify(body),
+    ),
+  ).toHex();
+  const data = new Map<string, Bytes>([[path, bytes], [
+    "/.well-known/cf-server",
+    encoder.encode(JSON.stringify({ ...body, signature })),
+  ]]);
+  for (const file of manifest.files) data.set(file.path, files[file.name]);
+  if (tamper) files["worker.js"][0] ^= 1;
+  const request: typeof fetch = (input) => {
+    const url = new URL(
+      input instanceof Request ? input.url : input.toString(),
+    );
+    const bytes = data.get(url.pathname);
+    return Promise.resolve(new Response(bytes, { status: bytes ? 200 : 404 }));
+  };
+  return { base: origin, identity: key.did, request, manifest };
+}
+
+const updates = [
+  { kind: "refused", reason: "update-required", features: ["next"] },
+  { kind: "closing", reason: "features" },
+] as const;
+
+/** Models a peer that commits before the acknowledgement reaches the client. */
+function run(
+  storage: ReturnType<typeof disk>,
+  tamper = false,
+  failConnect = false,
+) {
+  const server = deployment(tamper);
+  const order: string[] = [];
+  const sent: Bytes[] = [];
+  const receipts = new Map<string, EventOutcome>();
+  const commits: string[] = [];
+  const prompts: {
+    actions: readonly UnconfirmedAction[];
+    proceed: () => void;
+  }[] = [];
+  const snapshots: Queue[][] = [];
+  const peer: RecoveryPeer = {
+    connect(principal) {
+      order.push("connect " + principal);
+      if (failConnect) return Promise.reject(new Error("Offline"));
+      return Promise.resolve();
+    },
+    subscribeFresh(space) {
+      order.push("fresh " + (space ?? "all"));
+      return Promise.resolve();
+    },
+    discard(space, reason) {
+      order.push(reason + " " + space);
+    },
+    send(bytes) {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const { clientEventId } = event;
+      order.push(clientEventId);
+      sent.push(bytes.slice());
+      const key = JSON.stringify([
+        "actor",
+        event.space,
+        event.instance,
+        event.handler,
+        clientEventId,
+      ]);
+      if (!receipts.has(key)) {
+        commits.push(clientEventId);
+        receipts.set(key, {
+          kind: "committed",
+          clientEventId,
+          generation: 1n,
+          positions: { space: BigInt(commits.length) },
+          result: { kind: "withheld" },
+          minted: [],
+        });
+      }
+      return true;
+    },
+    replace(build) {
+      expect(build.manifest).toEqual(server.manifest);
+      expect(build.file("map.js").ok).toBe(true);
+      snapshots.push([...storage.queues.values()]);
+    },
+    warn(actions, proceed) {
+      prompts.push({ actions, proceed });
+    },
+  };
+  const open = () => new RowSession(server, "actor", "tab", peer, storage);
+  const events: EventMessage[] = ["e1", "e2", "e3"].map((clientEventId, i) => ({
+    kind: "event",
+    clientEventId,
+    space: "aa",
+    instance: "bb",
+    handler: i + 1,
+    createdAtMs: 100 + i,
+    planHash: "10".repeat(32),
+    arguments: Uint8Array.of(42, i),
+    sessionValues: Uint8Array.of(7),
+    dependencies: i === 1 ? ["e1"] : [],
+  }));
+  const original = open();
+  const submit = () =>
+    events.forEach((event, i) => original.submit(event, "Action " + i));
+  return {
+    open,
+    peer,
+    original,
+    submit,
+    events,
+    sent,
+    commits,
+    receipts,
+    order,
+    prompts,
+    snapshots,
+  };
+}
+
+/** Supplies one subscription with a baseline from the specified store. */
+function first(generation: bigint, subId = 1): FirstMessage {
+  const empty = new Uint8Array();
+  return {
+    kind: "first",
+    seq: 1n,
+    subId,
+    requestId: 1,
+    positions: { generation, space: 2n },
+    rows: Uint8Array.of(77),
+    supportRows: empty,
+    plans: empty,
+    identifiers: empty,
+    labels: empty,
+  };
+}
+
+describe("Compiled-row shell", () => {
+  for (const admitted of [false, true]) {
+    it(
+      "settles a live event without resending after " +
+        (admitted ? "admission" : "a found receipt"),
+      async () => {
+        const { original, peer, events, sent } = run(disk());
+        let lookups = 0;
+        peer.queryOutcome = ({ clientEventId }) => {
+          lookups++;
+          return Promise.resolve(
+            admitted && lookups === 1 ? { kind: "admitted" as const } : {
+              kind: "found" as const,
+              outcome: {
+                kind: "undisclosed" as const,
+                generation: 1n,
+                clientEventId,
+              },
+            },
+          );
+        };
+        try {
+          await original.boot();
+          const receipt = original.invoke(events[0], "Add");
+          await original.boot();
+          let woke = false;
+          expect(original.hasPendingReplay(() => woke = true)).toBe(admitted);
+          expect(await receipt).toMatchObject({
+            kind: "undisclosed",
+            clientEventId: "e1",
+          });
+          expect(woke).toBe(admitted);
+          expect(lookups).toBe(admitted ? 2 : 1);
+          expect(original.pending).toEqual([]);
+          expect(sent).toHaveLength(1);
+        } finally {
+          original.close();
+        }
+      },
+    );
+  }
+
+  for (const found of [true, false]) {
+    it(
+      "keeps the projected action caller through disconnect and " +
+        (found ? "receipt lookup" : "replay"),
+      async () => {
+        const { original, peer, events } = run(disk());
+        const event = events[0];
+        const committed = {
+          kind: "committed",
+          clientEventId: event.clientEventId,
+          generation: 1n,
+          positions: { space: 7n },
+          result: { kind: "withheld" },
+          minted: [],
+        } as const;
+        const attempt = Promise.withResolvers<EventOutcome>();
+        const sends: string[] = [];
+        peer.send = (bytes) => {
+          const message = decodeClientMessage(bytes);
+          if (message.kind !== "event") throw new Error("Expected event");
+          sends.push(message.clientEventId);
+          return sends.length === 1
+            ? attempt.promise
+            : Promise.resolve(committed);
+        };
+        peer.queryOutcome = () =>
+          Promise.resolve(
+            found
+              ? { kind: "found", outcome: committed }
+              : { kind: "not-recorded", trimmedBeforeMs: 0n, generation: 1n },
+          );
+        try {
+          await original.boot();
+          const receipt = original.invoke(event, "Edit");
+          attempt.reject(new RowDisconnected("Row session closed"));
+          await attempt.promise.catch(() => {});
+          await original.boot();
+          expect(await receipt).toEqual(committed);
+          expect(sends).toEqual(found ? ["e1"] : ["e1", "e1"]);
+          expect(original.pending).toEqual([]);
+        } finally {
+          original.close();
+        }
+      },
+    );
+  }
+
+  it("retires a projected action on a terminal send failure", async () => {
+    const { original, peer, events } = run(disk());
+    peer.report = () => {};
+    peer.send = () => Promise.reject(new Error("Invalid action"));
+    await original.boot();
+    await expect(original.invoke(events[0], "Edit")).rejects.toThrow(
+      "Invalid action",
+    );
+    expect(original.pending).toEqual([]);
+    original.close();
+  });
+
+  it("requires a fresh gesture for a review queued behind a busy write", async () => {
+    const { original, peer, events, sent } = run(disk());
+    const queries: string[] = [];
+    peer.report = () => {};
+    peer.queryOutcome = ({ clientEventId }) => {
+      queries.push(clientEventId);
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      await original.settle({
+        kind: "busy",
+        clientEventId: "e1",
+        retryAfterMs: 60000,
+      });
+      const receipt = original.invoke({
+        ...events[2],
+        evidence: Uint8Array.of(1),
+      }, "Review");
+      expect(sent).toHaveLength(1);
+      await original.reconnected();
+      await expect(receipt).rejects.toThrow("fresh-gesture-required");
+      expect(queries).toEqual(["e1"]);
+      expect(sent).toHaveLength(1);
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  for (const problem of ["fresh-gesture-required", "unknowable"]) {
+    it(
+      "reports " + problem + " without re-signing a reviewed action",
+      async () => {
+        const { original, peer, events, sent } = run(disk());
+        const reported: string[] = [];
+        peer.report = (error) => reported.push(String(error));
+        peer.queryOutcome = () =>
+          Promise.resolve({
+            kind: "not-recorded",
+            generation: 1n,
+            trimmedBeforeMs: problem === "unknowable" ? 101n : 0n,
+          });
+        await original.boot();
+        original.submit({ ...events[0], evidence: Uint8Array.of(1) }, "Review");
+        await original.reconnected();
+        expect(reported).toHaveLength(1);
+        expect(reported[0]).toContain(problem);
+        expect(original.pending).toEqual([]);
+        await original.boot();
+        expect(sent).toHaveLength(1);
+        original.close();
+      },
+    );
+  }
+
+  it("flushes new events after a failed connection", async () => {
+    const test = run(disk(), false, true);
+    try {
+      await expect(test.original.boot()).rejects.toThrow("Offline");
+      test.original.submit(test.events[0], "Action");
+      expect(test.commits).toEqual(["e1"]);
+    } finally {
+      test.original.close();
+    }
+  });
+
+  it("tracks device renewal and expiry against deployment time", async () => {
+    const storage = disk();
+    const root = new SigningKey();
+    let now = 1_000n;
+    const expires = now + 86_400_000n;
+    const linked = await DeviceIdentity.link(
+      storage,
+      () => Promise.resolve(root),
+      expires,
+      () => Promise.resolve(),
+      () => now,
+    );
+    expect(linked.needsRenewal).toBe(false);
+    now = expires - 3_600_000n;
+    expect((await DeviceIdentity.restore(storage, () => now))?.needsRenewal)
+      .toBe(true);
+    now = expires;
+    expect(await DeviceIdentity.restore(storage, () => now)).toBeUndefined();
+  });
+
+  it("stores only a device seed and verified public identity after linking (T-IDENT-9)", async () => {
+    const storage = disk();
+    const seed = new Uint8Array(32).fill(0x98);
+    const root = new SigningKey(seed);
+    let prompts = 0;
+    const prompt = () => {
+      prompts++;
+      return Promise.resolve(new SigningKey(seed));
+    };
+    const records: Bytes[] = [];
+    await DeviceIdentity.link(
+      storage,
+      prompt,
+      BigInt(Date.now() + 60000),
+      (verb, bytes) => {
+        expect(verb).toBe("record-delegation");
+        records.push(bytes);
+        return Promise.resolve();
+      },
+    );
+    expect(storage.data.size).toBe(0);
+    expect(storage.writes).toEqual([]);
+    const data = await savedDevice(storage);
+    expect(data.chain).toEqual(records);
+    expect(data.principal).toBe(root.did);
+    expect(data.deviceSeed).not.toEqual(seed);
+    const device = new SigningKey(data.deviceSeed);
+    const link = decodeDelegation(records[0]);
+    expect(link.kind).toBe("represents");
+    expect(
+      verifyChain(
+        [link],
+        device.did,
+        undefined,
+        BigInt(Date.now()),
+        () => false,
+      ).principal,
+    ).toBe(root.did);
+    const restored = (await DeviceIdentity.restore(storage))!;
+    const server = new SigningKey();
+    const nonce = new Uint8Array(16);
+    const handshake = restored.open(origin, server.did, {
+      kind: "challenge",
+      identity: server.did,
+      nonce,
+      time: link.notBefore + 1000n,
+      offers: ["base"],
+      requires: [],
+    }, browserSupport);
+    const open = decodeControl(encodeControl(handshake.message));
+    if (open.kind !== "open") throw new Error("Expected open");
+    expect(open.chain).toEqual(records);
+    expect(open.signingKey).toBe(device.did);
+    expect(
+      verifyPrincipalSignature(
+        device.did,
+        Uint8Array.of(
+          ...encoder.encode("cf-row/open\0"),
+          ...nonce,
+          ...encoder.encode(server.did + origin.host),
+        ),
+        open.signature,
+      ),
+    ).toBe(true);
+    const welcome = {
+      kind: "welcome" as const,
+      principal: root.did,
+      expires: 99n,
+      renewalNonce: nonce,
+      retryWindowMs: 1n,
+      limits: { message: 1, window: 1, eventsPerSecond: 1 },
+      token: new Uint8Array(32),
+      serverSignature: server.sign(
+        Uint8Array.of(
+          ...encoder.encode("cf-row/welcome\0"),
+          ...open.clientNonce,
+          ...encoder.encode(root.did),
+        ),
+      ),
+    };
+    expect(() => handshake.accept({ ...welcome, principal: device.did }))
+      .toThrow();
+    const bound = boundWelcome(welcome, server.did, nonce, open);
+    handshake.accept(bound);
+    expect(() => handshake.accept(bound)).toThrow();
+    expect(
+      verifyPrincipalSignature(
+        device.did,
+        Uint8Array.of(...encoder.encode("cf-row/renew\0"), ...nonce),
+        restored.renew(nonce).signature,
+      ),
+    ).toBe(true);
+    expect(prompts).toBe(1);
+    await restored.revoke(link.id, prompt, (verb, bytes) => {
+      expect(verb).toBe("revoke-delegation");
+      expect(
+        verifyRevocation(
+          decodeRevocation(bytes),
+          [link],
+          BigInt(Date.now()),
+          () => false,
+        ),
+      ).toBe(true);
+      return Promise.resolve();
+    });
+    expect(prompts).toBe(2);
+    const key = "cf.row.device.v1";
+    await DeviceIdentity.unlink(storage);
+    storage.setItem(
+      key,
+      JSON.stringify({
+        ...data,
+        deviceSeed: data.deviceSeed.toHex(),
+        chain: [records[0].toBase64()],
+      }),
+    );
+    expect((await DeviceIdentity.restore(storage))?.principal).toBe(root.did);
+    expect(storage.getItem(key)).toBeNull();
+    expect(await savedDevice(storage)).toEqual(data);
+    await binaryRecords(storage).write(key, { ...data, deviceSeed: seed });
+    await expect(DeviceIdentity.restore(storage)).rejects.toThrow();
+    storage.setItem(key, "unreadable");
+    await DeviceIdentity.unlink(storage);
+    expect(await DeviceIdentity.restore(storage)).toBeUndefined();
+  });
+
+  it("T-CLIENT-27 rejects a signed acts-for link before opening a device surface", async () => {
+    const storage = disk();
+    const owner = new SigningKey();
+    const deviceSeed = crypto.getRandomValues(new Uint8Array(32));
+    const agent = new SigningKey(deviceSeed);
+    const link = issueDelegation(owner, {
+      delegate: agent.did,
+      kind: "acts-for",
+      scope: fullScope,
+      notBefore: 1n,
+      expires: 100n,
+    });
+    expect(verifyChain([link], agent.did, undefined, 2n, () => false).actsFor)
+      .toBe(true);
+    await binaryRecords(storage).write("cf.row.device.v1", {
+      principal: owner.did,
+      deviceSeed,
+      chain: [encodeDelegation(link)],
+    });
+    await expect(DeviceIdentity.restore(storage, () => 2n)).rejects.toThrow(
+      "Invalid device identity",
+    );
+  });
+
+  it("projects only declared guest data and sends only unreviewed guest events (T-IDENT-9)", () => {
+    const sent: unknown[] = [];
+    const target = {
+      reviewed: false,
+      requires: ["actor"],
+      send: (event: unknown) => sent.push(event),
+    };
+    const receive = guestChannel({
+      fields: new Map([["title", { text: "Visible", requires: ["actor"] }]]),
+      verbs: new Map([
+        ["edit", target],
+        ["publish", { ...target, requires: [] }],
+        ["grant", { ...target, reviewed: true }],
+        ["fail", {
+          ...target,
+          send() {
+            throw new Error("sensitive diagnostics");
+          },
+        }],
+      ]),
+    });
+    expect(receive({ kind: "read", field: "title" })).toEqual({
+      kind: "field",
+      value: "Visible",
+    });
+    const event = { kind: "event", verb: "edit", value: "new" };
+    expect(receive(event)).toEqual({ kind: "accepted" });
+    for (
+      const message of [
+        null,
+        [],
+        { kind: "read", field: "token" },
+        { kind: "read", field: "deviceSeed" },
+        { ...event, evidence: "fake" },
+        { ...event, value: { evidence: "fake" } },
+        { ...event, verb: "publish" },
+        { ...event, verb: "fail" },
+        { ...event, verb: "grant" },
+        { ...event, verb: "constructor" },
+        ...[
+          "delegate",
+          "sign",
+          "confirm",
+          "review",
+          "credentials",
+          "root",
+          "device",
+          "session",
+        ].map((kind) => ({ kind })),
+      ]
+    ) expect(receive(message)).toEqual({ kind: "refused" });
+    expect(sent).toEqual([{
+      integrity: "guest",
+      label: ["actor"],
+      value: "new",
+    }]);
+  });
+
+  for (const update of updates) {
+    it(
+      "replays exact bytes and settles three actions once after `" +
+        update.reason + "` (T-CONN-10)",
+      async () => {
+        const storage = disk();
+        const test = run(storage);
+        await test.original.boot();
+        test.submit();
+        const wire = test.events.map(encodeMessage);
+        expect(test.sent).toEqual(wire);
+        await test.original.end(update);
+        expect(test.snapshots).toHaveLength(1);
+        expect(
+          test.snapshots[0][0].map((r) => r.bytes),
+        ).toEqual(wire);
+        expect(() => test.submit()).toThrow("paused");
+        const replacement = test.open();
+        await replacement.boot();
+        expect(test.order.slice(5)).toEqual([
+          "connect actor",
+          "fresh all",
+          "e1",
+          "e2",
+          "e3",
+        ]);
+        expect(test.sent.slice(3)).toEqual(wire);
+        expect(test.commits).toEqual(["e1", "e2", "e3"]);
+        for (const receipt of test.receipts.values()) {
+          await replacement.settle(receipt);
+          await replacement.settle(receipt);
+        }
+        expect(replacement.pending).toEqual([]);
+        expect(storage.queues.size).toBe(0);
+        await test.open().boot();
+        expect(test.sent).toHaveLength(6);
+      },
+    );
+
+    it(
+      "shows all three actions before allowing a reload on `" + update.reason +
+        "` (T-CONN-10)",
+      async () => {
+        const storage = disk();
+        storage.write = () => {
+          throw new Error("quota");
+        };
+        const test = run(storage);
+        await test.original.boot();
+        test.submit();
+        await test.original.end(update);
+        expect(test.snapshots).toEqual([]);
+        expect(test.prompts[0].actions).toEqual(
+          test.events.map(({ clientEventId, space, instance }, i) => ({
+            clientEventId,
+            space,
+            instance,
+            label: "Action " + i,
+          })),
+        );
+        test.prompts[0].proceed();
+        test.prompts[0].proceed();
+        expect(test.snapshots).toHaveLength(1);
+      },
+    );
+  }
+
+  it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
+    const test = run(disk(), true);
+    test.submit();
+    expect(await test.original.end({ kind: "closing", reason: "authority" }))
+      .toBe(false);
+    await expect(test.original.end(updates[0])).rejects.toThrow(
+      "digest mismatch",
+    );
+    expect(test.original.pending).toHaveLength(3);
+    expect(test.snapshots).toEqual([]);
+  });
+
+  it("retains new actions in memory when private storage throws on read", async () => {
+    const storage = disk();
+    storage.read = () => {
+      throw new TypeError("Storage disabled");
+    };
+    const test = run(storage);
+    await test.original.boot();
+    test.submit();
+    await test.original.end(updates[0]);
+    expect(test.snapshots).toEqual([]);
+    expect(test.prompts[0].actions.map((action) => action.clientEventId))
+      .toEqual(["e1", "e2", "e3"]);
+  });
+
+  it("reports a position regression and resubscribes without the stale image", async () => {
+    const { original, order } = run(disk());
+    await original.receive("aa", first(1n));
+    const moved = await original.receive("aa", {
+      ...first(1n),
+      positions: { generation: 1n, space: 1n },
+    });
+    expect(moved).toBe(false);
+    expect(order).toEqual(["regression aa", "fresh aa"]);
+    expect(original.baseline("aa", 1)).toBeUndefined();
+  });
+
+  for (const kind of ["first", "frame"]) {
+    it(
+      "discards all old baselines on a new `" + kind + "` generation (CONN-16)",
+      async () => {
+        const { original, submit, order } = run(disk());
+        await original.receive("aa", first(1n));
+        await original.receive("aa", first(1n, 2));
+        await original.receive("bb", first(1n));
+        submit();
+        expect(original.baseline("aa", 1)).toEqual(Uint8Array.of(77));
+        const changed = await original.receive(
+          "aa",
+          kind === "first" ? first(2n) : {
+            ...first(2n),
+            kind: "frame",
+            deltas: [{
+              subId: 1,
+              positions: { generation: 2n, space: 1n },
+              delta: Uint8Array.of(5),
+            }],
+            outcomes: [],
+          },
+        );
+        expect(changed).toBe(false);
+        expect(original.baseline("aa", 1)).toBeUndefined();
+        expect(original.baseline("aa", 2)).toBeUndefined();
+        expect(original.baseline("bb", 1)).toEqual(Uint8Array.of(77));
+        expect(order.slice(-5)).toEqual([
+          "generation aa",
+          "fresh aa",
+          "e1",
+          "e2",
+          "e3",
+        ]);
+      },
+    );
+  }
+});
+
+describe("T-SHARE-14 room creation", () => {
+  for (
+    const stop of [
+      "intent",
+      "create",
+      "install",
+      "grant/A",
+      "grant/B",
+      "directory",
+      "offer/A",
+      "offer/B",
+      "callback",
+    ]
+  ) {
+    it("resumes on a second device after " + stop, async () => {
+      const receipts = new Set<string>();
+      const events = new Map<string, string>();
+      const granted = new Set<string>();
+      const reviews: string[][] = [];
+      let interrupted = false;
+      const journal = {
+        receipts: () => Promise.resolve(new Set(receipts)),
+        acknowledge(_run: string, step: string) {
+          receipts.add(step);
+          return Promise.resolve();
+        },
+      };
+      function send(step: string, id: string) {
+        expect(events.get(step) ?? id).toBe(id);
+        events.set(step, id);
+        if (!interrupted && step === stop) {
+          interrupted = true;
+          throw new Error("Disconnected");
+        }
+        return Promise.resolve();
+      }
+      function client() {
+        let approved = new Set<string>();
+        return createRoom(journal, "01".repeat(32), ["A", "B"], {
+          create: () => send("create", "signed-genesis"),
+          async install(id) {
+            await send("install", id("install"));
+            return "root";
+          },
+          remaining: () =>
+            Promise.resolve(["A", "B"].filter((s) => !granted.has(s))),
+          review(subjects) {
+            reviews.push([...subjects]);
+            approved = new Set(subjects);
+            return Promise.resolve();
+          },
+          grant(subject, event) {
+            expect(approved.delete(subject)).toBe(true);
+            granted.add(subject);
+            return send("grant/" + subject, event);
+          },
+          record: (event) => send("directory", event),
+          offer: (s, root, event) => {
+            expect(root).toBe("root");
+            return send("offer/" + s, event);
+          },
+          callback: (_, event) => send("callback", event),
+        });
+      }
+      if (stop !== "intent") {
+        await expect(client()).rejects.toThrow("Disconnected");
+      }
+      await client();
+      expect([...events.keys()]).toEqual([
+        "create",
+        "install",
+        "grant/A",
+        "grant/B",
+        "directory",
+        "offer/A",
+        "offer/B",
+        "callback",
+      ]);
+      expect(new Set(events.values()).size).toBe(events.size);
+      expect(reviews).toEqual(
+        stop === "grant/A" ? [["A", "B"], ["B"]] : [["A", "B"]],
+      );
+      expect(receipts.has("complete")).toBe(true);
+    });
+  }
+});

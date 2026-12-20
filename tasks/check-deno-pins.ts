@@ -25,7 +25,6 @@ const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
 const MISE_TOML = "mise.toml";
 const DOCKERFILES = [
   "dashboard/Dockerfile",
-  "runtime/toolshed/Dockerfile",
 ] as const;
 const CHECK_SH = "tasks/check.sh";
 const DENO_SETUP_ACTION = ".github/actions/deno-setup/action.yml";

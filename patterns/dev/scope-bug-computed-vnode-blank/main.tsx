@@ -1,152 +1,85 @@
 // PATTERN TIER: fixture — scaffolding that pins a bug or drives the
-// runtime. Do not copy from this file. Tiers: patterns/index.md
-/**
- * Fixture: reactive composition shapes rendered side by side in one view.
- *
- *   W1. `style={computed(...)}` returning a style object.
- *   W2. `style={computed(...)}` returning an inline-style string.
- *   W3. Several `{computed(() => <div/>)}` blocks side by side.
- *   W4. A `$value` binding at a static position, switched with `ifElse()`.
- *
- * W4 is the form that replaces a `$value` binding inside a
- * `{computed(() => …)}` subtree. There the binding receives a plain value, and
- * `h()` refuses it with "Bidirectionally bound property $value is not
- * reactive"; `runtime/runner/test/h-binding-validation.test.ts` covers that
- * refusal. `main.test.tsx` checks every section renders and follows the
- * counter.
- */
+// runtime. Do not copy from this file. Tiers: patterns/README.md
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Renders object and string styles beside a conditional name field. */
 
 import {
-  computed,
-  Default,
+  type Default,
   handler,
-  ifElse,
-  NAME,
   pattern,
+  type PatternState,
   type PerSpace,
-  Stream,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
-type CounterCell = Writable<number | Default<0>>;
+// deno-lint-ignore ban-types -- Clicks carry no data.
+type Click = {};
 
-const tick = handler<Record<PropertyKey, never>, { counter: CounterCell }>(
-  (_, { counter }) => {
-    counter.set((counter.get() ?? 0) + 1);
-  },
-);
+type State = {
+  counter: PerSpace<Default<number, 0>>;
+  name: PerSpace<Default<string, "">>;
+};
 
-export interface ReproInput {
-  counter?: PerSpace<number | Default<0>>;
-  name?: PerSpace<string | Default<"">>;
-}
+const tick = handler<Click, State>((_, s) => {
+  s.counter += 1;
+});
 
-export interface ReproOutput {
-  [NAME]: string;
-  [UI]: VNode;
-  counter: number;
-  tick: Stream<Record<PropertyKey, never>>;
-}
+const rename = handler<{ value: string }, State>(({ value }, s) => {
+  if (s.counter % 2 === 0) s.name = value;
+});
 
-export default pattern<ReproInput, ReproOutput>(({ counter, name }) => {
-  const boundTick = tick({ counter });
-  const isEven = computed(() => (counter ?? 0) % 2 === 0);
-
+export default pattern((s: PatternState<State>) => {
+  const count = s.counter;
+  const even = count % 2 === 0;
+  const background: string = even ? "#dbeafe" : "#fde68a";
+  const box = {
+    padding: "8px",
+    backgroundColor: background,
+    borderRadius: "4px",
+  };
+  const css =
+    `padding: 8px; background-color: ${background}; border-radius: 4px;`;
+  const advance = tick(s);
   return {
-    [NAME]: "Computed-VNode blank-render repro",
+    name: "Computed-VNode blank-render repro",
+    counter: count,
+    tick: advance,
+    box,
+    css,
+    fieldValue: s.name,
     [UI]: (
-      <div
-        style={{
-          padding: "20px",
-          fontFamily: "system-ui, sans-serif",
-          maxWidth: "640px",
-          margin: "0 auto",
-        }}
-      >
+      <section style="padding:20px;font-family:system-ui;max-width:640px;margin:auto">
         <h2>Reactive composition repro</h2>
-        <div style={{ marginBottom: "12px", color: "#444" }}>
-          Counter: <strong>{counter}</strong>
+        <div role="status">{`Counter: ${count}`}</div>
+        <button type="button" onClick={advance}>Tick</button>
+        <h3>W1 — style object</h3>
+        <div style={box} role="note">W1 content</div>
+        <h3>W2 — style string</h3>
+        <div style={css} role="note">W2 content</div>
+        <h3>W3 — computed blocks</h3>
+        <div role="note">
+          {`Block A — counter is ${count > 0 ? "positive" : "zero"}`}
         </div>
-        <cf-button onClick={boundTick}>Tick</cf-button>
-
-        <hr style={{ margin: "16px 0" }} />
-        <div style={{ fontWeight: 600 }}>
-          W1 — style=&#123;computed(…)&#125; → object
+        <div role="note">{`Block B — counter mod 2 is ${count % 2}`}</div>
+        <div role="note">{`Block C — counter squared is ${count * count}`}</div>
+        <div role="note">
+          {`Block D — counter == 5? ${count === 5 ? "yes" : "no"}`}
         </div>
-        <div
-          style={computed(() => ({
-            padding: "8px",
-            background: (counter ?? 0) % 2 === 0 ? "#dbeafe" : "#fde68a",
-            borderRadius: "4px",
-          }))}
-        >
-          W1 content; bg toggles every tick.
-        </div>
-
-        <hr style={{ margin: "16px 0" }} />
-        <div style={{ fontWeight: 600 }}>
-          W2 — style=&#123;computed(…)&#125; → string
-        </div>
-        <div
-          style={computed(() =>
-            `padding: 8px; background: ${
-              (counter ?? 0) % 2 === 0 ? "#dbeafe" : "#fde68a"
-            }; border-radius: 4px;`
-          )}
-        >
-          W2 content; bg toggles every tick.
-        </div>
-
-        <hr style={{ margin: "16px 0" }} />
-        <div style={{ fontWeight: 600 }}>
-          W3 — multiple computed-VNode blocks
-        </div>
-        <div>
-          {computed(() => (
-            <div style={{ padding: "4px 0" }}>
-              Block A — counter is{" "}
-              <strong>{(counter ?? 0) > 0 ? "positive" : "zero"}</strong>
-            </div>
-          ))}
-          {computed(() => (
-            <div style={{ padding: "4px 0" }}>
-              Block B — counter mod 2 is <strong>{(counter ?? 0) % 2}</strong>
-            </div>
-          ))}
-          {computed(() => (
-            <div style={{ padding: "4px 0" }}>
-              Block C — counter squared is{" "}
-              <strong>{(counter ?? 0) * (counter ?? 0)}</strong>
-            </div>
-          ))}
-          {computed(() => (
-            <div style={{ padding: "4px 0" }}>
-              Block D — counter == 5? {(counter ?? 0) === 5 ? "yes" : "no"}
-            </div>
-          ))}
-        </div>
-
-        <hr style={{ margin: "16px 0" }} />
-        <div style={{ fontWeight: 600 }}>
-          W4 — cf-input $value= switched by ifElse
-        </div>
-        <div style={{ padding: "8px 0" }}>
-          {ifElse(
-            isEven,
-            <cf-input
-              $value={name}
+        <h3>W4 — conditional input</h3>
+        {even
+          ? (
+            <input
+              aria-label="Name"
               placeholder="Shown on even ticks"
-              timingStrategy="immediate"
-            />,
-            <div>Input hidden on odd ticks</div>,
-          )}
-          <div>Name: {name}</div>
-        </div>
-      </div>
+              value={s.name}
+              onChange={rename(s)}
+            />
+          )
+          : <div role="note">Input hidden on odd ticks</div>}
+        <div role="status">{`Name: ${s.name}`}</div>
+      </section>
     ),
-    counter: counter ?? 0,
-    tick: boundTick,
   };
 });

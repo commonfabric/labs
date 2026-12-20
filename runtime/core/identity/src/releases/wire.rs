@@ -1,0 +1,280 @@
+//! Little-endian FOLLOW envelopes share the delegation codec's bounded
+//! fields, ASCII DIDs and fixed-width principal signature suffix.
+
+use super::*;
+use crate::{
+    MAX_DELEGATION_CHAIN_LEN, PRINCIPAL_SIGNATURE_LEN,
+    delegation::wire::{MAX_BYTES, MAX_ITEMS, Reader, signed},
+};
+
+const DOMAIN: &[u8] = b"cf-row/follow\0";
+
+fn count(out: &mut Vec<u8>, n: usize) -> Result<()> {
+    if n > MAX_ITEMS {
+        return Err(Invalid);
+    }
+    out.extend((n as u32).to_le_bytes());
+    Ok(())
+}
+
+fn blob(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
+    if value.len() > MAX_BYTES || out.len() + value.len() + 4 > MAX_BYTES {
+        return Err(Invalid);
+    }
+    out.extend((value.len() as u32).to_le_bytes());
+    out.extend(value);
+    Ok(())
+}
+
+fn optional(out: &mut Vec<u8>, hash: Option<Hash>) {
+    out.push(hash.is_some() as u8);
+    if let Some(hash) = hash {
+        out.extend(hash);
+    }
+}
+
+fn pairs(out: &mut Vec<u8>, items: &[(u32, u32)]) -> Result<()> {
+    count(out, items.len())?;
+    if items.windows(2).any(|p| p[0].0 >= p[1].0) {
+        return Err(Invalid);
+    }
+    for (from, to) in items {
+        out.extend(from.to_le_bytes());
+        out.extend(to.to_le_bytes());
+    }
+    Ok(())
+}
+
+impl Statement {
+    /// Returns exactly the domain and fields covered by the principal proof.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        let (tag, authority, space, lineage, number) = match self {
+            Self::Publication(p) => (
+                match p.action {
+                    Action::Release { .. } => 0,
+                    Action::Retract { .. } => 1,
+                    Action::Deprecate { .. } => 2,
+                    Action::HandOver { .. } => 3,
+                },
+                &p.publisher,
+                &p.source_space,
+                p.lineage,
+                p.number,
+            ),
+            Self::Upgrade(u) => (4, &u.server, &u.space, u.lineage, u.number),
+        };
+        let mut out = DOMAIN.to_vec();
+        out.push(tag);
+        out.extend(authority.as_str().as_bytes());
+        out.extend(space.as_str().as_bytes());
+        out.extend(lineage);
+        out.extend(number.to_le_bytes());
+        match self {
+            Self::Publication(p) => {
+                optional(&mut out, p.previous);
+                if p.chain.len() > MAX_DELEGATION_CHAIN_LEN {
+                    return Err(Invalid);
+                }
+                count(&mut out, p.chain.len())?;
+                for link in &p.chain {
+                    blob(&mut out, &link.encode()?)?;
+                }
+                match &p.action {
+                    Action::Release {
+                        plan,
+                        subplans,
+                        lock,
+                        bundle,
+                        revision,
+                        base,
+                        issued_at_ms,
+                    } => {
+                        out.extend(plan);
+                        count(&mut out, subplans.len())?;
+                        for hash in subplans {
+                            out.extend(hash);
+                        }
+                        out.extend(lock);
+                        optional(&mut out, *bundle);
+                        out.extend(revision.to_le_bytes());
+                        out.extend(base.to_le_bytes());
+                        out.extend(issued_at_ms.to_le_bytes());
+                    }
+                    Action::Retract {
+                        target,
+                        reason,
+                        issued_at_ms,
+                    } => {
+                        out.extend(target.to_le_bytes());
+                        blob(&mut out, reason.as_bytes())?;
+                        out.extend(issued_at_ms.to_le_bytes());
+                    }
+                    Action::Deprecate { note, replacement } => {
+                        blob(&mut out, note.as_bytes())?;
+                        if let Some(r) = replacement {
+                            out.push(if r.map.is_some() { 2 } else { 1 });
+                            out.extend(r.source_space.as_str().as_bytes());
+                            out.extend(r.lineage);
+                            if let Some(m) = &r.map {
+                                out.extend(m.publisher.as_str().as_bytes());
+                                out.extend(m.number.to_le_bytes());
+                                pairs(&mut out, &m.sinks)?;
+                                pairs(&mut out, &m.verbs)?;
+                            }
+                        } else {
+                            out.push(0);
+                        }
+                    }
+                    Action::HandOver { successor } => out.extend(successor.as_str().as_bytes()),
+                }
+            }
+            Self::Upgrade(u) => {
+                out.extend(u.follow_id);
+                out.extend(u.owner.as_str().as_bytes());
+                out.extend(u.publisher.as_str().as_bytes());
+                out.extend(u.release_digest);
+                out.extend(u.prior_plan);
+                out.extend(u.new_plan);
+                blob(&mut out, &u.reach)?;
+                blob(&mut out, &u.difference)?;
+                out.extend(u.position.to_le_bytes());
+            }
+        }
+        if out.len() + PRINCIPAL_SIGNATURE_LEN > MAX_BYTES {
+            return Err(Invalid);
+        }
+        Ok(out)
+    }
+}
+
+fn number(r: &mut Reader<'_>) -> Result<u64> {
+    Ok(u64::from_le_bytes(r.fixed()?))
+}
+fn read_blob<'a>(r: &mut Reader<'a>) -> Result<&'a [u8]> {
+    let n = u32::from_le_bytes(r.fixed()?) as usize;
+    r.take(n)
+}
+fn text(r: &mut Reader<'_>) -> Result<String> {
+    Ok(str::from_utf8(read_blob(r)?)
+        .map_err(|_| Invalid)?
+        .to_owned())
+}
+fn read_pairs(r: &mut Reader<'_>) -> Result<Vec<(u32, u32)>> {
+    (0..r.count()?)
+        .map(|_| {
+            Ok((
+                u32::from_le_bytes(r.fixed()?),
+                u32::from_le_bytes(r.fixed()?),
+            ))
+        })
+        .collect()
+}
+
+fn read_action(r: &mut Reader<'_>, tag: u8) -> Result<Action> {
+    Ok(match tag {
+        0 => Action::Release {
+            plan: r.fixed()?,
+            subplans: (0..r.count()?).map(|_| r.fixed()).collect::<Result<_>>()?,
+            lock: r.fixed()?,
+            bundle: r.flag()?.then(|| r.fixed()).transpose()?,
+            revision: number(r)?,
+            base: number(r)?,
+            issued_at_ms: number(r)?,
+        },
+        1 => Action::Retract {
+            target: number(r)?,
+            reason: text(r)?,
+            issued_at_ms: number(r)?,
+        },
+        2 => {
+            let note = text(r)?;
+            let mode = r.byte()?;
+            let replacement = match mode {
+                0 => None,
+                1 | 2 => Some(Replacement {
+                    source_space: r.did()?,
+                    lineage: r.fixed()?,
+                    map: if mode == 2 {
+                        Some(ReplacementMap {
+                            publisher: r.did()?,
+                            number: number(r)?,
+                            sinks: read_pairs(r)?,
+                            verbs: read_pairs(r)?,
+                        })
+                    } else {
+                        None
+                    },
+                }),
+                _ => return Err(Invalid),
+            };
+            Action::Deprecate { note, replacement }
+        }
+        3 => Action::HandOver {
+            successor: r.did()?,
+        },
+        _ => return Err(Invalid),
+    })
+}
+
+impl SignedStatement {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        signed(self.statement.signing_bytes()?, &self.signature).map_err(|_| Invalid)
+    }
+
+    /// Rejects noncanonical fields and trailing bytes before verification.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::read(bytes).map_err(|_| Invalid)
+    }
+
+    fn read(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes, DOMAIN)?;
+        let tag = r.byte()?;
+        let authority = r.did()?;
+        let space = r.did()?;
+        let lineage = r.fixed()?;
+        let n = number(&mut r)?;
+        let statement = if tag == 4 {
+            Statement::Upgrade(UpgradeRecord {
+                server: authority,
+                space,
+                lineage,
+                number: n,
+                follow_id: r.fixed()?,
+                owner: r.did()?,
+                publisher: r.did()?,
+                release_digest: r.fixed()?,
+                prior_plan: r.fixed()?,
+                new_plan: r.fixed()?,
+                reach: read_blob(&mut r)?.to_vec(),
+                difference: read_blob(&mut r)?.to_vec(),
+                position: number(&mut r)?,
+            })
+        } else {
+            let previous = r.flag()?.then(|| r.fixed()).transpose()?;
+            let len = r.count()?;
+            if len > MAX_DELEGATION_CHAIN_LEN {
+                return Err(Invalid);
+            }
+            let chain = (0..len)
+                .map(|_| Delegation::decode(read_blob(&mut r)?))
+                .collect::<Result<_>>()?;
+            Statement::Publication(PublicationStatement {
+                publisher: authority,
+                source_space: space,
+                lineage,
+                number: n,
+                previous,
+                chain,
+                action: read_action(&mut r, tag)?,
+            })
+        };
+        let result = Self {
+            statement,
+            signature: r.proof()?,
+        };
+        if result.encode()? != bytes {
+            return Err(Invalid);
+        }
+        Ok(result)
+    }
+}

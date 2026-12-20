@@ -1,0 +1,101 @@
+{
+  "about": "A message whose content is a list of parts: the text parts are the response's text, and a part that is not text is left out.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-chat.test.ts, \"chat responses with array content are flattened to text\"",
+  "format": "chat-completions",
+  "entry": {
+    "stream": false
+  },
+  "request": {
+    "session": "run-chat",
+    "model": {
+      "gateway": "main",
+      "model": "gemini-3.5-flash"
+    },
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read the notes."
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/chat/completions",
+  "sent": {
+    "messages": [
+      {
+        "content": "Read the notes.",
+        "role": "user"
+      }
+    ],
+    "model": "gemini-3.5-flash",
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "function": {
+          "description": "Read a file",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "json": {
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "content": [
+              {
+                "text": "Part one. ",
+                "type": "text"
+              },
+              {
+                "image_url": {
+                  "url": "data:..."
+                },
+                "type": "image_url"
+              },
+              {
+                "text": "Part two.",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "text": "Part one. Part two."
+  }
+}

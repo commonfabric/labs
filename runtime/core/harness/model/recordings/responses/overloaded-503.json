@@ -1,0 +1,97 @@
+{
+  "about": "A status of 503 with the service's statement of an overload: the request may be sent again.",
+  "origin": "constructed",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/provider-error.test.ts, \"reads type, code, and message from a nested `error` object\", as the body of a 503",
+  "format": "responses",
+  "entry": {
+    "stream": false
+  },
+  "request": {
+    "session": "run-responses",
+    "model": {
+      "gateway": "main",
+      "model": "gpt-5.6-terra"
+    },
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read the notes."
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/responses",
+  "sent": {
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "input": [
+      {
+        "content": [
+          {
+            "text": "Read the notes.",
+            "type": "input_text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "model": "gpt-5.6-terra",
+    "parallel_tool_calls": true,
+    "prompt_cache_key": "run-responses",
+    "store": false,
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "description": "Read a file",
+        "name": "read_file",
+        "parameters": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "strict": null,
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "json": {
+      "error": {
+        "code": "server_is_overloaded",
+        "message": "Our servers are currently overloaded. Please try again later.",
+        "type": "service_unavailable_error"
+      },
+      "type": "error"
+    }
+  },
+  "expect": {
+    "failure": {
+      "class": "gateway",
+      "retried": true,
+      "retry_after_ms": 10
+    }
+  }
+}

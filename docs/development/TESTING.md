@@ -2,32 +2,22 @@
 
 ### Running Tests
 
-**From workspace root** (recommended):
+Choose the suite by what the change exercises. Run from the checkout root.
 
-```bash
-# Run all tests (includes unit and integration)
-deno task test
+| Surface | Command |
+| --- | --- |
+| Workspace types, including pattern JSX | `deno task check` |
+| Workspace package tests | `deno task test` |
+| One Deno package | `(cd runtime/navigation && deno task test)` |
+| Rust engine, server, CLI and harness | `(cd runtime/core && cargo test --locked --workspace)` |
+| Pattern authoring types, verified plans and locks | `deno task check-row-patterns` |
+| Authored scenarios | `bin/cf test patterns/` |
+| Browser and deployment integration | `deno task integration` |
 
-# Run tests for specific package
-cd runtime/runner
-deno task test
-```
-
-**Important:** Always use `deno task test` from the root, NOT `deno test`, as the task includes necessary flags.
-
-A package's `test` task is no substitute for a type check: every `deno test`
-runs under `--no-check`, and the type check is a suite of its own.
-`deno task check` at the root checks the whole workspace at once, so run both:
-
-```bash
-deno task check
-deno task test
-```
-
-A package with a `check` task of its own runs the same check over its own
-files, which is useful while working inside one package and is not a
-substitute: the root check is the one continuous integration runs, and it
-covers trees no package's own check reaches.
+Run the workspace type check separately. Package tasks can pass
+`--no-check` to Deno. For a focused pattern run, pass its directory to
+`bin/cf test`. [Pattern tests](pattern-tests.md) explains actor steps,
+refusals and reproducing a failure.
 
 ### What a run ends with
 
@@ -54,7 +44,7 @@ runs `tasks/workspace-tests.ts`, which takes no arguments and refuses a run
 given any.
 
 ```bash
-cd runtime/runner
+cd runtime/navigation
 deno task test --filter "test name"
 ```
 
@@ -67,9 +57,7 @@ that matches only an `it()` description matches nothing, and the package's
 
 The flag is passed to the `deno test` that the package's own task invokes, so
 the preloads, the permissions, and the file globs that package's tests need are
-all still applied. The same holds for the packages that run their tests through
-a script, `runtime/cli` and `runtime/piece` among them. Each of those scripts
-passes on the arguments it receives.
+all still applied.
 
 `deno task` appends the extra arguments to the end of the task's command line.
 A package's `test` task runs `tasks/run-member-tests.ts`, which is handed the
@@ -132,122 +120,17 @@ ignored. A `describe()` some of whose tests run still runs its `beforeAll` and
 `afterAll` hooks, once, and a `describe()` none of whose tests run runs none of
 them. `beforeEach` and `afterEach` run around each test that runs. So what a
 test needs comes from a hook or from the test itself, and never from a test
-above it. A page another
-test navigated to a view, a cell another test set to a value, and a piece
-another test created are all things a test has to arrange for itself.
-[Test selection](test-selection.md) describes the machinery that picks them.
+above it. Arrange the starting state and navigation inside the
+test. A shared `beforeAll` can start a browser, but
+`ShellIntegration.bindLifecycle()` clears exceptions in `beforeEach`.
+Open the page inside the test so its bootstrap failures reach `afterEach`.
 
-So setup that only some of a file's tests need belongs to those tests, not to a
-`beforeAll`. Each test that reads such a scenario calls one function that sets
-it up on its first call and hands every later call the same result. The
-pattern integration tests take that function, `once`, from
-`patterns/integration/multi-runtime-harness.ts`, and the
-`patterns/integration/fabrichat-room-list-*.test.ts` files arrange their
-scenarios this way. A lane running one test then sets up only that test's
-scenario and the scenarios it builds on, and a run of the whole file still sets
-up each scenario once. Setup that every test in a file needs stays in the
-file's `beforeAll`, where it is charged to every test as it should be.
-
-Teardown stays in an `afterAll`. That runs whenever any test in its `describe()`
-runs, which need not be one that set the scenario up, so it disposes of only
-what a scenario actually set up, and never calls the scenario's function, which
-would set the scenario up in that lane. A `describe()` none of whose tests a
-lane runs runs no hooks at all, so a scenario that a later `describe()` built on
-is disposed of by the teardown of the block around both. In the room-list files,
-`RoomListServer` keeps track of each client it starts, and the file's own
-teardown disposes of every one still running. A scenario's function keeps
-handing back its result after a teardown has disposed of the clients in it. So a
-scenario that builds on one torn down in an earlier `describe()` uses that one's
-clients only to dispose of them.
-
-A scenario's time is counted in whichever test runs it first. A run of the
-whole file measures the tests after that one as costing next to nothing, so
-the packer undercharges a lane holding one of them without the first, which
-then sets the scenario up, and any scenario it builds on. A lane is
-undercharged by at most the setup of those scenarios, where a `beforeAll` makes
-every lane pay for the whole file's setup.
-
-Such a test fails by waiting. The waits an integration test uses resolve on an
-event, and the event never comes, so the wait runs to its stuck-condition safety
-net and the test fails when the net runs out, which for `waitForCondition` is
-after five minutes. A pull request's lane is packed to finish inside
-`LANE_BOUND_SECONDS`, which is 300, so the lane holding the test runs past its
-bound as well as failing. Selection measures what a test costs only from runs
-that passed, so the failure leaves the test's charge where it was. [Test
-selection](test-selection.md) has the packing rules;
-`LABS_DIALS` in `tasks/ci-repository.ts` has the numbers.
-
-A page and a value are not equally easy to find missing. A page a test never
-navigated announces itself: the wait's diagnostics say `document URL:
-about:blank` and `globalThis.app: absent`, in the cause of whatever message the
-helper wrapping the wait reports. A value a test never wrote does not.
-The page is there, every diagnostic reads healthy, and the test waits out the
-same five minutes against the initial value. So give each test the value it
-asserts as well as the page it drives, or, where one test's expectation is
-another test's effect, make the two one test.
-
-Writing that value is what leaves the test waiting on a condition its own
-starting state satisfies, where the value is the one a neighbor wrote first.
-["A wait the initial state already satisfies establishes
-nothing"](waiting-in-tests.md#a-wait-the-initial-state-already-satisfies-establishes-nothing)
-covers that, including how to tell it from a test whose subject is the initial
-state. The part of it to carry away here: give such a test a value no other
-test in the file writes.
-
-Making a test stand alone has a third consequence in a browser test. What the
-page shows is now the effect of a write the page did not make, and an
-integration test holds no subscription that drives the page between a wait's
-checks, so a passive wait can sit on an unchanged DOM while the effect is
-ready to apply. Reach for a wait that settles
-the view on each check — `waitForSettledText` rather than `waitForText`, and a
-`waitForCondition` predicate that settles before it reads.
-[Waiting in tests](waiting-in-tests.md) covers the primitives.
-
-Of the two places a test's page can come from, give it to the test rather than
-to `beforeAll`. `ShellIntegration.bindLifecycle()` collects the browser's
-console errors and uncaught page exceptions, clears them in `beforeEach` and
-fails the test on them in `afterEach`, and `beforeAll` runs before the first
-`beforeEach`. So a navigation in `beforeAll` has everything the shell's
-bootstrap, login and first render reported thrown away before anything looks at
-it, while a navigation inside the test is covered. A helper each test calls
-keeps that check. It is one line per test to read and a whole `goto` to run —
-page load, state wait, and a login that rebuilds the worker runtime — so a
-suite of four tests pays for four of them, which is a cost a section about
-what selection charges should not leave out.
-
-Reproducing one of these locally takes the skip list rather than `--filter`.
-`--filter` matches the name of a top-level registration, which for a file using
-`describe()` and `it()` is a top-level `describe()`, so the least it can select
-is a whole suite. `CF_TEST_SKIP_LIST` names a JSON file mapping a test file,
-relative to the root `CF_TEST_ROOT` names, to the test names inside it to
-ignore, each written as its full describe chain:
-
-```json
-{
-  "patterns/integration/cf-render.test.ts": [
-    "cf-render integration test > should load the nested counter piece and verify initial state"
-  ]
-}
-```
-
-The test module, `@commonfabric/test-support/test`, reads that file as each test
-file loads, so it applies to every `deno test` run. The name after the package
-selects test files rather than tests:
-
-```bash
-HEADLESS=1 CF_TEST_SKIP_LIST=/tmp/skip.json \
-  deno task integration patterns cf-render
-```
-
-A name in the list that names a `describe()` ignores every test inside it.
-
-Check the output says `ignored (0ms)` beside each test the list names. Where
-nothing reads the list every test runs, and a file that still depends on a
-sibling passes.
-
-[Focused browser regressions](#focused-browser-regressions) states the same
-requirement one level up, for a file sharing a browser with the files beside
-it.
+To reproduce a lane that skips siblings, set `CF_TEST_ROOT` to the checkout
+root and `CF_TEST_SKIP_LIST` to a JSON file mapping repository-relative
+test paths to arrays of full test names. Join a describe chain with
+` > `. A name matching a suite skips every test inside it. Check the
+ignored count. [Waiting in tests](waiting-in-tests.md) explains why a
+wait the starting state already satisfies proves nothing.
 
 ### Every test run shuffles its order
 
@@ -395,19 +278,9 @@ choose:
 
 - `deno-web-test` shuffles both the files of a run and the tests inside each
   file, since it drives the browser harness one test at a time and picks which.
-- `cf test` shuffles the `.test.tsx` files of a run and leaves the steps inside
-  one alone. A pattern test states its expectations as a sequence, each one
-  about the state the step before it left, so their order is the test rather
-  than an accident of it.
-- The CLI's shell harnesses under `runtime/cli/integration/` run in a fixed
-  order for that same reason: each is one scenario driven end to end.
-- `deno task integration pattern-tests` runs each `.test.tsx` file in a
-  `cf test` process of its own, one at a time, in the order the seed puts
-  them in. Each process has its own store, so the order changes nothing a
-  test sees, and a file's steps run in the order they are written. The files
-  run one at a time so that the time each records is what that file takes:
-  ["Covering a new test surface"](test-records.md#covering-a-new-test-surface)
-  says why.
+- `bin/cf test` runs actor steps in the order the scenario declares.
+  Use `--seed` to reproduce a run. The standalone default is zero.
+- `deno task integration pattern-tests` passes the run seed to `bin/cf test`.
 
 #### Writing a task that runs tests
 
@@ -453,13 +326,13 @@ to every `deno test` it builds whatever the task says.
 ### Browser windows
 
 `ShellIntegration` launches browsers headlessly when `HEADLESS` is unset or
-empty. `HEADLESS=1` and `HEADLESS=true` also select headless mode. To watch a
-shell integration test in a visible browser, explicitly set `HEADLESS=0` or
-`HEADLESS=false`:
+empty. `HEADLESS=1` and `HEADLESS=true` also select headless mode. Use
+`HEADLESS=0` or `HEADLESS=false` to watch a test that uses `ShellIntegration`.
 
-```bash
-HEADLESS=0 deno task integration shell
-```
+The shell reload test in `runtime/shell/test/row-shell-browser.test.ts` uses
+the Playwright `chrome()` helper in `runtime/client/integration/browser.ts`.
+That helper ignores `HEADLESS` and defaults to headless mode. Its third
+argument controls the mode. Pass `false` to show the browser.
 
 `Browser.launch()` defaults to headless mode independently of the environment;
 its `headless` option selects a different mode. `deno-web-test` also defaults
@@ -482,12 +355,10 @@ The following repository commands and test paths launch a browser:
 - The root `deno task test` command, which reaches browser-backed workspace
   package tests.
 - The unfiltered root `deno task integration` command. With no target, it
-  includes browser tests from `shell` and `patterns`. Unfiltered target runs
-  for `shell`, `patterns`, and `patterns-reload` also include browser tests.
+  includes browser tests from `shell` and `client`. Unfiltered runs for either package also launch Chrome.
 - A filtered integration run when the selected test launches a browser. A
   package name associated with browser tests does not by itself establish that
   a filtered test launches one.
-- The `deno task demo` command.
 - The `deno task test-gap` command, whenever what it chose to run includes
   browser tests; its dry run lists the units it would run, with their suites.
 - Tests that run `deno-web-test`, call `Browser.launch()`, or bind a
@@ -570,7 +441,7 @@ before it starts a browser.
 ### Focused browser regressions
 
 A package can reserve a `*.browser.test.ts` file for DOM behavior that needs a
-real browser but not a running shell, toolshed, or piece. The name is the whole
+real browser but not a running shell or server. The name is the whole
 of the wiring. Every package that splits its tests this way matches
 `*.browser.test.ts` twice: once as an `--ignore` pattern that keeps the file out
 of plain `deno test` discovery, and once as the argument list handed to
@@ -582,7 +453,9 @@ the package's `test` task runs in turn. What matters is that both are the same
 glob, so neither can fall behind the other. The test topology reads the second
 one to find the files the browser half runs. The package-level task remains the
 one command authors and the root workspace runner invoke, and it owns every
-step.
+step. Dashboard also sets `test.exclude` in `dashboard/deno.jsonc` so that
+direct `deno test dashboard/` runs omit the same browser files. Keep that
+pattern in sync with the task lines.
 
 The glob hands its files to `deno-web-test` in the order the shell expands
 them, which is alphabetical rather than the order anyone chose. Tests in one
@@ -621,316 +494,21 @@ a focused browser regression with a plain Deno unit test for any extracted
 policy or state machine, because code executed inside Chrome does not enter
 Deno's V8 coverage profile.
 
-### Browser row reconnect acceptance
+### Running integration tests
 
-The row browser test can place real reader storage outages around remote color,
-profile, and removal writes. Its normal CI run covers connected readers. The
-reconnect mode requires a local relay and a shell compiled against that relay;
-the independent writer continues to use the toolshed directly.
+Use `deno task integration [package] [file filter]`. The shell and client
+suites build the native binaries and browser assets, then manage their own
+test servers. For example, `deno task integration shell row-shell-browser`
+runs the Chrome reload test. When invoking the harness directly, set
+`CF_INTEGRATION_ENGINE=row` and supply the visiting identity to
+`ShellIntegration.goto`. See [UI testing](UI_TESTING.md).
 
-Start the local servers with offset 89, following
-[the local server procedure](LOCAL_DEV_SERVERS.md):
+For a signed harness deployment, run these commands in `runtime/core/`.
 
-```bash
-EXPERIMENTAL_SERVER_EXECUTION=false ./scripts/start-local-dev.sh --port-offset 89
+```sh
+cargo build --locked -p commonfabric-core-cf --bin cf
+cargo test --locked -p harness-binary --test fabric -- --include-ignored
 ```
-
-This starts toolshed on port 8089 and the ordinary shell on port 5262. The test
-uses the separate relay-connected shell on port 5263 started below. Run this
-relay in another terminal from the repository root:
-
-```bash
-deno run -A patterns/integration/storage-network-gate-server.ts http://127.0.0.1:8089 58848 58849
-```
-
-The relay accepts a loopback API URL, a relay port, and a control port. It binds
-both listeners to loopback. Dedicate the relay to this run; its socket count
-includes every connected reader. Use free ports and substitute them consistently.
-Start a separate shell against the relay in another terminal:
-
-```bash
-TOOLSHED_PORT=58848 SHELL_PORT=5263 EXPERIMENTAL_SERVER_EXECUTION=false deno task --cwd runtime/shell dev-local
-```
-
-After the shell reports that it is listening, run the browser test:
-
-```bash
-API_URL=http://127.0.0.1:8089 FRONTEND_URL=http://127.0.0.1:5263/ EXPERIMENTAL_SERVER_EXECUTION=false CF_ROW_RECONNECT_CONTROL_URL=http://127.0.0.1:58849/ CF_ROW_REPRO_ARTIFACT_DIR=/tmp/row-reconnect deno test --shuffle=$(deno task -q test-seed) --no-check -A patterns/integration/reactive-vote-rows-browser.test.ts
-```
-
-Each outage asserts that the relay closed live socket endpoints before the
-writer changes data. Requests remain held until the test resumes the relay.
-The four cases cover nested and mapped rows with same-space and cross-space
-profiles, and assert rendered content after reconnect and after later updates.
-Captures include a `reconnect` field in their metadata. These are synthetic
-spaces; testing a live poll requires separate coordination. Stop the relay and
-the extra shell after testing.
-
-### Running a test under a server-execution posture
-
-`serverExecution`'s first-party default is the constant
-`SERVER_EXECUTION_DEFAULT_ENABLED`; the summary table in
-[EXPERIMENTAL_OPTIONS.md](EXPERIMENTAL_OPTIONS.md#serverexecution) states its
-current value. CI keeps stable `default` and
-`opposite` roles; `tasks/server-execution-ci.ts` derives their actual ON/OFF
-posture from the first-party default constant. The opposite toolshed binary is
-built with an explicit inverse so its browser shell, server, and test processes
-stay aligned. Web view-scoped replication is on by default under server
-execution, so the ON arm's browsers receive only what their views need without
-a variable of their own, and the ON arm's posture probe checks that the
-toolshed does not publish it off.
-[EXPERIMENTAL_OPTIONS.md](EXPERIMENTAL_OPTIONS.md#serverexecution) covers the
-flag itself.
-
-Running an explicit posture locally means putting the flag on every process the
-test spans, not only the one `deno test` starts. A pattern integration test
-drives a runtime in the test process and commits through a toolshed, and the
-per-class commit admission rows are enforced by the memory server under the
-flag, so a test process on the ON arm talking to a toolshed on the OFF arm is
-on neither arm. Start the servers with it too:
-
-```bash
-EXPERIMENTAL_SERVER_EXECUTION=true ./scripts/start-local-dev.sh
-cd patterns
-EXPERIMENTAL_SERVER_EXECUTION=true \
-  API_URL=http://localhost:8000/ \
-  deno test --shuffle=$(deno task -q test-seed) --no-check -A \
-  ./integration/<name>.test.ts
-```
-
-Then ask the server what posture it is in, rather than trusting the command
-that set it:
-
-```bash
-curl -fsS http://localhost:8000/api/health/stats | jq -e '.servingLoop != null'
-```
-
-`servingLoop` is null on the OFF arm and an object on the ON arm. A lane makes
-this check against every Toolshed server its capabilities start, through
-`verifyServerExecutionPosture()` in `tasks/server-execution-ci.ts`. That
-function also checks the shell half of server execution, the define baked into
-the shell, which `/api/meta` reports as `shellServerExecutionDefine`.
-
-The toolshed log records the same thing, but it accumulates NUL bytes, so
-`grep` can decide it is binary and print nothing rather than the line that is
-there; pass `grep -a` if you read it.
-
-`start-local-dev.sh` and `restart-local-dev.sh` inherit their caller's
-environment. Supply the flags on every start or restart, or export them in the
-calling shell; a variable supplied to an earlier command does not persist for
-the next one.
-
-A posture mismatch does not announce itself. It fails the test, which reads as
-the behavior under test being broken, so a run against a default-posture
-toolshed can report a test as failing at every commit while CI has that test
-green. That is enough to send a bisect to the wrong answer, which is the cost
-worth avoiding here.
-
-The shell receives these flags through build-time defines in `felt.config.ts`.
-Felt's development server builds with those defines before serving the shell,
-so flags supplied to `deno task integration` reach the server, test processes,
-and browser workers. The runtime-client integration helper also forwards the
-environment-selected flags into its workers. `/api/meta`'s
-`shellServerExecutionDefine` describes a packaged shell build and can be null
-with local dev servers; it does not report the defines in the dev bundle.
-
-The `generated-patterns` and `pattern-tests` targets host their storage in
-process. The integration runner explicitly disables `serverExecution` for
-these two harnesses while preserving the other inherited flags, so both run
-the OFF arm in every lane. Server-backed targets receive the supplied
-server-execution setting.
-
-View-scoped replication is on by default under server execution, so the
-complete default integration suite exercises it with:
-
-```bash
-EXPERIMENTAL_SERVER_EXECUTION=true deno task integration
-```
-
-The browser regression `shell/integration/view-scoped-replication.test.ts`
-checks the server's published posture and the shell's actual worker
-initialization. Run it through `deno task integration shell view-scoped` to
-test a flag combination, including `EXPERIMENTAL_WEB_VIEW_SCOPED_REPLICATION=false`
-overriding a true global default, or a true web override with the global default
-false. Restart the servers through the integration runner for each combination
-so the browser bundle is rebuilt with that environment.
-
-### The ON topology in one process
-
-A runtime on the ON arm commits the event a handler is fired with and nothing
-else; the handler runs on a serving loop beside the memory server. A test that
-hosts its own memory server and runs a client ON therefore needs that loop
-too. Without it the server admits the event and nothing ever delivers it, so
-a wait on the consequence never resolves and the test hangs rather than
-failing.
-
-`cf test` resolves the posture as a deployed entry point does, the explicit
-`EXPERIMENTAL_SERVER_EXECUTION` and else `SERVER_EXECUTION_DEFAULT_ENABLED`,
-and on the ON arm hosts the loop with the pair below: a single-user test
-connects to `startServingMemoryServer()`, whose serving runtimes fetch through
-the test's `fetchMocks` and have their model requests answered from its
-`llmMocks`, and a multi-user test's participants to
-`listenServingMemoryServer()`, with no access list, as on the OFF arm. Each
-settle also waits until every event the runtime fired has its consequence
-back at the runtime, which `runtime.idle()` and `storageManager.synced()` do
-not cover, and then until the serving loop has finished what that set off, so
-an assertion after an action reads what the served handler wrote, and a
-multi-user marker is announced after it. An event a served handler fires on
-its own account is no client's, and its consequence can land a wave or more
-after the event that fired it, or in another space.
-`ExecutorHost.whenQuiescent()` reports the end of all of that. A settle asks for
-it once its own runtime is done, makes a round trip on each connection to
-receive what the loop wrote, settles again, and asks again, and returns once two
-of its results are equal, which says the reactions gave the loop nothing further
-to do.
-A multi-user participant asks the orchestrator, which holds the loop, over its
-worker's message channel.
-
-Quiescence is a statement about what the loop can do on its own. An event stays
-pending through it when what it waits for lies outside the loop, such as a
-program closure another runtime has yet to write, or recovery evidence for a
-delivery in its failed state, and a time gate's trailing wake is not waited
-for. A cascade that never ends leaves the settle waiting, as a client's own
-non-converging graph leaves `runtime.idle()` waiting on the OFF arm. A run
-against a caller-supplied `storageHost` is refused on the ON arm,
-since the store is the caller's and there is no memory server to host a loop
-beside. A caller whose check does not depend on the posture, or holds only on
-the OFF arm, sets `storageHost.serverExecution: false`, which runs that
-single-user file on the OFF arm without changing the process's environment. A
-multi-user file refuses every `storageHost`, this one included, since its
-participants write against a storage server of the runner's own. A run with
-`--cfc-enforcement-mode disabled` is refused on the ON arm too: a runtime with
-CFC disabled writes no program closure for the serving loop to load, and
-served handlers run under the serving runtime's CFC posture, not the test's.
-
-On the ON arm, most of the checks `cf test` makes of a run observe the test's
-own runtime and not the serving one: the idempotency check, read budgets,
-pattern coverage, and a pattern's `console` calls. Runtime errors are the
-exception for the events the test's runtime fired: a served run that throws
-reaches it as an `errored` outcome of the event, which the runner records as
-a runtime error marked `[served]`, under the same policy as any other —
-`allowRuntimeErrors` tolerates it, and `expectRuntimeErrors` counts it. It is
-left out when the same event's speculative run recorded an error with the
-same text, so a throw both runs hit is counted once. A served commit that
-CFC enforcement refuses is a denial, not a throw: it is reported as a console
-warning marked `[served]`, under `allowConsoleWarnings`, as the test's own
-refused commits are, in single-user and multi-user runs alike. Logger warnings and
-errors are counted per process, and a single-user run's serving loop shares
-the test's process, so the runner tells the loop's apart by the serving
-context described below. A logger error the loop logs fails the file as a
-console error marked `[served]`, under `allowConsoleErrors`. A logger warning
-it logs is listed under the file as a serving-loop warning and fails nothing,
-since the loop warns about work it goes on to recover from, a dropped wave
-contribution among them. A performance diagnostic, a warning
-`runtime/cli/lib/perf-diagnostic-logs.ts` names, is left out of that list as
-it is left out of the test's own warnings. A multi-user run's serving loop runs in the
-orchestrator, where no counts are taken. A served handler runs under the
-serving runtime's CFC posture rather than the test's.
-
-`@commonfabric/runner/executor/serving-memory-server.deno` supplies the pair:
-a memory server over a fresh non-persistent store, with an `ExecutorHost`
-attached whose serving runtimes are built by the same factory toolshed uses.
-It comes in two shapes, by how the test's clients reach it:
-
-- `startServingMemoryServer({ apiUrl })` is reached in-process. Clients connect
-  with `EmulatedStorageManager.connectTo(serving.server, ...)`, and session
-  opens are authorized by the principal they name, as with
-  `newLoopbackServer()`.
-- `listenServingMemoryServer()` also listens on a localhost websocket at
-  `serving.url`, for a runtime built with the `remoteClient` preset — in the
-  test's realm, in a Deno Worker, or in a subprocess. It wraps
-  `StandaloneMemoryServer`, verifies signed session opens as toolshed does, and
-  takes the same `serve` option for the plain HTTP requests that address
-  receives. Its serving runtimes compile against `serving.url` unless given an
-  `apiUrl`. Its memory server checks no access list unless given `aclMode`,
-  which also lists the service identity as the server's delegating
-  principal, as a toolshed running server execution lists its own.
-
-Both return a handle that `await using` closes, serving loop first. With the
-loop on the test's thread, `host.host.whenQuiescent()` is the wait described
-above; a loop in a worker has no such wait. The host
-keeps the process's ambient server-execution flag on while it lives, so a
-runtime in the same realm that asks for the OFF arm runs ON beside it. The
-serving loop's own options pass through: `policy`, the `on*` diagnostic hooks,
-and `ensureSpaceRoots`, which defaults to `false` here, the switch the serving
-loop keeps for tests. `prepareStorageManager` hands the test each serving
-runtime's storage manager before the runtime is built, which is where a stub on
-one of its providers goes.
-
-Either shape runs its loop in Workers of the test's process, one per served
-space, when
-`SERVER_EXECUTION_WORKER` is `true` in the environment, where a toolshed over a
-file store runs it in workers unless that variable is `false`
-([`EXPERIMENTAL_OPTIONS.md`](EXPERIMENTAL_OPTIONS.md#server_execution_worker)),
-unless its `worker` option says otherwise, over a store in a temporary
-directory, since a worker cannot open a non-persistent one. Its `maxWorkers`
-option, or `SERVER_EXECUTION_MAX_WORKERS` in the environment, caps the workers
-spaces are placed on, and `1` serves every space from one. `serving.host` is
-then the loop's handle, with `stats()` and `close()`, and its `host` is
-`undefined`; on this thread `serving.host.host` is the `ExecutorHost`. Either
-way `serving.host.diagnostics()` returns the logger counts and timing statistics
-of the realm the loop runs in, which is where a test reads a refusal the serving
-loop's own CFC gate logged, since the test process's loggers do not reach a
-worker. A worker takes no closure, so a test that passes
-`prepareStorageManager`, `fetch`, `moduleByteCache`, a policy field holding a
-function, a diagnostic hook other than `onActivationSettled` or `onSpaceParked`,
-or verbs built from closures to the host says `worker: false` and runs its loop
-on this thread whatever the environment. A caller that can do without one asks
-`runsInWorker()` where the loop will run and passes it only on this thread, as
-the multi-runtime harness does with the suite's compile byte cache. The store
-read-through is selected the same way: a `policy` that leaves `storeReadThrough`
-unset takes it from `SERVER_EXECUTION_STORE_READ_THROUGH`
-([`EXPERIMENTAL_OPTIONS.md`](EXPERIMENTAL_OPTIONS.md#server_execution_store_read_through)),
-so a lane runs every test that does not decide the posture itself under it, and
-a `policy` that leaves `flushDeadlineMs` or `flushDeadlineMaxMs` unset takes
-`SERVER_EXECUTION_FLUSH_DEADLINE_MS` and
-`SERVER_EXECUTION_FLUSH_DEADLINE_MAX_MS` when they are positive decimal
-integers, which is how a benchmark measures a cadence.
-
-The serving loop's work runs in the serving context, which the runner carries
-per async context and `inServingContext()` reports, so a test whose clients
-share the loop's realm can tell their output apart. The host enters it
-wherever the memory server or the test starts work on it: an admitted commit,
-a session opening, a lifecycle verb, and its close. The serving runtimes'
-sessions take each server frame in it, and an emulated client session takes
-each one outside it. The memory server's own work runs in the context of the
-session whose request it is handling, and a callback one side hands the other
-runs in the context of whichever side calls it.
-
-```ts
-// Shown at module scope.
-import { Identity } from "@commonfabric/identity";
-import { Runtime } from "@commonfabric/runner";
-import { startServingMemoryServer } from "@commonfabric/runner/executor/serving-memory-server.deno";
-import { EmulatedStorageManager } from "@commonfabric/runner/storage/cache.deno";
-
-const alice = await Identity.fromPassphrase("alice");
-await using serving = await startServingMemoryServer({
-  apiUrl: new URL(import.meta.url),
-});
-const storageManager = EmulatedStorageManager.connectTo(serving.server, {
-  as: alice,
-});
-const runtime = new Runtime({
-  apiUrl: new URL(import.meta.url),
-  storageManager,
-  experimental: { serverExecution: true },
-});
-```
-
-`serving.idle()` covers the memory server and not the loop: it says the server
-has applied what it received, while a served consequence may still be in a
-wave. Wait for the consequence itself, the way any other test waits for a
-value.
-
-A test that should follow whichever posture a run resolves, rather than fixing
-one, resolves it as a deployed entry point does — the explicit
-`EXPERIMENTAL_SERVER_EXECUTION`, else `SERVER_EXECUTION_DEFAULT_ENABLED` — and
-starts a serving server for ON and a plain one for OFF. The pattern
-`MultiRuntimeHarness` and `runtime/cli/test/agent-connections.serial.test.ts`
-do this, so each runs on whichever arm the CI role selects. A test over the
-harness whose expectations differ by arm asks `resolveServerExecution()`,
-beside the harness, which arm that is.
 
 ### Tests that start Deno
 
@@ -1013,8 +591,7 @@ A test, a test harness, or a runtime transport that starts a Deno web worker
 ends it that way. A termination needs the wait wherever it can be the last thing
 its process does, and under a shuffled order, or in a lane that runs one test
 from a file, any test's termination can be.
-`runtime/runtime-client/test/client/transport-web-worker-coverage.test.ts`
-fails when the runtime worker loses its profile. A Node `worker_threads` worker
+A Node `worker_threads` worker
 cannot be waited for this way, because Deno releases its locks when it is
 terminated.
 
@@ -1049,232 +626,14 @@ where a test file goes, what it is called, how class and function tests nest,
 which assertions to reach for, the matcher traps that produce a green test
 proving nothing, and what rewording a description costs in recorded history.
 
-**Integration test example:**
-
-Integration tests are executable scripts that connect to a real backend and test full workflows. They are located in `runtime/runner/integration/` and follow this pattern:
-
-```typescript
-// Shown for illustration only.
-#!/usr/bin/env -S deno run -A
-
-import { Runtime } from "@commonfabric/runner";
-import { Identity } from "@commonfabric/identity";
-import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
-import { env } from "@commonfabric/integration";
-const { API_URL } = env;
-
-console.log("=== TEST: My Integration Test ===");
-
-async function runScenario() {
-  const identity = await Identity.fromPassphrase("test operator");
-
-  const runtime = new Runtime({
-    apiUrl: new URL(API_URL),
-    storageManager: StorageManager.open({
-      as: identity,
-      address: new URL("/api/storage/memory", API_URL),
-    }),
-  });
-
-  // Test your workflow here
-  // ...
-
-  await runtime.dispose();
-
-  // Return results or throw on failure
-}
-
-await runScenario();
-console.log("Done");
-Deno.exit(0);
-```
-
-**Key characteristics of integration tests:**
-- Start with shebang: `#!/usr/bin/env -S deno run -A`
-- Connect to real API using `env.API_URL` from `@commonfabric/integration`
-- Test complete workflows (runtime, storage, pieces)
-- Use `console.log` for output and `Deno.exit(1)` for failures
-- Run as part of CI against deployed backend
-
-**Adding integration tests:**
-
-When adding runtime features, consider adding integration tests to `runtime/runner/integration/` that verify the feature works end-to-end. See existing tests like `basic-persistence.test.ts` or `array_push.test.ts` for examples.
-
-### Diagnostics a test must not fail on
-
-Some of the runtime's warnings report wall time rather than behavior: the
-slow-traversal report in `runtime/runner/src/traverse.ts`, above 100ms, and
-the slow-`Cell.get` report in `runtime/runner/src/cell.ts`, above 50ms. A busy
-machine crosses those thresholds and an idle one does not, so a test that
-counted such a warning would pass or fail on how loaded the machine was.
-
-`runtime/cli/lib/perf-diagnostic-logs.ts` holds the one list of them, by
-logger name and key prefix, and both places that hold a run's warnings to
-account read it: the pattern test runner, which fails a test on a logger
-warning the pattern did not allow, and the stderr budget the CLI tests assert
-in `runtime/cli/test/utils.ts`. A new timing-triggered warning belongs on that
-list. A warning about behavior does not, and must keep failing tests.
-
-The budget drops records rather than lines. A logger hands the console the
-values it is reporting, and a console inspects one too wide for a line across
-several, so a dropped warning whose line ends by opening a bracket takes the
-indented lines beneath it and the bracket closing them. One a console fitted on
-a single line takes nothing, and whatever follows it is held to the budget as
-usual.
-
-Writing such a diagnostic so that its own coverage does not move with the clock
-is a separate obligation, and
-[`COVERAGE.md`](COVERAGE.md#diagnostics-that-fire-on-wall-clock-time) carries
-it.
-
-### A test double over `editWithRetry` must not read as it observes
-
-`Runtime.editWithRetry` is the seam a test replaces when it wants to watch or
-delay one particular commit. It is also how much of what the runtime commits
-on a transaction of its own reaches storage: the compile cache's write-back,
-which the pattern manager keeps independent of whatever asked for the compile,
-and a `#now` wish's interval tick, among others. A double installed to watch
-one commit runs for those too.
-
-What that costs depends on what the double does. Reading a document inside a
-transaction joins that document's confidentiality label onto the transaction's
-flow join, and the join lands on every document that transaction writes. With
-`cfcFlowLabels: "persist"` the label is stamped on all of them durably, and
-section 8.12.2's ratchet does not take it back. Add
-`cfcEnforcementMode: "enforce-strict"` and the writer-fit check refuses the
-commit wherever the written document declares no ceiling covering the label,
-which the documents a compile-cache write-back writes do not. See
-[the enforcement matrix](../specs/cfc-enforcement-matrix.md) section 4 for the
-check.
-
-Forcing that row on refuses the write-back of the debug-view deployment's own
-compile. `PatternManager.#writeBackCompileCache` rethrows the refusal, so the deployment
-promise rejects. A case waiting for a commit further along the deployment then
-waits forever, and the reason string names documents the case never mentions.
-
-So a double observes the transaction rather than reading through it. To ask
-whether the wrapped action wrote a particular document, walk the transaction's
-own write set with `getWriteDetails`, which adds nothing to the read set.
-`debug-view-deployment-lifecycle.test.ts` asks that way.
-
-### Recording browser integration tests as video demos
-
-Selected `patterns` and `shell` browser integration tests can be recorded with
-the same local servers, browser identities, UI events, waits, assertions, and
-cleanup used by the normal integration suite:
-
-```bash
-deno task demo patterns cfc-render-policy-demo
-deno task demo patterns cfc-render-policy-demo lunch-poll-vote
-deno task demo patterns lunch-poll-vote --output=tmp/demos/lunch-poll.mp4
-```
-
-Each file filter must resolve to exactly one `*.test.ts` file. The command runs
-each complete file sequentially because its `it` blocks may share suite setup
-and browser state. Every invocation writes an `index.html` video gallery beside
-the test-named MP4s and versioned diagnostic manifests beneath `tmp/demos/`.
-The gallery uses relative links, so its complete directory can be copied or
-served as-is.
-
-With one filter, `--output=PATH` copies the final MP4 to a chosen file. With
-multiple filters, `--output=DIRECTORY` copies the named MP4s and a portable
-`index.html` gallery into that directory.
-
-FFmpeg must be installed and available as `ffmpeg`, or its path must be set in
-`FFMPEG`. Normal integration tests do not require FFmpeg. Useful options are
-`--keep-frames`, `--viewport=WIDTHxHEIGHT`, and `--port-offset=N`.
-
-Presentation mode modifies the existing browser interaction paths rather than
-using demo-only clicks or typing. `<input>` fields type with a readable
-character delay, clicks show an injected cursor, and labeled scenario steps
-appear as captions. All presentation behavior is disabled during
-`deno task integration`.
-
-A `<textarea>` is the exception: the typing path resolves an `HTMLInputElement`
-and declines anything else, so `fillCfTextarea` sets the field's value and a
-recording shows the text arriving rather than being typed. A demo whose
-composer is a `cf-textarea` reads that way on purpose, not by mistake.
-
-Tests with multiple `ShellIntegration` instances retain their independent
-browsers and identities. Each page is recorded against one shared timeline and
-the streams are composed afterward: two participants are side by side, while
-three or four use a 2-by-2 grid. Configure stable labels and colors through the
-shell's `presentation` metadata.
-
-If a test, browser capture, or FFmpeg encode fails, the command exits nonzero
-and retains its manifest and available intermediate streams under the printed
-run directory.
-
-## Patterns that read data files
-
-A pattern calling `dataFile()` reads a file attached to the program under test.
-The call names the file, and that is the declaration every test path reads:
-`resolveLocalProgram` attaches what the source asks for, so a pattern under
-test behaves the way it does deployed without the test restating anything. The
-path resolves against the module that reads it, so `./data/cities.json` is the
-file beside the pattern under whichever root the test's own runner assembles
-the program with — a test lane rooted at `patterns` and a gate rooted
-at the repository reach the same file. A file the source cannot name — one read
-by a computed path — is added where the test builds the program: `cf test`
-takes repeatable `--datafile` paths, a `generated-patterns` scenario names them
-in `dataFiles` grounded by `dataRoot`, and a browser integration test passes
-`dataFilePaths` to `resolveLocalProgram`.
-
-A browser integration test needs nothing further: the data travels to the
-browser inside the compiled pattern the space holds, so there is no file to
-serve and no browser-side plumbing to arrange.
-
-The attachment is easy to leave out and reports nothing when it is: the pattern
-compiles and type-checks without it, and fails only when it reads, with
-`No attached data file "<path>"` — naming the path the read resolved to, and
-what is attached instead. That is why
-`resolveLocalProgram` is the one operation for building a program from local
-files, and why `deno task check-local-program` refuses a
-`FileSystemProgramResolver` built anywhere else.
+For a browser test that installs a pattern and opens it as two users, see
+`runtime/integration/test/row-harness.test.ts`.
 
 ## Related documentation
 
-- [test-records.md](test-records.md) — the record of every test execution:
-  every suite here reports one record per test to a public store, and that
-  document covers what gets recorded, opting a workstation in, reading the
-  data, and the alias line that keeps a renamed test's history joined to its
-  new name.
-- [unit-test-coding-style.md](unit-test-coding-style.md) — how a unit test file
-  is shaped: where it lives and what it is called, the single top-level
-  `describe()` and the blocks nested under it, how an `it()` description is
-  worded, `expect()` over `assert*()`, and the matcher traps that yield a green
-  test which proves nothing. Read it before writing a new test file.
-- [waiting-in-tests.md](waiting-in-tests.md) — waiting in tests: prefer
-  primitives that resolve on a real event over polling with a timeout. Covers
-  the event-driven primitives, the `check-no-waitfor` CI guard that keeps new
-  polling `waitFor` out of the integration suites, and the deliberate exceptions
-  where a bounded poll is the honest observation — read it before adding a poll.
-- [waiting-in-tests-rationale.md](waiting-in-tests-rationale.md) — the analysis
-  and case studies behind that guidance: the full argument against bounded
-  timeouts, the sizing of the deno-web-test backstop, retired real-clock
-  exemptions, the FUSE exec suite's design, and the production waits that apply
-  the same principle. Not needed to write a test; read it before changing the
-  wait machinery itself.
-- [COVERAGE.md](COVERAGE.md) — how CI measures coverage. It explains the two
-  mechanisms (Deno's V8 coverage for runtime code, and transformer-based
-  coverage for authored patterns), how both feed the repository-wide trend, and
-  the measured-set gate that holds a pull request to its baseline.
-- [CI_PERFORMANCE.md](CI_PERFORMANCE.md) — the CI wall-time policy: the required
-  check, the dials that govern the lanes, and the step and job bounds.
-- [BENCHMARKS.md](BENCHMARKS.md) — how `*.bench.ts` files run in CI, how the
-  team ops dashboard charts their trends, and the naming and stdout
-  constraints a bench file must satisfy.
-- [llm-testing.md](../features/llm-testing.md) — testing patterns and server
-  routes that call the LLM, including the test-environment guard and
-  conversation fixtures.
-- [UI_TESTING.md](UI_TESTING.md) — testing shadow DOM components in browser
-  integration tests.
-- [../specs/pattern-update-testing.md](../specs/pattern-update-testing.md) —
-  the two CI gates standing between an incompatible pattern and every piece
-  running it: contract compatibility (`deno task pattern-compat`) and state
-  continuity (`deno task pattern-vintage`), what each proves, and what an
-  author does to add a pattern to the fixture set.
-- [../common/workflows/pattern-testing.md](../common/workflows/pattern-testing.md)
-  — writing and running pattern tests with `cf test`. The agent-oriented version
-  is [../common/ai/pattern-testing-guide.md](../common/ai/pattern-testing-guide.md),
-  and the design reference is [../specs/PATTERN_TESTING_SPEC.md](../specs/PATTERN_TESTING_SPEC.md).
+- [Test records](test-records.md) and [test selection](test-selection.md)
+  explain how lane runs are recorded and chosen.
+- [Waiting in tests](waiting-in-tests.md) covers observable completion.
+- [Coverage](COVERAGE.md) describes measured sets and their baselines.
+- [CI performance](CI_PERFORMANCE.md) and [benchmarks](BENCHMARKS.md)
+  cover measurement and timing.

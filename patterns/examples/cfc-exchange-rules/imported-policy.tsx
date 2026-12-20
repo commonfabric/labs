@@ -1,33 +1,27 @@
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
+
+/** Imported direct CFC policy. */
+
 import {
   type Confidential,
-  Default,
-  NAME,
+  type Default,
   pattern,
+  type PolicyOf,
   UI,
-  type VNode,
-} from "commonfabric";
-import type { PolicyOf } from "commonfabric/cfc";
+} from "@commonfabric/pattern-language";
+
 import { directReleaseRules } from "./direct-release.tsx";
 
-interface ImportedPolicyInput {
-  message?: Default<string, "Protected by the defining module's rules">;
-}
-
-export interface ImportedPolicyOutput {
-  [NAME]: string;
-  [UI]: VNode;
-  message: Confidential<
-    string,
-    readonly [PolicyOf<typeof directReleaseRules>]
-  >;
-}
-
-const ImportedPolicy = pattern<ImportedPolicyInput, ImportedPolicyOutput>(
-  ({ message }) => ({
-    [NAME]: "Imported direct CFC policy",
-    [UI]: <div id="imported-policy-message">{message}</div>,
-    message,
-  }),
-);
-
-export default ImportedPolicy;
+type State = {
+  message: Default<string, "Protected by the defining module's rules">;
+};
+type Output = {
+  name: string;
+  message: Confidential<string, readonly [PolicyOf<typeof directReleaseRules>]>;
+};
+export default pattern<State, Output>((s) => ({
+  name: "Imported direct CFC policy",
+  message: s.message,
+  [UI]: <div id="imported-policy-message">{s.message}</div>,
+}));

@@ -1,93 +1,94 @@
-/**
- * A one-question chat: ask a question in the message input and the
- * answer appears below, with a loader while the model is thinking. It
- * demonstrates the `generateText` built-in driven by a cell used as the
- * prompt, and its `pending` and `result` states.
- */
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
+
+/** A single submitted question drives the answer shared by the readers. */
+
 import {
-  BuiltInLLMContent,
-  Default,
+  type Default,
   generateText,
   handler,
-  NAME,
   pattern,
+  type PatternState,
+  type PerSession,
   UI,
-  Writable,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
-type LLMTestInput = {
-  title: string | Default<"LLM Test">;
+/** A draft stays local until its writer asks the question. */
+type Chat = {
+  /** Name and heading of the chat. */
+  title: Default<string, "LLM Test">;
+
+  /** Unsubmitted text in this tab. */
+  draft: PerSession<Default<string, "">>;
+
+  /** Last nonblank submission. */
+  question: Default<string, "">;
 };
 
-type LLMTestResult = {
-  question: string;
-  response?: BuiltInLLMContent;
-};
-
-const askQuestion = handler<
-  { detail: { message: string } },
-  { question: Writable<string> }
->((event, { question }) => {
-  const userQuestion = event.detail?.message?.trim();
-  if (userQuestion) {
-    question.set(userQuestion);
-  }
+const edit = handler<{ value: string }, Chat>((e, s) => {
+  s.draft = e.value;
 });
 
-export default pattern<LLMTestInput>(({ title }) => {
-  const question = new Writable("");
+const ask = handler<{ detail: { message: string } }, Chat>((e, s) => {
+  const question = e.detail.message.trim();
+  if (question !== "") s.question = question;
+  s.draft = "";
+});
 
-  const llmResponse = generateText({
-    system:
-      "You are a helpful assistant. Answer questions clearly and concisely.",
-    prompt: question,
+/** Shows only the answer belonging to the current question. */
+export default pattern((s: PatternState<Chat>) => {
+  const system =
+    "You are a helpful assistant. Answer questions clearly and concisely.";
+  const reply = generateText({
+    system,
+    prompt: s.question,
   });
-
+  const send = ask(s);
+  const answer = reply.result ?? "";
   return {
-    [NAME]: title,
+    ask: send,
+    name: s.title,
+    system,
+    question: s.question,
+    response: reply.result,
+    pending: reply.pending,
+    error: reply.error,
     [UI]: (
       <div>
-        <h2>{title}</h2>
-
-        <div>
-          <cf-message-input
-            name="Ask"
+        <h2 role="heading">{s.title}</h2>
+        <form
+          role="form"
+          aria-label="Ask"
+          onSubmit={() => send({ detail: { message: s.draft } })}
+        >
+          <input
+            aria-label="Question"
             placeholder="Ask the LLM a question..."
-            appearance="rounded"
-            oncf-send={askQuestion({ question })}
+            style="border-radius:1rem;padding:0.5rem 1rem"
+            value={s.draft}
+            onChange={edit(s)}
           />
-        </div>
-
-        {question.get()
+          <button type="submit">Ask</button>
+        </form>
+        {s.question !== "" && (
+          <div>
+            <h3 role="heading">Your Question:</h3>
+            <blockquote role="blockquote">{s.question}</blockquote>
+          </div>
+        )}
+        {reply.pending
           ? (
-            <div>
-              <h3>Your Question:</h3>
-              <blockquote>
-                {question.get()}
-              </blockquote>
+            <div role="status">
+              <progress /> Thinking...
             </div>
           )
-          : null}
-
-        {llmResponse.pending
-          ? (
+          : answer !== "" && (
             <div>
-              <cf-loader showElapsed /> Thinking...
+              <h3 role="heading">LLM Response:</h3>
+              <pre role="note">{answer}</pre>
             </div>
-          )
-          : llmResponse.result
-          ? (
-            <div>
-              <h3>LLM Response:</h3>
-              <pre>
-                {llmResponse.result}
-              </pre>
-            </div>
-          )
-          : null}
+          )}
       </div>
     ),
-    question,
-    response: llmResponse.result,
   };
 });

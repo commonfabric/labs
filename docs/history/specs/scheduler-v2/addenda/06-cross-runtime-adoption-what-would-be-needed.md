@@ -9,7 +9,7 @@ reason: "Scheduler-v2 investigation record: what cross-runtime derivation adopti
 
 > **Status**: Design proposal (not implemented)
 > **Context**: multi-user cfc-group-chat scheduler-v2 vs main slowness investigation (2026-06/07), informing PR #4288.
-> **Companion**: [scheduler-v2 README](../../../../specs/scheduler-v2/README.md); sibling addenda in this folder.
+> **Companion**: [scheduler-v2 README](../README.md); sibling addenda in this folder.
 
 ## Finding
 

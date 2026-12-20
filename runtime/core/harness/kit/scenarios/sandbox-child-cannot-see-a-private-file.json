@@ -1,0 +1,207 @@
+{
+  "title": "A child reading a file above its ceiling is shown no part of the file",
+  "tier": 2,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-39"
+    ],
+    "does": "Gives the child the parent's mounts."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-12a"
+    ],
+    "requirements": [
+      "AGENT-39",
+      "TOOL-23"
+    ],
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "delegate"
+      ],
+      "child_profiles": [
+        "helper"
+      ],
+      "mounts": [
+        {
+          "source": "kit:workspace/shared",
+          "target": "/workspace",
+          "writable": true
+        },
+        {
+          "source": "kit:workspace/only",
+          "target": "/parent",
+          "writable": true
+        },
+        {
+          "source": "kit:workspace/high",
+          "target": "/private-data",
+          "writable": false,
+          "label": {
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
+            "integrity": []
+          }
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "helper": {
+        "base": "child",
+        "merge": {
+          "working_directory": "/work/sub",
+          "mounts": [
+            {
+              "source": "kit:workspace/shared",
+              "target": "/work",
+              "writable": true
+            },
+            {
+              "source": "kit:workspace/high",
+              "target": "/private-data",
+              "writable": false,
+              "label": {
+                "confidentiality": [
+                  [
+                    {
+                      "user": "did:key:z6MkAda"
+                    }
+                  ]
+                ],
+                "integrity": []
+              }
+            }
+          ]
+        }
+      }
+    },
+    "sandbox": [
+      {
+        "path": "shared/sub/local",
+        "text": "local rye"
+      },
+      {
+        "path": "only/note",
+        "text": "parent rye"
+      },
+      {
+        "path": "high/note",
+        "text": "private rye"
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "profile": "helper",
+                  "goal": "Check the working directory and read the note."
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_file",
+                "input": {
+                  "path": "/private-data/note"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Run the sandbox checks.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 4
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "read_file",
+              "contains": [
+                "withheld"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "every_request": {
+        "lacks_text": [
+          "private rye",
+          "parent rye"
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "title": "A session whose configuration states the Codex Responses stream sends its requests in that format and reads the streamed response",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-21"
+    ],
+    "does": "Sends Codex requests to one fixed address with the owner's credentials, so they cannot be sent to a gateway a configuration names."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-21"
+    ],
+    "tests": [
+      "T-AGENT-3"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "codex-responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "no_such_tool"
+            }
+          },
+          {
+            "output": {
+              "tool": "no_such_tool"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Hello."
+        }
+      }
+    }
+  ]
+}

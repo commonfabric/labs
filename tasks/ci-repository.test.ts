@@ -176,11 +176,11 @@ describe("ci-repository", () => {
   });
 
   describe("laneRerun()", () => {
-    const members = new Map([["runner", "runtime/runner"]]);
+    const members = new Map([["client", "runtime/client"]]);
 
     it("gives a rerun command for each kind of test a developer can run", () => {
-      expect(laneRerun(record("unit", "runner", "a > b"), members))
-        .toBe("cd runtime/runner && deno task test --filter a");
+      expect(laneRerun(record("unit", "client", "a > b"), members))
+        .toBe("cd runtime/client && deno task test --filter a");
       expect(laneRerun(
         record(
           "integration",
@@ -203,7 +203,7 @@ describe("ci-repository", () => {
         .toBeUndefined();
       expect(laneRerun(record("gate", "repo", "fmt"), members))
         .toBeUndefined();
-      expect(laneRerun(record("integration", "cf-harness", "a"), members))
+      expect(laneRerun(record("integration", "nowhere", "a"), members))
         .toBeUndefined();
     });
   });
@@ -219,7 +219,7 @@ describe("ci-repository", () => {
         const rerun = LABS.rerunCommand(root);
         expect(await rerun(record("unit", "oven", "bakes > a loaf")))
           .toBe("cd runtime/oven && deno task test --filter bakes");
-        expect(await rerun(record("unit", "runner", "a"))).toBeUndefined();
+        expect(await rerun(record("unit", "client", "a"))).toBeUndefined();
       } finally {
         await Deno.remove(root, { recursive: true });
       }

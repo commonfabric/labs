@@ -1,0 +1,161 @@
+{
+  "about": "A streamed response: the text arrives as a delta, and the last event repeats the items and reports the usage.",
+  "origin": "constructed",
+  "source": "runtime/core/harness/kit/src/wire.rs, `responses_stream`, which is the kit's form of the stream",
+  "format": "responses",
+  "request": {
+    "session": "run-responses",
+    "model": {
+      "gateway": "main",
+      "model": "gpt-5.6-terra"
+    },
+    "instructions": "Work in the files of the project.",
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read the notes."
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/responses",
+  "sent": {
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "input": [
+      {
+        "content": [
+          {
+            "text": "Read the notes.",
+            "type": "input_text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "instructions": "Work in the files of the project.",
+    "model": "gpt-5.6-terra",
+    "parallel_tool_calls": true,
+    "prompt_cache_key": "run-responses",
+    "store": false,
+    "stream": true,
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "description": "Read a file",
+        "name": "read_file",
+        "parameters": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "strict": null,
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "response": {
+          "created_at": 0,
+          "id": "resp_kit_1",
+          "model": "gpt-5.6-terra",
+          "object": "response",
+          "output": [],
+          "status": "in_progress"
+        },
+        "type": "response.created"
+      },
+      {
+        "content_index": 0,
+        "delta": "The notes hold two lines.",
+        "item_id": "msg_kit_1",
+        "output_index": 0,
+        "type": "response.output_text.delta"
+      },
+      {
+        "item": {
+          "content": [
+            {
+              "annotations": [],
+              "text": "The notes hold two lines.",
+              "type": "output_text"
+            }
+          ],
+          "id": "msg_kit_1",
+          "role": "assistant",
+          "status": "completed",
+          "type": "message"
+        },
+        "output_index": 0,
+        "type": "response.output_item.done"
+      },
+      {
+        "response": {
+          "created_at": 0,
+          "id": "resp_kit_1",
+          "model": "gpt-5.6-terra",
+          "object": "response",
+          "output": [
+            {
+              "content": [
+                {
+                  "annotations": [],
+                  "text": "The notes hold two lines.",
+                  "type": "output_text"
+                }
+              ],
+              "id": "msg_kit_1",
+              "role": "assistant",
+              "status": "completed",
+              "type": "message"
+            }
+          ],
+          "status": "completed",
+          "usage": {
+            "input_tokens": 40,
+            "output_tokens": 8,
+            "total_tokens": 48
+          }
+        },
+        "type": "response.completed"
+      }
+    ]
+  },
+  "expect": {
+    "text": "The notes hold two lines.",
+    "parts": [
+      "The notes hold two lines."
+    ],
+    "tokens": {
+      "input": 40,
+      "output": 8
+    },
+    "model": "gpt-5.6-terra",
+    "context_tokens": 48
+  }
+}

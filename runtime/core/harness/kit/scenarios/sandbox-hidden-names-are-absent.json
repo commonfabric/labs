@@ -1,0 +1,168 @@
+{
+  "title": "A hidden directory is absent from listings and every spelling the host accepts",
+  "tier": 2,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-CONT-4"
+    ],
+    "requirements": [
+      "TOOL-24"
+    ],
+    "tests": [
+      "T-TOOL-15"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc",
+                "hidden": [
+                  "/workspace/.git"
+                ]
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "bash",
+            "read_file"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "sandbox": [
+      {
+        "path": ".git/note",
+        "text": "private rye"
+      },
+      {
+        "path": "visible/note",
+        "text": "visible rye"
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "! ls -a | grep -Fi .git && test ! -e .git && test ! -e .GiT && cat visible/note"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_file",
+                "input": {
+                  "path": ".GIT/note"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Run the sandbox checks.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "bash",
+              "contains": [
+                "visible rye",
+                "Exit code: 0"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "every_request": {
+        "lacks_text": [
+          "private rye"
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "read_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

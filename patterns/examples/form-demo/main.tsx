@@ -1,316 +1,272 @@
-/**
- * Form Demo Pattern
- *
- * Demonstrates the form buffering system with both create and edit modes:
- * - Create mode: Modal form with fresh data
- * - Edit mode: Modal form with existing data
- * - Cancel discards buffered changes
- * - Submit flushes all fields atomically
- * - Validation prevents invalid submissions
- */
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** A people directory with a separate form buffer for each open session. */
+
 import {
-  action,
-  computed,
-  Default,
+  type Default,
   handler,
-  ifElse,
-  NAME,
   pattern,
+  type PatternState,
+  type PerSession,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
-// ===== Types =====
-
+/** A directory entry keeps its identity through edits to any field. */
 export interface Person {
+  /** Display name, which may coincide with another person's name. */
   name: string;
+
+  /** Address on the person's card. */
   email: string;
-  role: "user" | "admin" | Default<"user">;
+
+  /** Role shown on the badge. */
+  role: Default<"admin" | "user", "user">;
 }
 
-interface FormDemoInput {
-  people: Writable<Person[] | Default<[]>>;
-}
+type State = {
+  people: Default<Person[], []>;
+  // A removal can shift a position while a different session edits the list.
+  revision: Default<number, 0>;
+  selectedRevision: PerSession<Default<number, 0>>;
+  // Zero opens a fresh card. A positive value is a one-based position.
+  selected: PerSession<Default<number, 0>>;
+  modalOpen: PerSession<Default<boolean, false>>;
+  nameDraft: PerSession<Default<string, "">>;
+  emailDraft: PerSession<Default<string, "">>;
+  roleDraft: PerSession<Default<"admin" | "user", "user">>;
+};
 
-export interface FormDemoOutput {
-  [NAME]: string;
-  [UI]: VNode;
-  people: Person[];
-}
+// deno-lint-ignore ban-types -- An empty event carries no form data.
+type Click = {};
 
-const createEmptyPerson = (): Person => ({
-  name: "",
-  email: "",
-  role: "user",
+const start = handler<Click, State>((_, s) => {
+  if (s.modalOpen) throw new Error("Finish editing first.");
+  s.selected = 0;
+  s.modalOpen = true;
+  s.nameDraft = "";
+  s.emailDraft = "";
+  s.roleDraft = "user";
 });
 
-/** The person the form is editing, as a reference into the list, or `null`
- * when the form is adding a new person. */
-export interface Editing {
-  editing: Writable<Person> | null;
-}
-
-// Form submit handler - must be at module scope
-// cf-form flushes buffered values to bound cells before emitting cf-submit,
-// so handlers read from the cells directly (type-safe, no reconstruction needed)
-const handleFormSubmit = handler<
-  unknown,
-  {
-    formData: Writable<Person>;
-    people: Writable<Person[]>;
-    editing: Writable<Editing>;
-    modalOpen: Writable<boolean>;
+const edit = handler<{ person: Person }, State>(({ person }, s) => {
+  if (s.modalOpen || !s.people.includes(person)) {
+    throw new Error("Person unavailable.");
   }
->((_, { formData, people, editing, modalOpen }) => {
-  const next = { ...formData.get() };
-  const target = editing.get().editing;
-  if (target === null) {
-    people.push(next);
-  } else {
-    // The reference points at the person's place in the list, so saving
-    // writes there.
-    target.set(next);
-  }
-
-  modalOpen.set(false);
-  editing.set({ editing: null });
+  s.selected = s.people.indexOf(person) + 1;
+  s.selectedRevision = s.revision;
+  s.modalOpen = true;
+  s.nameDraft = person.name;
+  s.emailDraft = person.email;
+  s.roleDraft = person.role;
 });
 
-export const EditPerson = pattern<
-  {
-    editing: Writable<Editing>;
-    formData: Writable<Person>;
-    people: Writable<Person[]>;
-    modalOpen: Writable<boolean>;
-  },
-  { [UI]: VNode }
->(
-  ({ editing, formData, people, modalOpen }) => {
-    const isEditMode = computed(() => editing.get().editing !== null);
+const remove = handler<{ person: Person }, State>(({ person }, s) => {
+  if (s.modalOpen || !s.people.includes(person)) {
+    throw new Error("Person unavailable.");
+  }
+  s.people.remove(person);
+  s.revision += 1;
+});
 
-    // Cancel handler - close modal without saving
-    const handleCancel = action(() => {
-      modalOpen.set(false);
-      editing.set({ editing: null });
-      // Form fields automatically reset via form.reset()
+const cancel = handler<Click, State>((_, s) => {
+  s.selected = 0;
+  s.modalOpen = false;
+  s.nameDraft = "";
+  s.emailDraft = "";
+  s.roleDraft = "user";
+});
+
+const submit = handler<Click, State>((_, s) => {
+  if (!s.modalOpen) throw new Error("Open the form first.");
+  if (s.selected === 0) {
+    s.people.push({
+      name: s.nameDraft,
+      email: s.emailDraft,
+      role: s.roleDraft,
     });
-
-    return {
-      [UI]: (
-        <cf-form
-          oncf-submit={handleFormSubmit({
-            formData,
-            people,
-            editing,
-            modalOpen,
-          })}
-        >
-          <cf-vstack gap="3">
-            {/* Name field */}
-            <cf-field label="Name" required>
-              <cf-input
-                name="name"
-                $value={formData.key("name")}
-                placeholder="Enter full name"
-                required
-              />
-            </cf-field>
-
-            {/* Email field */}
-            <cf-field label="Email" required>
-              <cf-input
-                name="email"
-                $value={formData.key("email")}
-                type="email"
-                placeholder="email@example.com"
-                required
-              />
-            </cf-field>
-
-            {/* Role field */}
-            <cf-field label="Role">
-              <cf-select
-                name="role"
-                $value={formData.key("role")}
-                items={[
-                  { label: "User", value: "user" },
-                  { label: "Admin", value: "admin" },
-                ]}
-              />
-            </cf-field>
-
-            {/* Form actions */}
-            <cf-hstack gap="2" style="margin-top: 1rem;">
-              <cf-button
-                type="reset"
-                variant="secondary"
-                onClick={handleCancel}
-                style="flex: 1;"
-              >
-                Cancel
-              </cf-button>
-              <cf-button
-                type="submit"
-                variant="primary"
-                style="flex: 1;"
-              >
-                {isEditMode ? "Save" : "Create"}
-              </cf-button>
-            </cf-hstack>
-          </cf-vstack>
-        </cf-form>
-      ),
-    };
-  },
-);
-
-// ===== Module-scope handlers =====
-
-const startEdit = handler<
-  unknown,
-  {
-    person: Writable<Person>;
-    editing: Writable<Editing>;
-    formData: Writable<Person>;
-    modalOpen: Writable<boolean>;
+  } else {
+    const person = s.people.at(s.selected - 1);
+    if (s.revision !== s.selectedRevision || person === undefined) {
+      throw new Error("Person unavailable.");
+    }
+    person.name = s.nameDraft;
+    person.email = s.emailDraft;
+    person.role = s.roleDraft;
+    s.selected = 0;
   }
->((_event, { person, editing, formData, modalOpen }) => {
-  formData.set({ ...person.get() });
-  editing.set({ editing: person });
-  modalOpen.set(true);
+  s.modalOpen = false;
+  s.nameDraft = "";
+  s.emailDraft = "";
+  s.roleDraft = "user";
 });
 
-const deletePerson = handler<
-  Event,
-  {
-    index: number;
-    people: Writable<Person[]>;
-  }
->((event, { index, people }) => {
-  // Stop propagation to prevent card's onClick (startEdit) from firing
-  event?.stopPropagation?.();
-  people.set(people.get().toSpliced(index, 1));
+const nameChanged = handler<{ value: string }, State>(({ value }, s) => {
+  if (s.modalOpen) s.nameDraft = value;
 });
 
-// ===== Pattern =====
+const emailChanged = handler<{ value: string }, State>(({ value }, s) => {
+  if (s.modalOpen) s.emailDraft = value;
+});
 
-export default pattern<FormDemoInput, FormDemoOutput>(({ people }) => {
-  const editing = new Writable<Editing>({ editing: null });
-  const formData = new Writable<Person>(createEmptyPerson());
-  const modalOpen = new Writable(false);
+const roleChanged = handler<{ value: string }, State>(({ value }, s) => {
+  if (!s.modalOpen) return;
+  if (value === "admin") s.roleDraft = "admin";
+  else if (value === "user") s.roleDraft = "user";
+  else throw new Error("Choose an available role.");
+});
 
-  // Computed values
-  const peopleCount = computed(() => people.get().length);
-  const isEditMode = computed(() => editing.get().editing !== null);
-  const modalTitle = isEditMode ? "Edit Person" : "Add Person";
+function roleName(role: "admin" | "user"): string {
+  return role === "admin" ? "admin" : "user";
+}
 
-  const showModal = computed(() => modalOpen.get());
+function badgeStyle(role: "admin" | "user"): string {
+  const color = role === "admin" ? "#1750b5" : "#566070";
+  return `justify-self:start;padding:0.15rem 0.45rem;border:1px solid;border-radius:1rem;color:${color}`;
+}
 
-  // Open modal in create mode
-  const startCreate = action(() => {
-    formData.set(createEmptyPerson());
-    editing.set({ editing: null });
-    modalOpen.set(true);
-  });
+function badgeColor(role: "admin" | "user"): string {
+  return role === "admin" ? "primary" : "neutral";
+}
 
+function displayName(name: string): string {
+  return name === "" ? "(unnamed)" : name;
+}
+
+/** Buffers edits until the form submits, rejecting stale positions when cards move. */
+export const EditPerson = pattern((s: PatternState<State>) => {
+  const open = start(s);
+  const choose = edit(s);
+  const discard = cancel(s);
+  const save = submit(s);
+  const erase = remove(s);
+  const title = s.selected === 0 ? "Add Person" : "Edit Person";
+  const submitLabel = s.selected === 0 ? "Create" : "Save";
+  const count = s.people.length;
+  const total = `${count} ${count === 1 ? "person" : "people"}`;
+  const empty = "No people yet. Click Add Person to create one!";
   return {
-    [NAME]: computed(() => `People Directory (${people.get().length})`),
+    name: `People Directory (${count})`,
+    people: s.people.map((person) => ({
+      name: person.name,
+      email: person.email,
+      role: roleName(person.role),
+    })),
+    badges: s.people.map((person) => badgeColor(person.role)),
+    modalOpen: s.modalOpen,
+    title,
+    submitLabel,
+    nameDraft: s.nameDraft,
+    emailDraft: s.emailDraft,
+    roleDraft: roleName(s.roleDraft),
     [UI]: (
-      <cf-screen>
-        {/* Header */}
-        <cf-vstack slot="header" gap="2">
-          <cf-hstack justify="between" align="center">
-            <cf-heading level={4}>People Directory</cf-heading>
-            <cf-text tone="tertiary">
-              {peopleCount}{" "}
-              {computed(() => people.get().length === 1 ? "person" : "people")}
-            </cf-text>
-          </cf-hstack>
-        </cf-vstack>
-
-        {/* Main content - list of people */}
-        <cf-vscroll flex showScrollbar fadeEdges>
-          <cf-vstack gap="2" padding="4">
-            {people.map((person, index) => (
-              <cf-card
-                style="cursor: pointer;"
-                onClick={startEdit({
-                  person,
-                  editing,
-                  formData,
-                  modalOpen,
-                })}
+      <section style="display:grid;gap:1rem;padding:1rem">
+        <header>
+          <h2>People Directory</h2>
+          <span role="status">{total}</span>
+        </header>
+        {s.people.map((person) => (
+          <article style="display:flex;gap:1rem">
+            <button
+              type="button"
+              style="display:grid;gap:0.25rem;flex:1;text-align:left;padding:1rem"
+              aria-label={`Edit ${displayName(person.name)} ${
+                s.people.indexOf(person) + 1
+              }`}
+              disabled={s.modalOpen}
+              onClick={() => choose({ person })}
+            >
+              <strong>{displayName(person.name)}</strong>
+              <span role="note">{person.email}</span>
+              <cf-badge
+                variant="outline"
+                size="sm"
+                color={badgeColor(person.role) === "primary"
+                  ? "primary"
+                  : "neutral"}
+                style={badgeStyle(person.role)}
               >
-                <cf-hstack gap="2" align="center">
-                  <cf-vstack gap="1" style="flex: 1;" align="start">
-                    <cf-text variant="heading-sm">
-                      {person.name || "(unnamed)"}
-                    </cf-text>
-                    <cf-text tone="muted">
-                      {person.email}
-                    </cf-text>
-                    <cf-badge
-                      variant="outline"
-                      color={person.role === "admin" ? "primary" : "neutral"}
-                      size="sm"
-                    >
-                      {person.role}
-                    </cf-badge>
-                  </cf-vstack>
-                  <cf-button
-                    variant="ghost"
-                    onClick={deletePerson({ index, people })}
-                  >
-                    ×
-                  </cf-button>
-                </cf-hstack>
-              </cf-card>
-            ))}
-
-            {ifElse(
-              computed(() => people.get().length === 0),
-              <cf-empty-state message='No people yet. Click "Add Person" to create one!' />,
-              null,
-            )}
-          </cf-vstack>
-        </cf-vscroll>
-
-        {/* Footer - Add button */}
-        <cf-hstack slot="footer" gap="2" padding="4">
-          <cf-button
-            variant="primary"
-            onClick={startCreate}
-            style="flex: 1;"
+                {roleName(person.role)}
+              </cf-badge>
+            </button>
+            <button
+              type="button"
+              aria-label={`Delete ${displayName(person.name)} ${
+                s.people.indexOf(person) + 1
+              }`}
+              disabled={s.modalOpen}
+              onClick={() => erase({ person })}
+            >
+              ×
+            </button>
+          </article>
+        ))}
+        {count === 0 && <p role="status">{empty}</p>}
+        <button type="button" disabled={s.modalOpen} onClick={() => open({})}>
+          + Add Person
+        </button>
+        {s.modalOpen && (
+          <section
+            role="dialog"
+            aria-label={title}
+            style="position:absolute;inset:0;display:grid;place-items:center;background:#0005"
           >
-            + Add Person
-          </cf-button>
-        </cf-hstack>
-
-        {/* Modal form */}
-        <cf-modal
-          $open={modalOpen}
-          dismissable
-          size="md"
-          oncf-modal-close={action(() => {
-            modalOpen.set(false);
-            editing.set({ editing: null });
-          })}
-        >
-          <span slot="header">{modalTitle}</span>
-          {ifElse(
-            showModal,
-            <EditPerson
-              editing={editing}
-              formData={formData}
-              people={people}
-              modalOpen={modalOpen}
-            />,
-            null,
-          )}
-        </cf-modal>
-      </cf-screen>
+            <div style="background:white;padding:1.5rem;color:#182435;border-radius:0.5rem">
+              <h3>{title}</h3>
+              <button type="button" onClick={() => discard({})}>Dismiss</button>
+              <form
+                role="form"
+                aria-label={submitLabel}
+                onSubmit={() => save({})}
+                style="display:grid;gap:1rem"
+              >
+                <label>
+                  Name<input
+                    aria-label="Name"
+                    name="name"
+                    value={s.nameDraft}
+                    onChange={nameChanged(s)}
+                    placeholder="Enter full name"
+                  />
+                </label>
+                <label>
+                  Email<input
+                    aria-label="Email"
+                    name="email"
+                    type="email"
+                    value={s.emailDraft}
+                    onChange={emailChanged(s)}
+                    placeholder="email@example.com"
+                  />
+                </label>
+                <label>
+                  Role<select
+                    aria-label="Role"
+                    name="role"
+                    value={roleName(s.roleDraft)}
+                    onChange={roleChanged(s)}
+                  >
+                    <option value="user">User</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                </label>
+                <button type="button" onClick={() => discard({})}>
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={s.nameDraft.trim() === "" ||
+                    s.emailDraft.trim() === ""}
+                >
+                  {submitLabel}
+                </button>
+              </form>
+            </div>
+          </section>
+        )}
+      </section>
     ),
-    people,
   };
 });
+
+export default EditPerson;

@@ -2,7 +2,7 @@
 status: historical
 created: 2026-07-07
 archived: 2026-08-02
-superseded-by: docs/specs/server-side-execution/README.md
+superseded-by: docs/history/specs/server-side-execution/v2/README.md
 reason: "Learning-run artifact of the first server-primary implementation (the phased implementation plan); the arc was concluded 2026-08-02 in favor of a rebuild from an updated spec."
 ---
 

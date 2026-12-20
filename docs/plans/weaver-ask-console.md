@@ -75,7 +75,7 @@ Checkpoint 4 is multi-day as written.
 
 ## Code organization
 
-Paths below are relative to `runtime/cf-harness/src/`, unless qualified.
+Treat TypeScript module names below as proposed host components.
 Proposed extraction names are implementation choices; their responsibilities and
 single ownership are the constraints.
 
@@ -199,8 +199,8 @@ query or mutations. `loom.set-style` is the only mutation currently admitted
 automatically and runs as `agent:cf-harness`; other mutations run as `user`
 after approval.
 
-**Contract.** `runtime/cf-harness/src/contracts/client-command.ts` and
-`shared/WeaverClientCommand.swift` define the invocation, catalog, settlement
+**Contract.** `shared/WeaverClientCommand.swift` defines the invocation,
+catalog, settlement
 (`executed`, `declined`, `failed_to_deliver` with `landed: no | unknown`,
 `interrupted` as `canceled`, `timeout`, `restart`, or `delivery_failed` for a
 delivered request whose batch failed after it, its effect unknown), the outcome (executor, transport status, Loom's summary fields,
@@ -212,9 +212,8 @@ take `protocol: {protocolVersion, requires}` and refuse a mismatch with
 the field, so a Weaver that requires a feature beyond `client_actions` reads the
 console's `protocol` from `GET /api/status` before its first task there, and
 treats a console that publishes none, or an accepted task that echoes none, as
-one that cannot serve it. The JSON files under
-`runtime/cf-harness/test/fixtures/client-command-wire/` pin the wire for both
-languages; the Weaver holds a byte-identical copy.
+one that cannot serve it. Use the Weaver's client command fixtures to
+check both ends of the wire.
 
 **Gate:** a deterministic Swift-to-console fixture executes a Loom query and
 verifies the full JSON referent and command outcome. Extend
@@ -436,13 +435,9 @@ integration.
 **Question resolved:** can improvements be measured against the complete product
 flow without changing its communication architecture each time?
 
-`runtime/cf-harness/scripts/run-measurement-batch.ts` is a single-turn HTTP
-client that starts a fresh session per task and has no host seam. The host seams
-are the browser-host channel and the client-action callbacks this plan builds
-on. Extend it and its existing cell-spec/preflight machinery with multi-turn
-scenarios, driven by a scripted host stub on the browser-host channel first and
-the real Weaver adapter after. Reuse SSE parsing, run artifacts, policy/model
-snapshots, and `measure-runs.ts` cost/latency reporting. Add fixture-state and
+Use the [harness kit](../../runtime/core/harness/kit/README.md) for multi-turn
+scenarios with a scripted host, then run against the real Weaver adapter.
+Record policy, model, cost and latency with each run. Add fixture-state and
 visible-outcome assertions; tool success and a final paragraph do not prove the
 requested change happened. Keep deterministic protocol faults separate from
 model task scores.

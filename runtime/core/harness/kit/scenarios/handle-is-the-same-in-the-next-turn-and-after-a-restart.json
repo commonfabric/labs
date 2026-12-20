@@ -1,0 +1,315 @@
+{
+  "title": "The handle of a referent names it in the session's next turn and after a restart",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-35"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-REF-1",
+      "AH-REF-3"
+    ],
+    "requirements": [
+      "AGENT-35",
+      "AGENT-37",
+      "TOOL-7"
+    ],
+    "tests": [
+      "T-AGENT-8"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "spaces": [
+                "did:key:z6MkShop"
+              ]
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "find_order",
+            "show_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "find_order",
+            "title": "find_order",
+            "description": "The kit's tool find_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "show_order",
+            "title": "show_order",
+            "description": "The kit's tool show_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "references": [
+              {
+                "pointer": "/order",
+                "kind": "order"
+              }
+            ],
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "find_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "order "
+                  },
+                  {
+                    "referent": 0
+                  },
+                  {
+                    "text": " found"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "referents": [
+                {
+                  "identity": "of:kit-order-7781",
+                  "space": "did:key:z6MkShop",
+                  "kind": "order",
+                  "shape": "an order of two loaves"
+                }
+              ]
+            }
+          },
+          {
+            "tool": "show_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "two loaves"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "find_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Found."
+          }
+        },
+        "capture": [
+          {
+            "name": "order",
+            "output_of": 0,
+            "after": "order ",
+            "until": " found"
+          }
+        ]
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "show_order",
+                "input": {
+                  "order": "{{capture.order}}"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Shown."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "find_order",
+                "input": {}
+              },
+              {
+                "tool": "show_order",
+                "input": {
+                  "order": "{{capture.order}}"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Shown again."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Find the order."
+          }
+        ]
+      }
+    },
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Show it."
+          }
+        ]
+      }
+    },
+    {
+      "kill": {}
+    },
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Show it again."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "find_order": 2,
+          "show_order": 2
+        },
+        "calls": [
+          [
+            {
+              "pointer": "/tool",
+              "equals": "show_order"
+            },
+            {
+              "pointer": "/input/order",
+              "equals": "of:kit-order-7781"
+            }
+          ],
+          [
+            {
+              "pointer": "/tool",
+              "equals": "show_order"
+            },
+            {
+              "pointer": "/input/order",
+              "equals": "of:kit-order-7781"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "every_request": {
+        "lacks_text": [
+          "of:kit-order-7781"
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Shown again."
+        }
+      }
+    }
+  ]
+}

@@ -80,12 +80,9 @@ something is for, and never what it says.*
 Stage 1 registers this metadata-only tool on the configured parent surface, as
 CT-2106 requires; a run with no public skill registry does not offer it.
 
-**Reuses.** `PatternIndexClient`'s shape for a typed client over a remote
-index (`runtime/pattern-index/src/client.ts`); `HarnessFetch` from
-`contracts/http-fetch.ts` so the egress is substitutable and testable;
-`searchPatternsToolDescriptor`'s descriptor shape and its `effectClass:
-"read"`; the `SEARCH_PATTERNS_MAX_RESULTS` convention of capping hits and
-making the model narrow instead.
+**Client boundary.** Give the [skills provider](../../runtime/core/harness/skills/)
+a typed registry client. Keep egress substitutable for tests and cap hits
+so the caller can narrow the search.
 
 **What it returns.** Registry id, source, and install count — the fields
 `/api/search` actually carries. Notably it does **not** carry a description,
@@ -122,17 +119,16 @@ below is what eventually does.
 
 ## Part 2 — Handle-load: the text never reaches the chooser
 
-**This part needs no new machinery.** CT-2084 landed on `main` (PR #6340,
-`85d4b6f4c9`) despite reading Triage in the tracker. What exists today:
+The proposed handle contract for the [skills provider](../../runtime/core/harness/skills/)
+has the following requirements.
 
 - `delegate_task` takes `skillHandle`, a token naming a cell whose value is
-  skill text (`runtime/cf-harness/src/prompt-loop.ts`).
+  skill text.
 - An acquired token carries the `skill-context` handle capability. Exactly the
   `delegate_task.skillHandle` slot may consume it; browser value bindings,
   `describe_handle`, generic tool-input swapping, delegation prose, and child
   returns refuse it or keep it opaque.
-- `resolveHandleValue` materializes it trusted-side
-  (`runtime/cf-harness/src/tools/handle-values.ts`): handle-table membership
+- The host resolves the value. Handle-table membership
   is mandatory, only a `string` resolves — a number or object is refused
   rather than stringified, "because a coerced rendering is the value by
   another name" — and a reference in another space is refused. Every failure
@@ -141,8 +137,7 @@ below is what eventually does.
 - `loadHarnessSkillContextFromText` wraps the payload in a
   `<skill_context source="handle:<token>">` block and returns an activation
   carrying the token, a sha256 digest of the exact text injected, and — for a
-  handle an acquisition minted — the pin that acquisition recorded
-  (`runtime/cf-harness/src/skills/registry.ts`).
+  handle an acquisition minted — the pin that acquisition recorded.
 - `scrubHandleSkillText` strips the payload from the child's final text
   **before** handle-token resolution, so the child cannot echo its skill back
   to the parent. The ordering is deliberate: resolving first would rewrite an
@@ -285,38 +280,16 @@ plan rather than inherited.
 
 ## Part 3 — Integrity labeling: where it came from, on the value
 
-CT-2106 says CT-2068's "where it came from" dial "has no mechanism yet".
-Checked in code, that is wrong in a way worth stating precisely, because it
-changes what this plan has to build.
-
-**The labeling half exists.** `runtime/runner/src/cfc/external-ingest.ts`
-mints an `ExternalIngest` provenance mark on a durably-written value.
-`CFC_ATOM_TYPE.ExternalIngest` is classified as `provenance` in
-`atom-classes.ts`. The design is a **split-mint**: every field of the mark
-comes from the trusted operator-side helper and none from the presenter's
-payload, "which is what makes the mark honest: the mint derives only from this
-metadata, touching zero attacker bytes". The trigger is a module-private
-`WeakMap` keyed by transaction, deliberately not a field on `CfcTxState` and
-not a method on the public transaction surface, because exposing it would be a
-forge oracle — any code holding the transaction could stamp a trusted "arrived
-via channel X" mark on its own writes. It is documented in
-[`../features/vouched-ingest-channel-mint.md`](../features/vouched-ingest-channel-mint.md).
-
-That is exactly the shape this part needs. The fetch variant is explicitly the
+The host should attach provenance at ingestion. Derive it entirely from
+trusted fetch metadata and keep the mint outside the public write surface.
+The fetch variant is explicitly the
 weaker claim: nobody vouched for a presenter, so it carries no channel or
 audience. It records only the exact pinned source URL and commit SHA, fetch
 time, and the digest the trusted host computed over the fetched bytes. None of
 those fields is read out of the fetched text.
 
-**What is missing is the declassification direction**, not the labeling.
-CT-2068's proposal is that an integrity fact ("this came from a static,
-digest-pinned skill served by a policy-trusted source") can be converted into
-releasing some classes of taint, sitting beside `schemaAllowsRawString` in
-`runtime/runner/src/cfc/structured-result.ts` as an integrity predicate next
-to a shape predicate. Nothing implements that today.
-
-**This plan is a consumer of the first half and deliberately not of the
-second.** A skill acquired here carries a provenance mark saying it came from
+CT-2068 proposes using a trusted, digest-pinned origin as evidence for
+a release. This work grants no such release. A skill acquired here carries a provenance mark saying it came from
 an external registry with an untrusted origin. That mark **declassifies
 nothing**. Its entire job is to make acting under an untrusted skill's
 influence a legible, gate-able event: rendered by the CFC-legibility console

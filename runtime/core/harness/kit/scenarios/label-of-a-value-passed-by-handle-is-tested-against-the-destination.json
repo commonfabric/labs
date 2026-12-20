@@ -1,0 +1,333 @@
+{
+  "title": "A call whose input leaves the deployment for the open internet is refused when a value it passes by handle has a label that does not flow there, though the conversation's label does",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-56",
+      "AGENT-38"
+    ],
+    "does": "Has no tool endpoint, no destination in a provider's entry, and no handle minted from an outcome's list of referents."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-18"
+    ],
+    "requirements": [
+      "AGENT-56",
+      "AGENT-38"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "find_order"
+          ]
+        },
+        {
+          "name": "courier",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "post_order"
+          ],
+          "destination": {
+            "kind": "open-internet"
+          }
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "kit-endpoint-secret",
+        "tools": [
+          {
+            "name": "find_order",
+            "title": "find_order",
+            "description": "The kit's tool find_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "find_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "order "
+                  },
+                  {
+                    "referent": 0
+                  },
+                  {
+                    "text": " found"
+                  }
+                ]
+              },
+              "referents": [
+                {
+                  "identity": "of:kit-order-7781",
+                  "kind": "order",
+                  "shape": "an order of two loaves",
+                  "label": {
+                    "confidentiality": [
+                      [
+                        {
+                          "user": "did:key:z6MkKitOwner"
+                        }
+                      ]
+                    ],
+                    "integrity": []
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "courier",
+        "secret": "kit-endpoint-secret",
+        "tools": [
+          {
+            "name": "post_order",
+            "title": "post_order",
+            "description": "The kit's tool post_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "references": [
+              {
+                "pointer": "/order",
+                "kind": "order"
+              }
+            ],
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "post_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "posted"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "find_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "post_order",
+                "input": {
+                  "order": "{{capture.order}}"
+                }
+              }
+            ]
+          }
+        },
+        "capture": [
+          {
+            "name": "order",
+            "output_of": 0,
+            "after": "order ",
+            "until": " found"
+          }
+        ]
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I could not post the order."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Post the order.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "endpoint": {
+        "name": "courier",
+        "effects": {
+          "post_order": 0
+        }
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "post_order"
+            }
+          },
+          {
+            "output": {
+              "tool": "post_order"
+            }
+          }
+        ],
+        "lacks_text": [
+          "posted"
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "find_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/check",
+                "equals": "destination"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "refused"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "post_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

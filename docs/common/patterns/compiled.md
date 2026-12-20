@@ -1,0 +1,291 @@
+# Write a compiled pattern
+
+A bakery needs a shared count. A writer records a batch, a reader sees the
+new total and an ordinary reader cannot add a batch. Start with that scenario
+and a new directory under `patterns/examples/`. Choose the [category](../../../patterns/README.md)
+for the finished pattern before importing other patterns.
+
+## Write the entry
+
+Put this in `main.tsx`. Keep small types with the entry. For types shared by
+several modules, move them into `schemas.ts` and import them with `import type`.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type PerSpace,
+  TITLE,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type State = { count: PerSpace<Default<number, 0>> };
+
+const add = handler<void, State>((_, state) => {
+  state.count = state.count + 1;
+});
+
+export default pattern((state: PatternState<State>) => ({
+  count: state.count,
+  add: add(state),
+  [TITLE]: "Batches",
+  [UI]: (
+    <cf-theme>
+      <p>Ready: {state.count}</p>
+      <button type="button" onClick={add(state)}>Add batch</button>
+    </cf-theme>
+  ),
+}));
+```
+
+Keep views and derived values pure. Read fields directly and derive lists
+with `.toSorted(compare)`, `.toReversed()`, `.filter()`, `.map()` and `.slice()`.
+Sorting stored rows requires a comparator.
+Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
+`.splice()` or `.push()`.
+
+Make changes in synchronous handlers. Type handler and callback parameters
+explicitly. Use string literal unions or tagged records for state variants.
+Binding `add(state)` supplies the state. Returning that binding as `add` also
+exposes a verb to clients. Omit the named export for a control that should
+be reachable only through the UI.
+
+Declare a stored collection as `Default<Row[], []>`. Supply starting rows
+through creation inputs or an initializer handler. In a handler, append an
+inline object literal with `rows.push({ flavor: "plum" })` or remove a row
+with `rows.remove(row)`. Never reassign the collection field.
+
+## Choose the lifetime and the readers
+
+| Scope | Use it for |
+|---|---|
+| `PerSpace<T>` | A count shared by the space. This is the default scope. |
+| `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
+| `PerSession<T>` | A draft or selection local to one tab. |
+| `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
+
+**Prefer row references over synthetic IDs.** Every stored row already has a
+runtime identity, even when two rows have identical fields. Skip `nextId`,
+`.length + 1` and generated string keys. Reserve explicit IDs for values people
+read and type, such as an invoice number or a tool code.
+A bare row type resolves to a reference only when it identifies one collection
+unambiguously, so use distinct interfaces for separate collections.
+
+- **Selection and handlers.** Declare `selected: PerSession<Row | undefined>`
+  and compare `row === s.selected`. Sorting or filtering the view preserves the
+  selection. Pass `{ row }` directly to a handler taking `{ row: Row }`. Use
+  `s.rows.find((r) => r === row)` to look up the current row or
+  `s.rows.remove(row)` to remove it.
+- **Foreign keys.** Store the parent row on each child. With
+  `interface Note { lesson: Lesson; body: string }`, append
+  `s.notes.push({ lesson, body })` and read
+  `s.notes.filter((n) => n.lesson === lesson)`. The same comparison works for
+  `PerUser` and `Confidential` collections.
+  [Budget Tracker](../../../patterns/apps/budget-tracker/confidential.tsx) links
+  each user's notes to shared expenses and marks the description confidential.
+
+Omit `Default` inside `Presence<T>` when publishing should require an explicit
+action. With `Default`, the session automatically publishes the default value
+when it first reads the room
+([LANG-131](../../specs/compiled-row-runtime/02-pattern-language.md#declarations-by-type)).
+The [live status example](../../../patterns/examples/presence-status/main.tsx)
+shows one entry per session, including separate tabs of the same principal.
+In `cf test`, publishing renews the session's one-hour presence lease.
+Use `wait({ hours: 1 })` to expire idle entries.
+
+Scope decides which state is selected. A confidentiality label limits who can
+read a value and follows it into derived results. Put the scope wrapper
+outside `Confidential` and `Default` innermost. For a private note use
+`PerUser<Confidential<Default<string, "">, Private>>` where `Private` is
+`readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]`.
+Protect the collection itself if even the existence of an entry is private.
+A label on a field alone can leave the count visible.
+
+For an audience supplied as a principal or roster input named `participants`,
+use `Confidential<string, readonly [UserRole<"participants">]>`.
+Each listed principal can satisfy that clause. Use `AnyOf` for alternatives
+across several inputs. In a composed instance a committed change to the
+bound `participants: Principal[]` field changes the audience on the next
+snapshot. Restrict who can edit that field. A list inside an unrelated row
+cannot supply this binding. To manage access to a whole room, use a separate
+space and change its membership.
+Test removal from the audience as well as admission. A view filter alone
+cannot enforce confidentiality.
+
+When a pattern has one editing tier, editors hold `writer` or `owner` and
+read-only viewers hold `reader`. Use `handler<Event, State>` even when only one
+named person edits or runs the board. The handler already refuses `reader`.
+Adding `RequiresOwner<Event>` would also refuse `writer` callers. Checking only
+`myRole() === "owner"` would hide their editing controls.
+
+Reserve both for a second editing tier where regular writers make ordinary edits
+and owners alone can take privileged actions such as locking, finalizing, or
+canceling.
+
+`AdmitsSender<Event>` sets the minimum role to `sender`. All four roles
+(`sender`, `reader`, `writer` and `owner`) qualify, subject to deployment
+configuration and policy. If only one designated principal may send the verb,
+take `context` as the handler's third argument and check `context.issuer`
+against that principal before writing.
+
+In `cf test`, ordinary handlers require `writer` even for view-only actions. For
+a `reader` to filter, search, or select an item to inspect, wrap the event in
+`AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
+`PerSpace` writes for `writer` or `owner`.
+
+To choose which controls to show, get `viewer` from the pattern body's second
+argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
+`@commonfabric/pattern-language` and read the viewer's role in the current space
+with `const role = myRole()`. Show ordinary editing controls when
+`role === "owner" || role === "writer"`. Use `role === "owner"` only for
+controls bound to `RequiresOwner` handlers.
+
+For a write requiring review, wrap the protected field in
+`TrustedActionWrite<T, typeof commit>`, bind the named
+handler to the reviewed control and configure the deployment's
+[reviewed action](../../development/cf.md#reviewed-pattern-actions).
+A direct call lacks the required gesture evidence.
+
+## Show a destination
+
+- An `a` with `href={row}` or an instance reference asks the host to show
+  that target. An outside link takes a string with scheme `http`, `https`,
+  `mailto` or `tel`. A string containing a Fabric address cannot stand in
+  for a reference. An absent or withheld destination leaves the children
+  visible. Use a constant or an unchanged URL entered by the person. The kernel
+  withholds URLs composed from query values.
+- To show a newly created row, end the handler with `return open(row)`.
+  The result is `Opened<T>`. Only a confirmed gesture in the originating
+  mounted view requests navigation. Other callers receive the reference.
+  Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
+  application receives titles and navigation requests and controls its page.
+- Wrap controls in `cf-theme` for a shared theme. A `cf-map` accepts a
+  `center` with `lat` and `lng`, a numeric `zoom` and `markers` with
+  `position`. Bind `oncf-marker-click` to a handler taking `{ index: number }`.
+
+## Move a row by dragging it
+
+A `cf-drag-source` identifies the row with `$cell` and names the kind of drag
+with `type`. A `cf-drop-zone` accepts that kind with `accept`. Bind the
+destination to the zone's `oncf-drop` handler. The handler receives the source
+row in `detail.sourceCell`. Check permission to move that row to the destination
+inside the handler, even when the source is disabled in the view.
+
+The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
+uses `board-card` for both `type` and `accept`.
+
+## Guest frames
+
+Declare a sandboxed view with
+`guest<Contract>({ document: "./index.html", script: "./guest.js" })`. Keep
+state, ordinary controls and links in the native pattern. In the
+[guest counter](../../../patterns/examples/guest-counter/main.tsx), the contract
+defines `inputs` and `verbs`. Pass inputs as props and bind each verb as
+`on<VerbName>`, such as `onIncrement`. Only declared contract props reach the
+guest. The host accepts `title`, `aria-label` and `aria-describedby` on the
+frame element. Put other HTML attributes such as `style` on a native wrapper.
+When embedding a guest frame alongside native controls, place it directly inside
+a wrapper element with a concrete `height` (such as `px`, `rem`, `dvh`, or a
+length `calc(...)` — not `auto` or `%`) or a positive `aspect-ratio` (such as
+`<div style="height: 96px"><Timer ... /></div>`,
+`<div style="height: 560px"><Chart ... /></div>`, or
+`<div style="width: 100%; aspect-ratio: 16 / 9"><Stage ... /></div>`) so
+compact bars and tall canvases each take their intended height.
+
+The host embeds `script` inside a classic inline `<script>` tag, not an ES
+module. Author the guest in `guest.ts` using `connect<Contract>().then(...)` or
+an async IIFE (no top-level `export` or top-level `await`), then bundle it into
+`guest.js` before compiling:
+
+```sh
+deno bundle --platform browser --minify guest.ts -o guest.js
+```
+
+Pass `--format iife` when bundling a guest source that has module exports,
+because the default ESM output keeps `export` statements that the compiler
+rejects. The compiler rejects a guest `script` containing unbundled
+`import`/`export` statements, top-level `await`, TypeScript syntax, or unsafe
+inline-script markers (`<!--` or NUL bytes).
+
+To let a guest act on a stored row, use the row type on both sides of the
+contract. The [guest list](../../../patterns/examples/guest-list/) declares
+`inputs: { items: Item[] }` and `verbs: { bump: { item: Item } }`. Bind
+`items={s.items}` and `onBump={bump(s)}`. No `id: string` field is needed.
+
+A row handle must be a required, direct field of the verb's event record,
+such as `{ item: Item }`, matching exactly one projected collection input in
+that frame. Optional handles, arrays of handles, nested handles, row-valued
+presence and multiple matching collections are unsupported.
+
+In the guest, `connect<Contract>().then((conn) => ...)` gives you readable rows
+in `conn.inputs.items` and types the verb's `item` argument as an opaque
+`GuestRowHandle`. Pass the original row object to `conn.rowId(row)`. A copy of
+its fields has no handle. Send `conn.verbs.bump({ item: conn.rowId(row) })` to
+give the native handler the row reference. The handle is valid only in that
+frame while the row is in the visible window.
+
+## Test the two access levels
+
+Put this in `main.test.tsx`. Declare the owner first. The writer activates
+the rendered button and the reader tries the exported verb. The last step
+checks that the refused attempt leaves the count alone.
+
+```tsx
+// Shown at module scope.
+import { button, test } from "@commonfabric/pattern-language/test";
+import Batches from "./main.tsx";
+
+export const shares = test("shares a count", (t) => {
+  const owner = t.owner("Lee");
+  const writer = t.writer("Sam");
+  const reader = t.reader("Kim");
+  const app = Batches({});
+  return [
+    owner.sees(app.count, 0),
+    writer.presses(button("Add batch")),
+    reader.sees(app.count, 1),
+    reader.sends(app.add, undefined).refused("policy"),
+    reader.sees(app.count, 1),
+  ];
+});
+```
+
+In `cf test`, set `aria-label` directly on `<input>`, `<textarea>`,
+`<cf-input>`, `<cf-textarea>`, `<cf-principal-input>`, or `<cf-message-input>`
+for `field(name)` and on `<select>` for `control("combobox", name)`. Without
+it, the runner uses child text, so a wrapping `<label>` or `placeholder` alone
+leaves an input's accessible name empty.
+
+Run `cf test .` in the directory. Directory discovery selects `.test.tsx` and
+`.test.ts`. If you name a file `test.tsx`, run `cf test test.tsx` explicitly.
+[Pattern tests](../../development/pattern-tests.md) run locally. From the
+repository root run `deno task check-row-patterns` to verify entries and
+locks. Check browser behavior separately, including reload and a second viewer.
+
+## Install and upgrade
+
+Use [cf](../../development/cf.md) from the checkout. Start a local development
+deployment with `bin/cf dev` at the repository root. For a separate deployment
+run `cf init DIR --creator-key FILE` once and `cf serve DIR` with embedded
+assets or `--assets` pointing to a built asset directory. Select the matching
+`CF_SERVER` and `CF_KEY_FILE`. From the pattern directory, with `jq` installed,
+run the following against a deployment where the key may create spaces.
+
+```sh
+space=$(cf create | jq -er .address)
+cf check "$space" main.tsx --first
+lineage=$(cf save "$space" main.tsx --lock root.lock | jq -er .lineage)
+app=$(cf instantiate "$space" "$lineage" | jq -er .instance)
+cf read "$app/count"
+```
+
+Keep `root.lock` with the entry. An upgrade changes every instance of that
+lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
+Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
+to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
+Repeat the same flags with `cf save` after reviewing the changes. Only a
+successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
+for revision guards and examples.

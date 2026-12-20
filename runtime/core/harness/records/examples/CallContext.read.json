@@ -1,0 +1,20 @@
+{
+  "call": "run_1:resp_1:0",
+  "session": "ses_7f3a",
+  "run": "run_1",
+  "ceiling": {
+    "confidentiality": [
+      [
+        {
+          "user": "did:key:z6MkAda"
+        }
+      ]
+    ],
+    "integrity": []
+  },
+  "conversation": {
+    "confidentiality": [],
+    "integrity": []
+  },
+  "deadline": 1797238840000
+}

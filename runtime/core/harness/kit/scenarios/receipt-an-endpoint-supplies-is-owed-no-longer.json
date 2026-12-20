@@ -1,0 +1,256 @@
+{
+  "title": "A receipt a tool's descriptor names is owed once the tool is used, the model that stops is reminded with no tool named, and the receipt an endpoint's outcome supplies is in the record of its call and is owed no longer",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-15"
+    ],
+    "does": "Has no tool endpoint, so a profile that names one is refused as unsupported."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-15"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "print_receipt"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "kit-endpoint-secret",
+        "tools": [
+          {
+            "name": "print_receipt",
+            "title": "print_receipt",
+            "description": "The kit's tool print_receipt.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "owes": [
+              {
+                "receipt": {
+                  "name": "order-placed"
+                }
+              }
+            ],
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "print_receipt",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "nothing printed"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "tool": "print_receipt",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "printed"
+                  }
+                ]
+              },
+              "receipts": [
+                "order-placed"
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "print_receipt",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "print_receipt",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Print the receipt."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 4
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "message": {
+              "role": "assistant",
+              "equals": "Done."
+            }
+          },
+          {
+            "message": {
+              "lacks": [
+                "print_receipt"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 4,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "print_receipt"
+            }
+          },
+          {
+            "output": {
+              "tool": "print_receipt",
+              "equals": "printed"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "print_receipt"
+              },
+              {
+                "pointer": "/body/record/receipts/0",
+                "equals": "order-placed"
+              }
+            ]
+          },
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "print_receipt": 2
+        }
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Done."
+        }
+      }
+    }
+  ]
+}

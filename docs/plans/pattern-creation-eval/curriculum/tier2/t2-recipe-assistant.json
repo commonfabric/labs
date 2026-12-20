@@ -1,0 +1,115 @@
+{
+  "id": "t2-recipe-assistant",
+  "tier": 2,
+  "title": "Community kitchen pantry helper",
+  "spec": {
+    "idea": {
+      "name": "What can we cook?",
+      "does": "Keeps a pantry list for the kitchen and helps a cook plan a meal from what is on hand.",
+      "people": [
+        "Maren",
+        "Tariq"
+      ],
+      "why": "The lunch crew often gets an unexpected donation just before service. The cooks want a useful idea while there is still time to change the menu.",
+      "scenario": "Maren checks the shelves while Tariq plans lunch. Each can explore a different dietary focus without changing the other cook’s request.",
+      "agent": "Suggests one meal and a short preparation plan from the current pantry and the cook’s dietary focus. Point out anything missing and leave the pantry alone."
+    },
+    "verbs": [
+      {
+        "name": "Update the shelves",
+        "does": "Either cook can add an ingredient or remove one that has run out. Both cooks see the current list."
+      },
+      {
+        "name": "Choose a focus",
+        "does": "Keep the dietary focus for this tab until the cook changes it or leaves."
+      },
+      {
+        "name": "Plan a meal",
+        "does": "Ask the agent to use the ingredients and focus at the time of the request. Show that work is underway, then show the suggestion in this tab. If the request fails or takes too long, explain that it failed and let the cook try again with the pantry and focus intact."
+      }
+    ],
+    "sections": [
+      {
+        "title": "In the pantry",
+        "entries": [
+          {
+            "title": "Chickpeas",
+            "body": "Two cans.",
+            "sources": []
+          },
+          {
+            "title": "Rice",
+            "body": "One bag.",
+            "sources": []
+          },
+          {
+            "title": "Tomatoes",
+            "body": "Three ripe tomatoes.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Pantry list",
+        "visibleTo": "Maren and Tariq"
+      },
+      {
+        "data": "Dietary focus, request status and suggestion",
+        "visibleTo": "The cook in the tab that made the request"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 2,
+    "primitives": [
+      "generateText",
+      "mock",
+      "PerSession",
+      "PerSpace"
+    ],
+    "surface": "native",
+    "agent": "Plans a meal from the requesting cook’s focus and the current pantry.",
+    "goals": [
+      {
+        "who": "Maren",
+        "role": "writer",
+        "tries": "record a lemon donation and the last bag of rice going out, then consider a vegetarian lunch",
+        "succeedsWhen": "both cooks see chickpeas, tomatoes and lemon with no rice, and Maren’s focus stays in her tab"
+      },
+      {
+        "who": "Tariq",
+        "role": "writer",
+        "tries": "get a vegan lunch idea based on the revised stock",
+        "succeedsWhen": "his request includes vegan, chickpeas, tomatoes and lemon, excludes rice, and shows progress before “Lemon salad. Toss chickpeas with tomatoes and lemon.” appears only for him"
+      },
+      {
+        "who": "Maren",
+        "role": "writer",
+        "tries": "get a vegetarian plan despite a service error and a second attempt that times out",
+        "succeedsWhen": "each failure ends the wait with a visible explanation, the same three ingredients and focus survive both attempts, and the next request yields “Warm chickpeas. Simmer with tomatoes and finish with lemon.”"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Maren",
+        "what": "In any session, Tariq’s dietary choice, whether a request is pending or failed, or the generated meal and instructions"
+      },
+      {
+        "who": "Maren",
+        "what": "In a second tab, the first tab’s dietary choice, progress or failure indicators, or generated meal and instructions"
+      },
+      {
+        "who": "Tariq",
+        "what": "In any session, Maren’s dietary choice, whether a request is pending or failed, or the generated meal and instructions"
+      },
+      {
+        "who": "Tariq",
+        "what": "In a second tab, the first tab’s dietary choice, progress or failure indicators, or generated meal and instructions"
+      }
+    ],
+    "changes": [],
+    "notes": "Queue deterministic mock(\"model\", ...) outcomes for generateText in order. Use ok with Tariq’s exact suggestion, error \"Unavailable\", error \"Timeout\", then ok with Maren’s exact suggestion. Inspect pending before advancing the test clock. Accept a clear connector failure for \"Unavailable\" without requiring that literal text. After each failure, verify the pantry and focus are intact before varying Maren’s vegetarian prompt for the retry. Use distinct inputs because identical requests can share a request key. Inspect each outgoing payload independently of the mock queue to verify the pantry and focus at submission. Check that success clears errors and pantry edits alone trigger no requests."
+  }
+}

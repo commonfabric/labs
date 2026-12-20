@@ -56,7 +56,7 @@ escape, caught it, or reached it after an `await`, the runner records
 `dispatchedHandlerNotRun` with the refusal's reason, clears the mark, writes no
 receipt, starts no result pattern, and returns. The scheduler's event finalize
 then does what it does for an argument that read as `undefined`
-([events](../../../specs/server-side-execution/events.md), §5): it withdraws the
+([events](../../specs/server-side-execution/v2/events.md), §5): it withdraws the
 transaction, the writes the body made before the refusal with it, and, where the
 dispatch is re-delivered at all, re-runs it, parked on the loads the run's own
 reads registered when the refusal was a document the replica does not hold yet,

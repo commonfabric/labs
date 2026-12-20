@@ -3,7 +3,7 @@ status: historical
 created: 2026-04-02
 archived: 2026-07-12
 reason: "PR-3154 reviewer entrypoint, superseded by docs/specs/ts-transformer/README.md."
-superseded-by: docs/specs/ts-transformer/README.md
+superseded-by: docs/history/specs/ts-transformer/README.md
 ---
 
 # TS Transformers Review Guide
@@ -14,13 +14,13 @@ without rereading the whole branch history
 
 ## Read This First
 
-1. [ts_transformers_target_pattern_language_spec.md](../../../specs/ts-transformer/ts_transformers_target_pattern_language_spec.md)
+1. [ts_transformers_target_pattern_language_spec.md](ts_transformers_target_pattern_language_spec.md)
    - normative source-language / target-language boundary
-2. [ts_transformers_lowering_contract.md](../../../specs/ts-transformer/ts_transformers_lowering_contract.md)
+2. [ts_transformers_lowering_contract.md](ts_transformers_lowering_contract.md)
    - normative lowering contract
-3. [ts_transformers_current_behavior_spec.md](../../../specs/ts-transformer/ts_transformers_current_behavior_spec.md)
+3. [ts_transformers_current_behavior_spec.md](ts_transformers_current_behavior_spec.md)
    - implemented behavior and current compatibility details
-4. [ts_transformers_design_deltas.md](../../../specs/ts-transformer/ts_transformers_design_deltas.md)
+4. [ts_transformers_design_deltas.md](ts_transformers_design_deltas.md)
    - hardening follow-ups and deliberate deltas from older behavior
 
 ## Rollout Status
