@@ -275,6 +275,11 @@ fn parse_open_proof(proof: &[u8]) -> Option<OpenProof<'_>> {
     }
     let (router_bytes, rest) = rest.split_at(router_len);
     let router_did = std::str::from_utf8(router_bytes).ok()?;
+    // `open_bytes` concatenates `router_did || authority` without a delimiter.
+    // Requiring `router_did` to parse as a canonical `MlDsa65Did` fixes its
+    // exact byte length and format, preventing a router from shifting a prefix
+    // of `authority` into `router_did` while preserving the signed bytes.
+    router_did.parse::<MlDsa65Did>().ok()?;
     let (&authority_len, rest) = rest.split_first()?;
     let authority_len = usize::from(authority_len);
     if authority_len == 0 || rest.len() < authority_len {

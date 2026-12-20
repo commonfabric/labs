@@ -3067,6 +3067,64 @@ async fn require_session_binding_accepts_opn1_open_proof_and_refuses_mismatches(
         );
     }
 
+    // 4b. Unframed `router_did || authority` boundary-shift forgery:
+    // client signed for `(router_did, "dev." + authority)`, attacker shifts
+    // `"dev."` into `router_did` and sets `authority` to the host's authority
+    // so `open_bytes` matches byte-for-byte -> MUST be rejected because
+    // `router_did` is not a canonical `MlDsa65Did`.
+    {
+        let dev_authority = format!("dev.{authority}");
+        let statement = open_bytes(&challenge_nonce, &router_did, &dev_authority);
+        let full_sig = client_key.try_sign(&statement).unwrap();
+        let detached = &full_sig[commonfabric_core_identity::PUBLIC_KEY_LEN..];
+        let shifted_router_did = format!("{router_did}dev.");
+        let shifted_anchor = commonfabric_core_identity::session_anchor(
+            &shifted_router_did,
+            &challenge_nonce,
+            &client_nonce,
+            client_key.public_key(),
+        );
+        let shifted_binding = SessionBinding {
+            slot: 1,
+            anchor: shifted_anchor,
+            render_validity_ms: 60_000,
+            public_key: Box::new(*client_key.public_key()),
+        };
+        let shifted_proof = SessionBinding::encode_open_proof(
+            &shifted_router_did,
+            &authority,
+            &challenge_nonce,
+            &client_nonce,
+            detached,
+        )
+        .unwrap();
+        let header = StreamOpenHeader {
+            session_id: [15; 16],
+            principal: PrincipalId(id(1)),
+            space: sp.clone(),
+            target_epoch: 1,
+            binding: Some(shifted_binding),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(shifted_proof);
+        assert!(!header.verify_binding_proof());
+        assert!(!header.verify_binding_proof_for_authority(&authority));
+        assert_eq!(
+            StreamOpenHeader::decode(&header.encode()),
+            Err(WireError::Extension)
+        );
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        let err = timeout(
+            socket::LIMIT,
+            interconnect::read_frame(&mut recv, MAX_HOST_FRAME),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
+    }
+
     // 5. Valid OPN1 Control::Open proof matching authority and session_anchor
     // is ACCEPTED when require_session_binding = true, serving Create & Subscribe.
     {
