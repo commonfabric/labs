@@ -198,8 +198,10 @@ impl super::CreationPolicy {
                 })
     }
 
-    /// Resolves the same endorsement at challenge and commit. An explicit
-    /// binding restricts the inputs even when the whole plan is endorsed.
+    /// Applies the same policy at challenge and commit. A configured binding
+    /// always constrains its inputs. Otherwise a verified template can declare
+    /// its own action unless `require_plan_endorsement` is set, in which case
+    /// the deployment must list the plan hash.
     pub(super) fn surface(
         &self,
         plan: PlanHash,
@@ -222,7 +224,6 @@ impl super::CreationPolicy {
             }
             return Some(EndorsedSurface(surface.clone()));
         }
-        // Only a verified template binding can supply its own declaration.
         // A bare exported verb always needs an explicit deployment surface.
         let (action, state) = binding?;
         let plan = hex(&plan.0);
