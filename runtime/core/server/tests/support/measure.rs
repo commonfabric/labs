@@ -6,10 +6,36 @@ use std::{
     sync::{Mutex, atomic::Ordering::Relaxed},
 };
 
+#[path = "../../src/allocator.rs"]
+mod allocator;
+#[path = "../../../tests/live_heap.rs"]
+mod live_heap;
+use allocator::ServerAllocator;
+use live_heap::LiveHeap;
+
+#[global_allocator]
+static HEAP: LiveHeap<ServerAllocator> = LiveHeap::new(ServerAllocator);
+
+#[derive(Debug)]
+pub struct Memory {
+    pub allocator: &'static str,
+    pub arena: usize,
+    pub rust: usize,
+    pub sqlite: Option<i64>,
+    pub rss: usize,
+}
+
 static ARENA: Mutex<Option<commonfabric_core_store::image::MemoryAccounting>> = Mutex::new(None);
-pub fn memory() -> (usize, usize) {
+
+pub fn memory() -> Memory {
     let arena = ARENA.lock().unwrap().as_ref().unwrap().total_bytes();
     assert!(arena > 0);
+    // Sample live bytes before allocating the command and output buffers.
+    let rust = HEAP.bytes();
+    // The test keeps SQLite accounting enabled. With stores open, zero
+    // means the counter is unavailable, as in the production executable.
+    // SAFETY: SQLite is initialized and this counter takes no connection.
+    let sqlite = unsafe { ffi::sqlite3_memory_used() };
     let out = Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .output()
@@ -21,7 +47,13 @@ pub fn memory() -> (usize, usize) {
         .parse::<usize>()
         .unwrap()
         * 1024;
-    (arena, rss)
+    Memory {
+        allocator: std::any::type_name::<ServerAllocator>(),
+        arena,
+        rust,
+        sqlite: (sqlite > 0).then_some(sqlite),
+        rss,
+    }
 }
 
 #[derive(Default, Debug)]

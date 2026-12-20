@@ -1467,13 +1467,25 @@ async fn t_tgt_15_viewer_class_memory_bound() {
     }
     let before = before.unwrap();
     let after = measure::memory();
-    let arena = after.0.saturating_sub(before.0);
-    let rss = after.1.saturating_sub(before.1);
-    eprintln!(
-        "F42 before {before:?} after {after:?} arena {arena} rss {rss}, per class {:.2} arena {:.2} RSS",
-        arena as f64 / 16.,
-        rss as f64 / 16.
-    );
+    let classes = viewers.len() - 2;
+    // These measurements overlap. Report signed deltas so releases remain visible.
+    eprintln!("F42 {classes} additional classes, bytes before {before:?} after {after:?}");
+    let report = |name: &str, delta: i128| {
+        eprintln!(
+            "F42 {name} {delta} bytes, {:.2} bytes per class",
+            delta as f64 / classes as f64
+        );
+    };
+    report("arena", after.arena as i128 - before.arena as i128);
+    report("rust_live", after.rust as i128 - before.rust as i128);
+    if let (Some(start), Some(end)) = (before.sqlite, after.sqlite) {
+        report("sqlite_live", i128::from(end) - i128::from(start));
+    } else {
+        eprintln!("F42 sqlite_live unavailable");
+    }
+    report("rss", after.rss as i128 - before.rss as i128);
+    let arena = after.arena.saturating_sub(before.arena);
+    let rss = after.rss.saturating_sub(before.rss);
     assert!(arena <= 16 * 65536 && rss <= 16 * 65536);
     for (mut child, mut signal) in viewers {
         signal.write_u8(0).await.unwrap();
