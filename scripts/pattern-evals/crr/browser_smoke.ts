@@ -67,15 +67,22 @@ interface Interaction {
 }
 
 const mainSelector = ".row-shell > main";
-const refusalSelector = ".row-shell > main > [role=alert]:visible";
+// The shell reports a refused subscription beside the shell before it
+// can mount a view. A rejected action appears inside the mounted main.
+const refusalSelector =
+  ".row-shell > main > [role=alert], body > .row-shell ~ p";
 
 async function settle(page: Page) {
   // The shell exposes this hook after mounting. It follows submitted
   // gestures through the server response and the resulting view update.
-  await page.waitForFunction(() =>
-    typeof (globalThis as { commonfabric?: { viewSettled?: unknown } })
-        .commonfabric?.viewSettled === "function" ||
-    !!document.querySelector(".row-shell > main > [role=alert]")?.textContent
+  await page.waitForFunction(
+    (selector) =>
+      typeof (globalThis as { commonfabric?: { viewSettled?: unknown } })
+          .commonfabric?.viewSettled === "function" ||
+      [...document.querySelectorAll<HTMLElement>(selector)].some((el) =>
+        el.checkVisibility() && el.innerText.trim()
+      ),
+    refusalSelector,
   );
   await page.evaluate(async () => {
     const api = (globalThis as {
@@ -147,7 +154,7 @@ async function probeInteraction(
     return result("unverified", "guest_frame_not_unique");
   }
   const outcome = expected(page, probe.expect);
-  const refusal = page.locator(refusalSelector);
+  const refusal = page.locator(refusalSelector).filter({ visible: true });
   try {
     for (const step of probe.steps) {
       if (completed === probe.steps.length - 1 && await outcome.count()) {
@@ -250,11 +257,12 @@ async function measureViewport(
         },
         cfIframeRects,
         alertText: alerts,
-        refusal:
-          document.querySelector<HTMLElement>(refusalSelector)?.innerText ?? "",
+        refusal: [...document.querySelectorAll<HTMLElement>(refusalSelector)]
+          .filter((el) => el.checkVisibility())
+          .map((el) => el.innerText.trim()).join(" ").trim(),
       };
     },
-    { mainSelector, refusalSelector: refusalSelector.replace(":visible", "") },
+    { mainSelector, refusalSelector },
   );
 
   const guestFrames: ViewportMetrics["guestFrames"] = [];

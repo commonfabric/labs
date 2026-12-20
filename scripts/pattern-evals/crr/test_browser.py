@@ -32,6 +32,27 @@ class BrowserChecks(unittest.TestCase):
         self.item = self.root / "trays" / "1"
         self.item.mkdir(parents=True)
 
+    def test_only_empty_default_user_role_rosters_receive_the_owner(self):
+        (self.item / "main.tsx").write_text("""
+            import type { State } from "./state.ts";
+            export default pattern((s: PatternState<State>) => ({}));
+        """)
+        (self.item / "state.ts").write_text("""
+            type Team = readonly [UserRole<'caregivers'>, UserRole<"mentors">];
+            // UserRole<"followers">
+            type State = {
+              caregivers: Default<Principal[], []>;
+              mentors: Default<Array<Principal>, []>;
+              followers: Default<Principal[], []>;
+              visitors: Default<Principal[], []>;
+              names: Default<string[], []>;
+              journal: Confidential<Default<string, "">, Team>;
+            };
+        """)
+        self.assertEqual(browser.infer_input_bindings(self.item, "owner", "Team"), {
+            "caregivers": ["owner"], "mentors": ["owner"],
+        })
+
     def test_accepts_only_bounded_named_actions_and_an_explicit_outcome(self):
         valid = probe(steps=[
             {"action": "fill", "name": "Item", "value": "Tray"},
@@ -135,7 +156,6 @@ class BrowserChecks(unittest.TestCase):
             self.assertEqual(result["tokens_used"], 1234)
             run.assert_called_once()
 
-
     @unittest.skipUnless(shutil.which("deno") and (
         Path("/Applications/Google Chrome.app").exists() or shutil.which("google-chrome")),
         "Needs local Chrome and Deno")
@@ -159,15 +179,21 @@ class BrowserChecks(unittest.TestCase):
                   <output>Zero ready</output>
                 </main></div>
                 <script>
-                  window.commonfabric = {viewSettled: async () => {}};
-                  document.querySelector("button").onclick = () => {
+                  if (location.pathname === "/refused") {
+                    document.querySelector("main").replaceChildren();
+                    document.body.insertAdjacentHTML("beforeend", "<p>Pattern subscription refused</p>");
+                  } else {
+                    window.commonfabric = {viewSettled: async () => {}};
+                    document.querySelector("main").insertAdjacentHTML("beforeend", "<p>Notes</p>");
+                  }
+                  document.querySelector("button")?.addEventListener("click", () => {
                     if (location.pathname !== "/inert")
                       document.querySelector("output").textContent = "One ready";
                     if (location.pathname === "/policy")
                       document.querySelector("main").insertAdjacentHTML(
                         "afterbegin", "<p role=alert>This action is not allowed by the space's policy.</p>"
                       );
-                  };
+                  });
                 </script>
                 """)
 
@@ -179,7 +205,7 @@ class BrowserChecks(unittest.TestCase):
             key.write_text("fixture")
             results = {}
             items = []
-            for case in ("visible", "existing", "policy", "inert", "missing"):
+            for case in ("visible", "existing", "policy", "inert", "missing", "refused"):
                 output = self.root / case
                 output.mkdir()
                 plan = probe(expect={"text": "Zero ready"}) if case == "existing" else probe()
@@ -194,7 +220,11 @@ class BrowserChecks(unittest.TestCase):
                 thread.join()
         self.assertEqual({k: r["interaction"]["status"] for k, r in results.items()},
                          dict(visible="verified", existing="unverified", policy="failed",
-                              inert="failed", missing="unverified"))
+                              inert="failed", missing="unverified", refused="unverified"))
+        self.assertEqual(results["refused"]["status"], "failed")
+        self.assertEqual(results["refused"]["pageErrors"], [])
+        self.assertIn("desktop_shell_error:Pattern subscription refused", results["refused"]["errors"])
+        self.assertIn("mobile_shell_error:Pattern subscription refused", results["refused"]["errors"])
         self.assertEqual(results["existing"]["interaction"]["completed"], 0)
         self.assertIn("policy", results["policy"]["interaction"]["reason"])
         self.assertEqual(results["missing"]["interaction"]["completed"], 0)

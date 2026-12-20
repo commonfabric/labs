@@ -104,6 +104,13 @@ def infer_input_bindings(pattern_dir, owner_did, title):
             body = m.group(1)
     if not body:
         return {}
+    # An empty roster cannot satisfy a UserRole clause. Supply the owner
+    # only for those rosters, leaving unrelated empty defaults untouched.
+    role_inputs = {
+        match[1] for src in all_ts
+        for match in re.finditer(r"""//[^\n]*|/\*.*?\*/|\bUserRole\s*<\s*["'](\w+)["']\s*>""", src, re.S)
+        if match[1]
+    }
     bindings = {}
     for line in body.splitlines():
         line = re.sub(r"//.*", "", line).strip().rstrip(";,")
@@ -113,6 +120,10 @@ def infer_input_bindings(pattern_dir, owner_did, title):
         if not m:
             continue
         field, opt, typ = m.groups()
+        if not opt and field in role_inputs and re.sub(r"\s+", "", typ) in (
+                "Default<Principal[],[]>", "Default<Array<Principal>,[]>"):
+            bindings[field] = [owner_did]
+            continue
         if opt == "?" or "Default<" in typ or "PerSession<" in typ or "PerUser<" in typ or "Presence<" in typ or "| undefined" in typ:
             continue
         t = typ.strip()
