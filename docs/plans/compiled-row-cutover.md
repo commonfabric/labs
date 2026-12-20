@@ -140,6 +140,11 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          the store tests reject mismatched frames during history reads,
          reconstruction and release of a root or child plan. Restoring
          the original bytes lets the same operations succeed.
+   - [x] Refuse to reuse a plan hash for different executable bytes
+         during installation or replay. At [`fca45a1434`](https://github.com/commonfabric/labs/commit/fca45a143412dd2b5120fd21ff082d9494428cc0),
+         the sequencer test checks that a conflict leaves the destination
+         rows and log unchanged. Reinstalling and replaying identical
+         bytes preserve the destination's source bundle.
    - [x] Check that each applied handler event in retained history
          names a plan in the source catalog before upgrading formats
          3, 4 or 5 (STORE-71). At [`17c99ac8b7`](https://github.com/commonfabric/labs/commit/17c99ac8b731706c89914697ef70314fa7f448a8),

@@ -1373,6 +1373,84 @@ fn position_reads_reject_a_stale_generation_after_restore() {
 }
 
 #[test]
+fn installation_and_replay_refuse_conflicting_retained_bytes() -> Result<()> {
+    use commonfabric_core_ir::{bundle::content_hash, plan::encode_executable};
+    use commonfabric_core_store::binding::SourceBundleRecord;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("destination");
+    let mut source = installed(&dir.path().join("source"));
+    let mut destination = Store::open(&path)?;
+    let original = plan();
+    let hash = executable_hash(&original)?;
+    let bytes = b"destination source".to_vec();
+    let bundle = SourceBundleRecord {
+        bundle_hash: content_hash(&bytes),
+        bytes,
+        entry: "main.ts".into(),
+        compiler_version: "compiler-1".into(),
+    };
+    destination.install_plan_with_source(&original, Some(&bundle))?;
+    let saved = destination.source_bundle(hash)?.unwrap();
+    let mut changed = original.clone();
+    changed.header.language_version += 1;
+    let conflict = encode_executable(&changed)?;
+    let replace = |bytes: &[u8]| {
+        Connection::open(&path)?.execute(
+            "UPDATE plans SET executable=? WHERE hash=?",
+            params![bytes, hash.0],
+        )
+    };
+    assert_eq!(replace(&conflict)?, 1);
+    assert!(matches!(
+        destination.install_plan(&original),
+        Err(Error::Format("Conflicting retained executable"))
+    ));
+
+    Sequencer::open(&mut source, BatchLimits::default())?.submit(
+        vec![QueuedEvent {
+            plan_hash: hash.0,
+            ..event(1)
+        }],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(1, 0, 7))),
+        BatchOptions::default(),
+    )?;
+    let replay = |store: &mut Store| {
+        source.read(|snapshot| {
+            Sequencer::open(store, BatchLimits::default())?.replay_batch(
+                snapshot,
+                0,
+                1,
+                &mut |_, _, _| Ok(put(row(1, 0, 7))),
+                BatchOptions::default(),
+            )
+        })
+    };
+    assert!(matches!(
+        replay(&mut destination),
+        Err(Error::Format("Conflicting retained executable"))
+    ));
+    drop(destination);
+    let mut destination = Store::open(&path)?;
+    assert_eq!(destination.retained_plan_bytes()?, [(hash, conflict)]);
+    assert!(rows(&destination)[&RELATION].is_empty());
+    assert!(
+        destination
+            .read(|snapshot| read_batch(snapshot, 0, 1))?
+            .is_none()
+    );
+
+    assert_eq!(replace(&encode_executable(&original)?)?, 1);
+    destination.install_plan(&original)?;
+    assert_eq!(destination.source_bundle(hash)?.as_ref(), Some(&saved));
+    replay(&mut destination)?;
+    assert_eq!(destination.source_bundle(hash)?, Some(saved));
+    assert_eq!(record(&destination, 0, 1), record(&source, 0, 1));
+    assert_eq!(rows(&destination), rows(&source));
+    Ok(())
+}
+
+#[test]
 fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("original");

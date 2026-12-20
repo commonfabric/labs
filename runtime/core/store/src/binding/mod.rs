@@ -329,10 +329,7 @@ impl Catalog {
     fn retain(db: &Database, plan: &ExecutablePlan) -> Result<PlanHash> {
         let executable = encode_executable(plan)?;
         let hash = executable_hash(plan)?;
-        db.execute(
-            "INSERT OR IGNORE INTO plans (hash, executable) VALUES (?, ?)",
-            params![hash.0, executable],
-        )?;
+        retain_plan_frame(db, hash, &executable)?;
         Ok(hash)
     }
 
@@ -467,6 +464,27 @@ impl TextMerges {
         }
         Ok(merges)
     }
+}
+
+/// The caller has computed or verified the frame's hash. Reusing a
+/// catalog entry must preserve its source metadata and exact bytes.
+pub(crate) fn retain_plan_frame(db: &Database, hash: PlanHash, bytes: &[u8]) -> Result<()> {
+    if db.execute(
+        "INSERT INTO plans (hash, executable) VALUES (?, ?) ON CONFLICT(hash) DO NOTHING",
+        params![hash.0, bytes],
+    )? == 1
+    {
+        return Ok(());
+    }
+    let matching = db.query(
+        "SELECT 1 FROM plans WHERE hash = ? AND executable = ?",
+        params![hash.0, bytes],
+        |_| Ok(()),
+    )?;
+    if matching.is_empty() {
+        return Err(Error::Format("Conflicting retained executable"));
+    }
+    Ok(())
 }
 
 /// Verifies the exact stored frame before using its declarations (PLAN-58).
