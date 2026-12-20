@@ -279,6 +279,7 @@ dependencies = [
 name = "commonfabric-core-cf"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "clap",
  "commonfabric-core-client",
  "commonfabric-core-compiler",
@@ -288,11 +289,18 @@ dependencies = [
  "commonfabric-core-store",
  "commonfabric-core-workloads",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "notify",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 

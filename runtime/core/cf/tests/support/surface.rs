@@ -84,16 +84,19 @@ fn completion_slots() {
                 | "entity"
                 | "name"
                 | "after"
-                | "secret" => {}
+                | "secret"
+                | "reference"
+                | "parent"
+                | "brand" => {}
                 // Counts, positions, timestamps and other open numeric ranges.
                 "branch" | "revision" | "seed" | "count" | "creator_limit"
                 | "any_creator_limit" | "port" | "number" | "base" | "hold_ms" | "position"
-                | "uses" | "expires" | "input" => {}
+                | "uses" | "expires" | "input" | "limit" => {}
                 // User text, structured input and mixed forms such as path-or-DID.
                 "creator_key" | "listen" | "dev_origin" | "scope" | "grant_scope" | "rename"
                 | "retire" | "projection" | "parameters" | "note" | "space_name"
                 | "inviter_name" | "reason" | "replacement_map" | "args" | "bindings" | "value"
-                | "root" => {}
+                | "root" | "query" | "description" | "tag" => {}
                 key => undecided.push(format!("{path} {key}")),
             }
         }
