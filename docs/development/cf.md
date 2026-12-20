@@ -345,8 +345,9 @@ which principal reads it.
 ## Share through the pattern index
 
 The pattern index lists patterns people share anonymously, under a
-pseudonym per lineage. These commands talk to it over HTTPS, signing each
-request as the selected key with CF1 first-party request headers. They open
+pseudonym per lineage. These commands talk to it over HTTPS. Each request
+that acts as the selected key carries CF1 first-party request headers; the
+enrollment-status lookup is unsigned. They open
 no space session. `--index URL` or `CF_INDEX_URL` selects another index.
 
 - `index enroll [--no-open]` prints the key's DID and the index's enroll
@@ -375,7 +376,8 @@ record the version they fetch, as `PSEUDONYM@NUMBER`, in a provenance log agains
 directory it feeds into: the directory `take` writes, or `read`'s `--into`,
 by default the current directory. `share` sends every version recorded for
 its bundle root as the shared version's `parents`, with any `--parent`
-added. A version of the shared lineage itself is never its parent. The log
+added. A recorded version of the shared lineage itself is never sent as its
+parent; a `--parent` is sent as given. The log
 is `~/.cf/index/provenance.json`, or `--provenance FILE` or
 `CF_INDEX_PROVENANCE`.
 

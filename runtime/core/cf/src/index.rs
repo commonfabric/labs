@@ -46,12 +46,14 @@ const PROOF_DOMAIN: &str = "common-toolshed-first-party-request-v1";
 const PROOF_KIND: &str = "mldsa65";
 /// The verifier accepts a proof that lives at most 300 seconds.
 const VALID_FOR_SECONDS: u64 = 60;
+/// How long one request to the index may take, connection to last byte.
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// A read with source carries a whole bundle.
 const RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
     let index = Index::new(&args.index)?;
-    let log = Provenance::path(args.provenance.as_deref())?;
+    let log = || Provenance::path(args.provenance.as_deref());
     match &args.command {
         IndexCommand::Enroll { no_open } => {
             let key = keys::signer(cli.key.as_deref())?;
@@ -69,6 +71,7 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
             let into = existing_dir(into.as_deref().unwrap_or(Path::new(".")))?;
             let fetched = fetch(&index, &key, reference).await?;
             let program = Program::fetched(&fetched.reply)?;
+            let log = log()?;
             Provenance::load(&log)?.record(&into, &fetched).save(&log)?;
             Ok(json!({
                 "status":"found",
@@ -86,6 +89,7 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
             let fetched = fetch(&index, &key, reference).await?;
             let program = Program::fetched(&fetched.reply)?;
             let dir = program.write_copy(dir)?;
+            let log = log()?;
             Provenance::load(&log)?.record(&dir, &fetched).save(&log)?;
             Ok(json!({
                 "status":"found",
@@ -115,7 +119,7 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
                 .lineage;
             let source = bundle(entry, root.as_deref(), Some(lock_bytes.clone()))?;
             let root = bundle_root(entry, root.as_deref())?;
-            let mut parents = Provenance::load(&log)?.parents_for(&root, &lineage);
+            let mut parents = Provenance::load(&log()?)?.parents_for(&root, &lineage);
             for text in parent {
                 let parent = Parent::parse(text)?;
                 if !parents.contains(&parent) {
@@ -145,7 +149,7 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
         }
         IndexCommand::Parents { dir } => {
             let dir = existing_dir(dir.as_deref().unwrap_or(Path::new(".")))?;
-            let log = Provenance::load(&log)?;
+            let log = Provenance::load(&log()?)?;
             let fetches: Vec<_> = log.fetches.iter().filter(|f| f.dir == dir).collect();
             Ok(json!({"status":"found","dir":dir,"fetches":fetches}))
         }
@@ -363,7 +367,11 @@ impl Program {
             || Failure(json!({"status":"fault","message":"The index sent a malformed program"}));
         let entry = value["entry"].as_str().ok_or_else(malformed)?.to_owned();
         let mut files = BTreeMap::new();
-        for (path, text) in value["modules"].as_object().ok_or_else(malformed)? {
+        let modules = value["modules"].as_object().ok_or_else(malformed)?;
+        if !modules.contains_key(&entry) {
+            return Err(malformed().into());
+        }
+        for (path, text) in modules {
             files.insert(path.clone(), text.as_str().ok_or_else(malformed)?.into());
         }
         if let Some(assets) = value.get("assets") {
@@ -604,7 +612,21 @@ impl Index {
         self.send(&url, request, body).await
     }
 
+    /// One exchange, bounded so that a stalled index cannot hold a command.
     async fn send(
+        &self,
+        url: &Uri,
+        request: hyper::http::request::Builder,
+        body: Vec<u8>,
+    ) -> Result<Value> {
+        tokio::time::timeout(TIMEOUT, self.send_unbounded(url, request, body))
+            .await
+            .map_err(|_| {
+                Failure(json!({"status":"fault","message":"The index did not answer in time"}))
+            })?
+    }
+
+    async fn send_unbounded(
         &self,
         url: &Uri,
         request: hyper::http::request::Builder,
@@ -852,6 +874,7 @@ mod tests {
             json!({"entry":"main.tsx","modules":{"main.tsx":""},"assets":{"main.tsx":""}}),
             json!({"entry":"main.tsx","modules":{"main.tsx":""},"assets":["a"]}),
             json!({"entry":"main.tsx","modules":{"main.tsx":""},"lock":7}),
+            json!({"entry":"a.png","modules":{"main.tsx":""},"assets":{"a.png":""}}),
         ] {
             assert!(Program::from_value(&program).is_err(), "{program}");
         }
