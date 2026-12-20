@@ -571,6 +571,7 @@ impl Deployment {
             signed: binding.is_some(),
             live_edits: false,
             restore_gap: false,
+            mount_reuse: false,
             interaction,
             presence: None,
             authority: authority.to_owned(),

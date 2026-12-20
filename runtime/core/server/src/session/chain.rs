@@ -190,6 +190,7 @@ pub(crate) fn direct(
         renders: Default::default(),
         live_edits: false,
         restore_gap: false,
+        mount_reuse: false,
         validity: 0,
         interaction: None,
         public_key: None,
