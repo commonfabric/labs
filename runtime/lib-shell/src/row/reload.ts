@@ -20,7 +20,9 @@ import {
   StorageUnavailable,
   type UnconfirmedAction,
 } from "../../../client/src/host/pending-events.ts";
+import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
 import {
+  directoryEndpoint,
   discontinuity,
   sessionSocket,
 } from "../../../client/src/host/transport.ts";
@@ -43,6 +45,52 @@ export interface Deployment {
 
   /** Transport for the description and immutable assets. */
   request?: typeof fetch;
+
+  /** Live channels owned by a shell tab, shared across its authenticated sessions. */
+  channels?: {
+    open(
+      login?: boolean,
+    ): { socket: WebSocket; homeRoot?: string; profileRoot?: string };
+    refresh(): Promise<void>;
+    close(): void;
+  };
+}
+
+/** Pins one shell startup and refreshes the signed endpoint on reconnect. */
+export async function browserDeployment(
+  base: URL,
+  pin?: string,
+): Promise<Deployment> {
+  let endpoint = await directoryEndpoint(base, pin);
+  const { identity, date, received } = endpoint;
+  let sockets = new SessionSockets();
+  return {
+    base,
+    identity,
+    // HTTP Date has whole-second precision. Device grants must be valid
+    // even if the page reloads during the second in which they were issued.
+    now: !pin && Number.isFinite(date)
+      ? () =>
+        BigInt(date + 1000 * Math.floor((performance.now() - received) / 1000))
+      : undefined,
+    channels: {
+      open(login) {
+        const { socket, homeRoot, profileRoot } = endpoint;
+        return { socket: sockets.open(socket, login), homeRoot, profileRoot };
+      },
+      async refresh() {
+        endpoint = await directoryEndpoint(base, identity);
+        sockets = new SessionSockets();
+      },
+      close: () => sockets.close(),
+    },
+  };
+}
+
+/** Uses the shell's connection when it owns the deployment. */
+export async function deviceSocket(server: Deployment) {
+  return server.channels?.open().socket ??
+    await sessionSocket(server.base.href, server.identity);
 }
 
 /** Verifies the complete build for mirrors or only the startup files for a tab. */

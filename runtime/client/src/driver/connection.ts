@@ -52,6 +52,9 @@ export interface SessionOptions {
 
   /** Separate read grant to the acting principal. */
   readonly readsFor?: Delegation;
+
+  /** The channel can release its own session on a shared socket. */
+  readonly releaseSession?: boolean;
 }
 
 /** Deliveries recorded in one authenticated session transcript. */
@@ -134,7 +137,11 @@ class Opening {
       clientNonce: this.nonce,
       signingKey: this.key.did,
       signature,
-      ...interactionFeatures(["base", "presence"]),
+      ...interactionFeatures(
+        this.options.releaseSession
+          ? ["base", "presence", "release-session"]
+          : ["base", "presence"],
+      ),
       chain: chain.map(encodeDelegation),
       scope: scope && encodeScope(scope),
       readsFor: readsFor && encodeDelegation(readsFor),

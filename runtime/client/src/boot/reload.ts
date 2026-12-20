@@ -8,12 +8,11 @@ import { verifyPrincipalSignature } from "../identity/mod.ts";
 import type { EndSession } from "../protocol/mod.ts";
 import { loadBuild } from "./manifest.ts";
 
-/** Reads the deployment's current build in publication order. */
-export async function newestBuild(
+/** Verifies a fresh same-authority description against the optional deployment pin. */
+export async function deploymentDescription(
   base: URL,
   identity?: string,
   request = fetch,
-  scope: "startup" | "complete" = "complete",
 ) {
   const response = await request(new URL("/.well-known/cf-server", base), {
     credentials: "omit",
@@ -21,6 +20,7 @@ export async function newestBuild(
     redirect: "error",
   });
   if (!response.ok) throw new Error("Server description unavailable");
+  const received = performance.now();
   const { signature, ...description } = await response.json();
   const bytes = new TextEncoder().encode(
     "cf-row/description\0" + base.host + "\0" + JSON.stringify(description),
@@ -34,6 +34,21 @@ export async function newestBuild(
       Uint8Array.fromHex(signature),
     )
   ) throw new Error("Invalid server description signature");
+  return {
+    description,
+    received,
+    date: Date.parse(response.headers.get("Date") ?? ""),
+  };
+}
+
+/** Reads the deployment's current build in publication order. */
+export async function newestBuild(
+  base: URL,
+  identity?: string,
+  request = fetch,
+  scope: "startup" | "complete" = "complete",
+) {
+  const { description } = await deploymentDescription(base, identity, request);
   const path = description.builds?.[0]?.manifest;
   if (
     typeof path !== "string" ||

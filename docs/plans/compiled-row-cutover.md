@@ -271,6 +271,15 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       for the initial test configuration and measurements. Gate the space
       arena, live Rust allocations and live SQLite bytes when available
       separately at 64 KiB per additional class. Report RSS separately.
+- [x] Share a verified server description and a WebSocket across the
+      shell's startup sessions when the server supports session release.
+      Fetch the selected build's worker and WebAssembly during sign-in.
+      Check the connection count and automatic recovery in Chrome.
+- [ ] Reduce the work of the first subscription to a cold space. Measure
+      full-space hydration separately from projection and check for
+      repeated reads of external values. Keep the cache bounded and
+      preserve instance membership and visibility checks. Follow the
+      [browser measurement procedure](../development/BENCHMARKS.md).
 - [ ] Rerun the [mail workload](../../runtime/core/workloads/mail/README.md)
       on Watershed at 215,000 and one million messages. At one million,
       improve bulk writes from 120 toward 400 rows/s and restart reads

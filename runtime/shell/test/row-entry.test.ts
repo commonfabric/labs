@@ -149,11 +149,6 @@ describe("Shipped row shell", () => {
                     protocols?: string | string[],
                   ) {
                     super(url, protocols);
-                    // Let the root session register Home before the device opens.
-                    if (refuse && registration) {
-                      registration = false;
-                      return;
-                    }
                     const finish = () =>
                       this.dispatchEvent(
                         new MessageEvent("message", {
@@ -163,6 +158,11 @@ describe("Shipped row shell", () => {
                     if (refuse) {
                       this.addEventListener("message", (event) => {
                         if (new Uint8Array(event.data)[5] === 15) {
+                          // Home registration and the device can share a socket.
+                          if (registration) {
+                            registration = false;
+                            return;
+                          }
                           event.stopImmediatePropagation();
                           finish();
                         }

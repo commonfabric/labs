@@ -14,6 +14,7 @@ import {
   spaceVerbs,
   type StructuralType,
 } from "@commonfabric/client/protocol";
+import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { chrome, run } from "../../client/integration/browser.ts";
@@ -563,7 +564,7 @@ describe("HistoryScrubberController", () => {
         expect(listing.kind).toBe("first");
         const next = reader.receive();
         await page.goto("about:blank");
-        const cleanup = await next;
+        const cleanup = await withStuckNet(next, "Discard on page exit");
         expect(
           cleanup.kind === "frame" && cleanup.deltas.some((d) => d.subId === 2),
         ).toBe(true);

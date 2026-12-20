@@ -644,8 +644,8 @@ export async function displayPanels(
           mountInline,
         );
         return async () => {
-          await stopInline();
-          await unmountHistory?.();
+          // Start both teardowns during pagehide, while the socket is open.
+          await Promise.all([unmountHistory?.(), stopInline()]);
         };
       }
       return unmountHistory;

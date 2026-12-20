@@ -9,6 +9,8 @@ import { spaceDigest, verifiedBuild } from "@commonfabric/lib-shell/row";
 import { type BuildManifest, decodeServerMessage } from "@commonfabric/client";
 import {
   decodeClientMessage,
+  decodeControl,
+  encodeControl,
   readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
@@ -1784,7 +1786,98 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
     expect(sizedBoxes.unsizedFallback).toBeGreaterThanOrEqual(400);
   }, true));
 
+it("discards an untouched preview on exit after opening History from a live view", () =>
+  withPatterns(async ({ page, install, open }) => {
+    const room = await install("patterns/examples/counter/main.tsx", "root");
+    const roomDigest = spaceDigest(room.split("/")[3]);
+    const discard = Promise.withResolvers<void>();
+    let exiting = false;
+    page.on("websocket", (socket) => {
+      socket.on("framesent", ({ payload }) => {
+        if (!exiting || typeof payload === "string" || payload[5] !== 41) {
+          return;
+        }
+        const event = decodeSigned(new Uint8Array(payload));
+        if (
+          event.kind === "event" &&
+          event.target.handler === spaceVerbs.discard &&
+          spaceDigest(didFromPublicKey(event.spaceId)) === roomDigest
+        ) discard.resolve();
+      });
+    });
+    await open(room);
+    const button = (name: string) =>
+      page.getByRole("button", { name, exact: true });
+    await button("+ Increment").click();
+    await page.getByText("Counter is the 1st number").waitFor();
+    await settled(page);
+    await page.getByRole("link", { name: "History" }).click();
+    await button("Step back").click();
+    await page.locator('fieldset[aria-busy="false"]').getByText(/Preview #/)
+      .waitFor();
+    exiting = true;
+    await page.goto("about:blank");
+    await withStuckNet(discard.promise, "History preview discard on page exit");
+  }));
+
 describe("row-assets", () => {
+  it("shares one connection and recovers once when all sessions restart", () =>
+    withPatterns(async ({ page, install, writer, open }) => {
+      const room = await install("patterns/examples/counter/main.tsx", "root");
+      await writer(room);
+      const increment = page.getByRole("button", { name: "+ Increment" });
+      let discoveries = 0;
+      let sockets = 0;
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/.well-known/cf-server") {
+          discoveries++;
+        }
+      });
+      page.on("websocket", () => sockets++);
+      await open(room);
+      await increment.waitFor();
+      await settled(page);
+      expect([discoveries, sockets]).toEqual([1, 1]);
+
+      // On reload the target directory owns slot zero. A server restart
+      // announces each closing in slot order on the same socket.
+      const recovered = Promise.withResolvers<void>();
+      let connections = 0;
+      const sessions: number[] = [];
+      let restart: (() => void) | undefined;
+      await page.routeWebSocket("**/*", (socket) => {
+        const peer = socket.connectToServer();
+        if (++connections === 1) {
+          peer.onMessage((bytes) => {
+            if (typeof bytes !== "string" && bytes[5] === 15) {
+              sessions.push(decodeControl(new Uint8Array(bytes)).session ?? 0);
+            }
+            socket.send(bytes);
+          });
+          restart = () => {
+            for (const session of sessions) {
+              socket.send(Buffer.from(encodeControl({
+                kind: "closing",
+                reason: "restart",
+                session,
+              })));
+            }
+          };
+        } else recovered.resolve();
+      });
+      await page.reload();
+      await increment.waitFor();
+      await settled(page);
+      expect(sessions).toEqual([0, 1, 2]);
+      if (!restart) throw new Error("Missing directory connection");
+      restart();
+      await withStuckNet(recovered.promise, "Directory reconnect");
+      await increment.click();
+      await page.getByText("Counter is the 1st number").waitFor();
+      await settled(page);
+      expect([discoveries, connections]).toEqual([3, 2]);
+    }, true));
+
   it("renders an exported view while Home is still loading", () =>
     withPatterns(async ({ page, install, writer, open }) => {
       const room = await install("patterns/examples/counter/main.tsx", "root");

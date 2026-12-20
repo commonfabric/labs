@@ -450,7 +450,7 @@ export class DeviceIdentity {
       ...(core
         ? { clientKind: "engine" as const, core }
         : { clientKind: "row" as const }),
-      ...interactionFeatures(understands),
+      ...interactionFeatures([...understands, "release-session"]),
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.did,
       signature: this.#key.sign(
@@ -483,7 +483,7 @@ export class DeviceIdentity {
         );
         const binding = checkedWelcome(
           encodeControl(welcome),
-          0,
+          welcome.session ?? 0,
           anchor,
           welcome.offers,
         );

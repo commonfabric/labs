@@ -1,6 +1,7 @@
 /** Browser entry for canonical row addresses and fragment-only invitations. */
 
 import {
+  browserDeployment,
   connectDevice,
   type Deployment,
   type DeviceConnection,
@@ -59,30 +60,14 @@ export function sendRowAction(
 
 /** Pins a same-origin deployment before sending a device proof. */
 async function deployment(): Promise<Deployment> {
-  const base = new URL(location.origin);
-  let now: Deployment["now"];
-  let identity = document.querySelector<HTMLMetaElement>("meta[name=server]")
+  const pin = document.querySelector<HTMLMetaElement>("meta[name=server]")
     ?.content;
-  if (!identity) {
-    const response = await fetch("/.well-known/cf-server", {
-      credentials: "omit",
-      redirect: "error",
-      cache: "no-store",
-    });
-    if (!response.ok) throw new Error("Server description unavailable");
-    const date = Date.parse(response.headers.get("Date") ?? "");
-    if (Number.isFinite(date)) {
-      const received = performance.now();
-      // HTTP Date has whole-second precision. A device link with a finer
-      // start time can appear to be in the future on an immediate reload.
-      now = () =>
-        BigInt(date + 1000 * Math.floor((performance.now() - received) / 1000));
-    }
-    identity = (await response.json()).identity;
-  }
-  if (!identity) throw new Error("Deployment identity unavailable");
-  spaceDigest(identity);
-  return { base, identity, now };
+  const server = await browserDeployment(
+    new URL(location.origin),
+    pin || undefined,
+  );
+  spaceDigest(server.identity);
+  return server;
 }
 
 /** Keeps the worker and core together when the entry uses a signed listing. */
@@ -262,15 +247,17 @@ async function browserRuntime(
 
   /** Rechecks the pinned deployment after the requested restart interval. */
   async function reconnect() {
+    // A restart can end every session on a connection. Retire the whole
+    // group before the remaining close notices can start another recovery.
+    server.channels?.close();
+    connections.clear();
     if (restartDelay !== undefined) {
       const delay = restartDelay;
       restartDelay = undefined;
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
       if (stopped || ending) return;
-      if ((await deployment()).identity !== server.identity) {
-        throw new Error("Deployment identity changed");
-      }
     }
+    await server.channels?.refresh();
     if (!stopped && !ending) await session.boot();
   }
 
@@ -282,16 +269,18 @@ async function browserRuntime(
       (connection) => {
         connection.socket.addEventListener(
           "close",
-          () => connections.delete(did),
+          () => {
+            if (connections.get(did) === pending) connections.delete(did);
+          },
           { once: true },
         );
-        if (stopped) {
+        if (stopped || connections.get(did) !== pending) {
           connection.socket.close();
         }
         return connection;
       },
     ).catch((error) => {
-      connections.delete(did);
+      if (connections.get(did) === pending) connections.delete(did);
       throw error;
     });
     connections.set(did, pending);
@@ -327,6 +316,31 @@ async function browserRuntime(
   }
   const record: RecordStatement = (verb, bytes) =>
     recordFor(rootDevice, verb, bytes);
+  let registration: Promise<boolean> | undefined;
+
+  /** A directory write can retire an engine. Finish registration before
+   * subscribing, while the target directory authenticates independently.
+   */
+  async function register(statement: unknown) {
+    if (statement instanceof Uint8Array) {
+      try {
+        await record("record-delegation", statement.slice());
+        await statements.update(
+          statementKey,
+          (current) =>
+            current instanceof Uint8Array &&
+              current.length === statement.length &&
+              current.every((byte, i) => byte === statement[i])
+              ? undefined
+              : current,
+        );
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
   const origin = document.querySelector<HTMLMetaElement>(
     "meta[name=embedding-origin]",
   )?.content;
@@ -346,13 +360,14 @@ async function browserRuntime(
       return () => {
         stopped = true;
         release();
-        for (const connection of connections.values()) {
-          connection.then((c) => c.socket.close(), () => {});
-        }
+        server.channels?.close();
       };
     },
     peer: {
       async connect() {
+        if (current) {
+          registration = register(await statements.read(statementKey));
+        }
         primary = await connect(
           current ? localSpace(current.address) : principal,
         );
@@ -369,26 +384,9 @@ async function browserRuntime(
       async subscribeFresh() {
         if (!current) return;
         release();
-        // A directory write can retire an open engine. Record the new
-        // device before subscribing to the root on its own socket.
-        let pending = false;
-        const statement = await statements.read(statementKey);
-        if (statement instanceof Uint8Array) {
-          try {
-            await record("record-delegation", statement.slice());
-            await statements.update(
-              statementKey,
-              (current) =>
-                current instanceof Uint8Array &&
-                  current.length === statement.length &&
-                  current.every((byte, i) => byte === statement[i])
-                  ? undefined
-                  : current,
-            );
-          } catch {
-            pending = true;
-          }
-        }
+        const pending =
+          await (registration ?? register(await statements.read(statementKey)));
+        registration = undefined;
         const whenAllSettled = async () => {
           await pattern?.whenSettled();
           await Promise.all(
