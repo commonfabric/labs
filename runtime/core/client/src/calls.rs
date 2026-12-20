@@ -178,9 +178,7 @@ impl Client {
         if target.export.needs_person {
             return Err(usage("This verb requires a person").into());
         }
-        lease
-            .submit_target(&mut outage, target, args, id, None, &mut |_| Ok(false))
-            .await
+        Box::pin(lease.submit_target(&mut outage, target, args, id, None, &mut |_| Ok(false))).await
     }
 
     pub(crate) async fn call_inner(
@@ -200,8 +198,7 @@ impl Client {
         {
             return Err("Unexpected space interface".into());
         }
-        self.submit_target(&mut outage, t, args, id, required_surface, confirm)
-            .await
+        Box::pin(self.submit_target(&mut outage, t, args, id, required_surface, confirm)).await
     }
 
     /// Confirms (if reviewed), journals and sends the call once, then
@@ -273,17 +270,16 @@ impl Client {
             .await?
         };
         let bytes = ClientMessage::Event(event).encode_scoped(self.branch)?;
-        let first = self
-            .submit_once(
-                id,
-                &t.address,
-                &t.export.name,
-                (args, instances),
-                bytes,
-                reserved,
-            )
-            .await;
-        self.settle_busy(outage, id, first).await
+        let first = Box::pin(self.submit_once(
+            id,
+            &t.address,
+            &t.export.name,
+            (args, instances),
+            bytes,
+            reserved,
+        ))
+        .await;
+        Box::pin(self.settle_busy(outage, id, first)).await
     }
 
     /// A recipient may have no membership until this event commits.

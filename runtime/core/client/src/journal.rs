@@ -479,10 +479,8 @@ impl Client {
         reserved: bool,
     ) -> Result<LabeledOutcome> {
         let mut outage = self.outage(BusyKind::Write);
-        let first = self
-            .submit_once(id, address, verb, args, bytes, reserved)
-            .await;
-        self.settle_busy(&mut outage, id, first).await
+        let first = Box::pin(self.submit_once(id, address, verb, args, bytes, reserved)).await;
+        Box::pin(self.settle_busy(&mut outage, id, first)).await
     }
 
     /// Journals and sends a write once.
@@ -522,7 +520,7 @@ impl Client {
             Ok(entry)
         })
         .await??;
-        self.transmit(entry, false).await
+        Box::pin(self.transmit(entry, false)).await
     }
 
     fn entry(&self, id: Id) -> Result<Entry> {
@@ -597,8 +595,8 @@ impl Client {
     /// Waits out `busy` replies as the busy retry policy allows.
     pub async fn replay_labeled(&mut self, id: Id) -> Result<LabeledOutcome> {
         let mut outage = self.outage(BusyKind::Write);
-        let first = self.replay_once(id).await;
-        self.settle_busy(&mut outage, id, first).await
+        let first = Box::pin(self.replay_once(id)).await;
+        Box::pin(self.settle_busy(&mut outage, id, first)).await
     }
 
     /// While the journaled write `id` is answered `busy` (`result`), waits
@@ -632,7 +630,7 @@ impl Client {
             // Busy, it was not admitted: resend it without asking first.
             self.busy.lock().unwrap().insert(id);
             outage.pause(after, wait).await;
-            result = self.replay_once(id).await;
+            result = Box::pin(self.replay_once(id)).await;
         }
     }
 
@@ -647,7 +645,7 @@ impl Client {
             return self.record(entry, result).await;
         }
         self.resolve_instances(&entry).await?;
-        self.transmit(entry, true).await
+        Box::pin(self.transmit(entry, true)).await
     }
 
     // CALL-10. A missing receipt only licenses replay within retained history.
@@ -1227,7 +1225,7 @@ impl Client {
                         || e.downcast_ref::<ClientError>()
                             .is_some_and(ClientError::is_unreachable)) =>
             {
-                let mut next = self.reopened().await?;
+                let mut next = Box::pin(self.reopened()).await?;
                 if (needs_edits && !next.lock_edits)
                     || next.deployment != self.deployment
                     || next.principal != self.principal
