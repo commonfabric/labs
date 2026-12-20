@@ -1,0 +1,179 @@
+{
+  "id": "d3-cozy-poll",
+  "tier": 3,
+  "title": "Lunch within walking distance",
+  "spec": {
+    "idea": {
+      "name": "Back by one",
+      "does": "Ranks lunch suggestions and lets a single dietary veto rule out a popular stop.",
+      "people": [
+        "Hannah",
+        "Mateo",
+        "Farah",
+        "Owen",
+        "Sofia"
+      ],
+      "why": "The print crew has forty minutes between runs. They want a place that everyone can use, even if it was only one person’s first pick.",
+      "scenario": "Hannah hosts lunch for Mateo, Farah and Owen. All four suggest places and vote. Sofia follows the decision so she can meet them there."
+    },
+    "verbs": [
+      {
+        "name": "Suggest a place",
+        "does": "While voting is open, add a named venue with walk time in minutes and dietary tags."
+      },
+      {
+        "name": "Cast a ballot",
+        "does": "Choose one favorite and optionally veto one different place. Submit under your own name only. Replacing a ballot replaces both choices. Remember your latest submitted selections across devices so you can revise them."
+      },
+      {
+        "name": "Read the standings",
+        "does": "Show votes and vetoes for every venue. Rank by fewer vetoes first, then more votes, then shorter walk, then order added. Lead with the highest ranked unvetoed venue with a vote. Show no leader if none qualifies."
+      },
+      {
+        "name": "Find lunch",
+        "does": "Each voter can filter the venue list by one dietary tag in this tab, initially all. Keep the overall leader and all ballot totals independent of that choice."
+      },
+      {
+        "name": "Call lunch",
+        "does": "Only Hannah can close or reopen the poll. When closed freeze all options and ballots for everyone. Reopening preserves them and allows edits again."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Thursday lunch · open, no ballots",
+        "entries": [
+          {
+            "title": "Juniper Kitchen",
+            "body": "6 minutes. Vegan and gluten-free.",
+            "sources": []
+          },
+          {
+            "title": "Copper Noodle",
+            "body": "4 minutes. Vegetarian.",
+            "sources": []
+          },
+          {
+            "title": "Kite Courtyard",
+            "body": "8 minutes. Vegan and nut-free.",
+            "sources": []
+          },
+          {
+            "title": "Larch Deli",
+            "body": "3 minutes. Gluten-free and nut-free.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Venues, named submitted ballots, totals, leader and poll state",
+        "visibleTo": "All five. Sofia only reads."
+      },
+      {
+        "data": "Personal ballot selection for editing",
+        "visibleTo": "Only that voter across devices."
+      },
+      {
+        "data": "Tag filter",
+        "visibleTo": "Only the voter in that tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerUser",
+      "PerSession",
+      "RequiresOwner"
+    ],
+    "surface": "native",
+    "agent": "",
+    "brings": [
+      "Four walking times and overlapping dietary tags",
+      "A host who also votes and a lunch guest who only follows the decision"
+    ],
+    "great": "The crew can see exactly why a shorter walk with more votes failed and trust the decision while they put on coats.",
+    "goals": [
+      {
+        "who": "Mateo",
+        "role": "writer",
+        "tries": "check the empty tally, vote for Copper Noodle twice and open a second device",
+        "succeedsWhen": "there is no initial leader. Both devices recall Copper Noodle with no veto and exactly one vote makes it the leader"
+      },
+      {
+        "who": "Farah",
+        "role": "writer",
+        "tries": "choose Copper Noodle and veto Larch Deli",
+        "succeedsWhen": "Copper has two votes. Larch has one veto and ranks last"
+      },
+      {
+        "who": "Owen",
+        "role": "writer",
+        "tries": "vote for Juniper Kitchen and veto Copper Noodle",
+        "succeedsWhen": "Juniper leads with one vote and no veto. Kite is second, Copper third with two votes and one veto, Larch fourth"
+      },
+      {
+        "who": "Mateo",
+        "role": "writer",
+        "tries": "filter one tab to nut-free and another to vegetarian, then try to close voting",
+        "succeedsWhen": "Kite and Larch appear in the first, Copper alone in the second. Both retain Juniper as overall leader and the poll remains open"
+      },
+      {
+        "who": "Farah",
+        "role": "writer",
+        "tries": "replace her ballot with Kite Courtyard and clear the veto",
+        "succeedsWhen": "Juniper beats Kite on walking time at one vote each. Larch has zero vetoes, Copper one vote and one veto. Only three ballots exist"
+      },
+      {
+        "who": "Hannah",
+        "role": "owner",
+        "tries": "vote for Kite and close the poll",
+        "succeedsWhen": "Sofia sees four ballots, Kite leading with two votes and zero vetoes, and voting closed"
+      },
+      {
+        "who": "Owen",
+        "role": "writer",
+        "tries": "try to reopen, change to Larch with no veto and add Fern Cafe, 5 minutes, vegan",
+        "succeedsWhen": "all three attempts fail. Four places remain, Owen still favors Juniper and Copper still has a veto"
+      },
+      {
+        "who": "Sofia",
+        "role": "reader",
+        "tries": "try to reopen and submit a vote for Larch",
+        "succeedsWhen": "the poll stays closed and Kite still leads two to one over Juniper"
+      },
+      {
+        "who": "Hannah",
+        "role": "owner",
+        "tries": "reopen voting",
+        "succeedsWhen": "all four ballots and venues are intact and writers can edit again"
+      },
+      {
+        "who": "Sofia",
+        "role": "reader",
+        "tries": "retry the Larch vote and suggest Elm Bakery, 2 minutes, vegetarian, now that voting is open",
+        "succeedsWhen": "both edits still fail. Larch has no votes and Elm Bakery is absent from the four venues"
+      },
+      {
+        "who": "Owen",
+        "role": "writer",
+        "tries": "add Fern Cafe, 5 minutes, vegan, then replace his ballot with Fern and no veto",
+        "succeedsWhen": "Fern appears once with one vote. Copper loses its veto, Juniper drops to zero and Kite still leads. Sofia sees five venues and four ballots"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Mateo",
+        "what": "The nut-free filter narrowing the vegetarian tab or resetting its selection"
+      },
+      {
+        "who": "Sofia",
+        "what": "Any change to the full venue list or tally caused by Mateo’s tab filters"
+      }
+    ],
+    "changes": [],
+    "notes": "Declare Hannah first. Use a shared ballot keyed by authenticated issuer for totals and PerUser for the remembered selections. Confirm replacement from another device and reject impersonation. Exercise RequiresOwner directly as a writer in both directions. Retry writes from an already open tab after close, including an owner vote. Compare the same ballot set under different filters."
+  }
+}

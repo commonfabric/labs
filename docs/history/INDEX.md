@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Pattern language evaluation findings](scripts/pattern-evals/crr/LANGUAGE-IMPROVEMENTS.md) — 2026-12-19, authoring, compiler and test runner findings from the builder evaluation suites.
+
 - [Compiled row runtime wave 55 audit](development/compiled-row-audit-wave55.md) — 2026-12-13; cutover readiness, evidence and open findings.
 - [Compiled row runtime wave 53 audit](development/compiled-row-audit-wave53.md) — 2026-12-13; cutover readiness, evidence and open findings.
 - [Compiled row runtime wave 50 audit](development/compiled-row-audit-wave50.md) — 2026-12-13; cutover readiness, evidence and open findings.

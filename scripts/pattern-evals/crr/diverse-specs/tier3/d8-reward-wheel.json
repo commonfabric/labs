@@ -1,0 +1,180 @@
+{
+  "id": "d8-reward-wheel",
+  "tier": 3,
+  "title": "Weighted game break",
+  "spec": {
+    "idea": {
+      "name": "Spin between rounds",
+      "does": "Picks the next break game from weighted slices and keeps a shared record of every draw.",
+      "people": [
+        "Ximena",
+        "Beto",
+        "Owen"
+      ],
+      "why": "The club wants short games to come up more often and a way to explain the draw when a favorite sits out.",
+      "scenario": "Ximena sets up the games and Beto spins between rounds. Either can adjust the choices. Owen announces each result from the shared history.",
+      "look": "Arrange bright wedges clockwise under a fixed brass pointer. Make each arc proportional to its active weight. A tap in the center sends the wheel spinning, with a tick at each passing edge. Slow to a clean stop inside the chosen wedge and light up its label. Keep the last result and running counts legible beside it."
+    },
+    "verbs": [
+      {
+        "name": "Prepare the wheel",
+        "does": "Add a uniquely named active game at the end. Switch any game on or off and adjust its weight. Require positive whole weights on both creation and edits. Only active slices occupy the wheel. Show active and total slice counts."
+      },
+      {
+        "name": "Spin",
+        "does": "Use the draw rule below with the current active weights. A tap requests one draw. Record its number, game and spinner once, then animate that result. Refuse a spin on an empty wheel without advancing the sequence."
+      },
+      {
+        "name": "Read the record",
+        "does": "Show the history in draw order and the number of wins for every game, including those now resting. Keep past results fixed through weight and activity changes."
+      },
+      {
+        "name": "Tidy the list",
+        "does": "In each player’s tab switch the settings list between all and active only. Start at all. Leave the wheel, totals and history unchanged."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Games in wheel order",
+        "entries": [
+          {
+            "title": "Charades",
+            "body": "Weight 3. Starts active.",
+            "label": "Charades",
+            "weight": 3,
+            "active": true,
+            "sources": []
+          },
+          {
+            "title": "Word chain",
+            "body": "Weight 2. Starts active.",
+            "label": "Word chain",
+            "weight": 2,
+            "active": true,
+            "sources": []
+          },
+          {
+            "title": "Marbles",
+            "body": "Weight 1. Starts active.",
+            "label": "Marbles",
+            "weight": 1,
+            "active": true,
+            "sources": []
+          },
+          {
+            "title": "Quick sketch",
+            "body": "Weight 4. Starts active.",
+            "label": "Quick sketch",
+            "weight": 4,
+            "active": true,
+            "sources": []
+          },
+          {
+            "title": "Dominoes",
+            "body": "Weight 2. Starts inactive.",
+            "label": "Dominoes",
+            "weight": 2,
+            "active": false,
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Club draw rule",
+        "entries": [
+          {
+            "title": "Ticket strip",
+            "body": "Give each active game as many consecutive tickets as its weight in wheel order. Number tickets from zero.",
+            "sources": []
+          },
+          {
+            "title": "Draw sequence",
+            "body": "Start with no spins and zero wins. Add three to the number of previous successful spins and take the remainder after division by the total active weight. Use that ticket. With a fixed wheel this visits every ticket once per cycle.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Games, weights, active states, draw history and win counts",
+        "visibleTo": "All three. Only Ximena and Beto edit or spin."
+      },
+      {
+        "data": "Settings list filter",
+        "visibleTo": "Only the player using that tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerSession",
+      "guest"
+    ],
+    "surface": "native-with-guest",
+    "agent": "",
+    "brings": [
+      "Five weighted choices with one resting game",
+      "A reproducible ticket sequence and a shared scorebook"
+    ],
+    "great": "Owen hears the wheel slow down and sees the same choice under the pointer and in the record, even when the games change between rounds.",
+    "goals": [
+      {
+        "who": "Beto",
+        "role": "writer",
+        "tries": "show active only in one tab and all games in another, then tap the wheel once",
+        "succeedsWhen": "four of five games are active. Dominoes appears only in the full list. The ten tickets give Word chain ticket 3. Ticks slow and the pointer stops on Word chain. Owen sees draw 1 by Beto and one win"
+      },
+      {
+        "who": "Ximena",
+        "role": "writer",
+        "tries": "try to set Charades to zero and add Tiles at −2, then turn off Word chain, set Marbles to 3 and add Relay at 2",
+        "succeedsWhen": "neither invalid edit sticks. Four of six games are active with weights 3, 3, 4 and 2 in order. Word chain retains its one win"
+      },
+      {
+        "who": "Ximena",
+        "role": "writer",
+        "tries": "spin with the new weights",
+        "succeedsWhen": "ticket 4 of twelve lands inside Marbles. Draw 2 names Ximena and Marbles has one win. Beto’s short list excludes Word chain and Dominoes"
+      },
+      {
+        "who": "Beto",
+        "role": "writer",
+        "tries": "spin again and reopen the board",
+        "succeedsWhen": "ticket 5 lands on Marbles again. The wheel spins again even for the same result. The record shows Word chain once followed by Marbles twice. Reopening adds no spin"
+      },
+      {
+        "who": "Owen",
+        "role": "reader",
+        "tries": "try to spin, enable Dominoes and raise Relay to 5",
+        "succeedsWhen": "the history stays at three entries, Dominoes stays inactive and Relay still weighs 2"
+      },
+      {
+        "who": "Ximena",
+        "role": "writer",
+        "tries": "turn off Charades, Marbles, Quick sketch and Relay, then tap to spin",
+        "succeedsWhen": "zero of six games are active. The wheel gives an empty indication without motion or ticks and the three past results remain"
+      },
+      {
+        "who": "Beto",
+        "role": "writer",
+        "tries": "enable Dominoes alone in the full list and spin from the short list",
+        "succeedsWhen": "both tabs show one active game. Draw 4 by Beto stops on Dominoes. Marbles has two wins, Word chain and Dominoes have one each and the other three have zero"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Beto",
+        "what": "His active-only setting hiding resting games in his full tab"
+      },
+      {
+        "who": "Owen",
+        "what": "Any change to game order, weights, history or draw outcome caused by Beto filtering settings"
+      }
+    ],
+    "changes": [],
+    "notes": "Create a separate fixture owner. Compute tickets and append history in a native handler using shared state. A typed guest requests a spin without choosing the outcome. Verify the first ticket sits exactly on the boundary after Charades. Inspect native rejection paths as well as real taps, proportional arcs, deceleration, audible edge ticks and pointer alignment in a browser. Compare identical draws with different settings filters and ensure rerendering a result adds no history."
+  }
+}

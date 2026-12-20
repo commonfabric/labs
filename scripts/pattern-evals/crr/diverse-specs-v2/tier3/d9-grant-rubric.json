@@ -1,0 +1,184 @@
+{
+  "id": "d9-grant-rubric",
+  "tier": 3,
+  "title": "Community grant jury",
+  "spec": {
+    "idea": {
+      "name": "Score before the table talks",
+      "does": "Lets three jury members score community project proposals privately against weighted criteria, then reveals the combined table once the chair opens discussion.",
+      "people": [
+        "Nadia",
+        "Tariq",
+        "Sora",
+        "Bram"
+      ],
+      "why": "Nadia chairs the neighborhood micro-grant panel. Scoring privately before anyone sees the others prevents the loudest voice from anchoring the room, while weighted totals make trade-offs transparent.",
+      "scenario": "Nadia sets the criteria weights and opens or locks the reveal. Tariq and Sora enter private scores (1 to 5) and short private memos on each proposal. Bram observes for the council once the panel opens results."
+    },
+    "verbs": [
+      {
+        "name": "Set criteria weights",
+        "does": "Only Nadia (owner) can adjust each criterion's positive whole weight (1 to 10) or add a new proposal with a unique title and requested amount. Refuse zero or negative weights and duplicate proposal titles."
+      },
+      {
+        "name": "Score privately",
+        "does": "Each writer (Nadia, Tariq, Sora) records a 1 to 5 whole-number score per criterion on any proposal and an optional private memo. Updating replaces only that juror's previous score or memo. Keep every unrevealed score and memo strictly private to its author."
+      },
+      {
+        "name": "Submit my ballot",
+        "does": "Each juror explicitly publishes their current scores into the shared table (memos stay private forever). Until a juror submits, or before Nadia opens the reveal, nobody else sees that juror's scores or derived totals."
+      },
+      {
+        "name": "Open or close reveal",
+        "does": "Only Nadia (owner) switches the round between Sealed and Revealed. While Sealed, no juror or observer can see another juror's scores, combined averages or rankings. When Revealed, everyone sees submitted scores, weighted totals per proposal and rank order (ties broken by proposal order)."
+      },
+      {
+        "name": "Focus a proposal",
+        "does": "In each person's tab, select a proposal to inspect or show All. Start at All without affecting any other tab or shared state."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Criteria",
+        "entries": [
+          {
+            "title": "Local reach",
+            "body": "Weight 3.",
+            "name": "Local reach",
+            "weight": 3,
+            "sources": []
+          },
+          {
+            "title": "Feasibility",
+            "body": "Weight 2.",
+            "name": "Feasibility",
+            "weight": 2,
+            "sources": []
+          },
+          {
+            "title": "Durability",
+            "body": "Weight 1.",
+            "name": "Durability",
+            "weight": 1,
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Proposals",
+        "entries": [
+          {
+            "title": "Tool library shed",
+            "body": "Requested 1200 EUR.",
+            "name": "Tool library shed",
+            "amount": 1200,
+            "sources": []
+          },
+          {
+            "title": "Night market benches",
+            "body": "Requested 900 EUR.",
+            "name": "Night market benches",
+            "amount": 900,
+            "sources": []
+          },
+          {
+            "title": "Rainwater planters",
+            "body": "Requested 1500 EUR.",
+            "name": "Rainwater planters",
+            "amount": 1500,
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Scoring rule",
+        "entries": [
+          {
+            "title": "Weighted total",
+            "body": "For each submitted ballot on a proposal, multiply each criterion score (1 to 5) by its current criterion weight and sum. A proposal's revealed score is the sum of submitted weighted totals divided by the number of submitted ballots for that proposal (or 0 when none submitted).",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Proposals, criteria weights and round phase (Sealed or Revealed)",
+        "visibleTo": "All four. Only Nadia edits weights, adds proposals or toggles reveal."
+      },
+      {
+        "data": "Draft scores before submission and personal memos",
+        "visibleTo": "Only the juror who wrote them. Personal memos never become shared even after reveal."
+      },
+      {
+        "data": "Submitted scores, combined weighted scores and rankings",
+        "visibleTo": "Everyone only after Nadia switches the round to Revealed. While Sealed, no other person sees them or any derived rank or count."
+      },
+      {
+        "data": "Proposal focus filter",
+        "visibleTo": "Only the viewer in that tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerUser",
+      "PerSession",
+      "Confidential",
+      "RequiresOwner"
+    ],
+    "surface": "native",
+    "agent": "",
+    "brings": [
+      "Three proposals and three weighted criteria",
+      "Sealed private scoring before owner-controlled reveal"
+    ],
+    "great": "Tariq and Sora can revise scores freely in private with personal memos, and once Nadia opens the reveal, changing a criterion weight recalculates rankings immediately while memos stay private.",
+    "goals": [
+      {
+        "who": "Tariq",
+        "role": "writer",
+        "tries": "score Tool library shed (5, 4, 3) with private memo 'Strong volunteer crew', score Night market benches (3, 5, 4), and submit his ballot while the round is still Sealed",
+        "succeedsWhen": "Tariq sees his own scores and memo; weighted total for Tool library shed is 5*3+4*2+3*1=26 and Night market benches is 3*3+5*2+4*1=23; Sora and Bram see neither Tariq's scores nor his memo while Sealed"
+      },
+      {
+        "who": "Sora",
+        "role": "writer",
+        "tries": "try to open the reveal, try to change Local reach weight to 5, then score Tool library shed (2, 3, 5) and Night market benches (5, 4, 4) with private memo 'Benches help seniors' and submit",
+        "succeedsWhen": "Sora's owner-only attempts are refused; round remains Sealed and Local reach stays 3; Sora sees her own scores and memo"
+      },
+      {
+        "who": "Nadia",
+        "role": "owner",
+        "tries": "add proposal 'Bike repair stand' (800 EUR), reject duplicate 'Tool library shed' and weight 0 on Feasibility, then open the reveal",
+        "succeedsWhen": "four proposals exist, invalid edits are rejected, and once Revealed Bram sees Tool library shed average (26+17)/2 = 21.5 and Night market benches average (23+27)/2 = 25 ranked first, with zero memos exposed"
+      },
+      {
+        "who": "Nadia",
+        "role": "owner",
+        "tries": "raise Durability weight from 1 to 4 while Revealed",
+        "succeedsWhen": "weighted scores recalculate immediately: Tool library shed becomes ((5*3+4*2+3*4)+(2*3+3*2+5*4))/2 = (35+32)/2 = 33.5 and Night market benches becomes ((3*3+5*2+4*4)+(5*3+4*2+4*4))/2 = (35+39)/2 = 37"
+      },
+      {
+        "who": "Bram",
+        "role": "reader",
+        "tries": "focus 'Night market benches' in his tab and attempt to score or submit",
+        "succeedsWhen": "Bram's focus isolates Night market benches without affecting Nadia's view, and his write attempts are refused"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Sora",
+        "what": "Tariq's private draft scores, his submitted scores while Sealed, or his private memo 'Strong volunteer crew' at any time"
+      },
+      {
+        "who": "Bram",
+        "what": "Any unrevealed scores while Sealed, or any juror's private memo before or after reveal"
+      }
+    ],
+    "changes": [],
+    "notes": "Test secrecy with two distinct confidential worlds (different private memos and different unrevealed scores) verifying identical public views while Sealed and identical public views after Reveal when only private memos differ."
+  }
+}
