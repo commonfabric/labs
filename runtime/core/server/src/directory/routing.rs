@@ -37,6 +37,18 @@ use crate::{
 
 type Packet = (Vec<u8>, OwnedSemaphorePermit);
 type Scheduled = (Option<tokio::time::Instant>, Packet);
+type StagedFrame = (Vec<u8>, bool);
+
+struct ActiveStage {
+    id: u64,
+    frames: Vec<StagedFrame>,
+}
+
+#[derive(Default)]
+struct PeerStages {
+    next_id: u64,
+    spaces: BTreeMap<SpaceId, Vec<ActiveStage>>,
+}
 
 /// The socket selects against other work. Retain a pending packet across
 /// canceled receives so a later reply cannot overtake a tick-shaped delta.
@@ -129,6 +141,7 @@ pub(crate) struct Peer {
     token: [u8; 32],
     pub closed: CancellationToken,
     output: mpsc::Sender<Scheduled>,
+    staged: Mutex<PeerStages>,
     capacity: Arc<Semaphore>,
     pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
     pub(super) rooms:
@@ -208,6 +221,7 @@ impl Peer {
                 presence_reads: Default::default(),
                 token,
                 output,
+                staged: Mutex::default(),
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
@@ -314,31 +328,42 @@ impl Peer {
         self.enqueue(bytes, false)
     }
 
+    pub(super) fn send_for(&self, space: SpaceId, bytes: Vec<u8>) {
+        self.enqueue_for(Some(space), bytes, false)
+    }
+
     pub(super) fn enqueue(&self, bytes: Vec<u8>, delta: bool) {
-        let mut payload = Some((bytes, delta));
-        STAGES.with(|stages| {
-            let mut stack = stages.borrow_mut();
-            if let Some(active) = stack.active.last_mut()
-                && let Some((bytes, delta)) = payload.take()
+        self.enqueue_for(None, bytes, delta)
+    }
+
+    pub(super) fn enqueue_for(&self, space: Option<SpaceId>, bytes: Vec<u8>, delta: bool) {
+        if let Some(space) = space {
+            let mut stages = self.staged.lock().unwrap();
+            if let Some(active) = stages
+                .spaces
+                .get_mut(&space)
+                .and_then(|stack| stack.last_mut())
             {
-                active.frames.push(StagedFrame {
-                    sink: PeerSink {
-                        output: self.output.clone(),
-                        capacity: self.capacity.clone(),
-                        closed: self.closed.clone(),
-                    },
-                    bytes,
-                    delta,
-                });
+                active.frames.push((bytes, delta));
+                return;
             }
-        });
-        if let Some((bytes, delta)) = payload {
-            self.enqueue_now(bytes, delta);
         }
+        self.enqueue_now(bytes, delta);
     }
 
     fn enqueue_now(&self, bytes: Vec<u8>, delta: bool) {
-        enqueue_to(&self.output, &self.capacity, &self.closed, bytes, delta);
+        let at = delta.then(|| next_frame(tokio::time::Instant::now()));
+        let Ok(permit) = self
+            .capacity
+            .clone()
+            .try_acquire_many_owned(bytes.len() as u32)
+        else {
+            self.closed.cancel();
+            return;
+        };
+        if self.output.try_send((at, (bytes, permit))).is_err() {
+            self.closed.cancel();
+        }
     }
 
     pub(super) fn refuse(&self, request: &Request) {
@@ -1070,121 +1095,84 @@ fn finish_permit(permit: &mut Option<WritePermit>) -> Result<(), crate::intercon
     }
 }
 
-struct PeerSink {
-    output: mpsc::Sender<Scheduled>,
-    capacity: Arc<Semaphore>,
-    closed: CancellationToken,
-}
-
-fn enqueue_to(
-    output: &mpsc::Sender<Scheduled>,
-    capacity: &Arc<Semaphore>,
-    closed: &CancellationToken,
-    bytes: Vec<u8>,
-    delta: bool,
-) {
-    let at = delta.then(|| next_frame(tokio::time::Instant::now()));
-    let Ok(permit) = capacity.clone().try_acquire_many_owned(bytes.len() as u32) else {
-        closed.cancel();
-        return;
-    };
-    if output.try_send((at, (bytes, permit))).is_err() {
-        closed.cancel();
-    }
-}
-
-struct StagedFrame {
-    sink: PeerSink,
-    bytes: Vec<u8>,
-    delta: bool,
-}
-
-struct ActiveStage {
-    id: u64,
-    frames: Vec<StagedFrame>,
-}
-
-struct StageStack {
-    next_id: u64,
-    active: Vec<ActiveStage>,
-}
-
-thread_local! {
-    static STAGES: std::cell::RefCell<StageStack> = const {
-        std::cell::RefCell::new(StageStack {
-            next_id: 0,
-            active: Vec::new(),
-        })
-    };
-}
-
-/// Buffers outbound frames emitted on the current turn's thread across a
-/// multi-step commit until `WritePermit::finish` confirms the host still owns
-/// the space, then releases them in exact order. Scoped to the turn (not the
-/// peer) so concurrent or overlapping turns on different spaces that share a
-/// peer never overwrite or drop each other's frames.
+/// Buffers outbound frames emitted for one `SpaceId` across a multi-step commit
+/// until `WritePermit::finish` confirms the host still owns the space, then
+/// releases them in exact order. Keyed per `(Peer, SpaceId)` as a stack of
+/// uniquely identified stages so:
+/// - frames emitted for this space from background engine threads during the
+///   turn stay ordered behind the author's receipt, and
+/// - concurrent or overlapping turns on other spaces (or nested turns on the
+///   same space) sharing a peer never overwrite or drop each other's frames.
 struct StageGuard {
-    id: u64,
-    active: bool,
-    // `!Send`: a stage guard is strictly synchronous and must never cross an
-    // `.await` boundary onto another thread.
-    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+    space: SpaceId,
+    peers: Vec<(Arc<Peer>, u64)>,
 }
 
 impl StageGuard {
-    fn begin() -> Self {
-        let id = STAGES.with(|stages| {
-            let mut stack = stages.borrow_mut();
-            stack.next_id += 1;
-            let id = stack.next_id;
-            stack.active.push(ActiveStage {
-                id,
-                frames: Vec::new(),
-            });
-            id
-        });
+    fn for_peers(space: SpaceId, peers: impl IntoIterator<Item = Arc<Peer>>) -> Self {
+        let mut seen = BTreeSet::new();
+        let mut registered = Vec::new();
+        for peer in peers {
+            if !seen.insert(peer.id) {
+                continue;
+            }
+            let id = {
+                let mut stages = peer.staged.lock().unwrap();
+                stages.next_id += 1;
+                let id = stages.next_id;
+                stages.spaces.entry(space).or_default().push(ActiveStage {
+                    id,
+                    frames: Vec::new(),
+                });
+                id
+            };
+            registered.push((peer, id));
+        }
         Self {
-            id,
-            active: true,
-            _not_send: std::marker::PhantomData,
+            space,
+            peers: registered,
         }
     }
 
+    fn begin(space: SpaceId, peer: &Arc<Peer>, live: &Live) -> Self {
+        let peers = std::iter::once(peer.clone()).chain(
+            live.subscribers
+                .values()
+                .filter_map(|subscriber| subscriber.peer.upgrade()),
+        );
+        Self::for_peers(space, peers)
+    }
+
+    fn take_stage(peer: &Peer, space: SpaceId, id: u64) -> Vec<StagedFrame> {
+        let mut stages = peer.staged.lock().unwrap();
+        let Some(stack) = stages.spaces.get_mut(&space) else {
+            return Vec::new();
+        };
+        let frames = stack
+            .iter()
+            .rposition(|s| s.id == id)
+            .map(|idx| stack.remove(idx).frames)
+            .unwrap_or_default();
+        if stack.is_empty() {
+            stages.spaces.remove(&space);
+        }
+        frames
+    }
+
     fn flush(mut self) {
-        self.active = false;
-        let frames = STAGES.with(|stages| {
-            let mut stack = stages.borrow_mut();
-            stack
-                .active
-                .iter()
-                .rposition(|s| s.id == self.id)
-                .map(|idx| stack.active.remove(idx).frames)
-                .unwrap_or_default()
-        });
-        for frame in frames {
-            enqueue_to(
-                &frame.sink.output,
-                &frame.sink.capacity,
-                &frame.sink.closed,
-                frame.bytes,
-                frame.delta,
-            );
+        for (peer, id) in self.peers.drain(..) {
+            for (bytes, delta) in Self::take_stage(&peer, self.space, id) {
+                peer.enqueue_now(bytes, delta);
+            }
         }
     }
 }
 
 impl Drop for StageGuard {
     fn drop(&mut self) {
-        if !self.active {
-            return;
+        for (peer, id) in self.peers.drain(..) {
+            let _ = Self::take_stage(&peer, self.space, id);
         }
-        self.active = false;
-        STAGES.with(|stages| {
-            let mut stack = stages.borrow_mut();
-            if let Some(idx) = stack.active.iter().rposition(|s| s.id == self.id) {
-                stack.active.remove(idx);
-            }
-        });
     }
 }
 
@@ -3644,8 +3632,8 @@ impl Shared {
                         subscriber.refresh_presence(id, peer);
                     }
                     if let Some((instance, installed, view)) = issues {
-                        let stage = StageGuard::begin();
-                        peer.send(bytes);
+                        let stage = StageGuard::begin(id, peer, live);
+                        peer.send_for(id, bytes);
                         slot.update(|live| {
                             let (mut live, changed) = live.fire_issues(
                                 Some(peer),
@@ -3677,8 +3665,8 @@ impl Shared {
                         return Ok(());
                     }
                     if let Some(activation) = activation {
-                        let stage = StageGuard::begin();
-                        peer.send(bytes);
+                        let stage = StageGuard::begin(id, peer, live);
+                        peer.send_for(id, bytes);
                         slot.update(|live| {
                             live.activate(peer, m.sub_id, activation, &self.policy)
                         })?;
@@ -4003,7 +3991,7 @@ impl Shared {
                 let deleted = live.core.deleted();
                 let needs_followup = inserted_member.is_some() || deleted;
                 let stage = if committed && needs_followup {
-                    Some(StageGuard::begin())
+                    Some(StageGuard::begin(id, peer, live))
                 } else {
                     if committed && let Err(refusal) = finish_permit(permit) {
                         return peer.refuse_permit(&request, refusal);
@@ -4751,7 +4739,8 @@ impl Live {
                 ids.end(self.core.space_id(), sub);
             }
         }
-        peer.enqueue(
+        peer.enqueue_for(
+            Some(self.core.space_id()),
             bytes,
             matches!(&message, ServerMessage::Frame(f) if !f.deltas.is_empty()),
         );
@@ -4762,7 +4751,11 @@ impl Live {
             engine.published(peer, batch);
         }
         if !rebased.is_empty() {
-            peer.enqueue(frame().encode_live(self.generation, &[], &rebased)?, true);
+            peer.enqueue_for(
+                Some(self.core.space_id()),
+                frame().encode_live(self.generation, &[], &rebased)?,
+                true,
+            );
         }
         Ok(())
     }
@@ -5900,19 +5893,22 @@ export const Work = pattern((s: PatternState<State>) => {
         Ok(())
     }
 
-    /// Regression test for 1.A5: two overlapping stage guards on one peer
-    /// (whether interleaved on one thread or running concurrently on two
-    /// threads for different spaces) must never overwrite or lose staged frames.
+    /// Regression test for 1.A5: overlapping stage guards on one peer (same
+    /// space or concurrent turns on two different spaces, plus cross-thread
+    /// engine delivery for a staged space) must never overwrite, reorder, or
+    /// lose staged frames.
     #[tokio::test]
     async fn overlapping_stage_guards_on_one_peer_do_not_lose_frames() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, mut out) = connect(&host);
+        let space_a = [0xAA; 32];
+        let space_b = [0xBB; 32];
 
-        // 1. Overlapping guards interleaved on one thread.
-        let stage_a = StageGuard::begin();
-        peer.send(vec![0xA1]);
-        let stage_b = StageGuard::begin();
-        peer.send(vec![0xB1]);
+        // 1. Overlapping guards interleaved on the same space.
+        let stage_a = StageGuard::for_peers(space_a, [peer.clone()]);
+        peer.send_for(space_a, vec![0xA1]);
+        let stage_b = StageGuard::for_peers(space_a, [peer.clone()]);
+        peer.send_for(space_a, vec![0xB1]);
         stage_b.flush();
         stage_a.flush();
         let mut got = vec![];
@@ -5924,7 +5920,7 @@ export const Work = pattern((s: PatternState<State>) => {
             "a staged frame was lost: received {got:?}"
         );
 
-        // 2. Concurrent turns on two OS threads targeting the same peer.
+        // 2. Concurrent turns on two different spaces sharing one peer.
         let both_begun = Arc::new(std::sync::Barrier::new(2));
         let both_sent = Arc::new(std::sync::Barrier::new(2));
         std::thread::scope(|scope| {
@@ -5932,9 +5928,9 @@ export const Work = pattern((s: PatternState<State>) => {
             let b1 = both_begun.clone();
             let s1 = both_sent.clone();
             let t1 = scope.spawn(move || {
-                let stage = StageGuard::begin();
+                let stage = StageGuard::for_peers(space_a, [p1.clone()]);
                 b1.wait();
-                p1.send(vec![0xC1]);
+                p1.send_for(space_a, vec![0xC1]);
                 s1.wait();
                 stage.flush();
             });
@@ -5942,9 +5938,9 @@ export const Work = pattern((s: PatternState<State>) => {
             let b2 = both_begun.clone();
             let s2 = both_sent.clone();
             let t2 = scope.spawn(move || {
-                let stage = StageGuard::begin();
+                let stage = StageGuard::for_peers(space_b, [p2.clone()]);
                 b2.wait();
-                p2.send(vec![0xD1]);
+                p2.send_for(space_b, vec![0xD1]);
                 s2.wait();
                 stage.flush();
             });
@@ -5959,6 +5955,30 @@ export const Work = pattern((s: PatternState<State>) => {
             concurrent.contains(&vec![0xC1]) && concurrent.contains(&vec![0xD1]),
             "a concurrently staged frame was lost: received {concurrent:?}"
         );
+
+        // 3. Cross-thread delivery for the same space (as engine.rs delivers
+        // follow-up deltas from its worker thread) stays staged behind the
+        // turn's receipt until flush.
+        let stage = StageGuard::for_peers(space_a, [peer.clone()]);
+        peer.send_for(space_a, vec![0xE1]);
+        std::thread::scope(|scope| {
+            let p = peer.clone();
+            scope.spawn(move || p.send_for(space_a, vec![0xE2]));
+        });
+        assert!(
+            out.try_recv().is_err(),
+            "cross-thread frame for the staged space bypassed StageGuard"
+        );
+        stage.flush();
+        let mut ordered = vec![];
+        while let Ok((bytes, _)) = out.try_recv() {
+            ordered.push(bytes);
+        }
+        assert_eq!(
+            ordered,
+            vec![vec![0xE1], vec![0xE2]],
+            "receipt must precede cross-thread follow-up delta"
+        );
         Ok(())
     }
 
@@ -5969,12 +5989,14 @@ export const Work = pattern((s: PatternState<State>) => {
     async fn refused_stage_does_not_drop_another_spaces_frames() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, mut out) = connect(&host);
+        let space_a = [0xAA; 32];
+        let space_b = [0xBB; 32];
 
-        // 1. Overlapping staged guards: A is refused (dropped), B flushes.
-        let stage_a = StageGuard::begin();
-        peer.send(vec![0xA1]);
-        let stage_b = StageGuard::begin();
-        peer.send(vec![0xB1]);
+        // 1. Overlapping staged guards for two spaces: A is refused (dropped), B flushes.
+        let stage_a = StageGuard::for_peers(space_a, [peer.clone()]);
+        peer.send_for(space_a, vec![0xA1]);
+        let stage_b = StageGuard::for_peers(space_b, [peer.clone()]);
+        peer.send_for(space_b, vec![0xB1]);
         drop(stage_a);
         stage_b.flush();
         let mut got = vec![];
@@ -5983,8 +6005,9 @@ export const Work = pattern((s: PatternState<State>) => {
         }
         assert_eq!(got, vec![vec![0xB1]], "B's committed frame was dropped");
 
-        // 2. Concurrent threads: Thread 1 holds an open stage (later refused)
-        // while Thread 2 publishes an unstaged frame to the same peer.
+        // 2. Concurrent threads: Thread 1 holds an open stage on space A (later
+        // refused) while Thread 2 publishes an unstaged frame for space B to
+        // the same peer.
         let stage_open = Arc::new(std::sync::Barrier::new(2));
         let other_sent = Arc::new(std::sync::Barrier::new(2));
         std::thread::scope(|scope| {
@@ -5992,8 +6015,8 @@ export const Work = pattern((s: PatternState<State>) => {
             let o1 = stage_open.clone();
             let s1 = other_sent.clone();
             let t1 = scope.spawn(move || {
-                let stage_a = StageGuard::begin();
-                p1.send(vec![0xA2]);
+                let stage_a = StageGuard::for_peers(space_a, [p1.clone()]);
+                p1.send_for(space_a, vec![0xA2]);
                 o1.wait();
                 s1.wait();
                 drop(stage_a);
@@ -6003,7 +6026,7 @@ export const Work = pattern((s: PatternState<State>) => {
             let s2 = other_sent.clone();
             let t2 = scope.spawn(move || {
                 o2.wait();
-                p2.send(vec![0xB2]);
+                p2.send_for(space_b, vec![0xB2]);
                 s2.wait();
             });
             t1.join().unwrap();

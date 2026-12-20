@@ -1770,7 +1770,7 @@ impl Engine {
                                 )
                             )
                         {
-                            peer.send(bytes);
+                            peer.send_for(self.id, bytes);
                         } else {
                             let delta = match &message {
                                 Ok(ServerMessage::Frame(frame)) => !frame.deltas.is_empty(),
@@ -1791,7 +1791,7 @@ impl Engine {
                             } else {
                                 with_generation(bytes, generation)?
                             };
-                            peer.enqueue(bytes, delta);
+                            peer.enqueue_for(Some(self.id), bytes, delta);
                         }
                     }
                 }
