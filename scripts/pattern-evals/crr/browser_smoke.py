@@ -55,7 +55,7 @@ def wait_for_server(server, port):
         raise RuntimeError(f"cf serve did not report {listening}")
 
 
-def infer_input_bindings(pattern_dir, owner_did, title):
+def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF):
     """Inspect pattern state/input interface across pattern sources to supply defaults for required inputs."""
     main_tsx = pattern_dir / "main.tsx"
     if not main_tsx.is_file():
@@ -63,6 +63,8 @@ def infer_input_bindings(pattern_dir, owner_did, title):
     main_text = main_tsx.read_text("utf-8", errors="replace")
     type_name = None
     for pat in (
+        # A file may define a helper pattern before the entry point.
+        r"\bexport\s+default\s+pattern\s*\(\s*\(\s*\w+\s*:\s*PatternState\s*<\s*(\w+)",
         r"pattern\s*<\s*(\w+)",
         r"PatternState\s*<\s*(\w+)",
     ):
@@ -111,9 +113,19 @@ def infer_input_bindings(pattern_dir, owner_did, title):
         for match in re.finditer(r"""//[^\n]*|/\*.*?\*/|\bUserRole\s*<\s*["'](\w+)["']\s*>""", src, re.S)
         if match[1]
     }
+    # Split adjacent properties outside quotes and comments. find_body
+    # ends at the first closing brace, so skip any nested record it starts.
+    token = re.compile(
+        r"""(?P<quoted>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+        r"""|(?P<skip>//[^\n]*|/\*.*?\*/|\{.*)"""
+        r"""|;|,(?=\s*\w+\??\s*:)""",
+        re.S,
+    )
+    body = token.sub(lambda m: m["quoted"] or (" " if m["skip"] else "\n"), body)
     bindings = {}
+    principals = set()
     for line in body.splitlines():
-        line = re.sub(r"//.*", "", line).strip().rstrip(";,")
+        line = line.strip().rstrip(";,")
         if not line:
             continue
         m = re.match(r"^(\w+)(\??)\s*:\s*(.+)$", line)
@@ -135,7 +147,17 @@ def infer_input_bindings(pattern_dir, owner_did, title):
         elif t.endswith("[]") or t.startswith("Array<"):
             bindings[field] = []
         elif t == "Principal":
-            bindings[field] = owner_did
+            if field in bindings:
+                continue
+            did = owner_did
+            if principals:
+                # Keep the roles distinct. Only the owner joins the space.
+                with tempfile.TemporaryDirectory(prefix="crr-role-") as tmp:
+                    did = json.loads(run_cli([cf_bin, "keygen", Path(tmp) / "role.key"]))["did"]
+                if did in principals:
+                    raise RuntimeError("Repeated identity for distinct principal inputs")
+            principals.add(did)
+            bindings[field] = did
         elif t == "number":
             bindings[field] = 1
         elif t == "boolean":
@@ -409,7 +431,7 @@ def deploy(cf_bin, ws_origin, owner_key, journal_dir, owner_did, item):
 
     space = cli("create")["address"]
     lineage = cli("save", "--first", space, item["pattern_dir"] / "main.tsx")["lineage"]
-    bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"])
+    bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"], cf_bin=cf_bin)
     try:
         inst = cli("instantiate", "--bindings", json.dumps(bindings), space, lineage)
     except RuntimeError:

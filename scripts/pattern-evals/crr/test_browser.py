@@ -53,6 +53,37 @@ class BrowserChecks(unittest.TestCase):
             "caregivers": ["owner"], "mentors": ["owner"],
         })
 
+    def test_scalar_roles_get_distinct_identities_in_declaration_order(self):
+        (self.item / "main.tsx").write_text("""
+            type Helper = { author: Principal };
+            const helper = pattern((s: PatternState<Helper>) => ({}));
+            type State = {
+              team: Principal[]; west: Principal; east: Principal;
+              label: Default<string, "Hidden; extra: Principal; text">;
+              reserve?: Principal; /* ignored: Principal; */ referee: Principal,
+              substitute: Principal | undefined; // hidden: Principal;
+              records: Default<{ name: string; author: Principal }[], []>;
+            };
+            export default pattern((s: PatternState<State>) => ({}));
+        """)
+        (self.item / "main.test.tsx").write_text("type State = { unexpected: Principal };")
+        keys = []
+
+        def keygen(args):
+            executable, command, key = args
+            self.assertEqual((executable, command), ("pinned-cf", "keygen"))
+            key.write_text("fixture")
+            keys.append(key)
+            return json.dumps({"did": f"role-{len(keys)}"})
+
+        with patch.object(browser, "run_cli", side_effect=keygen):
+            got = browser.infer_input_bindings(self.item, "owner", "Team", cf_bin="pinned-cf")
+        self.assertEqual(got, {
+            "team": ["owner"], "west": "owner", "east": "role-1", "referee": "role-2",
+        })
+        self.assertEqual(len(keys), 2)
+        self.assertTrue(all(not key.exists() for key in keys))
+
     def test_accepts_only_bounded_named_actions_and_an_explicit_outcome(self):
         valid = probe(steps=[
             {"action": "fill", "name": "Item", "value": "Tray"},
