@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use commonfabric_core_ir::plan::{ExecutablePlan, decode_executable};
+use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
@@ -349,11 +349,7 @@ impl ReplayPlan {
     }
 
     pub(super) fn persist(&self, db: &Database, hash: &[u8; 32]) -> Result<()> {
-        db.execute(
-            "INSERT OR IGNORE INTO plans (hash, executable) VALUES (?, ?)",
-            params![hash, self.bytes],
-        )?;
-        Ok(())
+        crate::binding::retain_plan_frame(db, PlanHash(*hash), &self.bytes)
     }
 }
 
