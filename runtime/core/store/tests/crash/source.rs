@@ -736,6 +736,64 @@ fn succession_is_ordered_by_install_and_adds_no_cold_wake_reads() {
     assert_eq!(bytes, [links[0].encode().unwrap()]);
 }
 
+#[test]
+fn source_history_refuses_a_valid_executable_under_the_wrong_key() -> crate::binding::Result<()> {
+    use crate::binding::Error;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history.sqlite");
+    let [(first, original), (second, successor), ..] = upgrades();
+    let key = hash(&first);
+    let mut store = Store::open(&path)?;
+    store.install_plan_with_source(&first, Some(&original))?;
+    assert_eq!(store.source_history(key)?, [(key, original.bundle_hash)]);
+    store.park()?;
+
+    let replace = |plan| -> crate::binding::Result<()> {
+        Connection::open(&path)?.execute(
+            "UPDATE plans SET executable = ?",
+            [encode_executable(plan)?],
+        )?;
+        Ok(())
+    };
+    replace(&second)?;
+    let mut store = Store::open(&path)?;
+    assert!(matches!(
+        store.source_history(key),
+        Err(Error::Format("Retained plan hash mismatch"))
+    ));
+    store.park()?;
+
+    // The first source write on a legacy store reconstructs its predecessor.
+    Connection::open(&path)?.execute_batch("DROP TABLE plan_history")?;
+    store = Store::open(&path)?;
+    assert!(matches!(
+        store.install_plan_with_source(&second, Some(&successor)),
+        Err(Error::Format("Retained plan hash mismatch"))
+    ));
+    store.park()?;
+    assert_eq!(
+        Connection::open(&path)?.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='plan_history'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )?,
+        0
+    );
+
+    replace(&first)?;
+    store = Store::open(&path)?;
+    store.install_plan_with_source(&second, Some(&successor))?;
+    assert_eq!(
+        store.source_history(key)?,
+        [
+            (key, original.bundle_hash),
+            (hash(&second), successor.bundle_hash)
+        ]
+    );
+    Ok(())
+}
+
 fn upgrades() -> [(ExecutablePlan, SourceBundleRecord); 4] {
     [1, 2, 3, 4].map(|version| {
         let mut next = plan();

@@ -2,11 +2,11 @@
 //! statement history together in the source's batch transaction.
 
 use super::*;
-use crate::binding::{fetch_blob, retain_blob};
+use crate::binding::{decode_retained_plan, fetch_blob, retain_blob};
 use commonfabric_core_identity::releases::{Action, PublicationStatement};
 use commonfabric_core_ir::{
     bundle::{SourceManifest, content_hash},
-    plan::{EffectId, ExecutablePlan, PlanHash, VerbId, decode_executable},
+    plan::{EffectId, ExecutablePlan, PlanHash, VerbId},
 };
 
 pub use crate::schema::admin::Audience;
@@ -310,7 +310,7 @@ fn installed(db: &Database, hash: PlanHash) -> Result<(ExecutablePlan, Option<Ha
         )?
         .pop()
         .ok_or(Error::Format("Missing published plan"))?;
-    Ok((decode_executable(&bytes)?, bundle))
+    Ok((decode_retained_plan(hash, &bytes)?, bundle))
 }
 
 /// Executables stay in the plan catalog. Pin the lock and source blobs so

@@ -469,24 +469,33 @@ impl TextMerges {
     }
 }
 
-/// Checks the stored address against the original frame, one revision at a time.
-/// Replay can still need revisions that no current installation uses.
+/// Verifies the exact stored frame before using its declarations (PLAN-58).
+pub(crate) fn decode_retained_plan(key: PlanHash, bytes: &[u8]) -> Result<ExecutablePlan> {
+    let (plan, hash) = decode_hashed_executable(bytes).map_err(|error| Error::Plan(error.rule))?;
+    if hash != key {
+        return Err(Error::Format("Retained plan hash mismatch"));
+    }
+    Ok(plan)
+}
+
+/// Reads the hash and executable at the start of a plan catalog row.
+fn retained_plan_row(row: &rusqlite::Row<'_>) -> Result<(PlanHash, ExecutablePlan)> {
+    let key = PlanHash(row.get(0)?);
+    let bytes = row
+        .get_ref(1)?
+        .as_blob()
+        .map_err(|_| Error::Format("Invalid retained executable"))?;
+    Ok((key, decode_retained_plan(key, bytes)?))
+}
+
+/// Visits one revision at a time, including plans needed only for replay.
 fn visit_retained_plans(
     db: &Database,
     mut visit: impl FnMut(PlanHash, ExecutablePlan),
 ) -> Result<()> {
     db.scan("SELECT hash, executable FROM plans", [], |row| {
-        let key = PlanHash(row.get(0)?);
-        let bytes = row
-            .get_ref(1)?
-            .as_blob()
-            .map_err(|_| Error::Format("Invalid retained executable"))?;
-        let (plan, hash) =
-            decode_hashed_executable(bytes).map_err(|error| Error::Plan(error.rule))?;
-        if hash != key {
-            return Err(Error::Format("Retained plan hash mismatch"));
-        }
-        visit(hash, plan);
+        let (key, plan) = retained_plan_row(row)?;
+        visit(key, plan);
         Ok(true)
     })
 }
