@@ -805,7 +805,9 @@ collaboration were compared against the real-time targets:
   `save`, LIFE-66) carries an inline 3,309-byte ML-DSA-65 signature by the
   session's signing key, referencing `session_slot` (`CONN-26`,
   [IDENT-1](22-identity-and-delegation.md#principals)) so the 1,952-byte
-  public key is never repeated per message. An ordinary event signs
+  public key is never repeated per message. The signature covers the
+  `Sig_structure` that IDENT-1 gives a key-indexed session signature, and
+  the statement below is its payload. An ordinary event signs
   `"cf-event-v2\0"` (an event from a guest frame signs
   `"cf-guest-event-v2\0"` with the frame's cumulative taint label,
   LABEL-107) over `session_anchor` (CONN-26), the 32-byte `space_digest`

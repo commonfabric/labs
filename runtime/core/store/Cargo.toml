@@ -26,6 +26,7 @@ server = [
 ]
 
 [dependencies]
+commonfabric-core-cose = { path = "../cose" }
 arc-swap = { version = "1.9", optional = true }
 commonfabric-core-ir = { path = "../ir", default-features = false }
 commonfabric-core-kernel = { path = "../kernel", default-features = false }

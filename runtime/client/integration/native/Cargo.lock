@@ -168,6 +168,7 @@ version = "0.0.0"
 dependencies = [
  "arc-swap",
  "cc",
+ "commonfabric-core-cose",
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",

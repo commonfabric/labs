@@ -55,7 +55,11 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   signature_ pairs a `session_slot` ([CONN-26](17-connection-and-compatibility.md))
   or `signer_id` ([STORE-86](06-store-and-commit.md)) with the same raw
   signature verified against the bound ML-DSA-65 key
-  ([CLIENT-112](09-client-and-rendering.md), D52). Every signature is made
+  ([CLIENT-112](09-client-and-rendering.md), D52). A key-indexed session
+  signature covers the `Sig_structure` of a `COSE_Sign1` whose detached
+  payload is the statement the message gives it, so what is signed names
+  the algorithm. A message carries the signature alone, and a space's log
+  stores it inside that `COSE_Sign1`. Every signature is made
   under the empty ML-DSA context, where that specification signs in the
   context of the signer's identifier, and a signature made in that context
   is refused. The one statement signed in that context, with the key ahead

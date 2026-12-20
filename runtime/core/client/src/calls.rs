@@ -400,7 +400,7 @@ impl Client {
                 commonfabric_core_identity::sha256,
             )
             .map_err(|_| "Invalid reviewed action")?;
-        signed.signature = self.credentials.signer.try_sign(&payload)?.to_vec();
+        signed.signature = self.credentials.signer.try_sign_indexed(&payload)?.to_vec();
         signed.encode().map_err(|_| "Invalid review proof".into())
     }
 }

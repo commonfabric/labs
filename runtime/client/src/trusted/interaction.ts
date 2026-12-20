@@ -9,6 +9,7 @@ import {
   type SigningKey,
   verifySignature,
 } from "../identity/mod.ts";
+import { coseToBeSigned } from "../protocol/cose.ts";
 import {
   type Bytes,
   FrameReader,
@@ -762,7 +763,7 @@ export function sign(
 ): Signed {
   return {
     ...i,
-    signature: key.sign(signingPayload(i, anchor, sealTarget)),
+    signature: key.sign(coseToBeSigned(signingPayload(i, anchor, sealTarget))),
   };
 }
 export function verify(
@@ -790,7 +791,7 @@ export function verify(
     i.signature.length === 3309 &&
     verifySignature(
         key,
-        signingPayload(i, session.sessionAnchor, sealTarget),
+        coseToBeSigned(signingPayload(i, session.sessionAnchor, sealTarget)),
         i.signature,
       ) !== undefined;
 }

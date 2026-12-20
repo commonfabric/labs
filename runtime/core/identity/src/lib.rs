@@ -230,6 +230,15 @@ impl SigningKey {
         self.raw_signature(payload, &[0; 32], &[])
     }
 
+    /// Makes a key-indexed session signature, which [`verify_indexed`]
+    /// checks: the signature of the `Sig_structure` of a `COSE_Sign1` whose
+    /// detached payload is `payload`. A message carries the signature alone,
+    /// and a space's log stores it inside that `COSE_Sign1`.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+    pub fn try_sign_indexed(&self, payload: &[u8]) -> Result<Signature, IdentityError> {
+        self.try_sign(&cose::to_be_signed(payload))
+    }
+
     /// Makes an old-style proof: one signed in the ML-DSA context of this
     /// key's DID, with the public key ahead of the signature. Every
     /// statement of this runtime is signed under the empty context and
@@ -368,7 +377,9 @@ pub fn mac128(key: &[u8; 32], bytes: &[u8]) -> [u8; 16] {
     tag[..16].try_into().unwrap()
 }
 
-/// Verifies the raw IDENT-1 signature with the authenticated slot's key.
+/// Verifies a key-indexed session signature with the authenticated slot's
+/// key. The signature covers the `Sig_structure` of a `COSE_Sign1` whose
+/// detached payload is `payload`, so what is signed names the algorithm.
 pub fn verify_indexed(
     key: &PublicKey,
     expected_slot: u16,
@@ -379,7 +390,7 @@ pub fn verify_indexed(
     if slot != expected_slot {
         return Err(IdentityError::KeyMismatch);
     }
-    verify_signature(key, payload, signature)?;
+    verify_signature(key, &cose::to_be_signed(payload), signature)?;
     Ok(())
 }
 
