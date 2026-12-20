@@ -11,7 +11,7 @@ import { loadBuild } from "./manifest.ts";
 /** Signals a failed description transfer that the shell can retry. */
 export class DeploymentUnavailable extends Error {}
 
-/** Signed response handed to the selected build during one navigation. */
+/** Signed response gathered while a navigation loads its shell module. */
 export interface SignedDescription {
   /** Origin that served the description. */
   readonly origin: string;
@@ -68,7 +68,29 @@ export async function deploymentDescription(
   request = fetch,
   initial?: SignedDescription,
 ) {
-  const signed = initial ?? await readDescription(base, request);
+  if (initial) {
+    const checked = verifyDescription(base, identity, initial);
+    // The module download can outlast the description's signed lifetime.
+    const age = performance.now() - initial.received;
+    const lifetime = checked.description.validFor;
+    if (Number.isSafeInteger(lifetime) && age >= 0 && age < lifetime) {
+      return checked;
+    }
+    identity ??= checked.description.identity;
+  }
+  return verifyDescription(
+    base,
+    identity,
+    await readDescription(base, request),
+  );
+}
+
+/** Checks the signed authority and optional pin before using any metadata. */
+function verifyDescription(
+  base: URL,
+  identity: string | undefined,
+  signed: SignedDescription,
+) {
   if (signed.origin !== base.origin) {
     throw new Error("Unexpected deployment origin");
   }

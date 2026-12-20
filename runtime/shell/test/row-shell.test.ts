@@ -7,7 +7,7 @@ import {
   hostProofBytes,
   RowSession,
 } from "@commonfabric/lib-shell/row";
-import { interaction } from "@commonfabric/client";
+import { interaction, type SignedDescription } from "@commonfabric/client";
 import {
   type Bytes,
   decodeResolution,
@@ -328,6 +328,43 @@ function invitations() {
 }
 
 describe("Row shell browser", () => {
+  it("scrubs a device link while the initial description is in flight", async () => {
+    const url = "https://shell.invalid/app?panel=unknown";
+    using page = browser(url);
+    const key = new SigningKey();
+    const description = {
+      identity: key.did,
+      socket: "/socket",
+      validFor: 60_000,
+    };
+    const signature = key.sign(new TextEncoder().encode(
+      "cf-row/description\0shell.invalid\0" + JSON.stringify(description),
+    )).toHex();
+    const restore = installGlobals({
+      document: { ...document, querySelector: () => ({ content: key.did }) },
+    });
+    try {
+      const pending = Promise.withResolvers<SignedDescription>();
+      const opening = startRowShell(url, undefined, undefined, pending.promise);
+      page.location.hash = "#k=" + "A".repeat(43);
+      globalThis.dispatchEvent(new Event("hashchange"));
+      expect(page.location.href).toBe(url);
+      pending.resolve({
+        origin: page.location.origin,
+        received: performance.now(),
+        date: Date.now(),
+        body: JSON.stringify({ ...description, signature }),
+      });
+      await opening;
+      expect(page.requests).toEqual([]);
+      expect(page.body.children.map((node) => node.textContent))
+        .toEqual(["Unknown panel"]);
+    } finally {
+      globalThis.dispatchEvent(new Event("pagehide"));
+      restore();
+    }
+  });
+
   it("checks the page pin on both sides of a build update before using a device link", async () => {
     const key = new SigningKey();
     const pin = new SigningKey().did;

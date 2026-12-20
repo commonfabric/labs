@@ -10,6 +10,7 @@ import { type BuildManifest, decodeServerMessage } from "@commonfabric/client";
 import {
   decodeClientMessage,
   decodeControl,
+  decodeResolution,
   encodeControl,
   readSpaceArguments,
   spaceVerbs,
@@ -1872,7 +1873,7 @@ describe("row-assets", () => {
       await page.reload();
       await increment.waitFor();
       await settled(page);
-      expect(sessions).toEqual([0, 1, 2]);
+      expect(sessions).toEqual([0, 1]);
       if (!restart) throw new Error("Missing directory connection");
       // A transient outage can outlast the socket and the first discovery.
       await page.route(
@@ -1941,9 +1942,22 @@ describe("row-assets", () => {
       await writer(room);
       const did = room.split("/")[3];
       const events: string[] = [];
+      const clients: string[] = [];
+      const lookups = new Map<string, number>();
       page.on("websocket", (socket) => {
         socket.on("framesent", ({ payload }) => {
-          if (typeof payload !== "string" && payload[5] === 41) {
+          if (typeof payload === "string") return;
+          if (payload[5] === 14) {
+            const proof = decodeControl(new Uint8Array(payload));
+            if (proof.kind === "open") clients.push(proof.clientKind);
+          }
+          if (payload[5] === 20) {
+            const read = decodeResolution(new Uint8Array(payload));
+            if (read.kind === "resolve") {
+              lookups.set(read.address.split("/")[3], read.session ?? 0);
+            }
+          }
+          if (payload[5] === 41) {
             const event = decodeSigned(new Uint8Array(payload));
             if (event.kind === "event") {
               events.push(spaceDigest(didFromPublicKey(event.spaceId)));
@@ -1973,12 +1987,20 @@ describe("row-assets", () => {
       );
       expect(events.length).toBeGreaterThan(0);
       expect(events).not.toContain(spaceDigest(did));
+      // Initial sign-in also proves ownership of Home with the root key.
+      expect(clients).toEqual(["row", "row", "engine"]);
+      clients.length = 0;
+      lookups.clear();
       events.length = 0;
       await page.setViewportSize({ width: 375, height: 740 });
       await page.reload();
       await counter.waitFor();
       await picker.click();
       await listing.waitFor();
+      expect(clients).toEqual(["row", "engine"]);
+      expect(lookups.has(did)).toBe(true);
+      expect(lookups.size).toBe(2);
+      expect(new Set(lookups.values())).toEqual(new Set([0]));
       expect(await listing.count()).toBe(1);
       expect(events).toEqual([]);
       await page.getByRole("link", { name: "Personal space" }).click();

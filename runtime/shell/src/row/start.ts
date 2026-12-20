@@ -5,6 +5,7 @@
  * `mountAddress`, and nothing here touches its page.
  */
 
+import type { SignedDescription } from "@commonfabric/client";
 import {
   DeviceIdentity,
   type DeviceRequest,
@@ -29,7 +30,11 @@ export {
   startRowShell,
 };
 
-const script = document.querySelector<HTMLScriptElement>(
+const script = document.querySelector<
+  HTMLScriptElement & {
+    cfDescription?: Promise<SignedDescription | undefined>;
+  }
+>(
   "script[data-worker][data-wasm]",
 );
 if (script?.src === import.meta.url) {
@@ -40,6 +45,10 @@ if (script?.src === import.meta.url) {
     history.replaceState(null, "", "/join");
   }
   const { worker, wasm } = script.dataset;
+  const initialDescription = Object.hasOwn(script, "cfDescription")
+    ? script.cfDescription
+    : undefined;
+  delete script.cfDescription;
   // Warm the immutable worker and core while the directory connects.
   // Their consumers retry through the normal loading path on a cache miss.
   if (
@@ -61,5 +70,6 @@ if (script?.src === import.meta.url) {
     initial,
     worker && wasm ? { worker, wasm } : undefined,
     link,
+    initialDescription,
   );
 }

@@ -14,6 +14,7 @@ import { spaceDatabase } from "../../scripts/space-path.ts";
 import { bindSigningSocket } from "../host/transport.ts";
 import { parseDid, SigningKey } from "../identity/mod.ts";
 import {
+  type Bytes,
   decodeClientMessage,
   decodeDescription,
   decodeResolution,
@@ -21,7 +22,7 @@ import {
   encodeResolution,
   FrameWriter,
 } from "../protocol/mod.ts";
-import { decodeSigned } from "../trusted/interaction.ts";
+import { decodeSigned, spaceDigest, verify } from "../trusted/interaction.ts";
 import { RowDriver } from "./mod.ts";
 
 /** Writes the add verb's single integer field in event-record order. */
@@ -106,7 +107,231 @@ async function runServer(
   });
 }
 
+/** Opens the principal's own space on a device socket. */
+function signedDirectory(socket: WebSocket, key: SigningKey) {
+  const binding = { sessionSlot: 0, sessionAnchor: new Uint8Array(32) };
+  bindSigningSocket(
+    socket,
+    {
+      kind: "welcome",
+      principal: key.did,
+      expires: 60000n,
+      renewalNonce: new Uint8Array(16),
+      retryWindowMs: 100n,
+      token: new Uint8Array(32),
+      limits: { message: 65536, window: 50, eventsPerSecond: 1 },
+      serverSignature: new Uint8Array(),
+    },
+    binding,
+    key,
+  );
+  const driver = RowDriver.directory(socket, parseDid(key.did)!.toHex(), key);
+  return { driver, binding };
+}
+
+/** Lets a test choose the delivery order across two spaces on one session. */
+function directoryPair() {
+  const sent: Bytes[] = [];
+  const socket = Object.assign(new EventTarget(), {
+    readyState: Number(WebSocket.OPEN),
+    send(bytes: Bytes) {
+      sent.push(bytes);
+    },
+    close() {
+      if (this.readyState === WebSocket.CLOSED) return;
+      this.readyState = WebSocket.CLOSED;
+      socket.dispatchEvent(new CloseEvent("close"));
+    },
+  }) as WebSocket;
+  const key = new SigningKey();
+  const { driver: home, binding } = signedDirectory(socket, key);
+  socket.addEventListener("close", (event) => socket.onclose?.(event));
+  socket.addEventListener("message", (event) => socket.onmessage?.(event));
+  const deliver = (bytes: Bytes) =>
+    socket.dispatchEvent(new MessageEvent("message", { data: bytes.buffer }));
+  const targetKey = new SigningKey();
+  const target = home.forSpace(parseDid(targetKey.did)!.toHex());
+  return { home, target, key, targetKey, binding, sent, deliver };
+}
+
 describe("RowDriver", () => {
+  describe("instance members", () => {
+    describe("forSpace()", () => {
+      it("routes concurrent resolutions by request ID in one ordered transcript", async () => {
+        const { home, target, sent, deliver } = directoryPair();
+        const first = home.resolve("cf://home.test");
+        const second = target.resolve("cf://target.test");
+        const [homeRequest, targetRequest] = sent.map(decodeResolution);
+        expect(homeRequest).toMatchObject({ address: "cf://home.test" });
+        expect(targetRequest).toMatchObject({
+          address: "cf://target.test",
+          coordinates: true,
+        });
+        expect(homeRequest.requestId).not.toBe(targetRequest.requestId);
+        const missing = { kind: "notFound" } as const;
+        const busy = { kind: "unavailable", retryAfterMs: 10 } as const;
+        deliver(encodeResolution({
+          kind: "resolved",
+          seq: 1n,
+          requestId: targetRequest.requestId,
+          result: busy,
+        }));
+        deliver(encodeResolution({
+          kind: "resolved",
+          seq: 2n,
+          requestId: homeRequest.requestId,
+          result: missing,
+        }));
+        expect(await Promise.all([first, second])).toEqual([missing, busy]);
+        expect(home.messages).toMatchObject([
+          { seq: 1n, result: busy },
+          { seq: 2n, result: missing },
+        ]);
+        expect(target.messages).toEqual(home.messages);
+        await home.close();
+      });
+
+      it("separates simultaneous follows and ignores unrelated baselines", async () => {
+        const { home, target, sent, deliver } = directoryPair();
+        const one = home.follow("11".repeat(32), 17);
+        const two = target.follow("22".repeat(32), 17);
+        const a = one.next();
+        const b = two.next();
+        const [left, right] = sent.map((bytes) => decodeClientMessage(bytes));
+        if (left.kind !== "subscribe" || right.kind !== "subscribe") {
+          throw new Error("Expected two subscriptions");
+        }
+        expect(left.subId).not.toBe(right.subId);
+        const empty = new Uint8Array();
+        const baseline = (seq: bigint, subId: number, requestId: number) =>
+          deliver(encodeMessage({
+            kind: "first",
+            seq,
+            subId,
+            requestId,
+            positions: { generation: 1n, space: seq },
+            rows: empty,
+            plans: empty,
+            identifiers: empty,
+            supportRows: empty,
+            labels: empty,
+          }));
+        baseline(1n, right.subId, right.requestId);
+        baseline(2n, left.subId, left.requestId);
+        expect((await a).value).toMatchObject({ message: { seq: 2n } });
+        expect((await b).value).toMatchObject({ message: { seq: 1n } });
+        const next = two.next();
+        baseline(3n, 7, 8);
+        baseline(4n, right.subId, right.requestId);
+        expect((await next).value).toMatchObject({ message: { seq: 4n } });
+        await one.return();
+        await two.return();
+        expect(sent.slice(2).map((bytes) => decodeClientMessage(bytes)))
+          .toMatchObject([
+            { kind: "unsubscribe", subId: left.subId },
+            { kind: "unsubscribe", subId: right.subId },
+          ]);
+        await home.close();
+      });
+
+      it("signs saves for each space with one principal and event sequence", async () => {
+        const { home, target, key, targetKey, binding, sent, deliver } =
+          directoryPair();
+        expect(() => target.bindSpaceKey(key.publicKey)).toThrow(
+          "Wrong space key",
+        );
+        target.bindSpaceKey(targetKey.publicKey);
+        const bundle = {
+          entry: "main.tsx",
+          modules: new Map([["main.tsx", Uint8Array.of(1)]]),
+        };
+        const first = target.save(bundle, "init");
+        const second = home.save(bundle, "init");
+        const saves = sent.map(decodeSigned);
+        expect(saves).toMatchObject([
+          { kind: "save", eventSeq: 1n },
+          { kind: "save", eventSeq: 2n },
+        ]);
+        expect(saves[0].requestId).not.toBe(saves[1].requestId);
+        for (const [index, save] of saves.entries()) {
+          const space = index === 0 ? targetKey : key;
+          expect(verify(save, binding, key.publicKey, {
+            digest: spaceDigest(space.publicKey),
+            instance: new Uint8Array(32),
+            planHash: new Uint8Array(32),
+          })).toBe(true);
+          deliver(encodeMessage({
+            kind: "saved",
+            seq: BigInt(index + 1),
+            requestId: save.requestId,
+            result: { kind: "refused" },
+          }));
+        }
+        expect(await Promise.all([first, second])).toMatchObject([
+          { seq: 1n },
+          { seq: 2n },
+        ]);
+        await target.close();
+      });
+
+      it("reserves a receipt ID across spaces only until settlement", async () => {
+        const { home, target, targetKey, sent, deliver } = directoryPair();
+        target.bindSpaceKey(targetKey.publicKey);
+        const clientEventId = "aa".repeat(32);
+        const empty = new Uint8Array();
+        const event = (driver: RowDriver) =>
+          driver.event(1, empty, clientEventId, {
+            instance: "11".repeat(32),
+            planHash: "22".repeat(32),
+          });
+        const receipt = (seq: bigint) =>
+          deliver(encodeMessage({
+            kind: "frame",
+            seq,
+            plans: empty,
+            identifiers: empty,
+            labels: empty,
+            deltas: [],
+            outcomes: [{ kind: "undisclosed", generation: seq, clientEventId }],
+          }));
+        const first = home.invoke(event(home));
+        await expect(target.invoke(event(target))).rejects.toThrow(
+          "Event ID already in flight",
+        );
+        await expect(target.save(
+          {
+            entry: "main.tsx",
+            modules: new Map([["main.tsx", Uint8Array.of(1)]]),
+          },
+          "init",
+          undefined,
+          { clientEventId },
+        )).rejects.toThrow("Event ID already in flight");
+        expect(sent.length).toBe(1);
+        receipt(1n);
+        expect(await first).toMatchObject({ generation: 1n });
+        const second = target.invoke(event(target));
+        expect(sent.length).toBe(2);
+        receipt(2n);
+        expect(await second).toMatchObject({ generation: 2n });
+        await home.close();
+      });
+
+      it("ends pending reads in both spaces when the target closes", async () => {
+        const { home, target, key } = directoryPair();
+        const space = parseDid(key.did)!.toHex();
+        expect(home.forSpace(space)).toBe(home);
+        expect(() => home.forSpace("invalid")).toThrow("Invalid space ID");
+        await Promise.all([
+          expect(home.receive()).rejects.toThrow("Row session closed"),
+          expect(target.receive()).rejects.toThrow("Row session closed"),
+          target.close(),
+        ]);
+        expect(() => target.forSpace(space)).toThrow("Row session closed");
+      });
+    });
+  });
+
   // The package's read-only test task has no loopback or fixture permissions.
   const ignore =
     Deno.permissions.querySync({ name: "net" }).state !== "granted";
@@ -186,22 +411,7 @@ describe("RowDriver", () => {
     socket.binaryType = "arraybuffer";
     await new Promise<void>((resolve) => socket.onopen = () => resolve());
     const key = new SigningKey();
-    bindSigningSocket(
-      socket,
-      {
-        kind: "welcome",
-        principal: key.did,
-        expires: 60000n,
-        renewalNonce: new Uint8Array(16),
-        retryWindowMs: 100n,
-        token: new Uint8Array(32),
-        limits: { message: 65536, window: 50, eventsPerSecond: 1 },
-        serverSignature: new Uint8Array(),
-      },
-      { sessionSlot: 0, sessionAnchor: new Uint8Array(32) },
-      key,
-    );
-    const driver = RowDriver.directory(socket, parseDid(key.did)!.toHex(), key);
+    const { driver } = signedDirectory(socket, key);
     try {
       await driver.resolve("cf://example.org", { branch });
       await expect(driver.describe(instance, { branch })).rejects.toThrow(

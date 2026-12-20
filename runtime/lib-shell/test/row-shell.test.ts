@@ -42,6 +42,7 @@ import {
   DeviceIdentity,
   deviceSocket,
   guestChannel,
+  prepareEngine,
   type RecoveryPeer,
   RowSession,
   type UnconfirmedAction,
@@ -111,6 +112,92 @@ function deployment(tamper = false) {
     return Promise.resolve(new Response(bytes, { status: bytes ? 200 : 404 }));
   };
   return { base: origin, identity: key.did, request, manifest };
+}
+
+/** Controls each side of a device handshake while routing is in progress. */
+async function handshake() {
+  const key = new SigningKey();
+  const device = await DeviceIdentity.link(
+    disk(),
+    () => Promise.resolve(new SigningKey()),
+    BigInt(Date.now() + 60_000),
+    () => Promise.resolve(),
+  );
+  const listening = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  class Handshake extends EventTarget {
+    override addEventListener(
+      ...args: Parameters<EventTarget["addEventListener"]>
+    ) {
+      super.addEventListener(...args);
+      if (args[0] === "message") listening.resolve();
+    }
+  }
+  const nonce = new Uint8Array(16);
+  const now = BigInt(Date.now());
+  const socket = Object.assign(new Handshake(), {
+    readyState: Number(WebSocket.OPEN),
+    close() {
+      socket.readyState = WebSocket.CLOSED;
+      socket.dispatchEvent(new CloseEvent("close"));
+      closed.resolve();
+    },
+    send(bytes: Bytes) {
+      const open = decodeControl(bytes);
+      if (open.kind !== "open" || open.clientKind !== "engine") {
+        throw new Error("Expected engine proof");
+      }
+      deliver(boundWelcome(
+        {
+          kind: "welcome",
+          principal: device.principal,
+          expires: now + 30_000n,
+          renewalNonce: nonce,
+          retryWindowMs: 1n,
+          limits: { message: 65536, window: 1, eventsPerSecond: 1 },
+          token: new Uint8Array(32),
+          serverSignature: key.sign(Uint8Array.of(
+            ...encoder.encode("cf-row/welcome\0"),
+            ...open.clientNonce,
+            ...encoder.encode(device.principal),
+          )),
+        },
+        key.did,
+        nonce,
+        open,
+      ));
+    },
+  });
+  function deliver(message: Parameters<typeof encodeControl>[0]) {
+    socket.dispatchEvent(
+      new MessageEvent("message", { data: encodeControl(message).buffer }),
+    );
+  }
+  return {
+    socket,
+    listening: listening.promise,
+    closed: closed.promise,
+    device,
+    deliver,
+    welcome: () =>
+      deliver({
+        kind: "challenge",
+        identity: key.did,
+        nonce,
+        time: now,
+        offers: ["base"],
+        requires: [],
+      }),
+    server: {
+      base: origin,
+      identity: key.did,
+      channels: {
+        open: () => Promise.resolve({ socket: socket as WebSocket }),
+        refresh: () => Promise.resolve(),
+        close: () => socket.close(),
+      },
+    },
+  };
 }
 
 const updates = [
@@ -363,39 +450,87 @@ describe("Compiled-row shell", () => {
   });
 
   it("rejects a lost device handshake before a driver is ready", async () => {
-    const root = new SigningKey();
-    const device = await DeviceIdentity.link(
-      disk(),
-      () => Promise.resolve(root),
-      BigInt(Date.now() + 60000),
-      () => Promise.resolve(),
-    );
-    const listening = Promise.withResolvers<void>();
-    class Handshake extends EventTarget {
-      override addEventListener(
-        ...args: Parameters<EventTarget["addEventListener"]>
-      ) {
-        super.addEventListener(...args);
-        if (args[0] === "message") listening.resolve();
-      }
-    }
-    const socket = new Handshake() as WebSocket;
+    const { server, device, socket, listening } = await handshake();
     const pending = connectDevice(
-      {
-        ...deployment(),
-        channels: {
-          open: () => Promise.resolve({ socket }),
-          refresh: () => Promise.resolve(),
-          close() {},
-        },
-      },
+      server,
       device,
-      root.did,
+      device.principal,
       () => Promise.resolve(),
     );
-    await listening.promise;
-    socket.dispatchEvent(new CloseEvent("close"));
+    await listening;
+    socket.close();
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+  });
+
+  it("releases a prepared engine if the target has no interface", async () => {
+    const { server, device, socket, listening, closed, welcome } =
+      await handshake();
+    {
+      const prepared = prepareEngine(server, device);
+      await listening;
+      expect(prepared.claim({ ...server }, device, () => Promise.resolve()))
+        .toBeUndefined();
+      prepared.close();
+    }
+    welcome();
+    await closed;
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("hands off one verified engine and its terminal messages to the mount", async () => {
+    const { server, device, socket, listening, welcome, deliver } =
+      await handshake();
+    const ended: string[] = [];
+    const end = (message: { reason: string }) => {
+      ended.push(message.reason);
+      return Promise.resolve();
+    };
+    {
+      const prepared = prepareEngine(server, device);
+      await listening;
+      welcome();
+      const active = await prepared.claim(server, device, end);
+      expect(active?.socket).toBe(socket);
+      expect(prepared.claim(server, device, end)).toBeUndefined();
+      prepared.close();
+    }
+    expect(socket.readyState).toBe(WebSocket.OPEN);
+    deliver({ kind: "closing", reason: "authority" });
+    expect(ended).toEqual(["authority"]);
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  for (const terminal of [false, true]) {
+    it(`rejects a prepared engine lost before handoff ${terminal ? "with" : "without"} a closing notice`, async () => {
+      const { server, device, socket, listening, welcome, deliver } =
+        await handshake();
+      const prepared = prepareEngine(server, device);
+      await listening;
+      welcome();
+      if (terminal) deliver({ kind: "closing", reason: "authority" });
+      else socket.close();
+      const ended: string[] = [];
+      const active = prepared.claim(server, device, (message) => {
+        ended.push(message.reason);
+        return Promise.resolve();
+      });
+      await expect(active!).rejects.toThrow("Engine connection closed");
+      expect(ended).toEqual(terminal ? ["authority"] : []);
+    });
+  }
+
+  it("reports a refused engine only to the route that claims it", async () => {
+    const { server, device, listening, deliver } = await handshake();
+    const prepared = prepareEngine(server, device);
+    await listening;
+    deliver({ kind: "refused", reason: "authentication", features: [] });
+    const ended: string[] = [];
+    const active = prepared.claim(server, device, (message) => {
+      ended.push(message.reason);
+      return Promise.resolve();
+    });
+    await expect(active!).rejects.toThrow("Engine connection closed");
+    expect(ended).toEqual(["authentication"]);
   });
 
   it("releases waiting devices immediately when closed during backoff", async () => {
