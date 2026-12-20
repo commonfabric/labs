@@ -366,13 +366,31 @@ fn paths_and_limits_precede_any_parse() {
 }
 
 #[test]
+fn a_flat_module_at_the_marker_limit_is_distinct_from_a_deep_expression() {
+    // Each empty block contributes one opening delimiter and resets depth.
+    let flat = "{}\n".repeat(2048);
+    success(&request(&flat));
+    let error = rejected(&request(&format!("{flat}{{}}")));
+    assert_eq!(error.rule, "D16");
+    assert_eq!((error.line, error.column), (2049, 1));
+    assert!(error.message.contains("2049 markers, maximum 2048"));
+    assert!(error.message.contains("imported file"));
+
+    let chain = rejected(&request(&format!("const x = {}1;", "1 + ".repeat(260))));
+    assert_eq!(chain.rule, "D16");
+    assert!(chain.message.contains("operator chain"));
+}
+
+#[test]
 fn nested_expressions_are_checked_before_parsing() {
     let mut req = request("const a='((((('; /* ((( */ const b= (1);");
     req.limits.max_nesting_depth = 1;
     success(&req);
     for source in ["((1))", "[[]]", "const s=`x${(1)}`", "type T=A<B<C>>"] {
         req.modules.insert(req.entry.clone(), source.into());
-        assert_eq!(rejected(&req).rule, "D16");
+        let error = rejected(&req);
+        assert_eq!(error.rule, "D16");
+        assert_eq!(error.message, "nesting limit exceeded");
     }
     assert_eq!(rejected(&request(&"!".repeat(20000))).rule, "D16");
 }
