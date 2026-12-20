@@ -172,8 +172,13 @@ fixtures and agreement across Rust, the browser and the authoring tools.
        operation library's scalar input restriction. Replay the Map and
        Set vectors in native and WebAssembly builds.
 5. [ ] Match engine immutability in the JavaScript reference evaluator (LANG-5).
-6. [ ] Round-trip nonfinite numbers, signed zero, large integers, text,
-       bytes and references through the native client (CONN-2).
+6. [ ] Round-trip values through the native client (CONN-2).
+   - [x] Preserve nonfinite numbers and signed zero in [client JSON](../development/cf.md#read-and-call).
+         At [`cc296e1155`](https://github.com/commonfabric/labs/commit/cc296e115557fe06a39cac89a4a53f62521bc0cf),
+         the client tests compare event and query bytes with typed
+         arguments and round-trip nested bindings. The CLI writes all
+         four special numbers and reads them back after a server restart.
+   - [ ] Check large integers, text, bytes and references.
 7. [ ] Complete the value inventory in module 05 with per-type encodings,
        limits and handling of unknown types.
 8. [ ] Cover every admitted order key with comparisons across scans,
