@@ -2921,3 +2921,182 @@ export const Page = pattern((s:PatternState<{name?:Wish<string,"home","title">}>
     drop(route);
     host.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn require_session_binding_accepts_opn1_open_proof_and_refuses_mismatches() {
+    let host = Host::serve_with(tempfile::tempdir().unwrap(), true, 4).await;
+    host.serving().await;
+    let sp = space(10);
+    host.gate.open(sp.as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+
+    let router_did = key(98).did().to_string();
+    let authority = host.http.to_string();
+    let challenge_nonce = [0x41u8; 16];
+    let client_nonce = [0x42u8; 16];
+    let client_key = key(1);
+    let anchor = commonfabric_core_identity::session_anchor(
+        &router_did,
+        &challenge_nonce,
+        &client_nonce,
+        client_key.public_key(),
+    );
+    let binding = SessionBinding {
+        slot: 1,
+        anchor,
+        render_validity_ms: 60_000,
+        public_key: Box::new(*client_key.public_key()),
+    };
+
+    let make_opn1 = |signer: &SigningKey, auth: &str| {
+        let statement = open_bytes(&challenge_nonce, &router_did, auth);
+        let full_sig = signer.try_sign(&statement).unwrap();
+        let detached = &full_sig[commonfabric_core_identity::PUBLIC_KEY_LEN..];
+        SessionBinding::encode_open_proof(
+            &router_did,
+            auth,
+            &challenge_nonce,
+            &client_nonce,
+            detached,
+        )
+        .unwrap()
+    };
+
+    // 1. Wrong authority in OPN1 proof -> refused with ConnectionReset.
+    {
+        let wrong_auth_proof = make_opn1(&client_key, "wrong.authority.test");
+        let header = StreamOpenHeader {
+            session_id: [10; 16],
+            principal: PrincipalId(id(1)),
+            space: sp.clone(),
+            target_epoch: 1,
+            binding: Some(binding.clone()),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(wrong_auth_proof);
+        assert!(header.verify_binding_proof());
+        assert!(!header.verify_binding_proof_for_authority(&authority));
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        let err = timeout(
+            socket::LIMIT,
+            interconnect::read_frame(&mut recv, MAX_HOST_FRAME),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
+    }
+
+    // 2. Wrong anchor in binding -> rejected by decode and refused on stream.
+    {
+        let valid_proof = make_opn1(&client_key, &authority);
+        let mut wrong_anchor_binding = binding.clone();
+        wrong_anchor_binding.anchor[0] ^= 0xff;
+        let header = StreamOpenHeader {
+            session_id: [11; 16],
+            principal: PrincipalId(id(1)),
+            space: sp.clone(),
+            target_epoch: 1,
+            binding: Some(wrong_anchor_binding),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(valid_proof);
+        assert!(!header.verify_binding_proof_for_authority(&authority));
+        assert_eq!(
+            StreamOpenHeader::decode(&header.encode()),
+            Err(WireError::Extension)
+        );
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        let err = timeout(
+            socket::LIMIT,
+            interconnect::read_frame(&mut recv, MAX_HOST_FRAME),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
+    }
+
+    // 3. Wrong signing key -> rejected by decode and refused on stream.
+    {
+        let wrong_key_proof = make_opn1(&key(2), &authority);
+        let header = StreamOpenHeader {
+            session_id: [12; 16],
+            principal: PrincipalId(id(1)),
+            space: sp.clone(),
+            target_epoch: 1,
+            binding: Some(binding.clone()),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(wrong_key_proof);
+        assert!(!header.verify_binding_proof_for_authority(&authority));
+        assert_eq!(
+            StreamOpenHeader::decode(&header.encode()),
+            Err(WireError::Extension)
+        );
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        let err = timeout(
+            socket::LIMIT,
+            interconnect::read_frame(&mut recv, MAX_HOST_FRAME),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
+    }
+
+    // 4. Trailing byte in OPN1 proof -> rejected by decode.
+    {
+        let mut trailing_proof = make_opn1(&client_key, &authority);
+        trailing_proof.push(0);
+        let header = StreamOpenHeader {
+            session_id: [13; 16],
+            principal: PrincipalId(id(1)),
+            space: sp.clone(),
+            target_epoch: 1,
+            binding: Some(binding.clone()),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(trailing_proof);
+        assert_eq!(
+            StreamOpenHeader::decode(&header.encode()),
+            Err(WireError::Extension)
+        );
+    }
+
+    // 5. Valid OPN1 Control::Open proof matching authority and session_anchor
+    // is ACCEPTED when require_session_binding = true, serving Create & Subscribe.
+    {
+        let valid_proof = make_opn1(&client_key, &authority);
+        let header = StreamOpenHeader {
+            session_id: [14; 16],
+            principal: PrincipalId(id(1)),
+            space: sp,
+            target_epoch: 1,
+            binding: Some(binding),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(valid_proof);
+        assert!(header.verify_binding_proof_for_authority(&authority));
+        let encoded = header.encode();
+        let (decoded, len) = StreamOpenHeader::decode(&encoded).unwrap();
+        assert_eq!(len, encoded.len());
+        assert_eq!(decoded, header);
+
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&encoded).await.unwrap();
+        let mut route = Route { send, recv };
+        let target = (id(10), created(&mut route, 10).await);
+        let ServerMessage::First(_) =
+            ServerMessage::decode(&route.exchange(subscription(target, 3)).await).unwrap()
+        else {
+            panic!("Valid OPN1 bound Subscribe should succeed")
+        };
+        drop(route);
+    }
+
+    host.stop().await;
+}

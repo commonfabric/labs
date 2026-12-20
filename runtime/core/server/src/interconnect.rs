@@ -104,15 +104,22 @@ impl From<WireError> for io::Error {
 /// The header extension carrying a [`SessionBinding`].
 pub const EXTENSION_BINDING: u8 = 1;
 /// The header extension carrying a client ML-DSA-65 proof-of-possession
-/// signature ([`commonfabric_core_identity::SIGNATURE_LEN`] bytes) over
-/// [`SessionBinding::proof_bytes`], proving the client holding `principal`'s
-/// private key bound the session.
+/// payload proving the client holding `principal`'s private key bound the
+/// session: either a direct detached signature
+/// ([`commonfabric_core_identity::SIGNATURE_LEN`] bytes over
+/// [`SessionBinding::proof_bytes`]) or an `OPN1` `Control::Open` proof
+/// ([`BINDING_PROOF_OPEN_MAGIC`]).
 pub const EXTENSION_BINDING_PROOF: u8 = 2;
+/// Magic prefix for an [`EXTENSION_BINDING_PROOF`] carrying the client's
+/// signed `Control::Open` proof (`router_did`, `authority`, `challenge_nonce`,
+/// `client_nonce`, detached ML-DSA-65 signature).
+pub const BINDING_PROOF_OPEN_MAGIC: &[u8; 4] = b"OPN1";
 /// The most extensions a header carries, and the largest one.
 pub const MAX_EXTENSIONS: usize = 8;
 pub const MAX_EXTENSION_BYTES: usize = 4096;
 const BINDING_BYTES: usize = 2 + 32 + 8 + commonfabric_core_identity::PUBLIC_KEY_LEN;
 const BINDING_PROOF_DOMAIN: &[u8] = b"cf-crrt-binding-v1\0";
+const OPEN_NONCE_LEN: usize = 16;
 
 /// What a router's client signed its session to (CONN-26), when the
 /// router welcomed it with `d52-compact`: the session slot and anchor of
@@ -153,26 +160,142 @@ impl SessionBinding {
         Ok(proof[commonfabric_core_identity::PUBLIC_KEY_LEN..].to_vec())
     }
 
-    /// Verifies a detached ML-DSA-65 proof-of-possession signature against
-    /// `principal` and `self.public_key`.
-    pub fn verify_proof(&self, principal: PrincipalId, signature: &[u8]) -> bool {
-        if signature.len() != commonfabric_core_identity::SIGNATURE_LEN {
-            return false;
+    /// Encodes a client's ML-DSA-65 `Control::Open` proof in `OPN1` format for
+    /// [`EXTENSION_BINDING_PROOF`], matching `cf-crab-wire::auth::encode_open_binding_proof`.
+    pub fn encode_open_proof(
+        router_did: &str,
+        authority: &str,
+        challenge_nonce: &[u8; OPEN_NONCE_LEN],
+        client_nonce: &[u8; OPEN_NONCE_LEN],
+        detached_signature: &[u8],
+    ) -> Option<Vec<u8>> {
+        let router_did_b = router_did.as_bytes();
+        let authority_b = authority.as_bytes();
+        if router_did_b.is_empty()
+            || authority_b.is_empty()
+            || detached_signature.len() != commonfabric_core_identity::SIGNATURE_LEN
+        {
+            return None;
         }
+        let router_len = u8::try_from(router_did_b.len()).ok()?;
+        let authority_len = u8::try_from(authority_b.len()).ok()?;
+        let mut out = Vec::with_capacity(
+            BINDING_PROOF_OPEN_MAGIC.len()
+                + 2
+                + router_did_b.len()
+                + authority_b.len()
+                + 2 * OPEN_NONCE_LEN
+                + commonfabric_core_identity::SIGNATURE_LEN,
+        );
+        out.extend_from_slice(BINDING_PROOF_OPEN_MAGIC);
+        out.push(router_len);
+        out.extend_from_slice(router_did_b);
+        out.push(authority_len);
+        out.extend_from_slice(authority_b);
+        out.extend_from_slice(challenge_nonce);
+        out.extend_from_slice(client_nonce);
+        out.extend_from_slice(detached_signature);
+        Some(out)
+    }
+
+    /// Returns the signed `authority` if `proof` is a well-formed `OPN1`
+    /// `Control::Open` proof, or `None` for direct binding signatures or
+    /// malformed payloads.
+    pub fn proof_authority(proof: &[u8]) -> Option<&str> {
+        parse_open_proof(proof).map(|parsed| parsed.authority)
+    }
+
+    /// Verifies a client ML-DSA-65 proof-of-possession payload against
+    /// `principal` and `self.public_key`. Accepts either:
+    /// - A direct detached signature (`SIGNATURE_LEN` bytes) over
+    ///   [`Self::proof_bytes`], or
+    /// - An `OPN1` `Control::Open` proof whose recomputed `session_anchor`
+    ///   matches `self.anchor` and whose detached signature verifies over
+    ///   `commonfabric_core_protocol::lifecycle::open_bytes`.
+    pub fn verify_proof(&self, principal: PrincipalId, proof: &[u8]) -> bool {
         if commonfabric_core_identity::did_from_public_key(&self.public_key).digest() != principal.0
         {
             return false;
         }
+        if proof.len() == commonfabric_core_identity::SIGNATURE_LEN {
+            let mut combined =
+                Vec::with_capacity(commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN);
+            combined.extend_from_slice(self.public_key.as_slice());
+            combined.extend_from_slice(proof);
+            return commonfabric_core_identity::verify_principal_signature(
+                &crate::auth::did(&principal.0),
+                &self.proof_bytes(principal),
+                &combined,
+            )
+            .is_ok();
+        }
+        let Some(open) = parse_open_proof(proof) else {
+            return false;
+        };
+        let expected_anchor = commonfabric_core_identity::session_anchor(
+            open.router_did,
+            &open.challenge_nonce,
+            &open.client_nonce,
+            &self.public_key,
+        );
+        if expected_anchor != self.anchor {
+            return false;
+        }
+        let statement = commonfabric_core_protocol::lifecycle::open_bytes(
+            &open.challenge_nonce,
+            open.router_did,
+            open.authority,
+        );
         let mut combined = Vec::with_capacity(commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN);
         combined.extend_from_slice(self.public_key.as_slice());
-        combined.extend_from_slice(signature);
+        combined.extend_from_slice(open.detached_sig);
         commonfabric_core_identity::verify_principal_signature(
             &crate::auth::did(&principal.0),
-            &self.proof_bytes(principal),
+            &statement,
             &combined,
         )
         .is_ok()
     }
+}
+
+struct OpenProof<'a> {
+    router_did: &'a str,
+    authority: &'a str,
+    challenge_nonce: [u8; OPEN_NONCE_LEN],
+    client_nonce: [u8; OPEN_NONCE_LEN],
+    detached_sig: &'a [u8],
+}
+
+fn parse_open_proof(proof: &[u8]) -> Option<OpenProof<'_>> {
+    let rest = proof.strip_prefix(BINDING_PROOF_OPEN_MAGIC)?;
+    let (&router_len, rest) = rest.split_first()?;
+    let router_len = usize::from(router_len);
+    if router_len == 0 || rest.len() < router_len {
+        return None;
+    }
+    let (router_bytes, rest) = rest.split_at(router_len);
+    let router_did = std::str::from_utf8(router_bytes).ok()?;
+    let (&authority_len, rest) = rest.split_first()?;
+    let authority_len = usize::from(authority_len);
+    if authority_len == 0 || rest.len() < authority_len {
+        return None;
+    }
+    let (authority_bytes, rest) = rest.split_at(authority_len);
+    let authority = std::str::from_utf8(authority_bytes).ok()?;
+    if rest.len() != 2 * OPEN_NONCE_LEN + commonfabric_core_identity::SIGNATURE_LEN {
+        return None;
+    }
+    let challenge_nonce: [u8; OPEN_NONCE_LEN] = rest[..OPEN_NONCE_LEN].try_into().ok()?;
+    let client_nonce: [u8; OPEN_NONCE_LEN] =
+        rest[OPEN_NONCE_LEN..2 * OPEN_NONCE_LEN].try_into().ok()?;
+    let detached_sig = &rest[2 * OPEN_NONCE_LEN..];
+    Some(OpenProof {
+        router_did,
+        authority,
+        challenge_nonce,
+        client_nonce,
+        detached_sig,
+    })
 }
 
 impl std::fmt::Debug for SessionBinding {
@@ -219,15 +342,34 @@ impl StreamOpenHeader {
     }
 
     /// Whether this header carries both a [`SessionBinding`] and a verified
-    /// client ML-DSA-65 proof-of-possession signature over it.
+    /// client ML-DSA-65 proof-of-possession payload over it.
     pub fn verify_binding_proof(&self) -> bool {
         let Some(binding) = &self.binding else {
             return false;
         };
-        let Some(sig) = self.extensions.get(&EXTENSION_BINDING_PROOF) else {
+        let Some(proof) = self.extensions.get(&EXTENSION_BINDING_PROOF) else {
             return false;
         };
-        binding.verify_proof(self.principal, sig)
+        binding.verify_proof(self.principal, proof)
+    }
+
+    /// Like [`Self::verify_binding_proof`], and when the proof uses the `OPN1`
+    /// `Control::Open` format, also requires its signed authority to match
+    /// `expected_authority`.
+    pub fn verify_binding_proof_for_authority(&self, expected_authority: &str) -> bool {
+        let Some(binding) = &self.binding else {
+            return false;
+        };
+        let Some(proof) = self.extensions.get(&EXTENSION_BINDING_PROOF) else {
+            return false;
+        };
+        if !binding.verify_proof(self.principal, proof) {
+            return false;
+        }
+        if let Some(authority) = SessionBinding::proof_authority(proof) {
+            return authority == expected_authority;
+        }
+        true
     }
 
     pub fn encode(&self) -> Vec<u8> {

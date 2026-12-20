@@ -1851,8 +1851,20 @@ pub(super) async fn routed(
     mut recv: quinn::RecvStream,
 ) {
     let refused = quinn::VarInt::from_u32(REFUSED);
-    let binding_proof_verified = header.verify_binding_proof();
-    if require_session_binding && (header.binding.is_none() || !binding_proof_verified) {
+    let authority = state
+        .auth
+        .deployment
+        .config
+        .authority
+        .clone()
+        .unwrap_or_else(|| state.address.to_string());
+    let binding_proof_verified = header.verify_binding_proof_for_authority(&authority);
+    let has_proof = header
+        .extensions
+        .contains_key(&crate::interconnect::EXTENSION_BINDING_PROOF);
+    if (require_session_binding && (header.binding.is_none() || !binding_proof_verified))
+        || (has_proof && !binding_proof_verified)
+    {
         let _ = send.reset(refused);
         let _ = recv.stop(refused);
         return;
@@ -1878,13 +1890,6 @@ pub(super) async fn routed(
             return;
         }
     };
-    let authority = state
-        .auth
-        .deployment
-        .config
-        .authority
-        .clone()
-        .unwrap_or_else(|| state.address.to_string());
     let opened = state
         .auth
         .deployment
