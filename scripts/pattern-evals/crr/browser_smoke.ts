@@ -125,10 +125,17 @@ async function act(page: Page, step: Probe["steps"][number]) {
     await root.getByRole("combobox", match).and(root.locator("select"))
       .selectOption({ value: step.value });
   } else {
-    const field = root.getByLabel(step.name, { exact: true })
+    const named = root.getByLabel(step.name, { exact: true })
       .or(root.getByRole("textbox", match))
-      .or(root.getByRole("spinbutton", match))
-      .and(root.locator("input:not([type=file]),textarea"));
+      .or(root.getByRole("spinbutton", match));
+    // Row components own the accessible name and forward editing to a
+    // native control in their shadow root. Keep strict matching across
+    // native and component fields, including when both have the same name.
+    const input = "input:not([type=file])";
+    const native = named.and(root.locator(input + ",textarea"));
+    const field = step.guest ? native : native
+      .or(named.and(root.locator("cf-input")).locator(input))
+      .or(named.and(root.locator("cf-textarea")).locator("textarea"));
     await field.fill(step.value);
     await field.blur();
   }

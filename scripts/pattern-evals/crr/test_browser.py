@@ -187,10 +187,10 @@ class BrowserChecks(unittest.TestCase):
             self.assertEqual(result["tokens_used"], 1234)
             run.assert_called_once()
 
-    @unittest.skipUnless(shutil.which("deno") and (
-        Path("/Applications/Google Chrome.app").exists() or shutil.which("google-chrome")),
-        "Needs local Chrome and Deno")
-    def test_chrome_requires_a_new_visible_outcome_and_rejects_policy_errors(self):
+    def run_chrome_cases(self, markup, plans):
+        if not shutil.which("deno") or not (
+                Path("/Applications/Google Chrome.app").exists() or shutil.which("google-chrome")):
+            self.skipTest("Needs local Chrome and Deno")
         # A local fixture exercises the browser protocol without a compiler,
         # a model or a connection to any deployed space.
         class Handler(BaseHTTPRequestHandler):
@@ -205,28 +205,8 @@ class BrowserChecks(unittest.TestCase):
                 <dialog class="row-auth" open>
                   <input aria-label="Identity key file" type=file onchange="this.parentNode.remove()">
                 </dialog>
-                <div class="row-shell"><main>
-                  <button>Count</button>
-                  <output>Zero ready</output>
-                </main></div>
-                <script>
-                  if (location.pathname === "/refused") {
-                    document.querySelector("main").replaceChildren();
-                    document.body.insertAdjacentHTML("beforeend", "<p>Pattern subscription refused</p>");
-                  } else {
-                    window.commonfabric = {viewSettled: async () => {}};
-                    document.querySelector("main").insertAdjacentHTML("beforeend", "<p>Notes</p>");
-                  }
-                  document.querySelector("button")?.addEventListener("click", () => {
-                    if (location.pathname !== "/inert")
-                      document.querySelector("output").textContent = "One ready";
-                    if (location.pathname === "/policy")
-                      document.querySelector("main").insertAdjacentHTML(
-                        "afterbegin", "<p role=alert>This action is not allowed by the space's policy.</p>"
-                      );
-                  });
-                </script>
                 """)
+                self.wfile.write(markup)
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             thread = Thread(target=server.serve_forever, daemon=True)
@@ -236,12 +216,9 @@ class BrowserChecks(unittest.TestCase):
             key.write_text("fixture")
             results = {}
             items = []
-            for case in ("visible", "existing", "policy", "inert", "missing", "refused"):
+            for case, plan in plans.items():
                 output = self.root / case
                 output.mkdir()
-                plan = probe(expect={"text": "Zero ready"}) if case == "existing" else probe()
-                if case == "missing":
-                    plan = None
                 items.append(dict(id=case, label=case, url=f"{origin}/{case}",
                                   outDir=str(output), probe=plan))
             try:
@@ -249,6 +226,35 @@ class BrowserChecks(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+        return results
+
+    def test_chrome_requires_a_new_visible_outcome_and_rejects_policy_errors(self):
+        markup = b"""
+            <div class="row-shell"><main>
+              <button>Count</button>
+              <output>Zero ready</output>
+            </main></div>
+            <script>
+              if (location.pathname === "/refused") {
+                document.querySelector("main").replaceChildren();
+                document.body.insertAdjacentHTML("beforeend", "<p>Pattern subscription refused</p>");
+              } else {
+                window.commonfabric = {viewSettled: async () => {}};
+                document.querySelector("main").insertAdjacentHTML("beforeend", "<p>Notes</p>");
+              }
+              document.querySelector("button")?.addEventListener("click", () => {
+                if (location.pathname !== "/inert")
+                  document.querySelector("output").textContent = "One ready";
+                if (location.pathname === "/policy")
+                  document.querySelector("main").insertAdjacentHTML(
+                    "afterbegin", "<p role=alert>This action is not allowed by the space's policy.</p>"
+                  );
+              });
+            </script>
+        """
+        plans = {case: probe() for case in ("visible", "policy", "inert", "refused")}
+        plans.update(existing=probe(expect={"text": "Zero ready"}), missing=None)
+        results = self.run_chrome_cases(markup, plans)
         self.assertEqual({k: r["interaction"]["status"] for k, r in results.items()},
                          dict(visible="verified", existing="unverified", policy="failed",
                               inert="failed", missing="unverified", refused="unverified"))
@@ -259,3 +265,40 @@ class BrowserChecks(unittest.TestCase):
         self.assertEqual(results["existing"]["interaction"]["completed"], 0)
         self.assertIn("policy", results["policy"]["interaction"]["reason"])
         self.assertEqual(results["missing"]["interaction"]["completed"], 0)
+
+    def test_chrome_fills_only_exact_unambiguous_component_fields(self):
+        markup = b"""
+            <div class="row-shell"><main>
+              <cf-input role="textbox" aria-label="Visitor name"></cf-input>
+              <cf-textarea role="textbox" aria-label="Notes"></cf-textarea>
+              <input aria-label="Code">
+              <output>Waiting</output>
+            </main></div>
+            <script>
+              window.commonfabric = {viewSettled: async () => {}};
+              function editor(host, tag) {
+                const shadow = document.querySelector(host).attachShadow({mode: "open"});
+                return shadow.appendChild(document.createElement(tag));
+              }
+              const visitor = editor("cf-input", "input");
+              visitor.placeholder = "Full name";
+              const notes = editor("cf-textarea", "textarea");
+              const code = document.querySelector("main input");
+              code.onchange = () => {
+                document.querySelector("output").textContent = [visitor.value, notes.value, code.value].join("/");
+              };
+              if (location.pathname === "/duplicate")
+                document.querySelector("main").insertAdjacentHTML("beforeend", '<input aria-label="Visitor name">');
+            </script>
+        """
+        plan = probe(steps=[
+            {"action": "fill", "name": "Visitor name", "value": "Ada"},
+            {"action": "fill", "name": "Notes", "value": "Morning"},
+            {"action": "fill", "name": "Code", "value": "32"},
+        ], expect={"text": "Ada/Morning/32"})
+        partial = probe(steps=[{"action": "fill", "name": "Visitor", "value": "Ada"}])
+        cases = self.run_chrome_cases(markup, dict(fields=plan, duplicate=plan, partial=partial))
+        self.assertEqual(cases["fields"]["interaction"]["status"], "verified")
+        for name in ("partial", "duplicate"):
+            self.assertEqual(cases[name]["interaction"]["status"], "unverified")
+            self.assertEqual(cases[name]["interaction"]["completed"], 0)
