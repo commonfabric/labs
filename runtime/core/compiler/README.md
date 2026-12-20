@@ -62,6 +62,19 @@ add the seal as a reader. Unsupported forms give a compile error. An executable
 with a module policy fails PLAN-50 because the kernel cannot install the
 manifest or evaluate the required evidence. Source analysis grants no access.
 
+## Handler state bindings
+
+An edit to a `PerSession` draft can run locally even when its state type also
+lists a private `PerUser` field. The compiler omits unused implicit references
+to defaulted or optional value columns from handlers and their helpers.
+Forwarding a reference through a branch or carrying it unchanged around a loop
+does not count as a use. Reading the field counts even when the handler discards
+the result.
+
+Required inputs, explicit references, parent bindings, wishes, policy inputs and
+integrity requirements keep their bindings. The compiler derives the handler's
+effects and binds its verbs after assigning the remaining slots.
+
 ## Handler draws and display properties
 
 A handler can call `ctx.random()` for the next number in `[0, 1)`. Each draw
