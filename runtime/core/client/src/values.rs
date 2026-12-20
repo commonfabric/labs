@@ -66,11 +66,45 @@ pub fn reference_paths(value: &Value) -> Vec<String> {
     found
 }
 
+// Match the data model's SpecialNumberCodec. JSON.stringify loses the
+// sign of zero and maps all three nonfinite values to null.
+const SPECIAL_NUMBER: &str = "/SpecialNumber@1";
+const SPECIAL_NUMBERS: [(&str, f64); 4] = [
+    ("-0", -0.0),
+    ("NaN", f64::NAN),
+    ("+Infinity", f64::INFINITY),
+    ("-Infinity", f64::NEG_INFINITY),
+];
+
+fn number_output(value: f64) -> Json {
+    let number = Number::new(value);
+    for (name, special) in SPECIAL_NUMBERS {
+        if number == Number::new(special) {
+            return json!({(SPECIAL_NUMBER): name});
+        }
+    }
+    json!(value)
+}
+
+fn number_input(value: &Json) -> Option<f64> {
+    if let Some(number) = value.as_f64() {
+        return Some(number);
+    }
+    let fields = value.as_object()?;
+    if fields.len() != 1 {
+        return None;
+    }
+    let literal = fields.get(SPECIAL_NUMBER)?.as_str()?;
+    SPECIAL_NUMBERS
+        .into_iter()
+        .find_map(|(name, n)| (name == literal).then_some(n))
+}
+
 pub(crate) fn output(value: &Value, base: &Address) -> Result<Json> {
     Ok(match value {
         Value::Unit => Json::Null,
         Value::Bool(v) => json!(v),
-        Value::Number(n) => json!(f64::from_bits(*n)),
+        Value::Number(n) => number_output(f64::from_bits(*n)),
         Value::Int(n) => json!(n),
         // CORE-79 permits lone surrogates. Only the JSON string requires Unicode scalars.
         Value::Text(bytes) => json!(String::from_utf16_lossy(
@@ -230,7 +264,7 @@ async fn input(
     let value = match t {
         Type::Scalar(s) => match s.as_str() {
             "bool" | "boolean" => Input::Bool(v.as_bool().ok_or_else(invalid)?),
-            "number" => Input::Number(Number::new(v.as_f64().ok_or_else(invalid)?)),
+            "number" => Input::Number(Number::new(number_input(v).ok_or_else(invalid)?)),
             "int" => Input::Int(v.as_i64().ok_or_else(invalid)?),
             "text" | "string" => Input::Text(text(v)?.into()),
             "bytes" => Input::Bytes(Bytes(hex::decode(text(v)?).map_err(|_| invalid())?)),
@@ -432,18 +466,19 @@ fn binding(v: &Json) -> Result<Value> {
     Ok(match v {
         Json::Null => Value::Unit,
         Json::Bool(b) => Value::Bool(*b),
-        Json::Number(n) => Value::number(n.as_f64().ok_or("Invalid number")?),
         Json::String(s) => Value::text(&s.as_str().into()),
         Json::Object(map) if map.len() == 1 && v["int"].is_i64() => {
             Value::Int(v["int"].as_i64().unwrap())
         }
+        Json::Number(_) | Json::Object(_) => Value::number(
+            number_input(v).ok_or_else(|| usage("Expected a number or integer binding"))?,
+        ),
         Json::Array(items) => Value::Array(
             items
                 .iter()
                 .map(|item| binding(item).map(Some))
                 .collect::<Result<_>>()?,
         ),
-        _ => return Err(usage("Expected a scalar or array binding").into()),
     })
 }
 
@@ -519,6 +554,41 @@ mod tests {
         ]);
         assert_eq!(output(&value, &base).unwrap(), json!(["�a�😀", true]));
         assert!(output(&Value::Text(vec![0xff]), &base).is_err());
+    }
+
+    #[test]
+    fn special_numbers_survive_json_and_nested_bindings() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        for (number, literal) in [
+            (-0.0, "-0"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "+Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ] {
+            let value = Value::Array(vec![Some(Value::number(number))]);
+            let encoded = serde_json::to_vec(&output(&value, &base)?)?;
+            let decoded: Json = serde_json::from_slice(&encoded)?;
+            assert_eq!(decoded, json!([{"/SpecialNumber@1": literal}]));
+            assert_eq!(binding(&decoded)?, value);
+        }
+        for number in [0.0, -7.25, 3.5] {
+            let value = Value::number(number);
+            let encoded = output(&value, &base)?;
+            assert_eq!(encoded, json!(number));
+            assert_eq!(binding(&encoded)?, value);
+        }
+        for invalid in [
+            json!("NaN"),
+            json!({"/SpecialNumber@1": "Infinity"}),
+            json!({"/SpecialNumber@1": 0}),
+            json!({"/SpecialNumber@1": "-0", "extra": true}),
+        ] {
+            assert!(number_input(&invalid).is_none());
+            if invalid.is_object() {
+                assert!(binding(&invalid).is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]

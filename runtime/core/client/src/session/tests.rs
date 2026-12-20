@@ -691,6 +691,54 @@ fn items_query() -> commonfabric_core_protocol::describe::Export {
 }
 
 #[tokio::test]
+async fn json_numbers_reproduce_the_typed_event_and_query_bytes() -> Result<()> {
+    use commonfabric_core_ir::plan::{Number, PlanHash};
+    use commonfabric_core_protocol::{
+        argument::{Argument, encode_arguments, encode_parameters},
+        describe::{ExportKind, Field, Type},
+        outcome::Value,
+    };
+    let dir = tempfile::tempdir()?;
+    let (mut client, _peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let address = client.home_address()?;
+    let mut query = items_query();
+    query.parameters = vec![Field {
+        id: 1,
+        name: "n".into(),
+        optional: false,
+        label: String::new(),
+        ty: Type::Scalar("number".into()),
+    }];
+    let mut verb = items_query();
+    verb.kind = ExportKind::Verb;
+    verb.event = Some(Type::Record(query.parameters.clone()));
+    for n in [0.0, -0.0, -7.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let output = crate::values::output(&Value::number(n), &address)?;
+        let args = serde_json::json!({"n": output});
+        let number = || Argument::Number(Number::new(n));
+        let (event, _) = crate::values::event(
+            &mut client,
+            &address,
+            [1; 32],
+            PlanHash([2; 32]),
+            &verb,
+            [3; 32],
+            &args,
+        )
+        .await?;
+        assert_eq!(
+            event.arguments,
+            encode_arguments(&[(1, number())].into()).unwrap()
+        );
+        assert_eq!(
+            client.parameters(&address, &query, &args).await?,
+            encode_parameters(&[number()]).unwrap()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<()> {
     use commonfabric_core_protocol::describe::{Field, Type};
     let dir = tempfile::tempdir()?;
