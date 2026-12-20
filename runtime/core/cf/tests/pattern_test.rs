@@ -1741,9 +1741,68 @@ export const draft = test("draft", t => {
 });"#,
     );
     let output = run(dir.path(), &["--json", "main.test.ts"], 2);
-    for term in ["CompileFailed", "PerSession", "PerUser", "PerSpace"] {
+    for term in [
+        "CompileFailed",
+        "PerSession",
+        "PerUser",
+        "PerSpace",
+        "across tabs",
+    ] {
         assert!(output.contains(term), "{output}");
     }
+}
+
+#[test]
+fn generation_from_per_user_state_follows_the_user_across_tabs() {
+    let dir = scenario(
+        r#"import { Default, generateText, handler, pattern, PatternState, PerSession, PerUser, UI } from "@commonfabric/pattern-language";
+type State = {
+  question: PerUser<Default<string, "">>;
+  draft: PerSession<Default<string, "">>;
+};
+const edit = handler<{value: string}, State>((e, s) => { s.draft = e.value; });
+const ask = handler<void, State>((_, s) => { s.question = "Which glaze goes with lemon cake?"; });
+export default pattern((s: PatternState<State>) => {
+  const reply = generateText({prompt: s.question});
+  return {
+    pending: reply.pending,
+    answer: reply.result,
+    [UI]: <div>
+      <input aria-label="Draft" value={s.draft} onChange={edit(s)} />
+      <button onClick={ask(s)}>Suggest a glaze</button>
+      <p>{s.draft}</p>
+    </div>
+  };
+});"#,
+        r#"import { button, control, field, mock, test, wait } from "@commonfabric/pattern-language/test";
+import Bakery from "./main.tsx";
+export const drafts = test("a suggestion follows the baker but notes stay in each tab", t => {
+  const ada = t.owner("Ada");
+  const other = ada.session("Other tab");
+  const ben = t.writer("Ben");
+  const bakery = Bakery({});
+  return [
+    mock("model", {ok: "Vanilla"}),
+    ada.presses(button("Suggest a glaze")),
+    ada.sees(bakery.pending, true),
+    other.sees(bakery.pending, true),
+    ben.sees(bakery.pending, false),
+    ada.fills(field("Draft"), "Lime"),
+    other.sees(control("p", "").textContent, ""),
+    other.fills(field("Draft"), "Maple"),
+    ben.sees(control("p", "").textContent, ""),
+    ben.fills(field("Draft"), "Honey"),
+    wait(1),
+    ada.sees(bakery.answer, "Vanilla"),
+    other.sees(bakery.answer, "Vanilla"),
+    ben.sees(bakery.answer, undefined),
+    ada.sees(control("p", "").textContent, "Lime"),
+    other.sees(control("p", "").textContent, "Maple"),
+    ben.sees(control("p", "").textContent, "Honey"),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
 }
 
 #[test]
