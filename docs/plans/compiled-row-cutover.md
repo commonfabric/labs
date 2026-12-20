@@ -146,6 +146,11 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          the store tests reject a missing historical plan and replay
          two plan revisions, refusals, space transactions and source
          installs after a format 5 upgrade.
+   - [x] Preserve direct undo, recovery and branch policy records
+         without a handler plan. The [history test](https://github.com/commonfabric/labs/blob/67b3a3faf47ebd41d13d46d6828a84b5e7da7dc3/runtime/core/store/tests/history.rs)
+         compares all three records before and after the upgrade.
+   - [ ] Support replay of those direct operations in the sequencer
+         without looking up a handler for the zero hash.
    - [ ] Validate executable frames embedded in source installations
          before upgrading. Check for unavailable execution profiles
          across the retained replay window.
