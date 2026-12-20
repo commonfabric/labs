@@ -265,8 +265,8 @@ cf read "$app/count"
   `instantiate`, or select one from `instances SPACE`.
 - `bind SPACE INSTANCE INPUT VALUE` sets one input to a scalar or array.
   Use `{"int":7}` for an integer binding and the
-  [special number syntax](#read-and-call) for negative zero, NaN or
-  infinities. `remove SPACE INSTANCE` removes an instance.
+  [number and text encodings](#read-and-call) for negative zero, NaN,
+  infinities or unpaired surrogates. `remove SPACE INSTANCE` removes an instance.
   `forget SPACE LINEAGE` forgets an unused lineage.
 - `delete SPACE` requests reviewed deletion of the space.
 
@@ -351,6 +351,14 @@ For example, a negative zero in a read or receipt appears as
 `{"/SpecialNumber@1":"-0"}`. Use the same object in a number argument or
 binding. Its only field takes one of `"-0"`, `"NaN"`, `"+Infinity"` or
 `"-Infinity"`.
+
+Use JSON strings for text. If the text contains an unpaired UTF-16
+surrogate, use `{"utf16":[55296,97]}` for a lone high surrogate followed
+by `a`, for example. The array holds every code unit of the string as an
+integer from 0 through 65535. The client accepts this form only when a
+surrogate is unpaired and uses it in replies so that the original text
+can be sent back unchanged. The Rust client returns such text as
+`TypedValue::Utf16` and other text as `TypedValue::Text`.
 
 - `resolve ADDRESS` prints the canonical target and kind.
   `describe ADDRESS` lists visible exports, types and requirements for an

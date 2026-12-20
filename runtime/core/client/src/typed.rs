@@ -1,7 +1,6 @@
 //! Decoded projections preserve edit order, missing fields and all nested labels.
 
 use crate::{Edit, Id, Label, Result, read::Packet};
-use commonfabric_core_ir::plan::Text;
 use commonfabric_core_protocol::{
     describe::{Export, ExportKind, Type},
     outcome::Value,
@@ -20,6 +19,8 @@ pub enum TypedValue {
         scale: u32,
     },
     Text(String),
+    /// Text containing at least one unpaired UTF-16 surrogate (CORE-79).
+    Utf16(Vec<u16>),
     Bytes(Vec<u8>),
     Ref(Id),
     Enum(u32),
@@ -44,11 +45,10 @@ impl TryFrom<Value> for TypedValue {
             Value::Number(n) => Self::Number(f64::from_bits(n)),
             Value::Int(n) => Self::Int(n),
             Value::Decimal { coefficient, scale } => Self::Decimal { coefficient, scale },
-            Value::Text(v) => Self::Text(String::from_utf16(
-                &Text::from_index_key(&v)
-                    .map_err(|_| "Invalid text")?
-                    .to_utf16(),
-            )?),
+            Value::Text(v) => match String::from_utf8(v) {
+                Ok(s) => Self::Text(s),
+                Err(e) => Self::Utf16(crate::values::unpaired_units(e.as_bytes())?),
+            },
             Value::Bytes(v) => Self::Bytes(v),
             Value::Ref(v) => Self::Ref(v),
             Value::Enum(v) => Self::Enum(v),
@@ -188,4 +188,21 @@ impl TypedDelivery {
             generation: packet.generation,
         })
     }
+}
+
+#[test]
+fn typed_text_preserves_lone_surrogates_and_rejects_invalid_storage() {
+    use commonfabric_core_ir::plan::Text;
+    let units = [0xd800, 0x61, 0xdc00, 0xd83d, 0xde00];
+    let text = Value::text(&Text::from_utf16(&units));
+    assert_eq!(
+        TypedValue::try_from(text).unwrap(),
+        TypedValue::Utf16(units.to_vec())
+    );
+    let scalar = Value::text(&"�a�😀".into());
+    assert_eq!(
+        TypedValue::try_from(scalar).unwrap(),
+        TypedValue::Text("�a�😀".into())
+    );
+    assert!(TypedValue::try_from(Value::Text(vec![0xff])).is_err());
 }
