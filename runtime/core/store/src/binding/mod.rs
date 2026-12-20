@@ -51,7 +51,7 @@ use std::{
 
 use commonfabric_core_ir::plan::{
     ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
-    encode_executable, executable_hash,
+    decode_hashed_executable, encode_executable, executable_hash,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -467,6 +467,28 @@ impl TextMerges {
         }
         Ok(merges)
     }
+}
+
+/// Checks the stored address against the original frame, one revision at a time.
+/// Replay can still need revisions that no current installation uses.
+fn visit_retained_plans(
+    db: &Database,
+    mut visit: impl FnMut(PlanHash, ExecutablePlan),
+) -> Result<()> {
+    db.scan("SELECT hash, executable FROM plans", [], |row| {
+        let key = PlanHash(row.get(0)?);
+        let bytes = row
+            .get_ref(1)?
+            .as_blob()
+            .map_err(|_| Error::Format("Invalid retained executable"))?;
+        let (plan, hash) =
+            decode_hashed_executable(bytes).map_err(|error| Error::Plan(error.rule))?;
+        if hash != key {
+            return Err(Error::Format("Retained plan hash mismatch"));
+        }
+        visit(hash, plan);
+        Ok(true)
+    })
 }
 
 /// The declarations history reads need from one retained executable.
@@ -947,18 +969,16 @@ impl Store {
         {
             return Ok(cache.plans.clone());
         }
-        let plans = self
-            .retained_plans()?
-            .into_iter()
-            .map(|plan| {
-                Ok(PlanDeclarations {
-                    hash: executable_hash(&plan)?,
-                    lineage: plan.header.lineage,
-                    relations: plan.relations,
-                    policies: plan.policies,
-                })
-            })
-            .collect::<Result<Arc<[_]>>>()?;
+        let mut plans = Vec::new();
+        visit_retained_plans(&self.db, |hash, plan| {
+            plans.push(PlanDeclarations {
+                hash,
+                lineage: plan.header.lineage,
+                relations: plan.relations,
+                policies: plan.policies,
+            });
+        })?;
+        let plans: Arc<[_]> = plans.into();
         if committed {
             self.db.declarations.replace(Some(DeclarationCache {
                 version,
@@ -971,10 +991,9 @@ impl Store {
 
     /// Returns retained executables for adopting an installation without a descriptor.
     pub fn retained_plans(&self) -> Result<Vec<ExecutablePlan>> {
-        self.retained_plan_bytes()?
-            .into_iter()
-            .map(|(_, bytes)| Ok(commonfabric_core_ir::plan::decode_executable(&bytes)?))
-            .collect()
+        let mut plans = Vec::new();
+        visit_retained_plans(&self.db, |_, plan| plans.push(plan))?;
+        Ok(plans)
     }
 
     /// Reads each installation descriptor in lineage order, marking the

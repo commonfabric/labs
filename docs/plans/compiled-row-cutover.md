@@ -32,10 +32,9 @@ Checks on this revision do not cover follow-up patches.
 - [x] Allocate the [permanent Topics board](../../tasks/topics/board.ts)
       and verify public write permission. The destination was empty at
       verification. Preserve its address, signer and deployment identity.
-- [ ] Complete review on #10529. The checkpoint has 115 unresolved threads
-      (113 Cubic, two Codex), including 52 on outdated lines. Verify each
-      against the final tree and record the disposition on GitHub. Require
-      zero unresolved threads.
+- [x] Complete the review pass on #10529. At `1d978b870d` all 115 threads
+      were resolved and 29 checks passed with two skipped. Recheck for
+      new threads and failing checks on the final candidate.
 - [ ] Verify [chat extension publication](../../base/pattern-language/survey/chat-extensions/NEEDS.md#session-drafts-and-publication)
       through the signed server. Refuse any private-to-shared write
       without an approved release. The text entered for publication in
@@ -44,8 +43,12 @@ Checks on this revision do not cover follow-up patches.
       search and hide state private. Check Note editor delivery, the
       unavailable message for a nonreader and atomic reaction publication
       with a captured verb (CORE-102).
-- [ ] Check cold startup separately from warm sends. Record first WASM
-      delivery and first interactive screen for Lunch Poll and Topics.
+- [ ] Check cold startup separately from warm sends. At `1d978b870d`
+      [CI](https://github.com/commonfabric/labs/actions/runs/50555586151/job/155996311848)
+      measured first WASM entry, first reply and interactivity from the
+      first byte. Lunch Poll took 148, 208 and 210 ms. Topics took 160,
+      200 and 212 ms. The CI startup limit is 750 ms and the local limit
+      is 150 ms.
       A single sample cannot establish CLIENT-61's proposed 150 ms p95.
       Report the 250,000-byte compressed WASM and 470,000-byte combined
       budgets even when the size checks only warn. Track CORE-17 until the
@@ -120,10 +123,20 @@ fixtures and agreement across Rust, the browser and the authoring tools.
        through compilation, the wire, SQLite, identity keys and replay.
        Include the lazy fallback in the plain evaluator and compiled tests.
 3. [ ] Specify extensible value encoding and content identity, including
-       policy digests (PLAN-56, STORE-76). Share vectors. Preserve the exact
-       bytes and addresses used by retained plans and blobs, including
-       deleted values required for rewind. Test replay across upgrades and
-       refusal before commit when a required decoder is unavailable.
+       policy digests (PLAN-56, STORE-76). Share vectors.
+   - [x] Preserve retained plan and blob addresses across a format 4
+         upgrade. Rewind a deletion and compare the restored values
+         ([#10675](https://github.com/commonfabric/labs/pull/10675)).
+   - [x] Decode each retained executable and verify its stored hash
+         before migrating formats 3, 4 and 5. Check that an unsupported
+         plan format or a mismatched hash leaves the schema, format and
+         journal mode unchanged. Check the same identities when reading
+         retained plans and declarations
+         ([sequencer tests](../../runtime/core/store/tests/sequencer.rs)).
+   - [ ] Verify individual stored plan lookups in source history and
+         follow publication (PLAN-58).
+   - [ ] Check for missing plan references and unavailable execution
+         profiles in retained events. Verify replay across upgrades.
 4. [ ] Apply the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
        in plain evaluation (LANG-2). Reconcile compound keys with the
        operation library's scalar input restriction. Replay the Map and

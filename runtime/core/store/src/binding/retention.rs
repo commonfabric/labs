@@ -163,6 +163,11 @@ pub(super) fn prepare(db: &Database, generation: Option<u64>) -> Result<()> {
                 "Requested generation differs from the store generation",
             ));
         }
+        // STORE-71 applies even to format 5, which skips the retention rebuild.
+        // Refuse before switching journals, vacuuming or altering any table.
+        if format.as_slice() != [FORMAT] {
+            super::visit_retained_plans(db, |_, _| {})?;
+        }
     }
     if incremental && !upgrade {
         return Ok(());

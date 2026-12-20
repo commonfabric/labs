@@ -1277,7 +1277,20 @@ fn branch_declarations_follow_local_installs_and_external_replacements() -> Resu
 
     installed.relations.remove(&DERIVED.relation);
     let bytes = commonfabric_core_ir::plan::encode_executable(&installed)?;
-    Connection::open(&path)?.execute("UPDATE plans SET executable = ?", [bytes])?;
+    let db = Connection::open(&path)?;
+    db.execute("UPDATE plans SET executable = ?", [&bytes])?;
+    assert!(matches!(
+        store.retained_declarations(),
+        Err(Error::Format("Retained plan hash mismatch"))
+    ));
+    assert!(matches!(
+        store.retained_plans(),
+        Err(Error::Format("Retained plan hash mismatch"))
+    ));
+    db.execute(
+        "UPDATE plans SET hash = ?",
+        [executable_hash(&installed)?.0],
+    )?;
     assert_eq!(
         store.retained_declarations()?[0].relations,
         installed.relations
@@ -2308,6 +2321,73 @@ fn change_index_seeks_shared_prefixes_with_bounded_small_field_writes() {
             present: false
         }]
     );
+}
+
+#[test]
+fn upgrade_checks_historical_executables_before_changing_the_database() -> Result<()> {
+    use commonfabric_core_ir::plan::{CodecError, encode_executable};
+
+    for version in [b"3", b"4", b"5"] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.sqlite");
+        let mut store = installed(&path);
+        let old = executable_hash(&plan())?;
+        let mut current = plan();
+        current.types.push(TypeDef::Unit);
+        store.install_plan(&current)?;
+        store.park()?;
+
+        let db = Connection::open(&path)?;
+        db.execute("UPDATE meta SET v=? WHERE k='format'", [version])?;
+        if version != b"5" {
+            db.execute_batch("DROP TABLE retry_limits; PRAGMA auto_vacuum=NONE; VACUUM;")?;
+        }
+        drop(db);
+        let mut unknown = encode_executable(&plan())?;
+        // The format follows the five-byte CRPL prefix.
+        unknown[5] = 0;
+        let replace = |bytes: &[u8]| -> Result<()> {
+            assert_eq!(
+                Connection::open(&path)?.execute(
+                    "UPDATE plans SET executable=? WHERE hash=?",
+                    params![bytes, old.0]
+                )?,
+                1
+            );
+            Ok(())
+        };
+        replace(&unknown)?;
+        let metadata = || {
+            Connection::open(&path)?.query_row(
+                "SELECT v, (SELECT schema_version FROM pragma_schema_version),
+                 (SELECT auto_vacuum FROM pragma_auto_vacuum),
+                 (SELECT journal_mode FROM pragma_journal_mode) FROM meta WHERE k='format'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+        };
+        let before = metadata()?;
+        assert_eq!(before.3, "wal");
+        assert!(matches!(
+            Store::open(&path),
+            Err(Error::Plan(CodecError::UnsupportedFormat))
+        ));
+        assert_eq!(metadata()?, before);
+        replace(&encode_executable(&current)?)?;
+        assert!(matches!(
+            Store::open(&path),
+            Err(Error::Format("Retained plan hash mismatch"))
+        ));
+        assert_eq!(metadata()?, before);
+    }
+    Ok(())
 }
 
 #[test]
