@@ -1,6 +1,6 @@
 /** Headless Chrome smoke & screenshot runner for compiled-row evals. */
 
-import { chromium, type ConsoleMessage, type Page } from "playwright-core";
+import { chromium, type Page } from "playwright-core";
 
 interface SmokeItem {
   id: string;
@@ -8,6 +8,8 @@ interface SmokeItem {
   url: string;
   outDir: string;
   expectGuest?: boolean;
+  probe?: Probe;
+  probeError?: string;
 }
 
 interface Manifest {
@@ -44,130 +46,239 @@ interface ViewportMetrics {
     clientHeightPx: number;
   }>;
   alertText: string[];
+  refusal: string;
 }
 
-async function waitForSettled(page: Page, timeoutMs = 10000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const ready = await page.evaluate(async () => {
-      const cf = (globalThis as unknown as {
-        commonfabric?: { viewSettled?: () => Promise<void> };
-      }).commonfabric;
-      if (cf?.viewSettled) {
-        await cf.viewSettled();
-      }
-      const main = document.querySelector("main");
-      if (!main) return false;
-      const text = (main.textContent ?? "").trim();
-      const iframes = document.querySelectorAll("cf-iframe").length;
-      return text.length > 0 || iframes > 0;
-    }).catch(() => false);
-    if (ready) break;
-    await page.waitForTimeout(150);
-  }
-  // If guest iframes exist, give them a moment to connect and paint.
-  const hasGuests = await page.evaluate(() =>
-    document.querySelectorAll("cf-iframe").length > 0
-  )
-    .catch(() => false);
-  if (hasGuests) {
-    const guestDeadline = Date.now() + 4000;
-    while (Date.now() < guestDeadline) {
-      const subFrames = page.frames().filter((f) => f !== page.mainFrame());
-      if (subFrames.length > 0) {
-        let allPainted = true;
-        for (const f of subFrames) {
-          const painted = await f.evaluate(() => {
-            const text = (document.body?.innerText ?? "").trim();
-            return text.length > 0 ||
-              document.querySelectorAll("svg, canvas, button, input").length >
-                0;
-          }).catch(() => false);
-          if (!painted) allPainted = false;
-        }
-        if (allPainted) {
-          await page.waitForTimeout(250);
-          break;
-        }
-      }
-      await page.waitForTimeout(150);
-    }
+interface Probe {
+  goal: string;
+  steps: Array<
+    & { name: string; guest?: boolean }
+    & ({ action: "click" } | { action: "fill" | "select"; value: string })
+  >;
+  expect: { guest?: boolean } & ({ text: string } | { button: string });
+}
+
+interface Interaction {
+  status: "verified" | "failed" | "unverified" | "infra";
+  probe?: Probe;
+  completed: number;
+  reason: string;
+  after?: string;
+}
+
+const mainSelector = ".row-shell > main";
+const refusalSelector = ".row-shell > main > [role=alert]:visible";
+
+async function settle(page: Page) {
+  // The shell exposes this hook after mounting. It follows submitted
+  // gestures through the server response and the resulting view update.
+  await page.waitForFunction(() =>
+    typeof (globalThis as { commonfabric?: { viewSettled?: unknown } })
+        .commonfabric?.viewSettled === "function" ||
+    !!document.querySelector(".row-shell > main > [role=alert]")?.textContent
+  );
+  await page.evaluate(async () => {
+    const api = (globalThis as {
+      commonfabric?: { viewSettled: () => Promise<void> };
+    }).commonfabric;
+    if (!api?.viewSettled) return;
+    const timeout = AbortSignal.timeout(8000);
+    await Promise.race([
+      api.viewSettled(),
+      new Promise((_, reject) =>
+        timeout.addEventListener(
+          "abort",
+          () => reject(Error("View did not settle")),
+        )
+      ),
+    ]);
+    await document.fonts.ready;
+  });
+}
+
+function scope(page: Page, guest?: boolean) {
+  const main = page.locator(mainSelector);
+  return guest ? main.frameLocator("cf-iframe iframe").locator("body") : main;
+}
+
+function expected(page: Page, outcome: Probe["expect"]) {
+  const root = scope(page, outcome.guest);
+  return ("button" in outcome
+    ? root.getByRole("button", { name: outcome.button, exact: true })
+    : root.getByText(outcome.text, { exact: true }))
+    .filter({ visible: true });
+}
+
+async function act(page: Page, step: Probe["steps"][number]) {
+  const root = scope(page, step.guest);
+  const match = { name: step.name, exact: true };
+  if (step.action === "click") {
+    await root.getByRole("button", match).click();
+  } else if (step.action === "select") {
+    await root.getByRole("combobox", match).and(root.locator("select"))
+      .selectOption({ value: step.value });
   } else {
-    await page.waitForTimeout(250);
+    const field = root.getByLabel(step.name, { exact: true })
+      .or(root.getByRole("textbox", match))
+      .or(root.getByRole("spinbutton", match))
+      .and(root.locator("input:not([type=file]),textarea"));
+    await field.fill(step.value);
+    await field.blur();
   }
 }
 
+async function probeInteraction(
+  page: Page,
+  item: SmokeItem,
+): Promise<Interaction> {
+  const probe = item.probe;
+  let completed = 0;
+  const result = (status: Interaction["status"], reason: string) => ({
+    status,
+    reason,
+    completed,
+    probe,
+  });
+  if (!probe) return result("unverified", item.probeError ?? "missing_probe");
+  if (
+    (probe.expect.guest || probe.steps.some((s) => s.guest)) &&
+    await page.locator(mainSelector + " cf-iframe iframe").count() !== 1
+  ) {
+    return result("unverified", "guest_frame_not_unique");
+  }
+  const outcome = expected(page, probe.expect);
+  const refusal = page.locator(refusalSelector);
+  try {
+    for (const step of probe.steps) {
+      if (completed === probe.steps.length - 1 && await outcome.count()) {
+        return result("unverified", "outcome_already_visible");
+      }
+      await act(page, step);
+      completed++;
+      if (page.url() !== item.url) {
+        return result("unverified", "unexpected_navigation");
+      }
+      await settle(page);
+      if (await refusal.count()) {
+        return result("failed", await refusal.first().innerText());
+      }
+    }
+    // Guest updates can follow the shell acknowledgement.
+    await outcome.waitFor({ state: "visible" });
+    await settle(page);
+    if (await refusal.count()) {
+      return result("failed", await refusal.first().innerText());
+    }
+    if (page.url() !== item.url) {
+      return result("unverified", "unexpected_navigation");
+    }
+    if (await outcome.count() !== 1) {
+      return result("unverified", "ambiguous_outcome");
+    }
+    return result("verified", "new_visible_outcome");
+  } catch (err) {
+    const message = err instanceof Error
+      ? err.message.split("\n")[0]
+      : String(err);
+    if (page.isClosed()) return result("infra", message);
+    if (await refusal.count()) {
+      return result("failed", await refusal.first().innerText());
+    }
+    if (message.includes("View did not settle")) {
+      return result("infra", message);
+    }
+    if (completed === probe.steps.length && !await outcome.count()) {
+      return result("failed", "expected_outcome_missing");
+    }
+    return result("unverified", message);
+  }
+}
 async function measureViewport(
   page: Page,
   width: number,
   height: number,
 ): Promise<ViewportMetrics> {
-  const mainMetrics = await page.evaluate(() => {
-    const main = document.querySelector("main");
-    const rect = main ? main.getBoundingClientRect() : null;
-    const cfIframes = [...document.querySelectorAll("cf-iframe")];
-    const cfIframeRects = cfIframes.map((el) => {
-      const inner = el.shadowRoot?.querySelector("iframe") ?? el;
-      const r = inner.getBoundingClientRect();
+  const mainMetrics = await page.evaluate(
+    ({ mainSelector, refusalSelector }) => {
+      const main = document.querySelector<HTMLElement>(mainSelector);
+      const rect = main ? main.getBoundingClientRect() : null;
+      const cfIframes = [...document.querySelectorAll("cf-iframe")];
+      const cfIframeRects = cfIframes.map((el) => {
+        const inner = el.shadowRoot?.querySelector("iframe") ?? el;
+        const r = inner.getBoundingClientRect();
+        return {
+          x: Math.round(r.x),
+          y: Math.round(r.y),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        };
+      });
+      const alerts = [...document.querySelectorAll('[role="alert"]')]
+        .map((el) => (el.textContent ?? "").trim())
+        .filter(Boolean);
+      const mainText = (main?.innerText ?? "").replace(/\s+/g, " ").trim();
       return {
-        x: Math.round(r.x),
-        y: Math.round(r.y),
-        width: Math.round(r.width),
-        height: Math.round(r.height),
-      };
-    });
-    const alerts = [...document.querySelectorAll('[role="alert"]')]
-      .map((el) => (el.textContent ?? "").trim())
-      .filter(Boolean);
-    const mainText = (main?.textContent ?? "").replace(/\s+/g, " ").trim();
-    return {
-      horizontalOverflowPx: Math.max(
-        0,
-        Math.round(
-          document.documentElement.scrollWidth -
-            document.documentElement.clientWidth,
+        horizontalOverflowPx: Math.max(
+          0,
+          Math.round(
+            document.documentElement.scrollWidth -
+              document.documentElement.clientWidth,
+          ),
         ),
-      ),
-      scrollHeightPx: Math.round(document.documentElement.scrollHeight),
-      mainRect: rect
-        ? {
-          x: Math.round(rect.x),
-          y: Math.round(rect.y),
-          width: Math.round(rect.width),
-          height: Math.round(rect.height),
-        }
-        : null,
-      mainTextLen: mainText.length,
-      mainTextSample: mainText.slice(0, 240),
-      nativeControls: {
-        buttons:
-          document.querySelectorAll("main button, main cf-button").length,
-        inputs: document.querySelectorAll(
-          "main input, main textarea, main select, main cf-input, main cf-textarea",
-        ).length,
-        links: document.querySelectorAll("main a").length,
-        headings: document.querySelectorAll("main h1, main h2, main h3").length,
-        tables: document.querySelectorAll("main table").length,
-        cfIframes: cfIframes.length,
-      },
-      cfIframeRects,
-      alertText: alerts,
-    };
-  });
+        scrollHeightPx: Math.round(document.documentElement.scrollHeight),
+        mainRect: rect
+          ? {
+            x: Math.round(rect.x),
+            y: Math.round(rect.y),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          }
+          : null,
+        mainTextLen: mainText.length,
+        mainTextSample: mainText.slice(0, 240),
+        nativeControls: {
+          buttons:
+            document.querySelectorAll("main button, main cf-button").length,
+          inputs: document.querySelectorAll(
+            "main input, main textarea, main select, main cf-input, main cf-textarea",
+          ).length,
+          links: document.querySelectorAll("main a").length,
+          headings:
+            document.querySelectorAll("main h1, main h2, main h3").length,
+          tables: document.querySelectorAll("main table").length,
+          cfIframes: cfIframes.length,
+        },
+        cfIframeRects,
+        alertText: alerts,
+        refusal:
+          document.querySelector<HTMLElement>(refusalSelector)?.innerText ?? "",
+      };
+    },
+    { mainSelector, refusalSelector: refusalSelector.replace(":visible", "") },
+  );
 
   const guestFrames: ViewportMetrics["guestFrames"] = [];
-  for (const frame of page.frames()) {
-    if (frame === page.mainFrame()) continue;
+  for (const frame of page.mainFrame().childFrames()) {
     const m = await frame.evaluate(() => {
       const text = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim();
       const docEl = document.documentElement;
       return {
         textLen: text.length,
         textSample: text.slice(0, 200),
-        svgs: document.querySelectorAll("svg").length,
-        canvases: document.querySelectorAll("canvas").length,
-        buttons: document.querySelectorAll("button").length,
-        inputs: document.querySelectorAll("input, textarea, select").length,
+        svgs: [...document.querySelectorAll("svg")].filter((el) =>
+          el.checkVisibility() && el.getClientRects().length
+        ).length,
+        canvases: [...document.querySelectorAll("canvas")].filter((el) =>
+          el.checkVisibility() && el.getClientRects().length
+        ).length,
+        buttons: [...document.querySelectorAll("button")].filter((el) =>
+          el.checkVisibility() && el.getClientRects().length
+        ).length,
+        inputs:
+          [...document.querySelectorAll("input, textarea, select")].filter(
+            (el) =>
+              el.checkVisibility() && el.getClientRects().length,
+          ).length,
         horizontalOverflowPx: Math.max(
           0,
           Math.round((docEl?.scrollWidth ?? 0) - (docEl?.clientWidth ?? 0)),
@@ -175,8 +286,8 @@ async function measureViewport(
         scrollHeightPx: Math.round(docEl?.scrollHeight ?? 0),
         clientHeightPx: Math.round(docEl?.clientHeight ?? 0),
       };
-    }).catch(() => null);
-    if (m) guestFrames.push(m);
+    });
+    guestFrames.push(m);
   }
 
   return {
@@ -186,164 +297,208 @@ async function measureViewport(
   };
 }
 
+function checkViewport(
+  metrics: ViewportMetrics,
+  item: SmokeItem,
+  viewport: string,
+  errors: string[],
+  warnings: string[],
+) {
+  const {
+    mainRect,
+    mainTextLen,
+    cfIframeRects,
+    guestFrames,
+    alertText,
+    horizontalOverflowPx,
+  } = metrics;
+  const fail = (message: string) => errors.push(viewport + "_" + message);
+  if (
+    !mainRect || !mainRect.width || !mainRect.height ||
+    (!mainTextLen && !guestFrames.length)
+  ) fail("blank_render");
+  if (item.expectGuest && !cfIframeRects.length) fail("missing_guest_frame");
+  if (cfIframeRects.length !== guestFrames.length) {
+    fail("unmounted_guest_frame");
+  }
+  for (const rect of cfIframeRects) {
+    if (rect.height < 48 || rect.width < 180) {
+      fail("collapsed_guest_frame:" + rect.width + "x" + rect.height);
+    }
+  }
+  for (const frame of guestFrames) {
+    if (
+      !frame.textLen && !frame.svgs && !frame.canvases && !frame.buttons &&
+      !frame.inputs
+    ) fail("empty_guest_frame");
+    if (frame.horizontalOverflowPx > 4) {
+      warnings.push(
+        viewport + "_guest_horizontal_overflow:" + frame.horizontalOverflowPx +
+          "px",
+      );
+    }
+  }
+  if (metrics.refusal) fail("shell_error:" + metrics.refusal.slice(0, 160));
+  for (const text of alertText) {
+    warnings.push(viewport + "_alert:" + text.slice(0, 80));
+  }
+  if (horizontalOverflowPx > 4) {
+    warnings.push(
+      viewport + "_horizontal_overflow:" + horizontalOverflowPx + "px",
+    );
+  }
+}
+
+async function capture(
+  page: Page,
+  item: SmokeItem,
+  name: "desktop" | "mobile",
+) {
+  const size = name === "desktop"
+    ? { width: 1280, height: 840 }
+    : { width: 390, height: 844 };
+  await page.setViewportSize(size);
+  await settle(page);
+  const guests = page.locator(mainSelector + " cf-iframe");
+  for (const frame of await guests.all()) {
+    const body = frame.frameLocator("iframe").locator("body");
+    await body.locator(":is(button,input,canvas,svg):visible")
+      .or(body.getByText(/\S/).filter({ visible: true }))
+      .first().waitFor({ state: "visible", timeout: 4000 }).catch(() => {});
+  }
+  const metrics = await measureViewport(page, size.width, size.height);
+  await page.screenshot({
+    path: item.outDir + "/" + name + ".png",
+    fullPage: false,
+  });
+  return metrics;
+}
+
 async function main() {
   const [manifestPath, outputPath] = Deno.args;
-  if (!manifestPath || !outputPath) {
-    console.error("Usage: browser_smoke.ts <manifest.json> <output.json>");
-    Deno.exit(2);
-  }
   const manifest: Manifest = JSON.parse(await Deno.readTextFile(manifestPath));
   const browser = await chromium.launch({
     channel: "chrome",
     headless: true,
     args: ["--use-mock-keychain", "--password-store=basic"],
   });
-
-  const results: Record<string, unknown>[] = [];
+  const results = [];
   try {
-    const context = await browser.newContext({
-      viewport: { width: 1280, height: 840 },
-      deviceScaleFactor: 1,
-    });
-    const page = await context.newPage();
-
-    // Authenticate once using the owner key file if the shell shows sign-in.
-    let signedIn = false;
     for (const item of manifest.items) {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 840 },
+        deviceScaleFactor: 1,
+        locale: "en-US",
+        timezoneId: "UTC",
+        colorScheme: "light",
+        reducedMotion: "reduce",
+        acceptDownloads: false,
+      });
+      await context.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        return url.origin === manifest.serverOrigin || url.protocol === "data:"
+          ? route.continue()
+          : route.abort();
+      });
+      await context.routeWebSocket(
+        (url) => url.origin !== manifest.serverOrigin.replace(/^http/, "ws"),
+        (socket) => socket.close(),
+      );
+      const page = await context.newPage();
+      page.setDefaultTimeout(8000);
       const consoleErrors: string[] = [];
       const pageErrors: string[] = [];
-      const onConsole = (msg: ConsoleMessage) => {
+      page.on("console", (msg) => {
         if (msg.type() === "error") consoleErrors.push(msg.text());
+      });
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      const errors: string[] = [];
+      const warnings: string[] = [];
+      const common = {
+        id: item.id,
+        label: item.label,
+        url: item.url,
+        errors,
+        warnings,
+        consoleErrors,
+        pageErrors,
       };
-      const onPageError = (err: Error) => {
-        pageErrors.push(err.message || String(err));
-      };
-      page.on("console", onConsole);
-      page.on("pageerror", onPageError);
-
+      let record;
       try {
-        await page.setViewportSize({ width: 1280, height: 840 });
         await page.goto(item.url, {
           waitUntil: "domcontentloaded",
           timeout: 20000,
         });
-        if (!signedIn) {
-          const keyInput = page.getByLabel("Identity key file");
-          const needsAuth = await keyInput.waitFor({
-            state: "attached",
-            timeout: 4000,
-          })
-            .then(() => true)
-            .catch(() => false);
-          if (needsAuth) {
-            await keyInput.setInputFiles(manifest.ownerKeyPath);
-            await keyInput.waitFor({ state: "detached", timeout: 10000 }).catch(
-              () => {},
-            );
-          }
-          signedIn = true;
-        }
-
-        await waitForSettled(page);
-        const desktop = await measureViewport(page, 1280, 840);
-        const desktopPng = `${item.outDir}/desktop.png`;
-        await page.screenshot({ path: desktopPng, fullPage: false });
-
-        await page.setViewportSize({ width: 390, height: 844 });
-        await page.waitForTimeout(350);
-        await page.evaluate(async () => {
-          const cf = (globalThis as unknown as {
-            commonfabric?: { viewSettled?: () => Promise<void> };
-          }).commonfabric;
-          if (cf?.viewSettled) await cf.viewSettled();
-        }).catch(() => {});
-        const mobile = await measureViewport(page, 390, 844);
-        const mobilePng = `${item.outDir}/mobile.png`;
-        await page.screenshot({ path: mobilePng, fullPage: false });
-
-        const errors: string[] = [];
-        const warnings: string[] = [];
-        if (pageErrors.length) errors.push(`page_error:${pageErrors.length}`);
-        if (consoleErrors.length) {
-          errors.push(`console_error:${consoleErrors.length}`);
-        }
-        const totalGuestPaint = desktop.guestFrames.reduce(
-          (acc, f) => acc + f.textLen + f.svgs + f.canvases + f.buttons,
-          0,
+        const keyInput = page.locator("body > dialog.row-auth").getByLabel(
+          "Identity key file",
+          { exact: true },
         );
-        if (desktop.mainTextLen === 0 && totalGuestPaint === 0) {
-          errors.push("blank_render");
+        await keyInput.setInputFiles(manifest.ownerKeyPath);
+        await keyInput.waitFor({ state: "detached" });
+        const desktop = await capture(page, item, "desktop");
+        const mobile = await capture(page, item, "mobile");
+        checkViewport(desktop, item, "desktop", errors, warnings);
+        checkViewport(mobile, item, "mobile", errors, warnings);
+        if (pageErrors.length) errors.push("page_error:" + pageErrors.length);
+        if (consoleErrors.length) {
+          errors.push("console_error:" + consoleErrors.length);
         }
-        if (item.expectGuest && desktop.nativeControls.cfIframes === 0) {
-          errors.push("missing_guest_frame");
-        }
-        for (const rect of desktop.cfIframeRects) {
-          if (rect.height < 48 || rect.width < 180) {
-            errors.push(`collapsed_guest_frame:${rect.width}x${rect.height}`);
+        let interaction: Interaction = {
+          status: "unverified",
+          completed: 0,
+          reason: "render_failed",
+        };
+        if (!errors.length) {
+          await page.setViewportSize(desktop.viewport);
+          await settle(page);
+          page.setDefaultTimeout(3000);
+          interaction = await probeInteraction(page, item);
+          if (
+            interaction.completed &&
+            interaction.reason !== "unexpected_navigation"
+          ) {
+            const target = scope(page, item.probe?.expect.guest);
+            interaction.after = (await target.ariaSnapshot().catch(() => ""))
+              .slice(0, 4000);
+          }
+          if (pageErrors.length || consoleErrors.length) {
+            interaction = {
+              ...interaction,
+              status: "failed",
+              reason: "browser_error_during_interaction",
+            };
           }
         }
-        if (desktop.nativeControls.cfIframes > 0 && totalGuestPaint === 0) {
-          errors.push("empty_guest_frame");
-        }
-        if (desktop.alertText.length) {
-          warnings.push(`alert:${desktop.alertText[0].slice(0, 80)}`);
-        }
-        if (desktop.horizontalOverflowPx > 4) {
-          warnings.push(
-            `desktop_horizontal_overflow:${desktop.horizontalOverflowPx}px`,
-          );
-        }
-        if (mobile.horizontalOverflowPx > 4) {
-          warnings.push(
-            `mobile_horizontal_overflow:${mobile.horizontalOverflowPx}px`,
-          );
-        }
-
-        const record = {
-          id: item.id,
-          label: item.label,
-          url: item.url,
+        record = {
+          ...common,
           passed: errors.length === 0,
-          errors,
-          warnings,
-          consoleErrors,
-          pageErrors,
+          status: errors.length ? "failed" : "verified",
+          interaction,
           desktop,
           mobile,
-          desktopPng,
-          mobilePng,
+          desktopPng: item.outDir + "/desktop.png",
+          mobilePng: item.outDir + "/mobile.png",
         };
-        await Deno.writeTextFile(
-          `${item.outDir}/browser_smoke.json`,
-          JSON.stringify(record, null, 2) + "\n",
-        );
-        results.push(record);
       } catch (err) {
-        const record = {
-          id: item.id,
-          label: item.label,
-          url: item.url,
+        errors.push("smoke_exception");
+        record = {
+          ...common,
           passed: false,
-          errors: ["smoke_exception"],
-          warnings: [],
-          consoleErrors,
-          pageErrors,
+          status: pageErrors.length ? "failed" : "infra",
           exception: err instanceof Error ? err.message : String(err),
         };
-        await Deno.writeTextFile(
-          `${item.outDir}/browser_smoke.json`,
-          JSON.stringify(record, null, 2) + "\n",
-        );
-        results.push(record);
       } finally {
-        page.off("console", onConsole);
-        page.off("pageerror", onPageError);
+        await context.close();
       }
+      results.push(record);
+      await Deno.writeTextFile(
+        item.outDir + "/browser_smoke.json",
+        JSON.stringify(record, null, 2) + "\n",
+      );
     }
   } finally {
     await browser.close();
   }
-
   await Deno.writeTextFile(outputPath, JSON.stringify(results, null, 2) + "\n");
 }
 

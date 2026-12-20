@@ -6,17 +6,15 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import socket
 import subprocess
 import sys
 import tempfile
-import time
+import threading
 import urllib.parse
-import urllib.request
 
 import visual_judge
-from staging import DEFAULT_LABS
+from staging import DEFAULT_LABS, public_spec
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CF = DEFAULT_LABS / "runtime/core/target/debug/cf"
@@ -37,17 +35,24 @@ def run_cli(argv, *, cwd=None, timeout=90):
     return proc.stdout.strip()
 
 
-def wait_for_server(origin, timeout=20.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(origin + "/build-manifest.json", timeout=1.5) as resp:
-                if resp.status == 200:
-                    return
-        except Exception:
-            pass
-        time.sleep(0.15)
-    raise RuntimeError(f"cf serve did not become ready at {origin}")
+def wait_for_server(server, port):
+    ready = threading.Event()
+    seen = False
+    listening = f"Compiled-row server listening on 127.0.0.1:{port}"
+
+    def drain():
+        nonlocal seen
+        for line in server.stderr:
+            if line.strip() == listening:
+                seen = True
+                ready.set()
+        ready.set()
+
+    # Keep draining diagnostics after startup so the server never blocks
+    # on a full stderr pipe, including during large curriculum runs.
+    threading.Thread(target=drain, daemon=True).start()
+    if not ready.wait(20) or not seen or server.poll() is not None:
+        raise RuntimeError(f"cf serve did not report {listening}")
 
 
 def infer_input_bindings(pattern_dir, owner_did, title):
@@ -114,7 +119,9 @@ def infer_input_bindings(pattern_dir, owner_did, title):
         inner = re.match(r"^(?:Confidential|Private|Secret|WriteOnly)<\s*([^,>]+)", t)
         if inner:
             t = inner.group(1).strip()
-        if t.endswith("[]") or t.startswith("Array<"):
+        if t in ("Principal[]", "Array<Principal>"):
+            bindings[field] = [owner_did]
+        elif t.endswith("[]") or t.startswith("Array<"):
             bindings[field] = []
         elif t == "Principal":
             bindings[field] = owner_did
@@ -141,44 +148,75 @@ def infer_input_bindings(pattern_dir, owner_did, title):
     return bindings
 
 
+def validated_probe(report):
+    phase = report.get("phases", {}).get("eval_test", {})
+    notes = phase.get("notes")
+    if not isinstance(notes, dict) or "browserProbe" not in notes:
+        return {"probeError": "missing_probe"}
+    probe = notes["browserProbe"]
+
+    def label(value):
+        return isinstance(value, str) and bool(value.strip()) and len(value) <= 256
+
+    def fields(value, keys):
+        return (isinstance(value, dict) and set(value) - {"guest"} == keys
+                and isinstance(value.get("guest", False), bool))
+
+    malformed = {"probeError": "invalid_probe"}
+    if not isinstance(probe, dict) or set(probe) != {"goal", "steps", "expect"}:
+        return malformed
+    steps = probe["steps"]
+    expect = probe["expect"]
+    if not label(probe["goal"]) or not isinstance(steps, list) or not 1 <= len(steps) <= 6:
+        return malformed
+    for step in steps:
+        if not isinstance(step, dict) or not label(step.get("name")):
+            return malformed
+        if step.get("action") == "click":
+            if not fields(step, {"action", "name"}):
+                return malformed
+        elif step.get("action") in ("fill", "select"):
+            if not fields(step, {"action", "name", "value"}) or not label(step["value"]):
+                return malformed
+        else:
+            return malformed
+    if not any(fields(expect, {key}) and label(expect[key]) for key in ("button", "text")):
+        return malformed
+    return {"probe": probe}
+
+
 def discover_items(run_dir, curriculum_dir=None):
-    """Find every <id>/<repeat>/pattern/main.tsx inside a run directory."""
+    """Include runs without usable builds, and omit private staging directories."""
     run_dir = Path(run_dir).resolve()
     specs_by_id = {}
-    if curriculum_dir and Path(curriculum_dir).is_dir():
-        for p in sorted(Path(curriculum_dir).rglob("*.json")):
-            try:
-                data = json.loads(p.read_text("utf-8"))
-                if isinstance(data, dict) and "id" in data and "spec" in data:
-                    specs_by_id[data["id"]] = data
-            except Exception:
-                pass
+    if curriculum_dir:
+        path = Path(curriculum_dir)
+        for p in sorted(path.rglob("*.json")) if path.is_dir() else [path]:
+            data = json.loads(p.read_text("utf-8"))
+            if isinstance(data, dict) and "id" in data and "spec" in data:
+                specs_by_id[data["id"]] = public_spec(data)
 
+    dirs = {p.parent for p in run_dir.glob("*/*/report.json")}
+    dirs.update(p.parent for p in run_dir.glob("*/report.json"))
+    for pattern in ("*/*/pattern/main.tsx", "*/pattern/main.tsx"):
+        dirs.update(p.parent.parent for p in run_dir.glob(pattern))
     items = []
-    # Support both <run_dir>/<id>/<repeat>/pattern and <run_dir>/<id>/pattern
-    for main_file in sorted(run_dir.rglob("pattern/main.tsx")):
-        pattern_dir = main_file.parent
-        item_dir = pattern_dir.parent
-        rel = item_dir.relative_to(run_dir)
-        parts = rel.parts
-        if len(parts) >= 2 and parts[-1].isdigit():
-            spec_id, repeat = parts[-2], parts[-1]
-            label = f"{spec_id} (run {repeat})"
-        else:
-            spec_id, repeat = parts[-1], "1"
-            label = spec_id
-
+    for item_dir in sorted(dirs):
+        parts = item_dir.relative_to(run_dir).parts
+        if len(parts) == 2 and not parts[1].isdigit():
+            continue
+        spec_id, repeat = parts if len(parts) == 2 else (parts[0], "1")
+        label = f"{spec_id} (run {repeat})"
+        pattern_dir = item_dir / "pattern"
+        if item_dir.resolve() != item_dir or pattern_dir.is_symlink():
+            raise ValueError(f"Unexpected symlink at {item_dir}")
         report_path = item_dir / "report.json"
         report = json.loads(report_path.read_text("utf-8")) if report_path.is_file() else {}
-        spec = None
+        spec = specs_by_id.get(spec_id)
         for candidate in (item_dir / "work/builder/spec.json", item_dir / "spec.json"):
-            if candidate.is_file():
-                spec = json.loads(candidate.read_text("utf-8"))
-                break
-        if spec is None and spec_id in specs_by_id:
-            raw = specs_by_id[spec_id]
-            spec = dict(id=raw["id"], title=raw.get("title", spec_id), **raw["spec"])
-
+            if spec is None and candidate.is_file() and not candidate.is_symlink():
+                data = json.loads(candidate.read_text("utf-8"))
+                spec = public_spec(dict(id=spec_id, title=data.get("title", spec_id), spec=data))
         expect_guest = False
         guests = report.get("guests") or []
         if guests:
@@ -204,6 +242,7 @@ def render_gallery(run_dir, entries, out_path):
     run_dir = Path(run_dir).resolve()
     total = len(entries)
     smoke_pass = sum(1 for e in entries if e["smoke"].get("passed"))
+    interactions = sum(e["smoke"].get("interaction", {}).get("status") == "verified" for e in entries)
     judged = [e for e in entries if e.get("visual_judge") and not e["visual_judge"].get("infra")]
     judge_pass = sum(1 for e in judged if e["visual_judge"].get("passed"))
 
@@ -220,12 +259,24 @@ def render_gallery(run_dir, entries, out_path):
         if report:
             eval_ok = report.get("passed")
             cls = "ok" if eval_ok else "fail"
-            fails = ", ".join(report.get("failures", [])) or "all gates + eval passed"
+            fails = ", ".join(report.get("failures", [])) or ("Passed" if eval_ok else "Unavailable")
             badges.append(f'<span class="badge {cls}">Eval: {html.escape(fails)}</span>')
         s_ok = smoke.get("passed")
         s_cls = "ok" if s_ok else "fail"
         s_txt = "Smoke: PASS" if s_ok else "Smoke: " + ", ".join(smoke.get("errors", ["fail"]))
         badges.append(f'<span class="badge {s_cls}">{html.escape(s_txt)}</span>')
+        interaction = smoke.get("interaction")
+        if interaction:
+            state = interaction["status"]
+            goal = interaction.get("probe", {}).get("goal", "")
+            reason = interaction["reason"]
+            cls = {"verified": "ok", "failed": "fail"}.get(state, "warn")
+            text = html.escape(f"Interaction {state} · {goal} · {reason}")
+            badges.append(f'<span class="badge {cls}">{text}</span>')
+        if e.get("visual_status"):
+            state = e["visual_status"]
+            cls = {"verified": "ok", "failed": "fail"}.get(state, "warn")
+            badges.append(f'<span class="badge {cls}">Visual {html.escape(state)}</span>')
         for w in smoke.get("warnings", []):
             badges.append(f'<span class="badge warn">{html.escape(w)}</span>')
         if vj and not vj.get("infra"):
@@ -332,12 +383,117 @@ def render_gallery(run_dir, entries, out_path):
 </head>
 <body>
   <h1>Compiled-Row Visual Gallery · {html.escape(run_dir.name)}</h1>
-  <p class="sub">Browser smoke pass: {smoke_pass}/{total}{html.escape(judge_line)}</p>
+  <p class="sub">Render pass: {smoke_pass}/{total} · Interaction verified: {interactions}/{total}{html.escape(judge_line)}</p>
   {"".join(cards)}
 </body>
 </html>
 """
     out_path.write_text(doc, encoding="utf-8")
+
+
+def deploy(cf_bin, ws_origin, owner_key, journal_dir, owner_did, item):
+    def cli(action, *args):
+        return json.loads(run_cli([cf_bin, action, "--server", ws_origin, "--key", owner_key,
+                                   "--journal-dir", journal_dir, *args]))
+
+    space = cli("create")["address"]
+    lineage = cli("save", "--first", space, item["pattern_dir"] / "main.tsx")["lineage"]
+    bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"])
+    try:
+        inst = cli("instantiate", "--bindings", json.dumps(bindings), space, lineage)
+    except RuntimeError:
+        if not bindings:
+            raise
+        # A source heuristic can infer an extra key for an optional input.
+        bindings = {}
+        inst = cli("instantiate", "--bindings", "{}", space, lineage)
+    item["bindings"] = bindings
+    return urllib.parse.quote(inst["instance"], safe="")
+
+
+def run_chrome(tmp_path, origin, owner_key, manifest_items, labs_dir, results):
+    manifest = tmp_path / "manifest.json"
+    output = tmp_path / "smoke_out.json"
+    manifest.write_text(json.dumps(dict(serverOrigin=origin, ownerKeyPath=str(owner_key),
+                                        items=manifest_items)), encoding="utf-8")
+    run_cli([
+        "deno", "run", "--allow-net=127.0.0.1", "--allow-read", "--allow-write",
+        "--allow-run", "--allow-env", "--allow-ffi", "--allow-sys",
+        "--config", DEFAULT_LABS / "deno.jsonc", "--cached-only", "--node-modules-dir=none",
+        "--frozen=true", HERE / "browser_smoke.ts", manifest, output,
+    ], cwd=labs_dir, timeout=60 + 90 * len(manifest_items))
+    for row in json.loads(output.read_text("utf-8")):
+        results[row["id"]] = row
+
+
+def browser_batch(items, cf_bin, assets_dir, labs_dir, results):
+    port = free_port()
+    origin = f"http://127.0.0.1:{port}"
+    ws_origin = f"ws://127.0.0.1:{port}"
+    with tempfile.TemporaryDirectory(prefix="crr-smoke-srv-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        owner_key = tmp_path / "owner.key"
+        deploy_dir = tmp_path / "deploy"
+        journal_dir = tmp_path / "journal"
+        journal_dir.mkdir()
+        owner_did = json.loads(run_cli([cf_bin, "keygen", owner_key]))["did"]
+        run_cli([
+            cf_bin, "init", deploy_dir, "--creator-key", owner_key,
+            "--creator-limit", str(max(64, len(items) * 2)), "--listen", f"127.0.0.1:{port}",
+        ])
+        server = subprocess.Popen(
+            [str(cf_bin), "serve", str(deploy_dir), "--assets", str(assets_dir),
+             "--compile-mode", "in-process"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+        )
+        try:
+            wait_for_server(server, port)
+            manifest_items = []
+            for item in items:
+                key = item["key"]
+                try:
+                    address = deploy(cf_bin, ws_origin, owner_key, journal_dir, owner_did, item)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
+                    # Failed binding inference cannot establish a pattern defect.
+                    results[key] = dict(status="infra", errors=["deploy_failed"], deployError=str(exc))
+                    continue
+                manifest_items.append(dict(
+                    id=key, label=item["label"], url=f"{origin}/{address}",
+                    outDir=str(item["item_dir"]), expectGuest=item["expect_guest"],
+                    **validated_probe(item["report"]),
+                ))
+
+            if manifest_items:
+                run_chrome(tmp_path, origin, owner_key, manifest_items, labs_dir, results)
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+            server.stderr.close()
+
+
+def summarize_item(entry, do_visual_judge):
+    smoke = entry["smoke"]
+    interaction = smoke["interaction"]
+    judge = entry["visual_judge"]
+    visual = None
+    if do_visual_judge:
+        if judge is None:
+            visual = "unverified"
+        elif judge["infra"]:
+            visual = "infra"
+        else:
+            visual = "verified" if judge["passed"] else "failed"
+    states = (smoke["status"], interaction["status"], visual)
+    status = next(s for s in ("failed", "infra", "unverified", "verified") if s in states)
+    return dict(id=entry["id"], repeat=entry["repeat"], status=status,
+                smoke_passed=smoke["passed"], smoke_errors=smoke.get("errors", []),
+                smoke_warnings=smoke.get("warnings", []), render_status=smoke["status"],
+                interaction=interaction, interaction_status=interaction["status"],
+                visual_status=visual, visual_judge=judge)
 
 
 def run_browser_smoke(
@@ -361,209 +517,71 @@ def run_browser_smoke(
     if not items:
         raise RuntimeError(f"No compiled patterns found under {run_dir}")
 
-    port = free_port()
-    origin = f"http://127.0.0.1:{port}"
-    ws_origin = f"ws://127.0.0.1:{port}"
-
-    with tempfile.TemporaryDirectory(prefix="crr-smoke-srv-") as tmp:
-        tmp_path = Path(tmp).resolve()
-        owner_key = tmp_path / "owner.key"
-        deploy_dir = tmp_path / "deploy"
-        journal_dir = tmp_path / "journal"
-        journal_dir.mkdir()
-
-        keygen = json.loads(run_cli([cf_bin, "keygen", owner_key]))
-        owner_did = keygen["did"]
-        run_cli([
-            cf_bin, "init", deploy_dir,
-            "--creator-key", owner_key,
-            "--creator-limit", str(max(64, len(items) * 2)),
-            "--listen", f"127.0.0.1:{port}",
-        ])
-
-        srv_log = open(tmp_path / "cf-serve.log", "w", encoding="utf-8")
-        server = subprocess.Popen(
-            [
-                str(cf_bin), "serve", str(deploy_dir),
-                "--assets", str(assets_dir),
-                "--compile-mode", "in-process",
-            ],
-            stdout=srv_log,
-            stderr=subprocess.STDOUT,
-        )
-        try:
-            wait_for_server(origin)
-            manifest_items = []
-            deploy_failures = {}
-
-            for item in items:
-                try:
-                    space = json.loads(run_cli([
-                        cf_bin, "create",
-                        "--server", ws_origin,
-                        "--key", owner_key,
-                        "--journal-dir", journal_dir,
-                    ]))
-                    space_addr = space["address"]
-                    saved = json.loads(run_cli([
-                        cf_bin, "save",
-                        "--server", ws_origin,
-                        "--key", owner_key,
-                        "--journal-dir", journal_dir,
-                        "--first",
-                        space_addr,
-                        item["pattern_dir"] / "main.tsx",
-                    ]))
-                    lineage = saved["lineage"]
-                    bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"])
-                    try:
-                        inst = json.loads(run_cli([
-                            cf_bin, "instantiate",
-                            "--server", ws_origin,
-                            "--key", owner_key,
-                            "--journal-dir", journal_dir,
-                            "--bindings", json.dumps(bindings),
-                            space_addr,
-                            lineage,
-                        ]))
-                    except RuntimeError:
-                        # Fallback to empty bindings if inferred bindings had an extra key.
-                        inst = json.loads(run_cli([
-                            cf_bin, "instantiate",
-                            "--server", ws_origin,
-                            "--key", owner_key,
-                            "--journal-dir", journal_dir,
-                            "--bindings", "{}",
-                            space_addr,
-                            lineage,
-                        ]))
-                    inst_addr = inst["instance"]
-                    url = f"{origin}/{urllib.parse.quote(inst_addr, safe='')}"
-                    manifest_items.append(dict(
-                        id=f"{item['id']}::{item['repeat']}",
-                        label=item["label"],
-                        url=url,
-                        outDir=str(item["item_dir"]),
-                        expectGuest=item["expect_guest"],
-                    ))
-                except Exception as exc:
-                    deploy_failures[f"{item['id']}::{item['repeat']}"] = str(exc)
-
-            smoke_by_key = {}
-            if manifest_items:
-                manifest_path = tmp_path / "manifest.json"
-                output_path = tmp_path / "smoke_out.json"
-                manifest_path.write_text(json.dumps({
-                    "serverOrigin": origin,
-                    "ownerKeyPath": str(owner_key),
-                    "items": manifest_items,
-                }, indent=2), encoding="utf-8")
-
-                deno_cmd = [
-                    "deno", "run",
-                    "--allow-net=127.0.0.1",
-                    "--allow-read",
-                    "--allow-write",
-                    "--allow-run",
-                    "--allow-env",
-                    "--allow-ffi",
-                    "--allow-sys",
-                    "--config", str(DEFAULT_LABS / "deno.jsonc"),
-                    "--cached-only",
-                    "--node-modules-dir=none",
-                    "--frozen=true",
-                    str(HERE / "browser_smoke.ts"),
-                    str(manifest_path),
-                    str(output_path),
-                ]
-                proc = subprocess.run(deno_cmd, cwd=labs_dir, text=True,
-                                      errors="replace", capture_output=True, timeout=300)
-                if proc.returncode != 0:
-                    raise RuntimeError(
-                        f"browser_smoke.ts failed ({proc.returncode}):\n{proc.stderr[-2000:]}\n{proc.stdout[-500:]}"
-                    )
-                for row in json.loads(output_path.read_text("utf-8")):
-                    smoke_by_key[row["id"]] = row
-        finally:
-            server.terminate()
-            try:
-                server.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                server.kill()
-            srv_log.close()
-
-    entries = []
+    ready = []
+    results = {}
     for item in items:
-        key = f"{item['id']}::{item['repeat']}"
-        if key in smoke_by_key:
-            smoke = smoke_by_key[key]
+        item["key"] = key = f"{item['id']}::{item['repeat']}"
+        for name in ("desktop.png", "mobile.png", "browser_smoke.json", "visual_judge.json"):
+            (item["item_dir"] / name).unlink(missing_ok=True)
+        compiler = item["report"].get("phases", {}).get("compiler")
+        if compiler is not None and not compiler.get("passed"):
+            results[key] = dict(status="unverified", errors=["build_not_compiled"])
+        elif not (item["pattern_dir"] / "main.tsx").is_file():
+            results[key] = dict(status="infra", errors=["missing_pattern"])
         else:
-            smoke = dict(
-                id=key,
-                label=item["label"],
-                passed=False,
-                errors=["deploy_failed"],
-                warnings=[],
-                consoleErrors=[],
-                pageErrors=[],
-                deployError=deploy_failures.get(key, "Unknown deploy failure"),
-            )
-            (item["item_dir"] / "browser_smoke.json").write_text(
-                json.dumps(smoke, indent=2) + "\n", encoding="utf-8"
-            )
-        entries.append(dict(
-            id=item["id"],
-            repeat=item["repeat"],
-            label=item["label"],
-            title=item["title"],
-            item_dir=item["item_dir"],
-            report=item["report"],
-            spec=item["spec"],
-            smoke=smoke,
-            visual_judge=None,
-        ))
+            ready.append(item)
+
+    failure = "No result from browser runner"
+    if ready:
+        try:
+            browser_batch(ready, cf_bin, assets_dir, labs_dir, results)
+        except (RuntimeError, OSError, KeyError, ValueError, subprocess.TimeoutExpired) as exc:
+            failure = str(exc)
+
+    for item in items:
+        path = item["item_dir"] / "browser_smoke.json"
+        smoke = results.get(item["key"])
+        # A batch interruption must preserve the completed runs.
+        if smoke is None and path.is_file():
+            try:
+                smoke = json.loads(path.read_text("utf-8"))
+            except ValueError:
+                pass
+        if smoke is None:
+            smoke = dict(status="infra", errors=["browser_runner_failed"], exception=failure)
+        smoke.update(id=item["key"], label=item["label"], passed=smoke["status"] == "verified",
+                     bindings=item.get("bindings"))
+        smoke.setdefault("interaction", dict(status="unverified", completed=0, reason="render_unavailable"))
+        path.write_text(json.dumps(smoke, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        item.update(smoke=smoke, visual_judge=None)
 
     if do_visual_judge:
-        def _judge(entry):
-            if (entry["item_dir"] / "desktop.png").is_file():
+        def judge(entry):
+            smoke = entry["smoke"]
+            if entry["spec"] and smoke.get("desktopPng") and smoke.get("mobilePng"):
                 entry["visual_judge"] = visual_judge.judge_item(
-                    entry["item_dir"],
-                    spec=entry["spec"],
-                    smoke=entry["smoke"],
-                    model=judge_model,
-                    reasoning=judge_reasoning,
+                    entry["item_dir"], spec=entry["spec"], smoke=smoke,
+                    model=judge_model, reasoning=judge_reasoning,
                 )
         with ThreadPoolExecutor(max_workers=judge_jobs) as pool:
-            list(pool.map(_judge, entries))
+            list(pool.map(judge, items))
 
+    rows = [summarize_item(entry, do_visual_judge) for entry in items]
+    for item, row in zip(items, rows):
+        item["visual_status"] = row["visual_status"]
     summary = dict(
-        run_dir=str(run_dir),
-        total=len(entries),
-        smoke_passed=sum(1 for e in entries if e["smoke"].get("passed")),
-        visual_judged=sum(1 for e in entries if e["visual_judge"] and not e["visual_judge"].get("infra")),
-        visual_passed=sum(1 for e in entries if e["visual_judge"] and e["visual_judge"].get("passed")),
-        items=[
-            dict(
-                id=e["id"],
-                repeat=e["repeat"],
-                smoke_passed=e["smoke"].get("passed", False),
-                smoke_errors=e["smoke"].get("errors", []),
-                smoke_warnings=e["smoke"].get("warnings", []),
-                visual_judge=(
-                    dict(passed=e["visual_judge"].get("passed"),
-                         scores=e["visual_judge"].get("scores"),
-                         summary=e["visual_judge"].get("summary"))
-                    if e["visual_judge"] and not e["visual_judge"].get("infra") else None
-                ),
-            )
-            for e in entries
-        ],
+        run_dir=str(run_dir), total=len(rows), items=rows,
+        smoke_passed=sum(row["smoke_passed"] for row in rows),
+        visual_judged=sum(row["visual_status"] in ("verified", "failed") for row in rows),
+        visual_passed=sum(row["visual_status"] == "verified" for row in rows),
+        **{state: sum(row["status"] == state for row in rows)
+           for state in ("verified", "failed", "unverified", "infra")},
     )
     (run_dir / "browser_smoke_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     gallery_path = run_dir / "gallery.html"
-    render_gallery(run_dir, entries, gallery_path)
+    render_gallery(run_dir, items, gallery_path)
     return summary, gallery_path
 
 
@@ -573,7 +591,7 @@ def main(argv=None):
     p.add_argument("--cf-bin", type=Path, default=DEFAULT_CF)
     p.add_argument("--assets", type=Path, default=DEFAULT_ASSETS)
     p.add_argument("--labs", type=Path, default=DEFAULT_LABS)
-    p.add_argument("--curriculum", type=Path, help="Optional curriculum dir for specs when work/ was cleaned")
+    p.add_argument("--curriculum", type=Path, help="Optional curriculum file or directory for specs when work/ was cleaned")
     p.add_argument("--visual-judge", action="store_true", help="Run multimodal visual judge on screenshots")
     p.add_argument("--judge-model", default="gpt-6.3-astra")
     p.add_argument("--judge-reasoning", default="medium")
@@ -593,7 +611,7 @@ def main(argv=None):
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     print(f"Gallery: {gallery}")
-    return 0 if summary["smoke_passed"] == summary["total"] else 1
+    return 0 if summary["verified"] == summary["total"] else 1
 
 
 if __name__ == "__main__":

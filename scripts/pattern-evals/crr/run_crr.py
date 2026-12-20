@@ -21,7 +21,7 @@ from staging import (CURRICULUM, DEFAULT_LABS, EXAMPLE_SETS, HERE,
 BUILDER_GATES = ("typecheck", "compiler", "builder_test")
 BUCKETS = ("infra", *BUILDER_GATES, "goal_fail", "secrecy_fail", "evolution_fail",
            "eval_compile_error", "eval_setup_error", "unverified_host_behavior",
-           "unverified_native_assertion")
+           "unverified_native_assertion", "browser_failed", "browser_unverified", "browser_infra")
 
 
 def deno_cache_dir():
@@ -129,12 +129,14 @@ def agent(args, tools, root, prompt):
         raise RuntimeError("Codex sandbox isolation check failed: " + str(probe))
     model = (getattr(args, "eval_model", None) or args.model) if is_eval else args.model
     reasoning = (getattr(args, "eval_reasoning", None) or args.reasoning) if is_eval else args.reasoning
-    cmd = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", *CONFIG_FLAGS,
+    cmd = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--no-subagents", *CONFIG_FLAGS,
            *profile, "--model", model, "-c",
            "model_reasoning_effort=" + json.dumps(reasoning), "-"]
     if args.dry_run:
         print(f"  {prompt} via stdin, CF_BIN={tools['CF_BIN']} COMPILER_BIN={tools['COMPILER_BIN']}")
     instructions = read(HERE / prompt)
+    if is_eval and (args.prepare_browser or args.browser_smoke or args.visual_judge):
+        instructions += "\n" + read(HERE / "browser_prompt.md")
     start = time.monotonic()
     for retries in range(3):
         if retries:
@@ -147,6 +149,9 @@ def agent(args, tools, root, prompt):
         result["seconds"] = round(time.monotonic() - start, 4)
     if not result["passed"] and not args.dry_run:
         result["infra"] = True
+    usage = re.search(r"\ntokens used\s+([\d,]+)\s*\Z", result.get("stderr", ""))
+    if usage:
+        result["tokens_used"] = int(usage[1].replace(",", ""))
     for key in ("stdout", "stderr"):
         if key in result:
             result[key] = result[key][-3000:]
@@ -329,6 +334,9 @@ class Attempt:
                            phases={}, failures=[], evolution=[], guests=[], evaluator=args.evaluate,
                            builder_iterations=[], max_builder_iters=args.max_builder_iters,
                            prompt=str(args.prompt or HERE / "prompt.md"), examples=args.examples,
+                           model=args.model, reasoning=args.reasoning,
+                           eval_model=args.eval_model or args.model,
+                           eval_reasoning=args.eval_reasoning or args.reasoning,
                            primitives=item["evaluation"].get("primitives", []))
         if args.run_evolution:
             self.report.update(evolution_mode="replay_only", evolution=evolution_steps(item))
@@ -670,12 +678,84 @@ def summarize(reports):
                 seconds={k: round(v, 4) for k, v in times.items()})
 
 
+def include_browser(reports, smoke, *, visual):
+    """Join one browser verdict per attempt without discarding native gaps."""
+    indexed = {}
+    expected = {(r["id"], str(r["repeat"])) for r in reports}
+    for item in smoke["items"]:
+        key = (item["id"], str(item["repeat"]))
+        if key not in expected or key in indexed:
+            raise ValueError(f"Unexpected or duplicate browser result for {key}")
+        indexed[key] = item
+    combined = []
+    checks = ["render_status", "interaction_status"]
+    if visual:
+        checks.append("visual_status")
+    for r in reports:
+        item = indexed.get((r["id"], str(r["repeat"])), {})
+        states = [item.get(k) for k in checks]
+        # A rejected build cannot reach the browser. Preserve its own failure.
+        if not r["phases"].get("compiler", {}).get("passed"):
+            status = "skipped"
+        elif "failed" in states:
+            status = "failed"
+        elif any(v not in ("verified", "unverified") for v in states):
+            status = "infra"
+        elif "unverified" in states:
+            status = "unverified"
+        else:
+            status = "verified"
+        failures = list(r["failures"])
+        if status not in ("verified", "skipped"):
+            failures.append("browser_" + status)
+        combined.append(dict(r, native_passed=r["passed"], browser_status=status,
+                             passed=r["passed"] and status == "verified", failures=failures))
+    return combined
+
+
+def evaluation_summary(reports, args, smoke=None, gallery=None):
+    """Report builder gates, independent checks and requested browser evidence separately."""
+    if smoke is not None:
+        reports = include_browser(reports, smoke, visual=args.visual_judge)
+    summary = summarize(reports)
+    summary.update(evaluator=args.evaluate, evolution=args.run_evolution,
+                   model=args.model, reasoning=args.reasoning,
+                   eval_model=args.eval_model or args.model,
+                   eval_reasoning=args.eval_reasoning or args.reasoning,
+                   seed=args.seed, labs=str(args.labs))
+    if args.prepare_browser and smoke is None:
+        summary["browser_pending"] = True
+    if args.run_evolution:
+        summary["evolution_mode"] = "replay_only"
+    if smoke is not None:
+        summary["browser_smoke"] = smoke
+        summary["native_passed"] = sum(r["native_passed"] for r in reports)
+        summary["browser_verdicts"] = dict(Counter(r["browser_status"] for r in reports))
+        summary["verdicts"] = [{k: r[k] for k in ("id", "repeat", "native_passed",
+                               "browser_status", "passed", "failures")} for r in reports]
+        if gallery is not None:
+            summary["gallery"] = str(gallery)
+    return summary
+
+
 def markdown(summary):
     lines = ["# Compiled-row evaluation", "",
              f"{summary['passed']} of {summary['total']} runs passed the selected checks.",
              f"Independent evaluation enabled — {summary['evaluator']}. Evolution enabled — {summary['evolution']}."]
     if summary["evolution"]:
         lines.append("Evolution mode is replay_only. Live instance migration remains unverified.")
+    if summary.get("browser_pending"):
+        lines.append("Browser checks are pending. These results cover native checks only.")
+    if "browser_verdicts" in summary:
+        lines.extend(["", "## Browser checks", "",
+                      f"Before browser checks, {summary['native_passed']} runs passed the selected native checks.",
+                      "", "| Browser outcome | Runs |", "| --- | ---: |"])
+        for status in ("verified", "failed", "unverified", "infra", "skipped"):
+            lines.append(f"| {status} | {summary['browser_verdicts'].get(status, 0)} |")
+        lines.extend(["", "| Spec | Repeat | Native | Browser | Combined |", "| --- | ---: | --- | --- | --- |"])
+        for row in summary["verdicts"]:
+            lines.append(f"| {row['id']} | {row['repeat']} | {'pass' if row['native_passed'] else 'incomplete'} "
+                         f"| {row['browser_status']} | {'pass' if row['passed'] else 'incomplete'} |")
     lines.extend(["", "## Builder iterations", "",
                   f"- Prompt — `{summary['prompt']}`",
                   f"- Examples — `{summary['examples']}`",
@@ -733,6 +813,8 @@ def options(argv):
     group.add_argument("--with-evaluator", dest="evaluate", action="store_true", default=None)
     group.add_argument("--skip-evaluator", dest="evaluate", action="store_false")
     p.add_argument("--run-evolution", action=argparse.BooleanOptionalAction)
+    p.add_argument("--prepare-browser", action="store_true",
+                   help="Ask the evaluator for an interaction probe for a separate browser run")
     p.add_argument("--browser-smoke", action="store_true",
                    help="Run headless-Chrome smoke + desktop/mobile screenshots and build gallery.html")
     p.add_argument("--visual-judge", action="store_true",
@@ -752,6 +834,8 @@ def options(argv):
     args.curriculum = (args.curriculum or args.labs / CURRICULUM).resolve()
     if args.evaluate is None:
         args.evaluate = not args.existing_pattern or bool(args.run_evolution)
+    if args.prepare_browser and not args.evaluate:
+        p.error("--prepare-browser needs independent evaluation")
     if args.run_evolution is None:
         args.run_evolution = args.evaluate
     if args.run_evolution and not args.evaluate:
@@ -839,27 +923,22 @@ def main(argv=None):
             reports = list(map(run_attempt, attempts))
         if args.dry_run:
             return 0
-        summary = summarize(reports)
-        summary.update(evaluator=args.evaluate, evolution=args.run_evolution,
-                       model=args.model, reasoning=args.reasoning,
-                       eval_model=args.eval_model or args.model,
-                       eval_reasoning=args.eval_reasoning or args.reasoning,
-                       seed=args.seed, labs=str(args.labs))
-        if args.run_evolution:
-            summary["evolution_mode"] = "replay_only"
+        smoke = gallery = None
         if args.browser_smoke or args.visual_judge:
-            smoke_summary, gallery = browser_smoke.run_browser_smoke(
-                output,
-                cf_bin=Path(tools["CF_BIN"]),
-                assets_dir=args.row_assets,
-                labs_dir=args.labs,
-                curriculum_dir=args.curriculum if args.curriculum.is_dir() else None,
-                do_visual_judge=args.visual_judge,
-                judge_model=args.eval_model or args.model,
-                judge_reasoning=args.eval_reasoning or "medium",
-            )
-            summary["browser_smoke"] = smoke_summary
-            summary["gallery"] = str(gallery)
+            smoke = dict(items=[])
+            if any(r["phases"].get("compiler", {}).get("passed") for r in reports):
+                try:
+                    smoke, gallery = browser_smoke.run_browser_smoke(
+                        output, cf_bin=Path(tools["CF_BIN"]), assets_dir=args.row_assets,
+                        labs_dir=args.labs, curriculum_dir=args.curriculum,
+                        do_visual_judge=args.visual_judge,
+                        judge_model=args.eval_model or args.model,
+                        judge_reasoning=args.eval_reasoning or "medium",
+                    )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    smoke = dict(items=[], error=str(exc))
+                    print(f"Browser checks could not finish: {exc}", file=sys.stderr)
+        summary = evaluation_summary(reports, args, smoke, gallery)
         write(output / "summary.json", summary)
         (output / "summary.md").write_text(markdown(summary), encoding="utf-8")
         return int(summary["passed"] != summary["total"])

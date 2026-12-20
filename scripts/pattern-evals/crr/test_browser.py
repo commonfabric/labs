@@ -1,0 +1,200 @@
+"""Offline tests for the compiled-row browser checks and visual judge."""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+from unittest.mock import patch
+
+import browser_smoke as browser
+import visual_judge as judge
+
+
+def probe(**overrides):
+    return dict({"goal": "Add a tray",
+                 "steps": [{"action": "click", "name": "Count"}],
+                 "expect": {"text": "One ready"}}, **overrides)
+
+
+def report(plan):
+    return {"phases": {"eval_test": {"notes": {"browserProbe": plan}}}}
+
+
+class BrowserChecks(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.item = self.root / "trays" / "1"
+        self.item.mkdir(parents=True)
+
+    def test_accepts_only_bounded_named_actions_and_an_explicit_outcome(self):
+        valid = probe(steps=[
+            {"action": "fill", "name": "Item", "value": "Tray"},
+            {"action": "select", "name": "Group", "value": "green"},
+            {"action": "click", "name": "Add", "guest": True},
+        ], expect={"button": "Remove tray", "guest": True})
+        self.assertEqual(browser.validated_probe(report(valid)), {"probe": valid})
+        self.assertEqual(browser.validated_probe({}), {"probeError": "missing_probe"})
+        for invalid in (None, {}, probe(steps=[]), probe(steps=valid["steps"] * 3),
+                        probe(steps=[{"action": "script", "name": "foo"}]),
+                        probe(steps=[{"action": "click", "name": "Add", "selector": "#submit"}]),
+                        probe(steps=[{"action": "fill", "name": "Text"}]),
+                        probe(expect={"text": "One", "button": "One"}),
+                        probe(expect={"guest": "false", "text": "One"})):
+            with self.subTest(plan=invalid):
+                self.assertEqual(browser.validated_probe(report(invalid)), {"probeError": "invalid_probe"})
+
+    def test_counts_missing_builds_and_does_not_use_stale_screenshots_on_infra(self):
+        for path in (self.item / "pattern", self.item / "work/builder/pattern"):
+            path.mkdir(parents=True)
+            (path / "main.tsx").write_text("export default {}")
+        (self.item / "report.json").write_text(json.dumps(report(probe())))
+        (self.item / "desktop.png").write_bytes(b"stale")
+        (self.item / "mobile.png").write_bytes(b"stale")
+        second = self.item.parent / "2"
+        second.mkdir()
+        (second / "report.json").write_text('{"phases":{"compiler":{"passed":false}}}')
+        curriculum = self.root / "task.json"
+        curriculum.write_text(json.dumps(dict(id="trays", title="Trays", spec=dict(idea={}),
+                                              evaluation={"goals": ["private"]})))
+        items = browser.discover_items(self.root, curriculum)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["spec"], {"id": "trays", "title": "Trays", "idea": {}})
+        with patch.object(browser, "browser_batch", side_effect=RuntimeError("no browser")), \
+                patch.object(judge, "judge_item") as run:
+            summary, gallery = browser.run_browser_smoke(
+                self.root, do_visual_judge=True, curriculum_dir=curriculum)
+            run.assert_not_called()
+        self.assertEqual((summary["infra"], summary["unverified"], summary["verified"]), (1, 1, 0))
+        self.assertNotIn("<img", gallery.read_text())
+
+    def test_interaction_and_visual_verdicts_are_independent(self):
+        smoke = dict(status="verified", passed=True, interaction=dict(status="unverified"))
+        entry = dict(id="trays", repeat="1", smoke=smoke, visual_judge=None)
+        self.assertEqual(browser.summarize_item(entry, False)["status"], "unverified")
+        smoke["interaction"]["status"] = "verified"
+        self.assertEqual(browser.summarize_item(entry, False)["status"], "verified")
+        self.assertEqual(browser.summarize_item(entry, True)["status"], "unverified")
+        entry["visual_judge"] = dict(infra=True, passed=False)
+        self.assertEqual(browser.summarize_item(entry, True)["status"], "infra")
+        entry["visual_judge"] = dict(infra=False, passed=False)
+        self.assertEqual(browser.summarize_item(entry, True)["status"], "failed")
+        entry["visual_judge"] = dict(infra=False, passed=True)
+        smoke["interaction"]["status"] = "failed"
+        self.assertEqual(browser.summarize_item(entry, True)["status"], "failed")
+
+    def test_invalid_grade_is_infra_and_low_scores_veto_a_pass(self):
+        grade = {"scores": dict.fromkeys(judge.AXES, 4), "pass": True,
+                 "summary": "Clear", "strengths": [], "defects": []}
+        self.assertTrue(judge.parse_grade(json.dumps(grade))["passed"])
+        for invalid in ("false", None, 1):
+            with self.assertRaises(ValueError):
+                judge.parse_grade(json.dumps({**grade, "pass": invalid}))
+        for invalid in (True, 3.5, "4", 0, 6):
+            grade["scores"]["layout_fit"] = invalid
+            with self.assertRaises(ValueError):
+                judge.parse_grade(json.dumps(grade))
+        grade["scores"]["layout_fit"] = 2
+        self.assertFalse(judge.parse_grade(json.dumps(grade))["passed"])
+
+    def test_visual_judge_only_receives_public_spec_initial_metrics_and_two_images(self):
+        for name in ("desktop.png", "mobile.png", "report.json"):
+            (self.item / name).write_bytes(b"example")
+        spec = dict(id="trays", title="Trays", idea={"does": "Count", "notes": "SECRET"},
+                    evaluation={"goals": ["SECRET"]})
+        smoke = {"interaction": "SECRET", "errors": ["SECRET"], "desktop": {
+            "horizontalOverflowPx": 8, "mainTextSample": "SECRET",
+            "guestFrames": [{"textSample": "SECRET"}]}}
+
+        def inspect(cmd, *, cwd, input, env, **options):
+            self.assertEqual({path.name for path in cwd.iterdir()}, {"desktop.png", "mobile.png"})
+            self.assertNotIn("SECRET", input)
+            self.assertIn("Count", input)
+            self.assertIn("horizontalOverflowPx", input)
+            self.assertNotIn(str(self.item), " ".join(cmd) + input)
+            self.assertIn("--no-subagents", cmd)
+            self.assertIn("--ignore-user-config", cmd)
+            self.assertIn('default_permissions="crr"', cmd)
+            self.assertNotIn("CF_BIN", env)
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="tokens used\n1,234\n")
+
+        with patch("run_crr.probe_access", return_value={"passed": False}), \
+                patch.object(subprocess, "run") as run:
+            result = judge.judge_item(self.item, spec=spec, smoke=smoke)
+            self.assertTrue(result["infra"])
+            run.assert_not_called()
+        with patch("run_crr.probe_access", return_value={"passed": True}), \
+                patch.object(subprocess, "run", side_effect=inspect) as run:
+            result = judge.judge_item(self.item, spec=spec, smoke=smoke)
+            self.assertTrue(result["infra"])
+            self.assertEqual(result["tokens_used"], 1234)
+            run.assert_called_once()
+
+
+    @unittest.skipUnless(shutil.which("deno") and (
+        Path("/Applications/Google Chrome.app").exists() or shutil.which("google-chrome")),
+        "Needs local Chrome and Deno")
+    def test_chrome_requires_a_new_visible_outcome_and_rejects_policy_errors(self):
+        # A local fixture exercises the browser protocol without a compiler,
+        # a model or a connection to any deployed space.
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"""
+                <dialog class="row-auth" open>
+                  <input aria-label="Identity key file" type=file onchange="this.parentNode.remove()">
+                </dialog>
+                <div class="row-shell"><main>
+                  <button>Count</button>
+                  <output>Zero ready</output>
+                </main></div>
+                <script>
+                  window.commonfabric = {viewSettled: async () => {}};
+                  document.querySelector("button").onclick = () => {
+                    if (location.pathname !== "/inert")
+                      document.querySelector("output").textContent = "One ready";
+                    if (location.pathname === "/policy")
+                      document.querySelector("main").insertAdjacentHTML(
+                        "afterbegin", "<p role=alert>This action is not allowed by the space's policy.</p>"
+                      );
+                  };
+                </script>
+                """)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            key = self.root / "identity.key"
+            key.write_text("fixture")
+            results = {}
+            items = []
+            for case in ("visible", "existing", "policy", "inert", "missing"):
+                output = self.root / case
+                output.mkdir()
+                plan = probe(expect={"text": "Zero ready"}) if case == "existing" else probe()
+                if case == "missing":
+                    plan = None
+                items.append(dict(id=case, label=case, url=f"{origin}/{case}",
+                                  outDir=str(output), probe=plan))
+            try:
+                browser.run_chrome(self.root, origin, key, items, browser.DEFAULT_LABS, results)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual({k: r["interaction"]["status"] for k, r in results.items()},
+                         dict(visible="verified", existing="unverified", policy="failed",
+                              inert="failed", missing="unverified"))
+        self.assertEqual(results["existing"]["interaction"]["completed"], 0)
+        self.assertIn("policy", results["policy"]["interaction"]["reason"])
+        self.assertEqual(results["missing"]["interaction"]["completed"], 0)

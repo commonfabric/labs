@@ -191,3 +191,82 @@ reports that rule. Other rules can still fail.
 | unverified_native_assertion | Valid evaluator suite declares a native assertion impossible in `cf test`. Can coexist with assertion failures |
 
 Both kinds of unverified behavior exclude the run from passes.
+
+## Browser checks
+
+Build the shell once from the runtime checkout. Keep the assets and all results
+in private directories outside Labs. The browser runner needs local Chrome and
+the cached dependencies of the scripts workspace.
+
+```sh
+root=$(mktemp -d "$HOME/pattern-evals.XXXXXXXX")
+(cd ../../.. && deno task row-assets --out "$root/assets")
+python3 run_crr.py --id t1-greenhouse-tally --no-run-evolution \
+  --max-builder-iters 3 --eval-model gpt-6.3-astra --eval-reasoning medium \
+  --visual-judge --row-assets "$root/assets" --out "$root/astra"
+```
+
+- `--browser-smoke` opens fresh instances in Chrome, checks desktop and mobile
+  rendering and exercises an interaction proposed by the independent evaluator.
+  The [probe instructions](browser_prompt.md) describe the allowed steps and the
+  visible change required to verify a probe. The browser tests the initial build
+  after repairs. It does not exercise the evolved copy.
+- `--visual-judge` adds a separate model call per pair of screenshots. The judge
+  gets the public spec, screenshots and browser measurements. Its verdict
+  measures appearance and layout on first open. It cannot establish correct
+  behavior across users, devices or future requests.
+- `--prepare-browser` requests the probe but defers Chrome and visual judging.
+  The initial summary covers native checks only. To run the deferred stage, use
+  the same runtime, assets and curriculum as for generation. This replaces
+  browser outputs in the selected results directory. It leaves the native
+  reports and initial summary intact.
+
+```sh
+python3 browser_smoke.py "$root/astra" --assets "$root/assets" \
+  --curriculum ../../../docs/plans/pattern-creation-eval/curriculum \
+  --visual-judge --judge-model gpt-6.3-astra --judge-reasoning medium
+```
+
+Each attempt retains its native `report.json`, browser measurements and any
+screenshots and judge report. Open `gallery.html` to inspect the evidence. The
+`browser_smoke_summary.json` file separates rendering, interaction and visual
+verdicts. Requested checks must all be verified for a combined pass. A missing
+probe leaves the interaction unverified. Infrastructure failures and rejected
+builds are separate from failed interactions. A single successful probe leaves
+any other declared coverage gaps open.
+
+## Compare builders
+
+Run each builder against identical specs, prompts, examples, runtime,
+independent evaluator, visual judge, reasoning settings, seed, repeats and
+repair limit. Use `--no-run-evolution` and a fresh output directory per builder.
+For a single curriculum covering all 31 specs, copy the three sets into a
+private directory with tier subdirectories.
+
+```sh
+mkdir -p "$root/inputs"
+for source in ../../../docs/plans/pattern-creation-eval/curriculum diverse-specs diverse-specs-v2
+do
+  for tier in "$source"/tier*
+  do
+    mkdir -p "$root/inputs/$(basename "$tier")"
+    cp "$tier"/*.json "$root/inputs/$(basename "$tier")/"
+  done
+done
+```
+
+Pass `--curriculum "$root/inputs"` to each run. After all browser checks, use
+the results directories to compare the builders without further model calls.
+
+```sh
+python3 compare.py "$root/astra" "$root/sol" "$root/terra"
+python3 compare.py --json "$root/astra" "$root/sol" "$root/terra"
+```
+
+The comparison checks the recorded builder and evaluator settings, prompt path,
+spec IDs, tiers and repeats. Pin file contents and binaries separately. Counts
+use all attempts as the denominator. First and final count all three builder
+gates. Suite counts successful independent assertions even when other behavior
+remains unverified. Native and combined exclude those gaps. The JSON also
+records builder time, reported token usage, compiler rules and individual
+outcomes per attempt.
