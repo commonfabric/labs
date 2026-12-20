@@ -39,7 +39,9 @@ export class PresenceBridge {
       welcome.limits.presence!,
       (message) => {
         try {
-          send(encodePresence({ ...message, session: welcome.session }));
+          // The authenticated channel adds its own session route and
+          // rejects frames that already carry a nonzero route.
+          send(encodePresence(message));
         } catch { /* A publication has no retry or outcome. */ }
       },
       schedule,

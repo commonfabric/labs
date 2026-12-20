@@ -73,14 +73,13 @@ describe("PresenceBridge", () => {
     frames.shift()!(0);
     expect(decodePresence(sent[0])).toEqual({
       ...publication,
-      session: 5,
       value: Uint8Array.of(2),
     });
     bridge.update([publication]);
     frames.shift()!(16);
     expect(sent).toHaveLength(1);
     frames.shift()!(50);
-    expect(decodePresence(sent[1])).toEqual({ ...publication, session: 5 });
+    expect(decodePresence(sent[1])).toEqual(publication);
     bridge.update([{ ...publication, value: new Uint8Array(17) }]);
     expect(frames).toHaveLength(0);
   });
@@ -240,7 +239,6 @@ describe("PresenceBridge", () => {
     expect(decodePresence(sent[0])).toEqual({
       ...publication,
       room: caret,
-      session: 5,
       value,
     });
     bridge.receive(
