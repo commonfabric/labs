@@ -6,6 +6,13 @@ use super::*;
 const SESSION_LIST: &str = include_str!("../../../../shell/test/session-list.fixture.tsx");
 
 fn submit_draft(source: &str) -> Result<Submission, Refusal> {
+    submit_with_plan(source, |_| {})
+}
+
+fn submit_with_plan(
+    source: &str,
+    prepare: impl FnOnce(&mut ExecutablePlan),
+) -> Result<Submission, Refusal> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
@@ -24,7 +31,8 @@ fn submit_draft(source: &str) -> Result<Submission, Refusal> {
     else {
         panic!("{response:?}")
     };
-    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
+    prepare(&mut plan);
     let lock = &compiled.updated_lock;
     let mut first = baseline(&plan);
     first.rows.clear();
@@ -83,8 +91,7 @@ fn submit_draft(source: &str) -> Result<Submission, Refusal> {
     )
 }
 
-fn assert_local_typing(source: &str) {
-    let submission = submit_draft(source).unwrap();
+fn assert_local_typing(submission: Submission) {
     assert!(submission.event.is_none());
     assert!(submission.render.changes.iter().any(
         |c| matches!(c, Change::SetHole { value, .. } if *value.value == Value::Text("Milk".into()))
@@ -93,7 +100,7 @@ fn assert_local_typing(source: &str) {
 
 #[test]
 fn optional_item_does_not_block_local_typing() {
-    assert_local_typing(SESSION_LIST);
+    assert_local_typing(submit_draft(SESSION_LIST).unwrap());
 }
 
 #[test]
@@ -111,9 +118,32 @@ fn per_user_counter(ty: &str) -> String {
         )
 }
 
+/// A verified plan may retain a state parameter that no instruction reads.
+/// Compile the counter as required to keep its slot, then give it a default
+/// before verification. This exercises the browser even when the compiler
+/// omits unused references to initialized fields.
+fn submit_with_unused_counter(source: &str) -> Result<Submission, Refusal> {
+    submit_with_plan(source, |plan| {
+        let def = plan
+            .relations
+            .values_mut()
+            .find(|def| def.scope == Scope::PerUser)
+            .unwrap();
+        assert_eq!(def.fields.len(), 1);
+        let column = def.fields.values_mut().next().unwrap();
+        column.default = Some(ConstantId(plan.constants.len() as u32));
+        plan.constants.push(Constant::Value {
+            ty: column.ty.ty,
+            value: Literal::Number {
+                value: Number::new(0.0),
+            },
+        });
+    })
+}
+
 #[test]
 fn omitted_unused_per_user_counter_does_not_block_local_typing() {
-    assert_local_typing(&per_user_counter("Default<number, 0>"));
+    assert_local_typing(submit_with_unused_counter(&per_user_counter("number")).unwrap());
 }
 
 #[test]
@@ -143,7 +173,7 @@ fn using_an_omitted_per_user_counter_requires_the_server() {
 #[test]
 fn an_omitted_per_user_field_with_a_floor_still_refuses() {
     let source = per_user_counter(
-        r#"Confidential<Default<number, 0>, readonly [{
+        r#"Confidential<number, readonly [{
           type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
         }]>"#,
     )
@@ -151,5 +181,8 @@ fn an_omitted_per_user_field_with_a_floor_still_refuses() {
         "type PerUser,",
         "type PerUser, type Confidential, type CurrentPrincipal,",
     );
-    assert!(matches!(submit_draft(&source), Err(Refusal::Refused)));
+    assert!(matches!(
+        submit_with_unused_counter(&source),
+        Err(Refusal::Refused)
+    ));
 }
