@@ -1,6 +1,6 @@
 //! Captures durable prior values and applies them in reverse batch order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     binding::{
@@ -12,8 +12,8 @@ use crate::{
 use rusqlite::{DatabaseName, params};
 
 use super::{
-    BatchRecord, BlobKind, Header, PriorFieldValue, PriorRow, PriorRowChange, PriorRowState,
-    RowHeader, restore_row,
+    BatchRecord, BlobKind, Header, PlaneRecord, PriorFieldValue, PriorRow, PriorRowChange,
+    PriorRowState, RowHeader, restore_row,
 };
 
 /// A materialized historical snapshot of the requested relations.
@@ -27,6 +27,48 @@ pub fn read_batch(
 ) -> Result<Option<BatchRecord>> {
     check_generation(snapshot.db(), generation)?;
     read_batch_from(snapshot.db(), batch, true).map(|r| r.map(|(record, _)| record))
+}
+
+/// Checks the catalog lookups replay needs before upgrading a store (STORE-71).
+/// Plan hashes and outcomes are inline, even for external arguments.
+pub(crate) fn check_replay_plans(db: &Database) -> Result<()> {
+    let floor = meta(db, "history_floor")?;
+    let head = head_batch(db)?;
+    if floor > head {
+        return Err(Error::Format("History floor cannot pass the head"));
+    }
+    for batch in floor.max(1)..=head {
+        let (record, _) = read_batch_from(db, batch, false)?
+            .ok_or(Error::Format("Batch log has a gap in retained history"))?;
+        // Source installs carry their executables in evidence. Space verbs
+        // replay the recorded mutations without calling a handler.
+        if record.is_source_install()
+            || (matches!(record.events.as_slice(), [event] if event.plan_hash == [0; 32])
+                && record
+                    .plane_records
+                    .iter()
+                    .any(|r| matches!(r, PlaneRecord::Space { .. })))
+        {
+            continue;
+        }
+        let mut checked = BTreeSet::new();
+        for event in record.events {
+            if !event.outcome.applied() || !checked.insert(event.plan_hash) {
+                continue;
+            }
+            let plan = db.query(
+                "SELECT 1 FROM plans WHERE hash = ?",
+                [event.plan_hash],
+                |_| Ok(()),
+            )?;
+            if plan.is_empty() {
+                return Err(Error::Format(
+                    "Logged plan is missing from the source store",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Returns the oldest retained history position in this snapshot.
