@@ -5,7 +5,11 @@ import { walk } from "@std/fs";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 import { chatLayout } from "./bench-chat.ts";
-import { formatTable, matchesFixture } from "./bench-stats.ts";
+import {
+  formatTable,
+  matchesFixture,
+  type TopicsFixture,
+} from "./bench-stats.ts";
 
 const KiB = 1024, MiB = KiB * KiB;
 
@@ -128,7 +132,7 @@ export function resourceTable(
   current: {
     resources: ReturnType<typeof runResources>;
     quick: boolean;
-    snapshot: { digest: string; count: number };
+    snapshot: TopicsFixture;
     layers: string;
     rttMs: number | number[];
   },

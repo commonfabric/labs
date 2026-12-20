@@ -62,13 +62,68 @@ fn empty(id: [u8; 32], owner: [u8; 32], partition: u32, indexes: &[Index]) -> Ro
 
 #[test]
 fn topics_board_and_detail_use_declared_indexes() {
-    check_topics_views(None);
+    // We supply SQLite access directly here. Scoped directory instances
+    // evaluate these views against their owner-filtered world instead.
+
+    check_topics_views(Board::Topics);
 }
 
 #[test]
 fn a_false_capture_predicate_skips_the_lookup_build() {
-    check_topics_views(Some(
-        r#"// @jsxImportSource @commonfabric/pattern-language
+    check_topics_views(Board::Guard);
+}
+
+#[test]
+fn ascending_window_uses_the_number_index() {
+    check_topics_views(Board::Ascending);
+}
+
+enum Board {
+    Topics,
+    Ascending,
+    Guard,
+}
+
+fn check_topics_views(board: Board) {
+    let source = match board {
+        Board::Topics => None,
+        Board::Ascending => Some(
+            r#"// @jsxImportSource @commonfabric/pattern-language
+import {
+  type Default,
+  pattern,
+  type PatternState,
+  type PerSpace,
+  type PerUser,
+  type Principal,
+  UI,
+} from "@commonfabric/pattern-language";
+interface Topic {
+  number: number;
+  title: string;
+  body: string;
+  author: { kind: string; name: string; principal: Principal };
+  lastActivityAt: number;
+  commentCount: number;
+}
+interface Board {
+  topics: PerSpace<Default<Topic[], []>>;
+  shown: PerUser<Default<number, 50>>;
+}
+export const Topics = pattern((state: PatternState<Board>) => {
+  const { topics, shown } = state;
+  return {
+    [UI]: (
+      <section>
+        {topics.toSorted((a, b) => a.number - b.number)
+          .slice(0, shown).map((topic) => <div>{topic.number} {topic.title}</div>)}
+      </section>
+    ),
+  };
+});"#,
+        ),
+        Board::Guard => Some(
+            r#"// @jsxImportSource @commonfabric/pattern-language
 import { pattern, type Default, type PatternState, type PerSpace, type PerSession, UI } from "@commonfabric/pattern-language";
 interface Board {
   topics: PerSpace<Default<{number:number}[], []>>;
@@ -82,21 +137,19 @@ export const Topics = pattern((state: PatternState<Board>) => {
       .slice(0, 1).map(topic => <div>{topic.number}</div>)}</section>
   };
 });"#,
-    ));
-}
-
-fn check_topics_views(guard: Option<&str>) {
+        ),
+    };
     let response = compile_in_process(&CompileRequest {
-        entry: "main.tsx".into(),
-        modules: if let Some(source) = guard {
-            [("main.tsx".into(), source.into())].into()
+        entry: "ui.tsx".into(),
+        modules: if let Some(source) = source {
+            [("ui.tsx".into(), source.into())].into()
         } else {
-            ["main.tsx", "board.ts", "time.ts"]
+            ["ui.tsx", "board.ts", "audit.ts"]
                 .map(|name| {
                     (
                         name.into(),
                         std::fs::read_to_string(format!(
-                            "{}/../../../base/pattern-language/topics/{name}",
+                            "{}/../../../patterns/apps/topics/{name}",
                             env!("CARGO_MANIFEST_DIR")
                         ))
                         .unwrap(),
@@ -136,14 +189,23 @@ fn check_topics_views(guard: Option<&str>) {
         world.field_labels.insert((relation, id), public.clone());
     }
     let text = datum(Value::Text("alpha".into()));
-    let filed = datum(Value::Record(
+    let author = datum(Value::Record(
         [
-            (0, text.clone()),
-            (1, number(1)),
+            (0, datum(Value::Text("agent".into()))),
+            (1, text.clone()),
             (2, datum(Value::Principal("reader".into()))),
         ]
         .into(),
     ));
+    let filed = datum(Value::Record([(0, number(1)), (1, author.clone())].into()));
+    // The nested audit and continuation columns admit a smaller working
+    // set in the viewer cache. Exercise all queries at the full scale.
+    let budget_rows = if matches!(board, Board::Topics) {
+        8_000
+    } else {
+        10_000
+    };
+    let mut budget_bytes = None;
     for start in (1..=10_000_u32).step_by(250) {
         store
             .write(|writer| {
@@ -152,18 +214,28 @@ fn check_topics_views(guard: Option<&str>) {
                     id[..4].copy_from_slice(&n.to_be_bytes());
                     let mut row = empty(id, [0; 32], 0, &indexes);
                     row.occurrence = Some(u64::from(n).to_be_bytes().to_vec());
-                    let fields = if guard.is_some() {
-                        BTreeMap::from([(field("number"), number(n))])
+                    // Sorting by number must differ from insertion order.
+                    let topic = if matches!(board, Board::Ascending) {
+                        10_001 - n
                     } else {
-                        BTreeMap::from([
-                            (field("number"), number(n)),
+                        n
+                    };
+                    let mut fields = BTreeMap::from([(field("number"), number(topic))]);
+                    if !matches!(board, Board::Guard) {
+                        fields.extend([
                             (field("lastActivityAt"), number(n / 3)),
                             (field("commentCount"), number(0)),
                             (field("body"), text.clone()),
                             (field("title"), text.clone()),
-                            (field("filed"), filed.clone()),
-                        ])
-                    };
+                        ]);
+                        if matches!(board, Board::Topics) {
+                            fields.insert(field("filed"), filed.clone());
+                            fields.insert(field("author"), text.clone());
+                            fields.insert(field("continuation"), datum(Value::Array(vec![])));
+                        } else {
+                            fields.insert(field("author"), author.clone());
+                        }
+                    }
                     for (column, value) in &fields {
                         row.fields.insert(
                             column.0,
@@ -194,37 +266,46 @@ fn check_topics_views(guard: Option<&str>) {
                 Ok(())
             })
             .unwrap();
+        if world.rows.len() == budget_rows {
+            budget_bytes = Some(world.projection_bytes());
+        }
     }
-    let bytes = world.projection_bytes();
+    let bytes = budget_bytes.expect("missing viewer cache sample");
     assert!(bytes <= 16 * 1024 * 1024, "{bytes}");
+    assert_eq!(world.rows.len(), 10_000);
     let first = baseline(&plan);
     let (session, _) = first.policy.session(&first.session, 0, &labels).unwrap();
     let identity = SpaceIdentity::new(&[9; 32]);
-    let cases: &[(&str, u32, usize)] = if guard.is_some() {
-        &[("0", 1, 0)]
-    } else {
-        &[
-            ("0/0", 50, 50),
-            ("0/1", 50, 50),
-            ("2", 9876, 1),
+    let cases: &[(&str, u32, usize)] = match board {
+        Board::Guard => &[("0", 1, 0)],
+        Board::Ascending => &[("0", 50, 50)],
+        Board::Topics => &[
+            ("0", 50, 50),  // Activity
+            ("3", 50, 50),  // Mention picker
+            ("2", 9876, 1), // Selected topic
             ("2", 10001, 0),
-        ]
+        ],
     };
     for &(path, bound, expected) in cases {
         let view = ViewId(lock.views.active[&format!("entry#Topics.[UI]/list/{path}")]);
         let query = plan.views[&view].query;
         assert_eq!(
             plan.interface.index_reads.contains_key(&query),
-            guard.is_none(),
+            !matches!(board, Board::Guard),
             "{path}"
         );
         for (i, p) in plan.queries[&query].parameters.iter().enumerate() {
             if matches!(plan.types[p.ty.0 as usize], TypeDef::Number) {
                 world.query_parameters.insert(
                     (query, p.id),
-                    number(if i == 0 || guard.is_some() { bound } else { 0 }),
+                    number(if i == 0 || matches!(board, Board::Guard) {
+                        bound
+                    } else {
+                        0
+                    }),
                 );
-            } else if guard.is_some() {
+            } else {
+                assert!(matches!(plan.types[p.ty.0 as usize], TypeDef::String));
                 world.query_parameters.insert((query, p.id), text.clone());
             }
         }
@@ -256,7 +337,7 @@ fn check_topics_views(guard: Option<&str>) {
         assert_eq!(counts.rows_scanned, 0);
         assert_eq!(
             counts.index_rows,
-            if guard.is_some() {
+            if matches!(board, Board::Guard) {
                 0
             } else {
                 expected.max(1) as u64

@@ -10,6 +10,8 @@ import {
   FrameWriter,
 } from "../src/protocol/mod.ts";
 import { chatLayout, messages, roomRows } from "./bench-chat.ts";
+import { discussion, mentionTarget, switches } from "./bench-discussion.ts";
+import { core, entries, generateTopics } from "./bench-fixtures.ts";
 import {
   directorySizes,
   fixtureResources,
@@ -27,13 +29,94 @@ import {
   summarize,
   targetFor,
 } from "./bench-stats.ts";
-import { checkTopic, referenceLimit } from "./bench-topics.ts";
+import { checkTopic } from "./bench-topics.ts";
+import type { SnapshotTopic } from "./bench-topics-snapshot.ts";
 import { wireReply } from "./bench-wire.ts";
 
 const canWrite = (await Deno.permissions.query({ name: "write" })).state ===
   "granted";
 
 describe("bench-demos", () => {
+  const pattern = "patterns/apps/topics/ui.tsx";
+  describe("Topics discussions", () => {
+    const author = { name: "Taylor" };
+    function topic(numericId: number): SnapshotTopic {
+      return {
+        numericId,
+        id: "top/" + numericId,
+        title: "Meeting",
+        body: "Agenda " + numericId,
+        author,
+        confidentiality: "public",
+        comments: [],
+        links: [],
+        mentions: [],
+      };
+    }
+
+    it("selects the Topics application entry for compilation", () => {
+      expect(entries.topics).toBe(
+        resolve(core, "../../patterns/apps/topics/ui.tsx"),
+      );
+    });
+
+    it("pairs a long generated thread with a shorter populated discussion", () => {
+      const topics = generateTopics(100);
+      const buttons = topics.slice(0, 50).map((t) => t.numericId);
+      const [a, b] = switches(topics, buttons);
+      expect(discussion(a).count).toBe(87);
+      expect(discussion(b).count).toBeGreaterThan(0);
+      expect(discussion(b).count).toBeLessThan(discussion(a).count);
+      expect(discussion(b).body).not.toBe(discussion(a).body);
+    });
+
+    it("switches between populated discussions in the activity window", () => {
+      const topics = [topic(1), topic(2), topic(3), topic(4)];
+      const reply = { author, body: "A reply" };
+      topics[0].comments = [reply, reply, reply];
+      topics[1].comments = [reply];
+      topics[3].comments = [
+        reply,
+        { author, body: "  Last reply " },
+        { ...reply, removedAt: "today" },
+      ];
+      const [a, b] = switches(topics, [2, 3, 4]);
+      expect(a.numericId).toBe(4);
+      expect(b.numericId).toBe(2);
+      expect(discussion(a)).toEqual({
+        heading: "#4 Meeting",
+        body: "Agenda 4",
+        count: 2,
+        last: "Last reply",
+      });
+    });
+
+    it("rejects an activity window with fewer than two live discussions", () => {
+      const topics = [topic(1), topic(2)];
+      expect(() => switches(topics, [1, 2])).toThrow();
+      topics[0].comments.push({ author, body: "Live" });
+      topics[1].comments.push({ author, body: "Gone", removedAt: "today" });
+      expect(() => switches(topics, [1, 2])).toThrow();
+    });
+
+    it("rejects duplicate or unknown activity entries", () => {
+      const topics = [topic(1), topic(2)];
+      topics[0].comments.push({ author, body: "Live" });
+      expect(() => switches(topics, [1, 1])).toThrow();
+      expect(() => switches(topics, [1, 3])).toThrow();
+    });
+
+    it("opens a searchable mention from the first 50 filings", () => {
+      const topics = Array.from({ length: 51 }, (_, i) => topic(i + 1));
+      topics[0].mentions = ["top/2"];
+      const { target, matches } = mentionTarget(topics, topics[0]);
+      expect(target.numericId).toBe(3);
+      expect(matches).toContain(target.numericId);
+      topics[0].mentions = topics.slice(1, 50).map((t) => t.id);
+      expect(() => mentionTarget(topics, topics[0])).toThrow();
+    });
+  });
+
   describe("wireReply()", () => {
     it("waits through a peer follow frame for the selection receipt", async () => {
       const frame: FrameMessage = {
@@ -242,7 +325,7 @@ describe("bench-demos", () => {
       schemaVersion: 1,
       layers: "both",
       quick: false,
-      snapshot: { digest: "a", count: 4222 },
+      snapshot: { digest: "a", count: 4222, pattern },
       rttMs: 0,
       resources: runResources({ home }),
     };
@@ -328,7 +411,7 @@ describe("bench-demos", () => {
       const old = { ...home, peakRssBytes: MiB };
       const prior = {
         ...full,
-        snapshot: { digest: "b", count: 4222 },
+        snapshot: { digest: "b", count: 4222, pattern },
         resources: runResources({
           topics: old,
           [generated]: old,
@@ -484,24 +567,6 @@ describe("bench-demos", () => {
     });
   });
 
-  describe("referenceLimit()", () => {
-    it("accepts only budget refusals beyond the scan limit", () => {
-      const refused = {
-        kind: "refused",
-        reason: { class: "budget" },
-        generation: 0n,
-        clientEventId: "a",
-      } as const;
-      expect(referenceLimit(4096, refused)).toBe(false);
-      expect(referenceLimit(4097, refused)).toBe(true);
-      expect(referenceLimit(4222, { ...refused, reason: { class: "handler" } }))
-        .toBe(false);
-      expect(referenceLimit(10000, { ...refused, kind: "rejected" })).toBe(
-        false,
-      );
-    });
-  });
-
   describe("checkTopic()", () => {
     it("requires the same minted reference in the expected direction", () => {
       const id = "a1".repeat(32);
@@ -560,7 +625,7 @@ describe("bench-demos", () => {
   });
 
   describe("previous()", () => {
-    const snapshot = { digest: "a", count: 4222 };
+    const snapshot = { digest: "a", count: 4222, pattern };
     const full = { schemaVersion: 1, quick: false, snapshot };
     const timing = { medianMs: 20, p95Ms: 35 };
 
@@ -609,7 +674,7 @@ describe("bench-demos", () => {
         .toEqual(timing);
     });
 
-    it("finds every endpoint in the initial demo record across a partial stress run", async () => {
+    it("finds compatible endpoints in the initial record across a partial stress run", async () => {
       const [initial] = await readHistory(
         resolve(
           import.meta.dirname!,
@@ -621,7 +686,7 @@ describe("bench-demos", () => {
         !isObjectNotArray(board) || typeof board.digest !== "string" ||
         typeof board.count !== "number"
       ) throw new Error("Missing initial Topics snapshot");
-      const identity = { digest: board.digest, count: board.count };
+      const identity = { digest: board.digest, count: board.count, pattern };
       const stress = { ...full, server: { "chat.scale.10000.read": timing } };
       for (const layer of ["server", "browser"]) {
         const metrics = initial[layer];
@@ -632,6 +697,13 @@ describe("bench-demos", () => {
         for (const [name, value] of Object.entries(metrics)) {
           const key = layer + "." + name;
           const prior = previous([stress, initial], key, false, identity);
+          if (
+            key.startsWith("server.topics.") ||
+            (layer === "browser" && name.includes(".topics."))
+          ) {
+            expect(prior).toBeUndefined();
+            continue;
+          }
           expect(prior).toEqual(value);
           if (!isObjectNotArray(value) || typeof value.medianMs !== "number") {
             throw new Error("Missing median in the initial demo record");
@@ -651,14 +723,13 @@ describe("bench-demos", () => {
         .toBeUndefined();
     });
 
-    it("keeps navigation distinct from new references across the two legacy runs", async () => {
+    it("keeps navigation distinct from new references for matching patterns", async () => {
       const [initial, stress] = await readHistory(
         resolve(
           import.meta.dirname!,
           "../../core/workloads/demo-timings.jsonl",
         ),
       );
-      const history = [stress, initial];
       const board = stress.snapshot;
       if (
         !isObjectNotArray(board) || typeof board.digest !== "string" ||
@@ -666,7 +737,11 @@ describe("bench-demos", () => {
       ) {
         throw new Error("Missing stress snapshot");
       }
-      const identity = { digest: board.digest, count: board.count };
+      const identity = { digest: board.digest, count: board.count, pattern };
+      const history = [stress, initial].map((row) => {
+        if (!isObjectNotArray(row.snapshot)) throw new Error("Missing board");
+        return { ...row, snapshot: { ...row.snapshot, pattern } };
+      });
       for (
         const endpoint of [
           "crossref",
@@ -691,13 +766,32 @@ describe("bench-demos", () => {
       }
     });
 
+    it("separates Topics application timings for exports and generated boards", () => {
+      const run = {
+        ...full,
+        snapshot: { digest: snapshot.digest, count: snapshot.count },
+        browser: { "0ms.topics.switchWarm": timing },
+        server: { "topics.scale.100.search": timing },
+      };
+      for (
+        const key of [
+          "browser.0ms.topics.switchWarm",
+          "server.topics.scale.100.search",
+        ]
+      ) {
+        expect(previous([run], key, false, snapshot)).toBeUndefined();
+        expect(previous([{ ...run, snapshot }], key, false, snapshot))
+          .toEqual(timing);
+      }
+    });
+
     it("matches generated Topics boards by size independently of the snapshot", () => {
       const row = {
         ...full,
         server: { "topics.scale.10000.search": timing },
         browser: { "0ms.topics.scale.10000.cold": timing },
       };
-      const other = { digest: "b", count: 100 };
+      const other = { digest: "b", count: 100, pattern };
       for (
         const key of [
           "server.topics.scale.10000.search",
@@ -898,7 +992,7 @@ describe("bench-demos", () => {
   });
 
   describe("readHistory()", () => {
-    it("compares every endpoint in the four timing-only benchmark records", async () => {
+    it("skips unmarked Topics endpoints in the four timing-only benchmark records", async () => {
       const history = await readHistory(
         resolve(
           import.meta.dirname!,
@@ -914,7 +1008,7 @@ describe("bench-demos", () => {
           !isObjectNotArray(board) || typeof board.digest !== "string" ||
           typeof board.count !== "number"
         ) throw new Error("Missing Topics snapshot");
-        const identity = { digest: board.digest, count: board.count };
+        const identity = { digest: board.digest, count: board.count, pattern };
         for (const layer of ["server", "browser"]) {
           const metrics = row[layer];
           if (!isObjectNotArray(metrics)) throw new Error("Missing metrics");
@@ -927,6 +1021,13 @@ describe("bench-demos", () => {
               identity,
               row.chatScale10000 ? chatLayout : undefined,
             );
+            if (
+              key.startsWith("server.topics.") ||
+              (layer === "browser" && name.includes(".topics."))
+            ) {
+              expect(prior).toBeUndefined();
+              continue;
+            }
             expect(prior).toEqual(metric);
             if (!prior) throw new Error("Missing timing baseline");
             expect(compare(key, prior, prior).regression).toBe(false);
