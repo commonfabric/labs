@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_ir::bundle::{BundleError, SourceManifest, content_hash, valid_path};
-use commonfabric_core_ir::plan::{
-    ExecutablePlan, LineageId, PlanHash, SuccessionStatement, decode_executable,
-};
+use commonfabric_core_ir::plan::{ExecutablePlan, LineageId, PlanHash, SuccessionStatement};
 use rusqlite::params;
 
-use super::{Database, Error, Result, Snapshot, Store, fetch_blob, release_blob, retain_blob};
+use super::{
+    Database, Error, Result, Snapshot, Store, decode_retained_plan, fetch_blob, release_blob,
+    retain_blob,
+};
 
 type Hash = [u8; 32];
 
@@ -261,7 +262,7 @@ impl Store {
             )?
             .pop()
             .ok_or(Error::Format("Missing source executable"))?;
-        self.succession_history(decode_executable(&bytes)?.header.lineage)
+        self.succession_history(decode_retained_plan(hash, &bytes)?.header.lineage)
     }
 
     fn visit_history(
@@ -438,23 +439,19 @@ pub(super) fn prepare_history(db: &Database) -> Result<()> {
     ) WITHOUT ROWID",
     )?;
     let mut prior = BTreeMap::new();
-    for (plan, hash, bundle) in db.query(
-        "SELECT executable, hash, bundle_hash FROM plans WHERE bundle_hash IS NOT NULL",
+    db.scan(
+        "SELECT hash, executable, bundle_hash FROM plans WHERE bundle_hash IS NOT NULL",
         [],
         |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, Hash>(1)?,
-                row.get::<_, Hash>(2)?,
-            ))
+            let (key, plan) = super::retained_plan_row(row)?;
+            let bundle: Hash = row.get(2)?;
+            prior
+                .entry(plan.header.lineage)
+                .and_modify(|version| *version = None)
+                .or_insert(Some((key.0, bundle)));
+            Ok(true)
         },
-    )? {
-        let lineage = decode_executable(&plan)?.header.lineage;
-        prior
-            .entry(lineage)
-            .and_modify(|version| *version = None)
-            .or_insert(Some((hash, bundle)));
-    }
+    )?;
     for (lineage, version) in prior {
         if let Some((hash, bundle)) = version {
             db.execute(

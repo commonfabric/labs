@@ -419,6 +419,64 @@ fn publish(
 }
 
 #[test]
+fn publication_checks_the_root_and_each_subplan_before_retaining_a_release() -> Result<()> {
+    use commonfabric_core_ir::plan::encode_executable;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("publication.sqlite");
+    let mut store = Store::open(&path)?;
+    owner(&mut store);
+    let key = SigningKey::from_seed(&[20; 32]);
+    store.set_member(
+        Subject::Principal(PrincipalId(key.did().digest())),
+        Some(Role::Owner),
+    )?;
+    let root = plan(LINEAGE, 1, 2);
+    let child = plan([9; 32], 3, 4);
+    store.install_plan(&root)?;
+    store.install_plan(&child)?;
+    let running = [executable_hash(&root)?, executable_hash(&child)?];
+    let signed = statement(
+        &key,
+        1,
+        None,
+        Action::Release {
+            plan: running[0].0,
+            subplans: vec![running[1].0],
+            lock: content_hash(b"lock"),
+            bundle: None,
+            revision: 1,
+            base: 0,
+            issued_at_ms: 5,
+        },
+    );
+    let material = || Material::Release {
+        running: &running,
+        lock: b"lock",
+    };
+    for (index, installed) in [&root, &child].into_iter().enumerate() {
+        let replace = |bytes| {
+            Connection::open(&path)?.execute(
+                "UPDATE plans SET executable=? WHERE hash=?",
+                rusqlite::params![bytes, running[index].0],
+            )
+        };
+        let other = plan(installed.header.lineage.0, 5, 6);
+        assert_eq!(replace(encode_executable(&other)?)?, 1);
+        assert!(matches!(
+            publish(&mut store, 1 + index as u8, &key, true, &signed, material()),
+            Err(Error::Format("Retained plan hash mismatch"))
+        ));
+        assert!(!store.has_publication(LINEAGE)?);
+        assert!(store.list_release_statements(LINEAGE)?.is_empty());
+        assert_eq!(replace(encode_executable(installed)?)?, 1);
+    }
+    publish(&mut store, 3, &key, true, &signed, material())?;
+    assert!(store.has_publication(LINEAGE)?);
+    Ok(())
+}
+
+#[test]
 fn publication_keeps_history_across_deprecation_and_changes_publisher_only_by_handover() {
     let mut store = Store::open_in_memory().unwrap();
     owner(&mut store);
