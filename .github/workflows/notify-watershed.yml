@@ -1,14 +1,12 @@
-# Wakes infra's Roll watershed (.github/workflows/watershed.yml there) when a
-# Compiled row publish run on compiled-row/v2 succeeds. GitHub starts a
-# workflow_run workflow only from the default branch, so this file has to be
-# on main even though the builds it reports come from compiled-row/v2.
+# A successful main publication wakes infra's Roll watershed workflow.
+# Infra verifies and selects the newest successful main build.
 name: Notify Watershed
 
 on:
   workflow_run:
     workflows: [Compiled row publish]
     types: [completed]
-    branches: [compiled-row/v2]
+    branches: [main]
 
 permissions: {}
 
@@ -16,7 +14,7 @@ jobs:
   notify:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_branch == 'compiled-row/v2' &&
+      github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.path == '.github/workflows/compiled-row-publish.yml' &&
       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
