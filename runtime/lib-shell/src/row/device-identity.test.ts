@@ -357,8 +357,15 @@ describe("DeviceIdentity", () => {
         },
       );
       expect(handshake.message.chain).toHaveLength(2);
-      expect(handshake.message.chain?.[0]).toEqual(control);
-      expect(handshake.message.readsFor).toEqual(readsFor);
+      // Each delegation is sent without its issuer's key, and `keys`
+      // carries each issuer's key once.
+      expect(handshake.message.chain?.[0])
+        .toEqual(detachDelegation(control).statement);
+      expect(handshake.message.readsFor)
+        .toEqual(detachDelegation(readsFor).statement);
+      expect(handshake.message.keys).toHaveLength(2);
+      expect(handshake.message.keys).toContainEqual(persona.publicKey);
+      expect(handshake.message.keys).toContainEqual(person.publicKey);
       expect(acting.expires).toBe(device.expires);
 
       // Source renewals propagate to the persona and trigger its renewal hooks.
@@ -383,7 +390,8 @@ describe("DeviceIdentity", () => {
           requires: [],
         },
       );
-      expect(reopened.message.chain?.[1]).toEqual(longer);
+      expect(reopened.message.chain?.[1])
+        .toEqual(detachDelegation(longer).statement);
       expect(acting.expires).toBe(start + 86_400_000n);
 
       // Refuses an expiring statement as a persona control statement.

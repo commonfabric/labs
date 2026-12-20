@@ -14,12 +14,15 @@ import {
   decodeResolution,
   encodeMessage,
   encodeResolution,
+  joseToBeSigned,
+  jws,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { bindSigningSocket } from "../../client/src/host/transport.ts";
 import {
   decodeDelegation,
+  descriptionStatement,
   parseDid,
   SigningKey,
   verifyChain,
@@ -333,10 +336,13 @@ describe("Row shell browser", () => {
     const key = new SigningKey();
     const pin = new SigningKey().did;
     const description = { identity: key.did, socket: "/socket" };
-    const signature = key.sign(new TextEncoder().encode(
-      "cf-row/description\0shell.invalid\0" + JSON.stringify(description),
-    )).toHex();
-    const body = JSON.stringify({ ...description, signature });
+    const signature = key.sign(
+      joseToBeSigned(descriptionStatement("shell.invalid", description)),
+    );
+    const body = JSON.stringify({
+      ...description,
+      ...jws(signature, key.publicKey),
+    });
     for (const update of [true, false]) {
       using page = browser();
       let requests = 0;

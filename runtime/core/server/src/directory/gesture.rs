@@ -127,10 +127,15 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
         "user_inputs": {}, "nonce": record.nonce, "gesture_time": record.issued_at,
     })
     .to_string();
-    let signature = SigningKey::from_seed(&[2; 32])
-        .try_sign(format!("cf-gesture\n{payload}").as_bytes())?
+    let key = SigningKey::from_seed(&[2; 32]);
+    let signature = key
+        .try_sign(&SignedGesture::to_be_signed(&payload))?
         .to_vec();
-    let signed = SignedGesture { payload, signature };
+    let signed = SignedGesture {
+        payload,
+        key: key.public_key().to_vec(),
+        signature,
+    };
     let template = super::application::TemplateAction {
         disclosed: Default::default(),
         bindings: Default::default(),

@@ -7,6 +7,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { SessionSockets } from "../../src/host/session-sockets.ts";
 import {
   type Bytes,
+  coseSign1,
   decodeClientMessage,
   decodeControl,
   encodeControl,
@@ -20,7 +21,7 @@ import { encodeMicro } from "../../src/trusted/interaction.ts";
 const url = new URL("wss://example.test/session");
 const principal = "a".repeat(57);
 const nonce = new Uint8Array(16);
-const signature = new Uint8Array(5261);
+const signature = new Uint8Array(3309);
 const challenge = encodeControl({
   kind: "challenge",
   nonce,
@@ -35,8 +36,8 @@ const proof = encodeControl({
   understands: ["base", "release-session"],
   requires: ["base"],
   clientNonce: nonce,
-  signingKey: principal,
-  signature,
+  signingKey: new Uint8Array(1952),
+  signature: coseSign1(signature),
   chain: [],
 });
 const welcome: Welcome = {

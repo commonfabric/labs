@@ -11,6 +11,7 @@ import {
   encodeControl,
   genesisSigningBytes,
   type Open,
+  openKeys,
   type ReviewedVerb,
   type Welcome,
 } from "@commonfabric/client/protocol";
@@ -444,6 +445,8 @@ export class DeviceIdentity {
       (this.#persona
         ? [this.#persona.control, this.#statement]
         : [this.#statement]).map(detachDelegation);
+    const readsFor = this.#persona?.readsFor &&
+      detachDelegation(this.#persona.readsFor);
     const proof = proveOpen(this.#key, challenge, server.host);
     const message: Open = {
       kind: "open",
@@ -455,10 +458,10 @@ export class DeviceIdentity {
       signingKey: this.#key.publicKey,
       signature: proof,
       chain: links.map((link) => link.statement),
-      keys: links.map((link) => link.issuerKey),
-      ...(this.#persona?.readsFor
-        ? { readsFor: this.#persona.readsFor.slice() }
-        : {}),
+      ...(readsFor ? { readsFor: readsFor.statement } : {}),
+      keys: openKeys(
+        (readsFor ? [...links, readsFor] : links).map((link) => link.issuerKey),
+      ),
     };
     let used = false;
     return {

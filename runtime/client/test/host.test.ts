@@ -1242,7 +1242,8 @@ describe("host", () => {
         gesture_time: 1000,
       });
       const f = fixture(undefined, {
-        confirmReview: () => Promise.resolve({ payload, signature: empty }),
+        confirmReview: () =>
+          Promise.resolve({ payload, key: empty, signature: empty }),
       });
       f.transport.welcome = {
         kind: "welcome",
@@ -3147,7 +3148,7 @@ for (const failure of ["closed worker", "unanswered preview"] as const) {
       const worker = openWorkerCore(url, url);
       const opened = Promise.withResolvers<void>();
       const confirmation = Promise.withResolvers<
-        { payload: string; signature: Bytes }
+        { payload: string; key: Bytes; signature: Bytes }
       >();
       const released = Promise.withResolvers<void>();
       const f = fixture(undefined, {
@@ -3179,7 +3180,8 @@ for (const failure of ["closed worker", "unanswered preview"] as const) {
           worker.close();
           confirmation.resolve({
             payload: "approval",
-            signature: new Uint8Array(5261),
+            key: new Uint8Array(1952),
+            signature: new Uint8Array(3309),
           });
         } else {
           confirmation.reject(new Error("Canceled"));
@@ -3222,7 +3224,8 @@ for (
   it("handles a prepared review on " + action, async () => {
     const signed = {
       payload: "approval",
-      signature: new Uint8Array(5261).fill(42),
+      key: new Uint8Array(1952).fill(41),
+      signature: new Uint8Array(3309).fill(42),
     };
     const confirmation = Promise.withResolvers<typeof signed>();
     const opened = Promise.withResolvers<void>();
