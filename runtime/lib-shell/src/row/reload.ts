@@ -1,6 +1,11 @@
 /** Recovery of one tab's authenticated row session across build changes. */
 
-import { newestBuild, reloadForUpdate } from "@commonfabric/client";
+import {
+  DeploymentUnavailable,
+  newestBuild,
+  reloadForUpdate,
+  type SignedDescription,
+} from "@commonfabric/client";
 import {
   type Bytes,
   decodeClientMessage,
@@ -20,7 +25,9 @@ import {
   StorageUnavailable,
   type UnconfirmedAction,
 } from "../../../client/src/host/pending-events.ts";
+import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
 import {
+  directoryEndpoint,
   discontinuity,
   sessionSocket,
 } from "../../../client/src/host/transport.ts";
@@ -43,6 +50,96 @@ export interface Deployment {
 
   /** Transport for the description and immutable assets. */
   request?: typeof fetch;
+
+  /** Live channels owned by a shell tab, shared across its authenticated sessions. */
+  channels?: {
+    open(
+      login?: boolean,
+    ): Promise<{ socket: WebSocket; homeRoot?: string; profileRoot?: string }>;
+    refresh(delay?: number): Promise<void>;
+    close(): void;
+  };
+}
+
+/** Pins one shell startup and refreshes the signed endpoint on reconnect. */
+export async function browserDeployment(
+  base: URL,
+  pin?: string,
+  initial?: SignedDescription,
+): Promise<Deployment> {
+  let endpoint = await directoryEndpoint(base, pin, initial);
+  const { identity, date, received } = endpoint;
+  let sockets = new SessionSockets();
+  let refreshing: Promise<void> | undefined;
+  let closed = false;
+  let cancelDelay: (() => void) | undefined;
+
+  // All sessions wait for the same verified replacement, even when the
+  // browser goes offline before the server can answer discovery.
+  async function refresh(delay: number) {
+    let backoff = 250;
+    while (!closed) {
+      if (delay) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delay);
+          cancelDelay = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+        cancelDelay = undefined;
+        if (closed) return;
+      }
+      try {
+        endpoint = await directoryEndpoint(base, identity);
+        if (!closed) sockets = new SessionSockets();
+        refreshing = undefined;
+        return;
+      } catch (error) {
+        if (!(error instanceof DeploymentUnavailable)) throw error;
+        delay = backoff;
+        backoff = Math.min(10_000, backoff * 2);
+      }
+    }
+  }
+
+  return {
+    base,
+    identity,
+    // HTTP Date has whole-second precision. Device grants must be valid
+    // even if the page reloads during the second in which they were issued.
+    now: !pin && Number.isFinite(date)
+      ? () =>
+        BigInt(date + 1000 * Math.floor((performance.now() - received) / 1000))
+      : undefined,
+    channels: {
+      async open(login) {
+        if (refreshing) await refreshing;
+        if (closed) throw new Error("Deployment closed");
+        const { socket, homeRoot, profileRoot } = endpoint;
+        return { socket: sockets.open(socket, login), homeRoot, profileRoot };
+      },
+      refresh(delay = 0) {
+        if (!refreshing) {
+          refreshing = refresh(delay);
+          sockets.close();
+        }
+        return refreshing;
+      },
+      close() {
+        closed = true;
+        cancelDelay?.();
+        sockets.close();
+      },
+    },
+  };
+}
+
+/** Uses the shell's connection when it owns the deployment. */
+export async function deviceSocket(server: Deployment) {
+  return server.channels
+    ? (await server.channels.open()).socket
+    : await sessionSocket(server.base.href, server.identity);
 }
 
 /** Verifies the complete build for mirrors or only the startup files for a tab. */

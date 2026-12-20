@@ -16,11 +16,13 @@ import {
   spaceArguments,
   type SubscribeMessage,
 } from "../src/protocol/mod.ts";
+import { projectionEdits } from "../src/protocol/rows.ts";
 import { reviewSend } from "./bench-chat.ts";
+import { mentionTarget, switches } from "./bench-discussion.ts";
 import type { Demo } from "./bench-fixtures.ts";
 import type { Samples } from "./bench-stats.ts";
 import { burst, checkVotes } from "./bench-stress.ts";
-import { checkTopic, referenceLimit, topicRows } from "./bench-topics.ts";
+import { checkTopic, citeTopic, topicRows } from "./bench-topics.ts";
 
 const text = (value: string): ResultValue => ({ kind: "text", value });
 const detail = (value: string): ResultValue => ({
@@ -45,7 +47,6 @@ export async function wire(
   demo: Demo,
   url: string,
   index: number,
-  refused: () => void,
 ) {
   const { signers, space, handlers, root, name } = demo;
   if (demo.scenario.kind === "burst") return await burst(demo, url);
@@ -93,14 +94,6 @@ export async function wire(
             o.clientEventId === request.clientEventId
           )
           : undefined;
-        if (
-          key === "reference" && outcome &&
-          referenceLimit(demo.topicCount, outcome)
-        ) {
-          console.error(demo.key, "wire mention refused", outcome);
-          refused();
-          return;
-        }
         if (outcome?.kind !== "committed") {
           throw new Error(
             "Failed " + name + " " + key + " " +
@@ -185,19 +178,26 @@ export async function wire(
         await event("commit", "entry#appendLine", text(title));
         break;
       case "topics": {
-        await event("search", "board.ts#search", detail(demo.term));
-        if (!demo.reference) throw new Error("Missing Topics reference");
-        const { from, to } = demo.reference;
         const number = (value: number): ResultValue => ({
           kind: "number",
           value,
         });
         const list = (index: number) =>
           demo.topicViews["entry#Topics.[UI]/list/" + index];
-        const select = async (topic: number, connection = socket) => {
+        if (first.kind !== "first") throw new Error("Missing Topics baseline");
+        const activity = projectionEdits(first.rows, false).find((window) =>
+          window.view === list(0) && window.template === 1
+        );
+        const numbers = activity?.edits.flatMap((edit) =>
+          edit.kind === "place" ? [demo.topicIds.indexOf(edit.id) + 1] : []
+        );
+        const [source, other] = switches(demo.topics, numbers ?? []);
+        const from = source.numericId;
+        const to = mentionTarget(demo.topics, source).target.numericId;
+        const select = async (topic: number, connection = socket, key = "") => {
           const frame = await submit(
-            "",
-            "board.ts#select",
+            key,
+            "board.ts#selectTopic",
             spaceArguments(new Map([[0, number(topic)]])),
             connection,
           );
@@ -208,7 +208,6 @@ export async function wire(
         };
         const write = async (key: string, handler: string, values: Bytes) => {
           const frame = await submit(key, "board.ts#" + handler, values);
-          if (!frame) return;
           const outcome = frame.kind === "frame" && frame.outcomes[0];
           if (
             frame.kind !== "frame" || !outcome ||
@@ -219,62 +218,59 @@ export async function wire(
           return { frame, id: outcome.minted[0].id };
         };
 
-        // Probe the original size before filing increases the scan length.
-        await select(from);
+        const verifySelection = async (key: string, topic: number) => {
+          const frame = await select(topic, socket, key);
+          checkTopic(frame, list(2), demo.topicIds[topic - 1], {
+            0: topic,
+            1: demo.topics[topic - 1].title,
+          });
+        };
+        await verifySelection("switchCold", from);
+        await verifySelection("switchNext", other.numericId);
+        await verifySelection("switchWarm", from);
         const edge = await write(
           "reference",
-          "mention",
-          spaceArguments(
-            new Map<number, ResultValue>([
-              [0, { kind: "bool", value: true }],
-              [1, number(to)],
-              [2, number(from)],
-            ]),
-          ),
+          "citeTopic",
+          citeTopic(from, demo.topicRelation, demo.topicIds[to - 1]),
         );
-        if (edge) {
-          checkTopic(edge.frame, list(9), edge.id, { 1: to, 3: from });
-          checkTopic(await select(to), list(8), edge.id, { 1: from });
-          const peer = await sessionSocket(url, signers.identity);
-          try {
-            await authenticateSocket(peer, {
-              identity: signers.identity,
-              key: signers.keys[1],
-              core: browserSupport,
-            });
-            await exchange("", sub, peer);
-            checkTopic(await select(from, peer), list(9), edge.id, {
-              1: to,
-              3: from,
-            });
-            checkTopic(await select(to, peer), list(8), edge.id, { 1: from });
-          } finally {
-            peer.close();
-          }
+
+        checkTopic(edge.frame, list(5), edge.id, { 1: to });
+        checkTopic(await select(to), list(6), edge.id, { 0: from });
+        const peer = await sessionSocket(url, signers.identity);
+        try {
+          await authenticateSocket(peer, {
+            identity: signers.identity,
+            key: signers.keys[1],
+            core: browserSupport,
+          });
+          await exchange("", sub, peer);
+          checkTopic(await select(from, peer), list(5), edge.id, { 1: to });
+          checkTopic(await select(to, peer), list(6), edge.id, { 0: from });
+        } finally {
+          peer.close();
         }
-        await select(0);
+        await event("", "board.ts#setMode", { kind: "enum", value: 1 });
+        await event("search", "board.ts#setQuery", detail(demo.term));
         // A matching board search keeps the card visible across tied timestamps.
         const heading = "WireTopic" + index;
-        await event("", "board.ts#search", detail(heading));
+        await event("", "board.ts#setQuery", detail(heading));
         const added = await write("add", "file", topicRows(heading));
-        if (!added) throw new Error("Missing topic");
         const topic = demo.topicCount + 1;
-        checkTopic(added.frame, list(1), added.id, { 0: topic, 1: heading });
+        checkTopic(added.frame, list(1), added.id, { 0: topic, 2: heading });
         await select(topic);
         const comment = await write(
           "comment",
           "comment",
           topicRows(title, { relation: demo.topicRelation, id: added.id }),
         );
-        if (!comment) throw new Error("Missing comment");
         checkTopic(
           comment.frame,
-          list(2),
+          list(1),
           added.id,
-          { 10: "1 comment" },
+          { 4: 1 },
           "update",
         );
-        checkTopic(comment.frame, list(6), comment.id, { 9: title });
+        checkTopic(comment.frame, list(9), comment.id, { 1: title });
         break;
       }
     }

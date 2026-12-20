@@ -204,6 +204,7 @@ fn authenticate(
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
+            (lease.release_session, session::RELEASE_SESSION),
         ] {
             if enabled && !offers.iter().any(|s| s == name) {
                 offers.push(name.into());
@@ -559,7 +560,7 @@ impl Routing {
                         .send(Packet {
                             number,
                             bytes,
-                            closing: false,
+                            end: None,
                         })
                         .await
                         .map_err(|_| Closing::Restart)?;
@@ -580,7 +581,7 @@ impl Routing {
                         .send(Packet {
                             number,
                             bytes,
-                            closing: false,
+                            end: None,
                         })
                         .await
                         .map_err(|_| Closing::Restart)?;
@@ -756,7 +757,9 @@ fn pattern_review(bytes: &[u8]) -> Option<Request> {
     Some(Request::PatternReview(review, instance, action))
 }
 
+#[derive(Clone, Copy)]
 enum End {
+    Released,
     Session(Closing),
     Protocol,
     /// The gate refused a routed session's space.
@@ -866,7 +869,7 @@ fn request(bytes: &[u8], authority: &str) -> Result<Option<(Request, Options)>, 
 struct Packet {
     number: u32,
     bytes: Vec<u8>,
-    closing: bool,
+    end: Option<End>,
 }
 
 // Publish the authenticated peer before the welcome makes its token
@@ -1340,7 +1343,7 @@ async fn run(
                         during_lookup(&mut pending, Edits::clear(&routing,&event)).await;
                         seq=seq.checked_add(1).ok_or(Closing::Restart)?;
                         let bytes=Failure{session:number,seq,request_id:0,client_event_id:event.client_event_id,reason:Reason::ExpiredBurst(open.burst_id)}.encode().map_err(|_|End::Protocol)?;
-                        outgoing.send(Packet{number,bytes,closing:false}).await.map_err(|_|Closing::Restart)?;
+                        outgoing.send(Packet{number,bytes,end:None}).await.map_err(|_|Closing::Restart)?;
                     }
                     continue;
                 }
@@ -1410,6 +1413,13 @@ async fn run(
                         crate::directory::measurement::record(
                             crate::directory::measurement::Observation::Message(bytes[5]),
                         );
+                    }
+                    // This mailbox orders release behind the session's earlier work.
+                    if bytes[5] == session::RELEASE {
+                        if lease.release_session {
+                            return Err(End::Released);
+                        }
+                        continue;
                     }
                     if bytes[5] == commonfabric_core_protocol::presence::PRESENT {
                         lease.live()?;
@@ -1575,7 +1585,7 @@ async fn run(
                     if let Some(relay) = &relay {
                         relay.flush(lease.public_id, |bytes| {
                             outgoing.capacity() > 0 &&
-                                outgoing.try_send(Packet { number, bytes, closing: false }).is_ok()
+                                outgoing.try_send(Packet { number, bytes, end: None }).is_ok()
                         });
                     }
                     continue;
@@ -1585,7 +1595,7 @@ async fn run(
                 .send(Packet {
                     number,
                     bytes,
-                    closing: false,
+                    end: None,
                 })
                 .await
                 .map_err(|_| Closing::Restart)?;
@@ -1630,7 +1640,7 @@ async fn run(
                 .send(Packet {
                     number,
                     bytes,
-                    closing: false,
+                    end: None,
                 })
                 .await
                 .ok()?;
@@ -1640,12 +1650,13 @@ async fn run(
         let _ = scope.refused.set(*refusal);
     }
     let bytes = end_message(reason)?;
+    drop(routing);
     drop(lease);
     outgoing
         .send(Packet {
             number,
             bytes,
-            closing: true,
+            end: Some(reason),
         })
         .await
         .ok()
@@ -1653,6 +1664,13 @@ async fn run(
 
 fn end_message(reason: End) -> Option<Vec<u8>> {
     let mut bytes = closing(match reason {
+        End::Released => {
+            return Control::Closing {
+                reason: Closing::Restart,
+                retry_after_ms: None,
+            }
+            .encode();
+        }
         End::Session(c) => c,
         End::Protocol => Closing::Features,
         End::Refused(_) => Closing::Authority,
@@ -1712,9 +1730,11 @@ async fn multiplex(
     let mut next = 0u32;
     let mut pending: Option<crate::auth::PendingChallenge<'_>> = None;
     let mut opened = Some(first);
+    let mut idle_until = None;
     let result = async {
         loop {
             if let Some((mut lease,(session,verified,kind),welcome)) = opened.take() {
+                idle_until = None;
                 let number = next;
                 next = next.checked_add(1)?;
                 lease.interaction.session_slot = number.try_into().ok()?;
@@ -1726,7 +1746,7 @@ async fn multiplex(
                 let worker = workers.spawn(run(state.clone(), number, lease, kind, routing, rx, outgoing.clone()));
                 sessions.insert(number, (tx, worker));
             }
-            let deadline = pending.as_ref().map(|p| p.expires);
+            let deadline = pending.as_ref().map(|p| p.expires).or(idle_until);
             let bytes = tokio::select! {
                 _=state.stopping.cancelled()=>{
                     for &id in sessions.keys(){write(socket,id,None,closing(Closing::Restart).encode()?).await?;}
@@ -1742,9 +1762,15 @@ async fn multiplex(
                     let packet=packet?;
                     if !sessions.contains_key(&packet.number){continue;}
                     write(socket,packet.number,None,packet.bytes).await?;
-                    if packet.closing {
+                    if let Some(end) = packet.end {
                         sessions.remove(&packet.number);
-                        if sessions.is_empty() && pending.is_none(){return Some(())}
+                        if sessions.is_empty() && pending.is_none() {
+                            if !matches!(end, End::Released) {
+                                return Some(());
+                            }
+                            // A sign-in can drop its principal before proving the device.
+                            idle_until = Some(std::time::Instant::now() + Duration::from_secs(5));
+                        }
                     }
                     continue;
                 }
@@ -1758,6 +1784,7 @@ async fn multiplex(
                 return write(socket, 0, None, end_message(End::Protocol)?).await;
             };
             if kind > session::FURTHER
+                && kind != session::RELEASE
                 && !matches!(kind,39..=42)
                 && kind != commonfabric_core_abi::collaborative::ROOM
                 && kind != commonfabric_core_protocol::presence::PRESENT
@@ -1820,9 +1847,11 @@ async fn multiplex(
                                 return Some(());
                             }
                         }
-                    } else {
+                    } else if number >= next {
                         write(socket, number, None, invalid().encode()?).await?;
                     }
+                    // Closing is final for a retired slot. A second refusal for
+                    // slot zero would look like a failed further handshake.
                     continue;
                 }
             };
@@ -1972,7 +2001,7 @@ pub(super) async fn routed(
             let (send, packets, scope) = (&mut send, &mut packets, &scope);
             async move {
                 while let Some(packet) = packets.recv().await {
-                    if packet.closing {
+                    if packet.end.is_some() {
                         break;
                     }
                     write_frame(send, &HostMsg::Crab(packet.bytes).encode()).await?;

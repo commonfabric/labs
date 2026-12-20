@@ -126,6 +126,7 @@ pub(super) struct Miss {
 pub(super) struct Scratch<'a> {
     slots: Vec<Symbol<'a>>,
     locals: Vec<Option<Symbol<'a>>>,
+    pub miss: Miss,
     pub trace: Trace,
 }
 
@@ -134,7 +135,7 @@ struct Walk<'a, 'k> {
     world: &'a crate::World,
     source: (&'k RowKey, &'a crate::Row),
     locals: &'k mut [Option<Symbol<'a>>],
-    miss: Miss,
+    miss: &'k mut Miss,
     trace: &'k mut Trace,
     arithmetic: usize,
     parameterized: bool,
@@ -361,7 +362,9 @@ pub(super) fn classify<'a>(
     data: &'a crate::Row,
     references: bool,
     scratch: &mut Scratch<'a>,
-) -> Option<Miss> {
+) -> Option<()> {
+    scratch.miss.keys.clear();
+    scratch.miss.targets.clear();
     let trace = &mut scratch.trace;
     trace.labels.clear();
     trace.relations.clear();
@@ -375,7 +378,7 @@ pub(super) fn classify<'a>(
         world: e.world,
         source: (key, data),
         locals: &mut scratch.locals,
-        miss: Miss::default(),
+        miss: &mut scratch.miss,
         arithmetic: 0,
         parameterized: f.body.parameters.len() > 1,
     };
@@ -401,7 +404,7 @@ pub(super) fn classify<'a>(
         return None;
     }
     walk.miss.targets.dedup();
-    Some(walk.miss)
+    Some(())
 }
 
 #[cfg(test)]

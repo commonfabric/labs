@@ -30,7 +30,10 @@ import {
   signGenesis,
   spaceDigest,
 } from "./device-identity.ts";
-import { type Deployment, sessionSocket } from "./reload.ts";
+import { type Deployment, deviceSocket } from "./reload.ts";
+
+/** The transport closed before the server accepted or refused the device. */
+export class DeviceHandshakeInterrupted extends Error {}
 
 /** Starts control handling before the first challenge and keeps it through renewal. */
 export async function connectDevice(
@@ -40,7 +43,7 @@ export async function connectDevice(
   end: (message: EndSession) => Promise<void>,
 ) {
   const { identity, base } = deployment;
-  const socket = await sessionSocket(base.href, identity);
+  const socket = await deviceSocket(deployment);
   socket.binaryType = "arraybuffer";
   const ready = Promise.withResolvers<void>();
   let proof: ReturnType<DeviceIdentity["open"]> | undefined;
@@ -52,7 +55,9 @@ export async function connectDevice(
   let expires = 0n;
   socket.addEventListener("close", () => {
     clearTimeout(renewal);
-    if (!ending) ready.reject(new Error("Connection closed"));
+    if (!ending) {
+      ready.reject(new DeviceHandshakeInterrupted("Connection closed"));
+    }
   }, { once: true });
   socket.addEventListener("message", (event) => {
     try {
@@ -99,8 +104,8 @@ export async function connectDevice(
       }, remaining / 2);
       ready.resolve();
     } catch (error) {
-      socket.close();
       ready.reject(error);
+      socket.close();
     }
   });
   await ready.promise;
@@ -138,17 +143,20 @@ async function exchangeGenesis(
  * Only this short-lived session signs as the principal.
  */
 export async function registerHome(
-  { base, identity }: Deployment,
+  { base, identity, channels }: Deployment,
   key: SigningKey,
 ) {
   const space = spaceDigest(key.did);
-  const { socket, homeRoot, profileRoot } = await directorySocket(
-    base.href,
-    identity,
-  );
+  const { socket, homeRoot, profileRoot } = await channels?.open(true) ??
+    await directorySocket(
+      base.href,
+      identity,
+    );
   let driver: RowDriver | undefined;
   try {
-    driver = await RowDriver.authenticate(socket, space, key, identity);
+    driver = await RowDriver.authenticate(socket, space, key, identity, {
+      releaseSession: !!channels,
+    });
     const result = await driver.resolve(`cf://${base.host}/${key.did}/~space`);
     if (result.kind === "notFound") {
       await exchangeGenesis(socket, driver, {
@@ -415,7 +423,7 @@ export async function mintPersona(
     notBefore: BigInt(Date.now()),
   }));
   // Create the persona's Home space with the persona key before discarding it.
-  await registerHome(deployment, personaKey);
+  await registerHome({ ...deployment, channels: undefined }, personaKey);
   // Record the control statement in the persona's Home space while the key exists.
   const { socket: setupSocket, profileRoot } = await directorySocket(
     deployment.base.href,

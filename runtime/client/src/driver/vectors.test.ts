@@ -12,6 +12,7 @@ import {
   encodeControl,
   encodeMessage,
 } from "../protocol/mod.ts";
+import { encodeRelease } from "../protocol/session.ts";
 
 function decoder(direction: string) {
   return (bytes: Uint8Array<ArrayBuffer>) => {
@@ -64,6 +65,10 @@ function check(vector: {
 describe("T-CONN-1", () => {
   it("preserves session numbers across unknown extensions", () => {
     for (const v of vectors.sessions.accepted) {
+      if (v.kind === "release") {
+        expect(encodeRelease(v.session).toHex()).toBe(v.hex);
+        continue;
+      }
       const bytes = Uint8Array.fromHex(v.hex);
       const direction = [0, 2, 3, 8, 30].includes(bytes[5])
         ? "client"

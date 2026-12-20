@@ -713,6 +713,18 @@ impl SessionIds {
             }
             ServerMessage::Frame(m) => {
                 let table = &m.dictionaries.identifiers;
+                // A directory delivery with one range covering the whole
+                // policy table has the same window offsets as an unsliced
+                // browser frame. Mixed deliveries still need their ranges.
+                let policies = match (policies, m.deltas.as_slice()) {
+                    ([range], [delta])
+                        if *range == (0..table.len())
+                            && table.get(4..8) == Some(delta.sub_id.to_le_bytes().as_slice()) =>
+                    {
+                        &[][..]
+                    }
+                    _ => policies,
+                };
                 let mounts = policies
                     .is_empty()
                     .then(|| commonfabric_core_abi::resolve::mount_delivery(table, true))
@@ -859,6 +871,89 @@ mod visibility_tests {
         assert_eq!(&patch[26..30], &u32::MAX.to_le_bytes());
         assert_eq!(&patch[30..34], &0u32.to_le_bytes());
         assert!(Visible::default().compact(&table, &ranges).is_none());
+    }
+
+    #[test]
+    fn directory_delivery_reuses_windows_only_for_one_complete_matching_policy() {
+        // One policy with empty access, bindings and floors, one mounted
+        // instance with no edits, and no inputs.
+        let mut table = 1u32.to_le_bytes().to_vec();
+        table.extend(7u32.to_le_bytes());
+        table.extend([0; 28]);
+        table.extend(12u32.to_le_bytes());
+        table.extend([0; 20]);
+        table.extend(u32::MAX.to_le_bytes());
+        table.extend(1u32.to_le_bytes());
+        let start = table.len();
+        table.extend([0; 44]);
+        let instance = [9; 32];
+        table.extend(instance);
+        table.extend([0; 40]);
+        let end = table.len();
+        table.extend(0u32.to_le_bytes());
+
+        let space = [3; 32];
+        let mut ids = SessionIds::default();
+        ids.live.insert((space, 7), Visible::default());
+        let mut frame = FrameMessage {
+            seq: 2,
+            dictionaries: Dictionaries {
+                identifiers: table,
+                ..Default::default()
+            },
+            deltas: vec![SubscriptionDelta {
+                sub_id: 7,
+                request_id: None,
+                positions: Default::default(),
+                delta: vec![],
+            }],
+            ..Default::default()
+        };
+        let deliver = |ids: &mut SessionIds, frame: &FrameMessage| {
+            let range = 0..frame.dictionaries.identifiers.len();
+            ids.batch(
+                space,
+                &ServerMessage::Frame(frame.clone()),
+                std::slice::from_ref(&range),
+            )
+        };
+        assert!(deliver(&mut ids, &frame).is_none());
+        assert!(ids.live[&(space, 7)].mounts.contains(&instance));
+        assert!(deliver(&mut ids, &frame).unwrap().identifiers.is_empty());
+
+        // A new policy position retains the child but must send the new header.
+        frame.dictionaries.identifiers[8] = 1;
+        let patch = deliver(&mut ids, &frame).unwrap().identifiers;
+        let full = &frame.dictionaries.identifiers;
+        let mut expected = full[..start].to_vec();
+        expected.extend(u32::MAX.to_le_bytes());
+        expected.extend(0u32.to_le_bytes());
+        expected.extend(&full[end..]);
+        assert_eq!(patch, expected);
+        frame.deltas[0].request_id = Some(3);
+        assert!(deliver(&mut ids, &frame).is_none());
+        frame.deltas[0].request_id = None;
+        assert!(deliver(&mut ids, &frame).is_none());
+
+        let mut other = frame.clone();
+        other.dictionaries.identifiers[4..8].copy_from_slice(&8u32.to_le_bytes());
+        other.dictionaries.identifiers[start + 44..start + 76].fill(5);
+        assert!(deliver(&mut ids, &other).is_none());
+        assert!(!ids.contains(space, [5; 32]));
+        assert!(ids.live[&(space, 7)].windows.is_empty());
+        assert!(deliver(&mut ids, &frame).is_none());
+
+        // A partial range cannot establish a baseline for window references.
+        let range = 0..end;
+        other.dictionaries.identifiers[4..8].copy_from_slice(&7u32.to_le_bytes());
+        let message = ServerMessage::Frame(other);
+        assert!(
+            ids.batch(space, &message, std::slice::from_ref(&range))
+                .is_none()
+        );
+        assert!(!ids.contains(space, [5; 32]));
+        assert!(ids.live[&(space, 7)].windows.is_empty());
+        assert!(deliver(&mut ids, &frame).is_none());
     }
 
     #[test]

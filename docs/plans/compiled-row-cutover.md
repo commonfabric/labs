@@ -23,6 +23,9 @@ Checks on this revision do not cover follow-up patches.
       the new message in the visible timeline. In the 100-message room at
       `69c97ce59e`, the sent text reached the DOM outside the viewport.
       The next animation frame alone cannot establish visible delivery.
+      [Window reuse measurements](../history/development/performance/2026-12-20-chat-window-reuse.md)
+      isolate the traffic savings. Profile the remaining server time
+      before delivery and check that the composer leaves the new row visible.
       Keep both durability barriers in the harness. The 100-session
       [AGENT-46](../specs/compiled-row-runtime/29-harness-targets-and-conformance.md)
       target is 12 ms median and 20 ms p95.
@@ -209,6 +212,28 @@ fixtures and agreement across Rust, the browser and the authoring tools.
 
 ### Security, parity and performance
 
+- [x] Use existing SQLite indexes for eligible filters that compare a
+      referenced numeric field with a parameter. Verify instance ownership,
+      visibility on nonmatches, duplicate keys, ordering and the remaining
+      predicate before applying the window. Check the result against full
+      evaluation with an independent inventory pattern.
+- [x] Verify the [benchmark entry point](../development/BENCHMARKS.md)
+      against the deployed Topics board. Exercise two populated discussions
+      in the Activity window and verify the visible replies on return.
+- [ ] Bring sidebar selection on the installed Topics board to at most
+      100 ms on loopback, ideally 50 ms. Time the click through the first
+      visible frame with the selected heading and replies. Report the
+      first selection, repeated switches and switches after at least a
+      second of inactivity separately. Model network round trips and
+      transfer time separately from the loopback result.
+  - [x] Check installed window reads with interleaved rows.
+  - [x] Keep large, active projections within a shared memory budget and
+        check authorization on every lookup across clock changes.
+  - [x] Measure first selection and repeated work on unchanged lists
+        against a disposable instance with matching discussion sizes.
+  - [ ] Recheck the full board after rollout. Track the 50 ms goal and
+        repeat the loopback measurement under load.
+
 - [ ] Replace the [temporary self-declaration policy](../development/EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
       when the server can enforce the agreed trust policy for installed
       plans and their successors. Strict mode checks exact plan hashes and
@@ -246,6 +271,15 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       for the initial test configuration and measurements. Gate the space
       arena, live Rust allocations and live SQLite bytes when available
       separately at 64 KiB per additional class. Report RSS separately.
+- [x] Share a verified server description and a WebSocket across the
+      shell's startup sessions when the server supports session release.
+      Fetch the selected build's worker and WebAssembly during sign-in.
+      Check the connection count and automatic recovery in Chrome.
+- [ ] Reduce the work of the first subscription to a cold space. Measure
+      full-space hydration separately from projection and check for
+      repeated reads of external values. Keep the cache bounded and
+      preserve instance membership and visibility checks. Follow the
+      [browser measurement procedure](../development/BENCHMARKS.md).
 - [ ] Rerun the [mail workload](../../runtime/core/workloads/mail/README.md)
       on Watershed at 215,000 and one million messages. At one million,
       improve bulk writes from 120 toward 400 rows/s and restart reads

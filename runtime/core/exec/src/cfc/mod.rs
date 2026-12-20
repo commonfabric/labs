@@ -644,18 +644,21 @@ pub fn resolve(
             return Err(Cause::Policy.refused());
         }
         if let Some(floor) = policy.floors.get(&id).filter(|v| !v.is_empty()) {
-            world.integrity.insert(
-                id,
-                Clearance::new(
-                    &make_principal(policy.time, &policy.access.facts),
-                    floor,
-                    policy.position,
-                ),
+            let clearance = Clearance::new(
+                &make_principal(policy.time, &policy.access.facts),
+                floor,
+                policy.position,
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            world.integrity.refresh_floor(id, clearance);
+            #[cfg(target_arch = "wasm32")]
+            world.integrity.insert(id, clearance);
         } else if def.integrity != ir::IntegrityExpr::None {
             return Err(Cause::Policy.refused());
         }
-        world.policies.insert(id, label);
+        if cfg!(target_arch = "wasm32") || world.policies.get(&id) != Some(&label) {
+            world.policies.insert(id, label);
+        }
     }
     let public = labels.public();
     let get = |id: Option<ir::PolicyId>| match id {
@@ -679,13 +682,19 @@ pub fn resolve(
         if p.write_ceiling.is_none() && p.existence.is_some() && p.existence == p.declared_floor {
             membership.ceiling = existence.clone();
         }
-        world.existence.insert(relation, existence);
+        if cfg!(target_arch = "wasm32") || world.existence.get(&relation) != Some(&existence) {
+            world.existence.insert(relation, existence);
+        }
         memberships.push((Destination::Membership(relation), membership));
         for (&field, definition) in &def.fields {
             let declared = join(labels, &floor, &get(definition.floor)?)?;
-            world
-                .field_labels
-                .insert((relation, field), declared.clone());
+            if cfg!(target_arch = "wasm32")
+                || world.field_labels.get(&(relation, field)) != Some(&declared)
+            {
+                world
+                    .field_labels
+                    .insert((relation, field), declared.clone());
+            }
             let mut destination = write(definition.write_policy(p))?;
             if definition.write_ceiling.is_none() && p.write_ceiling.is_none() {
                 destination.ceiling = declared;

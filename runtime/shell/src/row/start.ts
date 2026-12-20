@@ -40,6 +40,23 @@ if (script?.src === import.meta.url) {
     history.replaceState(null, "", "/join");
   }
   const { worker, wasm } = script.dataset;
+  // Warm the immutable worker and core while the directory connects.
+  // Their consumers retry through the normal loading path on a cache miss.
+  if (
+    worker && wasm && !history.state?.cfUpdate &&
+    !location.pathname.startsWith("/join")
+  ) {
+    for (const asset of [worker, wasm]) {
+      if (
+        /^\/assets\/[a-f0-9]{64}\/(worker\.js|commonfabric_core_wasm\.wasm)$/
+          .test(asset)
+      ) {
+        fetch(new URL(asset, location.origin), { redirect: "error" }).then((
+          response,
+        ) => response.arrayBuffer()).catch(() => {});
+      }
+    }
+  }
   await startRowShell(
     initial,
     worker && wasm ? { worker, wasm } : undefined,

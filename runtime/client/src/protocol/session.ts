@@ -232,6 +232,13 @@ export function encodeControl(m: Control): Bytes {
   return bytes;
 }
 
+/** Requests release of one negotiated session in its mailbox order. */
+export function encodeRelease(session: number): Bytes {
+  const writer = new FrameWriter();
+  writer.messageKind(44);
+  return writer.finishMessage([], session);
+}
+
 /** Decodes exactly one control, skipping unknown extensions. */
 export function decodeControl(bytes: Bytes): Control {
   const { kind, body } = readEnvelope(bytes);

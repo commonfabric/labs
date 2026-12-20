@@ -53,11 +53,7 @@ impl Selection {
         actor: PrincipalId,
     ) -> bool {
         if let Some(inputs) = &self.directory {
-            let instance = inputs
-                .borrowed
-                .get(&relation)
-                .copied()
-                .unwrap_or(inputs.instance);
+            let instance = inputs.collection_instance(relation);
             scope != Scope::PerSession
                 && part
                     == if scope == Scope::PerSpace {
@@ -85,6 +81,14 @@ pub(super) struct DirectoryInputs {
 }
 
 impl DirectoryInputs {
+    /// A borrowed collection belongs to the supplying instance.
+    pub(super) fn collection_instance(&self, relation: RelationId) -> [u8; 32] {
+        self.borrowed
+            .get(&relation)
+            .copied()
+            .unwrap_or(self.instance)
+    }
+
     pub(super) fn instances(
         &self,
     ) -> impl Iterator<Item = &commonfabric_core_store::instances::InstanceSource> {

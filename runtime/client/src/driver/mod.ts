@@ -816,7 +816,9 @@ export class RowDriver {
 
   /** Requires an acknowledged space operation before changing local state. */
   async #admin(handler: number, args: Bytes, evidence?: Bytes) {
-    const instance = await this.spaceInstance();
+    // During pagehide a preview must send its discard before the shared
+    // transport closes. History has already resolved the reserved instance.
+    const instance = this.#reserved?.instance ?? await this.spaceInstance();
     const outcome = await this.call(handler, args, {
       instance,
       planHash: this.#reserved!.planHash,
@@ -1003,10 +1005,11 @@ export class RowDriver {
     space: string,
     key: SigningKey,
     server: string,
+    options: Pick<SessionOptions, "releaseSession"> = {},
   ) {
     if (!digest.test(space)) throw new TypeError("Invalid space ID");
     const connection = new Connection(socket, server);
-    const welcome = await connection.open(key);
+    const welcome = await connection.open(key, options);
     return new RowDriver(connection, space, key, welcome);
   }
 

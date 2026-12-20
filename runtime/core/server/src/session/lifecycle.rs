@@ -15,7 +15,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use commonfabric_core_abi::session::{ClientKind, Closing, Control, Limits, Nonce, Open, Refused};
+use commonfabric_core_abi::session::{
+    ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
+};
 
 use commonfabric_core_identity::{SigningKey, verify_principal_signature};
 use commonfabric_core_protocol::presence::{FEATURE, PresenceLimits};
@@ -98,7 +100,7 @@ impl Requirements {
         unsupported.retain(|name| {
             !matches!(
                 name.as_str(),
-                "d52" | "live-edits" | "restore-gap" | "mount-reuse"
+                "d52" | "live-edits" | "restore-gap" | "mount-reuse" | RELEASE_SESSION
             )
         });
         if !unsupported.is_empty() {
@@ -388,6 +390,7 @@ impl Deployment {
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
+        let release_session = supports(RELEASE_SESSION);
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -455,12 +458,12 @@ impl Deployment {
             ClientKind::Row => commonfabric_core_store::sequencer::BatchLimits::default().max_bytes,
         };
         let welcome = Control::Welcome {
-            // Only a transport with a presence dispatcher can advertise it.
+            // The socket adds negotiated transport features after authentication.
             offers: registry
                 .features
                 .offers
                 .iter()
-                .filter(|f| *f != FEATURE)
+                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION)
                 .cloned()
                 .collect(),
             principal: acting,
@@ -491,6 +494,7 @@ impl Deployment {
                 live_edits,
                 restore_gap,
                 mount_reuse,
+                release_session,
                 interaction,
                 presence,
                 authority: authority.to_owned(),
@@ -597,6 +601,7 @@ impl Deployment {
             live_edits: false,
             restore_gap: false,
             mount_reuse: false,
+            release_session: false,
             interaction,
             presence: None,
             authority: authority.to_owned(),
@@ -620,6 +625,7 @@ pub(crate) struct Lease {
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
+    pub release_session: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
     pub authority: String,

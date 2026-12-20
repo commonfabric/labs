@@ -421,7 +421,9 @@ impl Read<'_, '_> {
         use commonfabric_core_store::schema::Index;
 
         let e = self.evaluator;
-        let (query, access) = e.mounted?;
+        let mount = e.mounted?;
+        let query = mount.query;
+        let access = mount.access;
         let source = access.source;
         if id != query
             || self.queries.len() != 1
@@ -434,6 +436,9 @@ impl Read<'_, '_> {
             return None;
         }
         let plan = e.plan();
+        if let Some((lookup, target)) = mount.target() {
+            return self.reference_candidates(mount, target, lookup, params);
+        }
         let declared = plan.interface.index_reads.get(&id)?;
         let read = commonfabric_core_verify::row_lookup(plan, id)?;
         let relation = read.relation;
@@ -529,7 +534,7 @@ impl Read<'_, '_> {
         }
         let index = Index::Declared(declared.index.0);
         let now = e.session.event_time();
-        let classes = source.classes(index, now).ok()?;
+        let classes = mount.classes(index, now)?;
         if classes != [0] {
             return None;
         }
@@ -543,19 +548,19 @@ impl Read<'_, '_> {
             let mut probe = WindowRead::new(index, 1);
             probe.now = now;
             probe.prefix = &unordered;
-            if !probe.public_ids(source)?.is_empty() {
+            if !probe.public_ids(mount)?.is_empty() {
                 return None;
             }
         }
         let mut seek = WindowRead::new(index, end as usize);
         seek.now = now;
         seek.prefix = &prefix;
-        let mut rows = seek.public_ids(source)?;
+        let mut rows = seek.public_ids(mount)?;
         if rows.is_empty() && !prefix.is_empty() {
             // A miss still evaluates the predicate and observes the bound.
             seek.prefix = &[];
             seek.count = 1;
-            rows = seek.public_ids(source)?;
+            rows = seek.public_ids(mount)?;
         }
         rows.iter()
             .map(|row| {
@@ -563,6 +568,128 @@ impl Read<'_, '_> {
                 e.world
                     .rows
                     .contains_key(&RowKey { relation, id })
+                    .then_some(id)
+            })
+            .collect()
+    }
+
+    /// Look up all targets of the bound value, then every source referencing
+    /// one of them. Neither seek may stop at the authored window size because
+    /// the predicate can reject candidates and inverse keys are in ID order.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reference_candidates(
+        &mut self,
+        source: super::indexed::Mount<'_>,
+        target: super::indexed::Mount<'_>,
+        lookup: commonfabric_core_verify::ReferenceLookup,
+        params: &Params<'_>,
+    ) -> Option<Vec<Id>> {
+        use super::indexed::{EqualitySeek, WindowRead};
+        use commonfabric_core_store::schema::{Index, Value as Stored};
+
+        const TARGETS: usize = 32;
+        const CANDIDATES: usize = 4096;
+        let e = self.evaluator;
+        let plan = e.plan();
+        let public = self.labels.public();
+        if !e.world.references.is_empty() || source.access.classes.get(&0) != Some(&public) {
+            return None;
+        }
+        // Index visibility joins can discard value-bound integrity claims.
+        // A miss reads one reference in a fresh machine, which can refuse
+        // conflicting representations on that reference alone.
+        for label in source.access.classes.values() {
+            if self
+                .labels
+                .resolve(label)
+                .ok()?
+                .integrity()
+                .iter()
+                .filter(|a| {
+                    matches!(
+                        a,
+                        commonfabric_core_kernel::IntegrityAtom::RepresentsPrincipal { .. }
+                    )
+                })
+                .nth(1)
+                .is_some()
+            {
+                return None;
+            }
+        }
+        let index = EqualitySeek::column(plan, lookup.target, lookup.key)?.index;
+        let inverse = Index::Inverse(lookup.reference.0);
+        let now = e.session.event_time();
+        for (mount, field, index) in [
+            (source, lookup.reference, inverse),
+            (target, lookup.key, index),
+        ] {
+            let relation = mount.access.source.relation().relation;
+            let membership = cfc::membership(e.world, relation, self.labels).ok()?;
+            if !self
+                .labels
+                .can_access_id(e.session.clearance(), &membership)
+                .ok()?
+                || e.world.field_labels.get(&(relation, field))? != &public
+                || plan
+                    .interface
+                    .field_scopes
+                    .contains_key(&FieldUse { relation, field })
+                || mount.classes(Index::Owner, now)? != [0]
+                || mount.classes(index, now)? != [0]
+            {
+                return None;
+            }
+        }
+        let (parameter, value) = params.get(&lookup.parameter)?;
+        if self.parameter_integrity(parameter).ok()?.is_some() {
+            return None;
+        }
+        let Value::Number(n) = *value.value else {
+            return None;
+        };
+        let n = f64::from_bits(n.bits());
+        if !n.is_finite()
+            || n == 0.0
+            || !cfc::readable(value, e.session.clearance(), self.labels).ok()?
+        {
+            return None;
+        }
+        let mut parents = WindowRead::new(index, TARGETS + 1);
+        parents.now = now;
+        let prefix = [Some(Stored::number(n))];
+        parents.prefix = &prefix;
+        let parents = parents.public_ids(target)?;
+        if parents.len() > TARGETS {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for parent in parents {
+            let mut children = WindowRead::new(inverse, CANDIDATES + 1 - rows.len());
+            children.now = now;
+            let prefix = [Some(Stored::Ref(parent))];
+            children.prefix = &prefix;
+            rows.extend(children.public_ids(source)?);
+            if rows.len() > CANDIDATES {
+                return None;
+            }
+        }
+        if rows.is_empty() {
+            // Every probe would miss. Execute one to observe the parameter
+            // and the target membership, as on a nonempty scan.
+            let mut sample = WindowRead::new(inverse, 1);
+            sample.now = now;
+            rows = sample.public_ids(source)?;
+        }
+        rows.into_iter()
+            .map(|raw| {
+                let id = Id::from_bytes(raw);
+                e.world
+                    .rows
+                    .contains_key(&RowKey {
+                        relation: lookup.relation,
+                        id,
+                    })
                     .then_some(id)
             })
             .collect()
@@ -650,16 +777,25 @@ impl Read<'_, '_> {
         #[cfg(not(target_arch = "wasm32"))]
         let sliced = results.len() == 2 && postings::slice(query).is_some();
         #[cfg(not(target_arch = "wasm32"))]
+        let linked = self.evaluator.mounted.is_some_and(|m| m.target.is_some());
+        #[cfg(not(target_arch = "wasm32"))]
         if results.is_empty()
             && demand[0].uses == 1
+            && (!linked || demand.get(1).is_some_and(|node| node.uses != 0))
             && let Operator::Scan { relation } = query.nodes[0].operator
             && let Some(prefix) = self.window_prefix(id, &params)
         {
-            // The verified chain can copy references twice (scan and
-            // equality). Allow 32 units per row for scalar equality and
-            // node charges, and 32 per level for scan ordering, the five
-            // instruction numeric comparator and the two-key window.
-            self.cover_scan(relation, 2, 32, 32)?;
+            if linked {
+                // Each omitted miss costs two scan charges, two arguments,
+                // two call units, at most six instructions and two exits,
+                // one branch entry and 16 comparison units. Hits run in full.
+                self.cover_scan(relation, 1, 32, 1)?;
+            } else {
+                // A direct window can copy references twice. Allow 32 units
+                // per row for equality and node charges and 32 per level for
+                // scan order, the numeric comparator and two-key window.
+                self.cover_scan(relation, 2, 32, 32)?;
+            }
             self.charge(1)?;
             self.existence(relation)?;
             let mut rows = Vec::with_capacity(prefix.len());
@@ -669,6 +805,9 @@ impl Read<'_, '_> {
                 let key = RowKey { relation, id };
                 let row = self.scan_row(&key, &self.evaluator.world.rows[&key], true)?;
                 self.push_row(&mut rows, row)?;
+            }
+            if linked {
+                sort_rows(&mut rows, &mut self.fuel)?;
             }
             self.charge(rows.len())?;
             results.push(rows);
