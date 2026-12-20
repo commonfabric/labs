@@ -85,15 +85,18 @@ def check(spec, situation=None, *, sections_only=False, require_evaluation_agent
             required(entry, field, ["title", "body"])
             if not isinstance(entry, dict) or not isinstance(entry.get("sources"), list):
                 flag("missing", field + ".sources", "Expected a list of sources")
-    goals = [] if sections_only else ev.get("goals") or []
+    # Even a sections-only pass must keep valid held-out goals out of the text.
+    goals = ev.get("goals", [])
     if not isinstance(goals, list):
-        flag("invalid", "evaluation.goals", "Expected a list")
+        if not sections_only:
+            flag("invalid", "evaluation.goals", "Expected a list")
         goals = []
     successes = []
     for i, goal in enumerate(goals):
         success = goal.get("succeedsWhen", "") if isinstance(goal, dict) else None
         if not isinstance(success, str):
-            flag("invalid", f"evaluation.goals[{i}].succeedsWhen", "Expected a string")
+            if not sections_only:
+                flag("invalid", f"evaluation.goals[{i}].succeedsWhen", "Expected a string")
         elif len(success.strip()) > 12:
             successes.append(success.strip())
     inquiry = any(INQUIRY.search(text) for _, text in strings(goals))

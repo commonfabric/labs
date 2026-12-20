@@ -56,6 +56,15 @@ class Evidence(unittest.TestCase):
             self.assertEqual(spec_check.check(spec, item, sections_only=True), [])
             self.assertTrue(any(i["path"].startswith("evaluation") for i in spec_check.check(spec, item)))
 
+    def test_sections_only_keeps_valid_holdouts_alongside_malformed_goals(self):
+        secret = "Two hidden checks both succeed"
+        spec = {"sections": [{"title": "List", "entries": [
+            {"title": "Item", "body": secret, "sources": []}]}]}
+        item = {"evaluation": {"goals": [{"succeedsWhen": 5}, {"succeedsWhen": secret}]}}
+        issues = spec_check.check(spec, item, sections_only=True)
+        self.assertEqual([issue["code"] for issue in issues], ["goal_leak"])
+        self.assertEqual(issues[0]["path"], "sections[0].entries[0].body")
+
     def test_schema_matches_the_comparison_and_rating_scales(self):
         taste = prompts.SCHEMAS[prompts.TASTE]["properties"]
         self.assertEqual(taste["winner"]["enum"], ["first", "second", "tie"])
