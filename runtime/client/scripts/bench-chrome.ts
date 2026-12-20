@@ -6,10 +6,10 @@ import { bindFixture } from "../integration/browser.ts";
 import { decodeSigned } from "../src/trusted/interaction.ts";
 import { decodeServerMessage, textHandler } from "../src/protocol/mod.ts";
 import { transfers } from "./browser-transfers.ts";
+import { discussion, mentionTarget, switches } from "./bench-discussion.ts";
 import type { Demo } from "./bench-fixtures.ts";
 import { burst, tally } from "./bench-stress.ts";
 import type { Samples } from "./bench-stats.ts";
-import { referenceLimit } from "./bench-topics.ts";
 
 declare global {
   interface Document {
@@ -135,26 +135,24 @@ function arm(
   {
     selector,
     expected,
+    label,
     event,
     mark,
-    firstHit,
+    listing,
+    article,
     exact,
     count,
-    topic,
-    noSearch,
-    edge,
     total,
   }: {
     selector: string;
     expected?: string;
+    label?: string;
     event?: string;
     mark?: string;
-    firstHit?: number;
+    listing?: number[];
+    article?: ReturnType<typeof discussion>;
     exact?: string[];
     count?: number;
-    topic?: number;
-    noSearch?: boolean;
-    edge?: number;
     total?: number;
   },
 ) {
@@ -188,38 +186,63 @@ function arm(
       }
       return parts.join("\n");
     };
+    const visibleDiscussion = () => {
+      if (!article) return true;
+      const heading = document.querySelector("article h2");
+      const body = document.querySelector("article div > p");
+      const replies = document.querySelectorAll("article ol li p");
+      if (
+        heading?.textContent !== article.heading ||
+        body?.textContent !== article.body ||
+        replies.length !== article.count ||
+        replies[replies.length - 1]?.textContent?.trim() !== article.last
+      ) return false;
+
+      // A matching article may still be clipped inside its scroll container.
+      const text = article.body.trim() ? body : heading;
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      return Array.from(range.getClientRects()).some((rect) =>
+        rect.width > 0 && rect.height > 0 &&
+        text.contains(document.elementFromPoint(
+          rect.left + rect.width / 2,
+          rect.top + rect.height / 2,
+        ))
+      );
+    };
+    // Words can have the same top results as Activity. Its list must replace
+    // the activity buttons before a search counts.
+    const previous = event && listing ? document.querySelector(selector) : null;
+    let scheduled = false;
     const check = () => {
+      if (
+        scheduled || previous?.isConnected ||
+        (event && !Number.isFinite(state.start))
+      ) return;
       const editor = document.querySelector("cf-code-editor")?.shadowRoot;
       const matches = selector === "textarea"
         ? editor?.querySelector("textarea")?.value === expected
         : Array.from(document.querySelectorAll(selector)).some((node) =>
-          !expected || content(node)?.includes(expected)
+          label !== undefined
+            ? node.textContent === label
+            : !expected || content(node)?.includes(expected)
         );
       if (!matches) return;
       if (
-        edge !== undefined && !Array.from(document.querySelectorAll(selector))
-          .some((node) => node.textContent?.trim().startsWith("#" + edge + " "))
-      ) return;
-      if (
         total !== undefined &&
-        !document.querySelector("header")?.textContent?.includes(
-          total + " topics",
-        )
+        document.querySelector("header strong")?.textContent !==
+          total + " filed"
       ) return;
-      if (
-        noSearch &&
-        Array.from(document.querySelectorAll("p")).some((node) =>
-          node.textContent?.includes("Matches by relevance")
-        )
-      ) return;
+      if (listing) {
+        const ids = Array.from(
+          document.querySelectorAll("aside li button"),
+          (node) => Number(node.textContent?.trim().match(/^#(\d+) /)?.[1]),
+        );
+        if (ids.join() !== listing.join()) return;
+      }
       if (
         count !== undefined &&
         document.querySelectorAll("article").length !== count
-      ) return;
-      if (
-        topic !== undefined &&
-        Number(document.querySelector("article div > span")?.textContent) !==
-          topic
       ) return;
       if (exact) {
         const values = Array.from(
@@ -232,18 +255,18 @@ function arm(
         ) return;
       }
       if (
-        firstHit &&
-        Number(document.querySelector("article > span")?.textContent) !==
-          firstHit
-      ) return;
-      if (
         mark &&
         ![...editor?.querySelectorAll("mark") ?? []].some((node) =>
           node.textContent === mark
         )
       ) return;
-      state.cancel?.();
-      requestAnimationFrame(() => resolve(now()));
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
+        if (state.cancel !== cancel || !visibleDiscussion()) return;
+        cancel();
+        resolve(now());
+      });
     };
     const observer = new MutationObserver(check);
     const options = {
@@ -252,11 +275,12 @@ function arm(
       attributes: true,
       characterData: true,
     };
-    state.cancel = () => {
+    const cancel = () => {
       observer.disconnect();
       document.removeEventListener("input", check, true);
       state.cancel = undefined;
     };
+    state.cancel = cancel;
     observer.observe(document, options);
     const editor = document.querySelector("cf-code-editor")?.shadowRoot;
     if (editor) observer.observe(editor, options);
@@ -275,16 +299,8 @@ async function viewer(
   fail: (error: unknown) => void,
 ) {
   const page = await browser.newPage();
-  let refusedMention = false;
   page.on("pageerror", fail);
   page.on("console", (msg) => {
-    if (
-      refusedMention && msg.type() === "warning" &&
-      msg.text() === "Action refused"
-    ) {
-      refusedMention = false;
-      return;
-    }
     if (msg.type() === "error" || msg.text() === "Action refused") {
       fail(new Error(msg.text()));
     }
@@ -297,7 +313,10 @@ async function viewer(
     chat: { selector: "footer button:enabled", expected: "Send" },
     poll: { selector: "section button", expected: "Join poll" },
     note: { selector: "cf-code-editor[data-version]" },
-    topics: { selector: "article:nth-of-type(50) button" },
+    topics: {
+      selector: "aside li:nth-of-type(50) button",
+      total: demo.topicCount,
+    },
   };
   const scenario = demo.scenario;
   if (
@@ -318,7 +337,7 @@ async function viewer(
   let sent = 0, incoming = 0;
   let handler: number | undefined;
   let receipt:
-    | ReturnType<typeof Promise.withResolvers<number | "budget">>
+    | ReturnType<typeof Promise.withResolvers<number>>
     | undefined;
   page.on("websocket", (socket) => {
     let index = 0, id: string | undefined;
@@ -344,18 +363,6 @@ async function viewer(
       if (msg.kind === "refusal") fail(new Error(msg.reason));
       if (msg.kind !== "frame") return;
       for (const item of msg.outcomes) {
-        if (
-          id && id === item.clientEventId && demo.name === "topics" &&
-          handler === demo.handlers["board.ts#mention"] &&
-          referenceLimit(demo.topicCount, item)
-        ) {
-          console.error(demo.key, "Chrome mention refused", item);
-          refusedMention = true;
-          receipt?.resolve("budget");
-          receipt = undefined;
-          id = undefined;
-          continue;
-        }
         if (item.kind !== "committed") fail(new Error(Deno.inspect(item)));
         if (id && id === item.clientEventId) {
           receipt?.resolve(seq);
@@ -388,12 +395,6 @@ async function viewer(
         jsBytes: size(".js"),
         totalInitialBytes: total + sent + incoming,
       };
-      if (
-        demo.name === "topics" &&
-        !(await page.locator("header").textContent())?.includes(
-          demo.topicCount + " topics",
-        )
-      ) throw new Error("Unexpected board size");
       if (demo.name === "poll" && scenario.kind === "burst") {
         const roster = await page.locator("ul li").allTextContents();
         if (roster.length !== scenario.users) {
@@ -438,7 +439,7 @@ async function viewer(
           .handlers[
             demo.name === "topics" ? "board.ts#file" : "entry#addOption"
           ],
-        reference: demo.handlers["board.ts#mention"],
+        reference: demo.handlers["board.ts#citeTopic"],
         edit: textHandler,
         comment: demo
           .handlers[
@@ -450,9 +451,8 @@ async function viewer(
       if (!Number.isInteger(handler)) {
         throw new Error("Missing handler for " + key);
       }
-      const next = receipt = Promise.withResolvers<number | "budget">();
+      const next = receipt = Promise.withResolvers<number>();
       const seq = await next.promise;
-      if (seq === "budget") return seq;
       return await page.evaluate((i) => {
         const delivery = document.rowBench.received[i];
         if (!delivery) throw new Error("Missing author receipt timestamp");
@@ -469,7 +469,6 @@ export async function browserSample(
   url: string,
   net: Network,
   index: number,
-  refused: () => void,
 ) {
   const failed = Promise.withResolvers<never>();
   const deadline = AbortSignal.timeout(120000);
@@ -524,10 +523,6 @@ export async function browserSample(
       const ack = peerTab ? alice.ack(key) : undefined;
       await act();
       const confirmed = await ack;
-      if (confirmed === "budget") {
-        refused();
-        return false;
-      }
       const [local, peer] = await Promise.all([
         page.evaluate(async () => ({
           paint: await document.rowBench.paint,
@@ -558,7 +553,6 @@ export async function browserSample(
         record(".ack", confirmed);
         record(".peer", peer, peerBefore, peerTab.bytes());
       }
-      return true;
     };
     const button = (name: string) =>
       page.getByRole("button", { name, exact: true });
@@ -703,49 +697,36 @@ export async function browserSample(
         break;
       }
       case "topics": {
-        const card = page.locator("article").first();
-        const title = await card.locator("strong").textContent();
-        if (!title) throw new Error("Missing first topic title");
-        for (const key of ["switchCold", "switchWarm"]) {
+        const sidebar = "aside li button";
+        const link = (tab: Page, selector: string, number: number) =>
+          tab.locator(selector).filter({
+            hasText: new RegExp("^#" + number + " "),
+          });
+        const [first, second] = switches(
+          demo.topics,
+          (await page.locator(sidebar).allTextContents()).map((label) =>
+            Number(label.trim().match(/^#(\d+) /)?.[1])
+          ),
+        );
+        const read = (topic: typeof first) => ({
+          selector: "article h2",
+          expected: "#" + topic.numericId + " ",
+          article: discussion(topic),
+        });
+        for (
+          const [key, topic] of [
+            ["switchCold", first],
+            ["switchNext", second],
+            ["switchWarm", first],
+          ] as const
+        ) {
           await measure(
             key,
-            { selector: "article h2", expected: title },
-            () => card.getByRole("button", { name: "Open" }).click(),
-          );
-          await page.evaluate(arm, {
-            selector: "article:nth-of-type(50) button",
-          });
-          await button("← Topics").click();
-          await page.evaluate(() => document.rowBench.paint);
-        }
-        const firstCard = Number(
-          await card.locator(":scope > span").textContent(),
-        );
-        const search = page.locator('cf-input[aria-label="Search"] input');
-        await measure(
-          "search",
-          {
-            selector: "p",
-            expected: "Matches by relevance",
-            firstHit: demo.matches[0],
-          },
-          () => search.fill(demo.term),
-          "beforeinput",
-        );
-        const ids = (await page.locator("article > span").allTextContents())
-          .map(Number);
-        if (ids.join() !== demo.matches.join()) {
-          throw new Error(
-            "Unexpected search results. Expected " + demo.matches.join() +
-              " got " + ids.join(),
+            read(topic),
+            () => link(page, sidebar, topic.numericId).click(),
           );
         }
-        stage = "comment setup";
-        const board = {
-          selector: "article:nth-of-type(50) button",
-          noSearch: true,
-        };
-        const wait = (tab: Page) => tab.evaluate(() => document.rowBench.paint);
+
         const go = async (
           tab: Page,
           target: Parameters<typeof arm>[0],
@@ -753,150 +734,88 @@ export async function browserSample(
         ) => {
           await tab.evaluate(arm, target);
           await act();
-          await wait(tab);
+          await tab.evaluate(() => document.rowBench.paint);
         };
-        await go(
-          page,
-          { ...board, firstHit: firstCard },
-          () => search.fill(""),
+        const mode = (tab: Page, name: string) =>
+          go(
+            tab,
+            { selector: 'header button[aria-pressed="true"]', expected: name },
+            () => tab.getByRole("button", { name, exact: true }).click(),
+          );
+        const input = (tab: Page, name: string) =>
+          tab.locator('cf-input[aria-label="' + name + '"] input');
+        stage = "search setup";
+        await mode(page, "Words");
+        await measure(
+          "search",
+          { selector: sidebar, listing: demo.matches },
+          () => input(page, "Search").fill(demo.term),
+          "beforeinput",
         );
+        await mode(page, "Activity");
+        await input(page, "Search").fill("");
+
+        stage = "comment setup";
         bob = await open(1);
         await bob.open();
-        const tabs = [page, bob.page];
-        const both = (act: (tab: Page) => Promise<unknown>) =>
-          Promise.all(tabs.map(act));
-        const back = (tab: Page) =>
-          go(
-            tab,
-            board,
-            () => tab.getByRole("button", { name: "← Topics" }).click(),
-          );
-        const openTopic = (tab: Page, topic: number) =>
-          go(
-            tab,
-            { selector: "article h2", topic },
-            () =>
-              tab.locator("article").filter({
-                has: tab.locator("span").filter({
-                  hasText: new RegExp("^" + topic + "$"),
-                }),
-              }).getByRole("button", { name: "Open" }).click(),
-          );
-        const visible = (await page.locator("article > span").allTextContents())
-          .map(Number);
-        const selected = visible.find((n) => demo.linked.has(n)) ?? visible[0];
-        await both((tab) => openTopic(tab, selected));
+        const peer = bob.page;
+        const from = first.numericId;
+        await go(peer, read(first), () => link(peer, sidebar, from).click());
         const comment = "Comment " + token;
-        await page.locator('cf-textarea[aria-label="Comment"] textarea').fill(
-          comment,
-        );
+        await input(page, "Comment").fill(comment);
         await measure("comment", {
-          selector: "section > div > div > cf-markdown",
+          selector: "article ol li:last-child p",
           expected: comment,
-        }, () => button("Send").click());
-
-        stage = "cross-reference setup";
-        const incoming = "section > button";
-        const outgoing = "section > div > button";
-        const link = (tab: Page, selector: string, n: number) =>
-          tab.locator(selector).filter({ hasText: new RegExp("^#" + n + " ") });
-        const original = page.getByRole("button", { name: /^#\d+ / }).first();
-        const navigate = scenario.kind === "core" && await original.count() > 0;
-        if (navigate) {
-          const to = Number((await original.innerText()).match(/^#(\d+)/)?.[1]);
-          if (!to || selected === to) throw new Error("Invalid reference");
-          const reverse = await original.evaluate((node) =>
-            node.parentElement?.tagName === "SECTION"
-          );
-          await measure(reverse ? "backlink" : "crossref", {
-            selector: "article h2",
-            topic: to,
-          }, () => original.click());
-          await measure(reverse ? "crossref" : "backlink", {
-            selector: "article h2",
-            topic: selected,
-          }, () => link(page, reverse ? outgoing : incoming, selected).click());
-        }
-        await both(back);
+        }, () => button("Post Comment").click());
 
         stage = "mention setup";
-        if (!demo.reference) throw new Error("Missing Topics reference");
-        const { from, to, term } = demo.reference;
-        await both(async (tab) => {
-          await go(tab, {
-            ...board,
-            firstHit: 1,
-            selector: 'nav button[aria-pressed="true"]',
-            expected: "First filed",
-          }, () => tab.getByRole("button", { name: "First filed" }).click());
-          await openTopic(tab, from);
-          if (await link(tab, outgoing, to).count()) {
-            throw new Error("Reference already exists");
-          }
+        const { target, term, matches } = mentionTarget(demo.topics, first);
+        const to = target.numericId;
+        const picker = page.locator("article").getByText("Mention a topic", {
+          exact: true,
         });
-        await go(
-          page,
-          { selector: incoming, expected: "Mention #" + to + " " },
-          () =>
-            page.locator('cf-input[aria-label="Find topic"] input').fill(term),
-        );
-        const created = await measure(
+        await picker.click();
+        await measure(
           "reference",
-          { selector: outgoing, edge: to, topic: from },
+          { selector: "article > button", label: "Unmention #" + to },
           () =>
             page.getByRole("button", {
               name: new RegExp("^Mention #" + to + " "),
             }).click(),
         );
-        if (created) {
-          stage = "checking backlinks";
-          await both(async (tab) => {
-            const follow = async (
-              key: string,
-              selector: string,
-              n: number,
-              target: Parameters<typeof arm>[0],
-            ) => {
-              const click = () => link(tab, selector, n).click();
-              if (tab === page && !navigate && scenario.kind === "core") {
-                await measure(key, target, click);
-              } else await go(tab, target, click);
-            };
-            await follow("crossref", outgoing, to, {
-              selector: incoming,
-              edge: from,
-              topic: to,
-            });
-            await follow("backlink", incoming, from, {
-              selector: outgoing,
-              edge: to,
-              topic: from,
-            });
-          });
-        } else if (scenario.kind === "core" && !navigate) {
-          console.error(
-            "No visible Topics edge for crossref and backlink navigation",
+        await picker.click();
+        stage = "checking backlinks";
+        const incoming = "article ul li button";
+        await Promise.all([page, peer].map(async (tab) => {
+          await mode(tab, "Words");
+          await go(
+            tab,
+            { selector: sidebar, listing: matches },
+            () => input(tab, "Search").fill(term),
           );
-        }
-        await both(back);
+          await go(
+            tab,
+            { selector: incoming, expected: "#" + from + " " },
+            () => link(tab, sidebar, to).click(),
+          );
+        }));
+        await measure(
+          "backlink",
+          { selector: "article ol li:last-child p", expected: comment },
+          () => link(page, incoming, from).click(),
+        );
+        await Promise.all([page, peer].map((tab) => mode(tab, "Activity")));
         stage = "filing setup";
         const heading = "ChromeTopic" + index;
-        await both((tab) =>
-          go(
-            tab,
-            { selector: "p", expected: "Matches by relevance", count: 0 },
-            () =>
-              tab.locator('cf-input[aria-label="Search"] input').fill(heading),
-          )
-        );
-        await page.locator('cf-input[aria-label="Title"] input').fill(heading);
+        await page.getByText("New Topic", { exact: true }).click();
+        await input(page, "Title").fill(heading);
+        await input(page, "Body").fill("Body " + token);
         const total = demo.topicCount + 1;
         await measure("add", {
-          selector: "article strong",
-          expected: heading,
-          firstHit: total,
+          selector: sidebar,
+          expected: "#" + total + " " + heading,
           total,
-        }, () => button("Start").click());
+        }, () => button("File Topic").click());
         break;
       }
     }

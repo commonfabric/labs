@@ -2,7 +2,6 @@
 
 import {
   type Bytes,
-  type EventOutcome,
   type FrameMessage,
   FrameReader,
   FrameWriter,
@@ -48,10 +47,18 @@ export function topicRows(
   return w.finish();
 }
 
-/** Recognizes only the oversized board's correlated mention refusal. */
-export function referenceLimit(count: number, outcome: EventOutcome) {
-  return count > 4096 && outcome.kind === "refused" &&
-    outcome.reason.class === "budget";
+/** The mention picker supplies a topic number and a typed target row. */
+export function citeTopic(number: number, relation: number, target: string) {
+  const w = new FrameWriter("payload");
+  w.u32(2);
+  w.u32(0);
+  w.u8(3);
+  w.f64(number);
+  w.u32(1);
+  w.u8(10);
+  w.u32(relation);
+  w.bytes(Uint8Array.fromHex(target));
+  return w.finish();
 }
 
 /**

@@ -209,6 +209,14 @@ fixtures and agreement across Rust, the browser and the authoring tools.
 
 ### Security, parity and performance
 
+- [x] Verify the [benchmark entry point](../development/BENCHMARKS.md)
+      against the deployed Topics board. Exercise two populated discussions
+      in the Activity window and verify the visible replies on return.
+- [ ] Reduce Topics switching latency on Watershed. Check window reads on
+      installed instances with interleaved rows, then measure projection
+      rebuilds and repeated work on unchanged lists. Compare browser timings
+      on the full board and a disposable copy with matching discussion sizes.
+
 - [ ] Replace the [temporary self-declaration policy](../development/EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
       when the server can enforce the agreed trust policy for installed
       plans and their successors. Strict mode checks exact plan hashes and

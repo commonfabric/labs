@@ -1,12 +1,12 @@
 /** Runs the release demo benchmarks and appends one diagnostic JSONL record. */
 
 import { parseArgs } from "@std/cli/parse-args";
-import { join, resolve } from "@std/path";
+import { join, relative, resolve } from "@std/path";
 
 import { chrome, run } from "../integration/browser.ts";
 import { chatLayout } from "./bench-chat.ts";
 import { browserSample, calibrate, type Network } from "./bench-chrome.ts";
-import { core, prepare } from "./bench-fixtures.ts";
+import { core, entries, prepare } from "./bench-fixtures.ts";
 import {
   fixtureResources,
   type Fixtures,
@@ -34,8 +34,7 @@ const usage = `deno task bench-row-demos [--only server|browser] [--port 8360]
   [--history FILE] [--no-record] [--fail-on-regression] [--rebuild]
   [--quick | --refresh-figures]
 Default mode runs core and stress. The stress and topics suites omit Rust workloads.
-The topics suite runs the snapshot and generated boards. Oversized boards
-report refused mentions separately from successful commit timings.
+The topics suite runs the snapshot and generated boards.
 CF_RELEASE_DIR reuses release binaries, ../browser/commonfabric_core_wasm.wasm
 and the demo fixture loader (CF_FIXTURE or RELEASE_DIR/fixture) without builds.
 Use --skip-rust-workloads when only demo executables are available.
@@ -113,7 +112,7 @@ function report(
   browser: Metrics,
   history: Record<string, unknown>[],
   quick: boolean,
-  snapshot: { digest: string; count: number },
+  snapshot: { digest: string; count: number; pattern: string },
   iterations: number,
 ) {
   const regressions: string[] = [];
@@ -187,11 +186,25 @@ async function demos(config: ReturnType<typeof options>, release: string) {
       config.suite,
       config.rebuild,
     );
+    const pattern = relative(resolve(core, "../.."), entries.topics);
+    const topicsBoards = Object.fromEntries(
+      demos.filter((demo) => demo.name === "topics").map(
+        ({ key, root, topics }) => {
+          const board = {
+            pattern,
+            source: key === "topics" ? snapshot.source : "synthetic",
+            planHash: root.planHash,
+            topics: topics.length,
+            comments: topics.reduce((sum, t) => sum + t.comments.length, 0),
+            links: topics.reduce((sum, t) => sum + t.links.length, 0),
+            mentions: topics.reduce((sum, t) => sum + t.mentions.length, 0),
+          };
+          console.error(key, board);
+          return [key, board];
+        },
+      ),
+    );
     const fixtures: Fixtures = {};
-    const referenceRefusals: Record<
-      string,
-      { reason: "budget"; samples: number }
-    > = {};
     const sample = async (
       layer: string,
       finalLayer: boolean,
@@ -199,7 +212,6 @@ async function demos(config: ReturnType<typeof options>, release: string) {
         demo: typeof demos[number],
         url: string,
         index: number,
-        refused: () => void,
       ) => Promise<Samples>,
     ) => {
       const runs: Samples[] = [];
@@ -209,16 +221,7 @@ async function demos(config: ReturnType<typeof options>, release: string) {
           console.error("Sampling", demo.key);
           const last = finalLayer && i === config.iterations;
           const sampled = await demo.serve(layer, last, async (url) => {
-            const refused = () => {
-              if (!i) return;
-              const key = layer + "." + demo.key + ".reference";
-              const row = referenceRefusals[key] ??= {
-                reason: "budget",
-                samples: 0,
-              };
-              row.samples++;
-            };
-            Object.assign(samples, await visit(demo, url, i, refused));
+            Object.assign(samples, await visit(demo, url, i));
           });
           if (sampled) {
             fixtures[demo.key] = fixtureResources(
@@ -250,8 +253,7 @@ async function demos(config: ReturnType<typeof options>, release: string) {
           const metrics = await sample(
             "browser." + rtt + "ms",
             rtt === config.rtts.at(-1),
-            (demo, url, i, refused) =>
-              browserSample(driver, demo, url, net, i, refused),
+            (demo, url, i) => browserSample(driver, demo, url, net, i),
           );
           for (const [name, metric] of Object.entries(metrics)) {
             browser[rtt + "ms." + name] = metric;
@@ -262,11 +264,14 @@ async function demos(config: ReturnType<typeof options>, release: string) {
     return {
       direct,
       resources: runResources(fixtures),
-      referenceRefusals,
       browser,
       network,
       chromeVersion,
-      snapshot,
+      snapshot: {
+        ...snapshot,
+        pattern,
+      },
+      topicsBoards,
       jsBytes,
       wasmBytes,
     };
@@ -323,11 +328,11 @@ async function main() {
   const {
     direct,
     resources,
-    referenceRefusals,
     browser,
     network,
     chromeVersion,
     snapshot,
+    topicsBoards,
     jsBytes,
     wasmBytes,
   } = measurements.value;
@@ -362,7 +367,6 @@ async function main() {
     suite: config.suite,
     chatScale10000: partitioned ? chatLayout : undefined,
     rustWorkloads: !skip,
-    referenceRefusals,
     layers: config.only ?? "both",
     burstOutcomes: Object.fromEntries(
       Object.entries(server).filter(([name]) =>
@@ -370,6 +374,7 @@ async function main() {
       ).map(([name, m]) => [name, { committed: m.samples, rollbacks: 0 }]),
     ),
     snapshot,
+    topicsBoards,
     resources,
     server,
     browser,

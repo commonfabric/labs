@@ -32,7 +32,7 @@ subdirectory.
 
 ```sh
 deno run -A runtime/client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --bootstrap runtime/client/demo/lunch-poll.json --cache-assets
-deno run -A runtime/client/scripts/build-browser.ts base/pattern-language/survey/topics/ui.tsx "$(mktemp -d)" --bootstrap runtime/client/demo/topics.json --cache-assets
+deno run -A runtime/client/scripts/build-browser.ts patterns/apps/topics/ui.tsx "$(mktemp -d)" --bootstrap runtime/client/demo/topics.json --cache-assets
 deno test -A runtime/client/integration/rust-compiled.browser.test.ts
 deno run -A runtime/client/scripts/two-browser.ts
 deno run -A runtime/client/scripts/check-flows.ts
@@ -153,7 +153,7 @@ one-use cookie scoped to `/<space>/<slug>/live/<session>`.
 Run from the repository root. Set `snapshot` to a public board export containing
 at least 4,222 consecutively numbered topics. To start with an empty board,
 replace the import command with
-`deno run -A "$r/scripts/build-browser.ts" base/pattern-language/survey/topics/ui.tsx "$d/topics" --bootstrap "$r/demo/topics.json"`.
+`deno run -A "$r/scripts/build-browser.ts" patterns/apps/topics/ui.tsx "$d/topics" --bootstrap "$r/demo/topics.json"`.
 
 ```sh
 r=runtime/client

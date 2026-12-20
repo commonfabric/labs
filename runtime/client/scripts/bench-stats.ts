@@ -135,7 +135,7 @@ export function matchesFixture(
   row: Record<string, unknown>,
   fixture: string | undefined,
   quick: boolean,
-  snapshot: { digest: string; count: number },
+  snapshot: { digest: string; count: number; pattern?: string },
   layout?: { history: number[]; recent: number },
 ) {
   // Historical builds can be measured after the run that sets the baseline.
@@ -152,12 +152,20 @@ export function matchesFixture(
       ) return false;
     } else if (recorded !== undefined) return false;
   }
-  if (
-    fixture === "topics" &&
-    (!row.snapshot || typeof row.snapshot !== "object" ||
-      Reflect.get(row.snapshot, "digest") !== snapshot.digest ||
-      Reflect.get(row.snapshot, "count") !== snapshot.count)
-  ) return false;
+  if (fixture === "topics" || fixture?.startsWith("topics.scale.")) {
+    const board = row.snapshot;
+    if (
+      !board || typeof board !== "object" ||
+      Reflect.get(board, "pattern") !== snapshot.pattern
+    ) return false;
+    // Generated boards depend on their size and the app, not the export.
+    if (
+      fixture === "topics" && (
+        Reflect.get(board, "digest") !== snapshot.digest ||
+        Reflect.get(board, "count") !== snapshot.count
+      )
+    ) return false;
+  }
   return true;
 }
 
@@ -166,15 +174,12 @@ export function previous(
   history: Record<string, unknown>[],
   key: string,
   quick: boolean,
-  snapshot: { digest: string; count: number },
+  snapshot: { digest: string; count: number; pattern?: string },
   layout?: { history: number[]; recent: number },
 ): Timing | undefined {
   const fixture = key.includes(".chat.scale.10000.")
     ? "chat.scale.10000"
-    : key.includes(".topics.") && !key.includes(".topics.scale.") &&
-        !key.startsWith("server.rust.")
-    ? "topics"
-    : undefined;
+    : key.match(/^(?:server|browser\.\d+ms)\.(topics(?:\.scale\.\d+)?)\./)?.[1];
   for (const row of history) {
     if (!matchesFixture(row, fixture, quick, snapshot, layout)) continue;
     const layer = key.startsWith("server.") ? "server" : "browser";
