@@ -36,7 +36,7 @@ pub struct RecoveryReport {
 pub fn recover(store: &mut Store, target: u64, input: Input) -> Result<RecoveryReport> {
     let (mut overlay, policy, report) = prepare(store, target, input)?;
     overlay.commit_decision = EventOutcome::Accepted(encode(&report)?);
-    commit(store, input, b"history/recover", target, overlay, policy)?;
+    commit(store, input, super::RECOVER_TARGET, target, overlay, policy)?;
     Ok(report)
 }
 

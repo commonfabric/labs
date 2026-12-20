@@ -43,6 +43,7 @@ pub(crate) fn check_replay_plans(db: &Database) -> Result<()> {
         // Source installs carry their executables in evidence. Space verbs
         // replay the recorded mutations without calling a handler.
         if record.is_source_install()
+            || crate::history::is_builtin_history(&record)
             || (matches!(record.events.as_slice(), [event] if event.plan_hash == [0; 32])
                 && record
                     .plane_records

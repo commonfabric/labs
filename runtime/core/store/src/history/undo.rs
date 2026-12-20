@@ -39,7 +39,7 @@ pub struct UndoReport {
 pub fn undo(store: &mut Store, target: u64, input: Input) -> Result<UndoReport> {
     let (mut overlay, policy, report) = prepare(store, target, input)?;
     overlay.commit_decision = EventOutcome::Accepted(encode(&report)?);
-    commit(store, input, b"history/undo", target, overlay, policy)?;
+    commit(store, input, super::UNDO_TARGET, target, overlay, policy)?;
     Ok(report)
 }
 

@@ -242,6 +242,40 @@ fn location(id: u8, field: Option<u32>) -> Location {
 }
 
 #[test]
+fn upgrade_preserves_builtin_history_without_a_handler_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = setup(&path);
+    let builtin = |ingress| Input {
+        plan_hash: [0; 32],
+        ..input(ingress)
+    };
+    submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+    undo(&mut store, 1, builtin(2)).unwrap();
+    recover(&mut store, 1, builtin(3)).unwrap();
+    let mut branch = Branch::fork(&mut store, OWNER, 42, 3).unwrap();
+    branch
+        .tighten(&mut store, OWNER, P, declaration(&["member"], None))
+        .unwrap();
+    let report = merge_branch(&mut store, &branch, builtin(4), |_, _| panic!()).unwrap();
+    assert_eq!(report.policy_batch, Some(4));
+    let history = |s: &Store| (2..=4).map(|i| batch(s, i).unwrap()).collect::<Vec<_>>();
+    let before = history(&store);
+    assert!(
+        before
+            .iter()
+            .all(|b| b.events[0].outcome.applied() && b.events[0].plan_hash == [0; 32])
+    );
+    store.park().unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE meta SET v=x'35' WHERE k='format'", [])
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(history(&store), before);
+}
+
+#[test]
 fn undo_columns_and_redo() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test");
