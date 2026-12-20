@@ -1488,6 +1488,40 @@ export default pattern((s: PatternState<Chat>) => {
     app.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_mounted_response_and_an_array_field_refresh_together() {
+    let source = r#"
+import {generateText,handler,pattern,UI,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type Chat = {question: Default<string, "">; history: PerUser<Default<string[], []>>};
+const ask = handler<{detail: {value: string}}, Chat>(({detail}, s) => {
+  s.question = detail.value;
+  s.history = s.history.concat([detail.value]);
+});
+export default pattern((s: PatternState<Chat>) => {
+  const reply = generateText({prompt: s.question});
+  return {[UI]: <div>
+    <cf-input oncf-submit={ask(s)} />
+    <p>{reply.error ?? reply.result ?? "idle"}</p>
+    {s.history.map(item => <span>{item}</span>)}
+  </div>};
+});
+"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    assert_eq!(app.view(0).one("p").text, "idle");
+    assert_eq!(app.view(0).all("span").count(), 0);
+    for question in ["Hello", "Again"] {
+        let delivery = app.fire(0, publish(question)).await;
+        assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(0).one("p").text, "MissingPayer");
+    }
+    assert_eq!(app.view(1).one("p").text, "MissingPayer");
+    assert_eq!(app.view(1).all("span").count(), 0);
+    let view = app.view(0);
+    let history: Vec<_> = view.all("span").map(|item| item.text.as_str()).collect();
+    assert_eq!(history, ["Hello", "Again"]);
+    app.shutdown().await;
+}
+
 struct DemandServer {
     ready: commonfabric_core_server::launch::Ready,
     task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
