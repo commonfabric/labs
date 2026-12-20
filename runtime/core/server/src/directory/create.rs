@@ -1866,6 +1866,21 @@ impl Shared {
             .is_some_and(|gate| gate.known_remote(&did(&id)))
     }
 
+    /// Whether this host currently holds `id` locally (mounted under
+    /// `space_roots`, marked `active` in the catalog for opening/recovery,
+    /// or resident/open/fenced in memory).
+    pub(super) fn is_locally_held(&self, id: SpaceId) -> bool {
+        self.space_roots.read().unwrap().contains_key(&id)
+            || self.catalog.active(id).ok().flatten().is_some()
+            || self
+                .registry
+                .lock()
+                .expect("directory registry")
+                .slots
+                .get(&id)
+                .is_some_and(|resident| resident.open || resident.fenced)
+    }
+
     pub(super) fn departed_token(&self, id: SpaceId) -> tokio_util::sync::CancellationToken {
         self.departed.lock().unwrap().entry(id).or_default().clone()
     }
@@ -2249,6 +2264,7 @@ impl Shared {
         self.space_roots.write().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);
         self.cancel_departed(id);
+        self.catalog.clear_departed_consumer(id)?;
         self.catalog.credit(id)?;
         Ok(())
     }
@@ -2307,6 +2323,14 @@ impl Shared {
         self.file_deadlines.lock().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);
         self.catalog.credit(id)?;
+        if matches!(
+            self.admit_local(id),
+            Err(GateRefusal::GateClosed { current: None })
+        ) && !self.space_roots.read().unwrap().contains_key(&id)
+        {
+            self.cancel_departed(id);
+            self.catalog.clear_departed_consumer(id)?;
+        }
         if let Some(active) = self.catalog.active(id)? {
             self.defer_recovery(active);
         }

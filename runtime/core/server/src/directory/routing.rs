@@ -37,7 +37,6 @@ use crate::{
 
 type Packet = (Vec<u8>, OwnedSemaphorePermit);
 type Scheduled = (Option<tokio::time::Instant>, Packet);
-type StagedFrame = (Vec<u8>, bool);
 
 /// The socket selects against other work. Retain a pending packet across
 /// canceled receives so a later reply cannot overtake a tick-shaped delta.
@@ -78,6 +77,10 @@ fn next_frame(now: tokio::time::Instant) -> tokio::time::Instant {
 enum Refreshed {
     Done,
     Failed,
+    /// The gate reports `GateClosed { current: None }` for a space that is
+    /// neither locally held nor opening/recovering on this host (already
+    /// departed); settle its queued cut instead of waiting forever.
+    Departed,
     /// The gate refused a space the refresh needs; carries the refused space,
     /// whether it was still locally known/moving when refused, and the
     /// notification for the gate's next change on that space.
@@ -126,7 +129,6 @@ pub(crate) struct Peer {
     token: [u8; 32],
     pub closed: CancellationToken,
     output: mpsc::Sender<Scheduled>,
-    staged: Mutex<Option<Vec<StagedFrame>>>,
     capacity: Arc<Semaphore>,
     pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
     pub(super) rooms:
@@ -206,7 +208,6 @@ impl Peer {
                 presence_reads: Default::default(),
                 token,
                 output,
-                staged: Mutex::default(),
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
@@ -314,26 +315,30 @@ impl Peer {
     }
 
     pub(super) fn enqueue(&self, bytes: Vec<u8>, delta: bool) {
-        if let Some(staged) = self.staged.lock().unwrap().as_mut() {
-            staged.push((bytes, delta));
-            return;
+        let mut payload = Some((bytes, delta));
+        STAGES.with(|stages| {
+            let mut stack = stages.borrow_mut();
+            if let Some(active) = stack.active.last_mut()
+                && let Some((bytes, delta)) = payload.take()
+            {
+                active.frames.push(StagedFrame {
+                    sink: PeerSink {
+                        output: self.output.clone(),
+                        capacity: self.capacity.clone(),
+                        closed: self.closed.clone(),
+                    },
+                    bytes,
+                    delta,
+                });
+            }
+        });
+        if let Some((bytes, delta)) = payload {
+            self.enqueue_now(bytes, delta);
         }
-        self.enqueue_now(bytes, delta);
     }
 
     fn enqueue_now(&self, bytes: Vec<u8>, delta: bool) {
-        let at = delta.then(|| next_frame(tokio::time::Instant::now()));
-        let Ok(permit) = self
-            .capacity
-            .clone()
-            .try_acquire_many_owned(bytes.len() as u32)
-        else {
-            self.closed.cancel();
-            return;
-        };
-        if self.output.try_send((at, (bytes, permit))).is_err() {
-            self.closed.cancel();
-        }
+        enqueue_to(&self.output, &self.capacity, &self.closed, bytes, delta);
     }
 
     pub(super) fn refuse(&self, request: &Request) {
@@ -1065,47 +1070,121 @@ fn finish_permit(permit: &mut Option<WritePermit>) -> Result<(), crate::intercon
     }
 }
 
-/// Buffers outbound frames across a multi-step commit until `WritePermit::finish`
-/// confirms the host still owns the space, then releases them in exact order.
+struct PeerSink {
+    output: mpsc::Sender<Scheduled>,
+    capacity: Arc<Semaphore>,
+    closed: CancellationToken,
+}
+
+fn enqueue_to(
+    output: &mpsc::Sender<Scheduled>,
+    capacity: &Arc<Semaphore>,
+    closed: &CancellationToken,
+    bytes: Vec<u8>,
+    delta: bool,
+) {
+    let at = delta.then(|| next_frame(tokio::time::Instant::now()));
+    let Ok(permit) = capacity.clone().try_acquire_many_owned(bytes.len() as u32) else {
+        closed.cancel();
+        return;
+    };
+    if output.try_send((at, (bytes, permit))).is_err() {
+        closed.cancel();
+    }
+}
+
+struct StagedFrame {
+    sink: PeerSink,
+    bytes: Vec<u8>,
+    delta: bool,
+}
+
+struct ActiveStage {
+    id: u64,
+    frames: Vec<StagedFrame>,
+}
+
+struct StageStack {
+    next_id: u64,
+    active: Vec<ActiveStage>,
+}
+
+thread_local! {
+    static STAGES: std::cell::RefCell<StageStack> = const {
+        std::cell::RefCell::new(StageStack {
+            next_id: 0,
+            active: Vec::new(),
+        })
+    };
+}
+
+/// Buffers outbound frames emitted on the current turn's thread across a
+/// multi-step commit until `WritePermit::finish` confirms the host still owns
+/// the space, then releases them in exact order. Scoped to the turn (not the
+/// peer) so concurrent or overlapping turns on different spaces that share a
+/// peer never overwrite or drop each other's frames.
 struct StageGuard {
-    peers: Vec<Arc<Peer>>,
+    id: u64,
+    active: bool,
+    // `!Send`: a stage guard is strictly synchronous and must never cross an
+    // `.await` boundary onto another thread.
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl StageGuard {
-    fn begin(peer: &Arc<Peer>, live: &Live) -> Self {
-        let mut seen = BTreeSet::new();
-        let mut peers = Vec::new();
-        if seen.insert(peer.id) {
-            *peer.staged.lock().unwrap() = Some(Vec::new());
-            peers.push(peer.clone());
+    fn begin() -> Self {
+        let id = STAGES.with(|stages| {
+            let mut stack = stages.borrow_mut();
+            stack.next_id += 1;
+            let id = stack.next_id;
+            stack.active.push(ActiveStage {
+                id,
+                frames: Vec::new(),
+            });
+            id
+        });
+        Self {
+            id,
+            active: true,
+            _not_send: std::marker::PhantomData,
         }
-        for subscriber in live.subscribers.values() {
-            if let Some(sub) = subscriber.peer.upgrade()
-                && seen.insert(sub.id)
-            {
-                *sub.staged.lock().unwrap() = Some(Vec::new());
-                peers.push(sub);
-            }
-        }
-        Self { peers }
     }
 
     fn flush(mut self) {
-        for peer in self.peers.drain(..) {
-            if let Some(frames) = peer.staged.lock().unwrap().take() {
-                for (bytes, delta) in frames {
-                    peer.enqueue_now(bytes, delta);
-                }
-            }
+        self.active = false;
+        let frames = STAGES.with(|stages| {
+            let mut stack = stages.borrow_mut();
+            stack
+                .active
+                .iter()
+                .rposition(|s| s.id == self.id)
+                .map(|idx| stack.active.remove(idx).frames)
+                .unwrap_or_default()
+        });
+        for frame in frames {
+            enqueue_to(
+                &frame.sink.output,
+                &frame.sink.capacity,
+                &frame.sink.closed,
+                frame.bytes,
+                frame.delta,
+            );
         }
     }
 }
 
 impl Drop for StageGuard {
     fn drop(&mut self) {
-        for peer in &self.peers {
-            peer.staged.lock().unwrap().take();
+        if !self.active {
+            return;
         }
+        self.active = false;
+        STAGES.with(|stages| {
+            let mut stack = stages.borrow_mut();
+            if let Some(idx) = stack.active.iter().rposition(|s| s.id == self.id) {
+                stack.active.remove(idx);
+            }
+        });
     }
 }
 
@@ -1847,6 +1926,20 @@ impl Shared {
                 .flatten()
             {
                 if source.0 != id {
+                    if let Err(error) = self.load_home(source.0) {
+                        if error
+                            .downcast_ref::<crate::interconnect::GateRefusal>()
+                            .is_some()
+                        {
+                            // `source.0` is the principal's Home space, not the
+                            // space this routed stream serves: answer this
+                            // request with a retryable Busy refusal without
+                            // tearing down the consumer's routed stream.
+                            peer.defer(&request);
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
                     if let Some(live) = slot.live.as_mut() {
                         live.application.watching.insert(source.0);
                     }
@@ -1856,14 +1949,6 @@ impl Shared {
                         .entry(source.0)
                         .or_default()
                         .insert((id, peer.id), Arc::downgrade(peer));
-                    if let Err(error) = self.load_home(source.0) {
-                        if let Some(&refusal) =
-                            error.downcast_ref::<crate::interconnect::GateRefusal>()
-                        {
-                            return peer.refuse_permit(&request, refusal);
-                        }
-                        return Err(error);
-                    }
                 }
             }
         }
@@ -2339,6 +2424,7 @@ impl Shared {
             // Ranks visit every input before its consumers. Keep the full path
             // for fence checks even after an upstream writer has finished.
             let mut ancestors = BTreeMap::<SpaceId, Arc<BTreeSet<SpaceId>>>::new();
+            let mut departed = BTreeSet::new();
             for group in ranks {
                 if failed || refused.is_some() {
                     break;
@@ -2402,6 +2488,9 @@ impl Shared {
                     } else {
                         match result {
                             Ok(Refreshed::Done) => (),
+                            Ok(Refreshed::Departed) => {
+                                departed.insert(id);
+                            }
                             Ok(Refreshed::Refused {
                                 space,
                                 was_known,
@@ -2494,6 +2583,9 @@ impl Shared {
                 return;
             }
             for id in participants.difference(&blocked).copied() {
+                if departed.contains(&id) {
+                    continue;
+                }
                 let Ok(turn) = directory.turn(id).await else {
                     directory.deliver_once_admitted(id);
                     continue;
@@ -2566,7 +2658,7 @@ impl Shared {
         wake: bool,
         cause: Option<RuleTurn>,
     ) -> tokio::task::JoinHandle<Refreshed> {
-        use Refreshed::{Done, Failed, Refused};
+        use Refreshed::{Departed, Done, Failed, Refused};
         let directory = self.clone();
         self.tasks.spawn(async move {
             let upstream = ancestors.as_deref().unwrap_or(&homes);
@@ -2582,10 +2674,17 @@ impl Shared {
                     match directory.admit_local(space) {
                         Ok(permit) => turn.permit = permit,
                         Err(refusal) => {
-                            let was_known = !matches!(
+                            let closed_unknown = matches!(
                                 refusal,
                                 crate::interconnect::GateRefusal::GateClosed { current: None }
                             );
+                            if closed_unknown
+                                && (directory.is_known_remote(space)
+                                    || !directory.is_locally_held(space))
+                            {
+                                return Err(Departed);
+                            }
+                            let was_known = !closed_unknown;
                             return Err(Refused {
                                 space,
                                 was_known,
@@ -3545,7 +3644,7 @@ impl Shared {
                         subscriber.refresh_presence(id, peer);
                     }
                     if let Some((instance, installed, view)) = issues {
-                        let stage = StageGuard::begin(peer, live);
+                        let stage = StageGuard::begin();
                         peer.send(bytes);
                         slot.update(|live| {
                             let (mut live, changed) = live.fire_issues(
@@ -3578,7 +3677,7 @@ impl Shared {
                         return Ok(());
                     }
                     if let Some(activation) = activation {
-                        let stage = StageGuard::begin(peer, live);
+                        let stage = StageGuard::begin();
                         peer.send(bytes);
                         slot.update(|live| {
                             live.activate(peer, m.sub_id, activation, &self.policy)
@@ -3904,7 +4003,7 @@ impl Shared {
                 let deleted = live.core.deleted();
                 let needs_followup = inserted_member.is_some() || deleted;
                 let stage = if committed && needs_followup {
-                    Some(StageGuard::begin(peer, live))
+                    Some(StageGuard::begin())
                 } else {
                     if committed && let Err(refusal) = finish_permit(permit) {
                         return peer.refuse_permit(&request, refusal);
@@ -5403,6 +5502,182 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// Regression test for 1.C7: a rule wave started after its consumer has
+    /// already left this host (sealed, forgotten, evicted) must settle
+    /// immediately instead of waiting until shutdown.
+    #[tokio::test]
+    async fn rule_wave_started_after_its_consumer_left_does_not_hang() -> HostResult<()> {
+        use crate::interconnect::GateTable;
+        use std::time::Duration;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(GateTable::default());
+        let directory = super::super::Directory::gated(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(4),
+                ..Default::default()
+            },
+            Some(gate.clone()),
+        )?;
+        let shared = &directory.shared;
+        let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+        gate.open(&name(3), 1);
+        gate.open(&name(5), 1);
+        let (source, _) = create_seeded(&directory, &peer, 3)?;
+        let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+        // Record a dependency edge, then have the consumer leave permanently.
+        shared.catalog.replace_follows(
+            consumer,
+            &[super::super::catalog::Follow {
+                source_space: source,
+                lineage: commonfabric_core_ir::plan::LineageId([7; 32]),
+                publisher: peer.session.principal.0,
+            }],
+        )?;
+        gate.seal(&name(5));
+        gate.forget(&name(5));
+        shared.evict(consumer).await?;
+        assert!(
+            shared.catalog.follows(consumer)?.is_empty(),
+            "evicting a forgotten consumer must clear its consumer dependency edges"
+        );
+        // Even if a rule row is queued for the departed consumer, the wave must
+        // settle its queue row and exit without waiting until shutdown.
+        shared.catalog.queue_rules(
+            source,
+            (0, 1),
+            &RuleWriter::new(peer.session.principal, None),
+            &[consumer].into(),
+        )?;
+        let cut = RuleCut {
+            source,
+            generation: 0,
+            position: 1,
+        };
+        shared.resume_cut(cut, None)?;
+        reservation_ends(shared, consumer).await;
+        shared.tasks.close();
+        let ended = tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait()).await;
+        assert!(
+            ended.is_ok(),
+            "the rule wave still waits for a consumer that left before it started"
+        );
+        assert!(
+            shared.catalog.pending_rules(None)?.is_empty(),
+            "settled departed-consumer rule row should be cleared from rule_queue"
+        );
+        Ok(())
+    }
+
+    /// Regression test for 1.C7: repeated rule waves targeting a departed
+    /// consumer must not accumulate parked tasks, while a wave for a still-
+    /// sealed consumer (present on this host) continues to park until reopened.
+    #[tokio::test]
+    async fn waves_for_a_departed_consumer_do_not_accumulate() -> HostResult<()> {
+        use crate::interconnect::GateTable;
+        use std::time::Duration;
+
+        // 1. Departed consumer (forgotten + evicted): 3 waves leave 0 parked tasks.
+        {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _out) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let gate = Arc::new(GateTable::default());
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(4),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+            let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+            gate.open(&name(3), 1);
+            gate.open(&name(5), 1);
+            let (source, _) = create_seeded(&directory, &peer, 3)?;
+            let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+            gate.seal(&name(5));
+            gate.forget(&name(5));
+            shared.evict(consumer).await?;
+            let writer = RuleWriter::new(peer.session.principal, None);
+            for position in 1..=3u64 {
+                shared
+                    .catalog
+                    .queue_rules(source, (0, position), &writer, &[consumer].into())?;
+                shared.resume_cut(
+                    RuleCut {
+                        source,
+                        generation: 0,
+                        position,
+                    },
+                    None,
+                )?;
+                reservation_ends(shared, consumer).await;
+            }
+            shared.tasks.close();
+            let ended = tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait()).await;
+            assert!(
+                ended.is_ok(),
+                "{} rule-wave tasks still wait for a consumer that left for good",
+                shared.tasks.len()
+            );
+            assert!(shared.catalog.pending_rules(None)?.is_empty());
+        }
+
+        // 2. Control: consumer is sealed (still known on this host, not forgotten)
+        // -> wave parks until gate reopens, then completes cleanly.
+        {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _out) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let gate = Arc::new(GateTable::default());
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(4),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+            let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+            gate.open(&name(3), 1);
+            gate.open(&name(5), 1);
+            let (source, _) = create_seeded(&directory, &peer, 3)?;
+            let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+            gate.seal(&name(5));
+            shared.evict(consumer).await?;
+            let writer = RuleWriter::new(peer.session.principal, None);
+            shared
+                .catalog
+                .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
+            shared.resume_cut(
+                RuleCut {
+                    source,
+                    generation: 0,
+                    position: 1,
+                },
+                None,
+            )?;
+            reservation_ends(shared, consumer).await;
+            assert_eq!(
+                shared.catalog.pending_rules(None)?.len(),
+                1,
+                "sealed consumer rule must remain queued until gate reopens"
+            );
+            gate.open(&name(5), 2);
+            shared.tasks.close();
+            tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait()).await?;
+            assert!(shared.catalog.pending_rules(None)?.is_empty());
+        }
+
+        Ok(())
+    }
+
     /// Regression test for P1-1: subscribing to a view that fires `PerUser`
     /// issues (`routing.rs` `if let Some((instance, installed, view)) = issues`)
     /// must call `WritePermit::finish()` BEFORE sending `First` or deltas, and
@@ -5622,6 +5897,127 @@ export const Work = pattern((s: PatternState<State>) => {
         );
 
         directory.shutdown().await;
+        Ok(())
+    }
+
+    /// Regression test for 1.A5: two overlapping stage guards on one peer
+    /// (whether interleaved on one thread or running concurrently on two
+    /// threads for different spaces) must never overwrite or lose staged frames.
+    #[tokio::test]
+    async fn overlapping_stage_guards_on_one_peer_do_not_lose_frames() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut out) = connect(&host);
+
+        // 1. Overlapping guards interleaved on one thread.
+        let stage_a = StageGuard::begin();
+        peer.send(vec![0xA1]);
+        let stage_b = StageGuard::begin();
+        peer.send(vec![0xB1]);
+        stage_b.flush();
+        stage_a.flush();
+        let mut got = vec![];
+        while let Ok((bytes, _)) = out.try_recv() {
+            got.push(bytes);
+        }
+        assert!(
+            got.contains(&vec![0xA1]) && got.contains(&vec![0xB1]),
+            "a staged frame was lost: received {got:?}"
+        );
+
+        // 2. Concurrent turns on two OS threads targeting the same peer.
+        let both_begun = Arc::new(std::sync::Barrier::new(2));
+        let both_sent = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let p1 = peer.clone();
+            let b1 = both_begun.clone();
+            let s1 = both_sent.clone();
+            let t1 = scope.spawn(move || {
+                let stage = StageGuard::begin();
+                b1.wait();
+                p1.send(vec![0xC1]);
+                s1.wait();
+                stage.flush();
+            });
+            let p2 = peer.clone();
+            let b2 = both_begun.clone();
+            let s2 = both_sent.clone();
+            let t2 = scope.spawn(move || {
+                let stage = StageGuard::begin();
+                b2.wait();
+                p2.send(vec![0xD1]);
+                s2.wait();
+                stage.flush();
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
+        let mut concurrent = vec![];
+        while let Ok((bytes, _)) = out.try_recv() {
+            concurrent.push(bytes);
+        }
+        assert!(
+            concurrent.contains(&vec![0xC1]) && concurrent.contains(&vec![0xD1]),
+            "a concurrently staged frame was lost: received {concurrent:?}"
+        );
+        Ok(())
+    }
+
+    /// Regression test for 1.A5: dropping a refused stage guard must never drop
+    /// frames emitted by another space's concurrent or overlapping turn (staged
+    /// or unstaged) on the same peer.
+    #[tokio::test]
+    async fn refused_stage_does_not_drop_another_spaces_frames() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut out) = connect(&host);
+
+        // 1. Overlapping staged guards: A is refused (dropped), B flushes.
+        let stage_a = StageGuard::begin();
+        peer.send(vec![0xA1]);
+        let stage_b = StageGuard::begin();
+        peer.send(vec![0xB1]);
+        drop(stage_a);
+        stage_b.flush();
+        let mut got = vec![];
+        while let Ok((bytes, _)) = out.try_recv() {
+            got.push(bytes);
+        }
+        assert_eq!(got, vec![vec![0xB1]], "B's committed frame was dropped");
+
+        // 2. Concurrent threads: Thread 1 holds an open stage (later refused)
+        // while Thread 2 publishes an unstaged frame to the same peer.
+        let stage_open = Arc::new(std::sync::Barrier::new(2));
+        let other_sent = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let p1 = peer.clone();
+            let o1 = stage_open.clone();
+            let s1 = other_sent.clone();
+            let t1 = scope.spawn(move || {
+                let stage_a = StageGuard::begin();
+                p1.send(vec![0xA2]);
+                o1.wait();
+                s1.wait();
+                drop(stage_a);
+            });
+            let p2 = peer.clone();
+            let o2 = stage_open.clone();
+            let s2 = other_sent.clone();
+            let t2 = scope.spawn(move || {
+                o2.wait();
+                p2.send(vec![0xB2]);
+                s2.wait();
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
+        let mut concurrent = vec![];
+        while let Ok((bytes, _)) = out.try_recv() {
+            concurrent.push(bytes);
+        }
+        assert_eq!(
+            concurrent,
+            vec![vec![0xB2]],
+            "another space's unstaged frame was captured or dropped by A's refused stage"
+        );
         Ok(())
     }
 

@@ -183,6 +183,8 @@ struct Gate {
     /// When set, every newly admitted permit's [`WriteGuard::finish`] returns
     /// this refusal.
     fail_finish: std::sync::Mutex<Option<GateRefusal>>,
+    /// Spaces reported as hosted on another node in the cluster.
+    remote: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl std::ops::Deref for Gate {
@@ -241,6 +243,10 @@ impl InterconnectGate for Gate {
     fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()> {
         self.table.drained(space)
     }
+
+    fn known_remote(&self, space: &str) -> bool {
+        self.remote.lock().unwrap().contains(space)
+    }
 }
 
 /// A signed directory serving the interconnect, whose gate the test sets.
@@ -275,6 +281,15 @@ impl Host {
         require_session_binding: bool,
         creator_limit: usize,
     ) -> Self {
+        Self::serve_with_authority(dir, require_session_binding, creator_limit, None).await
+    }
+
+    async fn serve_with_authority(
+        dir: tempfile::TempDir,
+        require_session_binding: bool,
+        creator_limit: usize,
+        authority: Option<String>,
+    ) -> Self {
         let public = dir.path().join("public");
         fs::create_dir_all(&public).unwrap();
         let (hosts, routers) = (Ca::new("hosts"), Ca::new("routers"));
@@ -297,9 +312,15 @@ impl Host {
         .require_session_binding(require_session_binding);
         let addr = endpoint.local_addr().unwrap();
         let spaces = endpoint.spaces();
-        let auth = Auth::new(key(99), SessionConfig::default())
-            .unwrap()
-            .with_interconnect(endpoint);
+        let auth = Auth::new(
+            key(99),
+            SessionConfig {
+                authority,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_interconnect(endpoint);
         let sessions = auth.sessions();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = listener.local_addr().unwrap();
@@ -3154,6 +3175,231 @@ async fn require_session_binding_accepts_opn1_open_proof_and_refuses_mismatches(
             panic!("Valid OPN1 bound Subscribe should succeed")
         };
         drop(route);
+    }
+
+    host.stop().await;
+}
+
+/// Regression test for 1.A6: when a Home-reading plan runs on a host whose gate
+/// reports `known_remote(home) == true`, the host must refuse THAT request with
+/// a retryable `Busy` refusal WITHOUT tearing down the consumer space's routed
+/// QUIC stream so subsequent subscriptions/requests on the same stream succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn known_remote_home_refusal_keeps_routed_stream_open() {
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        source::{LockMode, SaveResult, SourceBundle, SourceMessage},
+    };
+    use commonfabric_core_compiler::PlanLock;
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+
+    const HOME_WISH: &str = r#"
+import {pattern,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{name?:Wish<string,"home","title">}>)=>({
+    [UI]: <p>{s.name ?? "missing"}</p>
+}));
+"#;
+
+    let host = Host::start().await;
+    host.gate.open(space(10).as_str(), 1);
+    // Principal 1's Home space lives on another host in the cluster.
+    host.gate
+        .remote
+        .lock()
+        .unwrap()
+        .insert(space(1).as_str().to_owned());
+
+    let (_endpoint, connection) = host.router().await;
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut route, 10).await);
+
+    let save = SourceMessage::SavePattern {
+        request_id: 2,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Init,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), HOME_WISH.into())].into(),
+            lock: None,
+        },
+    }
+    .encode_with(&Options {
+        condition: Some(Condition::First),
+        ..Default::default()
+    })
+    .unwrap();
+    let reply = route.exchange(save).await;
+    let Some(SourceMessage::SavePatternResult {
+        result: SaveResult::Accepted { lock, .. },
+        ..
+    }) = SourceMessage::decode(&reply)
+    else {
+        panic!("SavePattern failed: {:?}", SourceMessage::decode(&reply));
+    };
+    let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let lineage = hex(&lock.lineage);
+    let view = lock.views.active["entry#Page.[UI]"];
+
+    let args = commonfabric_core_abi::space::arguments(
+        &[
+            (1, call::Value::Bytes(lineage)),
+            (2, call::Value::Record(Default::default())),
+            (3, call::Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let inst_event = EventMessage {
+        client_event_id: vec![79; 32],
+        space: target.0.to_vec(),
+        instance: target.1.to_vec(),
+        plan: None,
+        handler: SpaceVerbId::Instantiate as u32,
+        owning_row: None,
+        arguments: args,
+        session_values: vec![],
+        dependencies: vec![],
+        evidence: None,
+        created_at_ms: now() as f64,
+    };
+    let frame = invoke(&mut route, &inst_event).await;
+    let Outcome::Committed { allocations } = &frame.outcomes[0].kind else {
+        panic!("expected committed instance: {frame:?}");
+    };
+    let app = (target.0, allocations.as_slice().try_into().unwrap());
+    introduce(&mut route, app).await;
+
+    // 1. Subscribing to the Home-reading view must return a retryable Busy
+    // refusal (NOT First with missing-home fallback, and NOT HostMsg::Refused
+    // stream teardown).
+    let home_sub = route.exchange(subscription(app, view)).await;
+    assert!(
+        matches!(
+            ServerMessage::decode(&home_sub),
+            Ok(ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::Busy { .. },
+                ..
+            }))
+        ),
+        "known-remote Home subscribe must return retryable Busy without closing stream, got: {:?}",
+        ServerMessage::decode(&home_sub)
+    );
+
+    // 2. The routed stream MUST remain open and serve other requests on space 10.
+    let space_sub = route.exchange(subscription(target, 3)).await;
+    assert!(
+        matches!(
+            ServerMessage::decode(&space_sub),
+            Ok(ServerMessage::First(_))
+        ),
+        "routed stream must stay open after known-remote Home refusal, got: {:?}",
+        ServerMessage::decode(&space_sub)
+    );
+
+    drop(route);
+    host.stop().await;
+}
+
+/// Regression test for 1.C2: a host configured with explicit `:443` authority
+/// accepts an OPN1 proof signed for the matching portless authority (as used by
+/// browsers and memory-router at HTTPS default port 443), while still rejecting
+/// mismatched ports (`:8443`) and mismatched hostnames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn require_session_binding_accepts_portless_opn1_authority_against_443_host() {
+    let host = Host::serve_with_authority(
+        tempfile::tempdir().unwrap(),
+        true,
+        4,
+        Some("router.example.com:443".to_owned()),
+    )
+    .await;
+    host.serving().await;
+    let sp = space(10);
+    host.gate.open(sp.as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+
+    let router_did = key(98).did().to_string();
+    let challenge_nonce = [0x51u8; 16];
+    let client_nonce = [0x52u8; 16];
+    let client_key = key(1);
+    let anchor = commonfabric_core_identity::session_anchor(
+        &router_did,
+        &challenge_nonce,
+        &client_nonce,
+        client_key.public_key(),
+    );
+    let binding = SessionBinding {
+        slot: 1,
+        anchor,
+        render_validity_ms: 60_000,
+        public_key: Box::new(*client_key.public_key()),
+    };
+    let make_opn1 = |auth: &str| {
+        let statement = open_bytes(&challenge_nonce, &router_did, auth);
+        let full_sig = client_key.try_sign(&statement).unwrap();
+        let detached = &full_sig[commonfabric_core_identity::PUBLIC_KEY_LEN..];
+        SessionBinding::encode_open_proof(
+            &router_did,
+            auth,
+            &challenge_nonce,
+            &client_nonce,
+            detached,
+        )
+        .unwrap()
+    };
+
+    // 1. Portless authority matches `:443` host -> accepted!
+    {
+        let header = StreamOpenHeader {
+            session_id: [21; 16],
+            principal: PrincipalId(id(1)),
+            space: sp.clone(),
+            target_epoch: 1,
+            binding: Some(binding.clone()),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(make_opn1("router.example.com"));
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        let mut route = Route { send, recv };
+        let target = (id(10), created(&mut route, 10).await);
+        let ServerMessage::First(_) =
+            ServerMessage::decode(&route.exchange(subscription(target, 3)).await).unwrap()
+        else {
+            panic!("Portless OPN1 proof should match :443 host authority")
+        };
+        drop(route);
+    }
+
+    // 2. Non-default port (`:8443`) vs `:443` -> still rejected!
+    for (sid, bad_auth) in [
+        ([22; 16], "router.example.com:8443"),
+        ([23; 16], "other.example.com"),
+    ] {
+        let header = StreamOpenHeader {
+            session_id: sid,
+            principal: PrincipalId(id(1)),
+            space: sp.clone(),
+            target_epoch: 1,
+            binding: Some(binding.clone()),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(make_opn1(bad_auth));
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        let err = timeout(
+            socket::LIMIT,
+            interconnect::read_frame(&mut recv, MAX_HOST_FRAME),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "expected reset for mismatched authority {bad_auth}: {err}"
+        );
     }
 
     host.stop().await;

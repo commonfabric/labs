@@ -73,6 +73,8 @@ impl Catalog {
                 CREATE TABLE active(space_id BLOB PRIMARY KEY, owner BLOB NOT NULL,
                     creating INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
                 CREATE TABLE charged(space_id BLOB PRIMARY KEY, owner BLOB NOT NULL) WITHOUT ROWID;
+                CREATE TABLE legacy_charges(owner BLOB PRIMARY KEY, spaces INTEGER NOT NULL
+                    CHECK(spaces >= 0)) WITHOUT ROWID;
                 CREATE TABLE creators(owner BLOB PRIMARY KEY, spaces INTEGER NOT NULL
                     CHECK(spaces >= 0)) WITHOUT ROWID;
                 CREATE TABLE next_due(space_id BLOB PRIMARY KEY, deadline INTEGER NOT NULL)
@@ -101,6 +103,8 @@ impl Catalog {
         tx.execute_batch("
             CREATE TABLE IF NOT EXISTS charged (
                 space_id BLOB PRIMARY KEY, owner BLOB NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS legacy_charges (
+                owner BLOB PRIMARY KEY, spaces INTEGER NOT NULL CHECK(spaces >= 0)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS view_sources (
                 consumer BLOB, source_space BLOB, kind INTEGER,
                 PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
@@ -140,6 +144,30 @@ impl Catalog {
         }
         if migrate_charged {
             tx.execute_batch("INSERT OR IGNORE INTO charged SELECT space_id, owner FROM active;")?;
+            let records = root.join("records");
+            if records.is_dir() {
+                for id in entries(&records)? {
+                    if let Registration::Active { owner, .. } = read_registration(root, id)? {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO charged VALUES(?,?)",
+                            params![id, owner],
+                        )?;
+                    }
+                }
+            }
+            // Any remaining gap between `creators.spaces` and `charged` comes
+            // from pre-migration parked spaces whose records are not under
+            // `root/records` (e.g. mounted datasets or catalog-only tests).
+            // Track that deficit so waking them claims their existing charge
+            // rather than double-charging the creator.
+            tx.execute_batch(
+                "INSERT OR REPLACE INTO legacy_charges(owner, spaces)
+                SELECT c.owner, c.spaces - COALESCE(ch.cnt, 0)
+                FROM creators c
+                LEFT JOIN (SELECT owner, COUNT(*) AS cnt FROM charged GROUP BY owner) ch
+                    ON ch.owner = c.owner
+                WHERE c.spaces > COALESCE(ch.cnt, 0);",
+            )?;
         }
         tx.commit()?;
         Ok(Self(Mutex::new(db), Mutex::default()))
@@ -209,16 +237,29 @@ impl Catalog {
         )?;
         // Charge the creator when an existing space opens (e.g. moves onto or
         // returns to this host after eviction) so `charged` always tracks every
-        // space currently accounted against `creators.spaces`.
+        // space currently accounted against `creators.spaces`. If the creator
+        // has unattributed pre-migration parked charges, claim one instead of
+        // incrementing `creators.spaces` a second time.
         if tx.execute(
             "INSERT OR IGNORE INTO charged VALUES(?,?)",
             params![id, owner],
         )? == 1
         {
-            tx.execute(
-                "INSERT INTO creators VALUES(?,1) ON CONFLICT(owner) DO UPDATE SET spaces=spaces+1",
+            if tx.execute(
+                "UPDATE legacy_charges SET spaces=spaces-1 WHERE owner=? AND spaces>0",
                 [owner],
-            )?;
+            )? == 1
+            {
+                tx.execute(
+                    "DELETE FROM legacy_charges WHERE owner=? AND spaces<=0",
+                    [owner],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO creators VALUES(?,1) ON CONFLICT(owner) DO UPDATE SET spaces=spaces+1",
+                    [owner],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -238,6 +279,24 @@ impl Catalog {
         let mut db = self.db();
         let tx = db.transaction()?;
         credit_charged(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes consumer-side dependency edges and queued rule work for a space
+    /// that has departed this host so local sources stop queueing rule waves
+    /// for it.
+    pub fn clear_departed_consumer(&self, id: SpaceId) -> HostResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM rule_queue WHERE consumer=?", [id])?;
+        tx.execute("DELETE FROM rule_intents WHERE consumer=?", [id])?;
+        tx.execute("DELETE FROM follows WHERE space_id=?", [id])?;
+        tx.execute("DELETE FROM export_consumers WHERE consumer=?", [id])?;
+        tx.execute("DELETE FROM view_sources WHERE consumer=?", [id])?;
+        tx.execute("DELETE FROM mounted_sources WHERE consumer=?", [id])?;
+        tx.execute("DELETE FROM dep_edges WHERE consumer=?", [id])?;
+        mark_backed(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -1030,5 +1089,111 @@ impl Catalog {
                 Ok((peer, rmp_serde::from_slice(&bytes)?))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test for 1.A7: upgrading a pre-`charged` catalog that holds a
+    /// parked space must not charge that space a second time when it wakes,
+    /// both when `records/` is absent (catalog-only) and when `records/` holds
+    /// the parked space's registration on disk.
+    #[test]
+    fn upgraded_catalog_does_not_double_charge_parked_space() {
+        // Case 1: catalog-only upgrade (no `records/` directory on disk).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (a, x, y, z, w) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32], [5u8; 32]);
+            {
+                let catalog = Catalog::open(dir.path(), false).unwrap();
+                assert!(catalog.reserve(x, a, 2).unwrap());
+                catalog.mark_open(x, a).unwrap();
+                assert!(catalog.reserve(y, a, 2).unwrap());
+                catalog.mark_open(y, a).unwrap();
+                catalog.parked(x).unwrap();
+                // Emulate pre-upgrade schema without `charged` / `legacy_charges`.
+                catalog
+                    .db()
+                    .execute_batch("DROP TABLE charged; DROP TABLE legacy_charges;")
+                    .unwrap();
+            }
+            let catalog = Catalog::open(dir.path(), false).unwrap();
+            // Waking parked X and then deleting it must leave count == 1 (only Y).
+            catalog.mark_open(x, a).unwrap();
+            catalog.release(x).unwrap();
+            assert!(
+                catalog.reserve(z, a, 2).unwrap(),
+                "creator over-counted after upgrade: Y alone fills a limit of 2"
+            );
+            catalog.mark_open(z, a).unwrap();
+            assert!(
+                !catalog.reserve(w, a, 2).unwrap(),
+                "limit 2 must still be enforced after upgrade"
+            );
+        }
+
+        // Case 2: on-disk directory upgrade where `records/` holds parked X.
+        // Deleting or crediting X without waking it first must also credit once,
+        // and an arriving space W must still be charged normally.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (a, x, y, z, w) = ([11u8; 32], [12u8; 32], [13u8; 32], [14u8; 32], [15u8; 32]);
+            {
+                let catalog = Catalog::open(dir.path(), false).unwrap();
+                assert!(catalog.reserve(x, a, 2).unwrap());
+                catalog.mark_open(x, a).unwrap();
+                assert!(catalog.reserve(y, a, 2).unwrap());
+                catalog.mark_open(y, a).unwrap();
+                catalog.parked(x).unwrap();
+                // Write parked X's active registration under `records/`.
+                let rec_path = layout::sharded_path(&dir.path().join("records"), x);
+                fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
+                let record = Registration::Active {
+                    owner: a,
+                    genesis: [0; 32],
+                    instance: [0; 32],
+                    generation: 0,
+                };
+                fs::write(&rec_path, serde_json::to_vec(&record).unwrap()).unwrap();
+                catalog
+                    .db()
+                    .execute_batch("DROP TABLE charged; DROP TABLE legacy_charges;")
+                    .unwrap();
+            }
+            let catalog = Catalog::open(dir.path(), false).unwrap();
+            // Waking X is a no-op (already backfilled into `charged` from records).
+            catalog.mark_open(x, a).unwrap();
+            assert!(!catalog.reserve(z, a, 2).unwrap(), "limit 2 still full");
+            // Releasing X credits once, leaving room for Z.
+            catalog.release(x).unwrap();
+            assert!(catalog.reserve(z, a, 2).unwrap());
+            catalog.mark_open(z, a).unwrap();
+            assert!(!catalog.reserve(w, a, 2).unwrap());
+        }
+    }
+
+    /// Regression test for F5: evict -> return -> delete must not double-credit.
+    #[test]
+    fn evict_return_delete_does_not_double_credit() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let (a, x, y, z, w) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32], [5u8; 32]);
+        assert!(catalog.reserve(x, a, 2).unwrap());
+        catalog.mark_open(x, a).unwrap();
+        assert!(catalog.reserve(y, a, 2).unwrap());
+        catalog.mark_open(y, a).unwrap();
+        assert!(!catalog.reserve(z, a, 2).unwrap(), "limit 2 reached");
+        catalog.parked(x).unwrap();
+        catalog.credit(x).unwrap();
+        catalog.mark_open(x, a).unwrap();
+        catalog.release(x).unwrap();
+        assert!(catalog.reserve(z, a, 2).unwrap());
+        catalog.mark_open(z, a).unwrap();
+        assert!(
+            !catalog.reserve(w, a, 2).unwrap(),
+            "creator must not hold 3 live spaces against limit 2"
+        );
     }
 }

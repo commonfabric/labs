@@ -892,8 +892,14 @@ fn register(
     let (peer, output) = Peer::channel(
         (
             lease.public_id,
-            parse_strict(&format!("cf://{}", lease.authority))
-                .ok()?
+            commonfabric_core_address::parse_lenient(&format!("cf://{}", lease.authority), None)
+                .ok()
+                .filter(|address| {
+                    !lease.authority.contains('/')
+                        && address.space().is_none()
+                        && address.entity().is_none()
+                        && address.tokens().is_empty()
+                })?
                 .authority()
                 .clone(),
         ),
@@ -1858,13 +1864,24 @@ pub(super) async fn routed(
         .authority
         .clone()
         .unwrap_or_else(|| state.address.to_string());
-    let binding_proof_verified = header.verify_binding_proof_for_authority(&authority);
+    let proof_check = header.check_binding_proof_for_authority(&authority);
+    let binding_proof_verified = proof_check.is_ok();
     let has_proof = header
         .extensions
         .contains_key(&crate::interconnect::EXTENSION_BINDING_PROOF);
     if (require_session_binding && (header.binding.is_none() || !binding_proof_verified))
         || (has_proof && !binding_proof_verified)
     {
+        let router = router_identity.as_deref().unwrap_or("unknown");
+        let space = crate::auth::redacted_space(&header.space.digest());
+        let reason = match proof_check {
+            Err(reason) => reason.to_string(),
+            Ok(()) => "missing session binding".to_owned(),
+        };
+        crate::auth::log_error(
+            "Refused routed interconnect stream",
+            format!("router={router} space={space} reason={reason}"),
+        );
         let _ = send.reset(refused);
         let _ = recv.stop(refused);
         return;
@@ -1898,7 +1915,7 @@ pub(super) async fn routed(
             header.binding.as_ref(),
             binding_proof_verified,
             &authority,
-            router_identity,
+            router_identity.clone(),
             require_session_binding,
         )
         .ok()
@@ -1914,6 +1931,14 @@ pub(super) async fn routed(
             Some((lease, routing))
         });
     let Some((lease, routing)) = opened else {
+        let router = router_identity.as_deref().unwrap_or("unknown");
+        let space = crate::auth::redacted_space(&scope.space.digest());
+        crate::auth::log_error(
+            "Refused routed interconnect stream",
+            format!(
+                "router={router} space={space} reason=failed to open or register routed session (authority={authority:?})"
+            ),
+        );
         let _ = send.reset(refused);
         let _ = recv.stop(refused);
         return;

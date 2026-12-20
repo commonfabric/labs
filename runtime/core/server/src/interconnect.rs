@@ -338,6 +338,94 @@ pub struct StreamOpenHeader {
     pub extensions: BTreeMap<u8, Vec<u8>>,
 }
 
+/// Why a routed stream's session binding proof failed verification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum BindingProofFailure {
+    MissingBinding,
+    MissingProof,
+    InvalidProof,
+    AuthorityMismatch {
+        proof_authority: String,
+        expected_authority: String,
+    },
+}
+
+impl std::fmt::Display for BindingProofFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingBinding => f.write_str("missing session binding"),
+            Self::MissingProof => f.write_str("missing session binding proof"),
+            Self::InvalidProof => f.write_str("invalid session binding proof"),
+            Self::AuthorityMismatch {
+                proof_authority,
+                expected_authority,
+            } => write!(
+                f,
+                "OPN1 binding proof authority mismatch (proof={proof_authority:?}, expected={expected_authority:?})"
+            ),
+        }
+    }
+}
+
+/// Normalizes an `authority` string (`host` or `host:port`, including
+/// bracketed IPv6 literals) by lowercasing the host and eliding the default
+/// HTTPS/WSS port `:443`.
+fn normalize_authority(authority: &str) -> Option<(String, Option<u16>)> {
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let host = &authority[..=close];
+        if host.len() <= 2 {
+            return None;
+        }
+        let rest = &authority[close + 1..];
+        if rest.is_empty() {
+            (host, None)
+        } else if let Some(digits) = rest.strip_prefix(':') {
+            if digits.is_empty()
+                || digits.starts_with('0')
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let port = digits.parse::<u16>().ok()?;
+            (host, Some(port))
+        } else {
+            return None;
+        }
+    } else if let Some((host, digits)) = authority.rsplit_once(':') {
+        if host.is_empty()
+            || host.contains(':')
+            || digits.is_empty()
+            || digits.starts_with('0')
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let port = digits.parse::<u16>().ok()?;
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port.filter(|&p| p != 443)))
+}
+
+/// Compares two authorities after normalizing host case and default port `:443`.
+fn authorities_match(proof_authority: &str, expected_authority: &str) -> bool {
+    match (
+        normalize_authority(proof_authority),
+        normalize_authority(expected_authority),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => !proof_authority.is_empty() && proof_authority == expected_authority,
+    }
+}
+
 impl StreamOpenHeader {
     /// Attaches a client ML-DSA-65 proof-of-possession signature
     /// ([`SessionBinding::sign_proof`]) in [`EXTENSION_BINDING_PROOF`].
@@ -358,23 +446,39 @@ impl StreamOpenHeader {
         binding.verify_proof(self.principal, proof)
     }
 
-    /// Like [`Self::verify_binding_proof`], and when the proof uses the `OPN1`
-    /// `Control::Open` format, also requires its signed authority to match
-    /// `expected_authority`.
-    pub fn verify_binding_proof_for_authority(&self, expected_authority: &str) -> bool {
+    /// Verifies the header's binding proof and, when it uses the `OPN1`
+    /// `Control::Open` format, verifies its authority against
+    /// `expected_authority` (normalizing default port `:443` and host case).
+    pub(crate) fn check_binding_proof_for_authority(
+        &self,
+        expected_authority: &str,
+    ) -> Result<(), BindingProofFailure> {
         let Some(binding) = &self.binding else {
-            return false;
+            return Err(BindingProofFailure::MissingBinding);
         };
         let Some(proof) = self.extensions.get(&EXTENSION_BINDING_PROOF) else {
-            return false;
+            return Err(BindingProofFailure::MissingProof);
         };
         if !binding.verify_proof(self.principal, proof) {
-            return false;
+            return Err(BindingProofFailure::InvalidProof);
         }
-        if let Some(authority) = SessionBinding::proof_authority(proof) {
-            return authority == expected_authority;
+        if let Some(authority) = SessionBinding::proof_authority(proof)
+            && !authorities_match(authority, expected_authority)
+        {
+            return Err(BindingProofFailure::AuthorityMismatch {
+                proof_authority: authority.to_owned(),
+                expected_authority: expected_authority.to_owned(),
+            });
         }
-        true
+        Ok(())
+    }
+
+    /// Like [`Self::verify_binding_proof`], and when the proof uses the `OPN1`
+    /// `Control::Open` format, also requires its signed authority to match
+    /// `expected_authority` (normalizing host case and default port `:443`).
+    pub fn verify_binding_proof_for_authority(&self, expected_authority: &str) -> bool {
+        self.check_binding_proof_for_authority(expected_authority)
+            .is_ok()
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1260,4 +1364,90 @@ fn space_id(space: &str) -> crate::HostResult<crate::directory::SpaceId> {
         .filter(|did| did.as_str() == space)
         .ok_or("Not a canonical space DID")?
         .digest())
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+    use commonfabric_core_identity::SigningKey;
+
+    fn make_opn1_header(authority: &str) -> StreamOpenHeader {
+        let client_key = SigningKey::from_seed(&[1; 32]);
+        let router_did = SigningKey::from_seed(&[98; 32]).did().to_string();
+        let challenge_nonce = [0x41u8; OPEN_NONCE_LEN];
+        let client_nonce = [0x42u8; OPEN_NONCE_LEN];
+        let anchor = commonfabric_core_identity::session_anchor(
+            &router_did,
+            &challenge_nonce,
+            &client_nonce,
+            client_key.public_key(),
+        );
+        let binding = SessionBinding {
+            slot: 1,
+            anchor,
+            render_validity_ms: 60_000,
+            public_key: Box::new(*client_key.public_key()),
+        };
+        let statement = commonfabric_core_protocol::lifecycle::open_bytes(
+            &challenge_nonce,
+            &router_did,
+            authority,
+        );
+        let full_sig = client_key.try_sign(&statement).unwrap();
+        let detached = &full_sig[commonfabric_core_identity::PUBLIC_KEY_LEN..];
+        let proof = SessionBinding::encode_open_proof(
+            &router_did,
+            authority,
+            &challenge_nonce,
+            &client_nonce,
+            detached,
+        )
+        .unwrap();
+        StreamOpenHeader {
+            session_id: [1; 16],
+            principal: PrincipalId(client_key.did().digest()),
+            space: MlDsa65Did::from_digest(SigningKey::from_seed(&[10; 32]).did().digest()),
+            target_epoch: 1,
+            binding: Some(binding),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(proof)
+    }
+
+    #[test]
+    fn opn1_authority_normalizes_default_port_and_rejects_mismatches() {
+        // Portless proof matches host configured with `:443` and vice versa.
+        let portless = make_opn1_header("router.example.com");
+        assert!(portless.verify_binding_proof_for_authority("router.example.com"));
+        assert!(portless.verify_binding_proof_for_authority("router.example.com:443"));
+        assert!(portless.verify_binding_proof_for_authority("ROUTER.EXAMPLE.COM:443"));
+
+        let with_443 = make_opn1_header("router.example.com:443");
+        assert!(with_443.verify_binding_proof_for_authority("router.example.com"));
+        assert!(with_443.verify_binding_proof_for_authority("router.example.com:443"));
+
+        // Bracketed IPv6 default port normalization.
+        let ipv6 = make_opn1_header("[::1]");
+        assert!(ipv6.verify_binding_proof_for_authority("[::1]:443"));
+        assert!(!ipv6.verify_binding_proof_for_authority("[::1]:8443"));
+
+        // Non-default port mismatches are rejected.
+        assert!(!portless.verify_binding_proof_for_authority("router.example.com:8443"));
+        assert!(!with_443.verify_binding_proof_for_authority("router.example.com:8443"));
+        let with_8443 = make_opn1_header("router.example.com:8443");
+        assert!(with_8443.verify_binding_proof_for_authority("router.example.com:8443"));
+        assert!(!with_8443.verify_binding_proof_for_authority("router.example.com:443"));
+        assert!(!with_8443.verify_binding_proof_for_authority("router.example.com"));
+
+        // Different hostnames are rejected with explicit AuthorityMismatch reason.
+        assert_eq!(
+            portless.check_binding_proof_for_authority("other.example.com:443"),
+            Err(BindingProofFailure::AuthorityMismatch {
+                proof_authority: "router.example.com".to_owned(),
+                expected_authority: "other.example.com:443".to_owned(),
+            })
+        );
+        // Leading-zero port does not alias `:443`.
+        assert!(!portless.verify_binding_proof_for_authority("router.example.com:0443"));
+    }
 }
