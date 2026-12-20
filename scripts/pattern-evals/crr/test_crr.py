@@ -727,7 +727,7 @@ class RealToolTests(Temporary):
     def write_bad_append(self, root):
         source = st.read(COUNTER / "main.tsx").replace(
             "type Input = {", "type Input = { items: Default<{ n: number }[], []>,").replace(
-            "s.value = s.value + 1;", "const row = { n: 1 }; s.items.push(row);")
+            "s.value = s.value + 1;", "s.items.push({ n: 1 }, { n: 2 });")
         (root / "main.tsx").write_text(source)
         shutil.copyfile(COUNTER / "counter.test.tsx", root / "main.test.tsx")
 
