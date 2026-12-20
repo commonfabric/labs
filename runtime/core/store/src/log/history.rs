@@ -31,7 +31,10 @@ pub fn read_batch(
 
 /// Checks catalog references and embedded plans before upgrading a store (STORE-71).
 /// Only source installs need their external evidence to recover plan bytes.
-pub(crate) fn check_replay_plans(db: &Database) -> Result<()> {
+pub(crate) fn check_replay_plans(
+    db: &Database,
+    mut check: impl FnMut([u8; 32]) -> Result<()>,
+) -> Result<()> {
     let floor = meta(db, "history_floor")?;
     let head = head_batch(db)?;
     if floor > head {
@@ -41,7 +44,7 @@ pub(crate) fn check_replay_plans(db: &Database) -> Result<()> {
         let (record, _) = read_batch_from(db, batch, BatchRecord::is_source_install)?
             .ok_or(Error::Format("Batch log has a gap in retained history"))?;
         if record.is_source_install() {
-            record.decode_source_install()?;
+            record.decode_source_install()?.check_profiles()?;
             continue;
         }
         // Direct history operations and space verbs do not call a handler.
@@ -56,18 +59,8 @@ pub(crate) fn check_replay_plans(db: &Database) -> Result<()> {
         }
         let mut checked = BTreeSet::new();
         for event in record.events {
-            if !event.outcome.applied() || !checked.insert(event.plan_hash) {
-                continue;
-            }
-            let plan = db.query(
-                "SELECT 1 FROM plans WHERE hash = ?",
-                [event.plan_hash],
-                |_| Ok(()),
-            )?;
-            if plan.is_empty() {
-                return Err(Error::Format(
-                    "Logged plan is missing from the source store",
-                ));
+            if event.outcome.applied() && checked.insert(event.plan_hash) {
+                check(event.plan_hash)?;
             }
         }
     }

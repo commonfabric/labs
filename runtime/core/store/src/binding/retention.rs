@@ -1,5 +1,6 @@
 //! Configures space reclamation and runs maintenance under the writer lock.
 
+use commonfabric_core_ir::plan::ExecutablePlan;
 use rusqlite::{Transaction, TransactionBehavior};
 
 use super::{
@@ -132,6 +133,58 @@ pub(crate) fn retire_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
+const UNSUPPORTED_PROFILE: Error = Error::Format("Unsupported replay execution profile");
+
+pub(super) fn check_profile(plan: &ExecutablePlan) -> Result<()> {
+    if !plan.header.execution_profile.is_supported() {
+        return Err(UNSUPPORTED_PROFILE);
+    }
+    Ok(())
+}
+
+fn check_replay(db: &Database) -> Result<()> {
+    // Keep at most 8 KiB of hashes. Only a reference to an unavailable
+    // plan in the retained window can block the upgrade.
+    const LIMIT: usize = 256;
+    let mut unsupported = Vec::new();
+    let mut overflow = false;
+    super::visit_retained_plans(db, |hash, plan| {
+        if !plan.header.execution_profile.is_supported() {
+            if unsupported.len() < LIMIT {
+                unsupported.push(hash.0);
+            } else {
+                overflow = true;
+            }
+        }
+    })?;
+    // On overflow, check each referenced plan directly. Otherwise the
+    // primary key index alone answers the remaining existence checks.
+    let sql = if overflow {
+        "SELECT hash, executable FROM plans WHERE hash = ?"
+    } else {
+        unsupported.sort_unstable();
+        "SELECT 1 FROM plans WHERE hash = ?"
+    };
+    log::check_replay_plans(db, |hash| {
+        let mut found = false;
+        db.scan(sql, [hash], |row| {
+            if overflow {
+                check_profile(&super::retained_plan_row(row)?.1)?;
+            } else if unsupported.binary_search(&hash).is_ok() {
+                return Err(UNSUPPORTED_PROFILE);
+            }
+            found = true;
+            Ok(false)
+        })?;
+        if !found {
+            return Err(Error::Format(
+                "Logged plan is missing from the source store",
+            ));
+        }
+        Ok(())
+    })
+}
+
 /// Runs under the space lock, before opening any other connection. A rebuild
 /// can exceed the recovery WAL bound, so SQLite journals it in rollback mode.
 /// The format stamp advances only after the normal metadata checks succeed.
@@ -166,8 +219,7 @@ pub(super) fn prepare(db: &Database, generation: Option<u64>) -> Result<()> {
         // STORE-71 applies even to format 5, which skips the retention rebuild.
         // Refuse before switching journals, vacuuming or altering any table.
         if format.as_slice() != [FORMAT] {
-            super::visit_retained_plans(db, |_, _| {})?;
-            log::check_replay_plans(db)?;
+            check_replay(db)?;
         }
     }
     if incremental && !upgrade {
