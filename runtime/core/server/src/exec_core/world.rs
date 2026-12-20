@@ -64,7 +64,7 @@ pub(super) struct Projection {
     pub world: World,
     pub dictionary: LabelDictionary,
     pub classes: BTreeMap<u32, TimedLabel>,
-    loaded: BTreeSet<RelationId>,
+    pub(super) loaded: BTreeSet<RelationId>,
     references: BTreeMap<[u8; 32], RelationId>,
     // A session edit can retain its whole class set even when other
     // collections carry unrelated private labels.

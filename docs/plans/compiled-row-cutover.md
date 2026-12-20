@@ -212,6 +212,11 @@ fixtures and agreement across Rust, the browser and the authoring tools.
 
 ### Security, parity and performance
 
+- [x] Use existing SQLite indexes for eligible filters that compare a
+      referenced numeric field with a parameter. Verify instance ownership,
+      visibility on nonmatches, duplicate keys, ordering and the remaining
+      predicate before applying the window. Check the result against full
+      evaluation with an independent inventory pattern.
 - [x] Verify the [benchmark entry point](../development/BENCHMARKS.md)
       against the deployed Topics board. Exercise two populated discussions
       in the Activity window and verify the visible replies on return.
@@ -224,8 +229,10 @@ fixtures and agreement across Rust, the browser and the authoring tools.
   - [x] Check installed window reads with interleaved rows.
   - [x] Keep large, active projections within a shared memory budget and
         check authorization on every lookup across clock changes.
-  - [ ] Measure the first index build and repeated work on unchanged lists.
-        Compare the full board with a disposable copy of matching size.
+  - [x] Measure first selection and repeated work on unchanged lists
+        against a disposable instance with matching discussion sizes.
+  - [ ] Recheck the full board after rollout. Track the 50 ms goal and
+        repeat the loopback measurement under load.
 
 - [ ] Replace the [temporary self-declaration policy](../development/EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
       when the server can enforce the agreed trust policy for installed

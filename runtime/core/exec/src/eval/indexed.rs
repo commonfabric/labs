@@ -315,7 +315,7 @@ use std::collections::BTreeMap;
 /// check. It must account for observations and skip audits outside the range.
 pub struct EqualitySeek {
     relation: RelationKey,
-    index: Index,
+    pub(super) index: Index,
 }
 
 impl EqualitySeek {
@@ -468,7 +468,7 @@ impl Evaluator<'_> {
     ) -> Result<Option<QueryOutput>, Refusal> {
         let query = self.plan.queries.get(&id).ok_or(Refusal::Missing)?;
         #[cfg(not(target_arch = "wasm32"))]
-        if self.mounted.is_some_and(|mount| mount.owner.is_some()) {
+        if self.instance_scoped {
             return Ok(None);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -988,10 +988,24 @@ pub(crate) struct Mount<'a> {
     pub(super) query: QueryId,
     pub(super) access: Access<'a>,
     owner: Option<[u8; 32]>,
+    pub(super) target: Option<(commonfabric_core_verify::ReferenceLookup, [u8; 32])>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Mount<'_> {
+    pub(super) fn target(self) -> Option<(commonfabric_core_verify::ReferenceLookup, Self)> {
+        let (lookup, owner) = self.target?;
+        let Source::Sqlite(snapshot, mut key) = self.access.source else {
+            return None;
+        };
+        key.relation = lookup.target;
+        let mut target = self;
+        target.access.source = Source::Sqlite(snapshot, key);
+        target.owner = Some(owner);
+        target.target = None;
+        Some((lookup, target))
+    }
+
     pub(super) fn classes(&self, index: Index, now: i64) -> Option<Vec<u32>> {
         match (self.access.source, self.owner) {
             (Source::Sqlite(snapshot, relation), Some(owner)) => snapshot
@@ -1016,6 +1030,7 @@ impl Evaluator<'_> {
         owner: [u8; 32],
     ) -> Evaluator<'a> {
         Evaluator {
+            instance_scoped: true,
             mounted: Some(Mount {
                 query,
                 access: Access {
@@ -1023,7 +1038,46 @@ impl Evaluator<'_> {
                     classes,
                 },
                 owner: Some(owner),
+                target: None,
             }),
+            ..*self
+        }
+    }
+
+    /// The evaluator's world must already be scoped to one instance.
+    /// Mounts both sides of a reference filter from the same snapshot when
+    /// possible. Otherwise the query reads that same scoped world.
+    /// The class table must cover every label on the hydrated rows.
+    /// Supply an owner only for complete per-space collections whose decoded
+    /// references all resolve to live rows. Borrowed collections may have
+    /// different owners.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_instance_lookup<'a>(
+        &'a self,
+        query: QueryId,
+        snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
+        classes: &'a BTreeMap<u32, TimedLabel>,
+        owner: impl Fn(RelationId) -> Option<[u8; 32]>,
+    ) -> Evaluator<'a> {
+        let plan = self.plan();
+        let mounted = commonfabric_core_verify::reference_lookup(plan, query).and_then(|lookup| {
+            let key = RelationKey {
+                lineage: plan.header.lineage,
+                relation: lookup.relation,
+            };
+            Some(Mount {
+                query,
+                access: Access {
+                    source: Source::Sqlite(snapshot, key),
+                    classes,
+                },
+                owner: Some(owner(lookup.relation)?),
+                target: Some((lookup, owner(lookup.target)?)),
+            })
+        });
+        Evaluator {
+            mounted,
+            instance_scoped: true,
             ..*self
         }
     }
@@ -1040,10 +1094,10 @@ impl Evaluator<'_> {
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
         let id = self.plan.views.get(&view).ok_or(Refusal::Missing)?.query;
-        // An instance mount already carries the only eligible source. Passing a
-        // global access must neither run a whole-relation query nor replace it.
+        // A directory world contains just the instance's rows. Even when no
+        // index qualified, global access would broaden that selection.
         #[cfg(not(target_arch = "wasm32"))]
-        if self.mounted.is_some_and(|mount| mount.owner.is_some()) {
+        if self.instance_scoped {
             return self.query(id, args, labels, budget, counters);
         }
         if args.is_empty()
@@ -1059,6 +1113,7 @@ impl Evaluator<'_> {
                     query: id,
                     access,
                     owner: None,
+                    target: None,
                 }),
                 ..*self
             }

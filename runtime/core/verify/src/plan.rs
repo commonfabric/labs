@@ -43,7 +43,7 @@ mod imports;
 mod lookup;
 mod profile;
 mod query;
-pub use lookup::{Equality, Lookup, row_lookup};
+pub use lookup::{Equality, Lookup, ReferenceLookup, reference_lookup, row_lookup};
 pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
