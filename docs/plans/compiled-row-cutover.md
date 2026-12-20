@@ -172,7 +172,7 @@ fixtures and agreement across Rust, the browser and the authoring tools.
        operation library's scalar input restriction. Replay the Map and
        Set vectors in native and WebAssembly builds.
 5. [ ] Match engine immutability in the JavaScript reference evaluator (LANG-5).
-6. [ ] Round-trip values through the native client (CONN-2).
+6. [x] Round-trip the following values through the native client (CONN-2).
    - [x] Preserve nonfinite numbers and signed zero in [client JSON](../development/cf.md#read-and-call).
          At [`cc296e1155`](https://github.com/commonfabric/labs/commit/cc296e115557fe06a39cac89a4a53f62521bc0cf),
          the client tests compare event and query bytes with typed
@@ -183,7 +183,12 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          the CLI distinguishes unpaired surrogates from replacement
          characters after a server restart. Rust callers matching
          `TypedValue` exhaustively need to handle `Utf16`.
-   - [ ] Check large integers, bytes and references.
+   - [x] Check large integers, bytes and row references. At [`9bdd8a6ee3`](https://github.com/commonfabric/labs/commit/9bdd8a6ee34d7d3373ac277886654150469a70e8),
+         the client decodes binary receipts, checks typed conversion
+         and passes serialized JSON results back as verb arguments.
+         The event bytes match for signed 64-bit limits, integers just
+         outside the JavaScript safe range, empty and nonempty bytes
+         and both forms of same-space row reference.
 7. [ ] Complete the value inventory in module 05 with per-type encodings,
        limits and handling of unknown types.
 8. [ ] Cover every admitted order key with comparisons across scans,
