@@ -745,6 +745,11 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
         let server = Server::run(tempfile::tempdir().unwrap(), id, LIMIT, 60000).await;
         let (status, body) = get(server.addr, "/.well-known/cf-server").await;
         assert_eq!(status, 200);
+        // The members of every object are in the order of their names.
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.starts_with(r#"{"builds":["#));
+        assert!(text.contains(r#","header":{"jwk":{"alg":"ML-DSA-65","kty":"AKP","pub":""#));
+        assert!(text.contains(r#""}},"identity":"did:peer:3"#));
         let mut description: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(description.as_object().unwrap().len(), 12);
         // A JSON Web Signature whose protected header is

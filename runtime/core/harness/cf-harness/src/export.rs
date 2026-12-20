@@ -282,8 +282,8 @@ pub(crate) fn write_below(
         protected: jose::PROTECTED.into(),
         header: SealHeader {
             jwk: Jwk {
-                kty: jose::KEY_TYPE.into(),
                 alg: jose::ALGORITHM.into(),
+                kty: jose::KEY_TYPE.into(),
                 public: jose::base64url(key.public_key()),
             },
         },

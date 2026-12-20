@@ -58,6 +58,12 @@ describe("jose", () => {
       });
     });
 
+    it("returns the key's members in the order of their names", () => {
+      expect(JSON.stringify(members.header)).toMatch(
+        /^\{"jwk":\{"alg":"ML-DSA-65","kty":"AKP","pub":"/,
+      );
+    });
+
     it("returns a key of 2,603 characters and a signature of 4,412", () => {
       expect(members.header.jwk.pub.length).toBe(2603);
       expect(members.signature.length).toBe(4412);

@@ -70,7 +70,8 @@ pub fn open_bytes(nonce: &Nonce, identity: &str, authority: &str) -> Vec<u8> {
 /// Signs a description for `authority`, and adds the signature to it as the
 /// members of a JSON Web Signature
 /// ([`jose`](commonfabric_core_identity::jose)): `protected`, the
-/// deployment's key as the `jwk` of `header`, and `signature`.
+/// deployment's key as the `jwk` of `header`, and `signature`. A description
+/// is written with the members of every object in the order of their names.
 pub fn sign_description(
     key: &commonfabric_core_identity::SigningKey,
     authority: &str,
@@ -80,8 +81,8 @@ pub fn sign_description(
     let signature = jose::sign(key, &description_bytes(authority, body))?;
     body["protected"] = jose::PROTECTED.into();
     body["header"] = serde_json::json!({ "jwk": {
-        "kty": jose::KEY_TYPE,
         "alg": jose::ALGORITHM,
+        "kty": jose::KEY_TYPE,
         "pub": jose::base64url(key.public_key()),
     } });
     body["signature"] = signature.into();
@@ -99,8 +100,8 @@ struct DescriptionHeader {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DescriptionKey {
-    kty: String,
     alg: String,
+    kty: String,
     r#pub: String,
 }
 

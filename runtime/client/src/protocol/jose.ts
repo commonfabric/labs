@@ -38,8 +38,8 @@ export type Jws = {
   /** The header the signature does not cover, which holds the signer's key. */
   readonly header: {
     readonly jwk: {
-      readonly kty: string;
       readonly alg: string;
+      readonly kty: string;
       readonly pub: string;
     };
   };
@@ -91,7 +91,8 @@ export function joseToBeSigned(payload: Uint8Array): Bytes {
 }
 
 /**
- * Writes the members a document carries for `signature`, which `key` made.
+ * Writes the members a document carries for `signature`, which `key` made,
+ * with the key's members in the order of their names.
  *
  * @throws {RangeError} If `signature` is not as long as an ML-DSA-65
  *   signature, or `key` as an ML-DSA-65 public key.
@@ -101,8 +102,8 @@ export function jws(signature: Uint8Array, key: Uint8Array): Jws {
     protected: protectedHeader,
     header: {
       jwk: {
-        kty: keyType,
         alg: algorithm,
+        kty: keyType,
         pub: base64url(fixed(key, keyBytes, "key")),
       },
     },

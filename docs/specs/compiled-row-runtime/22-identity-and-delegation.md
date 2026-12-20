@@ -51,8 +51,8 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   export, [RUN-18](28-harness-runs-and-records.md)) holds it as a JSON Web
   Signature of RFC 7515, in the flattened serialization with the payload
   left out: `protected` is `{"alg":"ML-DSA-65"}` in base64url, the `jwk` of
-  `header` is the signer's key as a JSON Web Key with the `kty`, `alg` and
-  `pub` of RFC 9964 alone, and `signature` is the raw signature in
+  `header` is the signer's key as a JSON Web Key with the `alg`, `kty` and
+  `pub` of RFC 9964 alone, written in that order, and `signature` is the raw signature in
   base64url. The signature covers the JWS Signing Input of that protected
   header and the statement the document gives it, so what is signed names
   the algorithm, and the key stays outside the signed bytes. A reader

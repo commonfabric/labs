@@ -200,13 +200,13 @@ pub struct SessionRemoval {
 }
 
 /// A public key as a JSON Web Key (RFC 7517), with its required members
-/// alone.
+/// alone, in the order of their names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Jwk {
-    /// The key type.
-    pub kty: String,
     /// The algorithm the key signs with.
     pub alg: String,
+    /// The key type.
+    pub kty: String,
     /// The public key, in base64url.
     #[serde(rename = "pub")]
     pub public: String,

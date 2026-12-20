@@ -3391,7 +3391,7 @@
       ]
     },
     "Jwk": {
-      "description": "A public key as a JSON Web Key (RFC 7517), with its required members alone.",
+      "description": "A public key as a JSON Web Key (RFC 7517), with its required members alone, in the order of their names.",
       "properties": {
         "alg": {
           "description": "The algorithm the key signs with.",
@@ -3407,8 +3407,8 @@
         }
       },
       "required": [
-        "kty",
         "alg",
+        "kty",
         "pub"
       ],
       "type": "object"

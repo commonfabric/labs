@@ -4,6 +4,6 @@
   "digest": "0000000000000000000000000000000000000000000000000000000000000000",
   "signer": "example-signer",
   "protected": "eyJhbGciOiJNTC1EU0EtNjUifQ",
-  "header": { "jwk": { "kty": "AKP", "alg": "ML-DSA-65", "pub": "AA" } },
+  "header": { "jwk": { "alg": "ML-DSA-65", "kty": "AKP", "pub": "AA" } },
   "signature": "AA"
 }
