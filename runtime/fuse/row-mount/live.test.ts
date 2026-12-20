@@ -5,12 +5,15 @@ import {
   decodeControl,
   decodeServerMessage,
   encodeControl,
+  joseToBeSigned,
+  jws,
   type Open,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { withDeployment } from "../../client/conformance/mod.ts";
 import {
+  descriptionStatement,
   didFromDigest,
   PUBLIC_KEY_LENGTH,
   SIGNATURE_LENGTH,
@@ -21,7 +24,6 @@ import { openRowPeer, RowMountVfs, rowServer, selectRowMount } from "./mod.ts";
 describe("row mount connections", () => {
   it("presents the supplied links and read scope without retrying a refused open", async () => {
     const key = new SigningKey(), deployment = new SigningKey();
-    const encoder = new TextEncoder();
     const opens: Open[] = [];
     const peer = Deno.serve({
       hostname: "127.0.0.1",
@@ -32,14 +34,11 @@ describe("row mount connections", () => {
       if (pathname === "/.well-known/cf-server") {
         const body = { identity: deployment.did, socket: "/socket" };
         const signature = deployment.sign(
-          encoder.encode(
-            "cf-row/description-v2\0" + host + "\0" + JSON.stringify(body),
-          ),
+          joseToBeSigned(descriptionStatement(host, body)),
         );
         return Response.json({
           ...body,
-          key: deployment.publicKey.toHex(),
-          signature: signature.toHex(),
+          ...jws(signature, deployment.publicKey),
         });
       }
       const { socket, response } = Deno.upgradeWebSocket(request, {

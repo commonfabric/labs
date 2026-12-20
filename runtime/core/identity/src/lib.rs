@@ -11,6 +11,7 @@
 
 mod delegation;
 mod did;
+pub mod jose;
 mod recovery_phrase;
 pub mod releases;
 pub use delegation::*;
@@ -104,6 +105,11 @@ pub enum IdentityError {
     /// Signing exhausted the FIPS 204 implementation's attempt limit.
     #[error("ML-DSA-65 signing failed")]
     SigningFailed,
+
+    /// The protected header of a signature, or its key, does not name
+    /// ML-DSA-65 and nothing else.
+    #[error("unsupported signature algorithm")]
+    UnsupportedAlgorithm,
 }
 
 /// Derives the FIPS 204 key generation seed ξ from an identity seed.

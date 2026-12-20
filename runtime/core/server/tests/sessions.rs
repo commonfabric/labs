@@ -14,6 +14,7 @@ mod socket;
 
 use commonfabric_core_abi::{Core, session::*};
 use commonfabric_core_exec::{Datum, Value};
+use commonfabric_core_identity::{IdentityError, jose};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
@@ -745,12 +746,67 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
         let (status, body) = get(server.addr, "/.well-known/cf-server").await;
         assert_eq!(status, 200);
         let mut description: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(description.as_object().unwrap().len(), 11);
-        assert_eq!(description["key"], hex(key(99).public_key()));
+        assert_eq!(description.as_object().unwrap().len(), 12);
+        // A JSON Web Signature whose protected header is
+        // `{"alg":"ML-DSA-65"}`, with the deployment's key beside it.
+        assert_eq!(description["protected"], "eyJhbGciOiJNTC1EU0EtNjUifQ");
+        assert_eq!(
+            description["header"],
+            json!({ "jwk": {
+                "kty": "AKP",
+                "alg": "ML-DSA-65",
+                "pub": jose::base64url(key(99).public_key()),
+            } })
+        );
+        assert_eq!(description["signature"].as_str().unwrap().len(), 4412);
         assert!(verify_description("wrong", &mut description.clone()).is_err());
-        let mut other = description.clone();
-        other["key"] = json!(hex(key(1).public_key()));
-        assert!(verify_description(&server.addr.to_string(), &mut other).is_err());
+        // Another key, a header or a key that names another algorithm, a
+        // header or a key with a member of its own, and a description signed
+        // the earlier way.
+        type Change = fn(&mut serde_json::Value);
+        let cases: [(Change, IdentityError); 7] = [
+            (
+                |other| other["header"]["jwk"]["pub"] = json!(jose::base64url(key(1).public_key())),
+                IdentityError::InvalidSignature,
+            ),
+            (
+                |other| other["protected"] = json!("eyJhbGciOiJNTC1EU0EtODcifQ"),
+                IdentityError::UnsupportedAlgorithm,
+            ),
+            (
+                |other| other["header"]["jwk"]["alg"] = json!("ML-DSA-87"),
+                IdentityError::UnsupportedAlgorithm,
+            ),
+            (
+                |other| other["header"]["jwk"]["kty"] = json!("OKP"),
+                IdentityError::UnsupportedAlgorithm,
+            ),
+            (
+                |other| other["header"]["jwk"]["kid"] = json!("deployment"),
+                IdentityError::InvalidLength,
+            ),
+            (
+                |other| other["header"]["alg"] = json!("ML-DSA-65"),
+                IdentityError::InvalidLength,
+            ),
+            (
+                |other| {
+                    let members = other.as_object_mut().unwrap();
+                    members.remove("protected");
+                    members.remove("header");
+                    members.insert("key".into(), json!(hex(key(99).public_key())));
+                },
+                IdentityError::InvalidLength,
+            ),
+        ];
+        for (change, error) in cases {
+            let mut other = description.clone();
+            change(&mut other);
+            assert_eq!(
+                verify_description(&server.addr.to_string(), &mut other),
+                Err(error)
+            );
+        }
         verify_description(&server.addr.to_string(), &mut description).unwrap();
         assert_eq!(description["identity"], key(99).did().as_str());
         assert_eq!(

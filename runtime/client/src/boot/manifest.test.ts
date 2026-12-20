@@ -4,8 +4,8 @@ import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { directoryEndpoint } from "../host/transport.ts";
-import { SigningKey } from "../identity/mod.ts";
-import type { Bytes } from "../protocol/mod.ts";
+import { descriptionStatement, SigningKey } from "../identity/mod.ts";
+import { type Bytes, joseToBeSigned, jws } from "../protocol/mod.ts";
 import { assetPath, buildManifest, loadBuild } from "./manifest.ts";
 import { DeploymentUnavailable, newestBuild } from "./reload.ts";
 
@@ -140,17 +140,15 @@ describe("manifest", () => {
       identity: key.did,
       socket: "/socket",
     };
-    const signature = key.sign(encoder.encode(
-      "cf-row/description-v2\0" + origin.host + "\0" +
-        JSON.stringify(description),
-    )).toHex();
+    const signature = key.sign(
+      joseToBeSigned(descriptionStatement(origin.host, description)),
+    );
     const publish = () =>
       data.set(
         "/.well-known/cf-server",
         encoder.encode(JSON.stringify({
           ...description,
-          key: key.publicKey.toHex(),
-          signature,
+          ...jws(signature, key.publicKey),
         })),
       );
     publish();

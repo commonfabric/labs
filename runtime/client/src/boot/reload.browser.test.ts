@@ -6,11 +6,13 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { chrome, unitOnly, withShell } from "../../integration/browser.ts";
 import { build } from "../../scripts/build-browser.ts";
-import { SigningKey } from "../identity/mod.ts";
+import { descriptionStatement, SigningKey } from "../identity/mod.ts";
 import {
   decodeClientMessage,
   decodeOutcomeQuery,
   encodeControl,
+  joseToBeSigned,
+  jws,
   outcomeQuery,
 } from "../protocol/mod.ts";
 import { assetPath, type BuildManifest } from "./manifest.ts";
@@ -40,13 +42,12 @@ describe("reload", { ignore: unitOnly }, () => {
             builds: [{ ...info, manifest: path }],
             identity: key.did,
           };
-          const signature = key.sign(new TextEncoder().encode(
-            "cf-row/description-v2\0" + authority + "\0" +
-              JSON.stringify(description),
-          )).toHex();
+          const signature = key.sign(
+            joseToBeSigned(descriptionStatement(authority, description)),
+          );
           await page.route("**/.well-known/cf-server", (route) =>
             route.fulfill({
-              json: { ...description, key: key.publicKey.toHex(), signature },
+              json: { ...description, ...jws(signature, key.publicKey) },
             }));
           const reads: string[] = [];
           await page.route("**/assets/*/*", (route) => {

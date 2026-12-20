@@ -46,6 +46,19 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   string of its own, and no byte string holds a key followed by its
   signature. A reader accepts each length in its shortest form and in no
   other, so a signed statement has one sequence of bytes and one digest.
+  A JSON document that carries a signature (a server's description,
+  [CONN-3](17-connection-and-compatibility.md#the-server-description), and the seal of a harness
+  export, [RUN-18](28-harness-runs-and-records.md)) holds it as a JSON Web
+  Signature of RFC 7515, in the flattened serialization with the payload
+  left out: `protected` is `{"alg":"ML-DSA-65"}` in base64url, the `jwk` of
+  `header` is the signer's key as a JSON Web Key with the `kty`, `alg` and
+  `pub` of RFC 9964 alone, and `signature` is the raw signature in
+  base64url. The signature covers the JWS Signing Input of that protected
+  header and the statement the document gives it, so what is signed names
+  the algorithm, and the key stays outside the signed bytes. A reader
+  accepts `protected` in that one spelling and base64url without padding,
+  and refuses a header or a key that has another member or names another
+  algorithm.
   Where a message refers to a key that it does not carry, it names the key
   by its _thumbprint_ (RFC 9679): the SHA-256 digest of the key's
   `COSE_Key` with the key type, the algorithm and the public key alone, as

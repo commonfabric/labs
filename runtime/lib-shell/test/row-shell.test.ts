@@ -15,6 +15,8 @@ import {
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
+  joseToBeSigned,
+  jws,
   readCoseSign1,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -28,6 +30,7 @@ import { RowDisconnected } from "../../client/src/driver/connection.ts";
 import {
   decodeDelegation,
   decodeRevocation,
+  descriptionStatement,
   detachDelegation,
   encodeDelegation,
   fullScope,
@@ -98,14 +101,12 @@ function deployment(tamper = false) {
     identity: key.did,
   };
   const signature = key.sign(
-    encoder.encode(
-      "cf-row/description-v2\0" + origin.host + "\0" + JSON.stringify(body),
-    ),
-  ).toHex();
+    joseToBeSigned(descriptionStatement(origin.host, body)),
+  );
   const data = new Map<string, Bytes>([[path, bytes], [
     "/.well-known/cf-server",
     encoder.encode(
-      JSON.stringify({ ...body, key: key.publicKey.toHex(), signature }),
+      JSON.stringify({ ...body, ...jws(signature, key.publicKey) }),
     ),
   ]]);
   for (const file of manifest.files) data.set(file.path, files[file.name]);

@@ -3,6 +3,7 @@
   "session": "ses_7f3a",
   "digest": "0000000000000000000000000000000000000000000000000000000000000000",
   "signer": "example-signer",
-  "key": "00",
-  "signature": "00"
+  "protected": "eyJhbGciOiJNTC1EU0EtNjUifQ",
+  "header": { "jwk": { "kty": "AKP", "alg": "ML-DSA-65", "pub": "AA" } },
+  "signature": "AA"
 }

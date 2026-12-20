@@ -865,7 +865,6 @@ dependencies = [
  "commonfabric-core-identity",
  "commonfabric-core-kernel",
  "harness-records",
- "hex",
  "rustix",
  "serde",
  "serde_json",

@@ -283,3 +283,149 @@ fn a_key_thumbprint_and_a_signature_match_the_example_of_rfc_9964() {
     assert_eq!(signer, did_from_public_key(&key));
     assert!(verify_signature(&key, &bytes("rawToBeSigned")[1..], &bytes("rawSignature")).is_err());
 }
+
+/// RFC 9964 gives the same key as a JSON Web Key whose `kid` is its JWK
+/// Thumbprint, and a JSON Web Signature that key made.
+#[test]
+fn a_json_web_key_and_signature_match_the_example_of_rfc_9964() {
+    use commonfabric_core_identity::jose;
+    use sha2::{Digest, Sha256};
+    let example: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/rfc9964-jose.json")).unwrap();
+    let cose: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/rfc9964.json")).unwrap();
+    let member = |name: &str| example["jwk"][name].as_str().unwrap();
+    assert_eq!(
+        (member("kty"), member("alg")),
+        (jose::KEY_TYPE, jose::ALGORITHM)
+    );
+    let key: [u8; PUBLIC_KEY_LEN] = jose::read_base64url(member("pub"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(hex::encode(key), cose["rawPublicKey"].as_str().unwrap());
+    assert_eq!(jose::base64url(&key), member("pub"));
+    // The thumbprint covers the required members, in the order of their
+    // names (RFC 7638).
+    let required = format!(
+        r#"{{"alg":"{}","kty":"{}","pub":"{}"}}"#,
+        jose::ALGORITHM,
+        jose::KEY_TYPE,
+        jose::base64url(&key)
+    );
+    assert_eq!(jose::base64url(&Sha256::digest(required)), member("kid"));
+    // The signature covers the first two parts of the compact serialization,
+    // under the empty context.
+    let (signed, signature) = example["jws"].as_str().unwrap().rsplit_once('.').unwrap();
+    let (header, payload) = signed.split_once('.').unwrap();
+    assert_eq!(
+        jose::read_base64url(header).unwrap(),
+        format!(r#"{{"alg":"ML-DSA-65","kid":"{}"}}"#, member("kid")).into_bytes()
+    );
+    let raw = jose::read_base64url(signature).unwrap();
+    assert_eq!(
+        verify_signature(&key, signed.as_bytes(), &raw),
+        Ok(did_from_public_key(&key))
+    );
+    assert!(verify_signature(&key, &signed.as_bytes()[1..], &raw).is_err());
+    // A document of the runtime signs the same input under a header that
+    // holds the algorithm alone, so it reads no header that names a `kid`.
+    let payload_bytes = jose::read_base64url(payload).unwrap();
+    assert_eq!(
+        jose::to_be_signed(&payload_bytes),
+        format!("{}.{payload}", jose::PROTECTED).into_bytes()
+    );
+    let read = jose::Jws {
+        protected: header,
+        key_type: member("kty"),
+        algorithm: member("alg"),
+        public_key: member("pub"),
+        signature,
+    };
+    assert_eq!(
+        read.verify(&payload_bytes),
+        Err(IdentityError::UnsupportedAlgorithm)
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_json_web_signature_verifies_only_as_it_was_written() {
+    use commonfabric_core_identity::jose::{self, Jws};
+    let key = SigningKey::from_seed(&[7; 32]);
+    let public_key = jose::base64url(key.public_key());
+    let signature = jose::sign(&key, b"statement").unwrap();
+    assert_eq!((public_key.len(), signature.len()), (2603, 4412));
+    let jws = Jws {
+        protected: jose::PROTECTED,
+        key_type: jose::KEY_TYPE,
+        algorithm: jose::ALGORITHM,
+        public_key: &public_key,
+        signature: &signature,
+    };
+    assert_eq!(jws.verify(b"statement"), Ok(key.did().clone()));
+    assert_eq!(jws.verify(b"another"), Err(IdentityError::InvalidSignature));
+    // The signature covers the signing input, and not the payload alone.
+    let raw = jose::read_base64url(&signature).unwrap();
+    assert!(verify_signature(key.public_key(), b"statement", &raw).is_err());
+    let other = jose::base64url(SigningKey::from_seed(&[8; 32]).public_key());
+    assert_eq!(
+        Jws {
+            public_key: &other,
+            ..jws
+        }
+        .verify(b"statement"),
+        Err(IdentityError::InvalidSignature)
+    );
+    // A header or a key that names another algorithm.
+    for changed in [
+        Jws {
+            protected: "eyJhbGciOiJNTC1EU0EtODcifQ",
+            ..jws
+        },
+        Jws {
+            protected: "",
+            ..jws
+        },
+        Jws {
+            algorithm: "ML-DSA-87",
+            ..jws
+        },
+        Jws {
+            key_type: "OKP",
+            ..jws
+        },
+    ] {
+        assert_eq!(
+            changed.verify(b"statement"),
+            Err(IdentityError::UnsupportedAlgorithm)
+        );
+    }
+    // Padding, hexadecimal, and a value of another length.
+    let padded = format!("{signature}=");
+    let short = &public_key[..public_key.len() - 4];
+    let hex = hex::encode(key.public_key());
+    for changed in [
+        Jws {
+            signature: &padded,
+            ..jws
+        },
+        Jws {
+            signature: &public_key,
+            ..jws
+        },
+        Jws {
+            public_key: short,
+            ..jws
+        },
+        Jws {
+            public_key: &hex,
+            ..jws
+        },
+    ] {
+        assert_eq!(
+            changed.verify(b"statement"),
+            Err(IdentityError::InvalidLength)
+        );
+    }
+}

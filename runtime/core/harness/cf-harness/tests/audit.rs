@@ -282,15 +282,35 @@ fn t_run_9_audit_checks_each_projection_and_proof_without_a_home() {
         assert!(!original[name].is_empty());
         reject(name, b"", clause);
     }
-    for (file, field, clause) in [
-        ("seal.json", "signature", "RUN-19"),
-        ("seal.json", "key", "RUN-19"),
-        ("snapshot.json", "workspace", "RUN-19"),
+    // The seal's signature is a JSON Web Signature whose protected header
+    // and whose key both name ML-DSA-65.
+    let seal: Value = serde_json::from_slice(&original["seal.json"]).unwrap();
+    assert_eq!(seal["protected"], "eyJhbGciOiJNTC1EU0EtNjUifQ");
+    assert_eq!(seal["header"]["jwk"]["kty"], "AKP");
+    assert_eq!(seal["header"]["jwk"]["alg"], "ML-DSA-65");
+    assert_eq!(seal["header"]["jwk"]["pub"].as_str().unwrap().len(), 2603);
+    assert_eq!(seal["signature"].as_str().unwrap().len(), 4412);
+    for (file, member, value, clause) in [
+        ("seal.json", "/signature", "aa", "RUN-19"),
+        ("seal.json", "/header/jwk/pub", "aa", "RUN-19"),
+        ("seal.json", "/header/jwk/alg", "ML-DSA-87", "RUN-19"),
+        ("seal.json", "/header/jwk/kty", "OKP", "RUN-19"),
+        (
+            "seal.json",
+            "/protected",
+            "eyJhbGciOiJNTC1EU0EtODcifQ",
+            "RUN-19",
+        ),
+        ("snapshot.json", "/workspace", "aa", "RUN-19"),
     ] {
         let mut document: Value = serde_json::from_slice(&original[file]).unwrap();
-        document[field] = json!("aa");
+        *document.pointer_mut(member).unwrap() = json!(value);
         reject(file, &serde_json::to_vec(&document).unwrap(), clause);
     }
+    // A key with a member of its own is not the record the schema names.
+    let mut named = seal.clone();
+    named["header"]["jwk"]["kid"] = json!("exporter");
+    reject("seal.json", &serde_json::to_vec(&named).unwrap(), "RUN-17");
     let events = event_lines(&original["events.jsonl"]);
     for check in ["gate", "ceiling"] {
         let mut lines = events.clone();

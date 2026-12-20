@@ -6,6 +6,7 @@
 
 import type { Bytes } from "../protocol/binary.ts";
 import { coseSign1, coseToBeSigned } from "../protocol/cose.ts";
+import { joseToBeSigned, readJws } from "../protocol/jose.ts";
 import { type SigningKey, verifySignature } from "./principal.ts";
 
 const utf8 = new TextEncoder();
@@ -97,9 +98,24 @@ export function verifyWelcome(
 }
 
 /**
+ * Returns the payload of a description's signature: its purpose, the
+ * authority, and the description as JSON without the members of the
+ * signature.
+ */
+export function descriptionStatement(
+  authority: string,
+  description: Record<string, unknown>,
+): Bytes {
+  return utf8.encode(
+    "cf-row/description-v2\0" + authority + "\0" + JSON.stringify(description),
+  );
+}
+
+/**
  * Verifies a server's description for `authority`. The description carries
- * the deployment's key as `key` and its signature as `signature`, and the
- * signature covers the other members.
+ * its signature as the members of a JSON Web Signature that `jws()` writes:
+ * `protected`, the deployment's key as the `jwk` of `header`, and
+ * `signature`. The signature covers the other members.
  *
  * @returns The other members, or `undefined` where the signature does not
  *   verify or the key is not the one `identity` is derived from.
@@ -109,18 +125,18 @@ export function verifyDescription(
   body: unknown,
 ): Record<string, unknown> | undefined {
   if (typeof body !== "object" || body === null) return;
-  const { key, signature, ...description } = body as Record<string, unknown>;
-  if (
-    typeof key !== "string" || typeof signature !== "string" ||
-    !/^(?:[0-9a-f]{2})+$/.test(key) || !/^(?:[0-9a-f]{2})+$/.test(signature)
-  ) return;
+  const { protected: covered, header, signature, ...description } =
+    body as Record<string, unknown>;
+  let proof;
+  try {
+    proof = readJws({ protected: covered, header, signature });
+  } catch {
+    return;
+  }
   const signer = verifySignature(
-    Uint8Array.fromHex(key),
-    utf8.encode(
-      "cf-row/description-v2\0" + authority + "\0" +
-        JSON.stringify(description),
-    ),
-    Uint8Array.fromHex(signature),
+    proof.key,
+    joseToBeSigned(descriptionStatement(authority, description)),
+    proof.signature,
   );
   if (signer !== undefined && signer === description.identity) {
     return description;

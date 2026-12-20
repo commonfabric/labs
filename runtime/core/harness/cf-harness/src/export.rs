@@ -14,11 +14,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use commonfabric_core_identity::{SigningKey, derive_secret};
+use commonfabric_core_identity::{SigningKey, derive_secret, jose};
 use harness_loop::run_usage;
 use harness_records::{
-    Digest, Event, EventBody, ExportSeal, HandleTable, RunId, RunUsageEntry, SessionId, Stamp,
-    TranscriptBody, TranscriptCall, TranscriptEntry, UsageLedger,
+    Digest, Event, EventBody, ExportSeal, HandleTable, Jwk, RunId, RunUsageEntry, SealHeader,
+    SessionId, Stamp, TranscriptBody, TranscriptCall, TranscriptEntry, UsageLedger,
 };
 use harness_store::Store;
 use rustix::fs::{Mode, OFlags};
@@ -279,14 +279,18 @@ pub(crate) fn write_below(
         schema: Stamp::current(),
         session: session.clone(),
         signer: key.did().to_string(),
-        key: hex::encode(key.public_key()),
+        protected: jose::PROTECTED.into(),
+        header: SealHeader {
+            jwk: Jwk {
+                kty: jose::KEY_TYPE.into(),
+                alg: jose::ALGORITHM.into(),
+                public: jose::base64url(key.public_key()),
+            },
+        },
         signature: String::new(),
         digest: ExportSeal::chain(&files),
     };
-    seal.signature = hex::encode(
-        key.try_sign(&seal.statement())
-            .map_err(|error| error.to_string())?,
-    );
+    seal.signature = jose::sign(&key, &seal.statement()).map_err(|error| error.to_string())?;
     files.insert(
         "seal.json".into(),
         document(&directory, "seal.json", &seal)?,

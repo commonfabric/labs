@@ -8,6 +8,9 @@ import vectors from "../../../core/identity/tests/vectors/hybrid-identity.json" 
 import rfc9964 from "../../../core/identity/tests/vectors/rfc9964.json" with {
   type: "json",
 };
+import rfc9964Jose from "../../../core/identity/tests/vectors/rfc9964-jose.json" with {
+  type: "json",
+};
 import {
   deriveChildSeed,
   deriveSecret,
@@ -156,6 +159,18 @@ describe("verifySignature()", () => {
   it("returns the signer of the `COSE_Sign1` that RFC 9964 gives as its ML-DSA-65 example", () => {
     expect(verifySignature(publicKey, toBeSigned, signature))
       .toBe(didFromPublicKey(publicKey));
+  });
+
+  it("returns the signer of the JSON Web Signature that RFC 9964 gives as its ML-DSA-65 example", () => {
+    const [header, payload, last] = rfc9964Jose.jws.split(".");
+    const key = Uint8Array.fromBase64(rfc9964Jose.jwk.pub, {
+      alphabet: "base64url",
+    });
+    const input = new TextEncoder().encode(header + "." + payload);
+    const made = Uint8Array.fromBase64(last, { alphabet: "base64url" });
+
+    expect(key).toEqual(publicKey);
+    expect(verifySignature(key, input, made)).toBe(didFromPublicKey(key));
   });
 
   it("returns no signer for that signature over other bytes", () => {

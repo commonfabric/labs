@@ -69,8 +69,9 @@ named features.
   | Builds | For each engine-client build the server serves: its identifier, the formats and profiles its core runs, and its manifest (CONN-20) |
   | Server build | An identifier of the server's own build, for diagnosis. No client compares it (CONN-5) |
   | Valid for | How long a client may keep the description |
-  | Key | The deployment's public key, which its identity is derived from. The signature does not cover it |
-  | Signature | By that key, alone, over the purpose `cf-row/description-v2`, the authority, and every part but the key |
+  | Protected | `protected`, the header of the signature that the signature covers. It names the algorithm, ML-DSA-65, and nothing else |
+  | Key | The `jwk` of `header`: the deployment's public key as a JSON Web Key, which its identity is derived from. The signature does not cover it |
+  | Signature | `signature`, by that key, alone. The three parts are a JSON Web Signature ([IDENT-1](22-identity-and-delegation.md)) whose detached payload is the purpose `cf-row/description-v2`, the authority, and every part but these three |
 
 - **CONN-4.** The description depends only on the deployment's identity, build
   and configuration. It reveals no user space or member information: no count, no name, no position, and no time other than its

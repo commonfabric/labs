@@ -67,48 +67,67 @@ pub fn open_bytes(nonce: &Nonce, identity: &str, authority: &str) -> Vec<u8> {
     .concat()
 }
 
-/// Signs a description for `authority`, and adds the deployment's key and
-/// the signature to it as `key` and `signature`.
+/// Signs a description for `authority`, and adds the signature to it as the
+/// members of a JSON Web Signature
+/// ([`jose`](commonfabric_core_identity::jose)): `protected`, the
+/// deployment's key as the `jwk` of `header`, and `signature`.
 pub fn sign_description(
     key: &commonfabric_core_identity::SigningKey,
     authority: &str,
     body: &mut Value,
 ) -> Result<(), commonfabric_core_identity::IdentityError> {
-    let signature = key.try_sign(&description_bytes(authority, body))?;
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    body["key"] = hex(key.public_key()).into();
-    body["signature"] = hex(&signature).into();
+    use commonfabric_core_identity::jose;
+    let signature = jose::sign(key, &description_bytes(authority, body))?;
+    body["protected"] = jose::PROTECTED.into();
+    body["header"] = serde_json::json!({ "jwk": {
+        "kty": jose::KEY_TYPE,
+        "alg": jose::ALGORITHM,
+        "pub": jose::base64url(key.public_key()),
+    } });
+    body["signature"] = signature.into();
     Ok(())
 }
 
-/// Takes `key` and `signature` out of a description and verifies what is
-/// left for `authority`. The key has to be the one the description's
-/// `identity` is derived from.
+/// The `header` of a description's signature, which holds the deployment's
+/// key and nothing else.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DescriptionHeader {
+    jwk: DescriptionKey,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DescriptionKey {
+    kty: String,
+    alg: String,
+    r#pub: String,
+}
+
+/// Takes `protected`, `header` and `signature` out of a description and
+/// verifies what is left for `authority`. The key has to be the one the
+/// description's `identity` is derived from.
 pub fn verify_description(
     authority: &str,
     body: &mut Value,
 ) -> Result<(), commonfabric_core_identity::IdentityError> {
-    use commonfabric_core_identity::IdentityError;
-    let mut take = |name: &str, len: usize| {
-        let text = body.as_object_mut()?.remove(name)?;
-        let text = text.as_str()?;
-        (text.len() == len * 2 && text.is_ascii()).then(|| {
-            (0..text.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&text[i..i + 2], 16))
-                .collect::<Result<Vec<u8>, _>>()
-                .ok()
-        })?
+    use commonfabric_core_identity::{IdentityError, jose::Jws};
+    let mut take = |name: &str| body.as_object_mut()?.remove(name);
+    let (Some(Value::String(protected)), Some(header), Some(Value::String(signature))) =
+        (take("protected"), take("header"), take("signature"))
+    else {
+        return Err(IdentityError::InvalidLength);
     };
-    let key = take("key", crate::session::PUBLIC_KEY_BYTES).ok_or(IdentityError::InvalidLength)?;
-    let signature =
-        take("signature", crate::session::SIGNATURE_BYTES).ok_or(IdentityError::InvalidLength)?;
-    let key = key.as_slice().try_into().expect("length checked");
-    let signer = commonfabric_core_identity::verify_signature(
-        key,
-        &description_bytes(authority, body),
-        &signature,
-    )?;
+    let DescriptionHeader { jwk } =
+        serde_json::from_value(header).map_err(|_| IdentityError::InvalidLength)?;
+    let signer = Jws {
+        protected: &protected,
+        key_type: &jwk.kty,
+        algorithm: &jwk.alg,
+        public_key: &jwk.r#pub,
+        signature: &signature,
+    }
+    .verify(&description_bytes(authority, body))?;
     if body["identity"].as_str() != Some(signer.as_str()) {
         return Err(IdentityError::KeyMismatch);
     }
@@ -173,8 +192,9 @@ pub fn renew_bytes(nonce: &Nonce) -> Vec<u8> {
     [b"cf-row/renew-v2\0".as_slice(), nonce].concat()
 }
 
-/// Signs compact JSON in lexicographic key order, with the authority delimited
-/// separately from the description. The signature field is added afterward.
+/// Returns the payload of a description's signature: compact JSON in
+/// lexicographic key order, with the authority delimited separately from the
+/// description. The members of the signature are added afterward.
 pub fn description_bytes(authority: &str, body: &Value) -> Vec<u8> {
     [
         b"cf-row/description-v2\0".as_slice(),

@@ -82,6 +82,7 @@ export {
   readCoseSign1,
   readCoseSign1With,
 } from "./cose.ts";
+export { joseToBeSigned, type Jws, jws, readJws } from "./jose.ts";
 export {
   type Challenge,
   type Control,
