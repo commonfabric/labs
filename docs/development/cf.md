@@ -263,9 +263,11 @@ cf read "$app/count"
   if the owner removes it. A space created without a root lineage uses
   explicit instance addresses. Open the `instance` returned by
   `instantiate`, or select one from `instances SPACE`.
-- `bind SPACE INSTANCE INPUT VALUE` sets one input to a JSON
-  scalar or array. Use `{"int":7}` for an integer binding. `remove SPACE INSTANCE`
-  removes an instance. `forget SPACE LINEAGE` forgets an unused lineage.
+- `bind SPACE INSTANCE INPUT VALUE` sets one input to a scalar or array.
+  Use `{"int":7}` for an integer binding and the
+  [special number syntax](#read-and-call) for negative zero, NaN or
+  infinities. `remove SPACE INSTANCE` removes an instance.
+  `forget SPACE LINEAGE` forgets an unused lineage.
 - `delete SPACE` requests reviewed deletion of the space.
 
 ## Releases and following
@@ -341,6 +343,14 @@ which principal reads it.
   authority. Each space uses its own follow.
 
 ## Read and call
+
+The native client uses JSON numbers for finite values except negative
+zero. It preserves negative zero, NaN and infinities with
+[`SpecialNumber@1`](../../base/data-model/src/codec-json/SpecialNumberCodec.ts).
+For example, a negative zero in a read or receipt appears as
+`{"/SpecialNumber@1":"-0"}`. Use the same object in a number argument or
+binding. Its only field takes one of `"-0"`, `"NaN"`, `"+Infinity"` or
+`"-Infinity"`.
 
 - `resolve ADDRESS` prints the canonical target and kind.
   `describe ADDRESS` lists visible exports, types and requirements for an

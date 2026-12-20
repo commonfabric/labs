@@ -2629,6 +2629,38 @@ fn install_newest(s: &Server, source: &str) -> (String, String, Value) {
     (space, app, saved)
 }
 
+#[test]
+fn special_numbers_survive_a_call_and_read_after_restart() {
+    let s = Server::start();
+    let source = NEWEST.replace(
+        "count:s.items.length,",
+        "numbers:s.items.map(item=>item.at),",
+    );
+    let (_, app, _) = install_newest(&s, &source);
+    let numbers = [
+        json!(0.0),
+        json!({"/SpecialNumber@1":"-0"}),
+        json!({"/SpecialNumber@1":"NaN"}),
+        json!({"/SpecialNumber@1":"+Infinity"}),
+        json!({"/SpecialNumber@1":"-Infinity"}),
+        json!(-7.25),
+    ];
+    let rows = numbers
+        .iter()
+        .enumerate()
+        .map(|(i, n)| json!({"0":n,"1":i.to_string()}))
+        .collect::<Vec<_>>();
+    let input = json!({"0":rows}).to_string();
+    let receipt = s.ok(&["call", &format!("{app}/fill"), &input]);
+    assert_eq!(receipt["status"], "committed");
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let reply = s.ok(&["read", &format!("{app}/numbers")]);
+    assert_eq!(column(&reply), numbers);
+}
+
 /// A client can search, write and replace one subscription on one lease.
 /// Check the projected search against an independent full scan.
 #[test]
