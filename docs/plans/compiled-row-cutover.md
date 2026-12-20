@@ -151,9 +151,13 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          compares all three records before and after the upgrade.
    - [ ] Support replay of those direct operations in the sequencer
          without looking up a handler for the zero hash.
-   - [ ] Validate executable frames embedded in source installations
-         before upgrading. Check for unavailable execution profiles
-         across the retained replay window.
+   - [x] Validate executable frames embedded in retained source
+         installations before upgrading. At [`0bb425a6fc`](https://github.com/commonfabric/labs/commit/0bb425a6fc4deae10a8a4cd939565dfe2433903e),
+         the store tests reject an unsupported import or root, a
+         mismatched root hash and a damaged evidence blob. Restoring
+         the original bytes lets the upgrade succeed.
+   - [ ] Check for unavailable execution profiles across the retained
+         replay window.
 4. [ ] Apply the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
        in plain evaluation (LANG-2). Reconcile compound keys with the
        operation library's scalar input restriction. Replay the Map and
