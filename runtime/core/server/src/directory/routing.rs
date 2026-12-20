@@ -2778,7 +2778,9 @@ impl Shared {
                                         },
                                     )
                                 }
-                                DeliveryKind::Indexed | DeliveryKind::Rows => false,
+                                DeliveryKind::Indexed
+                                | DeliveryKind::Rows
+                                | DeliveryKind::Demand => false,
                             }
                     }),
                 ClientMessage::Window(m) => peer.engine && queued(m.sub_id),

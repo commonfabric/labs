@@ -1452,6 +1452,43 @@ async fn reviewed_commit(case: Reception) {
 mod connectors;
 
 #[tokio::test]
+async fn llm_example_mounts_with_an_empty_draft_and_no_pending_answer() {
+    let source = include_str!("../../../../patterns/examples/llm/main.tsx");
+    let app = Harness::install(compile(source), &[1]).await;
+    let view = app.view(0);
+    assert_eq!(view.one("h2").text, "LLM Test");
+    assert_eq!(view.one("input").value, "");
+    assert_eq!(view.all("progress").count(), 0);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn mounted_generation_joins_the_response_for_the_current_question() {
+    let source = r#"
+import {generateText, handler, pattern, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+type Chat = {question: Default<string, "">};
+const ask = handler<{detail: {value: string}}, Chat>(({detail}, s) => {
+  s.question = detail.value;
+});
+export default pattern((s: PatternState<Chat>) => {
+  const reply = generateText({prompt: s.question});
+  return {[UI]: <div>
+    <cf-input oncf-submit={ask(s)} />
+    <p>{reply.pending ? "waiting" : reply.error ?? reply.result ?? "idle"}</p>
+  </div>};
+});
+"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    assert_eq!(app.view(0).one("p").text, "idle");
+    for (question, status) in [("Hello", "MissingPayer"), ("", "idle")] {
+        let delivery = app.fire(0, publish(question)).await;
+        assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(0).one("p").text, status);
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn compiled_fetch_subscribes_to_the_author_output() {
     use commonfabric_core_exec::outbox::derived::Site;
     use commonfabric_core_kernel::Atom;
@@ -1467,15 +1504,17 @@ async fn compiled_fetch_subscribes_to_the_author_output() {
         time::{Duration, timeout},
     };
 
-    let source = r#"import {pattern,fetchText,type PatternState,type Default} from "@commonfabric/pattern-language";
+    let source = r#"import {pattern,fetchText,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
  const page=fetchText({url:s.path,maxRequests:1});
- return {answer:page.result ?? "waiting"};
+ return {answer:page.result ?? "waiting", [UI]:<p>{page.pending ? "pending" : page.result ?? "idle"}</p>};
 });"#;
     let compiled = compile(source);
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let (&rule, _) = plan.rules.first_key_value().unwrap();
-    let view = plan.interface.outputs.first_key_value().unwrap().0;
+    let views = &compiled.updated_lock.views.active;
+    let answer = views[&format!("{}.answer", compiled.root)];
+    let ui = views[&format!("{}.[UI]", compiled.root)];
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
@@ -1559,7 +1598,7 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
             request_id: 42,
             space: installed::id(7).to_vec(),
             instance: instance.to_vec(),
-            view: view.0,
+            view: answer,
             parameters: vec![],
             window: ViewWindow {
                 cursor: vec![],
@@ -1590,6 +1629,9 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
             assert!(stream.read_buf(&mut request).await.unwrap() > 0);
         }
         assert!(request.starts_with(b"GET /read HTTP/1.1"));
+        let hash = commonfabric_core_ir::plan::PlanHash(compiled.plan_hash);
+        let (mut browser, mounted) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+        assert!(has_text(&mounted.rows, "pending"));
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
             .await
@@ -1609,6 +1651,10 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
             }
         }
         assert_eq!(position, first.positions.space + 2);
+        let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+            panic!("expected the browser's response")
+        };
+        assert!(has_text(&frame.deltas[0].delta, "hello"));
 
         // A new subscriber reads the settled value even if this interval
         // has no request budget left.
@@ -1624,6 +1670,9 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         };
         assert_eq!(cached.positions.space, position);
         assert!(has_text(&cached.rows, "hello"));
+        let (_browser, remounted) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+        assert_eq!(remounted.positions.space, position);
+        assert!(has_text(&remounted.rows, "hello"));
     })
     .await
     .unwrap();

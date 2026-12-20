@@ -20,7 +20,9 @@ use commonfabric_core_exec::{
     },
     eval::{Evaluator, constant_datum},
 };
-use commonfabric_core_ir::plan::{ExecutablePlan, ParameterSource, PlanHash, QueryId, ViewId};
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, ParameterSource, PlanHash, QueryId, RuleId, RuleTrigger, ViewId, ViewInput,
+};
 use commonfabric_core_kernel::LabelDictionary;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -487,8 +489,17 @@ pub(crate) fn view_image(
 pub(crate) enum DeliveryKind {
     Rows,
     Indexed,
+    Demand,
     Directory,
     Session,
+}
+
+pub(crate) fn reads_response(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
+    commonfabric_core_exec::outbox::native::input(plan, rule).is_some_and(|input| {
+        plan.views
+            .get(&view)
+            .is_some_and(|slot| slot.inputs.contains(&ViewInput::Binding { input }))
+    })
 }
 
 impl DeliveryKind {
@@ -505,6 +516,13 @@ impl DeliveryKind {
         if plan.interface.outputs.contains_key(&view) && crate::http::root_view(plan) != Some(view)
         {
             return Self::Rows;
+        }
+        // Even a configured root needs the directory to join the viewer's
+        // current response and activate demand for live subscriptions.
+        if plan.rules.iter().any(|(&id, rule)| {
+            matches!(rule.trigger, RuleTrigger::Demand { .. }) && reads_response(plan, view, id)
+        }) {
+            return Self::Demand;
         }
         if plan.relations.len() == 1
             && plan

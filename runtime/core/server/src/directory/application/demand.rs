@@ -121,11 +121,8 @@ impl Subscription {
             };
             let direct =
                 view == self.window.slot && installed.plan.queries[&rule.query].inputs.is_empty();
-            let dependent = native::input(&installed.plan, id).is_some_and(|input| {
-                installed.plan.views[&self.window.slot]
-                    .inputs
-                    .contains(&ViewInput::Binding { input })
-            });
+            let dependent =
+                crate::exec_core::window::reads_response(&installed.plan, self.window.slot, id);
             if !direct && !dependent {
                 continue;
             }
