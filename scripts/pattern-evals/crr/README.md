@@ -165,13 +165,17 @@ snapshot. The saved pattern includes the final lock if compilation succeeded.
 
 `summary.json` and `summary.md` aggregate tier and spec pass rates, elapsed
 phase totals, exact rule counts and expected versus observed guest usage.
-Surface mismatches are review flags. Histograms include diagnostic occurrences,
-including expected rejections during prechecks. Each failure bucket counts an
-attempt at most once, and a single attempt can occupy several buckets. Summaries
-record the prompt path, iteration limit and mean builder turns per run.
-First-shot and final counts require all three local gates to pass, independent
-of evaluator outcomes. Repaired runs failed initially and passed all three
-later. Existing patterns have zero builder turns. For each compiler rule,
+Surface mismatches are review flags. Review every guest, including expected
+ones, against the
+[native view backlog](../../../docs/plans/pattern-creation-eval/native-view-gaps.md).
+Use `guest_fallback.json` and the guest's actual inputs, verbs and controls to
+identify the smallest part that needs a frame. Histograms include diagnostic
+occurrences, including expected rejections during prechecks. Each failure bucket
+counts an attempt at most once, and a single attempt can occupy several buckets.
+Summaries record the prompt path, iteration limit and mean builder turns per
+run. First-shot and final counts require all three local gates to pass,
+independent of evaluator outcomes. Repaired runs failed initially and passed all
+three later. Existing patterns have zero builder turns. For each compiler rule,
 `diagnostic_recovery.hit` counts runs that encountered it before the final turn,
 once per run. `recovered` counts those where the final compiler result no longer
 reports that rule. Other rules can still fail.

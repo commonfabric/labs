@@ -177,7 +177,22 @@ inside the handler, even when the source is disabled in the view.
 The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
 uses `board-card` for both `type` and `accept`.
 
+## Static vector graphics
+
+Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
+`rect` and `line` elements. Use a literal `viewBox`, coordinates and paint.
+For example, a dot can be drawn with
+`<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5" fill="#146b53" /></svg>`.
+Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside
+a native button with an accessible name. Keep handlers and changing values
+outside the SVG.
+
 ## Guest frames
+
+Use a guest only for the part of a view that requires a capability the native
+view lacks. For example, keep the grid, tempo and mute controls of a sequencer
+native and let the guest generate the sound and draw the playhead. A static
+illustration alone can use [inline SVG](#static-vector-graphics).
 
 Declare a sandboxed view with
 `guest<Contract>({ document: "./index.html", script: "./guest.js" })`. Keep
