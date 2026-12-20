@@ -372,7 +372,7 @@ impl Live {
             let Some(subscriber) = self.subscribers.get(&id) else {
                 continue;
             };
-            let Some(peer) = subscriber.peer.upgrade().filter(|p| p.active()) else {
+            let Some(peer) = subscriber.peer.upgrade().filter(|p| p.accepts_demand()) else {
                 continue;
             };
             let Some(demand) = subscriber.demands.get(&sub).filter(|d| d.branch.is_none()) else {
@@ -401,6 +401,9 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
         for call in calls {
+            if !peer.accepts_demand() {
+                break;
+            }
             self = self.activate_one(peer, sub, call, settings)?;
         }
         Ok(self)
@@ -441,7 +444,7 @@ impl Live {
             && overlay.upserts.is_empty()
             && overlay.deletes.is_empty()
             && let [request] = requests.as_slice()
-            && peer.active()
+            && peer.accepts_demand()
         {
             let key = DerivedRequestKey {
                 instance: target.instance,
@@ -480,15 +483,19 @@ impl Live {
                     sinks: self.application.effects.specs(),
                     subject: did,
                 };
-                let report = requests.fire(&mut outbox, &check, queued)?;
-                self.application.pending |= !report.outbox.is_empty();
-                changed = !report.changed.is_empty();
-                store = Self::install_batch(
-                    &mut self.engine,
-                    &mut self.application,
-                    outbox.into_store(),
-                    &report,
-                )?;
+                if peer.accepts_demand() {
+                    let report = requests.fire(&mut outbox, &check, queued)?;
+                    self.application.pending |= !report.outbox.is_empty();
+                    changed = !report.changed.is_empty();
+                    store = Self::install_batch(
+                        &mut self.engine,
+                        &mut self.application,
+                        outbox.into_store(),
+                        &report,
+                    )?;
+                } else {
+                    store = outbox.into_store();
+                }
             }
         }
         self.application.replenish(&mut store)?;

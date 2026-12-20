@@ -244,6 +244,10 @@ impl Peer {
         self.registry.principal(&self.token).is_some()
     }
 
+    pub(super) fn accepts_demand(&self) -> bool {
+        !self.closed.is_cancelled() && self.active()
+    }
+
     pub(super) fn access(&self, live: &Live) -> Option<Role> {
         self.registry.principal(&self.token)?;
         if !self.verified.covers(&live.core.space_id()) {
@@ -3149,6 +3153,8 @@ impl Shared {
                     if bytes.is_none() {
                         d.window = old;
                         deferred = d.application.as_ref().is_some_and(|read| read.deferred);
+                    } else if let Some(read) = &d.application {
+                        live.queue_missing_requests(peer, m.sub_id, read);
                     }
                     bytes.map(|bytes| (bytes, d.positions(live.positions_for(peer, branch))))
                 });
@@ -3710,6 +3716,20 @@ impl Live {
         self.release_frames(replies, BTreeMap::new(), changed, branch, publication)
     }
 
+    // Even an unchanged pending indicator can stand for a new request.
+    // Keep only the subscription identity until the worker rechecks it.
+    fn queue_missing_requests(
+        &mut self,
+        peer: &Peer,
+        sub: u32,
+        read: &super::application::Subscription,
+    ) {
+        if !read.missing_requests.is_empty() {
+            self.application.refresh_demand.insert((peer.id, sub));
+            self.application.pending = true;
+        }
+    }
+
     pub(super) fn release_frames<'a>(
         &mut self,
         replies: impl IntoIterator<Item = (&'a Peer, EventOutcome)>,
@@ -3902,12 +3922,8 @@ impl Live {
                             Some(&mut fanout),
                             background,
                         );
-                        // Even an unchanged pending indicator can stand for
-                        // a new prompt. Keep only the subscription identity
-                        // until the connector worker can check it again.
-                        if result.is_some() && !read.missing_requests.is_empty() {
-                            self.application.refresh_demand.insert((peer.id, sub));
-                            self.application.pending = true;
+                        if result.is_some() {
+                            self.queue_missing_requests(&peer, sub, &read);
                         }
                         demand.application = Some(read);
                         match result {
@@ -4499,6 +4515,19 @@ pub(super) mod tests {
             panic!()
         };
         Ok((id, space_instance))
+    }
+
+    #[test]
+    fn a_closed_delivery_queue_ends_demand_before_the_session_unregisters() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, output) = connect(&host);
+        assert!(peer.accepts_demand());
+        drop(output);
+        peer.send(vec![1]);
+        assert!(peer.closed.is_cancelled());
+        assert!(peer.active());
+        assert!(!peer.accepts_demand());
+        Ok(())
     }
 
     #[tokio::test]
