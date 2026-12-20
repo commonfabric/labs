@@ -236,6 +236,7 @@ def main(argv=None):
     print(out.resolve(), flush=True)
     config = dict(run_id=str(uuid4()), backend=args.backend, model=args.model, reasoning=args.reasoning,
                   eval_model=args.eval_model, eval_reasoning=args.eval_reasoning,
+                  pool_sha256=digest(canonical(list(pool.values()))),
                   prompt_sha256=digest(prompt.encode()), web_search=args.web_search,
                   planted_fault=args.planted_fault, repeats=args.repeats, seed=args.seed)
     (out / "prompt.md").write_text(prompt, encoding="utf-8")

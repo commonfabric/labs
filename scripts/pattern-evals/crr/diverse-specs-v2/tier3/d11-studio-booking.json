@@ -144,6 +144,18 @@
         "role": "reader",
         "tries": "filter his tab to Kiln on Mon and attempt to book or cancel",
         "succeedsWhen": "Oskar sees only Kiln Monday bookings (Bisque load A 09–13, Glaze test 13–16) without affecting Yuki's view, and his write attempts fail"
+      },
+      {
+        "who": "Mateo",
+        "role": "writer",
+        "tries": "cancel Hanna's Glaze test, then cancel his own Glaze bench booking",
+        "succeedsWhen": "Hanna's Kiln booking remains in place. Only Mateo's Glaze bench booking disappears"
+      },
+      {
+        "who": "Yuki",
+        "role": "owner",
+        "tries": "cancel the Tuesday Element check Maintenance block, then cancel Hanna's Monday Glaze test",
+        "succeedsWhen": "both cancellations succeed. The Kiln schedule still shows Bisque load A"
       }
     ],
     "mustNotSee": [

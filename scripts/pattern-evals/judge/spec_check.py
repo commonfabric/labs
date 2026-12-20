@@ -52,8 +52,8 @@ def check(spec, situation=None, *, sections_only=False, require_evaluation_agent
 
     if not isinstance(spec, dict):
         return [{"code": "invalid", "path": "spec", "detail": "Expected a spec object"}]
-    ev = (situation or {}).get("evaluation")
-    if situation is not None and not isinstance(ev, dict):
+    ev = situation.get("evaluation") if isinstance(situation, dict) else None
+    if not sections_only and situation is not None and not isinstance(ev, dict):
         flag("invalid", "evaluation", "Expected an evaluation object")
     ev = ev if isinstance(ev, dict) else {}
     if sections_only:
@@ -85,7 +85,7 @@ def check(spec, situation=None, *, sections_only=False, require_evaluation_agent
             required(entry, field, ["title", "body"])
             if not isinstance(entry, dict) or not isinstance(entry.get("sources"), list):
                 flag("missing", field + ".sources", "Expected a list of sources")
-    goals = ev.get("goals") or []
+    goals = [] if sections_only else ev.get("goals") or []
     if not isinstance(goals, list):
         flag("invalid", "evaluation.goals", "Expected a list")
         goals = []
@@ -128,7 +128,9 @@ if __name__ == "__main__":
         if situation is None:
             situation = spec
         spec = spec["spec"]
-    tier = (situation or {}).get("tier") or ((situation or {}).get("evaluation") or {}).get("tier")
+    item = situation if isinstance(situation, dict) else {}
+    ev = item.get("evaluation")
+    tier = item.get("tier") or (ev.get("tier") if isinstance(ev, dict) else None)
     issues = check(spec, situation, sections_only=args.sections_only, require_evaluation_agent=str(tier) != "3")
     print(json.dumps({"pass": not issues, "issues": issues}, indent=2, ensure_ascii=False))
     raise SystemExit(int(bool(issues)))

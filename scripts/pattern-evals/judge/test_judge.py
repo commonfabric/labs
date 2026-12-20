@@ -49,6 +49,13 @@ class Evidence(unittest.TestCase):
             issues = spec_check.check({}, {"evaluation": ev})
             self.assertIn(path, [issue["path"] for issue in issues])
 
+    def test_sections_only_skips_unrelated_evaluation_fields(self):
+        spec = {"sections": [{"title": "List", "entries": [
+            {"title": "Item", "body": "One", "sources": []}]}]}
+        for item in ({}, {"evaluation": "bad"}, {"evaluation": {"goals": 5}}):
+            self.assertEqual(spec_check.check(spec, item, sections_only=True), [])
+            self.assertTrue(any(i["path"].startswith("evaluation") for i in spec_check.check(spec, item)))
+
     def test_schema_matches_the_comparison_and_rating_scales(self):
         taste = prompts.SCHEMAS[prompts.TASTE]["properties"]
         self.assertEqual(taste["winner"]["enum"], ["first", "second", "tie"])

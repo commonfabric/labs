@@ -366,9 +366,12 @@ class BrowserChecks(unittest.TestCase):
               window.commonfabric = {viewSettled: async () => {}};
               document.querySelector("iframe").srcdoc = location.pathname === "/painted"
                 ? "<style>body{height:100px;background:conic-gradient(red,blue)}</style><body></body>"
-                : "<body></body>";
+                : location.pathname === "/wrapper"
+                ? "<div style='height:50px;background:linear-gradient(red,blue)'></div>"
+                : "<div hidden style='height:50px;background:linear-gradient(red,blue)'></div>";
             </script>
         """
-        results = self.run_chrome_cases(markup, dict(painted=None, empty=None))
+        results = self.run_chrome_cases(markup, dict(painted=None, wrapper=None, empty=None))
+        self.assertEqual(results["wrapper"]["status"], "verified", results["wrapper"]["errors"])
         self.assertEqual(results["painted"]["status"], "verified", results["painted"]["errors"])
         self.assertIn("desktop_empty_guest_frame", results["empty"]["errors"])

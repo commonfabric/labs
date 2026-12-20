@@ -296,9 +296,17 @@ async function measureViewport(
         textLen: text.length,
         textSample: text.slice(0, 200),
         // A decorative guest can paint the entire scene as a CSS gradient.
-        gradient: !!document.body?.checkVisibility() &&
-          document.body.offsetHeight > 0 &&
-          getComputedStyle(document.body).backgroundImage.includes("gradient("),
+        gradient: !text && [...document.querySelectorAll("*")].some((el) => {
+          if (
+            !el.checkVisibility({
+              opacityProperty: true,
+              visibilityProperty: true,
+            })
+          ) return false;
+          const rect = el.getBoundingClientRect();
+          return rect.height > 0 && rect.width > 0 &&
+            getComputedStyle(el).backgroundImage.includes("gradient(");
+        }),
         images: [...document.images].filter((el) =>
           el.naturalWidth > 0 && el.checkVisibility() &&
           el.getClientRects().length
@@ -534,10 +542,23 @@ async function main() {
         JSON.stringify(record, null, 2) + "\n",
       );
     }
+    await Deno.writeTextFile(
+      outputPath,
+      JSON.stringify(results, null, 2) + "\n",
+    );
   } finally {
-    await browser.close();
+    // Chrome can exit before Playwright acknowledges shutdown. The caller
+    // recovers completed per-item records if the driver fails to close.
+    const timeout = setTimeout(() => {
+      console.error("Timed out closing Chrome");
+      Deno.exit(1);
+    }, 10_000);
+    try {
+      await browser.close();
+    } finally {
+      clearTimeout(timeout);
+    }
   }
-  await Deno.writeTextFile(outputPath, JSON.stringify(results, null, 2) + "\n");
 }
 
 await main();

@@ -53,6 +53,8 @@ def compare(args):
             raise ValueError("Cannot validate live arms with a mock taste backend")
         if not ca.get("run_id") or not cb.get("run_id") or ca["run_id"] == cb["run_id"]:
             raise ValueError("Validation requires distinct sealed run_ids")
+        if not ca.get("pool_sha256") or ca["pool_sha256"] != cb.get("pool_sha256"):
+            raise ValueError("Validation requires matching specificity pools")
     if args.validate_fault and ca["planted_fault"] == cb["planted_fault"]:
         raise ValueError("Fault validation needs exactly one planted-fault arm")
     if args.validate_fault:

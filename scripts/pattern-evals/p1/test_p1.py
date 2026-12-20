@@ -495,6 +495,17 @@ class Batches(unittest.TestCase):
                    "--validate-fault", success=False)
         self.assertIn("generator settings", proc.stderr)
 
+    def test_fault_requires_the_same_specificity_pool(self):
+        arm = self.root / "different-pool"
+        shutil.copytree(self.fault, arm, ignore=shutil.ignore_patterns("sealed-scores.*"))
+        report = unseal(self.fault / "sealed-scores.json")
+        self.assertEqual(len(report["config"]["pool_sha256"]), 64)
+        report["config"]["pool_sha256"] = "0" * 64
+        judge.seal(arm / "sealed-scores.json", report)
+        proc = cli("compare_p1.py", "--arm-a", self.a, "--arm-b", arm,
+                   "--validate-fault", success=False)
+        self.assertIn("specificity pools", proc.stderr)
+
     def test_fault_rejects_duplicate_sealed_run_id(self):
         arm = self.root / "duplicate-fault"
         shutil.copytree(self.fault, arm, ignore=shutil.ignore_patterns("sealed-scores.*"))
