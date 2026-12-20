@@ -926,9 +926,6 @@ impl Live {
                 self.generation,
                 self.application.space.get_mut().take(),
             )?;
-            engine
-                .writer()
-                .bind_effects(self.application.effects.clone());
             engine.journal_gap_gen = self.journal_gap_gen;
             store = writer;
             self.engine = Some(engine);
@@ -1348,6 +1345,8 @@ impl Engine {
                 *ceiling,
             );
         }
+        // Recovery also opens a new engine to replay admitted events.
+        core.bind_effects(directory.effects_for(id));
         core.bind_columns(directory.columns.clone());
         core.opening_actor(actor);
         core.bind_directory_instances(&space)?;

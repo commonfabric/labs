@@ -1368,6 +1368,10 @@ impl SpaceSlot {
 }
 
 impl Shared {
+    pub(super) fn effects_for(&self, id: SpaceId) -> Arc<Effects> {
+        self.effects.select(id)
+    }
+
     pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
         if !matches!(read_registration(&self.root, id), Ok(Registration::Active {owner,..}) if owner == id)
         {
@@ -1726,7 +1730,7 @@ impl Shared {
         let reader = store.reader()?;
         store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, &self.policy)?;
-        application.effects = self.effects.select(id);
+        application.effects = self.effects_for(id);
         let mut core = SpaceInstance::create(
             store,
             space_instance::Genesis {

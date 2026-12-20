@@ -1597,31 +1597,7 @@ fn has_text(rows: &[u8], text: &str) -> bool {
     rows.windows(encoded.len()).any(|w| w == encoded)
 }
 
-#[tokio::test]
-async fn generation_follows_a_changed_question_only_while_subscribed() {
-    exercise_generation(false).await;
-}
-
-#[tokio::test]
-async fn editor_generation_follows_a_changed_question_only_while_subscribed() {
-    exercise_generation(true).await;
-}
-
-async fn exercise_generation(editor: bool) {
-    use commonfabric_core_abi::Core;
-    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
-    use commonfabric_core_server::protocol::{
-        ClientMessage, SubscribeMessage, UnsubscribeMessage, ViewWindow,
-    };
-    use commonfabric_core_server::{launch, protocol::ServerMessage};
-    use futures_util::SinkExt;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        time::{Duration, timeout},
-    };
-    use tokio_tungstenite::tungstenite::Message;
-
-    let source = r#"
+const GENERATION: &str = r#"
 import {generateText,handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
 type Chat = {question: Default<string, "">};
 const ask = handler<void, Chat>((_, s) => {
@@ -1638,19 +1614,82 @@ export default pattern((s: PatternState<Chat>) => {
   };
 });
 "#;
-    let mixed;
-    let source = if editor {
-        mixed = source
-            .replace("type Default", "type Text,type Default")
-            .replace(
-                "type Chat = {",
-                r#"type Chat = {body: Default<Text, "abc">;"#,
-            )
-            .replace("<button", "<cf-code-editor $value={s.body}/><button");
-        &mixed
-    } else {
-        source
+
+#[tokio::test]
+async fn generation_follows_a_changed_question_only_while_subscribed() {
+    exercise_generation(GENERATION).await;
+}
+
+#[tokio::test]
+async fn editor_generation_follows_a_changed_question_only_while_subscribed() {
+    let source = GENERATION
+        .replace("type Default", "type Text,type Default")
+        .replace(
+            "type Chat = {",
+            r#"type Chat = {body: Default<Text, "abc">;"#,
+        )
+        .replace("<button", "<cf-code-editor $value={s.body}/><button");
+    exercise_generation(&source).await;
+}
+
+// The nonempty initial prompt has no reader until the list is visible.
+// The first request must use the prompt that mounts the list.
+const NESTED_GENERATION: &str = r#"
+import {generateText,handler,pattern,UI,type Text,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Chat = {
+  question: Default<string, "idle">;
+  body: Default<Text, "abc">;
+  history: Default<{item:string}[], []>;
+};
+const ask = handler<void, Chat>((_, s) => {
+  s.question = s.question === "idle" ? "hello" : "later";
+  s.history.push({item: "posted"});
+});
+export default pattern((s: PatternState<Chat>) => {
+  const reply = generateText({prompt: s.question});
+  return {
+    ask: ask(s),
+    [UI]: <div>
+      <cf-code-editor $value={s.body}/>
+      <button onClick={ask(s)}>Ask</button>
+      {s.question === "idle" ? <span>{s.question}</span> : (
+        <section>{s.history.map((h) =>
+          <p>{h.item}: {reply.pending ? "pending" : reply.error ?? reply.result ?? "idle"}</p>
+        )}</section>
+      )}
+    </div>
+  };
+});
+"#;
+
+#[tokio::test]
+async fn nested_generation_follows_only_the_visible_list_in_an_editor() {
+    exercise_generation(NESTED_GENERATION).await;
+}
+
+#[tokio::test]
+async fn nested_generation_follows_only_the_visible_list_in_a_directory() {
+    let source = NESTED_GENERATION
+        .replace("type Text,", "")
+        .replace(r#"body: Default<Text, "abc">;"#, "")
+        .replace("<cf-code-editor $value={s.body}/>", "");
+    exercise_generation(&source).await;
+}
+
+async fn exercise_generation(source: &str) {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::protocol::{
+        ClientMessage, SubscribeMessage, UnsubscribeMessage, ViewWindow,
     };
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use futures_util::SinkExt;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::{Duration, timeout},
+    };
+    use tokio_tungstenite::tungstenite::Message;
+
     let compiled = compile(source);
     let dir = tempfile::tempdir().unwrap();
     let DemandServer {
@@ -1684,11 +1723,11 @@ export default pattern((s: PatternState<Chat>) => {
     timeout(Duration::from_secs(15), async {
         let (mut browser, first) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
         assert!(has_text(&first.rows, "idle"));
-        if editor {
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        if !plan.interface.text_editors.is_empty() {
             use commonfabric_core_abi::collaborative::{Action, Delivery, Editor, Request, Update};
             use futures_util::StreamExt;
 
-            let plan = decode_executable(&compiled.plan_bytes).unwrap();
             let (&view, holes) = plan.interface.text_editors.iter().next().unwrap();
             let request = Request {
                 editor: Editor {

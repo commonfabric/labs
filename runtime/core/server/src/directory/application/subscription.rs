@@ -603,10 +603,12 @@ impl Subscription {
             }
         });
         let mut rendered = rendered?;
-        if delta && demand.branch.is_none() {
-            rendered
-                .missing_requests
-                .retain(|&id| crate::exec_core::window::reads_response(plan, self.window.slot, id));
+        if demand.branch.is_none() {
+            crate::exec_core::window::retain_requests(
+                plan,
+                rendered.image.keys().map(|&(view, _)| view),
+                &mut rendered.missing_requests,
+            );
             self.missing_requests = std::mem::take(&mut rendered.missing_requests);
         }
         self.mounted_membership = rendered.mounted_membership;

@@ -21,7 +21,8 @@ use commonfabric_core_exec::{
     eval::{Evaluator, constant_datum},
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, ParameterSource, PlanHash, QueryId, RuleId, RuleTrigger, ViewId, ViewInput,
+    ExecutablePlan, ParameterSource, PlanHash, QueryId, RelationId, RuleId, RuleTrigger, ViewId,
+    ViewInput,
 };
 use commonfabric_core_kernel::LabelDictionary;
 use std::{
@@ -496,7 +497,7 @@ pub(crate) enum DeliveryKind {
     Session,
 }
 
-pub(crate) fn reads_response(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
+fn reads_response(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
     commonfabric_core_exec::outbox::native::input(plan, rule).is_some_and(|input| {
         plan.views
             .get(&view)
@@ -504,10 +505,28 @@ pub(crate) fn reads_response(plan: &ExecutablePlan, view: ViewId, rule: RuleId) 
     })
 }
 
-pub(super) fn needs_responses(plan: &ExecutablePlan, view: ViewId) -> bool {
-    plan.rules.iter().any(|(&id, rule)| {
-        matches!(rule.trigger, RuleTrigger::Demand { .. }) && reads_response(plan, view, id)
+pub(super) fn response_relations(
+    plan: &ExecutablePlan,
+    view: ViewId,
+) -> impl Iterator<Item = RelationId> {
+    plan.rules.iter().filter_map(move |(&id, rule)| {
+        (matches!(rule.trigger, RuleTrigger::Demand { .. }) && reads_response(plan, view, id))
+            .then_some(RelationId(id.0))
     })
+}
+
+pub(super) fn needs_responses(plan: &ExecutablePlan, view: ViewId) -> bool {
+    response_relations(plan, view).next().is_some()
+}
+
+/// The template walk visits only lists selected by the active region arms.
+/// A binding in a hidden arm can need hydration but must not start a request.
+pub(crate) fn retain_requests(
+    plan: &ExecutablePlan,
+    visited: impl Iterator<Item = ViewId> + Clone,
+    missing: &mut Vec<RuleId>,
+) {
+    missing.retain(|&id| visited.clone().any(|view| reads_response(plan, view, id)));
 }
 
 impl DeliveryKind {
@@ -527,7 +546,11 @@ impl DeliveryKind {
         }
         // An editor stream needs its owning queue subscription. The queue
         // joins the same responses as a directory projection for these roots.
-        if needs_responses(plan, view) {
+        if needs_responses(plan, view)
+            || !plan.rules.is_empty()
+                && cursor::mounted(plan, view, false)
+                    .is_some_and(|(mounted, _)| mounted.iter().any(|&id| needs_responses(plan, id)))
+        {
             return if plan.interface.text_editors.is_empty() {
                 Self::Demand
             } else {

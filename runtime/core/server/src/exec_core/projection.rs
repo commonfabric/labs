@@ -288,8 +288,7 @@ impl Read<'_> {
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
         // A viewer's derived response must never enter a reusable projection.
-        let join = window::needs_responses(plan, demand.subscription.view);
-        let mut joined = join.then(|| projection.world.clone());
+        let mut joined = demand.join_responses.then(|| projection.world.clone());
         let world = joined.as_mut().unwrap_or(&mut projection.world);
         let homes = self.roots.attach(self.actor, plan, world);
         homes.track(self.roots, self.actor, plan, self.policy, demand, false);
@@ -323,10 +322,13 @@ impl Read<'_> {
                 dictionary,
                 Some(&demand.wishes),
             )?;
-            if join {
-                // Request and budget windows can advance without a row edit.
+            let mut missing = Vec::new();
+            if demand.join_responses {
+                // ProviderExpiry bounds reuse in the directory provider cache.
+                // Here each publication or window read recomputes the join
+                // against the current time, even without a row edit.
                 demand.cache.park();
-                let (_, mut missing) = crate::directory::application::Responses {
+                let (_, requests) = crate::directory::application::Responses {
                     identity: self.identity,
                     effects: &self.host.effects,
                     can_write: &|installer| {
@@ -343,9 +345,7 @@ impl Read<'_> {
                 )
                 .ok_or("Cannot resolve demand response")?;
                 if !historical {
-                    missing
-                        .retain(|&id| window::reads_response(plan, demand.subscription.view, id));
-                    demand.missing_requests = missing;
+                    missing = requests;
                 }
             }
             let before_handles = demand.targets_read.len();
@@ -374,6 +374,9 @@ impl Read<'_> {
                 .iter()
                 .map(|p| commonfabric_core_exec::eval::constant_datum(p, &dictionary.public()))
                 .collect::<Vec<_>>();
+            // The wire image includes empty slots for hidden lists. Only
+            // the template walk knows which queries actually ran.
+            let mut visited = BTreeSet::new();
             let mut result = demand.empty_views();
             let mut applied = BTreeMap::new();
             let mut view_id = request.view;
@@ -433,6 +436,9 @@ impl Read<'_> {
                 evaluator.postings = postings.as_ref();
                 let walk = views::walk(plan, request, |id, window| {
                     view_id = id;
+                    if !missing.is_empty() {
+                        visited.insert(id);
+                    }
                     step = "window";
                     let slot = window
                         .map(|w| views::window_id(plan, w))
@@ -694,6 +700,10 @@ impl Read<'_> {
                     };
                     restore_editor(output, *column, control, default);
                 }
+            }
+            if !historical {
+                window::retain_requests(plan, visited.iter().copied(), &mut missing);
+                demand.missing_requests = missing;
             }
             Ok((result, applied, mounts))
         })();

@@ -126,6 +126,7 @@ impl Subscription {
             self.instance(),
             self.window.slot,
             commonfabric_core_abi::view_parameters(parameters)?,
+            &self.missing_requests,
             || self.current(live, peer, None),
         )
     }
@@ -135,6 +136,7 @@ impl Subscription {
         instance: [u8; 32],
         slot: ViewId,
         parameters: Vec<Literal>,
+        missing: &[RuleId],
         current: impl Fn() -> Option<InstancePlan>,
     ) -> Option<Vec<Activation>> {
         let installed = current()?;
@@ -145,8 +147,7 @@ impl Subscription {
                 continue;
             };
             let direct = view == slot && installed.plan.queries[&rule.query].inputs.is_empty();
-            let dependent = crate::exec_core::window::reads_response(&installed.plan, slot, id);
-            if !direct && !dependent {
+            if !direct && !missing.contains(&id) {
                 continue;
             }
             let Some((site, installer, binding)) =
@@ -401,6 +402,7 @@ impl Live {
                         instance,
                         request.view,
                         request.params,
+                        &missing,
                         || {
                             self.instance_plan(&peer, instance, None)
                                 .filter(|p| p.hash == request.plan)
@@ -658,8 +660,9 @@ impl Responses<'_> {
             }
             let error =
                 at_limit(world, &site, &rule.budget, class, time).then(|| "Budget".to_owned());
-            // A durable pending row already has a dispatcher. Only a missing
-            // response can need a new request or a budget-window wakeup.
+            // A durable pending row already has a dispatcher. A missing
+            // response over budget limits reuse of the cached provider
+            // projection to the current budget interval.
             if !world.rows.contains_key(&commonfabric_core_exec::RowKey {
                 relation: slot.relation,
                 id: commonfabric_core_ir::identity::Id::from_bytes(key.row_id(self.identity)),
