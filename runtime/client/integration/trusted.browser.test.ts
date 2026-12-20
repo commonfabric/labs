@@ -328,14 +328,17 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
 
   it("T-CLIENT-12 checks real shell signatures and commits the nonce with the handler", async () => {
     const cwd = new URL("runtime/core/", root);
-    await run("cargo", [
-      "build",
-      "--locked",
-      "--manifest-path",
-      "../client/integration/native/Cargo.toml",
-      "--target-dir",
-      "target",
-    ], cwd);
+    const bin = Deno.env.get("CF_TEST_BIN_DIR");
+    if (!bin) {
+      await run("cargo", [
+        "build",
+        "--locked",
+        "--manifest-path",
+        "../client/integration/native/Cargo.toml",
+        "--target-dir",
+        "target",
+      ], cwd);
+    }
     const dir = await Deno.makeTempDir();
     try {
       await open(async (page) => {
@@ -366,7 +369,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
           snapshot = record,
         ) => {
           const raw = await run(
-            "target/debug/row-review",
+            bin ? join(bin, "row-review") : "target/debug/row-review",
             [dir + "/claims"],
             cwd,
             {
