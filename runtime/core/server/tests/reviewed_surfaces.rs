@@ -268,7 +268,7 @@ async fn mount_source(
 }
 
 fn endorse_plan(surface: serde_json::Value) -> serde_json::Value {
-    json!({"endorsed_plans": [surface["plan"]]})
+    json!({"require_plan_endorsement":true, "endorsed_plans": [surface["plan"]]})
 }
 
 impl MountedAction {
@@ -384,8 +384,25 @@ fn refused(frame: &FrameMessage) {
 }
 
 #[tokio::test]
-async fn t_client_12_installing_a_template_does_not_endorse_it() {
-    for settings in [json!({}), json!({"endorsed_plans":[hex::encode([7; 32])]})] {
+async fn t_client_12_self_declared_actions_still_require_a_fresh_signed_gesture() {
+    for settings in [
+        json!({}),
+        json!({"require_plan_endorsement":false,"endorsed_plans":[hex::encode([7; 32])]}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _owner, mut browser, action) = mount(dir.path(), false, |_| settings).await;
+        refused(&invoke(&mut browser, action.message(4, None)).await);
+        action.assert_commit(&mut browser, &server).await;
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn t_client_12_strict_mode_refuses_unlisted_plans() {
+    for settings in [
+        json!({"require_plan_endorsement":true}),
+        json!({"require_plan_endorsement":true,"endorsed_plans":[hex::encode([7; 32])]}),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (server, _owner, mut browser, action) = mount(dir.path(), false, |_| settings).await;
         action.assert_refused(&mut browser).await;
@@ -399,20 +416,26 @@ async fn explicit_binding_endorses_only_its_configured_inputs_even_on_an_endorse
     let (server, _owner, mut browser, action) = mount(
         dir.path(),
         false,
-        |surface| json!({"reviewed_actions":[surface]}),
+        |surface| json!({"require_plan_endorsement":true,"reviewed_actions":[surface]}),
     )
     .await;
     action.assert_commit(&mut browser, &server).await;
     server.stop().await;
 
-    let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) = mount(dir.path(), false, |mut surface| {
-        surface["inputs"]["0"] = json!("different");
-        json!({"endorsed_plans":[surface["plan"]], "reviewed_actions":[surface]})
-    })
-    .await;
-    action.assert_refused(&mut browser).await;
-    server.stop().await;
+    for strict in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _owner, mut browser, action) = mount(dir.path(), false, |mut surface| {
+            surface["inputs"]["0"] = json!("different");
+            json!({
+                "require_plan_endorsement":strict,
+                "endorsed_plans":[surface["plan"]],
+                "reviewed_actions":[surface]
+            })
+        })
+        .await;
+        action.assert_refused(&mut browser).await;
+        server.stop().await;
+    }
 }
 
 #[tokio::test]

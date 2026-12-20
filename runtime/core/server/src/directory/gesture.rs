@@ -51,11 +51,8 @@ impl ReviewNonce {
     }
 }
 
-/// The deployment hash that authorizes this particular binding (CLIENT-70).
-pub(super) struct EndorsedSurface<'a> {
-    surface: Surface,
-    endorsement: &'a str,
-}
+/// A binding admitted by the deployment policy at review or commit (CLIENT-70).
+pub(super) struct EndorsedSurface(Surface);
 
 #[test]
 fn exported_review_ignores_a_colliding_handler_number() {
@@ -156,7 +153,6 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
                 direct: None,
                 peer: &peer,
                 surface: &surface,
-                endorsement: &surface.plan,
                 position: 1,
                 arguments: &[0; 4],
                 template: (commit_kind == Template).then_some(&template),
@@ -202,14 +198,16 @@ impl super::CreationPolicy {
                 })
     }
 
-    /// Resolves the same endorsement at challenge and commit. An explicit
-    /// binding restricts the inputs even when the whole plan is endorsed.
+    /// Applies the same policy at challenge and commit. A configured binding
+    /// always constrains its inputs. Otherwise a verified template can declare
+    /// its own action unless `require_plan_endorsement` is set, in which case
+    /// the deployment must list the plan hash.
     pub(super) fn surface(
         &self,
         plan: PlanHash,
         verb: u32,
         binding: Option<(&TemplateReview, &super::application::TemplateAction)>,
-    ) -> Option<EndorsedSurface<'_>> {
+    ) -> Option<EndorsedSurface> {
         let configured = self.reviewed_actions.iter().find(|s| match binding {
             None => s.matches_export(plan, VerbId(verb)),
             Some((a, _)) => {
@@ -224,26 +222,23 @@ impl super::CreationPolicy {
             if binding.is_some_and(|(_, state)| state.inputs != surface.inputs) {
                 return None;
             }
-            return Some(EndorsedSurface {
-                surface: surface.clone(),
-                endorsement: &surface.plan,
-            });
+            return Some(EndorsedSurface(surface.clone()));
         }
+        // A bare exported verb always needs an explicit deployment surface.
         let (action, state) = binding?;
-        let endorsement = self.endorsed_plans.get(&hex(&plan.0))?;
-        let surface = Surface {
-            plan: endorsement.clone(),
+        let plan = hex(&plan.0);
+        if self.require_plan_endorsement && !self.endorsed_plans.contains(&plan) {
+            return None;
+        }
+        Some(EndorsedSurface(Surface {
+            plan,
             kind: SurfaceKind::Template,
             verb,
             template: hex(&action.template_hash),
             action: action.action_node.to_string(),
             purpose: format!("Reviewed handler {verb}"),
             inputs: state.inputs.clone(),
-        };
-        Some(EndorsedSurface {
-            surface,
-            endorsement,
-        })
+        }))
     }
 }
 
@@ -297,7 +292,7 @@ impl Live {
                 self.template_action(peer, instance, handler, &a, &mut Default::default())?;
             surface = settings
                 .surface(installed.hash, m.verb_id, Some((&a, &state)))?
-                .surface;
+                .0;
             if a.positions.space > state.positions.space
                 || a.positions
                     .user
@@ -312,7 +307,7 @@ impl Live {
             owning_row = a.owning_row;
             disclosed_bindings = state.disclosed;
         } else {
-            surface = settings.surface(installed.hash, m.verb_id, None)?.surface;
+            surface = settings.surface(installed.hash, m.verb_id, None)?.0;
         }
         if action.is_none()
             && installed
@@ -615,7 +610,7 @@ pub(super) fn verify_gesture(
     reader: &mut commonfabric_core_store::binding::Reader,
     peer: &Peer,
     m: &EventMessage,
-    surface: Option<&EndorsedSurface<'_>>,
+    surface: Option<&EndorsedSurface>,
     session: &mut commonfabric_core_exec::cfc::Session,
     target: Option<ReviewTarget>,
     template: Option<(
@@ -628,10 +623,7 @@ pub(super) fn verify_gesture(
     if m.evidence.is_none() && surface.is_none() && target.is_none() {
         return Ok(None);
     }
-    let EndorsedSurface {
-        surface,
-        endorsement,
-    } = surface.ok_or(Refusal::Endorsement)?;
+    let EndorsedSurface(surface) = surface.ok_or(Refusal::Endorsement)?;
     if peer.session.acts_for || (template.is_none() && m.owning_row.is_some()) {
         return Err(Refusal::Session);
     }
@@ -675,7 +667,6 @@ pub(super) fn verify_gesture(
         direct,
         peer,
         surface,
-        endorsement,
         position,
         arguments: &m.arguments,
         template: template.map(|t| t.0),
@@ -711,7 +702,6 @@ struct Approval<'a> {
     direct: Option<ReviewNonce>,
     peer: &'a Peer,
     surface: &'a Surface,
-    endorsement: &'a str,
     position: u64,
     arguments: &'a [u8],
     template: Option<&'a super::application::TemplateAction>,
@@ -751,7 +741,7 @@ impl Transaction for Approval<'_> {
                 .values()
                 .map(|v| (v.clone(), Binding::Input(v.clone())))
                 .collect(),
-            endorsements: [self.endorsement.to_owned()].into(),
+            endorsements: [s.plan.clone()].into(),
             requires_presence: false,
             purpose: s.purpose.clone(),
             write_position: self.position,
