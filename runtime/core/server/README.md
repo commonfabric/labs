@@ -278,21 +278,20 @@ for the administration verbs.
 
 ## Router interconnect
 
-A router that fronts several servers reaches each one over `cf-crrt/1`, a
-QUIC connection that carries every session it routes there as one
-bidirectional stream. The `interconnect` module implements the server's end.
-Pass `Auth::with_interconnect` an `Interconnect` bound with
+A router that fronts several servers reaches each one over `cf-crrt/1`, a QUIC
+connection that carries every session it routes there as one bidirectional
+stream. The `interconnect` module implements the server's end. Pass
+`Auth::with_interconnect` an `Interconnect` bound with
 `interconnect::server_config`, and the server accepts routers on it until
 shutdown. The connection is TLS 1.3 with the ALPN `cf-crrt/1` and a client
-certificate that chains to the configured router roots. The cryptography is
-CNSA 2.0 Level 5 (aws-lc-rs): the cipher suite is always
-`TLS13_AES_256_GCM_SHA384`, and key exchange is the hybrid
-`SECP384R1MLKEM1024` or `MLKEM1024`. A router offering any other group alone
-(`X25519MLKEM768`, `X25519`, a NIST curve) fails the handshake, and one that
-does not offer AES-256-GCM is refused. AES-128-GCM stays in the provider only
-because QUIC protects its Initial packets with it (RFC 9001, section 5.2) and
-rustls requires it there; the server picks by its own order, so it never
-negotiates it.
+certificate that chains to the configured router roots. The cryptography is CNSA
+2.0 Level 5 (aws-lc-rs): the cipher suite is always `TLS13_AES_256_GCM_SHA384`,
+and key exchange is the hybrid `SECP384R1MLKEM1024` or `MLKEM1024`. A router
+offering any other group alone (`X25519MLKEM768`, `X25519`, a NIST curve) fails
+the handshake, and one that does not offer AES-256-GCM is refused. AES-128-GCM
+stays in the provider only because QUIC protects its Initial packets with it
+(RFC 9001, section 5.2) and rustls requires it there; the server picks by its
+own order, so it never negotiates it.
 
 The router verifies its client's `open` and starts each stream with a header:
 `CRRT\x01`, a 16-byte session identifier, the 32-byte principal (the digest its
@@ -305,12 +304,12 @@ followed by 0, or by 1 and the server's epoch (gate closed). A refusal is the
 last frame on its stream.
 
 The server serves each stream as a session of its own: the principal acting as
-itself, with no delegation chain, scope or read grant, through the same
-dispatch as the session socket. A request may act only on the header's space,
-and the server answers any other with its refusal, as it answers a request for
-a space the session cannot see. The router renews the client's session, so a
-renewal on a stream ends it. A session that ends for another reason ends the
-stream without a CRAB `closing`, since the router's client session goes on.
+itself, with no delegation chain, scope or read grant, through the same dispatch
+as the session socket. A request may act only on the header's space, and the
+server answers any other with its refusal, as it answers a request for a space
+the session cannot see. The router renews the client's session, so a renewal on
+a stream ends it. A session that ends for another reason ends the stream without
+a CRAB `closing`, since the router's client session goes on.
 
 The `InterconnectGate` the `Interconnect` holds decides which spaces the server
 may act on. The server asks when a stream opens, before each request, and
@@ -318,8 +317,8 @@ whenever the gate reports a change for the space, so an idle stream is refused
 too. A refused stream receives the refusal and ends; other streams on the
 connection carry on.
 
-Every other path to a space answers to the same gate, at whatever epoch the
-host serves the space: the session socket, uploads and downloads, followers'
+Every other path to a space answers to the same gate, at whatever epoch the host
+serves the space: the session socket, uploads and downloads, followers'
 releases, connectors' responses and the parking sweep. The socket answers a
 refused event, subscription or creation as busy, HTTP answers 503 (a download,
 404), and work that nobody is waiting on keeps until the gate admits the space.
@@ -331,11 +330,11 @@ committed, failed or been abandoned. To move a space, seal its gate, await
 admitted, and nothing commits after it. `GateTable` is a gate the operator sets
 directly. Its epochs only grow, including after it forgets a space.
 
-`Interconnect::spaces` returns a `SpaceControl` for the server that accepts
-the interconnect. Its `evict_space` closes every file the server holds open for
-a space the gate refuses, once `drained` resolves and the space's writer is
-free, and leaves its database checkpointed with an empty WAL. The space's own
-files then hold all of it: its registration, its data directory and its restore
+`Interconnect::spaces` returns a `SpaceControl` for the server that accepts the
+interconnect. Its `evict_space` closes every file the server holds open for a
+space the gate refuses, once `drained` resolves and the space's writer is free,
+and leaves its database checkpointed with an empty WAL. The space's own files
+then hold all of it: its registration, its data directory and its restore
 journal. A deployment without a catalog imports a space from those three alone.
 The server forgets an evicted space as if it had exited: a session subscribed to
 it must subscribe again, and the next request the gate admits reopens it from
@@ -349,10 +348,10 @@ still starts. Without a gate, opening a directory recovers every such space.
 
 A router verifies its client's `open` with
 `lifecycle::chain::verify_routed_open`, given the statement the client signed
-(`open_bytes` of the router's nonce, the identity its `challenge` named, and
-the authority). It accepts only an `open` with no chain and no scope, since
-the header can name nothing more than the principal, and returns that
-principal. The verification needs only `commonfabric-core-identity` and the
-session types of `commonfabric-core-protocol` with default features off; a
-crate holding `lifecycle::chain`'s verification alone would give a router
-the verifier without this crate's storage and HTTP dependencies.
+(`open_bytes` of the router's nonce, the identity its `challenge` named, and the
+authority). It accepts only an `open` with no chain and no scope, since the
+header can name nothing more than the principal, and returns that principal. The
+verification needs only `commonfabric-core-identity` and the session types of
+`commonfabric-core-protocol` with default features off; a crate holding
+`lifecycle::chain`'s verification alone would give a router the verifier without
+this crate's storage and HTTP dependencies.
