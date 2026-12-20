@@ -1946,7 +1946,6 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
   const release = await parsedWorkflow("compiled-row-publish.yml");
   const { build, publish, "build-macos-arm64": mac } = release.jobs;
   assertEquals((release.on.push as { branches: string[] }).branches, [
-    "compiled-row/v2",
     "main",
   ]);
   assertEquals(build["runs-on"], "ubuntu-24.04");
@@ -1954,17 +1953,14 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
   assertEquals(release.jobs.test["continue-on-error"], undefined);
   assertEquals(publish.needs, ["build", "test"]);
   assertEquals(mac.needs, undefined);
-  assertEquals(
-    mac["continue-on-error"],
-    "${{ github.ref == 'refs/heads/compiled-row/v2' }}",
-  );
+  assertEquals(mac["continue-on-error"], undefined);
   assertEquals(mac["runs-on"], "macos-latest");
   assertEquals(mac.env?.MACOSX_DEPLOYMENT_TARGET, "14.0");
   assert(mac.steps!.some((step) => step.run?.includes("aarch64-apple-darwin")));
   for (const job of [build, mac, publish]) {
     assertEquals(
       job.if,
-      "github.ref == 'refs/heads/compiled-row/v2' || github.ref == 'refs/heads/main'",
+      "github.ref == 'refs/heads/main'",
     );
   }
   for (
@@ -1999,6 +1995,25 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
     assertStringIncludes(summary.run!, "ref: $ENV.GITHUB_REF");
     assertStringIncludes(summary.run!, "binary_sha256");
   }
+});
+
+test("Watershed receives successful main publications", async () => {
+  const release = await parsedWorkflow("compiled-row-publish.yml");
+  const notify = await parsedWorkflow("notify-watershed.yml");
+  assertEquals(notify.on.workflow_run, {
+    workflows: [release.name],
+    types: ["completed"],
+    branches: ["main"],
+  });
+  const condition = notify.jobs.notify.if!;
+  for (
+    const guard of [
+      "conclusion == 'success'",
+      "head_branch == 'main'",
+      "head_repository.full_name == github.repository",
+      "path == '.github/workflows/compiled-row-publish.yml'",
+    ]
+  ) assertStringIncludes(condition, "github.event.workflow_run." + guard);
 });
 
 test("the release workload uploads JSON Lines separately from the dashboard report", async () => {
