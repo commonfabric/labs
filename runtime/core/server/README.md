@@ -199,6 +199,14 @@ read a bounded page from SQLite without promoting the collection into the
 resident image. Public pages can be shared at the same generation and batch.
 Each recipient still passes its own authority and release checks.
 
+A viewer's projection can retain up to 256 decoded storage rows with an
+estimated size of up to 1 MiB. These rows count toward the projection's existing
+limits. Each read still selects live IDs and checks visibility and references
+before building a fresh page. An edit to an inspected relation invalidates the
+projection. For a scoped ID lookup, the expiry index can prove that no row has
+expired on the same snapshot. Otherwise SQLite filters expired rows before
+applying the limit.
+
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads and handler inputs
 with a full load of the instance. The server panics if the two evaluations
 disagree on rows, labels, positions, dependencies, or bounds. The comparison
