@@ -499,6 +499,24 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(t.array())
     }
+    fn equality_overlap(&mut self, l: &Ty, r: &Ty) -> Result<bool> {
+        for (value, other) in [(l, r), (r, l)] {
+            // A literal need only fit the constraint to be a possible value
+            // of T. Distinct parameters with the same bound stay distinct.
+            let target = match value {
+                T::Literal(_) | T::Numeric(_) | T::IntLiteral(_) | T::Boolean(_) => {
+                    other.upper_bound()
+                }
+                _ => other,
+            };
+            if self.assignable(value, target)?
+                || matches!((value, target), (T::Literal(_), T::Text))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn binary(&mut self, op: &str, l: Ty, r: Ty, s: Span) -> Result<Ty> {
         let operand = |t: &Ty| {
             let t = t.upper_bound();
@@ -510,16 +528,7 @@ impl<'a> Checker<'a, '_> {
         };
         let (a, b) = (operand(&l), operand(&r));
         match op {
-            "===" | "!=="
-                if self.assignable(&l, &r)?
-                    || self.assignable(&r, &l)?
-                    || matches!(
-                        (&l, &r),
-                        (T::Literal(_), T::Text) | (T::Text, T::Literal(_))
-                    ) =>
-            {
-                Ok(T::Bool)
-            }
+            "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
             "===" | "!==" if a == b => Err(self.error(s, "compared literals have no overlap")),
             "<" | ">" | "<=" | ">=" if a == b && matches!(a, T::String | T::Number | T::Int) => {
                 Ok(T::Bool)

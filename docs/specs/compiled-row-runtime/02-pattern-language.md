@@ -1460,8 +1460,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
   at its declaration, including when unused. Each type parameter stands
   for a distinct type. A constraint permits reads of fields its bound
   declares, arithmetic and ordering operations the bound supports and
-  assignment to the bound. A value of the bound alone cannot stand for
-  the parameter. This rule also applies to the result of a compound assignment.
+  assignment to the bound. A parameter can compare equal to a literal
+  that fits its bound. A value of the bound alone cannot stand for the
+  parameter. This rule also applies to the result of a compound assignment.
   A generic function is a named module-level declaration. Each use also
   checks the body or expands the type with the actual arguments substituted.
   The compiler checks a declared default against its constraint. Supply

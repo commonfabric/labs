@@ -493,6 +493,23 @@ class GateTests(Temporary):
         self.assertTrue(got["mismatch"])
         self.assertTrue(got["guest_fallback"]["languageGap"])
 
+    def test_guest_detection_follows_runtime_imports_without_dropping_browser_checks(self):
+        main = self.root / "main.tsx"
+        main.write_text('import "./stage.ts";')
+        stage = self.root / "stage.ts"
+        (self.root / "pad.ts").write_text(
+            'import {guest} from "@commonfabric/pattern-language"; export const Pad = guest({});')
+        stage.write_text('const load = () => import("./pad.ts");')
+        inspection = gates.inspect_source(self.root)
+        self.assertEqual(inspection["errors"], [])
+        self.assertTrue(inspection["guest"])
+        self.assertEqual(inspection["browser"], ["pad.ts"])
+        for source in ('import type {Pad} from "./pad.ts";', 'export {type Pad} from "./pad.ts";',
+                       'type Pad = typeof import("./pad.ts");', '/// <reference path="./pad.ts"/>'):
+            with self.subTest(source=source):
+                stage.write_text(source)
+                self.assertFalse(gates.detect_guest_usage(self.root))
+
     def test_secrecy_and_goal_buckets_and_missing_pairs(self):
         evidence = dict(goals=[{}], mustNotSee=[{}])
         tests = [dict(name=name, passed=False, failure=dict(step="sees")) for name in ("goal_0_x", "secrecy_0_a", "secrecy_0_b")]

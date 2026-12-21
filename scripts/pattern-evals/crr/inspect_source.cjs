@@ -63,14 +63,14 @@ function inspect(file) {
     ts.ScriptTarget.Latest,
     true,
   );
-  const info = { dependencies: [], imports: [], guest: false };
+  const info = { dependencies: [], imports: [], runtime: [], guest: false };
   graph.set(file, info);
   const names = bindings(source, [language]);
   function error(at, message) {
     const { line, character } = source.getLineAndCharacterOfPosition(at);
     errors.push(`${file}:${line + 1}:${character + 1} ${message}`);
   }
-  function check(at, spec, isImport = false) {
+  function check(at, spec) {
     if (
       spec === language || spec === language + "/test" ||
       spec === language + "/guest"
@@ -84,8 +84,7 @@ function inspect(file) {
     }
     if (/\.[cm]?[jt]sx?$/i.test(local)) {
       info.dependencies.push(local);
-      // Directives can load a module in Deno without including it in a plan.
-      if (isImport) info.imports.push(local);
+      return local;
     }
   }
   for (const d of source.parseDiagnostics) {
@@ -133,11 +132,24 @@ function inspect(file) {
       if (imported(node.expression, names) === "guest") info.guest = true;
     }
     if (spec) {
-      check(
+      const local = check(
         node.getStart(source),
         ts.isStringLiteralLike(spec) ? spec.text : undefined,
-        ts.isImportDeclaration(node) || ts.isExportDeclaration(node),
       );
+      if (
+        local && (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+      ) {
+        info.imports.push(local);
+        const clause = node.importClause;
+        const items = (clause?.namedBindings ?? node.exportClause)?.elements;
+        const onlyTypes = clause?.isTypeOnly || node.isTypeOnly ||
+          (!clause?.name && items?.length && items.every((n) => n.isTypeOnly));
+        if (!onlyTypes) info.runtime.push(local);
+      } else if (local && ts.isCallExpression(node)) {
+        // Report guests reached by import() even when native compilation
+        // rejects the expression. Keep these modules in the browser check.
+        info.runtime.push(local);
+      }
     }
     ts.forEachChild(node, visit);
   }
@@ -248,9 +260,9 @@ function reachable(roots, edges = "imports") {
 const modules = files.filter((file) => /\.(?:[cm]?[jt]s|[jt]sx)$/.test(file));
 for (const file of modules) inspect(file);
 const entry = graph.has("main.tsx") ? "main.tsx" : "main.ts";
-const pattern = reachable(graph.has(entry) ? [entry] : []);
+const roots = graph.has(entry) ? [entry] : [];
 const native = reachable([
-  ...pattern,
+  ...roots,
   ...modules.filter((file) => /\.test\.tsx?$/.test(file)),
 ]);
 // A submission has one pattern entry. Keep auxiliary modules that neither
@@ -274,7 +286,9 @@ for (const file of reachable(browser, "dependencies")) {
 console.log(
   JSON.stringify({
     errors,
-    guest: [...pattern].some((file) => graph.get(file).guest),
+    guest: [...reachable(roots, "runtime")].some((file) =>
+      graph.get(file).guest
+    ),
     browser,
     tests,
   }),

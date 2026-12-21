@@ -478,6 +478,34 @@
     ],
     [
       "ok",
+      "function isOne<T extends number>(x:T){return x===1} const result=isOne(2)"
+    ],
+    [
+      "ok",
+      "function other<T extends 'red'|'blue'>(x:T){return 'blue'!==x}"
+    ],
+    [
+      "ok",
+      "function other<T extends bigint>(x:T){return 3n!==x}"
+    ],
+    [
+      "ok",
+      "function enabled<T extends boolean>(x:T){return x===true}"
+    ],
+    [
+      "Type error",
+      "function isTwo<T extends 1>(x:T){return x===2}"
+    ],
+    [
+      "Type error",
+      "function other<T extends 'red'|'blue'>(x:T){return 'green'===x}"
+    ],
+    [
+      "Type error",
+      "function equal<T extends number,U extends number>(x:T,y:U){return x===y}"
+    ],
+    [
+      "ok",
       "function maybe<T extends string>(x:T):T|null|undefined{return x}"
     ],
     [

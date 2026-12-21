@@ -181,9 +181,11 @@ toward the verdict alongside infrastructure and subsequent checks. Each
 snapshot. The saved pattern includes the final lock if compilation succeeded.
 
 `summary.json` and `summary.md` aggregate tier and spec pass rates, elapsed
-phase totals, exact rule counts and expected versus observed guest usage.
-Surface mismatches are review flags. Review every guest, including expected
-ones, against the
+phase totals, exact rule counts and expected versus observed guest usage. Guest
+detection follows runtime imports from the pattern entry, including literal
+`import()` calls even when the compiler rejects them. Type-only imports and
+reference directives do not count as guest usage. Surface mismatches are review
+flags. Review every guest, including expected ones, against the
 [native view backlog](../../../docs/plans/pattern-creation-eval/native-view-gaps.md).
 Use `guest_fallback.json` and the guest's actual inputs, verbs and controls to
 identify the smallest part that needs a frame. Histograms include diagnostic
