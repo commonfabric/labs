@@ -50,6 +50,9 @@ interface Blueprint {
   readonly slots: readonly Path[];
   readonly events: readonly EventTarget[];
   readonly forms: readonly Path[];
+
+  /** Paths whose static transitions need a preference check on each clone. */
+  readonly transitions: readonly Path[];
 }
 
 const BLOCKED_TAGS = new Set([
@@ -91,6 +94,7 @@ export function compileTemplate(
   const slots: Path[] = [];
   const events: EventTarget[] = [];
   const forms: Path[] = [];
+  const transitions: Path[] = [];
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const spaceActs: Path[] = [];
   let rejectedConstants = false;
@@ -249,6 +253,11 @@ export function compileTemplate(
               });
             } else if (!writeAttribute(element, name, value)) {
               rejectedConstants = true;
+            } else if (
+              name.toLowerCase() === "style" &&
+              element.style.getPropertyValue?.("transition")
+            ) {
+              transitions.push(path);
             }
           }
         }
@@ -277,6 +286,7 @@ export function compileTemplate(
     slots,
     events,
     forms,
+    transitions,
   };
 }
 

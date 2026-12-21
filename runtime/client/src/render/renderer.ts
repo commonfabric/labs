@@ -16,6 +16,7 @@ import type {
   RenderEvent,
   RenderIssue,
 } from "./change.ts";
+import { observeTransitions } from "./css.ts";
 import type {
   DomContainer,
   DomElement,
@@ -270,6 +271,7 @@ export interface RendererOptions {
 export class Renderer {
   readonly #document: DomHost;
   readonly #root: DomContainer;
+  readonly #observeTransitions: ReturnType<typeof observeTransitions>;
   readonly #options: RendererOptions;
   readonly #templates = new Map<string, Map<number, TemplateEntry>>();
   readonly #instances = new Map<InstanceId, Mounted>();
@@ -289,6 +291,7 @@ export class Renderer {
   ) {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
+    this.#observeTransitions = observeTransitions(document);
     this.#root = root;
     this.#options = options;
     this.#startComposition = (event) => {
@@ -528,6 +531,11 @@ export class Renderer {
       blueprint.tree.cloneNode(true);
     const holes = new Map<HoleId, readonly HoleWriter[]>();
     const components = this.#options.components;
+    const styleChanged = (element: DomElement) =>
+      this.#observeTransitions?.(element, cleanups);
+    for (const path of blueprint.transitions) {
+      styleChanged(atPath(fragment, path) as DomElement);
+    }
     const prepareLinks: (() => void)[] = [];
     const proposals = new Map<DomNode, Record<string, unknown>>();
     for (const path of blueprint.spaceActs) {
@@ -620,6 +628,7 @@ export class Renderer {
                 sink,
                 components,
                 component,
+                styleChanged,
               );
           if (dispose) cleanups.push(dispose);
           return {
@@ -769,6 +778,7 @@ export class Renderer {
           sink,
           components,
           component,
+          styleChanged,
         );
       if (dispose) cleanups.push(dispose);
       if (!write(value)) report({ kind: "sink-violation", templateKey });

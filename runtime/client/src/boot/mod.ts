@@ -90,12 +90,17 @@ async function checksum(state: State, root: Element) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
 }
 
-/** Uses the real template compiler while tracking the elements of each clone. */
+/**
+ * Tracks each clone for adoption. Only the live browser supplies preferences
+ * so the server's media settings cannot alter serialized styles or the digest.
+ */
 function cloning(
   doc: Document,
+  defaultView: Document["defaultView"],
   visit: (fragment: DocumentFragment) => void,
-): DomHost {
+): DomHost & Pick<Document, "defaultView"> {
   return {
+    defaultView,
     get activeElement() {
       return doc.activeElement;
     },
@@ -132,7 +137,7 @@ export async function firstScreen(
   const elements: Element[] = [];
   const root = doc.createElement("main");
   const renderer = new Renderer(
-    cloning(doc, (fragment) => {
+    cloning(doc, null, (fragment) => {
       for (const node of fragment.querySelectorAll("*")) elements.push(node);
     }),
     root,
@@ -196,7 +201,7 @@ export async function adoptFirst(
   ) throw new Error("Unrelated first screen");
   const elements = Array.from(root.querySelectorAll("*"));
   let next = 0;
-  const document = cloning(doc, (fragment) => {
+  const document = cloning(doc, doc.defaultView, (fragment) => {
     if (next >= state.order.length) return;
     const nodes = Array.from(fragment.querySelectorAll("*"));
     const live = nodes.map(() => elements[state.order[next++]]);
