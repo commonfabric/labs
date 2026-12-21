@@ -431,10 +431,6 @@ impl<'a> Checker<'a, '_> {
                                 .facts
                                 .presentations
                                 .contains_key(&(self.file.clone(), p.key.span().start))
-                            && !k
-                                .strip_prefix('[')
-                                .and_then(|s| s.strip_suffix(']'))
-                                .is_some_and(|name| crate::PRESENTATION_SYMBOLS.contains(&name))
                         {
                             return Err(self.error(p.span, &format!("unexpected field {k}")));
                         }

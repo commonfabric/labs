@@ -22,6 +22,13 @@ def guards():
     reply = response(cfg["verbs"]["lock"], env, op="gesture", event=secrets.token_hex(32), review={})
     assert "Unknown session operation" in reply["message"], reply
     try:
+        registration = json.loads(original)
+        targets = registration["graph"]["presentations"]
+        assert targets["[UI.terminal]"] == "native_terminal"
+        targets["[UI.terminal]"] = targets["[UI.swiftUI]"]
+        file.write_text(json.dumps(registration))
+        check(response(cfg["follow"], env))
+        print("Terminal refused a mismatched SwiftUI query binding", flush=True)
         for key in ("surface", "action", "integrity"):
             registration = json.loads(original)
             mounts = registration["graph"]["mounts"]

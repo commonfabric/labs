@@ -480,27 +480,6 @@ export const plainAuthoringMatrix: readonly AuthoringCase[] = [
     ),
   },
   {
-    exports: "UIterminal UIswift UIandroid UIwidget UIgpu",
-    test: admitted(
-      `
-      import { UI, UIterminal, UIswift, UIandroid, UIwidget, UIgpu } from "@commonfabric/pattern-language";
-      export function probe() {
-        const page = {
-          [UI]: "web",
-          [UIterminal]: "terminal",
-          [UIswift]: "swift",
-          [UIandroid]: "android",
-          [UIwidget]: "widget",
-          [UIgpu]: "gpu",
-        };
-        return [page[UI], page[UIterminal], page[UIswift], page[UIandroid], page[UIwidget], page[UIgpu]];
-      }
-      `,
-      ["web", "terminal", "swift", "android", "widget", "gpu"],
-      { probes: [{ name: "probe", inputs: () => ({ args: [] }) }] },
-    ),
-  },
-  {
     exports: "Opened RowRef TITLE open",
     test: admitted(
       `

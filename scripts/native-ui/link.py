@@ -43,24 +43,35 @@ def register(grant, alias, catalog):
         name: [p["name"] for p in port["parameters"]]
         for name, port in original.items() if port.get("parameters")
     }
+    # The spread must preserve every provider route, including named JSX
+    # views. Internal queries cannot silently shadow an existing export.
+    require("[UI]" in original, "Missing original view")
+    composed = {}
+    for name, port in original.items():
+        delegated = local.get(name, {})
+        require(delegated.get("origin") and delegated.get("address") == port["address"],
+                "Changed provider export " + name)
+        composed[name] = delegated["address"]
     require(one(read(local["owner"]["address"])) == grant["source"], "Invalid owner")
-    require(one(read(local["[UI]"]["address"])) == grant["source"], "Changed web mount")
-    composed = {name: item["address"] for name, item in original.items()}
-    routes = [
-        ("android", "[UIandroid]"),
-        ("widget", "[UIwidget]"),
-        ("terminal", "[UIterminal]"),
-        ("swiftUI", "[UIswift]"),
-        ("gpu", "[UIgpu]"),
-        ("web", "webPanel"),
-    ]
-    routes = [(target, key) for target, key in routes if key in local]
-    for _, key in routes:
-        require(key not in composed, "Would shadow provider export")
-        composed[key] = local[key]["address"]
-    print(alias, "provider exports", len(original), "effective routes", len(composed))
     graph = json.loads(one(read(local["composition"]["address"])))
     require(graph["version"] == 1 and graph["forward"], "Invalid graph")
+    routes = []
+    views = {}
+    for key, query in graph["presentations"].items():
+        if key == "webPanel":
+            target = "web"
+            expected = key
+        else:
+            require(key.startswith("[UI.") and key.endswith("]"), "Invalid target")
+            target = key[4:-1]
+            require(target in catalog["names"] and target != "web", "Unknown target")
+            expected = "native_" + target
+        require(query == expected and query in local, "Invalid presentation query")
+        require("origin" not in local[query], "Expected a local presentation query")
+        views[key] = local[query]
+        routes.append((target, key))
+        composed[query] = views[key]["address"]
+    print(alias, "provider exports", len(original), "effective routes", len(composed))
     for _, op in graph["lets"]:
         fn, key, *args = op
         if fn in ("rows", "query", "scalar"):
@@ -144,7 +155,7 @@ def register(grant, alias, catalog):
     try:
         if reviewed:
             for _, slot in routes:
-                one(read(local[slot]["address"], 0, count=1))
+                one(read(views[slot]["address"], 0, count=1))
     except Exception:
         registration.unlink()
         raise
@@ -155,10 +166,10 @@ def register(grant, alias, catalog):
                 dict(
                     slot=slot,
                     grant=grant,
-                    review=dict(view=str(local[slot]["id"]), verb=str(reviewed["id"]))
+                    review=dict(view=str(views[slot]["id"]), verb=str(reviewed["id"]))
                     if reviewed else None,
                     template=graph.get("mounts", {}).get(slot),
-                    follow=local[slot]["address"],
+                    follow=views[slot]["address"],
                     web=original["[UI]"]["address"],
                     verbs={v: original[v]["address"] for v in grant["verbs"]},
                     viewer=catalog["names"][target],

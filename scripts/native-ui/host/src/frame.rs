@@ -128,7 +128,10 @@ impl Frame {
                 || !action.is_empty()
                 || n["1"] != false
                 || !(100..=1200).contains(&size)
-                || !matches!(ctx.pin["slot"].as_str(), Some("[UIswift]" | "[UIandroid]"))
+                || !matches!(
+                    ctx.pin["slot"].as_str(),
+                    Some("[UI.swiftUI]" | "[UI.android]")
+                )
             {
                 return Err("Invalid web view".into());
             }

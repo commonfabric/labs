@@ -26,12 +26,12 @@ export const Topics = pattern((s:PatternState<State>)=>({
 "#;
 
 const PRESENTER: &str = r#"
-import {pattern,UI,UIterminal,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
 interface Input { page: InstanceRef<{level:number; saved:boolean}> }
 interface View { bind_review:string }
 export const Panel = pattern((s:PatternState<Input>)=>({
-  [UI]:s.page, owner:s.page,
-  [UIterminal]:(view:View)=>({
+  ...s.page, owner:s.page,
+  native_terminal:(view:View)=>({
     action:"", key:"", kind:"tui-stack",
     children:{s000:{action:view.bind_review,children:false,key:"",kind:"trusted-slot"}}
   })
@@ -155,8 +155,8 @@ async fn signed_presenter_gesture_uses_the_provider_verb_despite_a_mounted_handl
     let source = format!("{base}{}", hex::encode(instance));
     let address = format!("{base}{}", hex::encode(panel_id.as_bytes()));
     let verb = parse_lenient(&format!("{source}/file"), None).unwrap();
-    let output = parse_lenient(&format!("{address}/%5BUIterminal%5D"), None).unwrap();
-    let slot = "[UIterminal]";
+    let output = parse_lenient(&format!("{address}/native_terminal"), None).unwrap();
+    let slot = "[UI.terminal]";
     let template = json!({"version":2,"slot":slot,"verb":"file","field":"level",
         "disabledBy":"saved","action":"Save","surface":"SaveSurface","integrity":"SaveSurface",
         "minimum":0,"maximum":100});
@@ -167,8 +167,7 @@ async fn signed_presenter_gesture_uses_the_provider_verb_despite_a_mounted_handl
     fs::create_dir(&folder).unwrap();
     let register = |spec: &Json| {
         let mut cfg = grant.clone();
-        cfg["graph"] =
-            json!({"actions":{},"lets":[],"reviewVerb":"file","mounts":{(slot):spec.to_string()}});
+        cfg["graph"] = json!({"presentations":{(slot):"native_terminal"},"actions":{},"lets":[],"reviewVerb":"file","mounts":{(slot):spec.to_string()}});
         fs::write(
             folder.join(hex::encode(panel_id.as_bytes())),
             serde_json::to_vec(&cfg).unwrap(),

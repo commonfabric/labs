@@ -254,10 +254,10 @@ impl Session {
         }
         let slot = match target {
             "web" => "webPanel",
-            "android" => "[UIandroid]",
-            "widget" => "[UIwidget]",
-            "terminal" => "[UIterminal]",
-            "swiftUI" => "[UIswift]",
+            "android" => "[UI.android]",
+            "widget" => "[UI.widget]",
+            "terminal" => "[UI.terminal]",
+            "swiftUI" => "[UI.swiftUI]",
             _ => return Err(io::Error::other("Invalid platform")),
         };
         let pin: J =
@@ -609,7 +609,7 @@ struct Subscription {
 fn surface_query(pin: &J, cursor: u64) -> Option<(J, Read)> {
     let mut parameters = vec![1, 0, 0, 0, 3];
     parameters.extend_from_slice(&(cursor as f64).to_le_bytes());
-    (pin["slot"] != "[UIwidget]").then_some((
+    (pin["slot"] != "[UI.widget]").then_some((
         J::Null,
         Read {
             parameters,
@@ -629,7 +629,7 @@ impl Backend for Remote {
                 widget: None,
             });
         }
-        let widget = pin["slot"] == "[UIwidget]";
+        let widget = pin["slot"] == "[UI.widget]";
         let mut parameters = vec![1, 0, 0, 0, 3];
         parameters.extend_from_slice(&(cursor as f64).to_le_bytes());
         let handle = self
@@ -716,9 +716,9 @@ impl Mount {
 
     fn disconnected(&self) -> Result<J> {
         let kind = match self.pin["slot"].as_str() {
-            Some("[UIterminal]") => "tui-text",
-            Some("[UIswift]") => "swift-text",
-            Some("[UIandroid]") => "android-text",
+            Some("[UI.terminal]") => "tui-text",
+            Some("[UI.swiftUI]") => "swift-text",
+            Some("[UI.android]") => "android-text",
             Some("webPanel") => "web-text",
             _ => return Err("View unavailable".into()),
         };
@@ -749,7 +749,7 @@ impl Mount {
             let result = self.bind(&mut session, replica.as_ref(), frames).await;
             let Err(error) = result else { return Ok(()) };
             let error = ClientError::classify(error);
-            if self.pin["slot"] == "[UIwidget]"
+            if self.pin["slot"] == "[UI.widget]"
                 || !matches!(error, ClientError::Unreachable(_) | ClientError::Timeout)
             {
                 return Err(error.into());
@@ -951,7 +951,7 @@ fn decode(receipt: &J, pin: &J, salt: &[u8; 32], status: Status) -> Result<Optio
             salt,
             status == Status::Current,
         )?;
-        if pin["slot"] == "[UIwidget]"
+        if pin["slot"] == "[UI.widget]"
             && (status == Status::Stored
                 || root["kind"] != "widget-stack"
                 || !next.controls.is_empty())
@@ -974,7 +974,7 @@ mod surface_tests {
 
     #[test]
     fn retained_controls_are_inert_and_live_leases_have_distinct_bindings() -> Result<()> {
-        let pin = json!({"slot":"[UIandroid]"});
+        let pin = json!({"slot":"[UI.android]"});
         let button = json!({"0":"select","1":false,"2":"go","3":"android-button",
                             "4":2,"5":"","6":"Read","7":48});
         let packet =
@@ -996,7 +996,7 @@ mod surface_tests {
             query.parameters,
             surface_query(&pin, 0).unwrap().1.parameters
         );
-        let widget = json!({"slot":"[UIwidget]"});
+        let widget = json!({"slot":"[UI.widget]"});
         assert!(surface_query(&widget, 0).is_none());
         assert!(decode(&packet, &widget, &[1; 32], Status::Stored).is_err());
         Ok(())

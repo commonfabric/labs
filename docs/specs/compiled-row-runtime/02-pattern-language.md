@@ -695,10 +695,10 @@ ends.
 ### Views
 
 The [native presentation proposal](09-client-and-rendering.md#native-presentations-proposal)
-uses separate data outputs for native renderers. In the prototype a
+uses the same presentation keys as LANG-52. In the prototype a
 separate presenter returns `...page` and writes overrides such as
-`[UIterminal]` and `[UIswift]`. The lowering pass preserves the original web
-view and compiles the overrides to ordinary data outputs. The provider
+`[UI.terminal]` and `[UI.swiftUI]`. The demo lowers native JSX to
+parameterized data queries and retains the spread for LANG-61. The provider
 declares its protected write once. Each target can bind its own button to
 the exported verb. Cross-plan confirmation remains a proposal under LANG-121
 and LANG-122.

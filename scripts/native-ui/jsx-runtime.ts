@@ -2,7 +2,7 @@
 import type { JSX as WebJSX, Verb } from "@commonfabric/pattern-language";
 
 export const targets = {
-  "[UIandroid]": ["[UIandroid]", [
+  "[UI.android]": ["native_android", [
     "android-column",
     "android-title",
     "android-text",
@@ -11,8 +11,8 @@ export const targets = {
     "android-input",
     "web-view",
   ]],
-  "[UIwidget]": ["[UIwidget]", ["widget-stack", "widget-link"]],
-  "[UIgpu]": ["[UIgpu]", []],
+  "[UI.widget]": ["native_widget", ["widget-stack", "widget-link"]],
+  "[UI.gpu]": ["native_gpu", []],
   webPanel: ["webPanel", [
     "web-stack",
     "web-page",
@@ -25,7 +25,7 @@ export const targets = {
     "web-status",
     "web-link",
   ]],
-  "[UIterminal]": ["[UIterminal]", [
+  "[UI.terminal]": ["native_terminal", [
     "tui-stack",
     "tui-split",
     "tui-pane",
@@ -33,7 +33,7 @@ export const targets = {
     "tui-text",
     "tui-input",
   ]],
-  "[UIswift]": ["[UIswift]", [
+  "[UI.swiftUI]": ["native_swiftUI", [
     "swift-scroll",
     "swift-picker",
     "swift-vstack",

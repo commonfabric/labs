@@ -3,9 +3,7 @@ import {
   type InstanceRef,
   pattern,
   type PatternState,
-  UIandroid,
-  UIswift,
-  UIterminal,
+  UI,
   type Verb,
 } from "@commonfabric/pattern-language";
 
@@ -22,7 +20,7 @@ export default pattern(
 
     return {
       ...page,
-      [UIterminal]: (
+      [UI.terminal]: (
         <tui-stack>
           <tui-text size={3} text="Studio light" style="gold" />
           <tui-pane text="Dimmer">
@@ -49,7 +47,7 @@ export default pattern(
           />
         </tui-stack>
       ),
-      [UIswift]: (
+      [UI.swiftUI]: (
         <swift-vstack size={18}>
           <swift-text style="muted" text="Studio light" />
           <swift-text
@@ -77,7 +75,7 @@ export default pattern(
           />
         </swift-vstack>
       ),
-      [UIandroid]: (
+      [UI.android]: (
         <android-column text="Studio light">
           <android-title text={String(page.level) + "% brightness"} />
           <android-button action={set} value={20} text="Low" />

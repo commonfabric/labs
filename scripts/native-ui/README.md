@@ -74,8 +74,8 @@ bash scripts/native-ui/Demo.command --mobile android
 ```
 
 Select Topics or Studio light in the app. Add the Fabric widget from the system
-widget picker. The card presentation exports `[UIwidget]` separately from
-`[UIandroid]` and `[UIswift]`. For the fictional board the mobile launcher
+widget picker. The card presentation exports `[UI.widget]` separately from
+`[UI.android]` and `[UI.swiftUI]`. For the fictional board the mobile launcher
 offers a reviewed grant of reader access to `everyone` on the disposable server.
 A snapshot import stays private and cannot populate a widget.
 
@@ -210,8 +210,8 @@ layout, ordered passes and GLSL files in one local package. Each mounted surface
 carries that SHA-256 digest. CSS belongs to the browser host.
 
 - [Topics](authored/Topics.tsx) mounts `constellation(view)` inside the
-  `webPanel` split layout and the `[UIswift]` scroll view. Its `[UIgpu]` root is
-  just that call. The original `[UI]` forwards to the provider.
+  `webPanel` split layout and the `[UI.swiftUI]` scroll view. Its `[UI.gpu]`
+  root is just that call. The original `[UI]` forwards to the provider.
 - [Card](authored/Card.tsx) is a separate presentation with its own installation
   and subscription. It consumes activity and revision only and has no write
   grants. Selecting a point changes the cursor.
@@ -260,10 +260,12 @@ The app owns a Rust session. Ratatui calls it directly. Swift and Android use
 the C ABI and Android adds JNI. One reader can keep three kinds of subscriptions
 open together.
 
-- A presentation such as `[UIswift]` returns a platform-specific tree. These
-  data outputs are distinct from named JSX views such as `[UI.swiftUI]`. The
-  compiler checks JSX on each named view, including where TypeScript infers one
-  symbol index for several computed keys.
+- Write native overrides alongside `...page` with the imported `UI`. The demo
+  lowers `[UI.terminal]`, `[UI.swiftUI]`, `[UI.android]`, `[UI.widget]` and
+  `[UI.gpu]` to parameterized data queries. For example, the SwiftUI host
+  selects `[UI.swiftUI]` and follows the installed `native_swiftUI` query. The
+  wrapper delegates the provider's other exports through the pattern compiler.
+  Ordinary named JSX views keep their own render protocol.
 - Application code follows named exports. The [reading list](headless/main.tsx)
   exposes only data and an ordinary verb. The native Topics screen uses the
   provider's activity, detail and comment exports directly.

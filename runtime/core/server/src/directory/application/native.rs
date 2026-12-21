@@ -334,12 +334,8 @@ pub(super) fn arguments(
     let Some(output) = installed.plan.interface.outputs.get(&req.view) else {
         return Some(None);
     };
-    let name = String::from_utf16(&output.name.current.to_utf16()).ok()?;
-    let symbol = name.strip_prefix('[').and_then(|key| key.strip_suffix(']'));
-    if name != "webPanel"
-        && !symbol
-            .is_some_and(|key| commonfabric_core_compiler::PRESENTATION_SYMBOLS.contains(&key))
-    {
+    let query = String::from_utf16(&output.name.current.to_utf16()).ok()?;
+    if query != "webPanel" && !query.starts_with("native_") {
         return Some(None);
     }
     // Only the installer can add a presentation to this space. A client
@@ -352,14 +348,21 @@ pub(super) fn arguments(
         .join(hex(&p.policy.instance));
     let bytes = match std::fs::read(file) {
         Ok(bytes) => bytes,
-        // An ordinary data export may also be named webPanel.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "webPanel" => {
-            return Some(None);
-        }
+        // These are ordinary query names outside an installed presentation.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
         Err(_) => return None,
     };
     let cfg: J = serde_json::from_slice(&bytes).ok()?;
     let g = &cfg["graph"];
+    // A named JSX view and its native data query have distinct wire types.
+    // Only the installed graph can bind the query to a native slot.
+    let name = match query.strip_prefix("native_") {
+        Some(target) => format!("[UI.{target}]"),
+        None => query.clone(),
+    };
+    if g["presentations"][&name] != query {
+        return None;
+    }
     let source = cfg["source"].as_str()?;
     let base = parse_strict(source).ok()?;
     let Some(Entity::Row(addr)) = base.entity().cloned() else {
@@ -591,7 +594,7 @@ pub(super) fn arguments(
         && p.labels.resolve(&edge).ok()?.confidentiality().is_empty();
     // A launcher can retain a widget after the caller loses access. Only
     // public projections from a read-only installation may cross this boundary.
-    let widget = name == "[UIwidget]";
+    let widget = name == "[UI.widget]";
     if widget
         && (!public
             || !super::super::views::members_label(live)

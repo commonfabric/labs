@@ -1,5 +1,5 @@
 // Syntax experiment. Only transform the named target properties.
-// The row compiler retains the target keys and the mounted provider reference.
+// The wrapper delegates to the provider and adds ordinary queries for native hosts.
 import { sha256 } from "@commonfabric/content-hash";
 import ts from "typescript";
 
@@ -32,15 +32,50 @@ function bundleScene() {
   Deno.writeTextFileSync(dst + ".assets", bundle);
   return digest;
 }
-const input = Deno.readTextFileSync(src);
-
-const file = ts.createSourceFile(
-  src,
-  input,
-  ts.ScriptTarget.Latest,
-  true,
-  ts.ScriptKind.TSX,
+// Bind names in the presenter without loading or executing its imports.
+// A local variable called UI cannot stand in for a presentation key.
+const options = {
+  noLib: true,
+  noResolve: true,
+  types: [],
+  jsx: ts.JsxEmit.Preserve,
+};
+const program = ts.createProgram(
+  [src],
+  options,
+  ts.createCompilerHost(options, true),
 );
+const file = program.getSourceFile(src)!;
+const checker = program.getTypeChecker();
+
+function presentationKey(name: ts.PropertyName): string {
+  if (ts.isIdentifier(name) && name.text === "webPanel") return name.text;
+  if (
+    ts.isComputedPropertyName(name) &&
+    ts.isPropertyAccessExpression(name.expression)
+  ) {
+    const access = name.expression;
+    if (ts.isIdentifier(access.expression) && !access.questionDotToken) {
+      const binding = checker.getSymbolAtLocation(access.expression)
+        ?.declarations?.[0];
+      if (
+        binding && ts.isImportSpecifier(binding) && !binding.isTypeOnly &&
+        (binding.propertyName ?? binding.name).text === "UI"
+      ) {
+        const clause = binding.parent.parent;
+        const module = clause.parent.moduleSpecifier;
+        if (
+          !clause.isTypeOnly && ts.isStringLiteral(module) &&
+          module.text === "@commonfabric/pattern-language"
+        ) {
+          return `[UI.${access.name.text}]`;
+        }
+      }
+    }
+  }
+  throw Error("Expected a static member of the imported UI");
+}
+
 // Inline a local scene component without running the imported module. The
 // component receives the same view and action bindings as its enclosing target.
 const components = new Map<string, ts.Expression>();
@@ -190,7 +225,7 @@ function emit(n: ts.Node, tags?: readonly string[]): string {
     tags && ts.isCallExpression(n) && components.has(n.expression.getText())
   ) {
     if (
-      !["[UIswift]", "[UIgpu]", "webPanel"].includes(active) ||
+      !["[UI.swiftUI]", "[UI.gpu]", "webPanel"].includes(active) ||
       tags === sceneTags ||
       n.arguments.length !== 1 || n.arguments[0].getText() !== "view"
     ) throw Error("Invalid scene mount");
@@ -243,7 +278,7 @@ function emit(n: ts.Node, tags?: readonly string[]): string {
       }
       const name = a.name.getText(file);
       if (!Object.hasOwn(attrs, name)) throw Error("Unknown prop " + name);
-      if (active === "[UIwidget]" && name === "action") {
+      if (active === "[UI.widget]" && name === "action") {
         throw Error("Widget controls must be links");
       }
       const init = a.initializer;
@@ -452,6 +487,7 @@ if (!ts.isArrowFunction(main) || !ts.isBlock(main.body)) {
 }
 const actions: Record<string, unknown> = {};
 const lets: unknown[] = [];
+const presentations: Record<string, string> = {};
 const outputs: string[] = [];
 for (const stmt of main.body.statements) {
   if (ts.isVariableStatement(stmt)) {
@@ -484,16 +520,18 @@ for (const stmt of main.body.statements) {
     }
     for (const p of props) {
       if (!ts.isPropertyAssignment(p)) throw Error("Expected named overrides");
-      const key = p.name.getText();
+      const key = presentationKey(p.name);
       if (!Object.hasOwn(targets, key)) {
         throw Error("Only target overrides are supported");
       }
+      if (Object.hasOwn(presentations, key)) throw Error("Duplicate target");
+      presentations[key] = targets[key][0];
       active = key;
       root = ts.isParenthesizedExpression(p.initializer)
         ? p.initializer.expression
         : p.initializer;
       outputs.push(
-        key + ": (view: View) => " +
+        targets[key][0] + ": (view: View) => " +
           emit(p.initializer, targets[key][1]),
       );
     }
@@ -508,6 +546,7 @@ const plan = {
   ...(mounted ? { mounts, reviewVerb } : {}),
   version: 1,
   forward: true,
+  presentations,
   lets,
   actions,
   view: view ? fields(view.members) : null,
@@ -530,10 +569,10 @@ Deno.writeTextFileSync(
   dst,
   "// @jsxImportSource @commonfabric/pattern-language\n" +
     "// @jsxImportSourceTypes @commonfabric/pattern-language\n" +
-    'import { type InstanceRef, pattern, type PatternState, UI, UIgpu, UIswift, UIterminal, UIandroid, UIwidget } from "@commonfabric/pattern-language";\n' +
+    'import { type InstanceRef, pattern, type PatternState } from "@commonfabric/pattern-language";\n' +
     types +
     "\ninterface Input {page: InstanceRef<{" + scalars.join(" ") + "}>}\n" +
-    "export default pattern((s: PatternState<Input>)=>{ const {page}=s; return { [UI]:page, owner:page, composition:" +
+    "export default pattern((s: PatternState<Input>)=>{ const {page}=s; return { ...page, owner:page, composition:" +
     JSON.stringify(JSON.stringify(plan)) + "," + outputs.join(",") +
     " }; });\n",
 );

@@ -63,7 +63,10 @@ if "--verify" in sys.argv:
     variant = E / "office"
     variant.mkdir()
     source = (authored / "authored/Light.tsx").read_text()
-    (E / "Office.tsx").write_text(source.replace("Lock this light", "Keep office brightness"))
+    source = source.replace("Lock this light", "Keep office brightness")
+    # The imported UI may have a local name. Pins still identify the same targets.
+    source = source.replace("  UI,", "  UI as Display,").replace("[UI.", "[Display.")
+    (E / "Office.tsx").write_text(source)
     sp.run(
         ["deno", "run", "--frozen", "--allow-env", "--allow-read", "--allow-write",
          "lower.ts", E / "Office.tsx", variant / "main.tsx"],
@@ -104,7 +107,7 @@ for alias, app in apps:
         }
         grant["windows"] = {"webPanel": window}
         if alias == "topics":
-            grant["windows"]["[UIgpu]"] = window
+            grant["windows"]["[UI.gpu]"] = window
     from link import register
 
     register(grant, alias, catalog)

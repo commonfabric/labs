@@ -5,10 +5,7 @@ import {
   pattern,
   type PatternState,
   type RowRef,
-  UIandroid,
-  UIgpu,
-  UIswift,
-  UIterminal,
+  UI,
   type Verb,
 } from "@commonfabric/pattern-language";
 
@@ -123,7 +120,7 @@ export default pattern(
     };
     return {
       ...page,
-      [UIterminal]: (
+      [UI.terminal]: (
         <tui-stack>
           <tui-text
             size={2}
@@ -173,7 +170,7 @@ export default pattern(
           />
         </tui-stack>
       ),
-      [UIswift]: (
+      [UI.swiftUI]: (
         <swift-scroll>
           <swift-vstack size={16}>
             <swift-hstack>
@@ -229,7 +226,7 @@ export default pattern(
           </swift-vstack>
         </swift-scroll>
       ),
-      [UIandroid]: (
+      [UI.android]: (
         <android-column text="Topics">
           <android-picker
             text={"Browse " + String(view.items.length) + " discussions"}
@@ -271,7 +268,7 @@ export default pattern(
           <web-view key="original" size={340} text="Open original web view" />
         </android-column>
       ),
-      [UIgpu]: constellation(view),
+      [UI.gpu]: constellation(view),
       webPanel: (
         <web-page
           style="split"

@@ -884,8 +884,12 @@ and verbs the presenter may use. The server checks the edge for the current
 viewer on every evaluation. An announcement grants no access. A missing
 binding, incompatible interface or change of plan requires a new binding.
 
-The host selects a supported output by name and schema. The prototype uses
-`[UIterminal]`, `[UIswift]`, `[UIandroid]`, `[UIwidget]` and `[UIgpu]`.
+The host selects a supported output by name and schema. The prototype
+binds the authored keys `[UI.terminal]`, `[UI.swiftUI]`, `[UI.android]`,
+`[UI.widget]` and `[UI.gpu]` to data queries at installation. For example,
+the terminal follows `native_terminal`. Review evidence uses the authored
+key and the identity of the installed query. Named JSX views use the
+render protocol in LANG-52.
 A presentation that forwards its provider preserves the provider's `[UI]`
 and other exports. Each target has its own vocabulary. A common semantic
 output, such as a card, can be offered separately. An unsupported control
