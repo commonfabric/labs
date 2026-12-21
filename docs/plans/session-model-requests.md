@@ -142,9 +142,11 @@ cargo test --locked -p commonfabric-core-exec --lib --target wasm32-unknown-unkn
 
 ## Work before shipping
 
-1. Exercise the control in a browser with a provider whose completions the
-   test delivers explicitly. Open two tabs as the baker and a third as
-   another person.
+Browser verification requires a trusted control that captures the actual
+preview and gesture. Build that control and an isolated test provider
+before running the following end-to-end checks.
+
+1. Open two browser tabs as the baker and a third as another person.
    Submit distinct prompts, then identical ones. Deliver responses in reverse
    order and observe pending, success and failure in the originating tab.
    At each completion check both other tabs and the unchanged durable store.
