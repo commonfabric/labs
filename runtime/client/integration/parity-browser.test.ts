@@ -8,7 +8,7 @@ import type { Page } from "playwright-core";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { roomRows } from "../scripts/bench-chat.ts";
-import { compile, install, tools } from "../scripts/bench-install.ts";
+import { compile, install, tools } from "../bench/bench-install.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
 import { testBinDir } from "../scripts/native-fixture.ts";

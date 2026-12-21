@@ -1,21 +1,21 @@
 /** The six unmodified survey modules and one independent source probe for each. */
 
-import fabrichat from "../../../pattern-language/survey/fabrichat/main.tsx" with {
+import fabrichat from "../../survey/fabrichat/main.tsx" with {
   type: "text",
 };
-import home from "../../../pattern-language/survey/home/main.tsx" with {
+import home from "../../survey/home/main.tsx" with {
   type: "text",
 };
-import lunchPoll from "../../../pattern-language/survey/lunch-poll/main.tsx" with {
+import lunchPoll from "../../survey/lunch-poll/main.tsx" with {
   type: "text",
 };
-import mixedBoard from "../../../pattern-language/survey/mixed-board/main.tsx" with {
+import mixedBoard from "../../survey/mixed-board/main.tsx" with {
   type: "text",
 };
-import mixedList from "../../../pattern-language/survey/mixed-list/main.tsx" with {
+import mixedList from "../../survey/mixed-list/main.tsx" with {
   type: "text",
 };
-import topics from "../../../pattern-language/survey/topics/main.ts" with {
+import topics from "../../survey/topics/main.ts" with {
   type: "text",
 };
 import { admitted, type AdmittedFixture } from "./fixtures.ts";

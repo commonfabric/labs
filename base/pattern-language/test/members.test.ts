@@ -1,9 +1,10 @@
-import { evaluatePlainSource } from "@commonfabric/pattern-compiler";
-import { members, type Principal } from "@commonfabric/pattern-language";
-import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
+import { members, type Principal } from "@commonfabric/pattern-language";
+import { describe, it } from "@commonfabric/test-support/test";
+
 import { withPlainEvalIntegrity } from "../src/plain-eval.ts";
+import { evaluatePlainSource } from "./plain-eval/source.ts";
 
 describe("members()", () => {
   it("reads the fixture's current or referenced space for this evaluation only", () => {

@@ -140,8 +140,8 @@ a budgeted `SPEC-PENDING` marker. `docs/development/cfc-spec-correspondence.md`
 is the procedure: how to classify a change as host arrangement, conforming
 implementation, or semantic gap, how a gap is filed as a specs pull request, and
 what to do without access to the private specs repository. It governs the Rust
-kernel and its callers in `runtime/core/`, the compiler in
-`base/pattern-compiler/src/`, the client in `runtime/client/src/`, the Rust
+kernel and its callers in `runtime/core/`, the language tests in
+`base/pattern-language/test/`, the client in `runtime/client/src/`, the Rust
 harness sources and tests under `runtime/core/harness/` (including
 `loop/src/labels.rs`, `sandbox/src/cfc.rs`, the Fabric provider and the export
 audit), and every `docs/specs/cfc-*.md`; the harness audit's clause derivation

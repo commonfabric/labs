@@ -30,7 +30,7 @@ import {
   targetFor,
 } from "./bench-stats.ts";
 import { checkTopic } from "./bench-topics.ts";
-import type { SnapshotTopic } from "./bench-topics-snapshot.ts";
+import type { SnapshotTopic } from "../bench/bench-topics-snapshot.ts";
 import { wireReply } from "./bench-wire.ts";
 
 const canWrite = (await Deno.permissions.query({ name: "write" })).state ===

@@ -1,12 +1,15 @@
 /** One-use root prompts for device registration and delegation changes. */
 
+import type { EndSession } from "@commonfabric/client/protocol";
 import {
+  browserGrantLifetimeMs,
+  connectDevice,
   type Deployment,
+  type DeviceConnection,
   DeviceIdentity,
   generateRecoveryPhrase,
   readKeyFile,
   type RecordStatement,
-  registerHome,
   type RootPrompt,
   signingKeyFromRecoveryPhrase,
   signingKeyFromSeed,
@@ -205,7 +208,7 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
       element(
         "p",
         renewing
-          ? "Your device access expires within an hour. Sign in again to renew it for 24 hours, or cancel to keep using your remaining time."
+          ? "Your device access expires within an hour. Sign in again to renew it for 30 days, or cancel to keep using your remaining time."
           : register
           ? "Only a delegated device key is saved in this browser."
           : "Use your recovery phrase or identity key file to authorize this change.",
@@ -317,8 +320,9 @@ export function deviceLogin(
     discardPending();
     pending = link;
     if (remember) {
-      signIn(remember.server, remember.record).then((device) => {
-        if (device) location.reload();
+      signIn(remember.server, remember.record).then((signed) => {
+        signed?.connection?.socket.close();
+        if (signed) location.reload();
       }).catch(report);
     }
   }
@@ -333,11 +337,18 @@ export function deviceLogin(
   }
 
   /** Starts the delegation lifetime only once the user supplies a signer. */
-  async function signIn(server: Deployment, record: RecordStatement) {
+  async function signIn(
+    server: Deployment,
+    record: RecordStatement,
+    end?: (message: EndSession) => Promise<void>,
+  ) {
+    let connection: DeviceConnection | undefined;
     try {
       const current = await DeviceIdentity.restore(localStorage, now);
       const renewing = !!current && pending.kind === "absent";
-      if (renewing && !current.needsRenewal) return current;
+      if (renewing && !current.needsRenewal) {
+        return { device: current, connection };
+      }
       active = identityDialog(true, current?.principal, renewing);
       active.show(pending);
       pending = { kind: "absent" };
@@ -346,14 +357,27 @@ export function deviceLogin(
       if (renewing && root.did !== current.principal) {
         throw new Error("Renew access with the original identity.");
       }
-      await registerHome(server, root);
-      return await DeviceIdentity.link(
+      const device = await DeviceIdentity.link(
         localStorage,
         () => Promise.resolve(root),
-        now() + 86_400_000n,
+        { lifetimeMs: browserGrantLifetimeMs },
         record,
         now,
+        {
+          async open(candidate) {
+            connection = await connectDevice(
+              server,
+              candidate,
+              candidate.principal,
+              (message) => end?.(message) ?? Promise.resolve(),
+            );
+          },
+        },
       );
+      return { device, connection };
+    } catch (error) {
+      connection?.socket.close();
+      throw error;
     } finally {
       active = undefined;
       discardPending();
@@ -363,13 +387,18 @@ export function deviceLogin(
   return {
     dispose,
     discardPending,
-    async authenticate(server: Deployment, record: RecordStatement) {
+    async authenticate(
+      server: Deployment,
+      record: RecordStatement,
+      end: (message: EndSession) => Promise<void>,
+    ) {
       if (server.now) now = server.now;
       remember = { server, record };
-      const device = await signIn(server, record) ??
-        await DeviceIdentity.restore(localStorage, now);
+      const signed = await signIn(server, record, end);
+      if (signed) return signed;
+      const device = await DeviceIdentity.restore(localStorage, now);
       if (!device) throw new Error("Sign-in canceled");
-      return device;
+      return { device, connection: undefined };
     },
   };
 }

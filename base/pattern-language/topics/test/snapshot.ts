@@ -6,10 +6,7 @@
 import { resolve } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
-import {
-  decodeExecutablePlan,
-  parsePlanLock,
-} from "@commonfabric/pattern-compiler";
+import { decodeExecutablePlan, parsePlanLock } from "../../test/plan/mod.ts";
 import {
   type Bytes,
   decodeServerMessage,

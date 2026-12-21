@@ -10,6 +10,29 @@ use commonfabric_core_exec::{
 };
 
 #[test]
+fn list_registrations_name_projection_slots_in_document_order() {
+    use commonfabric_core_ir::plan::{TemplateId, TemplateNode, WindowAnchor};
+
+    let (mut plan, _) = list::list();
+    let root = &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root;
+    let mut last = root.clone();
+    let TemplateNode::List { window, .. } = &mut last else {
+        unreachable!()
+    };
+    window.anchor = WindowAnchor::End;
+    *root = TemplateNode::Fragment {
+        children: vec![root.clone(), root.clone(), last],
+    };
+    let mut first = fixture::baseline(&plan);
+    first.rows.clear();
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let batch = core.tick_composed(0.).unwrap();
+    assert_eq!(batch.templates[0].list_windows, [2, 2, 1]);
+    assert!(core.tick_composed(1.).unwrap().templates.is_empty());
+}
+
+#[test]
 fn member_events_follow_the_provider_through_moves_and_stop_on_removal() {
     let (_, first) = list::list();
     let policy = first.policy.clone();

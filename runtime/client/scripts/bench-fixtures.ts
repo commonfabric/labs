@@ -7,14 +7,19 @@ import { searchText } from "@commonfabric/pattern-language";
 
 import { connectDirectory } from "../demo/session.ts";
 import { chatLayout, messages, roomEntry, roomRows } from "./bench-chat.ts";
-import { compile, install, type SeedRow, tools } from "./bench-install.ts";
+import {
+  compile,
+  install,
+  type SeedRow,
+  tools,
+} from "../bench/bench-install.ts";
 import { checkVotes, type Scenario, seedPoll } from "./bench-stress.ts";
 import {
   parseTopics,
   seed,
   type SnapshotTopic,
   topicsEntry,
-} from "./bench-topics-snapshot.ts";
+} from "../bench/bench-topics-snapshot.ts";
 
 /** Cargo workspace for the server, compiler and workload targets. */
 export const core = resolve(import.meta.dirname!, "../../core");

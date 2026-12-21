@@ -2755,32 +2755,35 @@ impl Shared {
                     );
                     invocation.is_none()
                 }
-                ClientMessage::Subscribe(m) if peer.engine && m.instance != live.instance => m
-                    .instance
-                    .as_slice()
-                    .try_into()
-                    .ok()
-                    .and_then(|instance| live.instance_plan(peer, instance, None))
-                    .is_none_or(|installed| {
-                        use crate::exec_core::{install, window::DeliveryKind};
-                        let lineage = installed.plan.header.lineage;
-                        install::primary(&live.core, lineage, installed.hash)
-                            && match live.application.delivery_kind(&installed, m) {
-                                DeliveryKind::Session => true,
-                                // A configured root gets its member inputs and
-                                // editor state from the installed descriptor.
-                                DeliveryKind::Directory => {
-                                    install::configured(live.core.store(), lineage).is_ok_and(
-                                        |owner| {
-                                            owner.is_some_and(|row| {
-                                                row.id.as_bytes().as_slice() == m.instance
-                                            })
-                                        },
-                                    )
+                ClientMessage::Subscribe(m)
+                    if peer.engine && !options.rows && m.instance != live.instance =>
+                {
+                    m.instance
+                        .as_slice()
+                        .try_into()
+                        .ok()
+                        .and_then(|instance| live.instance_plan(peer, instance, None))
+                        .is_none_or(|installed| {
+                            use crate::exec_core::{install, window::DeliveryKind};
+                            let lineage = installed.plan.header.lineage;
+                            install::primary(&live.core, lineage, installed.hash)
+                                && match live.application.delivery_kind(&installed, m) {
+                                    DeliveryKind::Session => true,
+                                    // A configured root gets its member inputs and
+                                    // editor state from the installed descriptor.
+                                    DeliveryKind::Directory => {
+                                        install::configured(live.core.store(), lineage).is_ok_and(
+                                            |owner| {
+                                                owner.is_some_and(|row| {
+                                                    row.id.as_bytes().as_slice() == m.instance
+                                                })
+                                            },
+                                        )
+                                    }
+                                    DeliveryKind::Indexed | DeliveryKind::Rows => false,
                                 }
-                                DeliveryKind::Indexed | DeliveryKind::Rows => false,
-                            }
-                    }),
+                        })
+                }
                 ClientMessage::Window(m) => peer.engine && queued(m.sub_id),
                 ClientMessage::Unsubscribe(m) => peer.engine && queued(m.sub_id),
                 _ => false,
@@ -3419,6 +3422,15 @@ impl Shared {
                 } else if committed && live.core.deleted() {
                     live.detach_browsers(peer, &mut ended);
                 } else if changed && branch.is_none() {
+                    if matches!(
+                        verb,
+                        SpaceVerbId::Branch
+                            | SpaceVerbId::Discard
+                            | SpaceVerbId::Merge
+                            | SpaceVerbId::Recover
+                    ) {
+                        live.detach_idle_history_caller(peer);
+                    }
                     live.retire_engine()?;
                 }
                 let live = slot.live.as_mut().expect("live directory entry");
@@ -7128,6 +7140,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         *peer.verified.invocation.lock().unwrap() = Some(Evidence::Event(
             Box::new(m.clone()),
             InvocationProof {
+                export: false,
                 signature: vec![m.client_event_id[0]; commonfabric_core_identity::SIGNATURE_LEN],
                 seal: false,
                 paired: None,

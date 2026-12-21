@@ -23,7 +23,8 @@ import {
   run,
   withServer,
 } from "../../client/integration/browser.ts";
-import { SigningKey } from "../../client/src/identity/mod.ts";
+import { decodeControl, type Open } from "@commonfabric/client/protocol";
+import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 
 /** Chrome page with an empty profile for each sign-in. */
@@ -142,6 +143,8 @@ async function checkDevice(page: Page, did: string, seed: Uint8Array) {
   expect(stored.principal).toBe(did);
   expect(stored.deviceSeed).not.toBe(seed.toHex());
   expect(stored.chain).toHaveLength(1);
+  const grant = decodeDelegation(Uint8Array.fromBase64(stored.chain[0]));
+  expect(grant.expires).toBe(grant.notBefore + 30n * 86_400_000n);
 }
 
 function button(page: Page, name: string) {
@@ -209,6 +212,14 @@ describe("row-auth-browser", () => {
         "clipboard-read",
         "clipboard-write",
       ], { origin: route.origin });
+      const opens: Open[] = [];
+      page.on("websocket", (socket) => {
+        socket.on("framesent", ({ payload }) => {
+          if (typeof payload === "string" || payload[5] !== 14) return;
+          const control = decodeControl(new Uint8Array(payload));
+          if (control.kind === "open") opens.push(control);
+        });
+      });
       await page.goto(route.href);
       await button(page, "Create New Identity").click();
       const create = button(page, "Create identity & sign in");
@@ -235,6 +246,12 @@ describe("row-auth-browser", () => {
         ).waitFor();
         await page.keyboard.press("Escape");
         await checkDevice(page, generated, seed);
+        expect(opens).toHaveLength(1);
+        const [first] = opens;
+        expect(first.clientKind).toBe("engine");
+        expect(first.chain).toHaveLength(1);
+        expect(decodeDelegation(first.chain[0]).issuer).toBe(generated);
+        expect(first.home).toBeDefined();
         const paste = async () => {
           await page.evaluate((key) => {
             location.hash = "k=" + key;

@@ -57,10 +57,21 @@ pub struct Target {
 }
 impl Target {
     pub fn abi(&self) -> Result<Vec<u8>> {
+        self.encode(false)
+    }
+
+    // The signed target distinguishes an export (2) from either form of
+    // handler target (0 without an owning row, 1 with one).
+    fn encode(&self, export: bool) -> Result<Vec<u8>> {
         let mut w = Writer::payload();
         w.bytes(&self.instance)?;
         w.u32(self.handler)?;
-        option(&mut w, self.owning_row)?;
+        if export {
+            check(self.owning_row.is_none())?;
+            w.byte(2)?;
+        } else {
+            option(&mut w, self.owning_row)?;
+        }
         Ok(w.finish())
     }
     fn read(r: &mut Reader<'_>) -> Result<Self> {
@@ -267,6 +278,8 @@ pub enum SealedBurst {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Authority {
     Ordinary,
+    /// A verb selected by export ID even when the caller mounted the instance.
+    Export,
     Reviewed(Box<Review>),
     Space(u8),
     Guest(Vec<u8>),
@@ -362,6 +375,7 @@ impl Event {
             })),
             2 => Authority::Space(r.byte()?),
             3 => Authority::Guest(read_blob(r)?),
+            4 => Authority::Export,
             _ => return Err(Error::Encoding),
         };
         Ok(Self {
@@ -477,6 +491,14 @@ impl Signed {
                         w.bytes(&e.data()?)?;
                         match &e.authority {
                             Authority::Ordinary => w.byte(0)?,
+                            Authority::Export => {
+                                check(
+                                    e.target.owning_row.is_none()
+                                        && e.after_burst_id.is_none()
+                                        && e.sealed_burst.is_none(),
+                                )?;
+                                w.byte(4)?;
+                            }
                             Authority::Reviewed(r) => {
                                 w.byte(1)?;
                                 w.bytes(&r.template_hash)?;
@@ -621,7 +643,7 @@ impl Signed {
                 match &i.action {
                     Action::Event(e) => {
                         let kind = match &e.authority {
-                            Authority::Ordinary => Evidence::Ordinary,
+                            Authority::Ordinary | Authority::Export => Evidence::Ordinary,
                             Authority::Reviewed(r) => Evidence::Reviewed(r),
                             Authority::Guest(label) => Evidence::Guest(label),
                             Authority::Space(surface) => {
@@ -633,7 +655,9 @@ impl Signed {
                         Ok(stamp.event(
                             EventFields {
                                 branch: &branch,
-                                target: &e.target.abi()?,
+                                target: &e
+                                    .target
+                                    .encode(matches!(e.authority, Authority::Export))?,
                                 plan_hash: e.plan_hash,
                                 ordering_and_seal: &e.ordering(&i.client_event_id)?,
                                 data_digest: hash(&e.data()?),

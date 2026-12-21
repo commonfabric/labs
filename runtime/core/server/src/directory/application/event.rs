@@ -1662,6 +1662,7 @@ impl Live {
         let installed = self.instance_plan(peer, instance, branch)?;
         let bound = HandlerId(m.handler);
         if peer.engine
+            && !peer.verified.calls_export(m)
             && (branch.is_some()
                 || crate::exec_core::is_refresh(m)
                 || m.plan.is_some() && installed.plan.interface.reviewed_writers.contains(&bound)

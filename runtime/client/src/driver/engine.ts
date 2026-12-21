@@ -1,0 +1,365 @@
+/** One authenticated engine transcript shared by directory reads and mounted views. */
+
+import {
+  bindBootstrapKey,
+  nextSigningSequence,
+  onSigningLookup,
+} from "../host/transport.ts";
+import {
+  type Bytes,
+  encodeMessage,
+  type EventOutcome,
+  type FirstMessage,
+  type FrameMessage,
+  type SubscribeMessage,
+} from "../protocol/mod.ts";
+import type { Delivery } from "./connection.ts";
+
+// A busy receipt waits for the worker just like a terminal one. Once the
+// worker acknowledges it, the journal owns the delay until the next send.
+type Attempt = "sent" | "retry" | EventOutcome;
+
+// Directory panels use low fixed subscriptions and allocate one-shot reads
+// down from u32::MAX. Mounted views never recycle a number on this lease.
+const firstMount = 0x10000;
+const lastMount = 0x3fff_ffff;
+
+/** Preserve the journal result if the worker cannot consume the rejection. */
+function rejection(
+  message: Extract<Delivery, { kind: "interaction-failure" }>,
+): EventOutcome {
+  return {
+    clientEventId: message.clientEventId.toHex(),
+    kind: "rejected",
+    reason: {
+      class: message.reason === "stale-render" ? "stale-render" : "invalid",
+    },
+  };
+}
+
+/** Routes the ordered wire stream before a view or directory consumes it. */
+export class EngineSession {
+  readonly #socket: WebSocket;
+  readonly #views = new Map<number, EngineView>();
+  readonly #detached = new Map<string, (outcome: EventOutcome) => void>();
+  #subscription = firstMount;
+  #seq = 0n;
+  #request = 0;
+
+  constructor(socket: WebSocket) {
+    this.#socket = socket;
+    onSigningLookup(socket, (seq) => this.#advance(seq));
+    socket.addEventListener("close", () => {
+      for (const view of this.#views.values()) view.close();
+      this.#detached.clear();
+    }, { once: true });
+  }
+
+  /** A renewed lease must advance the retained worker's last request. */
+  continueAfter(previous: EngineSession) {
+    this.#request = Math.max(this.#request, previous.#request);
+  }
+
+  /** Allocates a fresh view, or restores the same view on a new lease. */
+  mount(restore?: number, settleDetached?: (outcome: EventOutcome) => void) {
+    const id = restore ?? this.#subscription;
+    if (id < this.#subscription || id > lastMount) {
+      throw new Error("Invalid engine subscription");
+    }
+    this.#subscription = id + 1;
+    const view = new EngineView(
+      this.#socket,
+      id,
+      () => this.nextRequest(),
+      (attempts) => {
+        this.#views.delete(id);
+        if (!settleDetached) return;
+        for (const [event, attempt] of attempts) {
+          if (attempt === "sent") this.#detached.set(event, settleDetached);
+          else if (attempt !== "retry") settleDetached(attempt);
+        }
+      },
+    );
+    this.#views.set(id, view);
+    return view;
+  }
+
+  /** Allocates across both projected reads and browser requests. */
+  nextRequest() {
+    return ++this.#request;
+  }
+
+  /** Uses the same signing sequence for exported verbs and rendered gestures. */
+  nextSequence() {
+    return nextSigningSequence(this.#socket);
+  }
+
+  /** Makes verified directory coordinates available to gestures in any view. */
+  learn(space: string, key: Bytes) {
+    bindBootstrapKey(this.#socket, { spaceId: space, spaceKey: key.toHex() });
+  }
+
+  /** Checks the wire sequence once. Only directory deliveries enter its history. */
+  receive(message: Delivery, bytes: Bytes): Delivery | undefined {
+    this.#advance(message.seq);
+    if (message.kind === "interaction-failure") {
+      if (this.#settleDetached(rejection(message))) return;
+    }
+    if (message.kind === "frame") {
+      const deltas = message.deltas.filter((d) => !this.#mounted(d.subId));
+      const refusals = message.refusals?.filter((r) => !this.#mounted(r.subId));
+      const outcomes = message.outcomes.filter((o) =>
+        !this.#settleDetached(o) && !this.#owned(o.clientEventId)
+      );
+      for (const view of this.#views.values()) view.frame(message, bytes);
+      if (!deltas.length && !refusals?.length && !outcomes.length) return;
+      return { ...message, deltas, refusals, outcomes };
+    }
+    if ("subId" in message && message.subId && this.#mounted(message.subId)) {
+      this.#views.get(message.subId)?.receive(message, bytes);
+      return;
+    }
+    for (const view of this.#views.values()) {
+      if (view.accepts(message)) {
+        view.receive(message, bytes);
+        return;
+      }
+    }
+    return message;
+  }
+
+  /** Forwards unsequenced presence to the hosts matching that room. */
+  presence(bytes: Bytes) {
+    for (const view of this.#views.values()) {
+      try {
+        view.presence(bytes);
+      } catch {
+        /* A transient room cannot interrupt another view or the directory. */
+      }
+    }
+  }
+
+  // The worker can disappear before a receipt. Only retain the journal
+  // callback until that attempt completes. A busy retry gets a new owner.
+  #settleDetached(outcome: EventOutcome) {
+    const settle = this.#detached.get(outcome.clientEventId);
+    if (!settle) return false;
+    this.#detached.delete(outcome.clientEventId);
+    settle(outcome);
+    return true;
+  }
+
+  #owned(id: string) {
+    for (const view of this.#views.values()) {
+      if (view.owns(id)) return true;
+    }
+    return false;
+  }
+
+  #mounted(id: number) {
+    return id >= firstMount && id < this.#subscription;
+  }
+
+  #advance(seq: bigint) {
+    if (seq !== this.#seq + 1n) {
+      throw new Error("Unexpected engine sequence " + seq);
+    }
+    this.#seq = seq;
+  }
+}
+
+/** A renderer's subscription and receipts within an engine session. */
+export class EngineView {
+  readonly #socket: WebSocket;
+  readonly #id: number;
+  readonly #next: () => number;
+  readonly #release: (attempts: ReadonlyMap<string, Attempt>) => void;
+  readonly #requests = new Set<number>();
+  readonly #events = new Map<string, Attempt>();
+  #opening?: PromiseWithResolvers<FirstMessage>;
+  #initial?: number;
+  #early?: Bytes[];
+  #listener?: (bytes: Bytes) => void;
+  #closed = false;
+
+  constructor(
+    socket: WebSocket,
+    id: number,
+    next: () => number,
+    release: (attempts: ReadonlyMap<string, Attempt>) => void,
+  ) {
+    this.#socket = socket;
+    this.#id = id;
+    this.#next = next;
+    this.#release = release;
+  }
+
+  /** The same subscription number appears in the core and on the wire. */
+  get subId() {
+    return this.#id;
+  }
+
+  /** Starts loading a baseline before the host knows its session ID. */
+  open(sub: Omit<SubscribeMessage, "kind" | "requestId" | "heldPlanHashes">) {
+    if (
+      this.#closed || this.#early || this.#socket.readyState !== WebSocket.OPEN
+    ) {
+      throw new Error("Engine connection closed");
+    }
+    this.#initial = this.nextRequest();
+    this.#early = [];
+    const ready = Promise.withResolvers<FirstMessage>();
+    this.#opening = ready;
+    this.#socket.send(encodeMessage({
+      ...sub,
+      kind: "subscribe",
+      subId: this.#id,
+      requestId: this.#initial,
+      heldPlanHashes: [],
+    }));
+    return ready.promise;
+  }
+
+  /** Reserves a session-wide request ID for this host. */
+  nextRequest() {
+    if (this.#initial !== undefined) {
+      const request = this.#initial;
+      this.#initial = undefined;
+      return request;
+    }
+    const request = this.#next();
+    this.#requests.add(request);
+    return request;
+  }
+
+  /** Attaches the transport, retaining early messages until its first subscribe. */
+  listen(listener: (bytes: Bytes) => void) {
+    if (this.#closed) throw new Error("Engine connection closed");
+    this.#listener = listener;
+  }
+
+  /** The initial subscription was sent before creating the worker. */
+  adopt(request: SubscribeMessage) {
+    if (!this.#early) return false;
+    if (request.subId !== this.#id) {
+      throw new Error("Wrong engine subscription");
+    }
+    const early = this.#early;
+    this.#early = undefined;
+    for (const bytes of early) this.deliver(bytes);
+    return true;
+  }
+
+  /** Presence is transient and never competes with the opening baseline. */
+  presence(bytes: Bytes) {
+    if (!this.#early) this.#listener?.(bytes);
+  }
+
+  /** A save reuses its encoded request on a busy retry or after recovery. */
+  trackSave(requestId: number) {
+    this.#requests.add(requestId);
+  }
+
+  /** Tracks the host responsible for a journaled gesture. */
+  track(id: string) {
+    this.#events.set(id, "sent");
+  }
+
+  /** Retain receipts until the asynchronous worker has applied them. */
+  acknowledge(id: string, kind: EventOutcome["kind"]) {
+    const attempt = this.#events.get(id);
+    if (!attempt || typeof attempt === "string" || attempt.kind !== kind) {
+      return;
+    }
+    if (attempt.kind === "busy") this.#events.set(id, "retry");
+    else this.#events.delete(id);
+  }
+
+  /** Identifies a pending event, including retries. */
+  owns(id: string) {
+    const attempt = this.#events.get(id);
+    return typeof attempt === "string" || attempt?.kind === "busy";
+  }
+
+  /** Matches a non-subscription reply to its issuing host. */
+  accepts(message: Delivery) {
+    if (message.kind === "interaction-failure") {
+      return this.owns(message.clientEventId.toHex());
+    }
+    return "requestId" in message && this.#requests.has(message.requestId);
+  }
+
+  /** Keeps the full policy dictionaries when splitting a mixed delivery. */
+  frame(message: FrameMessage, bytes: Bytes) {
+    const deltas = message.deltas.filter((d) => d.subId === this.#id);
+    const outcomes = message.outcomes.filter((o) => this.owns(o.clientEventId));
+    const refusals = message.refusals?.filter((r) => r.subId === this.#id);
+    if (!deltas.length && !outcomes.length && !refusals?.length) return false;
+    for (const d of deltas) {
+      if (d.requestId !== undefined) this.#requests.delete(d.requestId);
+    }
+    for (const r of refusals ?? []) this.#requests.delete(r.requestId);
+    for (const o of outcomes) this.#events.set(o.clientEventId, o);
+    if (this.#opening && refusals?.length) {
+      this.#opening.reject(new Error("Pattern subscription refused"));
+    }
+    this.deliver(
+      deltas.length === message.deltas.length &&
+        outcomes.length === message.outcomes.length &&
+        refusals?.length === message.refusals?.length
+        ? bytes
+        : encodeMessage({
+          ...message,
+          deltas,
+          outcomes,
+          refusals,
+          identifiers: deltas.length ? message.identifiers : new Uint8Array(),
+        }),
+    );
+    return true;
+  }
+
+  /** Receives a reply with a subscription, event or request owner. */
+  receive(message: Delivery, bytes: Bytes) {
+    if ("requestId" in message) this.#requests.delete(message.requestId);
+    if (message.kind === "interaction-failure") {
+      const outcome = rejection(message);
+      this.#events.set(outcome.clientEventId, outcome);
+    }
+    if (this.#opening) {
+      if (message.kind === "first" && message.requestId === this.#initial) {
+        this.#opening.resolve(message);
+        this.#opening = undefined;
+      } else if (message.kind === "refusal") {
+        this.#opening.reject(new Error("Pattern subscription refused"));
+      } else if (message.kind === "first") {
+        this.#opening.reject(new Error("Unexpected engine request"));
+      }
+    }
+    this.deliver(bytes);
+  }
+
+  /** Delivers in wire order even while the host is being installed. */
+  deliver(bytes: Bytes) {
+    if (this.#early) {
+      if (this.#early.length >= 256) throw new Error("Too many early frames");
+      this.#early.push(bytes);
+    } else this.#listener?.(bytes);
+  }
+
+  /** Releases only this view. The identity owns the connection. */
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#release(this.#events);
+    this.#events.clear();
+    this.#early = undefined;
+    this.#listener = undefined;
+    this.#opening?.reject(new Error("Engine connection closed"));
+    if (this.#socket.readyState === WebSocket.OPEN) {
+      this.#socket.send(
+        encodeMessage({ kind: "unsubscribe", subId: this.#id }),
+      );
+    }
+  }
+}
