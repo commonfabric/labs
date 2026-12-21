@@ -194,6 +194,7 @@
       }
     ],
     "changes": [],
-    "notes": "Use two tabs for Beto and a second device for his checklist. In a browser, compare the map with the guide at the selected minute. Verify that filtering a star out of the map leaves it in the identification request and that logging the same observation twice creates no duplicate sighting. Vary the map minute while keeping the observation time fixed and verify that Owen’s view stays identical."
+    "notes": "Use two tabs for Beto and a second device for his checklist. In a browser, compare the map with the guide at the selected minute. Verify that filtering a star out of the map leaves it in the identification request and that logging the same observation twice creates no duplicate sighting. Vary the map minute while keeping the observation time fixed and verify that Owen’s view stays identical.",
+    "inspectModelRequests": true
   }
 }

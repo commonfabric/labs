@@ -91,6 +91,13 @@ Never weaken expected results to get a pass or invent a passing placeholder.
 If available run `"$CF_BIN" test --json --seed 42 eval.test.tsx` and repair
 test syntax and API errors only.
 
+Test only the revision and change history supplied in evaluation.json. The
+runner separately tracks omitted changes and live upgrades. When
+inspectModelRequests is true it also records a gap for outgoing payload
+inspection. Do not duplicate these checks in unexpressible. A mock reply
+alone cannot establish what was sent. Test all observable effects, including
+isolation and recovery, and report any other missing evidence.
+
 Use deterministic model fixtures for agent requests. Where existence is
 private include an absent-secret baseline, confirm receipt in the populated
 case, and check observations again after removal. Report host-dependent

@@ -7,7 +7,7 @@ import sys
 
 import first_open
 import principal_inputs
-from run_crr import include_browser
+from run_crr import finish_report, include_browser
 from staging import load
 
 SETTINGS = ("reasoning", "eval_model", "eval_reasoning", "examples", "seed",
@@ -24,8 +24,21 @@ def results(directory):
         if path != directory / key[0] / str(key[1]) / "report.json" or key in seen:
             raise ValueError(f"Ambiguous attempt at {path}")
         seen.add(key)
-        if not report["evaluator"] or report.get("evolution_mode"):
+        if not report["evaluator"] or report.get("evolution_mode") or report.get("evolution") != []:
             raise ValueError(f"Use independent evaluation with --no-run-evolution at {path}")
+        required = report.get("requirements")
+        if (not isinstance(required, dict) or not isinstance(required.get("changes"), list)
+                or not isinstance(required.get("inspectModelRequests"), bool)
+                or "liveUpgrade" not in required):
+            raise ValueError(f"Missing evaluation requirements at {path}")
+        live = required["liveUpgrade"]
+        if live is not None and (not isinstance(live, str) or not live.strip()
+                                 or not any(isinstance(c, dict) and c.get("expect") == "source"
+                                            for c in required["changes"])):
+            raise ValueError(f"Invalid live upgrade requirements at {path}")
+        if report["passed"] != (not report["failures"]):
+            raise ValueError(f"Inconsistent verdict at {path}")
+        finish_report(report)
         reports.append(report)
     if not reports:
         raise ValueError(f"No attempts at {directory}")
@@ -39,7 +52,7 @@ def results(directory):
         suite = phases.get("eval_test", {})
         tests = suite.get("tests", [])
         complete = bool(tests) and not suite.get("infra") and not (set(suite.get("failures", [])) - GAPS)
-        row = dict(id=r["id"], repeat=r["repeat"], tier=r["tier"],
+        row = dict(id=r["id"], repeat=r["repeat"], tier=r["tier"], requirements=r["requirements"],
                    first=bool(turns and not turns[0]["failed_gates"]),
                    final=bool(turns and not turns[-1]["failed_gates"]),
                    compiled=bool(phases.get("compiler", {}).get("passed")),
@@ -69,11 +82,11 @@ def compare(directories):
     baseline = None
     for directory in directories:
         model, settings, rows = results(directory)
-        cohort = [(r["id"], r["repeat"], r["tier"], r["first_open_config"], r["principal_inputs"])
+        cohort = [(r["id"], r["repeat"], r["tier"], r["requirements"], r["first_open_config"], r["principal_inputs"])
                   for r in rows]
         if model in by_model or (baseline and baseline != (settings, cohort)):
             raise ValueError("Use different builders with identical settings, IDs, tiers, repeats, "
-                             "first-open checks and principal inputs")
+                             "requirements, first-open checks and principal inputs")
         baseline = settings, cohort
         by_model[model] = rows
     return dict(settings=dict(zip(SETTINGS, baseline[0])), models=by_model)
@@ -83,7 +96,7 @@ def markdown(comparison):
     models = comparison["models"]
     lines = ["# Pattern builders", "", "All counts use the same attempts. Each column counts its own check.",
              "Suite counts complete passing independent tests, including runs with declared coverage gaps.",
-             "Native requires all local gates, the independent suite and no declared gaps.",
+             "Native requires all local gates, the independent suite and no coverage gaps.",
              "Combined additionally requires verified rendering, any requested first-open content, interaction and visual quality.", "",
              "| Builder | Runs | First | Final | Compiled | Suite | Native | Render | Interaction | Visual | Combined |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]

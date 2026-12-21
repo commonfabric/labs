@@ -21,7 +21,8 @@ class ComparisonTests(unittest.TestCase):
         report = dict(id=name, repeat=1, tier=1, model=model, evaluator=True,
                       eval_model="judge", eval_reasoning="medium", reasoning="high",
                       prompt="prompt.md", examples="full", seed=42, max_builder_iters=3,
-                      passed=not gap, failures=failures,
+                      passed=not gap, failures=failures, evolution=[],
+                      requirements=dict(changes=[], liveUpgrade=None, inspectModelRequests=False),
                       builder_iterations=[dict(failed_gates=["compiler"], builder_seconds=1,
                                                compiler_rules=["D16"]),
                                           dict(failed_gates=[], builder_seconds=2, compiler_rules=[])],
@@ -96,9 +97,28 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "principal inputs"):
                 compare([a, other])
 
+    def test_suite_can_pass_without_the_required_evidence(self):
+        required = dict(changes=[dict(expect="state")], liveUpgrade=None, inspectModelRequests=True)
+        a = self.run_dir("a", requirements=required)
+        b = self.run_dir("b", requirements=required, gap=True)
+        result = compare([a, b])
+        for model in "ab":
+            row, = result["models"][model]
+            self.assertTrue(row["suite"])
+            self.assertFalse(row["native"] or row["combined"])
+            self.assertIn("unverified_evolution", row["failures"])
+            self.assertIn("unverified_model_requests", row["failures"])
+        self.assertIn("unverified_host_behavior", markdown(result))
+        for other in (self.run_dir("c"), self.run_dir("d", requirements=None),
+                      self.run_dir("e", requirements=dict(required, changes=[dict(expect="nothing")]))):
+            with self.assertRaisesRegex(ValueError, "requirements"):
+                compare([a, other])
+
     def test_rejects_unmatched_attempts_and_conditions(self):
         a = self.run_dir("a")
         for other in (a, self.run_dir("b", seed=5), self.run_dir("c", name="other"),
-                      self.run_dir("d", evolution_mode="replay_only"), self.run_dir("e", evaluator=False)):
+                      self.run_dir("d", evolution_mode="replay_only"), self.run_dir("e", evaluator=False),
+                      self.run_dir("f", evolution=[{}]), self.run_dir("g", requirements=dict(
+                          changes=[], inspectModelRequests=False, liveUpgrade=""))):
             with self.subTest(other=other), self.assertRaises(ValueError):
                 compare([a, other])

@@ -59,7 +59,8 @@ python3 run_crr.py --backend codex --model gpt-6.3-astra --reasoning high \
 ```
 
 - Full builds enable independent evaluation and evolution by default. Source
-  upgrades need a loopback listener. `--no-run-evolution` omits changes.
+  upgrades need a loopback listener. `--no-run-evolution` skips execution. An
+  independent attempt that requires changes then has a coverage gap.
   `--skip-evaluator` disables both.
 - `--examples full` (default) stages the curated examples available in the
   checkout. `minimal` requires both counter and guest-counter. `none` keeps the
@@ -178,6 +179,19 @@ instances or applying migrations. **Live instance migration and preservation of
 stored state remain unverified.** Browser rendering, guest audio and deployed
 behavior also require separate verification.
 
+### Required evidence
+
+Each independent attempt records the curriculum's ordered `changes`, optional
+`liveUpgrade` instructions and `inspectModelRequests` flag in `requirements`.
+The runner scores these after the last attempted step. Evaluator notes can
+identify additional gaps. Omitting a note cannot satisfy a requirement.
+
+When changes are required, `evolution_status` is `disabled`, `incomplete` or
+`replayed`. A failed step keeps its own diagnosis alongside the coverage gap.
+The runner cannot yet observe a live upgrade or inspect outgoing model requests.
+A passing preview and a deterministic mock reply leave those respective checks
+open. Builder-only runs still report the builder gates alone.
+
 ## Results
 
 Each `<id>/<repeat>/report.json` contains timed phases, command arguments,
@@ -224,10 +238,13 @@ reports that rule. Other rules can still fail.
 | evolution_fail              | Wrong action, incompatible edits, failed preservation or regression                                            |
 | eval_compile_error          | Evaluator compilation failure, missing or structurally invalid tests, or malformed notes                       |
 | eval_setup_error            | Native test setup failed before assertions                                                                     |
-| unverified_host_behavior    | Native checks passed with declared host behavior outside native test coverage                                  |
+| unverified_host_behavior    | Declared host behavior outside native test coverage                                                            |
 | unverified_native_assertion | Valid evaluator suite declares a native assertion impossible in `cf test`. Can coexist with assertion failures |
+| unverified_evolution        | Required changes were disabled or the sequence did not complete                                                |
+| unverified_live_upgrade     | Preserving data on an existing instance needs a live upgrade                                                   |
+| unverified_model_requests   | The outgoing model requests need independent inspection                                                        |
 
-Both kinds of unverified behavior exclude the run from passes.
+Any unverified requirement excludes the run from passes.
 
 ## Browser checks
 
@@ -372,10 +389,11 @@ python3 compare.py --json "$root/astra" "$root/sol" "$root/terra"
 ```
 
 The comparison checks the recorded builder and evaluator settings, prompt path,
-spec IDs, tiers, repeats, principal inputs and first-open configurations,
-including fixture records. Pin other file contents and binaries separately.
-Counts use all attempts as the denominator. First and final count all three
-builder gates. Suite counts successful independent assertions even when other
-behavior remains unverified. Native and combined exclude those gaps. The JSON
-also records builder time, reported token usage, compiler rules and individual
-outcomes per attempt.
+spec IDs, tiers, repeats, requirements, principal inputs and first-open
+configurations, including fixture records. Reports without recorded requirements
+cannot be compared. Pin other file contents and binaries separately. Counts use
+all attempts as the denominator. First and final count all three builder gates.
+Suite counts successful independent assertions even when other behavior remains
+unverified. Native and combined exclude those gaps. The JSON also records
+builder time, reported token usage, compiler rules and individual outcomes per
+attempt.
