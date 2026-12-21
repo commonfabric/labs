@@ -458,6 +458,9 @@ def browser_batch(items, cf_bin, assets_dir, results):
                 key = item["key"]
                 try:
                     address = deploy(cf_bin, ws_origin, owner_key, journal_dir, owner_did, item)
+                except TimeoutError:
+                    # A stalled CLI or server affects the whole deployment.
+                    raise
                 except (OSError, RuntimeError, ValueError, KeyError) as exc:
                     # Failed binding inference cannot establish a pattern defect.
                     results[key] = dict(status="infra", errors=["deploy_failed"], deployError=str(exc))

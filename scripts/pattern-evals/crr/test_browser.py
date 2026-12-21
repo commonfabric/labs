@@ -1,5 +1,6 @@
 """Offline tests for the compiled-row browser checks and visual judge."""
 
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -43,6 +44,36 @@ class BrowserChecks(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "127.0.0.1:3002"):
             with runner_process.service(command, address.replace("3001", "3002")):
                 self.fail("Unexpected listening address")
+
+    def test_startup_failure_includes_only_recent_diagnostics(self):
+        error = "Unable to open the deployment"
+        command = [sys.executable, "-c",
+                   f"import sys; sys.stderr.write('old message\\n' + 'detail\\n' * 8 + {error!r})"]
+        with self.assertRaisesRegex(RuntimeError, error) as caught:
+            with runner_process.service(command, "ready"):
+                self.fail("Missing readiness notification")
+        self.assertNotIn("old message", str(caught.exception))
+
+    def test_cleanup_releases_a_worker_pipe_after_the_leader_exits(self):
+        worker = "import signal; print('ready', flush=True); signal.pause()"
+        leader = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {worker!r}])"
+        with subprocess.Popen([sys.executable, "-c", leader], start_new_session=True,
+                              stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                self.assertEqual(child.wait(), 0)
+            finally:
+                runner_process.stop_group(child)
+            self.assertEqual(child.stdout.read(), b"")
+
+    def test_stuck_deployment_stops_the_batch(self):
+        items = [dict(key="one"), dict(key="two")]
+        replies = ['{"did":"owner"}', "", TimeoutError("stuck deploy")]
+        with patch.object(runner_process, "service", return_value=nullcontext()), \
+                patch.object(browser, "run_cli", side_effect=replies) as run:
+            with self.assertRaisesRegex(TimeoutError, "stuck deploy"):
+                browser.browser_batch(items, "cf", self.root, {})
+            self.assertEqual([call.args[0][1] for call in run.call_args_list], ["keygen", "init", "create"])
 
     def test_stuck_service_is_not_ready(self):
         # A zero runner budget exercises cancellation without a real delay.

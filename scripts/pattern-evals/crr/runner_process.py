@@ -1,4 +1,5 @@
 """Supervise evaluation tools independently of the assertions they run."""
+from collections import deque
 from concurrent.futures import Future, TimeoutError as WorkerTimeout
 from contextlib import contextmanager
 import os
@@ -12,18 +13,17 @@ RUNNER_SECONDS = 30 * 60
 
 
 def stop_group(child):
-    # Each evaluation tool leads a new session. Stop its workers too,
-    # before the caller removes the temporary workspace.
-    if child.returncode is None:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            # macOS can report EPERM for a group whose leader already
-            # exited. Popen can still reap or stop our direct child.
-            child.kill()
-        child.wait()
+    # A worker may outlive its session leader and retain a captured pipe.
+    # Clean up the group even if communicate already reaped the leader.
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # macOS can report EPERM for a group whose leader already
+        # exited. Popen can still reap or stop our direct child.
+        child.kill()
+    child.wait()
 
 
 def stalled(child):
@@ -55,13 +55,19 @@ def service(argv, listening):
 
         def drain():
             # Continue reading after startup so diagnostics cannot fill the pipe.
+            tail = deque(maxlen=5)
             try:
                 for line in child.stderr:
-                    if not ready.done() and line.strip() == listening:
+                    if ready.done():
+                        continue
+                    if line.strip() == listening:
                         ready.set_result(None)
+                    else:
+                        tail.append(line.rstrip()[-256:])
             finally:
                 if not ready.done():
-                    ready.set_exception(RuntimeError(f"Server did not report {listening}"))
+                    detail = "\n".join(tail)
+                    ready.set_exception(RuntimeError(f"Server did not report {listening}\n{detail}"))
 
         reader = Thread(target=drain)
         reader.start()
