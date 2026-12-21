@@ -425,6 +425,10 @@ mod native {
         let mut space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
         f.check(&space, second, 1);
         let chain = space.succession_chain().unwrap();
+        assert_eq!(
+            chain[0].writer_changes,
+            Some(commonfabric_core_store::space::writer_audit::WriterChanges::V1(vec![]))
+        );
         assert_eq!(chain[0].replaced, first);
         assert_eq!(chain[0].plan, second);
         assert!(chain[0].same_bundle);

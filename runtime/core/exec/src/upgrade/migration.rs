@@ -174,6 +174,10 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
         })
     }
 
+    pub(crate) fn changes(&self) -> &[SchemaChange] {
+        &self.plan.changes
+    }
+
     pub fn space(&self) -> &UpgradeSpace<'s> {
         self.space
     }

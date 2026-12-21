@@ -40,6 +40,23 @@ impl<'a> OwnerApply<'a> {
     }
 }
 
+fn release_admission(
+    record: Hash,
+    revision: u64,
+    follow: Follow,
+    owner: Option<OwnerApply<'_>>,
+    changes: &[commonfabric_core_verify::upgrade::SchemaChange],
+) -> commonfabric_core_store::space::follow::ReleaseAdmission {
+    commonfabric_core_store::space::follow::ReleaseAdmission {
+        record,
+        revision,
+        actor: owner.map_or(follow.origin.owner, |o| o.peer.session.principal),
+        owner_applied: owner.is_some(),
+        provenance: owner.and_then(|o| o.peer.provenance()),
+        changes: commonfabric_core_exec::upgrade::record_writer_changes(changes),
+    }
+}
+
 struct Release {
     number: u64,
     time: u64,
@@ -243,11 +260,14 @@ struct Prior {
 
 impl Prior {
     fn schema(&self) -> HostResult<commonfabric_core_verify::PlanSchema<'_>> {
-        Ok(commonfabric_core_verify::PlanSchema::stored_bundle(
-            &self.plan,
-            self.hash,
-            &self.imports,
-        )?)
+        commonfabric_core_verify::PlanSchema::stored_bundle(&self.plan, self.hash, &self.imports)
+            .map_err(|e| {
+                format!(
+                    "Invalid predecessor schema for {} ({e})",
+                    crate::auth::hex(&self.hash.0)
+                )
+                .into()
+            })
     }
 }
 
@@ -255,16 +275,6 @@ fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> 
     let Some(saved) = core.running(lineage) else {
         return Ok(None);
     };
-    let mut imports = Vec::new();
-    for hash in core.lineage_imports(saved)? {
-        let bytes = core
-            .executable_bytes(PlanHash(hash))?
-            .ok_or("Missing prior import")?;
-        imports.push((
-            PlanHash(hash),
-            commonfabric_core_ir::plan::decode_executable(&bytes)?,
-        ));
-    }
     let bytes = core
         .executable_bytes(saved.plan_hash)?
         .ok_or("Missing prior executable")?;
@@ -273,9 +283,14 @@ fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> 
         return Err("Wrong prior lineage".into());
     }
     Ok(Some(Prior {
+        imports: core.schema_imports(saved, &plan).map_err(|e| {
+            format!(
+                "Could not load predecessor imports for {} ({e})",
+                crate::auth::hex(&saved.plan_hash.0)
+            )
+        })?,
         plan,
         hash: saved.plan_hash,
-        imports,
     }))
 }
 
@@ -515,22 +530,28 @@ impl Prepared<'_> {
             now_ms: at.now_ms as i64,
             input: replay::encode(&self.source.records, &self.material)?,
             restored_position: None,
+            restored_admission: None,
         };
         replay::retain(dir, f, proof.digest(), &cutover.input)?;
         let receipt = core.cutover_release(
             cutover,
             owner.map(|o| (o.current(), o.peer.session.principal)),
-            |tx| {
+            |tx, revision| {
                 let position = tx.positions.space_position;
                 let signed =
                     commonfabric_core_exec::follow_upgrade_statement!(&proof, key.did(), position)
                         .sign(key)
                         .map_err(|_| api::Failure::Refused(ReasonClass::Guard))?;
-                tx.writer
-                    .advance_follow_installed(key.did(), &signed, proof.observation())?;
-                signed
+                let digest = signed
                     .digest()
-                    .map_err(|_| api::Failure::Refused(ReasonClass::Guard))
+                    .map_err(|_| api::Failure::Refused(ReasonClass::Guard))?;
+                tx.writer.advance_with_admission(
+                    key.did(),
+                    &signed,
+                    proof.observation(),
+                    Some(release_admission(digest, revision, f, owner, &changes)),
+                )?;
+                Ok(digest)
             },
         )?;
         Ok(Some(receipt))

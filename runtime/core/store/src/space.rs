@@ -4,6 +4,7 @@ mod delegation;
 pub mod follow;
 pub(crate) mod genesis;
 pub(crate) mod replay;
+pub mod writer_audit;
 
 pub use genesis::Genesis;
 
@@ -491,6 +492,8 @@ pub enum AdminChange {
         lineage: [u8; 32],
         plan: [u8; 32],
         bundle: Option<[u8; 32]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writer_changes: Option<writer_audit::WriterChanges>,
     },
     Instantiate {
         id: [u8; 32],

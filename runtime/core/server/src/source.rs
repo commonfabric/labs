@@ -16,8 +16,11 @@ use commonfabric_core_compiler::{
     Analysis, CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock,
     SourceBundle, lock::Namespace,
 };
-use commonfabric_core_exec::roles::SpaceRoles;
+use commonfabric_core_exec::{
+    roles::SpaceRoles, space_instance::SpaceInstance, upgrade::record_writer_changes,
+};
 use commonfabric_core_ir::plan::{PlanHash, SubPlanTarget, decode_plan, executable_hash};
+use commonfabric_core_store::space::writer_audit::WriterChanges;
 use commonfabric_core_store::{
     binding::{self, SourceBundleRecord, SourceFiles, SourcePlan, Store, StoredSourceBundle},
     events::{AdmittedEvent, PrincipalId},
@@ -294,18 +297,33 @@ impl PatternCommand {
                 reply,
             } => {
                 let mut offer = *offer;
-                if let Err(error) = offer.prepare(store, space, admission.principal()) {
-                    let _ = reply.send(Err(error));
-                    return Ok(());
-                }
+                let changes = match offer.prepare(store, space, admission.principal()) {
+                    Ok(changes) => changes,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        return Ok(());
+                    }
+                };
                 let plans = offer.source_plans();
-                let install = match binding::SourceInstall::new(
-                    admission,
-                    time,
+                let install = SpaceInstance::worker_save_receipt(
+                    store,
+                    &admission,
                     &plans,
-                    &offer.source,
                     &offer.files,
-                ) {
+                    &offer.source,
+                    changes,
+                )
+                .and_then(|receipt| {
+                    binding::SourceInstall::with_receipt(
+                        admission,
+                        time,
+                        &plans,
+                        &offer.source,
+                        &offer.files,
+                        Some(receipt),
+                    )
+                });
+                let install = match install {
                     Ok(install) if install.byte_len() <= max_bytes => install,
                     Ok(_) => {
                         let _ = reply.send(Err(SaveError::Compile(CompileError::SizeLimit)));
@@ -555,7 +573,7 @@ impl Offer {
         store: &Store,
         mut space: PatternSpace,
         actor: PrincipalId,
-    ) -> Result<(), SaveError> {
+    ) -> Result<WriterChanges, SaveError> {
         space.roles = space.roles.with_members(store.members());
         let PlanSource {
             lineage,
@@ -567,13 +585,16 @@ impl Offer {
             .map_err(|_| SaveError::Refused)?;
         // The store retains multiple versions without a current-lock index.
         // Check every reservation in this lineage under the exclusive writer.
+        let active = store.active_plan(lineage)?;
+        let mut retained = BTreeMap::new();
         let mut predecessor = None;
-        for plan in store
-            .retained_plans()?
-            .into_iter()
-            .filter(|p| p.header.lineage == lineage)
-        {
+        for plan in store.retained_plans()? {
             let hash = executable_hash(&plan).map_err(|_| SaveError::InvalidSource)?;
+            let same = plan.header.lineage == lineage;
+            retained.insert(hash, plan);
+            if !same {
+                continue;
+            }
             if let Some(stored) = store.source_bundle(hash)? {
                 if let Some(lock) = decode_bundle(&stored)?.lock
                     && !extends(&self.saved.lock, &lock)
@@ -604,7 +625,49 @@ impl Offer {
                 return Err(SaveError::SourceChanged);
             }
         }
-        Ok(())
+        match active {
+            Some(hash) if hash != plan_hash => self.check_update(store, hash, retained),
+            _ => Ok(record_writer_changes(&[])),
+        }
+    }
+
+    fn check_update(
+        &self,
+        store: &Store,
+        hash: PlanHash,
+        mut retained: BTreeMap<PlanHash, commonfabric_core_ir::plan::ExecutablePlan>,
+    ) -> Result<WriterChanges, SaveError> {
+        use commonfabric_core_verify::upgrade::LockUpgradeInput;
+        let plan = retained.remove(&hash).ok_or(SaveError::InvalidSource)?;
+        let candidate = self.plans.last().unwrap().installed.verified();
+        if plan.relations == candidate.relations && plan.policies == candidate.policies {
+            return Ok(record_writer_changes(&[]));
+        }
+        let prior = store.source_bundle(hash)?.ok_or(SaveError::InvalidSource)?;
+        let lock = decode_bundle(&prior)?.lock.ok_or(SaveError::LockConflict)?;
+        let before = lock
+            .upgrade_snapshot()
+            .map_err(|_| SaveError::LockConflict)?;
+        let after = self
+            .saved
+            .lock
+            .upgrade_snapshot()
+            .map_err(|_| SaveError::LockConflict)?;
+        commonfabric_core_exec::upgrade::immediate_writer_changes(
+            &plan,
+            hash,
+            &candidate,
+            LockUpgradeInput {
+                current: &before,
+                candidate: &after,
+            },
+            |id| {
+                retained
+                    .remove(&id)
+                    .ok_or(binding::Error::Format("Missing predecessor import"))
+            },
+        )?
+        .ok_or(SaveError::Refused)
     }
 
     fn source_plans(&self) -> Vec<SourcePlan<'_>> {

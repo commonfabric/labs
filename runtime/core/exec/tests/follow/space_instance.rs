@@ -454,7 +454,9 @@ fn apply_keeps_the_configured_predecessor_on_reopen() {
         ),
     ] {
         let mut store = create(name, OWNER).into_store().unwrap();
-        let candidate = plan(1, 2);
+        let mut candidate = plan(1, 1);
+        candidate.effects.get_mut(&EffectId(1)).unwrap().sink = "updated".into();
+        let lock = fixture_lock(candidate.header.lineage);
         let verified = verify_plan(&candidate).unwrap();
         store.install_plan(&candidate).unwrap();
         store.install_plan(&plan(1, 1)).unwrap();
@@ -470,6 +472,10 @@ fn apply_keeps_the_configured_predecessor_on_reopen() {
                 Ok(following::Applied {
                     plan: &verified,
                     bundle: None,
+                    locks: Some(LockUpgradeInput {
+                        current: &lock,
+                        candidate: &lock,
+                    }),
                 })
             })
             .unwrap();
@@ -480,6 +486,22 @@ fn apply_keeps_the_configured_predecessor_on_reopen() {
         let s = SpaceInstance::open(Store::open(name).unwrap(), false).unwrap();
         assert_eq!(s.running(lineage), Some(saved));
         assert_eq!(s.installations(OWNER).unwrap(), [(prior.plan_hash, saved)]);
+        assert!(
+            s.store()
+                .admin_changes(0)
+                .unwrap()
+                .into_iter()
+                .any(|(batch, _, change)| {
+                    batch == saved.position
+                        && matches!(
+                            change,
+                            commonfabric_core_store::space::AdminChange::Install {
+                                writer_changes: Some(_),
+                                ..
+                            }
+                        )
+                })
+        );
     }
 }
 
@@ -557,6 +579,7 @@ fn apply_rolls_back_refused_work_and_uses_the_owners_fresh_event() {
             Ok(following::Applied {
                 plan: &verified,
                 bundle: None,
+                locks: None,
             })
         })
         .unwrap();

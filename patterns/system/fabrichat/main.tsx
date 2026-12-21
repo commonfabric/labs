@@ -447,7 +447,9 @@ export const FabriChat = pattern(
                     {s.strip
                       ? (
                         <div>
-                          Remove “{body}” from {title} · {m.stamp}?
+                          Remove “{body}” and its author details from {title} ·
+                          {" "}
+                          {m.stamp}?
                           <button
                             type="button"
                             data-ui-pattern="FabriChat"
@@ -456,13 +458,14 @@ export const FabriChat = pattern(
                             discloses={[title, m.stamp, body]}
                             onClick={() => remove({ confirm: true })}
                           >
-                            Confirm removal
+                            Remove message and author details
                           </button>
                         </div>
                       )
                       : (
                         <div>
-                          Remove “{body}” from {title} · {m.stamp}?
+                          Delete “{body}” from {title} · {m.stamp}{" "}
+                          and keep the author’s name?
                           <button
                             type="button"
                             data-ui-pattern="FabriChat"
@@ -472,7 +475,7 @@ export const FabriChat = pattern(
                             onClick={() =>
                               post({ erase: true, inThread: false })}
                           >
-                            Confirm removal
+                            Delete message and keep author name
                           </button>
                         </div>
                       )}

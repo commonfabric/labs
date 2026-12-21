@@ -135,9 +135,12 @@ source with the plan.
   targets and both sets of bindings. A change to just these declarations
   requires no row work. A check or a branch rehearsal can show this
   report without installing it. A merge checks live authority for the
-  operation it replays. The ordered installation records and retained
-  plans let the inspector recover the authorizing principal, revision,
-  plan hashes and writer changes together.
+  operation it replays. The installation records the changes by target
+  with the authorizing event or follow, revision and both plan hashes
+  (§8.15.12). Save receipts, committed generation metadata and the
+  follow log retain the writer sets calculated at admission. A release
+  links the local decision to the signed upgrade record. Restoring that
+  decision preserves the approver and confers no new authority.
 - **LIFE-60.** A _successor version_ of the plan a space runs is a later
   plan of the same lineage that the lineage's publisher has published as a
   release. [Releases and following](25-releases-and-following.md) says

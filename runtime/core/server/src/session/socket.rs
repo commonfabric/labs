@@ -70,7 +70,7 @@ fn admitted(state: &HttpState, headers: &HeaderMap, hosts: bool) -> Option<Strin
         }
         // A listed host's page reaches this server at its own authority, so
         // the exchange binds that authority and not the page's.
-        if hosts && state.auth.host_origins.contains(origin) {
+        if hosts && state.auth.admits_host_origin(origin) {
             return local.then(|| host.to_owned());
         }
         if !local || (origin != format!("http://{host}") && origin != format!("https://{host}")) {

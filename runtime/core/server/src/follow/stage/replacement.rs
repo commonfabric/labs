@@ -111,6 +111,7 @@ pub(super) fn install(
         now_ms: at.now_ms as i64,
         input: payload.clone(),
         restored_position: None,
+        restored_admission: None,
         replacement: Some([running.plan_hash.0.as_slice(), bytes].concat()),
     };
     let hashes = release
@@ -122,7 +123,7 @@ pub(super) fn install(
     let result = live.core.cutover_release(
         cutover,
         owner.map(|(owner, _)| (owner.current(), owner.peer.session.principal)),
-        |tx| {
+        |tx, revision| {
             let position = tx.positions.space_position;
             let time = at.now_ms as i64;
             let id = grant.record_generation(tx.writer, position, time, plan.hash())?;
@@ -160,9 +161,20 @@ pub(super) fn install(
             .sign(deployment)
             .map_err(|_| guard())?;
             replay::retain(dir, new, proof.digest(), &payload).map_err(|_| guard())?;
-            tx.writer
-                .advance_follow_installed(deployment.did(), &signed, proof.observation())?;
-            signed.digest().map_err(|_| guard())
+            let digest = signed.digest().map_err(|_| guard())?;
+            tx.writer.advance_with_admission(
+                deployment.did(),
+                &signed,
+                proof.observation(),
+                Some(release_admission(
+                    digest,
+                    revision,
+                    new,
+                    owner.map(|(o, _)| o),
+                    &[],
+                )),
+            )?;
+            Ok(digest)
         },
     )?;
     Ok(Some(result))

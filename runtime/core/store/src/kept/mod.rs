@@ -112,6 +112,16 @@ impl Definition {
             .optional()?)
     }
 
+    fn get(&self, db: &rusqlite::Connection, id: Id) -> Result<Option<Element>> {
+        self.require(db, true)?;
+        let table = self.table();
+        db.prepare_cached(&format!("SELECT payload FROM {table} WHERE id = ?"))?
+            .query_row([id.as_bytes()], |row| row.get::<_, Vec<u8>>(0))
+            .optional()?
+            .map(|bytes| Element::decode(id, &bytes))
+            .transpose()
+    }
+
     fn require(&self, db: &rusqlite::Connection, ready: bool) -> Result<()> {
         let expected = encode(&self.indexes)?;
         match self.metadata(db)? {
@@ -301,6 +311,11 @@ impl SaveReceipt {
 }
 
 impl Writer<'_> {
+    /// Reads one published element inside the installing transaction.
+    pub fn kept_get(&self, definition: &Definition, id: Id) -> Result<Option<Element>> {
+        self.write_op(|db| db.run(|db| definition.get(db, id)))
+    }
+
     /// Replaces a reserved projection in one settlement, including its
     /// complete labeled image for later batch replay.
     pub fn publish_projection(&self, definition: &Definition, rows: &[Element]) -> Result<()> {
@@ -415,15 +430,7 @@ impl Snapshot<'_> {
 
     /// Reads one kept element by identity in this snapshot.
     pub fn kept_get(&self, definition: &Definition, id: Id) -> Result<Option<Element>> {
-        self.db().run(|db| {
-            definition.require(db, true)?;
-            let table = definition.table();
-            db.prepare_cached(&format!("SELECT payload FROM {table} WHERE id = ?"))?
-                .query_row([id.as_bytes()], |row| row.get::<_, Vec<u8>>(0))
-                .optional()?
-                .map(|bytes| Element::decode(id, &bytes))
-                .transpose()
-        })
+        self.db().run(|db| definition.get(db, id))
     }
 
     /// Loads a kept search hit's original text from the ranking snapshot.
