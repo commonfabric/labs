@@ -2066,6 +2066,58 @@ describe("row-assets", () => {
       await page.getByText("Budgets (0)").waitFor();
     }));
 
+  it("opens a rootless space after losing the Home registration receipt", () =>
+    withPatterns(async ({ page, cli, open }) => {
+      const { address } = await cli("create");
+      const held = Promise.withResolvers<void>();
+      let submissions = 0;
+      await page.routeWebSocket("**/*", (socket) => {
+        const server = socket.connectToServer();
+        let record: string | undefined;
+        socket.onMessage((payload) => {
+          if (typeof payload !== "string" && payload[5] === 41) {
+            const event = decodeSigned(new Uint8Array(payload));
+            if (
+              event.kind === "event" && event.authority.kind === "export" &&
+              event.target.handler === spaceVerbs.recordDelegation
+            ) {
+              record = event.clientEventId.toHex();
+              submissions++;
+            }
+          }
+          server.send(payload);
+        });
+        server.onMessage((payload) => {
+          if (
+            record && submissions === 1 && typeof payload !== "string" &&
+            payload[5] === 5
+          ) {
+            const frame = decodeServerMessage(new Uint8Array(payload));
+            if (
+              frame.kind === "frame" &&
+              frame.outcomes.some((reply) =>
+                reply.clientEventId === record && reply.kind === "committed"
+              )
+            ) {
+              held.resolve();
+              return;
+            }
+          }
+          socket.send(payload);
+        });
+      });
+      await open(address + "/~root");
+      await held.promise;
+      await page.reload();
+      const heading = page.getByRole("heading", { name: /no root instance/i });
+      await heading.or(page.getByText(/Device registration failed/)).waitFor();
+      expect(await heading.isVisible()).toBe(true);
+      expect(submissions).toBe(2);
+      await page.reload();
+      await heading.waitFor();
+      expect(submissions).toBe(2);
+    }));
+
   it("files the full title at zero key delay in a rootless Topics instance", () =>
     withPatterns(async ({ page, cli, open }) => {
       const { address } = await cli("create");
