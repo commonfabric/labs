@@ -50,7 +50,7 @@ use std::{
 use clap::Parser;
 #[cfg(not(target_arch = "wasm32"))]
 use commonfabric_core_client::{
-    Address, Client, Failure, Id, Read, Result, fixed, parse_lenient, random, usage,
+    Address, Client, ClientError, Failure, Id, Read, Result, fixed, parse_lenient, random, usage,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Value, json};
@@ -346,6 +346,26 @@ fn main() -> ExitCode {
     client_main(cli)
 }
 
+/// The reply that reports an error: the deployment's own reply when it gave
+/// one, such as `closing`, then `unreachable` when no connection to the
+/// deployment carried the request to an answer, and `error` otherwise.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn failure(error: Box<dyn std::error::Error + Send + Sync>) -> Value {
+    match error.downcast::<Failure>() {
+        Ok(failure) => failure.0,
+        Err(error) => {
+            let message = error.to_string();
+            let error = ClientError::classify(error);
+            let status = if error.is_unreachable() || error.is_timeout() {
+                "unreachable"
+            } else {
+                "error"
+            };
+            json!({"status":status,"message":message})
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::main(flavor = "current_thread")]
 async fn client_main(cli: Cli) -> ExitCode {
@@ -355,12 +375,7 @@ async fn client_main(cli: Cli) -> ExitCode {
 #[cfg(not(target_arch = "wasm32"))]
 async fn finish(cli: Cli) -> ExitCode {
     let text = matches!(cli.command, Command::Preview { text: true, .. });
-    let result = run(cli)
-        .await
-        .unwrap_or_else(|e| match e.downcast::<Failure>() {
-            Ok(f) => f.0,
-            Err(e) => json!({"status":"error","message":e.to_string()}),
-        });
+    let result = run(cli).await.unwrap_or_else(failure);
     if result.is_null() {
         return ExitCode::SUCCESS;
     }

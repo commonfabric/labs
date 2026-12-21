@@ -31,7 +31,13 @@ retract a comment or link.
 Configure `CF_KEY_FILE` and the expected `CF_DEPLOYMENT`. The client uses
 `CF_SERVER` when supplied. Otherwise it uses the board authority with `wss://`,
 or `ws://` on loopback. A shell session can use a different signer. For the
-task, `--identity FILE` overrides the configured key file.
+task, `--identity FILE` overrides the configured key file. The task does not
+read `CF_IDENTITY`, and warns when it names another file than the key it signs
+with.
+
+A reply or row that does not have the form this client reads, a board missing an
+export it uses, or a server that requires a newer client, is reported as a
+checkout and a board of different versions.
 
 ## Reading a discussion
 
@@ -45,6 +51,20 @@ including earlier comments omitted by a display filter.
 subscribes to the board revision and compares those discussions by permanent row
 address. Changes are net changes between observations. A comment posted and
 retracted between observations leaves no live row.
+
+When the server closes the connection for a restart or an expired session, or
+refuses a new one as unavailable, follow opens a new `cf session` and compares
+against the same seen file, so changes made in between are reported. Once it has
+recorded a baseline, it also reconnects to a server that cannot be reached. It
+waits at least as long as the server asks, and the wait doubles from 1 to 60
+seconds while connections keep failing before a complete observation. Each wait
+is reported on stderr. Other failures end the command with status 1.
+
+A seen file records the scope of one board, server, deployment and signer, and a
+command given a seen file with another scope refuses to use it. A seen file
+whose discussions this version of the client cannot read, such as one from an
+earlier version, is replaced, with a warning, by the current baseline. A file
+that is not a seen file is refused and left unchanged.
 
 ## Searching
 
@@ -84,6 +104,14 @@ any row address chosen for removal locally. The CLI submits the event with
 `--event-id`. The directory resolves same-space row addresses against the
 installed types. The client checks the committed receipt, then checks the
 corresponding row, including the minted address for creations.
+
+A command that fails after dispatch exits with status 1. When the board refused
+or rejected the event, the error says that it did not commit. Otherwise, such as
+when the connection failed or the receipt is not a committed event, it names the
+`--invocation ID` that checks the outcome. When the read-back after a committed
+event fails, the error says so, and the Topic is to be read rather than written
+again. `cf` bounds each request with a timeout, so a lost reply ends the command
+rather than leaving it waiting.
 
 `--invocation ID` requires the same input, signer, board and local invocation
 record. It asks `cf outcome ID` for the receipt without sending another

@@ -1,6 +1,6 @@
 //! A line-oriented transport for clients that keep several views open.
 
-use commonfabric_core_client::{Client, Failure, Result, fixed, usage};
+use commonfabric_core_client::{Client, Result, fixed, usage};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
-use crate::{View, address, view};
+use crate::{View, address, failure, view};
 
 fn send(id: u64, reply: Value) -> Result<()> {
     let mut out = io::stdout().lock();
@@ -97,11 +97,7 @@ pub(super) async fn run(mut client: Client) -> Result<Value> {
             let session = client.clone();
             let task = tokio::task::spawn_local(async move {
                 if let Err(error) = request(session, id, message).await {
-                    let reply = match error.downcast::<Failure>() {
-                        Ok(failure) => failure.0,
-                        Err(error) => json!({"status":"error","message":error.to_string()}),
-                    };
-                    let _ = send(id, reply);
+                    let _ = send(id, failure(error));
                 }
             });
             tasks.insert(id, (live, task));

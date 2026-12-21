@@ -2,8 +2,9 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { assemble, load } from "./board.ts";
+import { assemble, identityWarning, load } from "./board.ts";
 import {
+  discussion,
   numberOf,
   observe,
   relatedTerms,
@@ -11,7 +12,8 @@ import {
   Window,
 } from "./views.ts";
 import { reader } from "./browse.ts";
-import { parameters } from "./session.ts";
+import { detailPage } from "./test/pages.ts";
+import { CfFailure, failure, parameters } from "./session.ts";
 import { changes, record } from "./follow.ts";
 import { topicRecord } from "./topic.ts";
 import { split } from "./write.ts";
@@ -316,6 +318,43 @@ describe("Topics board", () => {
       text: "top/138 Bread",
     }]);
   });
+  it("says the checkout is older than the board when a row has another shape", async () => {
+    const read = (number: unknown) => () =>
+      Promise.resolve(detailPage([], number));
+    expect((await discussion({ read: read(7) }, "7")).title).toBe("Pie");
+    await expect(discussion({ read: read("7") }, "7")).rejects.toThrow(
+      /^This checkout's Topics client does not understand the board \(.* at 5\)\. The checkout is probably older than the board\./,
+    );
+  });
+  it("warns only when CF_IDENTITY names a key other than the signing key", () => {
+    expect(identityWarning("/keys/a.key", "/keys/a.key")).toBeUndefined();
+    expect(identityWarning("/keys/a.key", undefined)).toBeUndefined();
+    expect(identityWarning("/keys/a.key", "/keys/old.key")).toBe(
+      "The Topics task does not read CF_IDENTITY (/keys/old.key). It signs" +
+        " with /keys/a.key. Set CF_KEY_FILE to the key to sign with.",
+    );
+    expect(identityWarning(undefined, "/keys/old.key")).toContain(
+      "(/keys/old.key). CF_KEY_FILE is not set. Set CF_KEY_FILE",
+    );
+  });
+  it("reads a missing export as another version and other failures as cf's reply", () => {
+    expect(
+      failure({
+        status: "not-found",
+        message: "No such visible export",
+        address: first + "/revision",
+      }).message,
+    ).toContain("(the board has no export " + first + "/revision)");
+    expect(failure({ status: "refused", reason: "update-required" }).message)
+      .toContain("(the board's server requires a newer client)");
+    expect(failure({ status: "refused", reason: "authentication" }))
+      .toBeInstanceOf(CfFailure);
+    const missing = failure({ status: "not-found", message: "No such Topic" });
+    expect(missing).toBeInstanceOf(CfFailure);
+    expect(missing.message).toBe(
+      "cf request failed (not-found): No such Topic",
+    );
+  });
   it("renders author and body text without passing terminal controls through", () => {
     const topic = board()[1];
     topic.createdBy = "Ada\x1b[31m";
@@ -376,7 +415,7 @@ describe("Topics board", () => {
       const original = await load(path);
       await expect(
         record({ ...client, scope: "Bob" }, path, topics, () => true),
-      ).rejects.toThrow();
+      ).rejects.toThrow("records Topics for another signer");
       expect(await load(path)).toEqual(original);
       const mode = (await Deno.stat(path)).mode;
       if (mode !== null) expect(mode & 0o077).toBe(0);

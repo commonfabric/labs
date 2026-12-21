@@ -4,8 +4,8 @@ import { z } from "zod";
 
 import { sha256 } from "@commonfabric/content-hash";
 
-import { load, save } from "./board.ts";
-import type { Session } from "./session.ts";
+import { load, messageOf, save } from "./board.ts";
+import { CfFailure, type Session } from "./session.ts";
 import { discussion, search } from "./views.ts";
 import { record } from "./follow.ts";
 import type { Topic } from "./topic.ts";
@@ -166,7 +166,7 @@ const receipt = z.object({
 
 /** Binds recovery to this principal, board and exact command. */
 export async function write(
-  session: Session,
+  session: Pick<Session, "board" | "read" | "request">,
   request: Request,
   report: (id: string) => void | Promise<void>,
 ) {
@@ -204,23 +204,50 @@ export async function write(
   const digest = sha256(new TextEncoder().encode(intent)).toHex();
   const path = board.path + "." + id;
   // Recover the exact row chosen for removal even when it has already gone.
-  const removed = invocation
+  const original = invocation
     ? z.object({ digest: z.literal(digest), removed: z.string().optional() })
-      .parse(await load(path)).removed
+      .safeParse(await load(path))
     : undefined;
+  if (original?.success === false) {
+    throw new Error(
+      "This checkout has no record of invocation " + id + " for this command," +
+        " input, signer and board. Repeat the original command exactly.",
+    );
+  }
+  const removed = original?.data.removed;
   const operation = action(request, target, destination, removed);
   const address = board.address + "/" + operation.verb;
   if (seen && target) await record(board, seen, [target], (was) => !was);
   if (!invocation) await save(path, { digest, removed: operation.removed });
   await report(id);
+  // The event's own refusal or rejection settles it, as does a call cf would
+  // not send. A refused session or a lost connection leaves it open.
+  const settled = (error: unknown) => {
+    if (!(error instanceof CfFailure)) return false;
+    const { status, class: reason } = error.reply;
+    return status === "rejected" ||
+      (status === "refused" && typeof reason === "string") ||
+      (status === "usage" && !invocation);
+  };
+  const unsettled = (error: unknown) =>
+    new Error(
+      messageOf(error) + (settled(error)
+        ? " Invocation " + id + " did not commit."
+        : " The outcome of invocation " + id + " is unknown. Run the same" +
+          " command with --invocation " + id +
+          (invocation ? " again later" : "") +
+          " to check it."),
+    );
   const result = await session.request(
     invocation
       ? { op: "outcome", event: id }
       : { op: "call", event: id, address, args: operation.args },
-  );
-  const committed = receipt.parse(result);
-  if (committed.client_event_id !== id || committed.address !== address) {
-    throw new Error("Unexpected event receipt.");
+  ).catch((error) => {
+    throw unsettled(error);
+  });
+  const committed = receipt.safeParse(result).data;
+  if (committed?.client_event_id !== id || committed.address !== address) {
+    throw unsettled("cf returned an unexpected receipt.");
   }
   try {
     const ref = target?.number ?? (await search(session, "")).find((t) =>
@@ -245,6 +272,10 @@ export async function write(
     }
     return topic;
   } catch (error) {
-    throw new Error("Committed. Read-back failed. " + String(error));
+    throw new Error(
+      "Invocation " + id + " committed, but reading it back failed (" +
+        messageOf(error) +
+        "). Read the Topic with show instead of writing again.",
+    );
   }
 }

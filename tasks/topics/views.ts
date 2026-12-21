@@ -4,7 +4,7 @@ import { z } from "zod";
 
 import { tokenize } from "@commonfabric/pattern-language/tokenizer";
 
-import { assemble, row } from "./board.ts";
+import { assemble, row, understand } from "./board.ts";
 import type { Session } from "./session.ts";
 import type { Listing } from "./topic.ts";
 
@@ -26,7 +26,7 @@ export class Window {
   #fields = new Map<string, Fields>();
 
   apply(value: unknown) {
-    const { status, edits } = delivery.parse(value);
+    const { status, edits } = understand(delivery, value);
     if (status === "first") {
       this.#fields.clear();
       this.#order = [];
@@ -41,7 +41,7 @@ export class Window {
       const at = this.#order.indexOf(e.address);
       if (at >= 0) this.#order.splice(at, 1);
       if (e.op === "remove") this.#fields.delete(e.address);
-      else this.#order.splice(z.int().parse(e.at), 0, e.address);
+      else this.#order.splice(understand(z.int(), e.at), 0, e.address);
     }
     return this.#order.map((address) => {
       const fields = this.#fields.get(address);
@@ -73,7 +73,7 @@ const summary = z.object({
   6: z.string(),
 });
 function listing(value: unknown): Listing {
-  const r = summary.parse(value);
+  const r = understand(summary, value);
   return {
     lastActivityAt: r[0] * 1000,
     address: r[1],
@@ -143,7 +143,11 @@ export async function watchSearch(
 }
 
 /** Keeps the best occurrence per thread, prioritizing direct matches. */
-export async function search(session: Session, text: string, similar = false) {
+export async function search(
+  session: Pick<Session, "read">,
+  text: string,
+  similar = false,
+) {
   if (!text.trim()) {
     return new Window().apply(await session.read("activity")).slice(0, 50).map(
       listing,
@@ -195,7 +199,8 @@ export async function numberOf(session: Pick<Session, "read">, ref: string) {
   }
   let hit: number | undefined;
   for (let start = 0;; start += 512) {
-    const batch = lookup.parse(
+    const batch = understand(
+      lookup,
       scalar(new Window(), await session.read("lookup", start)),
     )[0];
     for (const entry of batch) {
@@ -234,7 +239,7 @@ async function complete(
   number: number,
   first: unknown,
 ) {
-  const data = page.parse(first);
+  const data = understand(page, first);
   const groups = [data.threads, data.replies, data.links, data.mentions];
   let current = data;
   for (
@@ -244,7 +249,8 @@ async function complete(
     );
     start += 128
   ) {
-    current = page.parse(
+    current = understand(
+      page,
       scalar(new Window(), await session.read("detail", { number, start })),
     );
     if (current.revision !== data.revision) {
@@ -264,7 +270,10 @@ async function complete(
 }
 
 /** Reads one discussion without opening any unrelated Topic bodies. */
-export async function discussion(session: Session, ref: string) {
+export async function discussion(
+  session: Pick<Session, "read">,
+  ref: string,
+) {
   const number = await numberOf(session, ref);
   const reply = await session.read("detail", { number, start: 0 });
   return complete(session, number, scalar(new Window(), reply));
