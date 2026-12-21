@@ -25,6 +25,15 @@ Topics workload in CI measures engine operations. The
 separate layout, schema and set of controls. Keep its results separate from
 the team board's timings.
 
+For a full page load, start at navigation and end after a rendering frame
+with a visible, hit-testable discussion in the sidebar. Record when the
+key prompt appears, when the file input changes, when the initial snapshot
+arrives and when the worker and WebAssembly finish loading. Measure a
+fresh browser with automatic sign-in separately from a signed-in reload.
+Report server startup and cache state. Count physical WebSockets, logical
+session proofs and server description requests separately. Count only
+serial exchanges when estimating the effect of network latency.
+
 Run a local browser and wire smoke test with
 `deno task bench-row-demos --suite topics --quick --no-record`. For a
 comparison, pass the same public export with `--topics-snapshot FILE` and

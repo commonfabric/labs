@@ -289,4 +289,4 @@ produce no executable, plan hash, updated lock, or flow report.
 | Workload    | Source            | Stage  | First blocker                                                         |
 | ----------- | ----------------- | ------ | --------------------------------------------------------------------- |
 | Mixed List  | `main.tsx:196:36` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100 |
-| Mixed Board | `main.tsx:399:32` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100 |
+| Mixed Board | `main.tsx:260:23` | Typing | The handler expects detail from an event that sends none              |

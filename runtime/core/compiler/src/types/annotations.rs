@@ -935,6 +935,14 @@ impl<'a> Checker<'a, '_> {
                                         self.error(s, "collection defaults require literal fields")
                                     );
                                 }
+                                if matches!(column.ty.present(), T::Text) {
+                                    return Err(self.error(
+                                        s,
+                                        &format!(
+                                            "collection defaults require plain scalar columns. Use string for {name}"
+                                        ),
+                                    ));
+                                }
                                 self.require(&field.ty, &column.ty, s)?;
                             }
                             for (name, column) in expected {

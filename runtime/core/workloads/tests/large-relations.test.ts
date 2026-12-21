@@ -29,11 +29,11 @@ import {
   compile,
   install,
   tools,
-} from "../../../client/scripts/bench-install.ts";
+} from "../../../client/bench/bench-install.ts";
 import {
   seed,
   type SnapshotTopic,
-} from "../../../client/scripts/bench-topics-snapshot.ts";
+} from "../../../client/bench/bench-topics-snapshot.ts";
 import { wire } from "../../../client/scripts/bench-wire.ts";
 import { buildRelease } from "../../../client/scripts/bench-workloads.ts";
 import { commitGesture } from "../../../client/scripts/browser-transfers.ts";

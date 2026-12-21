@@ -24,8 +24,8 @@ import {
   reconcilePlanLock,
   serializePlanLock,
   type TypeDef,
-} from "../src/plan/mod.ts";
-import { text as wireText, utf8, Writer } from "../src/plan/wire.ts";
+} from "../plan/mod.ts";
+import { text as wireText, utf8, Writer } from "../plan/wire.ts";
 
 // Seed 0 of ir::plan::tests::generated_plan. The Rust
 // encode_executable, plan_hash, and encode_plan functions produced these bytes.

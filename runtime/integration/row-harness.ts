@@ -5,13 +5,17 @@
 
 import { join, resolve } from "@std/path";
 
-import { type DID, type Identity, isDID } from "@commonfabric/identity";
-
-import type { AppView } from "@commonfabric/navigation";
 import {
   encodeAddressComponent,
   parseAddressStrict,
 } from "@commonfabric/client/address";
+import { type DID, type Identity, isDID } from "@commonfabric/identity";
+import type { AppView } from "@commonfabric/navigation";
+import {
+  createPlanLockForTestingOnly as createPlanLock,
+  parsePlanLockForTestingOnly as parsePlanLock,
+  serializePlanLockForTestingOnly as serializePlanLock,
+} from "@commonfabric/pattern-language/for-testing-only";
 
 import { API_URL, PIPE_CONSOLE, ROW_ENGINE, ROW_SERVER } from "./env.ts";
 import type { Page } from "./page.ts";
@@ -185,10 +189,6 @@ export async function createRowSpace(
   const { address } = await run(identity, "create", "--root", lineage);
   const { space } = parseAddressStrict(address);
   if (!isDID(space)) throw new Error("Missing row space");
-  // deno-lint-ignore cf-imports/no-inline-module-import
-  const { createPlanLock, serializePlanLock } = await import(
-    "@commonfabric/pattern-compiler"
-  );
   const lock = join(directory!, lineage + ".lock");
   await Deno.writeTextFile(lock, serializePlanLock(createPlanLock(lineage)));
   locks.set(space, lock);
@@ -245,8 +245,6 @@ async function installRoot(
   let input: number | undefined;
   const bindings: string[] = [];
   if (initial) {
-    // deno-lint-ignore cf-imports/no-inline-module-import
-    const { parsePlanLock } = await import("@commonfabric/pattern-compiler");
     const plan = parsePlanLock(await Deno.readTextFile(lock));
     const matches = Object.entries(plan.exports.active).filter(([key]) =>
       key.startsWith("input:") && key.endsWith("." + initial.field)

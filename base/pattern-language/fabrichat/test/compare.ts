@@ -3,7 +3,7 @@
 import { expect } from "@std/expect";
 import { dirname, join } from "@std/path";
 
-import { decodeExecutablePlan } from "@commonfabric/pattern-compiler/plan";
+import { decodeExecutablePlan } from "../../test/plan/mod.ts";
 
 const here = dirname(import.meta.dirname!);
 const work = join(here, ".work");

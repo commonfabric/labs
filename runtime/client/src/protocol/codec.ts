@@ -314,11 +314,43 @@ export function encodeMessage(message: RowMessage): Bytes {
     (message.kind === "event" || message.kind === "subscribe") &&
     message.branch !== undefined
   ) extensions.push(branchField(message.branch));
+  if (message.kind === "subscribe" && message.rows) {
+    extensions.push([9, Uint8Array.of(1)]);
+  }
   if (
     message.kind === "save" || message.kind === "saved" ||
     message.kind === "bundle"
   ) writeAdministration(message, extensions);
   return writer.finishMessage(extensions, message.session);
+}
+
+/** Translates a row frame between the connection and a single-session client.
+ * Reads the positional payload to locate the extension list. A tag in a blob
+ * cannot select a session. Only the route changes, preserving unknown fields.
+ */
+export function routeFrame(bytes: Bytes, target?: number) {
+  const { kind, body } = readEnvelope(bytes);
+  const reader = new FrameReader(body, "payload");
+  if (kind <= 12 || kind >= 34 && kind <= 36) {
+    readMessage(reader, kind);
+  } else if (kind >= 20 && kind <= 29) {
+    if (kind % 2) reader.u64();
+  } else if (kind !== 17 && kind !== 37 && kind !== 38) {
+    throw new TypeError("Unsupported session message");
+  }
+  const prefix = body.length - reader.rest().length;
+  const fields: [number, Bytes][] = [];
+  const { session = 0 } = new FrameReader(body.subarray(prefix), "payload")
+    .endMessage((tag, value) => fields.push([tag, value]));
+  if (target !== undefined && session) {
+    throw new TypeError("Unexpected session route");
+  }
+  const destination = target ?? 0;
+  if (session === destination) return { session, bytes };
+  const writer = new FrameWriter();
+  writer.messageKind(kind);
+  writer.bytes(body.subarray(0, prefix));
+  return { session, bytes: writer.finishMessage(fields, destination) };
 }
 
 /** Decodes one complete envelope, skipping unsupported kinds and fields. */
@@ -355,10 +387,18 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       [];
     let generation: bigint | undefined;
     let once: boolean | undefined;
+    let rows: boolean | undefined;
     let projection: number[] | undefined;
     const route = reader.endMessage((tag, value) => {
       if (message.kind === "subscribe" && tag === 6) {
         branch = readBranch(value, branch);
+      }
+      if (message.kind === "subscribe" && tag === 9) {
+        if (rows || value.length !== 1 || value[0] !== 1) {
+          throw new TypeError("Invalid row projection flag");
+        }
+        rows = true;
+        return;
       }
       if (message.kind === "subscribe" && (tag === 3 || tag === 4)) {
         const field = new FrameReader(value, "payload");
@@ -407,6 +447,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
           : {}),
         ...(branch !== undefined && { branch }),
         ...(once ? { once } : {}),
+        ...(rows ? { rows } : {}),
         ...(projection ? { projection } : {}),
       };
     }

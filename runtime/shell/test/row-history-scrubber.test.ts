@@ -14,6 +14,7 @@ import {
   spaceVerbs,
   type StructuralType,
 } from "@commonfabric/client/protocol";
+import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { chrome, run } from "../../client/integration/browser.ts";
@@ -261,6 +262,18 @@ describe("HistoryScrubberController", () => {
     await controller.scrub(1n);
     await controller.disconnect();
     expect(saved.size).toBe(0);
+  });
+
+  it("sends the discard before waiting for view teardown", async () => {
+    const { controller, view, saved } = fixture();
+    await controller.connect();
+    await controller.scrub(1n);
+    const closing = Promise.withResolvers<void>();
+    view.close = () => closing.promise;
+    const disconnecting = controller.disconnect();
+    expect(saved.size).toBe(0);
+    closing.resolve();
+    await disconnecting;
   });
 
   it("discards an untouched preview when unsubscribe throws", async () => {
@@ -563,7 +576,7 @@ describe("HistoryScrubberController", () => {
         expect(listing.kind).toBe("first");
         const next = reader.receive();
         await page.goto("about:blank");
-        const cleanup = await next;
+        const cleanup = await withStuckNet(next, "Discard on page exit");
         expect(
           cleanup.kind === "frame" && cleanup.deltas.some((d) => d.subId === 2),
         ).toBe(true);

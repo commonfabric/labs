@@ -268,7 +268,8 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
         | 24
         | 26
         | 28
-        | FURTHER => {}
+        | FURTHER
+        | super::RELEASE => {}
         _ => return Err(Error::Encoding),
     }
     Ok(())

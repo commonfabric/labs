@@ -228,11 +228,14 @@ export interface Target {
   handler: number;
   owningRow?: Bytes;
 }
-function target(t: Target) {
+function target(t: Target, exported = false) {
   return payload((w) => {
     w.bytes(fixed(t.instance));
     w.u32(t.handler);
-    option(w, t.owningRow, 32);
+    if (exported) {
+      check(!t.owningRow);
+      w.u8(2);
+    } else option(w, t.owningRow, 32);
   });
 }
 function readTarget(r: FrameReader): Target {
@@ -399,6 +402,7 @@ export interface Event extends Stamp {
   authority:
     | Review
     | { kind: "ordinary" }
+    | { kind: "export" }
     | { kind: "space"; surface: number }
     | { kind: "guest"; taint: Bytes };
 }
@@ -556,6 +560,10 @@ function unsigned(i: Interaction) {
   w.bytes(data(i));
   const a = i.authority;
   switch (a.kind) {
+    case "export":
+      check(!i.target.owningRow && !i.afterBurstId && !i.sealedBurst);
+      w.u8(4);
+      break;
     case "ordinary":
       w.u8(0);
       break;
@@ -606,6 +614,8 @@ function readAuthority(r: FrameReader): Event["authority"] {
       return { kind: "space", surface: r.u8() };
     case 3:
       return { kind: "guest", taint: r.blob() };
+    case 4:
+      return { kind: "export" };
     default:
       throw new TypeError("Invalid authority");
   }
@@ -735,13 +745,14 @@ export function signingPayload(
   }
   const body = cat(
     branch(i),
-    target(i.target),
+    target(i.target, a.kind === "export"),
     i.planHash,
     stamp,
     ordering(i),
     hash(data(i)),
   );
   switch (a.kind) {
+    case "export":
     case "ordinary":
       return cat(start("cf-event-v2"), body);
     case "guest":
@@ -1032,6 +1043,7 @@ export function signInvocation(
   eventSeq: bigint,
   requestId: number,
   reviewedSpace: boolean | "terminal" = false,
+  exported = false,
 ) {
   if (
     !request.planHash || (reviewedSpace && !!request.evidence) ||
@@ -1040,6 +1052,8 @@ export function signInvocation(
   ) throw new Error("Invalid signed event target");
   let authority: Event["authority"] = reviewedSpace
     ? { kind: "space", surface: reviewedSpace === "terminal" ? 2 : 1 }
+    : exported
+    ? { kind: "export" }
     : { kind: "ordinary" };
   let createdAtMs = BigInt(request.createdAtMs);
   if (request.evidence) {

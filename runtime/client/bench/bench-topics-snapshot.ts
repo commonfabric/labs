@@ -7,9 +7,9 @@ import { z } from "zod";
 import { sha256 } from "@commonfabric/content-hash";
 import { debugStr } from "@commonfabric/data-model";
 import {
-  decodeExecutablePlan,
-  parsePlanLock,
-} from "@commonfabric/pattern-compiler/plan";
+  decodeExecutablePlanForTestingOnly as decodeExecutablePlan,
+  parsePlanLockForTestingOnly as parsePlanLock,
+} from "@commonfabric/pattern-language/for-testing-only";
 
 import {
   connectDirectory,

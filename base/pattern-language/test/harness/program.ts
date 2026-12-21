@@ -2,26 +2,26 @@
 
 import ts from "typescript";
 
-import authoring from "../../../pattern-language/src/authoring.ts" with {
+import authoring from "../../src/authoring.ts" with {
   type: "text",
 };
-import jsxRuntime from "../../../pattern-language/src/jsx-runtime.ts" with {
+import jsxRuntime from "../../src/jsx-runtime.ts" with {
   type: "text",
 };
-import entry from "../../../pattern-language/src/mod.ts" with { type: "text" };
-import plainEval from "../../../pattern-language/src/plain-eval.ts" with {
+import entry from "../../src/mod.ts" with { type: "text" };
+import plainEval from "../../src/plain-eval.ts" with {
   type: "text",
 };
-import searchLog from "../../../pattern-language/src/search-log.ts" with {
+import searchLog from "../../src/search-log.ts" with {
   type: "text",
 };
-import search from "../../../pattern-language/src/search.ts" with {
+import search from "../../src/search.ts" with {
   type: "text",
 };
-import tokenizer from "../../../pattern-language/src/tokenizer.ts" with {
+import tokenizer from "../../src/tokenizer.ts" with {
   type: "text",
 };
-import unicode from "../../../pattern-language/src/unicode-data.json" with {
+import unicode from "../../src/unicode-data.json" with {
   type: "json",
 };
 import cfc from "../../../static/assets/types/cfc.ts" with { type: "text" };

@@ -62,6 +62,18 @@ sequenced deliveries. A frame's deltas, refusals and outcomes share its session.
 The tag occurs at most once and follows the other known fields in canonical
 order. An explicit zero is invalid.
 
+A client lists `release-session` in `open.understands` and may require it in
+`open.requires`. When `welcome.offers` includes the feature, `release` (kind 44)
+ends one session. It carries only the route in its field list. For the first
+session the whole message is `43524142012c0400000000000000`. Rust callers use
+`session::release(number)`. The server processes earlier requests on the
+session, drops the lease and replies with a routed `closing` (`restart`, no
+retry delay). A client ending its last session has five seconds after the server
+sends the acknowledgment to request another challenge with `further`. A closed
+connection requires a fresh handshake. The server discards late messages for a
+retired slot. This keeps a late renewal on slot zero from producing a refusal
+during a new handshake.
+
 Rust callers use `session::Further` for the connection request and
 `session::Routing` to read or attach these fields alongside the payload codecs.
 The TypeScript codecs expose `session`, `maxSessions` and `readsFor` on the
@@ -266,7 +278,7 @@ u32 field number, u32 type number, and sink tag. Sink tags are 0 text, 1
 attribute, 2 URL, 3 style, 4 trusted with u32 policy, and 5 component property
 with property text. A constant is a u32 constant number and a value.
 
-The template node tags follow the Rust IR:
+The browser ABI uses these template node tags.
 
 | Tag | Payload                                                                         |
 | --- | ------------------------------------------------------------------------------- |
@@ -274,11 +286,18 @@ The template node tags follow the Rust IR:
 | 1   | Text                                                                            |
 | 2   | u32 hole                                                                        |
 | 3   | u32 selector hole, list of u32 tag and u32 template pairs, optional u32 default |
-| 4   | u32 view, u32 item template                                                     |
 | 5   | u32 sub-plan use                                                                |
 | 6   | Children                                                                        |
 | 7   | Component name text, properties, events, children                               |
 | 8   | u32 member hole, u32 interface, u32 view                                        |
+| 9   | Guest frame and events                                                          |
+| 10  | List with u32 view, u32 item template and u32 projection window ID              |
+
+The core assigns each list a positive window ID with `views::window_id`. The
+host uses this ID for review bindings. Zero identifies the subscription. Tag 4
+is reserved. A server supplying optional first changes and the browser adopting
+them use the same render encoding. The core checks the supplied bytes against
+its own rendering before it adopts the mounts.
 
 Children are lists of nodes. Attributes and properties are lists of name text
 and attribute pairs. Attribute tag 0 carries a u32 constant and tag 1 carries a

@@ -18,9 +18,14 @@ const values = new Map<number, unknown>();
 const receipt = Promise.withResolvers<{ kind: "committed" | "fault" }>();
 let outcome: ReturnType<typeof bumpSecond> | undefined;
 const events: RenderEvent[] = [];
+let review: unknown;
 const renderer = new Renderer(document, root, {
   components: componentBindings,
   onEvent: (event) => events.push(event),
+  onReview: ({ templateHash, node, disclosed }) => (event) => {
+    review = { templateHash, node, disclosed, inputs: event.payload ?? {} };
+    events.push(event);
+  },
 });
 
 /** Matches the compiler's length-prefixed pipe framing. */
@@ -89,6 +94,7 @@ function paint(batch: SubmitResult) {
 function dispatch(bytes: Uint8Array) {
   const { index, event, detail } = JSON.parse(new TextDecoder().decode(bytes));
   const target = elements(root)[index];
+  review = undefined;
   target.dispatch(new CustomEvent(event, { detail, cancelable: true }));
   if (events.length !== 1) throw new Error("Expected one bound gesture");
   write(browserCoreCodec.encodeGesture(events.pop()!));
@@ -124,6 +130,9 @@ while (Deno.stdin.readSync(op) !== null) {
       if (!outcome) throw new Error("Missing guest call");
       receipt.resolve({ kind: payload[0] ? "committed" : "fault" });
       write(new TextEncoder().encode((await outcome).kind));
+      break;
+    case "R":
+      write(new TextEncoder().encode(JSON.stringify(review ?? null)));
       break;
     case "G":
       dispatch(payload);

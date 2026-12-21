@@ -8817,6 +8817,16 @@ export default pattern((s: PatternState<State>) => ({ titles: s.books.map(b => b
 }
 
 #[test]
+fn collection_defaults_reject_collaborative_text_columns() {
+    let source = r#"import { type Default, pattern, type PatternState, type Text } from "@commonfabric/pattern-language";
+type Book = { title: Text };
+type State = { books: Default<Book[], [{ title: "Dawn" }]> };
+export default pattern((s: PatternState<State>) => ({ count: s.books.length }));"#;
+    let diagnostic = refused(&request(source), "Type error");
+    assert!(diagnostic.message.contains("Use string for title"));
+}
+
+#[test]
 fn collection_defaults_reject_linked_children() {
     let mut request = composites::home();
     let child = request.modules.get_mut("library.tsx").unwrap();

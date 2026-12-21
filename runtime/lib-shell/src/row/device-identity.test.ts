@@ -3,7 +3,13 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { binaryRecords } from "@commonfabric/client/host";
-import type { Bytes } from "@commonfabric/client/protocol";
+import {
+  type Bytes,
+  decodeControl,
+  decodeSpaceMessage,
+  encodeControl,
+  genesisSigningBytes,
+} from "@commonfabric/client/protocol";
 
 import { RowDriver } from "../../../client/src/driver/mod.ts";
 import {
@@ -13,10 +19,11 @@ import {
   issueDelegation,
   type Scope,
   SigningKey,
+  verifyPrincipalSignature,
 } from "../../../client/src/identity/mod.ts";
 import { boundWelcome, savedDevice } from "../../test/device.fixture.ts";
 import { reviewedAction } from "./confirmation.ts";
-import { DeviceIdentity } from "./device-identity.ts";
+import { DeviceIdentity, spaceDigest } from "./device-identity.ts";
 
 const hour = 3_600_000n;
 
@@ -48,6 +55,84 @@ function statement(
 }
 
 describe("DeviceIdentity", () => {
+  it("presents signed personal genesis only when enrolling a device", async () => {
+    const root = new SigningKey();
+    const server = new SigningKey();
+    const port = storage();
+    const start = BigInt(Date.now());
+    const month = 30n * 24n * hour;
+    const homeRoot = "ab".repeat(32);
+    const open = (device: DeviceIdentity) =>
+      device.open(
+        new URL("https://example.org"),
+        server.did,
+        {
+          kind: "challenge",
+          nonce: new Uint8Array(16),
+          identity: server.did,
+          time: start,
+          offers: ["base"],
+          requires: [],
+        },
+        undefined,
+        undefined,
+        homeRoot,
+      ).message;
+    const device = await DeviceIdentity.link(
+      port,
+      () => Promise.resolve(root),
+      { lifetimeMs: month },
+      () => Promise.resolve(),
+      () => start,
+      {
+        async open(candidate) {
+          expect(await DeviceIdentity.restore(port)).toBeUndefined();
+          const sent = decodeControl(encodeControl(open(candidate)));
+          if (sent.kind !== "open" || !sent.home) {
+            throw new Error("Missing Home");
+          }
+          expect(sent.chain).toHaveLength(1);
+          const link = decodeDelegation(sent.chain[0]);
+          expect([link.kind, link.issuer, link.delegate, link.expires])
+            .toEqual(["represents", root.did, sent.signingKey, start + month]);
+          const create = decodeSpaceMessage(sent.home);
+          if (create.kind !== "create") throw new Error("Missing genesis");
+          const g = create.genesis;
+          expect([g.space, g.firstOwner, g.root])
+            .toEqual([spaceDigest(root.did), spaceDigest(root.did), homeRoot]);
+          expect(verifyPrincipalSignature(
+            root.did,
+            genesisSigningBytes(g),
+            Uint8Array.fromHex(g.signature),
+          )).toBe(true);
+        },
+      },
+    );
+    expect(open(device).home).toBeUndefined();
+    expect((await DeviceIdentity.restore(port))?.did).toBe(device.did);
+  });
+
+  it("keeps the previous device when enrollment is rejected", async () => {
+    const port = storage();
+    const expires = BigInt(Date.now()) + hour;
+    const prompt = () => Promise.resolve(new SigningKey());
+    const current = await DeviceIdentity.link(
+      port,
+      prompt,
+      expires,
+      () => Promise.resolve(),
+    );
+    await expect(DeviceIdentity.link(
+      port,
+      prompt,
+      expires,
+      () => Promise.reject(new Error("Recorded a rejected device")),
+      undefined,
+      { open: () => Promise.reject(new Error("Refused")) },
+    )).rejects.toThrow("Refused");
+    expect((await DeviceIdentity.restore(port))?.did).toBe(current.did);
+  });
+
   it("applies server time to renewal deadlines only after welcome verification", async () => {
     const root = new SigningKey();
     const server = new SigningKey();
@@ -333,7 +418,19 @@ describe("DeviceIdentity", () => {
         persona.did,
         () => Promise.resolve(person),
       );
-      expect(readsFor.byteLength).toBeGreaterThan(0);
+      expect(decodeDelegation(readsFor)).toMatchObject({
+        kind: "reads-for",
+        issuer: person.did,
+        delegate: persona.did,
+        notBefore: start,
+        expires: start + 30n * 86_400_000n,
+        scope: {
+          spaces: [person.did],
+          role: "reader",
+          verbs: [],
+          further: false,
+        },
+      });
       const acting = device.asPersona({
         principal: persona.did,
         control,
@@ -381,7 +478,7 @@ describe("DeviceIdentity", () => {
         },
       );
       expect(reopened.message.chain?.[1]).toEqual(longer);
-      expect(acting.expires).toBe(start + 86_400_000n);
+      expect(acting.expires).toBe(start + 30n * 86_400_000n);
 
       // Refuses an expiring statement as a persona control statement.
       expect(() =>
