@@ -164,6 +164,10 @@ pub mod outbox;
 extern crate self as commonfabric_core_exec;
 
 #[cfg(test)]
+#[path = "../../tests/browser/fixture.rs"]
+mod browser_fixture;
+
+#[cfg(test)]
 #[path = "../../tests/recompute/mod.rs"]
 mod recompute;
 

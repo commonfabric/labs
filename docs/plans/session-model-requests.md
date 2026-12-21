@@ -107,10 +107,44 @@ no-retention agreement with a provider does not give the client permission
 to omit either. A proposal for a different release decision goes through
 the [CFC correspondence procedure](../development/cfc-spec-correspondence.md).
 
+## Browser core experiment
+
+The [test control](../../runtime/core/exec/src/client/local_model.rs) runs
+only in Rust unit tests. Each browser core has a separate in-memory provider
+with its own allowance. The provider holds the exact prompt until the test
+delivers a result, the request ends or the core drops it. A receipt is a
+weak reference. It cannot keep the prompt alive or address a new request
+after a remount.
+
+The [tests](../../runtime/core/exec/src/client/local_model/tests.rs) use
+verified plans, confirmed rows and the browser core's real subscription,
+frame and paint paths. They cover explicit list item mounts over a direct
+scan. Three cores hold pending work, two for one viewer and one for
+another. The tests deliver responses out of order and check what each core
+can display, its confirmed rows and its pending writes.
+
+The tests supply the menu and draft, labels for the observations, a
+synthetic confirmation and a local destination ceiling. They exercise the
+kernel checks for public and direct user confidentiality. They cannot
+establish the provenance of these inputs or prove that a viewer saw the
+preview. No pattern, browser host or connector can invoke the test control.
+The display is a value inspected by the test. Checking what appears on
+screen and what crosses the wire requires a trusted renderer and a provider
+with verified isolation.
+
+From `runtime/core/`, run the focused tests natively or the full library
+suite in WebAssembly.
+
+```sh
+cargo test --locked -p commonfabric-core-exec --lib local_model
+cargo test --locked -p commonfabric-core-exec --lib --target wasm32-unknown-unknown
+```
+
 ## Work before shipping
 
-1. Exercise the control with a provider whose completions the test delivers
-   explicitly. Open two tabs as the baker and a third as another person.
+1. Exercise the control in a browser with a provider whose completions the
+   test delivers explicitly. Open two tabs as the baker and a third as
+   another person.
    Submit distinct prompts, then identical ones. Deliver responses in reverse
    order and observe pending, success and failure in the originating tab.
    At each completion check both other tabs and the unchanged durable store.

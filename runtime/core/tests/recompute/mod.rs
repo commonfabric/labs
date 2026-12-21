@@ -12,10 +12,7 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{Clearance, LabelDictionary, MemoPosition, make_principal};
 use commonfabric_core_verify::verify_plan;
 
-#[path = "../browser/fixture.rs"]
-#[allow(dead_code)]
-mod fixture;
-use fixture::*;
+use crate::browser_fixture::*;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod durable;

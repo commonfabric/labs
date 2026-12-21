@@ -205,6 +205,17 @@ impl Confirmed {
         self.image.finish(committed);
     }
 
+    #[cfg(test)]
+    pub(super) fn contains_row(&self, relation: RelationId, id: &Id) -> bool {
+        let key = RelationKey {
+            relation,
+            lineage: self.lineage,
+        };
+        self.image
+            .relation(key)
+            .is_some_and(|r| r.slot(id.as_bytes()).is_some())
+    }
+
     pub fn rows(&self, edits: &[RowEdit]) -> Vec<ConfirmedRow> {
         // Relations and their live slots are already in key order. Sort only
         // edits, keeping the last one for each key, then merge the two streams.
