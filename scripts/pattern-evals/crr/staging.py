@@ -13,7 +13,8 @@ sys.path.pop(0)
 
 DEFAULT_LABS = HERE.parents[2]
 CURRICULUM = Path("docs/plans/pattern-creation-eval/curriculum")
-CURRICULUM_ONLY = {"evaluation", "mustNotSee", "succeedsWhen", "liveUpgrade", "inspectModelRequests"}
+CURRICULUM_ONLY = {"evaluation", "mustNotSee", "succeedsWhen", "liveUpgrade",
+                   "inspectModelRequests", "recipeRequests", "mapInventoryVerbs"}
 PRIVATE = CURRICULUM_ONLY | {"changes", "primitives", "goals", "expect", "keeps", "notes",
                              "tries", "what", "surface"}
 
@@ -47,6 +48,18 @@ EXAMPLE_SETS = {
     "minimal": ("examples/counter", "examples/guest-counter"),
     "none": (),
 }
+
+
+def matches_task(item, name):
+    """Compare the selected task with the requirements this runner can observe."""
+    if item["id"] != name:
+        return False
+    # An alternate curriculum can reuse a task ID. Its own file cannot
+    # independently establish which goals the observer implements.
+    reference = load(DEFAULT_LABS / CURRICULUM / "tier2" / (name + ".json"))
+    keys = ("goals", "changes", "liveUpgrade", "firstOpen", "inspectModelRequests")
+    return all(item["evaluation"].get(key) == reference["evaluation"].get(key)
+               for key in keys)
 
 
 def load_curriculum(path, tier=None, item_id=None, skip_spec_check=False, *, paths=None):

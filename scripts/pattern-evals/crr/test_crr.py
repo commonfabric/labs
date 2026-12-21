@@ -81,6 +81,76 @@ class DiverseTests(Temporary):
                     self.assertTrue(runner.requirements(item)["inspectModelRequests"], item["id"])
                     self.assertTrue(runner.evaluation_input(item, [])["inspectModelRequests"])
 
+    def test_specialized_checks_only_apply_to_their_complete_task(self):
+        directory = LABS / st.CURRICULUM
+        recipe, = st.load_curriculum(directory, item_id="t2-recipe-assistant")
+        schedule = runner.evaluation_input(recipe, [])["recipeRequests"]
+        self.assertEqual([len(goal) for goal in schedule], [0, 1, 4])
+        recipe["evaluation"]["goals"].pop()
+        self.assertNotIn("recipeRequests", runner.evaluation_input(recipe, []))
+        inventory, = st.load_curriculum(directory, item_id="t2-inventory-evolution")
+        changes = inventory["evaluation"]["changes"]
+        for i in range(len(changes)):
+            self.assertNotIn("mapInventoryVerbs", runner.evaluation_input(inventory, changes[:i]))
+        self.assertTrue(runner.evaluation_input(inventory, changes)["mapInventoryVerbs"])
+        inventory["evaluation"]["liveUpgrade"] = "A different task"
+        self.assertNotIn("mapInventoryVerbs", runner.evaluation_input(inventory, changes))
+
+    def test_alternate_curriculum_selects_checks_by_requirements(self):
+        for name, phase in [("t2-inventory-evolution", "live_upgrade"),
+                            ("t2-recipe-assistant", "model_requests")]:
+            path = self.root / (name + ".json")
+            item = st.load(LABS / st.CURRICULUM / "tier2" / path.name)
+            item["title"] = "Another title"
+            item["evaluation"]["notes"] = "Custom context"
+            path.write_text(json.dumps(item))
+            args = runner.options(["--labs", str(self.root), "--curriculum", str(path),
+                                   "--with-evaluator", "--run-evolution"])
+            selected, = st.load_curriculum(args.curriculum)
+            data = runner.evaluation_input(selected, selected["evaluation"]["changes"])
+            self.assertIn("recipeRequests" if phase == "model_requests" else "mapInventoryVerbs", data)
+            selected["evaluation"]["goals"].pop()
+            report = runner.Attempt(args, {}, selected, 1, self.root, self.root).report
+            runner.finish_report(report)
+            self.assertEqual(report["phases"][phase]["reason"], "unsupported_requirements")
+            self.assertIn("unverified_" + phase, report["failures"])
+
+    def test_live_check_receives_only_the_three_compiled_revisions_after_replay(self):
+        item, = st.load_curriculum(LABS / st.CURRICULUM, item_id="t2-inventory-evolution")
+        options = runner.options(["--with-evaluator", "--run-evolution", "--existing-pattern", str(COUNTER)])
+        attempt = runner.Attempt(options, {"CF_BIN": "cf"}, item, 1, self.root / "work", self.root)
+        phases = attempt.report["phases"]
+
+        def compiled(pattern):
+            attempt.plan = "initial"
+            (pattern / "root.lock").write_text("initial")
+            return True
+
+        def replay(pattern, step, change):
+            attempt.history.append(change)
+            n = step["step"]
+            if change["expect"] == "source":
+                attempt.plan = f"plan{n}"
+            step["passed"] = True
+            phases[f"step{n}_eval_test"] = dict(notes=dict(liveUpgrade={"revision": n}))
+            current = attempt.work / f"step{n}_pattern"
+            shutil.copytree(pattern, current)
+            (current / "root.lock").write_text(attempt.plan)
+            return current
+
+        with patch.object(attempt, "gates", compiled), patch.object(attempt, "evaluate"), \
+                patch.object(attempt, "evolve", replay), patch.object(runner.live_upgrade, "check") as check:
+            check.return_value = dict(passed=False, status="failed", infra=False, seconds=1)
+            attempt.run()
+        check.assert_called_once()
+        _, _, selected, revisions, adapter = check.call_args.args
+        self.assertEqual(selected, item)
+        self.assertEqual(adapter, {"revision": 5})
+        self.assertEqual([(path.name, plan) for path, plan in revisions],
+                         [("pattern", "initial"), ("step3_pattern", "plan3"), ("step5_pattern", "plan5")])
+        runner.finish_report(attempt.report)
+        self.assertEqual(attempt.report["failures"], ["live_upgrade_fail"])
+
     def test_wild_suite_passes_checks_and_keeps_evaluation_private(self):
         items = st.load_curriculum(st.HERE / "diverse-specs", tier=3)
         self.assertEqual([item["id"] for item in items], [

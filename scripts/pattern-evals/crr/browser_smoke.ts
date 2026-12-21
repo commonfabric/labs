@@ -388,6 +388,18 @@ async function measureViewport(
           : null,
         mainTextLen: mainText.length,
         mainText,
+        // innerText can join a title button to the genre in the next
+        // inline span. Keep visible button captions as separate text.
+        captions: [
+          ...(main?.querySelectorAll<HTMLElement>("button, cf-button") ?? []),
+        ]
+          .filter((el) =>
+            el.checkVisibility({
+              visibilityProperty: true,
+              opacityProperty: true,
+            })
+          )
+          .map((el) => el.innerText),
         nativeControls: {
           buttons:
             document.querySelectorAll("main button, main cf-button").length,
@@ -459,15 +471,18 @@ async function measureViewport(
     guestFrames.push(m);
   }
 
-  const { mainText, ...metrics } = mainMetrics;
+  const { mainText, captions, ...metrics } = mainMetrics;
   const words = (text: string) =>
     " " + text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
-  const content = words(mainText);
+  const content = [mainText, ...captions].map(words);
   return {
     viewport: { width, height },
     ...metrics,
     mainTextSample: mainText.slice(0, 240),
-    missingText: visible?.filter((text) => !content.includes(words(text))),
+    missingText: visible?.filter((text) => {
+      const needle = words(text);
+      return !content.some((part) => part.includes(needle));
+    }),
     guestFrames,
   };
 }

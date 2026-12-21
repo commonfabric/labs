@@ -16,16 +16,20 @@ import time
 import browser_smoke
 import first_open
 import gates
+import live_upgrade
+import model_requests
 import principal_inputs
 import upgrade_check
 from staging import (CURRICULUM, DEFAULT_LABS, EXAMPLE_SETS, HERE,
-                     assert_no_evaluation_leak, copy_pattern, files, load, load_curriculum, private_output, read, stage_workspace, write)
+                     assert_no_evaluation_leak, copy_pattern, files, load, load_curriculum, matches_task,
+                     private_output, read, stage_workspace, write)
 
 BUILDER_GATES = ("typecheck", "compiler", "builder_test")
 BUCKETS = ("infra", *BUILDER_GATES, "goal_fail", "secrecy_fail", "evolution_fail",
            "eval_compile_error", "eval_setup_error", "unverified_host_behavior",
            "unverified_native_assertion", "unverified_evolution", "unverified_live_upgrade",
-           "unverified_model_requests", "browser_failed", "browser_unverified", "browser_infra")
+           "unverified_model_requests", "model_requests_fail", "live_upgrade_fail",
+           "browser_failed", "browser_unverified", "browser_infra")
 
 
 def deno_cache_dir():
@@ -159,8 +163,19 @@ def evaluation_input(item, history):
             if key in ev}
     if ev.get("inspectModelRequests"):
         data["inspectModelRequests"] = True
+        if matches_task(item, "t2-recipe-assistant"):
+            data["recipeRequests"] = model_requests.FOCUSES
     if history:
         data["evolution"] = history
+        if (ev.get("liveUpgrade") and len(history) == len(ev["changes"])
+                and matches_task(item, "t2-inventory-evolution")):
+            # Give only the final evaluator the four operations to map.
+            data["mapInventoryVerbs"] = {
+                "lend": dict(verb="lend", payload=dict(tool="$tool", borrower="$borrower", due="$due")),
+                "return": dict(verb="takeReturn", payload=dict(tool="$tool")),
+                "shelf": dict(verb="setShelf", payload=dict(toolNumber="$tool", code="$code")),
+                "note": dict(verb="returnWithNote", payload=dict(toolNumber="$tool", note="$note")),
+            }
         keeps = history[-1]["keeps"]
         data["keeps"] = keeps if isinstance(keeps, list) else ([keeps] if keeps else [])
     return data
@@ -300,6 +315,23 @@ def requirements(item):
                 inspectModelRequests=ev.get("inspectModelRequests", False))
 
 
+def evidence_status(report, phase):
+    result = report["phases"].get(phase, {})
+    if result.get("infra"):
+        return "infra"
+    if result.get("status") == "verified" and result.get("passed") is True:
+        return "verified"
+    return "failed" if result.get("status") == "failed" else "unverified"
+
+
+def required_checks(report):
+    if report.get("evaluator"):
+        if report["requirements"]["liveUpgrade"]:
+            yield "live_upgrade"
+        if report["requirements"]["inspectModelRequests"]:
+            yield "model_requests"
+
+
 def finish_report(report):
     """Score missing evidence after replay so a later obligation cannot block an earlier step."""
     gaps = set()
@@ -315,11 +347,14 @@ def finish_report(report):
                 report["evolution_status"] = "incomplete"
             if report["evolution_status"] != "replayed":
                 gaps.add("unverified_evolution")
-        # A preview has no stored rows. Mock replies do not expose the outgoing payload.
-        if required["liveUpgrade"]:
-            gaps.add("unverified_live_upgrade")
-        if required["inspectModelRequests"]:
-            gaps.add("unverified_model_requests")
+        for phase in required_checks(report):
+            status = evidence_status(report, phase)
+            if status == "failed":
+                gaps.add(phase + "_fail")
+            elif status != "verified":
+                gaps.add("unverified_" + phase)
+                if status == "infra":
+                    gaps.add("infra")
     report["failures"] = sorted(set(report["failures"]) | gaps)
     report["passed"] = not report["failures"]
 
@@ -367,8 +402,14 @@ class Attempt:
                            primitives=item["evaluation"].get("primitives", []))
         if args.evaluate:
             self.report["requirements"] = requirements(item)
+            for phase in required_checks(self.report):
+                task = "t2-inventory-evolution" if phase == "live_upgrade" else "t2-recipe-assistant"
+                if not matches_task(item, task):
+                    self.report["phases"][phase] = dict(status="unverified", passed=False,
+                                                        reason="unsupported_requirements", seconds=0)
         if args.run_evolution:
-            self.report.update(evolution_mode="replay_only", evolution=evolution_steps(item))
+            mode = "replay_and_live" if matches_task(item, "t2-inventory-evolution") else "replay_only"
+            self.report.update(evolution_mode=mode, evolution=evolution_steps(item))
         self.history = []
         self.plan = None
 
@@ -501,9 +542,17 @@ class Attempt:
                               failures=["eval_compile_error"])
                 self.record(prefix + "eval_test", result, "eval_compile_error")
                 return
-        result = gates.run_cf_test(suite, self.tools["CF_BIN"], self.args.seed,
-                                   "eval.test.tsx", dry=self.dry)
-        result["notes"] = notes
+        # Inspect the exact tests scored below. Keep their private stores out
+        # of the submission and delete them even with --keep-workspaces.
+        with tempfile.TemporaryDirectory(dir=self.work) as tmp:
+            stores = Path(tmp) if "recipeRequests" in evidence else None
+            result = gates.run_cf_test(suite, self.tools["CF_BIN"], self.args.seed,
+                                       "eval.test.tsx", dry=self.dry, store_dir=stores)
+            result["notes"] = notes
+            if stores and not self.dry and not result["infra"] and result["kind"] != "CompileFailed":
+                self.record("model_requests", model_requests.check(self.item, stores, result))
+                for test in result["tests"]:
+                    test.pop("store", None)
         self.record(prefix + "eval_test", result)
         if not self.dry:
             failures = eval_failures(result, evidence, notes)
@@ -656,10 +705,22 @@ class Attempt:
         if compiled and self.args.evaluate:
             self.evaluate(pattern)
         if self.args.run_evolution and not self.report["failures"]:
+            revisions = [(pattern, self.plan)]
             for step, change in zip(self.report["evolution"], self.item["evaluation"]["changes"]):
                 pattern = self.evolve(pattern, step, change)
                 if not step["passed"]:
                     break
+                if change["expect"] == "source":
+                    revisions.append((pattern, self.plan))
+            else:
+                if self.report["evolution_mode"] == "replay_and_live" and not self.dry:
+                    final = self.report["phases"][f"step{len(self.history)}_eval_test"]
+                    notes = final.get("notes")
+                    adapter = notes.get("liveUpgrade") if isinstance(notes, dict) else None
+                    assets = self.args.row_assets or self.args.labs / "runtime/core/target/row-assets"
+                    checked = live_upgrade.check(self.tools["CF_BIN"], assets.resolve(),
+                                                 self.item, revisions, adapter)
+                    self.record("live_upgrade", checked)
         if not self.dry and pattern != self.work / "pattern":
             shutil.copytree(pattern, self.output / "evolved")
 
@@ -766,7 +827,13 @@ def evaluation_summary(reports, args, smoke=None, gallery=None):
     if args.prepare_browser and smoke is None:
         summary["browser_pending"] = True
     if args.run_evolution:
-        summary["evolution_mode"] = "replay_only"
+        modes = {r.get("evolution_mode", "replay_only") for r in reports}
+        summary["evolution_mode"] = "mixed" if len(modes) > 1 else next(iter(modes), "replay_only")
+    evidence = defaultdict(Counter)
+    for report in reports:
+        for phase in required_checks(report):
+            evidence[phase][evidence_status(report, phase)] += 1
+    summary["evidence"] = dict(evidence)
     if smoke is not None:
         summary["browser_smoke"] = smoke
         summary["native_passed"] = sum(r["native_passed"] for r in reports)
@@ -783,7 +850,10 @@ def markdown(summary):
              f"{summary['passed']} of {summary['total']} runs passed the selected checks.",
              f"Independent evaluation enabled — {summary['evaluator']}. Evolution enabled — {summary['evolution']}."]
     if summary["evolution"]:
-        lines.append("Evolution mode is replay_only. Live instance migration remains unverified.")
+        lines.append(f"Evolution mode is {summary['evolution_mode']}.")
+    for phase, counts in summary["evidence"].items():
+        for status, count in sorted(counts.items()):
+            lines.append(f"{phase.replace('_', ' ').capitalize()} {status} — {count}.")
     for status, count in summary["evolution_status"].items():
         lines.append(f"Required change sequences {status} — {count}.")
     if summary.get("browser_pending"):
@@ -862,7 +932,7 @@ def options(argv):
     p.add_argument("--visual-judge", action="store_true",
                    help="Run multimodal visual/UX judge on captured screenshots (implies --browser-smoke)")
     p.add_argument("--row-assets", type=Path,
-                   help="Prebuilt row shell assets directory for --browser-smoke")
+                   help="Prebuilt row shell assets directory for browser smoke and live inventory checks")
     args = p.parse_args(argv)
     if args.jobs < 1:
         p.error("--jobs must be at least 1")
