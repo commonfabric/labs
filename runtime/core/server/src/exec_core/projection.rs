@@ -119,8 +119,8 @@ impl Read<'_> {
         }
     }
 
-    /// A page is disposable and never enters either the sequenced image or
-    /// the viewer cache. Bound the size of the singleton state copied with it.
+    /// Only storage rows can survive the read. Rebuild the checked page
+    /// each time and bound the singleton state copied with it.
     #[allow(clippy::too_many_arguments)]
     fn page(
         &self,
@@ -130,12 +130,13 @@ impl Read<'_> {
         params: &[Datum],
         labels: &mut LabelDictionary,
         snapshot: &binding::Snapshot,
+        pages: &mut world::PageRows,
         source: RelationId,
         missing: &BTreeSet<RelationId>,
         classes: &BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
         inspected: &BTreeMap<RelationId, usize>,
     ) -> Option<(commonfabric_core_exec::World, usize)> {
-        if reader.world.rows.len() > 256 || !missing.contains(&source) {
+        if reader.world.rows.len() > world::PageRows::LIMIT || !missing.contains(&source) {
             return None;
         }
         let plan = reader.plan();
@@ -156,7 +157,7 @@ impl Read<'_> {
         let mut references = BTreeMap::new();
         let mut targets = BTreeSet::new();
         for id in ids {
-            let row = snapshot.get(key(plan, source), id.as_bytes()).ok()??;
+            let row = pages.get(snapshot, key(plan, source), id.as_bytes())?;
             if target.is_some() {
                 for field in row.fields.values() {
                     if let Stored::Ref(id) = field {
@@ -164,7 +165,6 @@ impl Read<'_> {
                     }
                 }
             }
-            let row = image::Row::from(row);
             if !scope.visible(plan, source, &row) || references.insert(row.id, source).is_some() {
                 return None;
             }
@@ -172,7 +172,7 @@ impl Read<'_> {
         }
         if let Some(target) = target {
             for id in targets {
-                let row = image::Row::from(snapshot.get(key(plan, target), &id).ok()??);
+                let row = pages.get(snapshot, key(plan, target), &id)?;
                 if !scope.visible(plan, target, &row)
                     || row.expiry.is_some_and(|t| t < self.policy.time as i64)
                     || references.insert(row.id, target).is_some()
@@ -644,6 +644,7 @@ impl Read<'_> {
                                     &params,
                                     dictionary,
                                     snapshot,
+                                    &mut projection.pages,
                                     relation,
                                     &missing_inputs,
                                     &projection.classes,

@@ -53,8 +53,87 @@ pub struct Worlds {
     touched: BTreeSet<StoredKey>,
 }
 
+// Keep only decoded storage rows. Every read still seeks the live prefix,
+// checks visibility and references, and builds a disposable execution world.
+// These relations are in inspected, so edits rebuild the owning projection.
+#[derive(Default)]
+pub(super) struct PageRows {
+    rows: BTreeMap<StoredKey, image::Row>,
+    bytes: usize,
+}
+
+impl PageRows {
+    pub(super) const LIMIT: usize = 256;
+    const BYTES: usize = 1024 * 1024;
+
+    pub(super) fn get(
+        &mut self,
+        snapshot: &binding::Snapshot,
+        relation: RelationKey,
+        id: &[u8; 32],
+    ) -> Option<image::Row> {
+        let key = (relation, *id);
+        if let Some(row) = self.rows.get(&key) {
+            return Some(row.clone());
+        }
+        let row = image::Row::from(snapshot.get(relation, id).ok()??);
+        self.remember(key, &row);
+        Some(row)
+    }
+
+    // A small record still allocates a tree node. Include that allowance
+    // even inside arrays, and count optional upload evidence on blob handles.
+    fn value_bytes(value: &Stored) -> usize {
+        match value {
+            Stored::Record(fields) => {
+                size_of::<Stored>()
+                    + if fields.is_empty() {
+                        0
+                    } else {
+                        1024 + 128 * fields.len()
+                    }
+                    + fields.values().map(Self::value_bytes).sum::<usize>()
+            }
+            Stored::Array(items) => {
+                size_of::<Stored>()
+                    + items
+                        .iter()
+                        .map(|v| {
+                            v.as_ref()
+                                .map_or(size_of::<Option<Stored>>(), Self::value_bytes)
+                        })
+                        .sum::<usize>()
+            }
+            Stored::Union(_, Some(v)) => size_of::<Stored>() + Self::value_bytes(v),
+            Stored::Blob(blob) => {
+                value.decoded_bytes() + blob.upload.as_deref().map_or(0, std::mem::size_of_val)
+            }
+            _ => value.decoded_bytes(),
+        }
+    }
+
+    fn remember(&mut self, key: StoredKey, row: &image::Row) {
+        if self.rows.len() < Self::LIMIT {
+            // Include map slots, labels, occurrence keys and external payloads.
+            let cost = 2 * size_of::<(StoredKey, image::Row)>()
+                + row.occurrence.as_ref().map_or(0, Vec::capacity)
+                + 128
+                    * (row.fields.len()
+                        + row.field_labels.len()
+                        + row.reference_labels.len()
+                        + row.visibility.len())
+                + row.fields.values().map(Self::value_bytes).sum::<usize>();
+            if self.bytes + cost <= Self::BYTES {
+                self.bytes += cost;
+                self.rows.insert(key, row.clone());
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Projection {
+    pub(super) pages: PageRows,
     pub instance: [u8; 32],
     session: Option<SessionId>,
     last_use: u64,
@@ -707,6 +786,9 @@ impl Projected<'_> {
         }
         result?;
         projection.activated.extend(relations);
+        if projection.world.rows.len() > PageRows::LIMIT {
+            projection.pages = PageRows::default();
+        }
         self.projection = Some(projection);
         Ok(())
     }
@@ -775,13 +857,14 @@ impl Worlds {
         projection.world.instance_roles = Default::default();
         roots::Roots::detach(plan, &mut projection.world);
         self.entries.remove(&(key, projection.session));
-        let mut rows = projection.world.rows.len();
+        let mut rows = projection.world.rows.len() + projection.pages.rows.len();
         if rows > MAX_ACTIVE_ROWS {
             return;
         }
         // The row table accounts for only dirty rows after the first read.
         // Secondary indexes may grow even on a read with no changed rows.
         projection.retained_bytes = projection.world.projection_bytes()
+            + projection.pages.bytes
             // Expired rows are still reference targets even though they
             // have no decoded row in the world.
             + projection.references.len() * size_of::<([u8; 32], RelationId)>()
@@ -809,7 +892,7 @@ impl Worlds {
             .values()
             .filter(|entry| entry.reservation.is_none())
         {
-            rows += entry.world.rows.len();
+            rows += entry.world.rows.len() + entry.pages.rows.len();
             bytes += entry.retained_bytes;
         }
         while self.entries.len() >= MAX_CACHED_PROJECTIONS
@@ -828,7 +911,7 @@ impl Worlds {
                 return;
             };
             let evicted = self.entries.remove(&oldest).unwrap();
-            rows -= evicted.world.rows.len();
+            rows -= evicted.world.rows.len() + evicted.pages.rows.len();
             bytes -= evicted.retained_bytes;
         }
         self.clock += 1;
@@ -1283,6 +1366,84 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_rows_follow_the_reader_and_reload_an_edited_row() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let source = fixture::fixture();
+        store.install_plan(&source)?;
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let relation = key(&source, fixture::REL);
+        let labels = LabelStore::open(&store)?;
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let image = MemoryImage::new(Default::default());
+        let mut worlds = Worlds::default();
+        let id = [42; 32];
+        let mut row = empty(id, [1; 32], 0, &store.indexes(relation)?);
+        row.version = 1;
+        row.fields.insert(fixture::KEY.0, Stored::Int(1));
+        store.write(|w| w.upsert(relation, &row))?;
+        let read = |worlds: &mut Worlds, store: &Store, viewer| -> HostResult<_> {
+            let mut projection = worlds.project(
+                &plan,
+                PrincipalId([viewer; 32]),
+                &policy,
+                &labels,
+                image.sequenced(),
+                None,
+            )?;
+            projection.inspected.insert(fixture::REL, 1);
+            let (found, work) =
+                store.read_counted(|s| Ok(projection.pages.get(s, relation, &id)))?;
+            Ok((found.map(|r| r.version), work.rows_decoded))
+        };
+        assert_eq!(read(&mut worlds, &store, 1)?, (Some(1), 1));
+        assert_eq!(read(&mut worlds, &store, 1)?, (Some(1), 0));
+        assert_eq!(read(&mut worlds, &store, 2)?, (Some(1), 1));
+        row.version = 2;
+        row.fields.insert(fixture::KEY.0, Stored::Int(2));
+        store.write(|w| w.upsert(relation, &row))?;
+        worlds.mark_changed([(relation, id)].into_iter());
+        for viewer in [1, 2] {
+            assert_eq!(read(&mut worlds, &store, viewer)?, (Some(2), 1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn page_rows_bound_large_payloads_including_nested_records() {
+        let relation = key(&fixture::fixture(), fixture::REL);
+        let mut pages = PageRows::default();
+        let mut row = image::Row::default();
+        for field in [
+            Stored::Bytes(vec![0; PageRows::BYTES]),
+            Stored::Array(vec![Some(Stored::Record([(0, Stored::Unit)].into())); 2048]),
+        ] {
+            row.fields.insert(0, field);
+            pages.remember((relation, row.id), &row);
+            assert!(pages.rows.is_empty());
+            assert_eq!(pages.bytes, 0);
+        }
+        row.fields.insert(
+            0,
+            Stored::Array(vec![Some(Stored::Record([(0, Stored::Unit)].into()))]),
+        );
+        pages.remember((relation, row.id), &row);
+        assert_eq!(pages.rows.len(), 1);
+        assert!(pages.bytes >= 1024);
+        let mut pages = PageRows::default();
+        row.fields.clear();
+        for id in 0..=PageRows::LIMIT {
+            row.id[..8].copy_from_slice(&(id as u64).to_le_bytes());
+            pages.remember((relation, row.id), &row);
+        }
+        assert_eq!(pages.rows.len(), PageRows::LIMIT);
+        assert!(pages.bytes > 0 && pages.bytes <= PageRows::BYTES);
+    }
 
     #[test]
     fn write_io_budget_one_relation_hydrates_on_the_caller() -> HostResult<()> {
