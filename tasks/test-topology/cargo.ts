@@ -30,7 +30,9 @@ import {
   type Suite,
 } from "@commonfabric/ci/suite";
 import { existsSync } from "@std/fs/exists";
+import { walk } from "@std/fs/walk";
 import * as path from "@std/path";
+import { isTrackedSourcePath } from "../coverage-paths.ts";
 import { filesIn } from "./deno-task.ts";
 import { memberScope } from "./unit.ts";
 
@@ -96,16 +98,33 @@ async function crates(root: string): Promise<Map<string, CargoTarget[]>> {
 }
 
 /**
- * The runtime's crates as coverage members, each over its own directory and
- * recorded under the workspace's scope. A tree without the runtime's
- * workspace has none.
+ * The runtime's crates as coverage members, each over the Rust files the
+ * figures count in its own directory, and recorded under the workspace's
+ * scope. A crate's directory may also hold TypeScript, which its tests do
+ * not run, so the member lists its Rust files rather than its directory. A
+ * tree without the runtime's workspace has none.
  */
 export async function crateMembers(root: string): Promise<CoverageMember[]> {
   if (!existsSync(path.join(root, CORE, "Cargo.toml"))) return [];
-  return [...(await crates(root)).keys()].map((name) => ({
-    name,
-    scope: memberScope(CORE),
-    sources: [name],
+  const names = [...(await crates(root)).keys()];
+  return await Promise.all(names.map(async (name) => {
+    const nested = names.filter((other) => other.startsWith(`${name}/`));
+    const files = await Array.fromAsync(
+      walk(path.join(root, name), {
+        exts: [".rs"],
+        includeDirs: false,
+        skip: [/[\\/]target$/],
+      }),
+    );
+    return {
+      name,
+      scope: memberScope(CORE),
+      sources: files.map((file) => path.relative(root, file.path))
+        .filter((file) =>
+          isTrackedSourcePath(file) &&
+          !nested.some((other) => file.startsWith(`${other}/`))
+        ).sort(),
+    };
   }));
 }
 

@@ -70,6 +70,18 @@ describe("cargo", () => {
         .toEqual([]);
     });
 
+    it("gives each crate's coverage member its counted Rust files alone", async () => {
+      const abi = (await crateMembers(Deno.cwd())).find(({ name }) =>
+        name === "runtime/core/abi"
+      );
+      expect(abi?.sources).toContain("runtime/core/abi/src/batch.rs");
+      // The crate's directory holds TypeScript its tests do not run, and
+      // tests the figures do not count.
+      expect(abi?.sources.filter((file) => !file.endsWith(".rs"))).toEqual([]);
+      expect(abi?.sources.filter((file) => file.includes("/tests/")))
+        .toEqual([]);
+    });
+
     it("throws for a tree without those tests", async () => {
       const root = await Deno.makeTempDir();
       try {
