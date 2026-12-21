@@ -39,7 +39,7 @@ type Reply = z.infer<typeof failed>;
 function printable(value: unknown) {
   return (typeof value === "string" ? value : String(JSON.stringify(value)))
     .replace(
-      /[\x00-\x1f\x7f-\x9f]/g,
+      /\p{Cc}/gu,
       (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
     );
 }
