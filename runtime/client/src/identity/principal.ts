@@ -156,6 +156,26 @@ export class SigningKey {
 }
 
 /**
+ * Checks a signature of the earlier version of a record's format, which was
+ * made in the FIPS 204 context of the signer's identifier. No statement this
+ * client makes is signed that way. A reader uses this for a record that a
+ * server serves from its store.
+ *
+ * @returns Whether `key` is the key `did` is derived from and the signature
+ *   verifies in that context.
+ */
+export function verifyEarlierSignature(
+  did: string,
+  key: Uint8Array,
+  payload: Uint8Array,
+  signature: Uint8Array,
+) {
+  return key.length === keyLength && signature.length === SIGNATURE_LENGTH &&
+    !isStatement(payload) && didFromPublicKey(key) === did &&
+    ml_dsa65.verify(signature, payload, key, { context: utf8.encode(did) });
+}
+
+/**
  * Checks a raw signature against a public key that travels apart from it.
  *
  * @returns The key's identifier, or `undefined` when the check fails.

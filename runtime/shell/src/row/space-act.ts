@@ -23,7 +23,7 @@ import {
 
 import { RowUnavailable } from "../../../client/src/driver/mod.ts";
 import {
-  decodeStatement,
+  decodeStoredStatement,
   type SignedStatement,
   verifyStatement,
 } from "../../../client/src/identity/mod.ts";
@@ -336,7 +336,7 @@ async function publishedRoot(
       if (value?.kind !== "bytes" || recorded?.kind !== "int") {
         throw new Error("Invalid publication");
       }
-      const signed = decodeStatement(value.value);
+      const signed = decodeStoredStatement(value.value);
       const s = signed.statement;
       if (
         !("action" in s) || s.sourceSpace !== source ||

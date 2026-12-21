@@ -175,3 +175,51 @@ fn a_stored_release_statement_of_the_earlier_version_verifies_and_keeps_its_byte
         );
     }
 }
+
+/// A server of the earlier version stored these three statements, the third
+/// signed through a delegation it also stored. They verify as one chain and
+/// keep their bytes.
+#[test]
+fn statements_that_an_earlier_server_stored_verify_as_a_chain() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Record {
+        bytes: String,
+        recorded_at_ms: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        publisher: String,
+        records: Vec<Record>,
+    }
+    let stored: Stored =
+        serde_json::from_str(include_str!("vectors/earlier-releases.json")).unwrap();
+    let publisher: commonfabric_core_identity::MlDsa65Did = stored.publisher.parse().unwrap();
+    let mut previous: Option<SignedStatement> = None;
+    for (index, record) in stored.records.iter().enumerate() {
+        let bytes = hex::decode(&record.bytes).unwrap();
+        assert!(SignedStatement::decode(&bytes).is_err(), "{index}");
+        let signed = SignedStatement::decode_stored(&bytes).unwrap();
+        assert!(signed.is_earlier(), "{index}");
+        let Statement::Publication(publication) = &signed.statement else {
+            panic!("Expected a publication");
+        };
+        assert_eq!(publication.number, index as u64 + 1);
+        assert_eq!(
+            publication.previous,
+            previous.as_ref().map(|p| p.digest().unwrap())
+        );
+        // The third was signed by a delegate, whose delegation it carries.
+        assert_eq!(publication.chain.len(), usize::from(index == 2));
+        assert!(publication.chain.iter().all(Delegation::is_earlier));
+        verify_statement(
+            &signed,
+            previous.as_ref(),
+            &publisher,
+            record.recorded_at_ms.parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(signed.encode().unwrap(), bytes, "{index}");
+        previous = Some(signed);
+    }
+}

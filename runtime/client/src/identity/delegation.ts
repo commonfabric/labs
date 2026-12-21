@@ -22,6 +22,7 @@ import {
   PUBLIC_KEY_LENGTH,
   SIGNATURE_LENGTH,
   SigningKey,
+  verifyEarlierSignature,
   verifySignature,
 } from "./principal.ts";
 
@@ -29,6 +30,12 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /** The purpose of the signed bytes of a delegation. */
 const delegationDomain = encoder.encode("cf-row/delegation-v2\0");
+
+/** The purpose of a delegation in the earlier version of the format. */
+const earlierDelegationDomain = encoder.encode("cf-row/delegation\0");
+
+/** Size of the key and the signature that end a record of that version. */
+const earlierSuffixLength = PUBLIC_KEY_LENGTH + SIGNATURE_LENGTH;
 const scopeDomain = encoder.encode("cf-row/scope\0");
 const revocationDomain = encoder.encode("cf-row/revocation-v2\0");
 const kinds = ["represents", "acts-for", "reads-for"] as const;
@@ -100,6 +107,14 @@ export interface Delegation {
 
   /** Signature alone, made with that key. */
   signature: Bytes;
+
+  /**
+   * Present on a record of the earlier version of the format, which a server
+   * serves from its store: the statement under the earlier purpose, then the
+   * key, then a signature made in the context of the issuer's identifier. No
+   * client presents one.
+   */
+  earlier?: true;
 }
 
 /** RULING-PENDING(IDENT-18) Permanent denial in the issuer's home. */
@@ -295,12 +310,13 @@ export function delegationBytes(link: Unsigned) {
         "expires",
         "issuerKey",
         "signature",
+        "earlier",
       ].includes(k)
     ),
   );
   validateDelegation(link);
   const w = new FrameWriter("payload");
-  w.bytes(delegationDomain);
+  w.bytes(link.earlier ? earlierDelegationDomain : delegationDomain);
   w.bytes(fixed(link.id, 16));
   w.bytes(encoder.encode(did(link.issuer)));
   w.bytes(encoder.encode(did(link.delegate)));
@@ -310,7 +326,11 @@ export function delegationBytes(link: Unsigned) {
   w.bool(link.expires !== undefined);
   if (link.expires !== undefined) w.u64(link.expires);
   const bytes = w.finish();
-  requireValid(coseRecordLength(bytes.length) <= MAX_FRAME_BYTES);
+  requireValid(
+    (link.earlier
+      ? bytes.length + earlierSuffixLength
+      : coseRecordLength(bytes.length)) <= MAX_FRAME_BYTES,
+  );
   return bytes;
 }
 
@@ -326,25 +346,49 @@ function signed(payload: Bytes, signature: Bytes, key: Bytes) {
   );
 }
 
-/** Writes the `COSE_Sign1` and then the issuer's key. */
+/**
+ * Writes the `COSE_Sign1` and then the issuer's key. A record of the earlier
+ * version is written as it was read.
+ */
 export function encodeDelegation(link: Delegation) {
-  return signed(delegationBytes(link), link.signature, link.issuerKey);
+  const payload = delegationBytes(link);
+  if (!link.earlier) return signed(payload, link.signature, link.issuerKey);
+  return Uint8Array.of(
+    ...payload,
+    ...fixed(link.issuerKey, PUBLIC_KEY_LENGTH),
+    ...fixed(link.signature, SIGNATURE_LENGTH),
+  );
 }
 
 /**
  * Encodes for a reader that already holds the issuer's key: the
  * `COSE_Sign1` alone, with no key after it.
+ *
+ * @throws {TypeError} For a record of the earlier version, which has no
+ *   such encoding.
  */
 export function encodeDetachedDelegation(link: Delegation) {
+  requireValid(!link.earlier);
   return coseSign1With(
     delegationBytes(link),
     fixed(link.signature, SIGNATURE_LENGTH),
   );
 }
 
-/** Reads one complete signed statement without granting authority. */
+/**
+ * Reads one complete signed statement in the current form, without granting
+ * authority.
+ */
 export function decodeDelegation(bytes: Bytes): Delegation {
   return readDelegation(bytes);
+}
+
+/**
+ * Reads a statement that a server serves from its store, in the current form
+ * or in that of the earlier version.
+ */
+export function decodeStoredDelegation(bytes: Bytes): Delegation {
+  return readDelegation(bytes, undefined, true);
 }
 
 /**
@@ -363,13 +407,32 @@ export function decodeDetachedDelegation(
 function readDelegation(
   bytes: Bytes,
   keyOf?: (issuer: string) => Bytes | undefined,
+  stored = false,
 ): Delegation {
-  const { payload, signature, rest } = open(bytes);
-  const r = reader(payload, delegationDomain);
+  const earlier = stored &&
+    earlierDelegationDomain.every((byte, index) => bytes[index] === byte);
+  let parts;
+  if (earlier) {
+    const at = bytes.length - earlierSuffixLength;
+    requireValid(at >= earlierDelegationDomain.length);
+    parts = {
+      payload: bytes.slice(0, at),
+      signature: bytes.slice(at + PUBLIC_KEY_LENGTH),
+      rest: bytes.slice(0, 0),
+      key: bytes.slice(at, at + PUBLIC_KEY_LENGTH),
+    };
+  } else parts = { ...open(bytes), key: undefined };
+  const { payload, signature, rest } = parts;
+  const r = reader(
+    payload,
+    earlier ? earlierDelegationDomain : delegationDomain,
+  );
   const id = r.bytes(16);
   const issuer = did(decoder.decode(r.bytes(57)));
-  const held = keyOf?.(issuer);
-  requireValid(!keyOf || (held !== undefined && rest.length === 0));
+  const held = parts.key ?? keyOf?.(issuer);
+  requireValid(
+    earlier || !keyOf || (held !== undefined && rest.length === 0),
+  );
   const link: Delegation = {
     id,
     issuer,
@@ -380,6 +443,7 @@ function readDelegation(
     expires: r.bool() ? r.u64() : undefined,
     signature,
     issuerKey: fixed(held ?? endingKey(rest), PUBLIC_KEY_LENGTH),
+    ...(earlier && { earlier: true as const }),
   };
   requireValid(r.rest().length === 0);
   validateDelegation(link);
@@ -456,12 +520,19 @@ export function verifyDelegation(link: Delegation, time: bigint) {
     (link.expires === undefined || time < link.expires) &&
     // The key travels apart from the signed bytes, so it has to be the one
     // the issuer's identifier is derived from.
-    verifySignature(
+    (link.earlier
+      ? verifyEarlierSignature(
+        link.issuer,
+        link.issuerKey,
+        delegationBytes(link),
+        link.signature,
+      )
+      : verifySignature(
         link.issuerKey,
         coseToBeSigned(delegationBytes(link)),
         link.signature,
       ) ===
-      link.issuer;
+        link.issuer);
 }
 
 /** Checks the expected profile and proof as well as the form. */

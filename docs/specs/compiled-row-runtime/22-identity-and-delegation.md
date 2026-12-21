@@ -89,8 +89,8 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   did so. A server takes none from a client: the delegations of an `open`
   and a statement that a client submits for recording are in the current
   form alone, and a revocation in the current form revokes a delegation in
-  either. The command-line client reads a release statement that a server
-  serves in either form. Where the engine reads a stored succession
+  either. A client reads a release statement that a server serves in
+  either form, and verifies it the same way. Where the engine reads a stored succession
   statement or endorsement in an earlier version of its format, or a replay
   record that names its signer by a digest of the key's bytes, it refuses
   the record and logs a warning that says so. The signed
