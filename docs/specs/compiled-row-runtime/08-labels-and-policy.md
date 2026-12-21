@@ -723,24 +723,28 @@ sequence numbers.
   at least one second. No pattern code reads a finer clock, and no handler
   argument carries one.
 - **LABEL-54.** A viewer cleared to see a row delta receives it on the next
-  frame tick (16 ms), with one exception for the UI that submitted a gesture
+  frame tick (16 ms), with one exception for UI updates from a gesture
   (D13). A release sent at the first tick after its wave completes reveals
   at most log2(1 + _W_/_t_) bits, where _W_ is the wave's budget in real time
   and _t_ is the tick.
 
-  The server can release a UI's own confirmed update as soon as it is ready.
-  The frame carries a single successful outcome matching the session's active
-  signed submission on the main line in that space. The session holds the
-  matching mount of the instance and plan. This includes the signed refresh
-  that carries a local gesture's session values to a server-evaluated view.
-  The update and outcome stay together in queue order after the applicable
-  durability and delivery checks. Other sessions, including another session
-  of the same principal, still wait for the tick. Export calls, branch
-  operations, live edit seals and paired submissions also keep the tick.
+  The server can release a gesture's committed changes to all eligible UI
+  sessions as soon as they are ready. It checks the origin once before
+  distributing the updates. The batch must have one committed event from
+  an active signed submission to a mounted instance and plan on the main
+  line. This includes a signed refresh that carries a local gesture's session
+  values to a server-evaluated view. Each viewer receives only its own
+  checked projection. Only the submitting session receives the outcome.
+  Durability, delivery checks and queue order still apply.
 
-  The runtime trusts the UI shell with the timing of this reply. A signature
-  identifies the submitting session but cannot certify human input. The
-  timing bound above does not apply to that shell's own immediate reply.
+  Service subscribers, delegated sessions, exports, branch operations,
+  live edit seals and paired submissions keep the tick. A separate batch
+  without its own qualifying UI submission also keeps the tick, even when
+  the server processes it alongside a gesture.
+
+  The runtime trusts the UI shells with the timing of these updates. A
+  signature identifies the submitting session but cannot certify human
+  input. The timing bound above does not apply to immediate UI delivery.
   Pattern code has no access to the delivery clock.
 - **LABEL-55.** A sink that can receive, in one wave, data whose label does
   not flow to it may be given a fixed delay. Whether it is given one is
@@ -896,9 +900,9 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   principals reach one pattern without a delay. One principal sending on a
   fixed schedule faster than a person can is held to the bound. Autorepeat
   and pointer streams are capped. A handler's time has a resolution of one
-  second. The initiating UI can receive its committed update before the next
-  tick. A second subscriber and a caller invoking an export wait for the tick
-  to receive row deltas.
+  second. Two UI sessions of different people can receive the gesture's
+  updates before the next tick. A caller invoking an export and a service
+  subscriber wait for the tick to receive row deltas.
 - **T-LABEL-17. Expiry.** A label is live at its expiry and refused at the
   first check after it, with no timer running. A view over
   rows that expire changes when the time bucket does.
@@ -1179,7 +1183,7 @@ correspondence procedure, which is where its text and its proof belong.
 | A rule's event carrying its trigger's label | It carries the label of the change that triggered it, across spaces too (LABEL-82). |
 | A cross-space subscription as a flow to the source | It is checked as a flow to the source when the binding or the subscription is made. |
 | Delivering a person's gestures without a per-pattern cap, and rule wakes that are not shaped | A person's gestures have no cap per pattern and a bound per principal. Input a machine paces stays capped (D13). |
-| Release to cleared viewers | The submitting UI can receive its own confirmed update immediately. Other viewers receive deltas on a frame tick (LABEL-54). |
+| Release to cleared viewers | UI viewers can receive committed gesture updates immediately. Other deltas wait for the frame tick (LABEL-54). |
 | A request issued by a derived value | Permitted where the sink's binding allows requests that demand triggers. A response is keyed by the instance, the call site, the digest, the label class of the request, and the freshness bucket, within the budget of EFFECT-29 and charged to the payer of EFFECT-53 (D14). |
 | Verifying a trusted action by recomputing its disclosure set | The gesture signs `snapshot_digest` over the action's canonical labeled render slice at `rendered_positions` and `discloses_digest`, and at commit (requiring `render_seq`'s delivery age to lie within `render_validity_ms` so every later batch's prior values needed by STORE-31 remain retained under STORE-64 and STORE-65, and persisting the verified slice in `batch_log`) the core reconstructs that labeled slice from `(template_hash, action_node, instance, owning_row)` in the memory image in place of storing a full-page VDOM snapshot (§3.8.1, §6.3.1); ruled by the owner and pending filing with `commonfabric/specs` under the correspondence procedure (CLIENT-65, CLIENT-68, CLIENT-72). |
 | Gesture evidence signed by the session's signing key | Accepted as evidence at the assurance of the client shell and the session's key. It is recorded as that, and the server never mints it. |
@@ -1320,8 +1324,8 @@ proposed.
   own data, each viewer's first screen and each `skip` aggregate is computed
   per viewer. How common that is in the pattern corpus is not known.
 - **What a frame tick costs.** Releasing to cleared viewers each frame gives
-  a weaker timing bound than shaping per second. The submitting UI can
-  observe a finer interval for its own confirmed update (LABEL-54).
+  a weaker timing bound than shaping per second. UI viewers can observe
+  a finer interval for committed gesture updates (LABEL-54).
 - **Integrity records that name one event.** Some integrity atoms name one
   message or one ingested value, so rows written by different events hold
   different integrity records. LABEL-1 interns these apart from

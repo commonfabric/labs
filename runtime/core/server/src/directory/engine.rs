@@ -5,6 +5,7 @@ use super::{
     Peer, SpaceId,
     create::{CreationPolicy, Live, Shared, SpaceSlot},
 };
+use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, install},
@@ -1157,6 +1158,7 @@ impl Live {
 
         let size = message.encode()?.len();
         if writing {
+            paused.begin_directory_event();
             for id in self.subscribers.keys() {
                 if let Some(client) = engine.clients.get(id) {
                     paused
@@ -1220,6 +1222,7 @@ impl Live {
             }
             let mut frames = BrowserFrames::new();
             let mut replies = Vec::new();
+            let origin = engine.paused().take_directory_origin();
             let mut pending = std::mem::take(engine.paused().directory_frames());
             for (&id, client) in &engine.clients {
                 let Some(Some(frame)) = pending.remove(&client.session.acting.id) else {
@@ -1246,6 +1249,7 @@ impl Live {
                 super::routing::Publication::Application(
                     target.ok_or("Missing event instance")?,
                     None,
+                    origin,
                 ),
             )?;
         }
@@ -1572,6 +1576,7 @@ impl Engine {
         mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
         report: commonfabric_core_store::sequencer::BatchReport,
         combine: std::collections::BTreeSet<SpaceId>,
+        origin: DeliveryOrigin,
     ) -> HostResult<(
         Self,
         Store,
@@ -1642,7 +1647,7 @@ impl Engine {
                     frames.insert(peer, frame);
                 } else if frame.is_some() || !ended.is_empty() {
                     let frame = frame.unwrap_or_default();
-                    client.session.enqueue(
+                    client.session.enqueue_with_origin(
                         ServerMessage::Frame(crate::protocol::FrameMessage {
                             deltas: frame.deltas,
                             dictionaries: frame.dictionaries,
@@ -1650,6 +1655,7 @@ impl Engine {
                         }),
                         &ended,
                         None,
+                        origin,
                     );
                 }
                 for (session, stream) in &delivery.streams {
@@ -1862,13 +1868,7 @@ impl Engine {
                             peer.send_for(self.id, bytes);
                         } else {
                             let wait = |frame: &crate::protocol::FrameMessage| {
-                                peer.wait_for_tick(self.id, frame, |instance, hash| {
-                                    self.core.borrow().mounted(
-                                        client.session.acting.id,
-                                        instance,
-                                        hash,
-                                    )
-                                })
+                                peer.wait_for_tick(frame, packet.origin)
                             };
                             let wait = match &message {
                                 Ok(ServerMessage::Frame(frame)) => wait(frame),
@@ -2575,7 +2575,7 @@ mod recovery {
     use std::sync::Mutex;
 
     #[test]
-    fn only_the_submitting_engine_session_gets_its_update_without_a_tick() -> HostResult<()> {
+    fn a_ui_commit_reaches_both_engine_sessions_without_a_tick() -> HostResult<()> {
         exercise(Case::UiReply)
     }
 
@@ -3337,6 +3337,11 @@ mod recovery {
             let (wait, other) = second.scheduled_frame()?;
             assert!(!other.deltas.is_empty());
             assert!(other.outcomes.is_empty());
+            assert!(!wait);
+            writer.verified.invocation.lock().unwrap().take();
+            dispatch(&writer, event(2))?;
+            let (wait, next) = second.scheduled_frame()?;
+            assert!(!next.deltas.is_empty());
             assert!(wait);
             return Ok(());
         }

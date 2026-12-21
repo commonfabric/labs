@@ -1998,7 +1998,7 @@ run in a native application in place of a browser.
 This module depends on these rows of [Rulings
 needed](08-labels-and-policy.md#rulings-needed), each of which the owner has
 ruled: verifying a trusted action by recomputing its disclosure set, release
-on a frame tick except for the submitting UI's own confirmed update,
+on a frame tick except for committed gesture updates to UI viewers,
 delivering a person's gestures without a cap per pattern, guest frames as opaque
 functions, what a guest frame's label starts from, the label of a presence
 entry, a label check performed by the kernel in the browser on a value

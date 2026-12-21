@@ -500,8 +500,8 @@ depends on nothing the reader may not read.
   both. Already covered.
 - **Spreading invalidations over time.** The reference system delays
   notifications when one commit invalidates more than 200 subscriptions,
-  because each one causes a rerun. Here deltas to other viewers are released
-  on a frame tick (LABEL-54), and a commit causes one evaluation per viewer
+  because each one causes a rerun. Here UI viewers can receive a gesture's
+  changes immediately (LABEL-54), and a commit causes one evaluation per viewer
   class (VIEW-44) regardless of subscriber count. Reject until a count
   shows a commit that wakes hundreds of classes.
 - **Scheduled functions.** A rule's firing is written in the transaction of

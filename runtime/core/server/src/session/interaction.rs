@@ -1,4 +1,5 @@
 //! Checks the session transcript before an invocation reaches directory admission.
+use crate::session::DeliveryOrigin;
 use commonfabric_core_identity::{did_from_public_key, sha256, space_digest};
 use commonfabric_core_kernel::trusted::interaction::Verifier;
 use commonfabric_core_protocol::{
@@ -59,31 +60,30 @@ impl super::chain::Verified {
         self.signed(event, |proof| proof.ui_dispatch = true);
     }
 
-    /// Identifies the target of the socket's current signed UI submission.
-    /// A reviewed action also needs the render matched at admission.
-    pub(crate) fn ui_target(
-        &self,
-        space: [u8; 32],
-        id: &[u8],
-    ) -> Option<([u8; 32], commonfabric_core_ir::plan::PlanHash)> {
-        let guard = self.invocation.lock().ok()?;
-        let Evidence::Event(event, proof) = guard.as_ref()? else {
-            return None;
+    /// Checks the origin before fan-out, while the submitting socket still
+    /// holds the signed event. The other viewers never receive its receipt.
+    fn ui_submission(&self, space: &[u8], id: &[u8]) -> bool {
+        let Ok(guard) = self.invocation.lock() else {
+            return false;
         };
-        if !proof.ui_dispatch
-            || proof.export
-            || proof.seal
-            || proof.paired.is_some()
-            || event.space != space
-            || event.client_event_id != id
-            || event.evidence.is_some() && proof.render_deadline.is_none()
-        {
-            return None;
+        let Some(Evidence::Event(event, proof)) = guard.as_ref() else {
+            return false;
+        };
+        proof.ui_dispatch
+            && !proof.export
+            && !proof.seal
+            && proof.paired.is_none()
+            && event.space == space
+            && event.client_event_id == id
+            && (event.evidence.is_none() || proof.render_deadline.is_some())
+    }
+
+    pub(crate) fn delivery_origin(&self, event: &EventMessage, committed: bool) -> DeliveryOrigin {
+        if committed && self.ui_submission(&event.space, &event.client_event_id) {
+            DeliveryOrigin::Gesture
+        } else {
+            DeliveryOrigin::Other
         }
-        Some((
-            event.instance.as_slice().try_into().ok()?,
-            commonfabric_core_ir::plan::PlanHash(event.plan?),
-        ))
     }
 
     pub(crate) fn paired_bytes(&self, event: &EventMessage) -> Option<usize> {
