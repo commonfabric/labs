@@ -50,6 +50,8 @@ interface Blueprint {
   readonly slots: readonly Path[];
   readonly events: readonly EventTarget[];
   readonly forms: readonly Path[];
+
+  /** Paths whose static transitions need a preference check on each clone. */
   readonly transitions: readonly Path[];
 }
 

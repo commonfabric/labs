@@ -310,7 +310,8 @@ The renderer honors `prefers-reduced-motion: reduce` on native template
 transitions, including when the viewer changes the setting while a view is open.
 Position and size changes take effect immediately. Only `opacity`, `color`,
 `background-color` and `border-color` keep their transitions and delays. The
-preference stays in the browser. Patterns receive no new input.
+browser applies the preference when it adopts a server-rendered screen. The
+preference stays out of the serialized markup and pattern inputs.
 
 ## Templates and addresses
 

@@ -1,8 +1,10 @@
+/** Checks native transitions as Chrome changes motion preferences. */
+
 import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome, run, unitOnly } from "./browser.ts";
+import { chrome, run, serve, unitOnly } from "./browser.ts";
 
 describe("Template transitions", { ignore: unitOnly }, () => {
   it("keeps feedback and focus when the viewer reduces motion", async () => {
@@ -13,9 +15,18 @@ describe("Template transitions", { ignore: unitOnly }, () => {
       "runtime/client/integration/motion.fixture.ts",
     ]);
     await chrome(async (page) => {
+      await serve(
+        () =>
+          new Response("<!doctype html><body>", {
+            headers: { "content-type": "text/html" },
+          }),
+        async (origin) => {
+          await page.goto(origin);
+        },
+      );
       await page.emulateMedia({ reducedMotion: "no-preference" });
       await page.addScriptTag({ type: "module", content: script });
-      const first = page.locator("body > button").first();
+      const first = page.locator("main > button").first();
       await first.focus();
       expect(
         await first.evaluate((button) => {
@@ -30,6 +41,8 @@ describe("Template transitions", { ignore: unitOnly }, () => {
           ];
         }),
       ).toEqual(["0px", ["left", "opacity"]]);
+
+      /** Waits for Chrome to deliver the media change before reading styles. */
       async function motion(reduce: boolean) {
         const change = await page.evaluateHandle(() => ({
           ready: new Promise<void>((resolve) => {
@@ -74,7 +87,7 @@ describe("Template transitions", { ignore: unitOnly }, () => {
       await page.evaluate(() =>
         document.dispatchEvent(new Event("replace-motion"))
       );
-      const second = await page.locator("body > button").nth(1).elementHandle();
+      const second = await page.locator("main > button").nth(1).elementHandle();
       if (!second) throw new Error("Missing cloned button");
       expect(
         await second.evaluate((el) => getComputedStyle(el).transitionProperty),

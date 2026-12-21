@@ -1,9 +1,52 @@
-/** Exercises static and live template transitions on one control and its children. */
+/** Exercises static and live transitions on a button and its children. */
 
+import { adoptFirst, firstScreen } from "../src/boot/mod.ts";
+import { encodeMessage, FrameWriter } from "../src/protocol/mod.ts";
 import { Renderer } from "../src/render/mod.ts";
 import { element, key, mount, setHole, template } from "../test/fixtures.ts";
 
-const renderer = new Renderer(document, document.body);
+/** Starts with an empty screen so live mounts use the adopted document. */
+async function start() {
+  const empty = new Uint8Array();
+  const subscription = { subId: 1, requestId: 1 };
+  const request = encodeMessage({
+    ...subscription,
+    kind: "subscribe",
+    space: "01",
+    instance: "02",
+    view: 0,
+    parameters: empty,
+    window: { cursor: empty, count: 1 },
+    heldPlanHashes: [],
+    includeChanges: true,
+  });
+  const identifiers = new FrameWriter("payload");
+  identifiers.identifier("01");
+  const changes = new FrameWriter("payload");
+  changes.u32(0); // No templates.
+  changes.u32(0); // No changes.
+  const first = encodeMessage({
+    ...subscription,
+    kind: "first",
+    seq: 1n,
+    positions: { space: 0n, user: 0n },
+    plans: empty,
+    identifiers: identifiers.finish(),
+    labels: empty,
+    rows: empty,
+    supportRows: empty,
+    changes: changes.finish(),
+  });
+  const generation = "motion";
+  const screen = await firstScreen(document, generation, request, first);
+  const html = new DOMParser().parseFromString(screen.html, "text/html");
+  document.body.replaceChildren(...html.body.childNodes);
+  const root = document.querySelector("main")!;
+  const host = await adoptFirst(root, { ...screen, generation });
+  return new Renderer(host.document, root);
+}
+
+const renderer = await start();
 renderer.registerTemplate(
   key(2),
   template(
