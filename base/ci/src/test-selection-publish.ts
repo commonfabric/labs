@@ -162,33 +162,12 @@ export interface StoreAccess {
 }
 
 /**
- * `fetch` through `client`. Deno's `fetch` takes a `client` its options
- * name, and the DOM's `RequestInit` this repository types `fetch` by names
- * none, so the options are built apart from the call, where TypeScript
- * holds them to no list of known names.
- */
-export function throughClient(client: Deno.HttpClient): typeof fetch {
-  return (input, init) => {
-    const overClient = { ...init, client };
-    return fetch(input, overClient);
-  };
-}
-
-/**
  * `store` as it really is, reached through `fetchImpl` with the credential
  * `token` returns.
  */
 export function liveStore(
   store: RecordStore,
-  // HTTP/1.1 alone: Deno 2.9.8 fails part way through a large gzip-encoded
-  // body it receives over HTTP/2, with "error reading a body from
-  // connection", and a day's rollup shard, tens of megabytes gzipped, is
-  // one. Over HTTP/1.1 it reads whole and still arrives compressed.
-  // TODO(hixie): Read over HTTP/2 again once Deno receives a large
-  // gzip-encoded body over HTTP/2 whole.
-  fetchImpl: typeof fetch = throughClient(
-    Deno.createHttpClient({ http1: true, http2: false }),
-  ),
+  fetchImpl: typeof fetch = fetch,
   token: () => string | undefined = () => writeToken(),
 ): StoreAccess {
   const { bucket } = store;
@@ -197,12 +176,8 @@ export function liveStore(
     list: (prefix) => listObjects({ bucket, prefix, fetch: fetchImpl }),
     read: (objectName) => readObject({ bucket, objectName, fetch: fetchImpl }),
     readBytes: async (objectName) => {
-      const response = await fetchImpl(objectUrl(bucket, objectName), {
-        headers: { "accept-encoding": "identity" },
-      });
+      const response = await fetchImpl(objectUrl(bucket, objectName));
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      // Let Cloud Storage decode the stored gzip object: Deno 2.9.8 fails
-      // to read the complete large aggregate with automatic decompression.
       return response.body;
     },
     create: async (name, body) => {
