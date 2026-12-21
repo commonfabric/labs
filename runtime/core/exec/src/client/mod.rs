@@ -326,7 +326,7 @@ pub struct BrowserCore {
     // names the new session, even across several interrupted reconnects.
     session_id_pending: bool,
     last_sequence: u64,
-    last_event: u64,
+    last_event: u32,
     // A remote submission can reuse only a fully published paint at this cut.
     painted: Option<(u64, i64)>,
     counters: EvalCounters,
@@ -1262,9 +1262,14 @@ impl BrowserCore {
         )];
         crate::eval::types::check(verified.executable(), binding.argument_row_type, &args[0])
             .map_err(|_| Refusal::Refused)?;
-        let ordinal = self.last_event.checked_add(1).ok_or(Refusal::Limit)?;
+        let next_event = self.last_event.checked_add(1).ok_or(Refusal::Limit)?;
+        let ordinal = u64::from(next_event);
+        // Cores sharing a session count gestures independently. The host
+        // assigns each mount a distinct subscription for the session's life.
+        // Number its namespace from zero for the default subscription (1).
         let mut event_id = browser.id.clone();
-        event_id.extend_from_slice(&ordinal.to_le_bytes());
+        event_id.extend_from_slice(&next_event.to_le_bytes());
+        event_id.extend_from_slice(&id.wrapping_sub(1).to_le_bytes());
         // The owning-row identifier must also fit the event, site and ordinal.
         if event_id.len() + 4 + 32 + 8 > MAX_IDENTIFIER_BYTES {
             return Err(Refusal::Limit);
@@ -1524,7 +1529,7 @@ impl BrowserCore {
             self.pending.pop();
         }
         let reply = result?;
-        self.last_event = ordinal;
+        self.last_event = next_event;
         Ok(reply)
     }
 

@@ -101,6 +101,8 @@ export interface RowClientHostOptions {
   readonly root: DomContainer;
   readonly sessionId: string;
   readonly transport: RowTransport;
+  /** Allocates across all hosts sharing an engine session. */
+  readonly nextRequestId?: () => number;
   readonly core: CoreBridge;
   readonly codec: HostCoreCodec;
   readonly entryCounter: EntryCounter;
@@ -424,7 +426,7 @@ export class RowClientHost {
    * subscribed space. A disconnect or sequence gap rejects the request.
    */
   async fetchSource(planHash: string, space?: string): Promise<SourceResult> {
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const bytes = encodeMessage({
       kind: "source",
       requestId,
@@ -448,7 +450,7 @@ export class RowClientHost {
    * On reconnect, a signed save first queries its installation receipt.
    */
   async savePattern(bundle: PatternSave): Promise<PatternSaveResult> {
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const space = this.#sourceSpace(bundle.space);
     const baseline = Array.from(this.#subscriptions.values()).find(
       (sub) => sub.view.space === space && sub.positions,
@@ -542,7 +544,6 @@ export class RowClientHost {
     const { space, instance } = sub.view;
     const { positions } = sub;
     const owningRow = target.owningRow ?? instance;
-    const requestId = ++this.#nextRequest;
     const transport = this.#options.transport;
     const template = target.list
       ? this.#windowIndex(
@@ -563,6 +564,7 @@ export class RowClientHost {
       // time and validity are checked independently by the server.
       reply.resolve(crypto.getRandomValues(new Uint8Array(32)).toHex());
     } else {
+      const requestId = this.#requestId();
       const bytes = encodeSpaceMessage({
         kind: "review",
         requestId,
@@ -1068,7 +1070,7 @@ export class RowClientHost {
     for (const [id, pending] of this.#sourceRequests) {
       if (pending.kind !== "save" || !pending.install) continue;
       const { space, clientEventId } = pending.install;
-      const query = saveOutcomeQuery(++this.#nextRequest, space, clientEventId);
+      const query = saveOutcomeQuery(this.#requestId(), space, clientEventId);
       this.#lookup(query, id);
     }
     const epoch = this.#recoveryEpoch;
@@ -1129,7 +1131,7 @@ export class RowClientHost {
   }
 
   async #queryOutcome(event: EventMessage, epoch: number) {
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const query = await outcomeQuery(requestId, event);
     if (this.#closing || epoch !== this.#recoveryEpoch) return;
     this.#lookup(query, event);
@@ -1202,7 +1204,7 @@ export class RowClientHost {
                 : this.#pending.spaceFor(origin.clientEventId)
             ) {
               this.#lookup(
-                { ...query, requestId: ++this.#nextRequest },
+                { ...query, requestId: this.#requestId() },
                 origin,
               );
             }
@@ -1968,6 +1970,10 @@ export class RowClientHost {
     }
   }
 
+  #requestId() {
+    return this.#options.nextRequestId?.() ?? ++this.#nextRequest;
+  }
+
   #request(sub: Subscription, kind: Request["kind"]): void {
     const subId = sub.view.subId;
     if (this.#closing || !this.#subscriptions.has(subId)) return;
@@ -1981,7 +1987,7 @@ export class RowClientHost {
       return;
     }
 
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const { window, positions } = sub;
     const request: Request = kind === "subscribe"
       ? {

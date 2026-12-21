@@ -216,7 +216,6 @@ describe("Shipped row shell", () => {
               // Substitute a refusal at welcome or end the authenticated session.
               await page.addInitScript(({ refuse, control }) => {
                 const Native = globalThis.WebSocket;
-                let registration = true;
                 globalThis.WebSocket = class extends Native {
                   constructor(
                     url: string | URL,
@@ -232,11 +231,6 @@ describe("Shipped row shell", () => {
                     if (refuse) {
                       this.addEventListener("message", (event) => {
                         if (new Uint8Array(event.data)[5] === 15) {
-                          // Home registration and the device can share a socket.
-                          if (registration) {
-                            registration = false;
-                            return;
-                          }
                           event.stopImmediatePropagation();
                           finish();
                         }

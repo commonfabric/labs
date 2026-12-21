@@ -21,6 +21,7 @@ pub(crate) enum Evidence {
 }
 
 pub(crate) struct InvocationProof {
+    pub export: bool,
     pub signature: Vec<u8>,
     pub seal: bool,
     pub paired: Option<Box<EventMessage>>,
@@ -45,6 +46,11 @@ impl super::chain::Verified {
             && original.created_at_ms == event.created_at_ms
             && original.client_event_id == event.client_event_id)
             .then(|| proof.signature.clone())
+    }
+
+    /// The caller signed the export namespace for this exact invocation.
+    pub(crate) fn calls_export(&self, event: &EventMessage) -> bool {
+        self.signed(event, |proof| proof.export).unwrap_or(false)
     }
 
     pub(crate) fn paired_bytes(&self, event: &EventMessage) -> Option<usize> {
@@ -144,6 +150,7 @@ pub(crate) enum Invocation {
     Save(SourceMessage),
 }
 pub(crate) struct VerifiedEvent {
+    pub export: bool,
     pub signature: Vec<u8>,
     pub review: Option<Box<commonfabric_core_kernel::trusted::interaction::Review>>,
     pub request_id: u32,
@@ -232,6 +239,7 @@ impl Sequences {
             options.branch = i.branch;
             options.client_event_id = Some(i.client_event_id.clone());
             return Some(VerifiedEvent {
+                export: false,
                 signature: signed.signature,
                 request_id: signed.request_id,
                 review: None,
@@ -259,6 +267,7 @@ impl Sequences {
             return None;
         }
         Some(VerifiedEvent {
+            export: matches!(event.authority, Authority::Export),
             signature: signed.signature,
             request_id: signed.request_id,
             burst,
@@ -278,7 +287,7 @@ impl Sequences {
                     owning_row: event.target.owning_row.map(|r| r.to_vec()),
                     arguments: event.arguments.clone(),
                     session_values: event.session_scope_values.clone(),
-                    evidence: (!matches!(event.authority, Authority::Ordinary))
+                    evidence: (!matches!(event.authority, Authority::Ordinary | Authority::Export))
                         .then(|| bytes.to_vec()),
                     dependencies: dependencies(&event.dependencies)?,
                 },

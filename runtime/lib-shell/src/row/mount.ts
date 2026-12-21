@@ -1,20 +1,14 @@
 /**
  * Opens a canonical address and draws its compiled interface in an element
- * of the page, each mount with its own browser core and engine session.
+ * of the page, with one browser core per mount on a shared engine session.
  */
 
 import {
-  browserSupport,
   componentBindings,
   decodeClientMessage,
-  decodeControl,
-  decodeServerMessage,
-  encodeControl,
-  encodeMessage,
   type EndSession,
   type FileSession,
   fileSession,
-  firstTransport,
   FrameReader,
   openWorkerCore,
   type Reason,
@@ -22,28 +16,25 @@ import {
   RowClientHost,
   type ViewSubscription,
   WebSocketRowTransport,
-  type Welcome,
 } from "@commonfabric/client";
 import {
   formatAddress,
   parseAddressStrict,
 } from "@commonfabric/client/address";
-import type { Described, ResolvedMessage } from "@commonfabric/client/protocol";
+import type {
+  Described,
+  EventOutcome,
+  ResolvedMessage,
+} from "@commonfabric/client/protocol";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { registerComponents } from "../../../client/src/boot/components.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
-import { querySocketOutcome } from "../../../client/src/host/transport.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
-import { connectDevice } from "./connection.ts";
+import { connectDevice, type DeviceConnection } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
-import {
-  type Deployment,
-  deviceSocket,
-  RowSession,
-  type VerifiedBuild,
-} from "./reload.ts";
+import { type Deployment, RowSession, type VerifiedBuild } from "./reload.ts";
 
 export type { HostTheme };
 
@@ -71,156 +62,15 @@ export interface PatternAssets {
   wasm: string;
 }
 
-/** Opens the engine channel with the same device proof as the directory. */
-async function engine(
-  server: Deployment,
-  device: DeviceIdentity,
-  end: (message: EndSession) => Promise<void>,
-) {
-  const socket = await deviceSocket(server);
-  socket.binaryType = "arraybuffer";
-  const ready = Promise.withResolvers<Welcome>();
-  let proof: ReturnType<DeviceIdentity["open"]> | undefined;
-  let active = false;
-  let started = 0;
-  let serverTime = 0n;
-  let expires = 0n;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  socket.addEventListener("close", () => {
-    clearTimeout(timer);
-    ready.reject(new Error("Engine connection closed"));
-  }, { once: true });
-  socket.addEventListener("message", (event) => {
-    try {
-      const bytes = new Uint8Array(event.data);
-      if (active && (bytes[5] < 13 || bytes[5] > 19)) return;
-      event.stopImmediatePropagation();
-      const control = decodeControl(bytes);
-      if (control.kind === "refused" || control.kind === "closing") {
-        void end(control);
-        socket.close();
-        return;
-      }
-      if (control.kind === "challenge" && !proof) {
-        started = performance.now();
-        serverTime = control.time;
-        proof = device.open(
-          server.base,
-          server.identity,
-          control,
-          browserSupport,
-          ["base", "presence"],
-        );
-        socket.send(encodeControl(proof.message));
-        return;
-      }
-      if (control.kind === "welcome" && proof && !active) {
-        proof.accept(control, socket);
-        active = true;
-      } else if (control.kind !== "renewed" || !active) {
-        throw new Error("Unexpected engine control message");
-      }
-      const remaining = Number(control.expires - serverTime) -
-        (performance.now() - started);
-      if (remaining <= 0) throw new Error("Engine session expired");
-      if (control.kind === "renewed" && control.expires === expires) return;
-      expires = control.expires;
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.send(encodeControl(device.renew(control.renewalNonce)));
-        }
-      }, remaining / 2);
-      if (control.kind === "welcome") ready.resolve(control);
-    } catch (error) {
-      ready.reject(error);
-      socket.close();
-    }
-  });
-  return { socket, welcome: await ready.promise };
-}
-
 /**
- * Opens the engine while the directory resolves a possible interface.
- * Until a mount claims it, a refusal belongs only to this speculative
- * open. A route with no interface must not change the active session.
- */
-export function prepareEngine(server: Deployment, device: DeviceIdentity) {
-  let available = true;
-  let terminal: EndSession | undefined;
-  let forward: ((message: EndSession) => Promise<void>) | undefined;
-  const pending = engine(server, device, (message) => {
-    if (forward) return forward(message);
-    terminal = message;
-    return Promise.resolve();
-  });
-  // The directory can take longer than a refused handshake.
-  pending.catch(() => {});
-  return {
-    claim(
-      deployment: Deployment,
-      identity: DeviceIdentity,
-      end: (message: EndSession) => Promise<void>,
-    ) {
-      if (!available || server !== deployment || device !== identity) return;
-      available = false;
-      forward = end;
-      if (terminal) void end(terminal);
-      return pending.then((connection) => {
-        if (terminal || connection.socket.readyState !== WebSocket.OPEN) {
-          throw new Error("Engine connection closed");
-        }
-        return connection;
-      });
-    },
-    close() {
-      if (!available) return;
-      available = false;
-      pending.then(({ socket }) => socket.close(), () => {});
-    },
-  };
-}
-
-/** Waits for the session identifier before creating the worker and renderer. */
-async function baseline(socket: WebSocket, sub: ViewSubscription) {
-  if (socket.readyState !== WebSocket.OPEN) {
-    throw new Error("Engine connection closed");
-  }
-  const request = encodeMessage({
-    ...sub,
-    kind: "subscribe",
-    requestId: 1,
-    heldPlanHashes: [],
-  });
-  const reply = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
-  const closed = () => reply.reject(new Error("Engine connection closed"));
-  socket.addEventListener("close", closed, { once: true });
-  socket.addEventListener(
-    "message",
-    (event) => reply.resolve(new Uint8Array(event.data)),
-    { once: true },
-  );
-  socket.send(request);
-  const bytes = await reply.promise;
-  socket.removeEventListener("close", closed);
-  const first = decodeServerMessage(bytes);
-  if (
-    first.kind !== "first" || first.requestId !== 1 || first.subId !== sub.subId
-  ) {
-    throw new Error("Pattern subscription refused");
-  }
-  return { first, bytes, request };
-}
-
-/**
- * Renders one view subscription in `root` over its own engine session,
+ * Renders one view subscription in `root` on the device engine session,
  * keeping pattern gestures in the session's journal through reconnect and
  * replacement. Returns nothing when `root` left the document or the session
  * asked for a fresh subscription before the first screen.
  *
- * `reconnect` opens another engine session under the device's current
- * statement and moves the view onto it without drawing it again: the view
- * subscribes from the positions it holds, and the old session closes.
+ * An embedded host can move the view to a renewed connection with
+ * `reconnect`. It subscribes from the positions it holds, retaining the
+ * current drawing across the change of session.
  */
 export async function mountPattern(
   root: HTMLElement,
@@ -229,38 +79,26 @@ export async function mountPattern(
   server: Deployment,
   device: DeviceIdentity,
   session: RowSession,
-  end: (message: EndSession) => Promise<void>,
+  connection: DeviceConnection,
   report: (error: unknown) => void,
   onSpaceAct?: (
     input: Readonly<Record<string, unknown>>,
     planHash: string,
   ) => Promise<void>,
   callbacks: MountCallbacks = {},
-  prepared?: ReturnType<typeof prepareEngine>,
 ) {
-  // Each engine session reports its end until the view moves off it, so a
-  // closing still queued on a replaced session cannot end the view.
-  const forward = () => {
-    let retired = false;
-    return {
-      end: (message: EndSession) => retired ? Promise.resolve() : end(message),
-      retire() {
-        retired = true;
-      },
-    };
+  const settleDetached = (outcome: EventOutcome) => {
+    session.settle(outcome).catch(report);
   };
-  let reporting = forward();
-  const { socket, welcome: first } = await (
-    prepared?.claim(server, device, reporting.end) ??
-      engine(server, device, reporting.end)
-  );
+  const { socket, engine } = connection;
+  let view = engine.mount(undefined, settleDetached);
+  sub = { ...sub, subId: view.subId };
   const live = new WebSocketRowTransport();
-  let current = socket;
-  let welcome = first;
+  let current = connection;
   let closed = false;
   let worker: ReturnType<typeof openWorkerCore> | undefined;
   try {
-    const { first: screen, bytes, request } = await baseline(socket, sub);
+    const screen = await view.open(sub);
     const identifiers = new FrameReader(screen.identifiers, "payload");
     const sessionId = identifiers.identifier();
     if (
@@ -271,31 +109,29 @@ export async function mountPattern(
       throw new Error("Unexpected pattern subscription target");
     }
     if (!root.isConnected || !await session.receive(sub.space, screen)) {
-      socket.close();
+      view.close();
       return;
     }
     registerComponents();
-    live.connect(socket);
-    const transport = firstTransport(request, bytes, live);
+    live.connect(socket, view);
     worker = openWorkerCore(
       new URL(assets.wasm, location.origin),
       new URL(assets.worker, location.origin),
     );
     // Each request carries the token of the session the view is on now.
-    const currentFiles = (instance: string): FileSession => ({
-      upload: (file, signal) =>
-        fileSession(server.base, welcome.token.toHex(), sub.space, instance)
-          .upload(
-            file,
-            signal,
-          ),
-      read: (location, signal) =>
-        fileSession(server.base, welcome.token.toHex(), sub.space, instance)
-          .read(
-            location,
-            signal,
-          ),
-    });
+    const currentFiles = (instance: string): FileSession => {
+      const files = () =>
+        fileSession(
+          server.base,
+          current.welcome.token.toHex(),
+          sub.space,
+          instance,
+        );
+      return {
+        upload: (file, signal) => files().upload(file, signal),
+        read: (location, signal) => files().read(location, signal),
+      };
+    };
     const alert = document.createElement("p");
     alert.setAttribute("role", "alert");
     const refused = (reason: Reason) => {
@@ -310,7 +146,7 @@ export async function mountPattern(
       server.base,
       sub.space,
       device.principal,
-      () => welcome,
+      () => current.welcome,
       report,
     );
     const provider = document.createElement("cf-theme");
@@ -331,6 +167,7 @@ export async function mountPattern(
       document,
       root: provider,
       sessionId,
+      nextRequestId: () => view.nextRequest(),
       core: worker.core,
       releaseCore: worker.close,
       codec: browserCoreCodec,
@@ -369,13 +206,15 @@ export async function mountPattern(
         },
       },
       transport: {
-        ...transport,
+        listen: live.listen.bind(live),
+        close: live.close.bind(live),
+        deliverySequence: live.deliverySequence.bind(live),
         get welcome() {
-          return welcome;
+          return current.welcome;
         },
         send(bytes) {
           const message = decodeClientMessage(bytes);
-          if (message.kind !== "event") return transport.send(bytes);
+          if (message.kind !== "event") return live.send(bytes);
           // The journal owns retransmission after a busy reply.
           if (
             !session.pending.some((e) =>
@@ -383,6 +222,7 @@ export async function mountPattern(
             )
           ) {
             // The core supplies the binding. This mount owns its branch.
+            view.track(message.clientEventId);
             callbacks.onSubmit?.();
             session.submit(
               sub.branch === undefined
@@ -400,6 +240,8 @@ export async function mountPattern(
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onOutcome(outcome) {
+        if (closed) return;
+        view.acknowledge(outcome.clientEventId, outcome.kind);
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
         );
@@ -421,40 +263,39 @@ export async function mountPattern(
     return {
       /** The socket of the session the view is on now. */
       get socket() {
-        return current;
+        return current.socket;
       },
       setTheme,
       whenSettled: () => host.whenSettled(),
       close: () => {
         closed = true;
-        reporting.retire();
+        view.close();
+        session.releaseBaseline(sub.space, sub.subId);
         alert.remove();
         provider.remove();
         return host.close();
       },
       send: live.send.bind(live),
-      async reconnect() {
-        const replacing = forward();
-        const next = await engine(server, device, replacing.end);
+      owns: (id: string) => view.owns(id),
+      matches: (space: string, instance: string) =>
+        sub.space === space && sub.instance === instance,
+      async reconnect(next: DeviceConnection) {
         if (closed) {
           next.socket.close();
           throw new Error("Row session closed");
         }
-        reporting.retire();
-        reporting = replacing;
-        current = next.socket;
+        next.engine.continueAfter(current.engine);
+        view = next.engine.mount(sub.subId, settleDetached);
         guests.retire();
-        welcome = next.welcome;
-        // The transport closes the previous socket and the host subscribes
-        // again from its positions.
-        live.connect(next.socket);
+        current = next;
+        live.connect(next.socket, view);
         await recovery;
-        return next.socket;
       },
     };
   } catch (error) {
     worker?.close();
-    socket.close();
+    live.close();
+    view.close();
     throw error;
   }
 }
@@ -609,6 +450,7 @@ export async function mountAddress(
     : formatAddress({ ...target, entity: { kind: "root" }, tokens: [] });
   const ended = Promise.withResolvers<MountEnd>();
   let pattern: Mounted | undefined;
+  let current: { connection: DeviceConnection; retire(): void } | undefined;
   let theme = options.theme;
   // The number of renewals the current pattern's session opened after.
   let chain = 0;
@@ -622,7 +464,9 @@ export async function mountAddress(
   function release() {
     const active = pattern;
     pattern = undefined;
-    active?.close().catch(report);
+    current?.retire();
+    current = undefined;
+    return active?.close().catch(report);
   }
 
   function finish(end: MountEnd) {
@@ -630,9 +474,10 @@ export async function mountAddress(
     done = true;
     stopRenewals();
     session.close();
-    release();
+    const closing = release();
     element.replaceChildren();
     ended.resolve(end);
+    return closing;
   }
 
   function end(message: EndSession) {
@@ -660,6 +505,30 @@ export async function mountAddress(
     );
   }
 
+  /** A queued closing on a retired socket must not end its replacement. */
+  const connect = async () => {
+    let retired = false;
+    const connection = await connectDevice(
+      deployment,
+      device,
+      space,
+      (message) => retired ? Promise.resolve() : end(message),
+    );
+    if (done || ending) {
+      connection.socket.close();
+      throw new Error("Row session closed");
+    }
+    current?.retire();
+    current = {
+      connection,
+      retire() {
+        retired = true;
+        connection.socket.close();
+      },
+    };
+    return connection;
+  };
+
   /** Boots the session, again after each restart the server announces. */
   async function open() {
     while (!done && !ending) {
@@ -682,7 +551,14 @@ export async function mountAddress(
   }
 
   /** Opens the address again when the socket the view is on closes. */
-  function watch(active: Mounted, socket: WebSocket) {
+  function watch(active: Mounted, renewal: number) {
+    const { socket } = active;
+    // Recovery can outlast the socket whose receipts it was checking.
+    if (socket.readyState === WebSocket.CLOSED) {
+      reopen();
+      return;
+    }
+    chain = renewal;
     socket.addEventListener("close", () => {
       // A renewal in progress decides: it moves the view or opens it again.
       if (
@@ -690,6 +566,7 @@ export async function mountAddress(
         !done && !ending
       ) reopen();
     }, { once: true });
+    if (renewal !== renewals) renew(active);
   }
 
   /**
@@ -700,13 +577,11 @@ export async function mountAddress(
   function renew(active: Mounted) {
     const renewal = renewals;
     renewing = true;
-    active.reconnect().then(
-      (socket) => {
+    connect().then((next) => active.reconnect(next)).then(
+      () => {
         renewing = false;
         if (pattern !== active || done || ending) return;
-        chain = renewal;
-        watch(active, socket);
-        if (renewal !== renewals) renew(active);
+        watch(active, renewal);
       },
       (error) => {
         renewing = false;
@@ -727,64 +602,66 @@ export async function mountAddress(
         if (done || ending) return;
         release();
         const renewal = renewals;
-        const connection = await connectDevice(deployment, device, space, end);
-        let sub: ViewSubscription | undefined;
+        const connection = await connect();
         try {
           const result = await connection.driver.resolve(view);
           if (result.kind === "unavailable") {
             throw new Error("Server unavailable");
           }
           if (result.kind === "notFound") throw new Error("Address not found");
-          sub = interfaceView(
+          const sub = interfaceView(
             result,
             await connection.driver.describe(
               result.target.kind === "row" && result.target.instance ||
                 result.entity,
             ),
           );
-        } finally {
-          connection.socket.close();
-        }
-        if (!sub) throw new Error("The address has no interface to draw");
-        const openingTheme = theme;
-        const active = await mountPattern(
-          element,
-          sub,
-          assets,
-          deployment,
-          device,
-          session,
-          end,
-          report,
-          undefined,
-          { ...options, theme },
-        );
-        if (!active) {
-          // A fresh subscription the session asked for mounted instead,
-          // unless the element left the page.
-          if (!pattern && !element.isConnected) {
-            finish({
-              kind: "failed",
-              error: new Error("The element left the page"),
-            });
+          if (!sub) throw new Error("The address has no interface to draw");
+          const openingTheme = theme;
+          const active = await mountPattern(
+            element,
+            sub,
+            assets,
+            deployment,
+            device,
+            session,
+            connection,
+            report,
+            undefined,
+            { ...options, theme },
+          );
+          if (!active) {
+            // A fresh subscription the session asked for mounted instead,
+            // unless the element left the page.
+            if (!pattern && !element.isConnected) {
+              finish({
+                kind: "failed",
+                error: new Error("The element left the page"),
+              });
+            }
+            return;
           }
-          return;
+          if (done || ending) {
+            await active.close();
+            return;
+          }
+          if (theme !== openingTheme) active.setTheme(theme);
+          pattern = active;
+          watch(active, renewal);
+        } finally {
+          if (
+            pattern?.socket !== connection.socket &&
+            current?.connection === connection
+          ) {
+            current.retire();
+            current = undefined;
+          }
         }
-        if (done || ending) {
-          await active.close();
-          return;
-        }
-        if (theme !== openingTheme) active.setTheme(theme);
-        pattern = active;
-        chain = renewal;
-        watch(active, active.socket);
-        // A renewal during the handshake left this session on the old chain.
-        if (renewal !== renewals) renew(active);
       },
       report,
       queryOutcome(event) {
-        if (!pattern) throw new Error("Missing active pattern");
-        return querySocketOutcome(pattern.socket, event);
+        if (!current) throw new Error("Missing active pattern");
+        return current.connection.driver.queryOutcome(event);
       },
       send: (bytes) => pattern?.send(bytes) ?? false,
       discard() {
@@ -826,9 +703,7 @@ export async function mountAddress(
     whenSettled: () =>
       pattern?.whenSettled() ?? Promise.reject(new Error("Not mounted")),
     async close() {
-      const active = pattern;
-      finish({ kind: "closed" });
-      await active?.close();
+      await finish({ kind: "closed" });
     },
   };
 }
