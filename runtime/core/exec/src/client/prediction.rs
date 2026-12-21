@@ -46,8 +46,13 @@ pub(super) fn arguments(
         Ok(label)
     };
     let owner = row.and_then(|row| evaluator.world.rows.keys().find(|key| key.id == row.id));
+    let plan = evaluator.plan().executable();
+    let TypeDef::Row { fields: inputs } = &plan.types[binding.argument_row_type.0 as usize] else {
+        return Err(Refusal::Refused);
+    };
     for (&field, argument) in &binding.arguments {
-        let value = match argument {
+        let input = inputs.get(&field).ok_or(Refusal::Refused)?;
+        let mut value = match argument {
             EventArgument::Column { field } => captured(
                 &Binding::Column { field: *field },
                 row,
@@ -123,11 +128,7 @@ pub(super) fn arguments(
                     )),
                 };
                 // A single-field record carries the scalar from a component event.
-                let plan = evaluator.plan().executable();
-                if let TypeDef::Row { fields } = &plan.types[binding.argument_row_type.0 as usize]
-                    && let Some(input) = fields.get(&field)
-                    && matches!(plan.types[input.ty.0 as usize], TypeDef::Principal)
-                {
+                if matches!(plan.types[input.ty.0 as usize], TypeDef::Principal) {
                     let Value::Text(did) = &*datum.value else {
                         return Err(Refusal::Refused);
                     };
@@ -135,10 +136,7 @@ pub(super) fn arguments(
                     commonfabric_core_identity::parse_mldsa65_did(&text)
                         .map_err(|_| Refusal::Refused)?;
                     wrap(Value::Principal(did.clone()))
-                } else if let TypeDef::Row { fields } =
-                    &plan.types[binding.argument_row_type.0 as usize]
-                    && let Some(input) = fields.get(&field)
-                    && let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize]
+                } else if let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize]
                     && fields.len() == 1
                     && !matches!(*datum.value, Value::Record(_))
                 {
@@ -166,6 +164,18 @@ pub(super) fn arguments(
                 run.result.map_err(|_| Refusal::Refused)?
             }
         };
+        // The verifier admits an optional expression for a sparse field.
+        // CLIENT-67 gives reviewed captures to the server to reconstruct.
+        if matches!(binding.target, EventBindingTarget::Handler { .. })
+            && matches!(
+                argument,
+                EventArgument::Column { .. }
+                    | EventArgument::Compute { .. }
+                    | EventArgument::Constant { .. }
+            )
+        {
+            field_payload(plan, input, &mut value, labels)?;
+        }
         fields.insert(field.0, value);
     }
     Ok(fields)
