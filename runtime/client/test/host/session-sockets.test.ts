@@ -54,7 +54,7 @@ const welcome: Welcome = {
   retryWindowMs: 100n,
   limits: { message: 65536, window: 50, eventsPerSecond: 1 },
   token: new Uint8Array(32),
-  serverSignature: signature,
+  serverSignature: coseSign1(signature),
 };
 
 /** Records real envelopes and supplies each handshake message separately. */

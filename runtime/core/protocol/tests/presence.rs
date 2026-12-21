@@ -115,7 +115,7 @@ fn welcome_negotiates_all_five_bounds_atomically() {
         },
         token: [0; 32],
         server_key: None,
-        server_signature: vec![0; SIGNATURE_BYTES],
+        server_signature: commonfabric_core_protocol::cose::sign1(&[0; SIGNATURE_BYTES]),
     };
     let limits = PresenceLimits {
         max_presence_bytes: 256,

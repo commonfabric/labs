@@ -156,9 +156,10 @@ pub fn welcome_bytes(nonce: &Nonce, principal: &str) -> Vec<u8> {
     .concat()
 }
 
-/// Verifies the signature of a `welcome` with the key the connection's
+/// Verifies the `COSE_Sign1` of a `welcome` with the key the connection's
 /// first `welcome` carried, as a client that holds the deployment's
-/// identifier does (CONN-9).
+/// identifier does (CONN-9). Returns an error for a signature with no
+/// `COSE_Sign1` around it.
 pub fn verify_welcome(
     deployment: &str,
     client_nonce: &Nonce,
@@ -170,7 +171,7 @@ pub fn verify_welcome(
     let key = server_key
         .try_into()
         .map_err(|_| IdentityError::InvalidLength)?;
-    let signer = commonfabric_core_identity::verify_cose(
+    let signer = commonfabric_core_identity::verify_sign1(
         key,
         &welcome_bytes(client_nonce, principal),
         signature,

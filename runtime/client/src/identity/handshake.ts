@@ -5,6 +5,7 @@
  */
 
 import type { Bytes } from "../protocol/binary.ts";
+import { readCoseSign1 } from "../protocol/cose.ts";
 import { joseToBeSigned, readJws } from "../protocol/jose.ts";
 import { type SigningKey, verifyCose, verifySignature } from "./principal.ts";
 
@@ -78,8 +79,8 @@ export function welcomeStatement(clientNonce: Bytes, principal: string): Bytes {
  * connection's first `welcome` carries that key, and a client keeps it for
  * the later ones.
  *
- * @returns Whether `serverKey` is the key `identity` is derived from and made
- *   `signature` over the statement.
+ * @returns Whether `signature` is a `COSE_Sign1` over the statement, made by
+ *   `serverKey`, and `serverKey` is the key `identity` is derived from.
  */
 export function verifyWelcome(
   identity: string,
@@ -88,12 +89,18 @@ export function verifyWelcome(
   serverKey: Bytes | undefined,
   signature: Bytes,
 ): boolean {
-  return serverKey !== undefined &&
-    verifyCose(
-        serverKey,
-        welcomeStatement(clientNonce, principal),
-        signature,
-      ) === identity;
+  if (serverKey === undefined) return false;
+  let made;
+  try {
+    made = readCoseSign1(signature);
+  } catch {
+    return false;
+  }
+  return verifyCose(
+    serverKey,
+    welcomeStatement(clientNonce, principal),
+    made,
+  ) === identity;
 }
 
 /**

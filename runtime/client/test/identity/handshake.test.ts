@@ -18,6 +18,7 @@ import {
   welcomeStatement,
 } from "../../src/identity/mod.ts";
 import {
+  coseSign1,
   coseToBeSigned,
   decodeControl,
   joseToBeSigned,
@@ -93,16 +94,24 @@ describe("handshake", () => {
   describe("verifyWelcome()", () => {
     const server = new SigningKey(new Uint8Array(32).fill(3));
     const principal = key.did;
-    const made = server.signCose(welcomeStatement(nonce, principal));
+    const made = server.signCoseSign1(welcomeStatement(nonce, principal));
 
-    it("returns true for a signature over the `Sig_structure` of the statement", () => {
+    it("returns true for a `COSE_Sign1` whose signature covers the `Sig_structure` of the statement", () => {
       expect(
         verifyWelcome(server.did, nonce, principal, server.publicKey, made),
       ).toBe(true);
     });
 
+    it("returns false for the signature with no `COSE_Sign1` around it", () => {
+      const alone = server.signCose(welcomeStatement(nonce, principal));
+
+      expect(
+        verifyWelcome(server.did, nonce, principal, server.publicKey, alone),
+      ).toBe(false);
+    });
+
     it("returns false for a signature over the statement alone", () => {
-      const bare = server.sign(welcomeStatement(nonce, principal));
+      const bare = coseSign1(server.sign(welcomeStatement(nonce, principal)));
 
       expect(
         verifyWelcome(server.did, nonce, principal, server.publicKey, bare),

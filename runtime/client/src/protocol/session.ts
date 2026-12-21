@@ -80,7 +80,10 @@ export interface Welcome extends Session {
    */
   serverKey?: Bytes;
 
-  /** The raw ML-DSA-65 signature made with that key, 3,309 bytes. */
+  /**
+   * A `COSE_Sign1` that `coseSign1()` wrote, whose signature that key made.
+   * Its payload is detached: it is the statement of the `welcome`.
+   */
   serverSignature: Bytes;
 }
 
@@ -446,7 +449,7 @@ export function decodeControl(bytes: Bytes): Control {
         ),
         token: field(6, 32),
         ...(fields.has(15) && { serverKey: field(15, PUBLIC_KEY_LENGTH) }),
-        serverSignature: field(7, SIGNATURE_LENGTH),
+        serverSignature: proof(7),
       };
     }
     case 16: {

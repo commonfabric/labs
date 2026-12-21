@@ -90,7 +90,7 @@ describe("DeviceIdentity", () => {
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
       serverKey: server.publicKey,
-      serverSignature: server.signCose(
+      serverSignature: server.signCoseSign1(
         welcomeStatement(handshake.message.clientNonce, root.did),
       ),
     };
@@ -183,7 +183,7 @@ describe("DeviceIdentity", () => {
         ...welcome,
         session: 0,
         serverKey: server.publicKey,
-        serverSignature: server.signCose(
+        serverSignature: server.signCoseSign1(
           welcomeStatement(opened.clientNonce, root.did),
         ),
       },
@@ -208,7 +208,7 @@ describe("DeviceIdentity", () => {
       {
         ...welcome,
         session: 1,
-        serverSignature: server.signCose(
+        serverSignature: server.signCoseSign1(
           welcomeStatement(handshake.message.clientNonce, root.did),
         ),
       },

@@ -1074,7 +1074,7 @@ describe("D52 session-bound interactions", () => {
         token: bytes(),
         limits: { message: 65536, window: 50, eventsPerSecond: 1 },
         serverKey: key.publicKey,
-        serverSignature: key.signCose(
+        serverSignature: key.signCoseSign1(
           welcomeStatement(open.clientNonce, key.did),
         ),
       }),

@@ -48,15 +48,18 @@ editor continues to send carets over the collaborative text transport.
 
 ### Several sessions on one connection (CONN-24)
 
-`welcome` tag 7 holds the deployment's 3,309-byte signature. It covers the
-`Sig_structure` of a `COSE_Sign1` whose detached payload is `cf-row/welcome-v2`,
-a zero byte, the client's nonce and the session's principal. A `renew` is signed
-the same way over `cf-row/renew-v2`, a zero byte and the renewal nonce. Tag 15
-holds the deployment's 1,952-byte public key in the first `welcome` of a
-connection and is absent from a later one. Keep that key for the connection: a
-later session on it verifies its `welcome` with the same key. The server
-description holds the same key as the `jwk` of its `header` member, beside the
-`protected` and `signature` members of a JSON Web Signature.
+`welcome` tag 7 holds a 3,321-byte `COSE_Sign1` in the encoding of the proof of
+an `open`: twelve bytes of structure, then the deployment's 3,309-byte
+signature. The signature covers the `Sig_structure` whose payload is
+`cf-row/welcome-v2`, a zero byte, the client's nonce and the session's
+principal. Refuse a `welcome` whose tag 7 is the signature alone. A `renew` is
+signed over the `Sig_structure` of `cf-row/renew-v2`, a zero byte and the
+renewal nonce, and its tag 1 holds the 3,309-byte signature alone. Tag 15 holds
+the deployment's 1,952-byte public key in the first `welcome` of a connection
+and is absent from a later one. Keep that key for the connection: a later
+session on it verifies its `welcome` with the same key. The server description
+holds the same key as the `jwk` of its `header` member, beside the `protected`
+and `signature` members of a JSON Web Signature.
 
 A `welcome` may state the positive u32 session limit in tag 8. Without it the
 client uses one session. To open another session, send `further` (kind 30, empty

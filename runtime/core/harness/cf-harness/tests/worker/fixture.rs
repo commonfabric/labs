@@ -441,7 +441,7 @@ impl Pattern {
         let elevated = !scope.reads.unwrap().is_empty();
         let principal = did(signer);
         let signature = key(99)
-            .try_sign_cose(&welcome_bytes(&open.client_nonce, &principal))
+            .try_sign1(&welcome_bytes(&open.client_nonce, &principal))
             .unwrap();
         let binding = peer_session::binding(&key(99), &key(signer), &open.client_nonce);
         let welcome = Control::Welcome {

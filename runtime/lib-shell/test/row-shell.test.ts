@@ -637,7 +637,7 @@ describe("Compiled-row shell", () => {
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
       serverKey: server.publicKey,
-      serverSignature: server.signCose(
+      serverSignature: server.signCoseSign1(
         welcomeStatement(open.clientNonce, root.did),
       ),
     };

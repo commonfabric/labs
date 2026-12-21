@@ -394,7 +394,7 @@ impl Deployment {
         }
         let signature = self
             .key
-            .try_sign_cose(&welcome_bytes(&m.client_nonce, &acting))
+            .try_sign1(&welcome_bytes(&m.client_nonce, &acting))
             .map_err(|_| refuse(Refused::Unavailable, vec![]))?;
         let public_id = random()?;
         let token = random()?;

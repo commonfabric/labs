@@ -8,7 +8,8 @@ use std::{
 
 use commonfabric_core_address::Authority;
 use commonfabric_core_identity::{
-    Delegation, MlDsa65Did, PublicKey, ReadDelegation, Scope, SigningKey, verify_chain, verify_cose,
+    Delegation, MlDsa65Did, PublicKey, ReadDelegation, Scope, SigningKey, verify_chain,
+    verify_sign1,
 };
 use commonfabric_core_protocol::session::{
     self, ClientKind, Control, Further, Limits, Open, Routing,
@@ -1066,7 +1067,7 @@ impl Connection {
                     Some(key) => key.try_into().map_err(|_| "Invalid deployment key")?,
                     None => self.server_key.ok_or("Missing deployment key")?,
                 };
-                if verify_cose(
+                if verify_sign1(
                     &server_key,
                     &welcome_bytes(&proof.client_nonce, &principal),
                     &server_signature,

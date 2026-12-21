@@ -2,6 +2,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
 import {
+  coseSign1,
   decodeControl,
   decodePresence,
   encodeControl,
@@ -81,7 +82,7 @@ describe("presence protocol", () => {
       retryWindowMs: 7n,
       limits,
       token: new Uint8Array(32),
-      serverSignature: new Uint8Array(3309),
+      serverSignature: coseSign1(new Uint8Array(3309)),
     };
     const presence = {
       maxPresenceBytes: 256,

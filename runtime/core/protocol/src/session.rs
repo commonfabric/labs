@@ -179,7 +179,9 @@ pub enum Control {
         /// The deployment's public key, [`PUBLIC_KEY_BYTES`] long. A
         /// connection's first `welcome` carries it and a later one does not.
         server_key: Option<Vec<u8>>,
-        /// The signature alone, [`SIGNATURE_BYTES`] long, made with that key.
+        /// A `COSE_Sign1` that [`crate::cose::sign1`] wrote, whose signature
+        /// that key made. Its payload is detached: it is the statement of
+        /// the `welcome`.
         server_signature: Vec<u8>,
     },
     Refused {
@@ -409,7 +411,11 @@ impl Control {
                     .contains_key(&15)
                     .then(|| f.exact(15, PUBLIC_KEY_BYTES))
                     .transpose()?,
-                server_signature: f.exact(7, SIGNATURE_BYTES)?,
+                server_signature: {
+                    let proof = f.get(7)?;
+                    crate::cose::read_sign1(proof).ok_or(Error::Encoding)?;
+                    proof.to_vec()
+                },
             },
             16 => Self::Refused {
                 reason: match f.array(1)? {

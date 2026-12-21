@@ -75,15 +75,17 @@ fn c1_interactions() {
                         let deployment = SigningKey::from_seed(&[1; 32]);
                         assert_eq!(
                             server_signature,
-                            deployment
-                                .try_sign_deterministic(&cose::to_be_signed(&statement))
-                                .unwrap()
+                            cose::sign1(
+                                &deployment
+                                    .try_sign_deterministic(&cose::to_be_signed(&statement))
+                                    .unwrap()
+                            )
                         );
                         assert!(
                             commonfabric_core_identity::verify_signature(
                                 deployment.public_key(),
                                 &statement,
-                                &server_signature,
+                                cose::read_sign1(&server_signature).unwrap(),
                             )
                             .is_err()
                         );
