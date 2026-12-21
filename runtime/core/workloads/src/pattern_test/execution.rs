@@ -768,16 +768,17 @@ impl Runner<'_> {
                 .unwrap_or_default();
             let query = plan.views[&id].query;
             let mut evaluator = snapshot();
-            // Resolve only lists reached by this walk. The evaluator handles
-            // a wish at its own guard, where it can still be unavailable.
-            for node in &plan.queries[&query].nodes {
-                if let Operator::Input { input, arguments } = &node.operator
-                    && arguments.is_empty()
+            // The view declares the bindings of its nested queries too.
+            // A wish still resolves at its own guard in the evaluator.
+            for binding in &plan.views[&id].inputs {
+                if let ViewInput::Binding { input } = binding
                     && plan.inputs[input].wish.is_none()
                     && matches!(
                         plan.types[plan.inputs[input].ty.0 as usize],
                         TypeDef::Array { .. }
                     )
+                    && (snap.world.inputs.contains_key(input)
+                        || plan.inputs[input].default.is_some())
                     && !inputs.arrays.contains_key(input)
                 {
                     let array = evaluator.input(*input, &mut self.labels)?;
