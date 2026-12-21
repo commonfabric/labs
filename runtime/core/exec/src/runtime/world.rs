@@ -9,7 +9,7 @@ use commonfabric_core_oplib::Fuel;
 use super::{Datum, RowKey, RowTable, RunFault};
 
 #[cfg(target_arch = "wasm32")]
-type SnapshotTable<V> = RowTable<V>;
+pub(crate) type SnapshotTable<V> = RowTable<V>;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use tracked::{SnapshotTable, Versioned};
@@ -766,6 +766,15 @@ impl RowKey {
 }
 
 impl World {
+    pub(crate) fn own_presence(&self, field: &FieldUse) -> Option<&Datum> {
+        self.rows
+            .range(RowKey::start(field.relation)..)
+            .next()
+            .filter(|(key, _)| key.relation == field.relation)
+            .and_then(|(_, row)| row.fields.get(&field.field))
+            .filter(|value| !matches!(*value.value, super::Value::Undefined))
+    }
+
     // Browser snapshots carry confirmed results. Only a host with a
     // snapshot reader can install a binding for a new embedding request.
     pub(super) fn embedding(&self, sink: &str) -> Option<&EmbeddingBinding> {

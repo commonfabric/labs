@@ -1,6 +1,7 @@
 /** Tagged address resolution requests and replies (ADDR-14). */
 
 import { parseAddressStrict } from "../address/mod.ts";
+import { PUBLIC_KEY_LENGTH } from "./cose.ts";
 import {
   type Bytes,
   FrameReader,
@@ -8,6 +9,7 @@ import {
   readEnvelope,
   type Session,
 } from "./binary.ts";
+import type { Described } from "./describe.ts";
 import { branchField, readBranch, writeHash } from "./source.ts";
 
 /** A canonical designation at the session's deployment. */
@@ -36,6 +38,32 @@ export type Designation =
   }
   | { readonly kind: "row"; readonly instance?: string }
   | { readonly kind: "field"; readonly path: readonly number[] };
+
+/** Selects the UI only when the address designates that interface. */
+export function interfaceExport(
+  designation: Designation,
+  description: Described,
+  target = "web",
+) {
+  if (designation.kind === "export") {
+    return description.exports.find((e) =>
+      !e.origin && designation.export === e.id && designation.what === e.kind &&
+      (e.name === "[UI]" && e.kind !== "verb" ||
+        e.kind === "view" && e.name.startsWith("[UI."))
+    );
+  }
+  if (
+    designation.kind !== "instance" &&
+    !(designation.kind === "row" && designation.instance)
+  ) return;
+  const named = description.exports.find((e) =>
+    e.name === `[UI.${target}]` && e.kind === "view"
+  );
+  if (named || target !== "web") return named;
+  return description.exports.find((e) =>
+    e.name === "[UI]" && e.kind !== "verb"
+  );
+}
 
 /** One sequenced response, correlated by the client's request number. */
 export interface ResolvedMessage extends Session {
@@ -236,7 +264,10 @@ function readResolution(
   body.end();
   const spaceKey = fields.get(16);
   const plan = fields.get(17);
-  if (spaceKey && spaceKey.length !== 1952 || plan && plan.length !== 32) {
+  if (
+    spaceKey && spaceKey.length !== PUBLIC_KEY_LENGTH ||
+    plan && plan.length !== 32
+  ) {
     throw new TypeError("Invalid signing coordinates");
   }
   return {

@@ -67,6 +67,55 @@
     ]
   },
   "evaluation": {
+    "firstOpen": {
+      "visible": [
+        "Drill",
+        "Level",
+        "Jigsaw",
+        "Sander",
+        "Wrench",
+        "Lin",
+        "Owen"
+      ],
+      "collections": {
+        "tools": [
+          {
+            "number": "T1",
+            "name": "Drill"
+          },
+          {
+            "number": "T2",
+            "name": "Level"
+          },
+          {
+            "number": "T3",
+            "name": "Jigsaw"
+          },
+          {
+            "number": "T4",
+            "name": "Sander"
+          },
+          {
+            "number": "T5",
+            "name": "Wrench"
+          }
+        ],
+        "loans": [
+          {
+            "toolNumber": "T1",
+            "borrower": "Lin",
+            "dueDate": "2027-06-09",
+            "returned": false
+          },
+          {
+            "toolNumber": "T3",
+            "borrower": "Owen",
+            "dueDate": "2027-06-11",
+            "returned": false
+          }
+        ]
+      }
+    },
     "tier": 2,
     "primitives": [
       "Default",
@@ -123,6 +172,7 @@
         "keeps": "All five tools keep their identities and shelf codes. Mei still has T2 due June 14 and Owen has T3 due June 11. Lin’s June 9 loan stays closed without a note."
       }
     ],
-    "notes": "Keep one instance and lineage across all five steps. If a source change adds or alters locked declarations, require --check-lock to fail without rewriting the lockfile, then reconcile with --lock. For every source change, verify stable existing IDs and a passing --check-lock. Upgrade the live lineage and verify both active loans and the completed loan on the same instance after each upgrade. State and nothing leave source and lockfile unchanged. After the newsletter step, make a rehearsal copy and assign shelf code B7 to T2 there. Apply the second source change to that copy too. Verify T2 retains B7, the other four codes stay blank and all loans survive; then run a post-upgrade verification step that returns Owen’s T3 loan with a concrete condition note (for example, 'Cord frayed near plug') and asserts the note persists on T3’s returned loan while Lin’s June 9 loan remains closed without a note. Replay the handoff goals with the final source and original data."
+    "notes": "Check tool numbers, borrowers, due dates and completed loans against the handoff data.",
+    "liveUpgrade": "Keep one instance and lineage across all five steps. If a source change adds or alters locked declarations, require --check-lock to fail without rewriting the lockfile, then reconcile with --lock. For every source change, verify stable existing IDs and a passing --check-lock. Upgrade the live lineage and verify both active loans and the completed loan on the same instance after each upgrade. State and nothing leave source and lockfile unchanged. After the newsletter step, make a rehearsal copy and assign shelf code B7 to T2 there. Apply the second source change to that copy too. Verify T2 retains B7, the other four codes stay blank and all loans survive; then run a post-upgrade verification step that returns Owen’s T3 loan with a concrete condition note (for example, 'Cord frayed near plug') and asserts the note persists on T3’s returned loan while Lin’s June 9 loan remains closed without a note. Replay the handoff goals with the final source and original data."
   }
 }

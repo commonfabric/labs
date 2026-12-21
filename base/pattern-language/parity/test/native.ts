@@ -119,18 +119,6 @@ export async function build(dir: string) {
       `#[path = ${JSON.stringify(fromFileUrl(new URL(path, fixture)))}]`,
   );
   await Deno.writeTextFile(join(dir, "rows.rs"), included);
-  const members = fromFileUrl(
-    new URL("../../fabrichat/members.rs", import.meta.url),
-  );
-  await Promise.all([
-    run("rustc", args, undefined, { CARGO_MANIFEST_DIR: dir }),
-    run("rustc", [
-      "--edition=2024",
-      "-o",
-      join(dir, "members"),
-      members,
-      ...args.slice(4),
-    ]),
-  ]);
+  await run("rustc", args, undefined, { CARGO_MANIFEST_DIR: dir });
   return bin;
 }

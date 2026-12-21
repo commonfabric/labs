@@ -8,6 +8,24 @@ restrictions on stored values, symbol resolution, and reference provenance.
 Those rules disallow `any` and reserve `unknown` for opaque values. The package
 uses the policy definitions in `@commonfabric/api/cfc-authoring`.
 
+Use `[UI]` for the default view. A pattern can also return JSX under `[UI.web]`,
+`[UI.terminal]`, `[UI.swiftUI]`, or another static member of the imported `UI`
+object. Web clients prefer `[UI.web]` and use `[UI]` when `[UI.web]` is absent.
+An explicit address selects the named export. Names start with an ASCII letter
+and contain up to 64 ASCII letters, digits, or underscores. Clients discover
+these as separate views in the instance description. A data field named
+`terminal` remains an ordinary output.
+
+To add presentations to an existing page, bind it as an `InstanceRef` input and
+return `{ ...page, [UI.terminal]: terminalView, [UI.swiftUI]: swiftView }`. Web
+clients use the page's `[UI.web]` if present and fall back to its `[UI]`. The
+input type guarantees what the wrapper can read. Clients can also discover
+provider exports added later. List individual fields instead of spreading the
+instance to expose a fixed set of names.
+
+The [reference tests](test/README.md) cover plain evaluation, agreement with
+strict TypeScript and binary plan compatibility.
+
 For plain evaluation, import the dialog handlers, tool schemas and transcript
 types from `@commonfabric/pattern-language/dialog`. These helpers run in the
 host and are outside the compiler's authoring language.
@@ -21,6 +39,14 @@ query parameters. `null` remains a distinct JavaScript value inside functions
 and in decoded external data. Map it to `undefined` or another permitted value
 before passing it into stored state. Creation inputs may omit fields whose types
 include `undefined` or declare a `Default<T, Value>`.
+
+An entry pattern can give a shared collection starting rows. For example,
+`Default<Book[], [{ title: "Dawn" }, { title: "Dusk" }]>` creates two stored
+books when the caller omits the collection. Supplying `[]` starts it empty. The
+rows can be edited or removed, and reopening the instance leaves those changes
+in place. Use plain per-space records with string, number, boolean or string
+enum fields. Keep private data out of these literals because the plan contains
+them.
 
 To preserve the type of a pattern's outputs for composition, use
 `pattern<Input, Output>(body)` or let TypeScript infer both parameters from an

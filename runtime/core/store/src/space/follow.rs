@@ -6,7 +6,7 @@ mod publication;
 pub mod succession;
 
 pub(crate) use history::Change;
-pub use history::FollowHistory;
+pub use history::{FollowHistory, ReleaseAdmission};
 pub use publication::{Audience, Material, Publication, RecordedStatement};
 
 use super::{SpaceTransaction, genesis};
@@ -215,7 +215,8 @@ impl Store {
             )?
             .into_iter()
             .map(|b| {
-                SignedStatement::decode(&b).map_err(|_| Error::Format("Invalid upgrade record"))
+                SignedStatement::decode_stored(&b)
+                    .map_err(|_| Error::Format("Invalid upgrade record"))
             })
             .collect()
     }
@@ -250,7 +251,7 @@ impl SpaceTransaction<'_, '_> {
                 )?
                 .pop()
                 .ok_or(Error::Format("Missing active release"))?;
-            let signed = SignedStatement::decode(&bytes)
+            let signed = SignedStatement::decode_stored(&bytes)
                 .map_err(|_| Error::Format("Invalid upgrade record"))?;
             let Statement::Upgrade(u) = &signed.statement else {
                 return Err(invalid);
@@ -444,6 +445,17 @@ impl Writer<'_> {
         record: &SignedStatement,
         observed: Observation,
     ) -> Result<()> {
+        self.advance_with_admission(server, record, observed, None)
+    }
+
+    /// Installs the local writer record and the server proof at one log position.
+    pub fn advance_with_admission(
+        &self,
+        server: &MlDsa65Did,
+        record: &SignedStatement,
+        observed: Observation,
+        admission: Option<ReleaseAdmission>,
+    ) -> Result<()> {
         self.write_op(|db| {
             verify_statement(record, None, server, 0)
                 .map_err(|_| Error::Format("Invalid server signature"))?;
@@ -480,7 +492,13 @@ impl Writer<'_> {
             let bytes = record
                 .encode()
                 .map_err(|_| Error::Format("Invalid upgrade encoding"))?;
-            self.append_follow(db, Change::Upgrade(bytes))?;
+            self.append_follow(
+                db,
+                match admission {
+                    Some(admission) => Change::AdmittedUpgrade(bytes, Box::new(admission)),
+                    None => Change::Upgrade(bytes),
+                },
+            )?;
             self.release.set(Some(
                 record
                     .digest()

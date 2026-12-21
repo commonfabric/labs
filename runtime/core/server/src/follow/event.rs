@@ -169,7 +169,7 @@ impl Shared {
         let receipt = stage::apply_release(
             self,
             &mut stage::Destination::Replay(core, stages),
-            event,
+            stage::OwnerApply { event, peer },
             lineage,
             target,
             None,
@@ -300,7 +300,10 @@ impl Shared {
                 Command::Follow(t, settings, proof) => {
                     let receipt = live.core.follow(event, Selection::Lineage(t), settings)?;
                     if let Some(proof) = proof
-                        && proof.len() == 40 + commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN
+                        && proof.len()
+                            == 40
+                                + commonfabric_core_identity::SIGNATURE_LEN
+                                + commonfabric_core_identity::PUBLIC_KEY_LEN
                         && proof[..32] == actor.0
                     {
                         self.following.proofs.lock().unwrap().insert(
@@ -318,7 +321,7 @@ impl Shared {
                 Command::Apply(lineage, target) => stage::apply(
                     self,
                     live,
-                    event,
+                    stage::OwnerApply { event, peer },
                     lineage,
                     target,
                     branch.map(|id| (id, m.arguments.as_slice())),

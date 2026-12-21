@@ -43,6 +43,19 @@ test. Inside the callback, declare
 principals and applied patterns with `const`, bind the pattern's inputs,
 and return the steps in order.
 
+Leave the test constant, test callback, principals, applied patterns and
+callback parameters unannotated. The compiler infers their types from the
+step and the pattern's exports. A pure callback can declare a result of
+`string`, `number` or `boolean`. Both the returned expression and the use
+of that result must match. Omit other result annotations.
+
+In an event or expectation, you can write `as const` on a string, number
+or boolean literal, or on an array or record made of those literals.
+A minus sign may precede a number, as in `-1 as const`.
+For example, `{ flavor: "fig" as const }` still has to match the verb's
+event type. Leave reads and computed values unasserted. Other type
+assertions are unsupported.
+
 Save this example as `vote.test.ts` beside the tasting fixture's `main.tsx`.
 
 ```ts
@@ -90,21 +103,52 @@ It uses the core's admission, handler, commit, and labeled read paths.
   name in the principal's rendered template. Use `field(name)`,
   `button(name)`, or `control(role, name)`. With several instances, pass
   the instance last, as in `button("Add flavor", poll)`. The runner
-  evaluates bindings. A press on a button bound to a `TrustedActionWrite`
-  handler signs the projected event for its template, action and row. This
-  supports enabled buttons with an empty disclosure set. A direct `sends`
-  supplies no gesture evidence. Layout, focus, styles, and host element behavior
-  are outside the test. Controls in nested list projections need separate
+  evaluates bindings. Pressing an enabled paired control signs the event
+  for its template, action, row and projected disclosures. Use
+  `ada.reviews(button("Reserve"), "Reserve", "Bakery", ["Bakery"])`
+  to assert the exact declaration before signing. A control bound to the
+  same handler without an action and a direct `sends` supply no evidence.
+  Layout, focus, styles, and host element behavior are outside the test.
+  When a template maps an array field to controls, the runner reads the array
+  for the acting principal at each step. Each occurrence keeps its own event
+  arguments, even for repeated values. An empty array requires the same read
+  access as a populated one. Controls in nested list projections need separate
   support.
 - `wait(500)` advances the fixed clock by 500 milliseconds. A duration
   record can combine `ms`, `seconds`, `minutes`, `hours`, and `days`.
   Only a wait step advances time.
+
+For the four-argument `reviews(button(...), ...)` assertion, import
+`controlTest` from `@commonfabric/pattern-language/test` and use it to
+declare the test. Reference
+[rendered-controls.d.ts](../../runtime/core/compiler/rendered-controls.d.ts)
+relative to your test file as in the
+[Authorized Save test](../../patterns/examples/cfc-authorized-save/main.test.tsx).
+This assertion selects a button on the singleton row. Use `presses` for
+buttons in mapped rows. With `test`, `reviews` takes a verb and event
+before the three contract arguments.
 
 Set `aria-label` directly on `<input>`, `<textarea>`, `<cf-input>`,
 `<cf-textarea>`, `<cf-principal-input>`, or `<cf-message-input>` for
 `field(name)` and on `<select>` for `control("combobox", name)`. Without it,
 the runner uses child text, so a wrapping `<label>` or `placeholder` alone
 leaves an input's accessible name empty.
+
+### Choose the view to observe
+
+A selector searches one instance. It can find a control in a list row
+rendered by that instance. It stops at an embedded pattern or guest frame.
+To check a child on its own, pass its instance to the selector. To check
+that the parent supplied the right inputs and displayed the child's result,
+exercise the composed view in a browser.
+
+For a live presence test, have each publisher open the view that reads the
+room. In the [status example](../../patterns/examples/presence-status/main.test.tsx),
+pressing Available both opens Ada's view and sets her status. A direct
+`sends` alone does not open the view. If a test uses the exported verb,
+also have the publisher observe a control in that view. Then have another
+session check the visible entries and what remains when one session clears
+its status.
 
 ## Reproduce a failure
 

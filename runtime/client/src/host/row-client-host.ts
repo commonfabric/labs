@@ -1,14 +1,11 @@
 /** Coordinates a row session's transport, browser core, and renderer. */
 
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
-import {
-  decodeExecutablePlan,
-  type Window as ListWindow,
-} from "@commonfabric/pattern-compiler/plan";
 
 import {
   ReviewLabels,
   saveOutcomeQuery,
+  snapshotDigest,
   templateEvidence,
 } from "../trusted/interaction.ts";
 import type { SubmitGuest } from "../guest/compiled.ts";
@@ -16,6 +13,7 @@ import { PresenceBridge } from "../presence/bridge.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
 import {
   encodeSignedGestureEvidence,
+  gesturePayload,
   type Review,
   type SignedGesture,
 } from "../trusted/review.ts";
@@ -58,6 +56,7 @@ import {
   readCoreReply,
 } from "../protocol/binary.ts";
 import {
+  changedReview,
   type DomContainer,
   type DomElement,
   type DomHost,
@@ -101,12 +100,17 @@ export interface RowClientHostOptions {
   readonly root: DomContainer;
   readonly sessionId: string;
   readonly transport: RowTransport;
+  /** Allocates across all hosts sharing an engine session. */
+  readonly nextRequestId?: () => number;
   readonly core: CoreBridge;
   readonly codec: HostCoreCodec;
   readonly entryCounter: EntryCounter;
   readonly clock?: Clock;
   readonly scheduler?: FrameScheduler;
-  readonly renderer?: Omit<RendererOptions, "onEvent" | "onReview" | "onGuest">;
+  readonly renderer?: Omit<
+    RendererOptions,
+    "onEvent" | "onReview" | "onReviewPress" | "onGuest"
+  >;
   readonly confirmReview?: (review: Review) => Promise<SignedGesture>;
   /** Reports the number of changes applied at the end of a frame. */
   readonly onTick?: (changes: number) => void;
@@ -254,7 +258,6 @@ export class RowClientHost {
   readonly #options: RowClientHostOptions;
   readonly #renderer: Renderer;
   readonly #renderSequences = new WeakMap<Bytes, bigint>();
-  readonly #reviewPlans = new Map<string, Bytes | Map<number, number[]>>();
   readonly #guestCalls = new Map<
     string,
     (reply: Awaited<ReturnType<SubmitGuest>>) => void
@@ -335,6 +338,7 @@ export class RowClientHost {
     this.#renderer = new Renderer(options.document, options.root, {
       bindEditor: (...args) => this.#bindEditor(...args),
       ...options.renderer,
+      onReviewPress: (target) => this.#reviewPress(target),
       onReview: (target) => this.#review(target),
       onEvent: (event) => this.submit(event),
       onGuest: (event, signal) =>
@@ -424,7 +428,7 @@ export class RowClientHost {
    * subscribed space. A disconnect or sequence gap rejects the request.
    */
   async fetchSource(planHash: string, space?: string): Promise<SourceResult> {
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const bytes = encodeMessage({
       kind: "source",
       requestId,
@@ -448,7 +452,7 @@ export class RowClientHost {
    * On reconnect, a signed save first queries its installation receipt.
    */
   async savePattern(bundle: PatternSave): Promise<PatternSaveResult> {
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const space = this.#sourceSpace(bundle.space);
     const baseline = Array.from(this.#subscriptions.values()).find(
       (sub) => sub.view.space === space && sub.positions,
@@ -503,66 +507,78 @@ export class RowClientHost {
     });
   }
 
-  /** Mirrors views::window_id. Slot zero belongs to the subscription.
-   * The core visits lists right to left and shares equal window definitions. */
-  #windowIndex(hash: string, parent: number, list: number) {
-    const plan = this.#reviewPlans.get(hash);
-    if (!plan || list < 0) return;
-    if (plan instanceof Map) return plan.get(parent)?.[list];
-    const { templates } = decodeExecutablePlan(plan);
-    const slots = new Map<number, number[]>();
-    const windows: ListWindow[] = [];
-    for (const [id, definition] of [...templates].sort(([a], [b]) => a - b)) {
-      const nodes = [definition.root];
-      const indices: number[] = [];
-      while (nodes.length) {
-        const node = nodes.pop()!;
-        if ("children" in node) {
-          for (const child of node.children) nodes.push(child);
-        } else if (node.variant === "List") {
-          windows.push(node.window);
-          indices.push(windows.findIndex((w) => deepEqual(w, node.window)) + 1);
-        }
-      }
-      // The renderer numbers lists in document order.
-      if (indices.length) slots.set(id, indices.reverse());
-    }
-    this.#reviewPlans.set(hash, slots);
-    return slots.get(parent)?.[list];
+  // The socket can reconnect while the worker is resetting the session,
+  // before a subscription request exists for the new connection.
+  #reviewReady(sub: Subscription | undefined) {
+    return this.#connected && !this.#restoringConnection &&
+      !this.#recoveringSubs.size && this.#subscriptions.size === 1 &&
+      !!sub?.confirmedWindow && sub.request?.kind !== "subscribe";
   }
 
-  /** Pin the displayed row and positions at focus. Confirmation signs only this challenge. */
+  // A delivery can change the labels or provenance behind unchanged
+  // text. Only the reviewed bindings participate in this comparison.
+  #reviewPress(
+    target: Parameters<NonNullable<RendererOptions["onReview"]>>[0],
+  ) {
+    if (!this.#connected) return () => false;
+    if (!this.#options.transport.welcome?.interaction) return;
+    const sub = this.#subscriptions.values().next().value;
+    if (!sub?.render || !this.#reviewReady(sub)) return () => false;
+    const epoch = this.#recoveryEpoch;
+    const labels = sub.render.labels;
+    const fields = { ...target, template: target.windowId };
+    const digest = () => {
+      const bindings = labels.bindings(fields, "confirmed");
+      return bindings && snapshotDigest(bindings).toHex();
+    };
+    const initial = digest();
+    return () =>
+      initial !== undefined && this.#reviewReady(sub) &&
+      this.#recoveryEpoch === epoch &&
+      this.#subscriptions.get(sub.view.subId) === sub &&
+      sub.render?.labels === labels && initial === digest();
+  }
+
+  /** Pins the delivery at activation, or at focus for a server-issued challenge. */
   #review(target: Parameters<NonNullable<RendererOptions["onReview"]>>[0]) {
     const confirm = this.#options.confirmReview;
+    const transport = this.#options.transport;
+    const direct = !!transport.welcome?.interaction &&
+      this.#options.document === globalThis.document;
+    if (direct && target.onFocus) return;
     const sub = this.#subscriptions.values().next().value;
+    // A component may submit directly without a pointer or Space press.
+    if (direct && !this.#reviewReady(sub)) {
+      this.#options.renderer?.onRefused?.({
+        kind: "Refused",
+        event: undefined,
+        reason: changedReview,
+      });
+      return;
+    }
     if (
-      !confirm || !this.#connected || this.#subscriptions.size !== 1 ||
+      (!confirm && !direct) || !this.#connected ||
+      this.#subscriptions.size !== 1 ||
       !sub?.view.instance || !sub.positions
     ) return;
     const { space, instance } = sub.view;
     const { positions } = sub;
     const owningRow = target.owningRow ?? instance;
-    const requestId = ++this.#nextRequest;
-    const transport = this.#options.transport;
-    const template = target.list
-      ? this.#windowIndex(
-        target.list.parent.planHash,
-        target.list.parent.templateId,
-        target.list.index,
-      )
-      : 0;
-    if (template === undefined) return;
-    const bindings = sub.render?.labels.bindings({ ...target, template });
+    const bindings = sub.render?.labels.bindings({
+      ...target,
+      template: target.windowId,
+    });
     const render = sub.render && bindings
       ? { seq: sub.render.seq, bindings }
       : undefined;
     const reply = Promise.withResolvers<string | undefined>();
     if (transport.welcome?.interaction) {
       if (!render) return;
-      // This identifier belongs to the shell confirmation. The delivery
-      // time and validity are checked independently by the server.
+      // The session signs this single-use identifier with the invocation.
+      // The server checks the delivery and validity independently.
       reply.resolve(crypto.getRandomValues(new Uint8Array(32)).toHex());
     } else {
+      const requestId = this.#requestId();
       const bytes = encodeSpaceMessage({
         kind: "review",
         requestId,
@@ -587,6 +603,19 @@ export class RowClientHost {
     }
     const epoch = this.#recoveryEpoch;
     return (event: RenderEvent) => {
+      const mounted = activation(event);
+      // Native form submission can be requested by script. Only a
+      // forwarded submitter activation can replace shell confirmation.
+      const activate = direct && (mounted !== undefined ||
+        ["click", "cf-submit", "cf-send"].includes(event.eventType) ||
+        (event.eventType === "submit" && !target.form));
+      const time = this.#clock.now();
+      if (
+        activate && (
+          !mounted?.() || globalThis.top !== globalThis.window ||
+          !globalThis.navigator.userActivation.isActive
+        )
+      ) return;
       void reply.promise.then(async (challenge) => {
         if (
           !challenge || this.#closing || epoch !== this.#recoveryEpoch ||
@@ -595,7 +624,7 @@ export class RowClientHost {
         const values = Object.fromEntries(
           Object.entries(event.payload ?? {}).map(([k, v]) => [k, String(v)]),
         );
-        const confirmation = confirm({
+        const review: Review = {
           plan_hash: target.planHash,
           template_hash: target.templateHash,
           action_node: String(target.node),
@@ -609,9 +638,28 @@ export class RowClientHost {
           },
           disclosed_bindings: target.disclosed,
           inputs: Object.keys(values),
-          decision: { values, proposal: { instance, row: owningRow } },
+          decision: {
+            title: target.action,
+            values,
+            proposal: { pattern: target.pattern, instance, row: owningRow },
+          },
           nonce: challenge,
-        });
+        };
+        if (activate) {
+          if (!render || !mounted?.()) return;
+          // The session signs the complete invocation, including this render
+          // slice. A direct gesture has no detached confirmation signature.
+          const evidence = templateEvidence(
+            render,
+            sub.view,
+            positions,
+            gesturePayload(review, values, time),
+          );
+          this.#submit(event, evidence);
+          return;
+        }
+        if (!confirm) return;
+        const confirmation = confirm(review);
         // A draft refresh can still be delivering when the review opens.
         // Resolve against its published cut while keeping the original
         // challenge, disclosed bindings and positions in the proof.
@@ -766,6 +814,12 @@ export class RowClientHost {
           undefined,
           sub.positions?.generation ?? 0n,
         );
+        if (epoch === this.#recoveryEpoch && this.#connected) {
+          this.#renderer.pendingDisplays.start(
+            event,
+            invocation.clientEventId,
+          );
+        }
       };
       // The same published cut, clock second and gesture yield the same
       // invocation. The host supplies the exact creation time on commit.
@@ -826,6 +880,7 @@ export class RowClientHost {
       if (a.subId === subId) this.#activations.delete(id);
     }
     this.#pending.retire(subId);
+    this.#clearInactiveDisplays();
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
     this.#enqueue(() => {
@@ -1011,6 +1066,7 @@ export class RowClientHost {
     this.#restoringConnection = connected;
     this.#lastSeq = 0n;
     this.#activations.clear();
+    this.#renderer.pendingDisplays.clear();
     this.#recoveryEpoch++;
     const interruptedDrain = !connected && this.#drainingDeferredFrame;
     const recovering = this.#recoveringSubs.size > 0 || interruptedDrain;
@@ -1068,7 +1124,7 @@ export class RowClientHost {
     for (const [id, pending] of this.#sourceRequests) {
       if (pending.kind !== "save" || !pending.install) continue;
       const { space, clientEventId } = pending.install;
-      const query = saveOutcomeQuery(++this.#nextRequest, space, clientEventId);
+      const query = saveOutcomeQuery(this.#requestId(), space, clientEventId);
       this.#lookup(query, id);
     }
     const epoch = this.#recoveryEpoch;
@@ -1123,13 +1179,14 @@ export class RowClientHost {
     // reporting a failure to a handler that can throw.
     if (error && this.#pending.spaceFor(id)) {
       this.#pending.settle(frame.outcomes, this.#clock.now());
+      this.#clearInactiveDisplays();
       this.#flushEvents();
     }
     if (error && !journaled) this.#options.onError?.(error);
   }
 
   async #queryOutcome(event: EventMessage, epoch: number) {
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const query = await outcomeQuery(requestId, event);
     if (this.#closing || epoch !== this.#recoveryEpoch) return;
     this.#lookup(query, event);
@@ -1202,7 +1259,7 @@ export class RowClientHost {
                 : this.#pending.spaceFor(origin.clientEventId)
             ) {
               this.#lookup(
-                { ...query, requestId: ++this.#nextRequest },
+                { ...query, requestId: this.#requestId() },
                 origin,
               );
             }
@@ -1648,6 +1705,7 @@ export class RowClientHost {
       return;
     }
     this.#activations.clear();
+    this.#renderer.pendingDisplays.clear();
     this.#recoveryEpoch++;
     this.#lastSeq = gap.seq;
     this.#awaitingRecoveryAnchor = true;
@@ -1710,16 +1768,6 @@ export class RowClientHost {
 
   #applyDelivery(message: ViewMessage, epoch: number, live: boolean): void {
     const transport = this.#options.transport;
-    if (
-      this.#options.confirmReview && transport.welcome?.interaction &&
-      (message.kind === "first" || message.kind === "frame") &&
-      message.plans.length
-    ) {
-      const plans = new FrameReader(message.plans, "payload");
-      plans.list(() =>
-        this.#reviewPlans.set(plans.bytes(32).toHex(), plans.blob().slice())
-      );
-    }
     const render = (projection: Bytes, previous?: ReviewLabels) => {
       if (
         !transport.welcome?.interaction ||
@@ -1751,6 +1799,7 @@ export class RowClientHost {
         if (sub) {
           sub.policyEpoch = epoch;
           sub.render = render(message.rows);
+          this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
           sub.includeChanges = false;
           if (
@@ -1776,6 +1825,7 @@ export class RowClientHost {
             }
           }
           sub.render = render(delta.delta, sub.render?.labels);
+          this.#renderer.validateReviewPresses();
           sub.positions = delta.positions;
           if (
             delta.requestId !== undefined &&
@@ -1793,6 +1843,7 @@ export class RowClientHost {
           message.outcomes,
           this.#clock.now(),
         );
+        this.#clearInactiveDisplays();
         this.#reloadPlans(reloads);
         for (const reply of message.outcomes) {
           const origin = this.#activations.get(reply.clientEventId);
@@ -1968,6 +2019,10 @@ export class RowClientHost {
     }
   }
 
+  #requestId() {
+    return this.#options.nextRequestId?.() ?? ++this.#nextRequest;
+  }
+
   #request(sub: Subscription, kind: Request["kind"]): void {
     const subId = sub.view.subId;
     if (this.#closing || !this.#subscriptions.has(subId)) return;
@@ -1981,7 +2036,7 @@ export class RowClientHost {
       return;
     }
 
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const { window, positions } = sub;
     const request: Request = kind === "subscribe"
       ? {
@@ -2013,6 +2068,7 @@ export class RowClientHost {
       if (request.kind === "subscribe") {
         sub.confirmedWindow = undefined;
         this.#pending.retire(message.subId);
+        this.#clearInactiveDisplays();
         this.#finishBaseline(sub);
       }
       this.#setLoading(sub, false);
@@ -2168,9 +2224,16 @@ export class RowClientHost {
     if (issues.length) this.#options.onRenderIssues?.(issues);
   }
 
+  #clearInactiveDisplays(): void {
+    this.#renderer.pendingDisplays.clear((id) =>
+      !this.#pending.hasTransmission(id)
+    );
+  }
+
   #cancel(id: string): void {
     this.#activations.delete(id);
     this.#pending.cancel(id);
+    this.#clearInactiveDisplays();
     if (!this.#deliveringOutcomes.some((reply) => reply.clientEventId === id)) {
       this.#guestCalls.get(id)?.({ kind: "fault" });
     }

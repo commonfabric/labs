@@ -69,13 +69,15 @@ named features.
   | Builds | For each engine-client build the server serves: its identifier, the formats and profiles its core runs, and its manifest (CONN-20) |
   | Server build | An identifier of the server's own build, for diagnosis. No client compares it (CONN-5) |
   | Valid for | How long a client may keep the description |
-  | Signature | By the deployment's key, over the other parts and the authority |
+  | Protected | `protected`, the header of the signature that the signature covers. It names the algorithm, ML-DSA-65, and nothing else |
+  | Key | The `jwk` of `header`: the deployment's public key as a JSON Web Key, which its identity is derived from. The signature does not cover it |
+  | Signature | `signature`, by that key, alone. The three parts are a JSON Web Signature ([IDENT-1](22-identity-and-delegation.md)) whose detached payload is the purpose `cf-row/description-v2`, the authority, and every part but these three |
 
 - **CONN-4.** The description depends only on the deployment's identity, build
   and configuration. It reveals no user space or member information: no count, no name, no position, and no time other than its
   own lifetime. Two deployments with the same build and configuration
-  serve equal descriptions apart from the identity, the authority, and
-  the signature. A check that a deployment is alive is a separate
+  serve equal descriptions apart from the identity, the key, the
+  authority, and the signature. A check that a deployment is alive is a separate
   location that returns the same body for every caller.
 - **CONN-23.** A server has one form. It serves the spaces in its directory,
   each made by `create`
@@ -135,7 +137,13 @@ named features.
   server does not offer, and a session that does not list a feature the
   server requires, and the refusal names the features. A deployment
   retires clients by adding to what it requires, and withdraws a feature
-  by removing it from what it offers.
+  by removing it from what it offers. A change that clients without it
+  cannot follow, such as a new form of the description's signature or of
+  `open`, adds a feature that the deployment requires. A row client
+  compares the description's Requires with what it understands before it
+  verifies the signature. When one is missing, it reports
+  `update-required` naming those features, as the server would refuse its
+  `open`, and takes no other action on a description it has not verified.
 
 ### Opening a session
 
@@ -154,16 +162,17 @@ reads them only after it has sent `welcome`.
 | `open` | Client to server | See CONN-8 |
 | `welcome` | Server to client | See CONN-9 |
 | `refused` | Server to client | A reason (CONN-11), the features it concerns, and a time to wait where one applies |
-| `renew` | Client to server | A signature over the nonce of the last `welcome` or `renewed` |
+| `renew` | Client to server | A signature over the purpose `cf-row/renew-v2` and the nonce of the last `welcome` or `renewed`, made with the session's signing key and sent without it. It covers the `Sig_structure` of a `COSE_Sign1` whose payload is that statement, as the proof of an `open` does (CONN-8). The message carries the signature alone: the session's key, which the `open` bound, fixes the algorithm |
 | `renewed` | Server to client | The session's new expiry and a new nonce |
 | `closing` | Server to client | A reason (CONN-17) and a time to wait before a new connection |
 | `further` | Client to server | A request for a `challenge` for one more session on this connection (CONN-24) |
 | `release` | Client to server | The session number to retire when both sides support `release-session` (CONN-24) |
 
 - **CONN-8.** `open` carries the client's kind, the features it understands
-  and requires, a nonce of its own, the signing key, the signature of
-  [SERVER-13](11-server-host.md#sessions) over the server's nonce and
-  identity and the authority, the chain of delegations where there is one
+  and requires, a nonce of its own, the signing key's public key, the
+  signature of [SERVER-13](11-server-host.md#sessions) made with that key
+  over the server's nonce and identity and the authority, the chain of
+  delegations where there is one
   ([IDENT-7](22-identity-and-delegation.md#a-delegation)), a `reads-for`
   delegation where the session presents one
   ([IDENT-24](22-identity-and-delegation.md#representing-a-principal)), a
@@ -172,6 +181,47 @@ reads them only after it has sent `welcome`.
   from an engine client, the plan formats and execution profiles its core
   runs. It may carry a name and a build of the client, which the server
   records for diagnosis and which decide nothing.
+  The public key is a field of 1,952 bytes, in the encoding FIPS 204 gives
+  it. The signature field holds a `COSE_Sign1` of RFC 9052: tagged, with an
+  empty unprotected header and a detached payload. Its protected header
+  holds the algorithm alone, ML-DSA-65 as RFC 9964 numbers it. The payload
+  is the statement: the purpose `cf-row/open-v2`, the server's nonce, the
+  deployment's identity, and the authority. The signature is 3,309 bytes
+  in the encoding FIPS 204 gives it, and covers the `Sig_structure` of that
+  header and payload with no external data, under the empty ML-DSA
+  context. The structure has one encoding. The server refuses an `open`
+  whose key has another length or whose signature field holds any other
+  bytes. It verifies the signature with the public key, derives the
+  signing key's identifier from that key, tests the chain against the
+  identifier, and derives `session_anchor` (CONN-26) from the public key.
+  The signed bytes do not name the signer: the signer is the key the
+  signature verifies with.
+  A connection presents each public key once. The first `open` that a key
+  signs on a connection carries the key, and a later `open` it signs there
+  carries the key's thumbprint
+  ([IDENT-1](22-identity-and-delegation.md#principals)) in the same field.
+  A delegation in the
+  chain, and a `reads-for` delegation, is sent without its issuer's key
+  ([IDENT-5](22-identity-and-delegation.md#a-delegation)). In tag 16,
+  `open` carries the keys of the issuers it names that the
+  connection has not presented, in increasing byte order. The server keeps
+  the keys that the sessions it welcomed on a connection presented, for as
+  long as the connection lasts, and refuses an `open` that names a key the
+  connection has not presented.
+  When `challenge` offers `first-view`, an engine client that lists it
+  in `understands` may include one address in tag 15 of `open` (1 to
+  2,048 UTF-8 bytes). This requests reads on the authenticated session.
+  The address grants no authority and does not enter the signature or
+  the session anchor.
+  When enrolling a device, the client may include the issuer's signed
+  home-space genesis as a `create` message in tag 12. The issuer must be
+  both the space identifier and its first owner. This requires one direct,
+  unrestricted, expiring `represents` link, with no additional session
+  scope or `reads-for` grant. The server verifies the device signature and
+  delegation before using the genesis. It creates a home space only for
+  a missing local registration, under the ordinary creation policy and
+  quota. It must establish that the delegation is unrevoked before it
+  sends `welcome`. There is no separate reply to the embedded `create`.
   The server advertises `acts-for-write-bound` in its description,
   challenge and the optional offers field of `welcome` (tag 9). A
   client can require it in `open` to ensure the server applies
@@ -194,9 +244,43 @@ reads them only after it has sent `welcome`.
   the session's key slot and transport key material for zero-round-trip
   signed interactions (CONN-26), a keyed token for
   requests outside the socket (CONN-13), and a signature by the
-  deployment's key over the client's nonce and the session's principal.
-  A client that holds the deployment's identity verifies the signature
-  and ends the connection where it fails.
+  deployment's key over the purpose `cf-row/welcome-v2`, the client's
+  nonce and the session's principal.
+  The `welcome` carries it as a `COSE_Sign1` with a detached payload, in
+  the encoding the proof of an `open` uses (CONN-8): the signature covers
+  the `Sig_structure` whose payload is that statement, and the protected
+  header beside it names the algorithm. A deployment's key is new to the
+  client that reads a `welcome`, as a client's key is new to the server
+  that reads an `open`, so each of the two says which algorithm its
+  signature was made with. A reader refuses a `welcome` whose signature
+  field is the signature alone. The `COSE_Sign1` is a field of its own,
+  with no key in it or ahead of it. A
+  connection's first `welcome` carries the deployment's public key in
+  another field, and a later `welcome` on that connection does not. A
+  client keeps that key for the connection, and not for one session of
+  it: a later session on the connection verifies its `welcome` with the
+  key the first session verified, whichever part of the client opened
+  each. A
+  client that holds the deployment's identity checks that the key is the
+  one the identity is derived from, verifies the signature with it, and
+  ends the connection where either fails.
+  The offers in `welcome` include `first-view` only when the server
+  accepts the opening reads. Without this acknowledgment, the client
+  sends its own requests. With it, the client reserves request IDs 1
+  through 3 and subscription ID 65,536. After sending `welcome`, the
+  server processes the following requests under the ordinary access,
+  sequencing and delivery rules. A miss or refusal ends the sequence.
+
+  1. Resolve the address with signing coordinates (request 1).
+  2. Describe the resolved entity, using the owning instance for an
+     owned row (request 2).
+  3. Subscribe to the selected presentation (request 3). An instance
+     or an owned row selects `[UI.web]` if present, otherwise `[UI]`.
+     An explicit export selects only the default or named presentation
+     matching its ID and kind. Without a matching presentation
+     the sequence ends. The subscription starts with an empty cursor, a
+     window of 65,536, no parameters, no held plans and no saved
+     positions.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.
@@ -256,15 +340,18 @@ struct Open {
     understands: Vec<Feature>,
     requires: Vec<Feature>,
     client_nonce: [u8; 16],
-    signing_key: PrincipalId,
-    signature: Signature,
-    chain: Vec<Delegation>,
+    signing_key: SigningKey, // the public key, or its thumbprint once presented
+    signature: [u8; 3321], // a COSE_Sign1 whose signature that key made
+    chain: Vec<Delegation>, // each without its issuer's key
+    keys: Vec<[u8; 1952]>, // of the issuers named, where not yet presented
     scope: Option<Scope>,
     core: Option<CoreSupport>, // plan formats and execution profiles
     client: Option<ClientInfo>, // name and build, for diagnosis
+    first_view: Option<Address>, // first-view on an engine session
 }
 
 struct Welcome {
+    offers: Vec<Feature>,
     principal: PrincipalId,
     session_slot: u16,
     expires: u64,
@@ -274,7 +361,8 @@ struct Welcome {
     limits: Limits,
     micro_mac_key: [u8; 32],
     token: Vec<u8>,
-    server_signature: Signature,
+    server_key: Option<[u8; 1952]>, // in a connection's first welcome
+    server_signature: Vec<u8>, // a COSE_Sign1 made with it, payload detached
 }
 ```
 
@@ -302,7 +390,8 @@ struct Welcome {
 - **CONN-24.** A connection carries one session or several. After a
   `welcome`, a client sends `further`, the server sends a `challenge` with a
   new nonce, and the client sends `open` with the chain of the session it
-  adds. A `welcome` carries a number for its session, and every later
+  adds, naming and not sending again each key the connection has presented
+  (CONN-8). A `welcome` carries a number for its session, and every later
   message of either side states the number of the session it belongs to. A
   message with no number belongs to the connection's first session, and a
   message with a number never issued is refused. A message in flight for
@@ -312,7 +401,8 @@ struct Welcome {
   proof opened. It names no principal, and SERVER-14
   holds for each session. Sessions on one connection are as separate as
   sessions on two: each has its own principal, scope, expiry, limits,
-  subscriptions, and sequence, nothing sent on one depends on another, and
+  subscriptions, and sequence, nothing sent on one depends on another
+  apart from the keys the connection has presented, and
   the server records nothing that relates them. A `refused` for a further
   `open` ends neither the connection nor a session that is open, and a
   `closing` names the session it ends or the connection. A deployment's
@@ -450,8 +540,11 @@ struct Welcome {
 - **T-CONN-2. Features.** A client that requires a feature the server
   lacks is refused with `features` and the name. A client that does not
   list a feature the server requires is refused with `update-required`. A
-  client and a server built from different commits that share the
-  required features open a session. No comparison of a build identifier
+  row client given a description that requires features it does not
+  understand, and whose signature it cannot read, reports
+  `update-required` naming those features. A client and a server built
+  from different commits that share the required features open a
+  session. No comparison of a build identifier
   or a version string is reachable on the path that decides, shown by a
   session whose `open` carries an arbitrary name and build.
 - **T-CONN-3. Retirement.** With sessions open, the deployment adds a
@@ -466,7 +559,18 @@ struct Welcome {
   identity, with a second use of a nonce, and after the allowed time is
   each refused with `authentication`. A client that holds the
   deployment's identity ends a connection whose `welcome` carries a
-  signature by another key.
+  signature by another key. The Rust and the TypeScript implementation
+  read one file of `open` envelopes. Each verifies the valid one as the
+  same signing key. Each refuses to decode one whose public key has
+  another length, and one whose signature field is not the one encoding of
+  the structure: a byte short or long, the signature alone, the structure
+  without its tag, with another algorithm, with a payload present, or with
+  a protected header that names the signer. Each decodes, and refuses to
+  verify, one that carries another key, one whose signature covers a
+  statement of another purpose, one whose signature covers the statement
+  under the purpose `cf-row/open`, one whose signature covers the
+  statement without the `Sig_structure`, and one whose signature was made
+  in the ML-DSA context of the signer's identifier.
 - **T-CONN-5. Reconnection.** The connection is cut with subscriptions
   open and events unsettled, with and without a restart of the server.
   On the new session the client receives the changes since its positions
@@ -540,7 +644,9 @@ struct Welcome {
   person. Each gets its own `welcome` and number. A subscription on one is
   sent nothing that only the other's principal may read, an event with the
   second number runs as the profile, and an event with no number runs as the
-  person. A further `open` with a chain that does not verify is refused, and
+  person. A further `open` names the signing key of the first by its
+  identifier where the same key signs it, and carries no key the first
+  presented. A further `open` with a chain that does not verify is refused, and
   both sessions continue. A message with a never-issued number is refused.
   A message on a retired number gets no second reply.
   One session expires and the other still renews. Releasing a session

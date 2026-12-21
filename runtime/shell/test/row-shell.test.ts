@@ -10,21 +10,32 @@ import {
 import { interaction, type SignedDescription } from "@commonfabric/client";
 import {
   type Bytes,
+  coseToBeSigned,
   decodeResolution,
+  type Described,
   encodeMessage,
   encodeResolution,
+  joseToBeSigned,
+  jws,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { bindSigningSocket } from "../../client/src/host/transport.ts";
 import {
   decodeDelegation,
+  descriptionStatement,
   parseDid,
   SigningKey,
   verifyChain,
-  verifyPrincipalSignature,
+  verifySignature,
 } from "../../client/src/identity/mod.ts";
-import { sendRowAction, startRowShell } from "../src/row/entry.ts";
+import {
+  identityConnections,
+  matchesDelegation,
+  openingAddress,
+  sendRowAction,
+  startRowShell,
+} from "../src/row/entry.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
@@ -33,7 +44,10 @@ import {
   readLocation,
   rowLocation,
   showUnconfirmed,
+  startSession,
 } from "../src/row/mod.ts";
+import { registrationStatus } from "../src/row/panels.ts";
+import { previewExport } from "../src/row/pattern-history.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { installGlobals } from "./browser-globals.ts";
 
@@ -125,7 +139,7 @@ function browser(href = "https://shell.invalid/") {
       defaultView: view,
     },
     history: {
-      replaceState(state: unknown, _title: string, url: string) {
+      replaceState(state: unknown, _title: string, url = location.href) {
         writes.push(state, url);
         location.href = url;
         entries[0] = location.href;
@@ -260,6 +274,7 @@ function directory(identity: Awaited<ReturnType<typeof linked>>) {
     {
       kind: "welcome",
       principal: identity.device.principal,
+      session: 7,
       expires: 60000n,
       renewalNonce: new Uint8Array(16),
       retryWindowMs: 100n,
@@ -271,6 +286,8 @@ function directory(identity: Awaited<ReturnType<typeof linked>>) {
     key,
   );
   const driver = identity.device.driver(socket, owner.did);
+  expect(driver.principal).toBe(identity.device.principal);
+  expect(driver.session).toBe(0);
   driver.bindSpaceKey(owner.publicKey);
   const target = {
     digest: interaction.spaceDigest(owner.publicKey),
@@ -279,6 +296,7 @@ function directory(identity: Awaited<ReturnType<typeof linked>>) {
   };
   return {
     driver,
+    socket,
     space: digest.toHex(),
     instance: instance.toHex(),
     planHash: planHash.toHex(),
@@ -327,6 +345,236 @@ function invitations() {
   return { wire, buffers, terms, client };
 }
 
+describe("matchesDelegation()", () => {
+  const pending = Uint8Array.of(1, 2, 3);
+  const stored = { kind: "bytes", value: pending.slice() } as const;
+  const active = { kind: "bool", value: false } as const;
+
+  it("accepts only the exact signed statement", () => {
+    expect(matchesDelegation(pending, stored, active)).toBe(true);
+    expect(matchesDelegation(Uint8Array.of(1, 2, 4), stored, active)).toBe(
+      false,
+    );
+    expect(matchesDelegation(pending.slice(0, 2), stored, active)).toBe(false);
+    expect(matchesDelegation(pending, undefined, active)).toBe(false);
+  });
+
+  it("requires a visible negative revocation flag", () => {
+    expect(matchesDelegation(pending, stored, { kind: "bool", value: true }))
+      .toBe(false);
+    expect(matchesDelegation(pending, stored, undefined)).toBe(false);
+  });
+});
+
+describe("previewExport()", () => {
+  const terminal = {
+    kind: "view",
+    name: "[UI.terminal]",
+    id: 1,
+    parameters: [],
+    effects: [],
+    requirements: [],
+    work: {
+      rowsReturned: true,
+      changesSinceRead: false,
+      relationsScanned: [],
+      referenceHops: 0,
+      otherSpaces: 0,
+      firstResultRoundTrips: 1,
+    },
+    rows: { kind: "record", fields: [] },
+  } as const;
+  const api: Described = {
+    kind: "described",
+    requestId: 1,
+    seq: 1n,
+    lineage: "page",
+    planHash: "hash",
+    exports: [terminal, { ...terminal, id: 2, name: "[UI.swiftUI]" }],
+  };
+
+  it("leaves the browser history preview empty for other targets", () => {
+    expect(previewExport(api)).toBeUndefined();
+  });
+
+  it("prefers a view to an output even when presentations come first", () => {
+    const data = {
+      ...terminal,
+      kind: "output",
+      name: "terminal",
+      id: 3,
+    } as const;
+    const list = { ...terminal, name: "entries", id: 4 };
+    const exports = [...api.exports, data];
+    expect(previewExport({ ...api, exports })).toBe(data);
+    expect(previewExport({ ...api, exports: [...exports, list] })).toBe(list);
+  });
+});
+
+describe("registrationStatus()", () => {
+  it("reports a background rejection before the panel is ready and skips Home", async () => {
+    const recording = Promise.withResolvers<boolean>();
+    const status = registrationStatus(recording.promise);
+    recording.reject(new Error("Enrollment refused"));
+    expect(await status).toEqual({
+      ready: false,
+      notice: "Device registration failed. Reload to try again.",
+    });
+  });
+
+  it("allows Home with a queued retry and reports the pending delegation", async () => {
+    expect(await registrationStatus(Promise.resolve(true))).toEqual({
+      ready: true,
+      notice: "Device linked. Recording the delegation is pending.",
+    });
+    expect(await registrationStatus(Promise.resolve(false))).toEqual({
+      ready: true,
+    });
+  });
+});
+
+describe("startSession()", () => {
+  for (const failure of ["registration", "subscription", undefined]) {
+    const title = failure === "registration"
+      ? "releases enrollment on failed invitation startup before pagehide"
+      : failure
+      ? "preserves the connected runtime for recovery during subscription"
+      : "releases a connected runtime on pagehide";
+    it(title, async () => {
+      const { device } = await linked();
+      using page = browser(link);
+      let stops = 0;
+      const stage = (name: string) =>
+        name === failure ? Promise.reject(new Error(name)) : Promise.resolve();
+      const boot = startSession({
+        device,
+        deployment: { base: page.location, identity: space },
+        listen: () => () => {
+          stops++;
+        },
+        peer: {
+          connect: () => stage("registration"),
+          subscribeFresh: () => stage("subscription"),
+          discard() {},
+          replace() {},
+          send: () => false,
+        },
+        display() {},
+      });
+      if (failure) await expect(boot).rejects.toThrow(failure);
+      else await boot;
+      expect(stops).toBe(failure === "registration" ? 1 : 0);
+      globalThis.dispatchEvent(new Event("pagehide"));
+      expect(stops).toBe(1);
+    });
+  }
+});
+
+describe("openingAddress()", () => {
+  it("opens the root of a space and preserves an explicit export", () => {
+    const restore = installGlobals({
+      location: new URL("https://shell.invalid/"),
+    });
+    try {
+      const principal = new SigningKey().did;
+      const space = {
+        address: `cf://shell.invalid/${new SigningKey().did}`,
+        embed: false,
+      };
+      const root = space.address + "/~root";
+      expect(openingAddress(space, principal)).toBe(root);
+      const address = root + "/value";
+      expect(openingAddress({ address, embed: true }, principal)).toBe(address);
+      expect(() =>
+        openingAddress({
+          ...space,
+          address: address.replace("shell.invalid", "remote.invalid"),
+        }, principal)
+      ).toThrow("own deployment");
+    } finally {
+      restore();
+    }
+  });
+
+  it("leaves Home, invitation recovery and panel requests to the directory", () => {
+    const principal = new SigningKey().did;
+    const restore = installGlobals({
+      location: new URL("https://shell.invalid/"),
+    });
+    try {
+      const address = `cf://shell.invalid/${principal}/~root`;
+      expect(openingAddress(undefined, principal)).toBeUndefined();
+      expect(openingAddress("personal", principal)).toBeUndefined();
+      expect(openingAddress({ address, embed: false }, principal))
+        .toBeUndefined();
+      for (const panel of ["history", "members", "inspector"] as const) {
+        expect(
+          openingAddress(
+            { address, embed: false, panel },
+            new SigningKey().did,
+          ),
+        ).toBeUndefined();
+      }
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("identityConnections()", () => {
+  it("shares a pending open across spaces and ignores an obsolete socket close", async () => {
+    const identity = await linked();
+    let opens = 0;
+    const pool = identityConnections(() => {
+      opens++;
+      return Promise.resolve(directory(identity));
+    }, () => false);
+    const home = identity.device.principal;
+    const other = new SigningKey().did;
+    const [first, same, target] = await Promise.all([
+      pool.connect(home),
+      pool.connect(home),
+      pool.connect(other),
+    ]);
+    expect(first).toBe(same);
+    expect(target.socket).toBe(first.socket);
+    expect(target.driver).not.toBe(first.driver);
+    expect(await pool.connect(other)).toBe(target);
+    expect(opens).toBe(1);
+    pool.retire();
+    const current = await pool.connect(home);
+    first.socket.dispatchEvent(new CloseEvent("close"));
+    expect(await pool.connect(home)).toBe(current);
+    current.socket.dispatchEvent(new CloseEvent("close"));
+    expect((await pool.connect(other)).socket).not.toBe(current.socket);
+    expect(opens).toBe(3);
+  });
+
+  it("retries failed opens and closes a late welcome after sign-out", async () => {
+    const identity = await linked();
+    const lease = directory(identity);
+    const home = identity.device.principal;
+    let closed = false;
+    let fail = true;
+    let retired = false;
+    lease.socket.close = () => {
+      retired = true;
+    };
+    const pool = identityConnections(
+      () =>
+        fail ? Promise.reject(new Error("Offline")) : Promise.resolve(lease),
+      () => closed,
+    );
+    await expect(pool.connect(home)).rejects.toThrow("Offline");
+    fail = false;
+    const pending = pool.connect(home);
+    closed = true;
+    await expect(pending).rejects.toThrow("Session closed");
+    expect(retired).toBe(true);
+    await expect(pool.connect(home)).rejects.toThrow("Session closed");
+  });
+});
+
 describe("Row shell browser", () => {
   it("scrubs a device link while the initial description is in flight", async () => {
     const url = "https://shell.invalid/app?panel=unknown";
@@ -337,9 +585,9 @@ describe("Row shell browser", () => {
       socket: "/socket",
       validFor: 60_000,
     };
-    const signature = key.sign(new TextEncoder().encode(
-      "cf-row/description\0shell.invalid\0" + JSON.stringify(description),
-    )).toHex();
+    const signature = key.sign(
+      joseToBeSigned(descriptionStatement("shell.invalid", description)),
+    );
     const restore = installGlobals({
       document: { ...document, querySelector: () => ({ content: key.did }) },
     });
@@ -353,7 +601,10 @@ describe("Row shell browser", () => {
         origin: page.location.origin,
         received: performance.now(),
         date: Date.now(),
-        body: JSON.stringify({ ...description, signature }),
+        body: JSON.stringify({
+          ...description,
+          ...jws(signature, key.publicKey),
+        }),
       });
       await opening;
       expect(page.requests).toEqual([]);
@@ -369,10 +620,13 @@ describe("Row shell browser", () => {
     const key = new SigningKey();
     const pin = new SigningKey().did;
     const description = { identity: key.did, socket: "/socket" };
-    const signature = key.sign(new TextEncoder().encode(
-      "cf-row/description\0shell.invalid\0" + JSON.stringify(description),
-    )).toHex();
-    const body = JSON.stringify({ ...description, signature });
+    const signature = key.sign(
+      joseToBeSigned(descriptionStatement("shell.invalid", description)),
+    );
+    const body = JSON.stringify({
+      ...description,
+      ...jws(signature, key.publicKey),
+    });
     for (const update of [true, false]) {
       using page = browser();
       let requests = 0;
@@ -455,8 +709,10 @@ describe("Row shell browser", () => {
     const request = {
       kind: "delegate",
       space,
-      delegate: external.did,
-      proof: external.sign(hostProofBytes(host.challenge, origin, space)),
+      key: external.publicKey,
+      signature: external.sign(
+        hostProofBytes(host.challenge, origin, space),
+      ),
     };
     for (
       const message of [
@@ -572,6 +828,61 @@ describe("Row shell browser", () => {
     expect(identity.prompts).toBe(1);
   });
 
+  it("requires the enrolled identity and confirmation for a reviewed recovery", async () => {
+    const identity = await linked();
+    const lease = directory(identity);
+    const target = {
+      instance: lease.instance,
+      planHash: lease.planHash,
+      handler: 6 as const,
+    };
+    const args = Uint8Array.of(3, 4, 5);
+    const owner = new SigningKey();
+    const unbound = Object.assign(new EventTarget(), {
+      readyState: WebSocket.OPEN,
+    }) as WebSocket;
+    expect(() => identity.device.driver(unbound, owner.did)).toThrow(
+      "Unexpected device principal",
+    );
+    let confirmations = 0;
+    const confirm = () => Promise.resolve(++confirmations === 2);
+    expect(await lease.driver.reviewSpace(target, args, confirm))
+      .toBeUndefined();
+    await lease.driver.reviewSpace(target, args, confirm);
+    expect(confirmations).toBe(2);
+    expect((await lease.signed()).authority).toEqual({
+      kind: "space",
+      surface: 1,
+    });
+  });
+
+  it("routes gestures to their issuing view before matching an identical target", async () => {
+    const lease = directory(await linked());
+    const sent: string[] = [];
+    const view = (name: string) => ({
+      send() {
+        sent.push(name);
+        return true;
+      },
+      owns: (id: string) => id === name,
+      matches: (space: string, instance: string) =>
+        space === lease.space && instance === lease.instance,
+    });
+    const first = "01".repeat(32);
+    const second = "02".repeat(32);
+    const sibling = "03".repeat(32);
+    for (const id of [first, second, sibling]) {
+      const event = lease.driver.event(7, Uint8Array.of(3), id, lease);
+      expect(
+        sendRowAction(encodeMessage(event), view(first), lease.driver, [
+          view(sibling),
+          view(second),
+        ]),
+      ).toBe(true);
+    }
+    expect(sent).toEqual([first, second, sibling]);
+  });
+
   it("submits and settles a signed projected action without a mounted pattern", async () => {
     const identity = await linked();
     const lease = directory(identity);
@@ -666,15 +977,15 @@ describe("Row shell browser", () => {
     approve.onclick!({ isTrusted: false });
     expect(modal.open).toBe(true);
     approve.onclick!({ isTrusted: true });
-    const { payload, signature } = await pending;
+    const { payload, key: signer, signature } = await pending;
     expect(JSON.parse(payload).nonce).toBe("single-use");
     expect(
-      verifyPrincipalSignature(
-        decodeDelegation(records[0]).delegate,
-        new TextEncoder().encode("cf-gesture\n" + payload),
+      verifySignature(
+        signer,
+        coseToBeSigned(new TextEncoder().encode("cf-gesture\n" + payload)),
         signature,
       ),
-    ).toBe(true);
+    ).toBe(decodeDelegation(records[0]).delegate);
   });
 
   it("scrubs the fragment before startup and sends nothing until a trusted click (T-SHARE-5)", async () => {

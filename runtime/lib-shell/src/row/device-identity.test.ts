@@ -3,20 +3,37 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { binaryRecords } from "@commonfabric/client/host";
-import type { Bytes } from "@commonfabric/client/protocol";
+import {
+  type Bytes,
+  decodeControl,
+  decodeSpaceMessage,
+  encodeControl,
+  genesisSigningBytes,
+  readCoseSign1,
+} from "@commonfabric/client/protocol";
 
 import { RowDriver } from "../../../client/src/driver/mod.ts";
+import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
 import {
   decodeDelegation,
+  decodeDetachedDelegation,
+  detachDelegation,
+  didFromPublicKey,
   encodeDelegation,
   fullScope,
   issueDelegation,
   type Scope,
   SigningKey,
+  verifyCose,
+  welcomeStatement,
 } from "../../../client/src/identity/mod.ts";
-import { boundWelcome, savedDevice } from "../../test/device.fixture.ts";
+import {
+  boundWelcome,
+  boundWelcomeBytes,
+  savedDevice,
+} from "../../test/device.fixture.ts";
 import { reviewedAction } from "./confirmation.ts";
-import { DeviceIdentity } from "./device-identity.ts";
+import { DeviceIdentity, spaceDigest } from "./device-identity.ts";
 
 const hour = 3_600_000n;
 
@@ -48,6 +65,94 @@ function statement(
 }
 
 describe("DeviceIdentity", () => {
+  it("presents signed personal genesis only when enrolling a device", async () => {
+    const root = new SigningKey();
+    const server = new SigningKey();
+    const port = storage();
+    const start = BigInt(Date.now());
+    const month = 30n * 24n * hour;
+    const homeRoot = "ab".repeat(32);
+    const open = (device: DeviceIdentity) =>
+      device.open(
+        new URL("https://example.org"),
+        server.did,
+        {
+          kind: "challenge",
+          nonce: new Uint8Array(16),
+          identity: server.did,
+          time: start,
+          offers: ["base"],
+          requires: [],
+        },
+        undefined,
+        undefined,
+        homeRoot,
+      ).message;
+    const device = await DeviceIdentity.link(
+      port,
+      () => Promise.resolve(root),
+      { lifetimeMs: month },
+      () => Promise.resolve(),
+      () => start,
+      {
+        async open(candidate) {
+          expect(await DeviceIdentity.restore(port)).toBeUndefined();
+          const sent = decodeControl(encodeControl(open(candidate)));
+          if (sent.kind !== "open" || !sent.home) {
+            throw new Error("Missing Home");
+          }
+          expect(sent.chain).toHaveLength(1);
+          // The link travels without its issuer's key, which `keys` holds.
+          expect(sent.keys).toEqual([root.publicKey]);
+          const link = decodeDetachedDelegation(
+            sent.chain[0],
+            () => root.publicKey,
+          );
+          expect([link.kind, link.issuer, link.delegate, link.expires])
+            .toEqual([
+              "represents",
+              root.did,
+              didFromPublicKey(sent.signingKey),
+              start + month,
+            ]);
+          const create = decodeSpaceMessage(sent.home);
+          if (create.kind !== "create") throw new Error("Missing genesis");
+          const g = create.genesis;
+          expect([g.space, g.firstOwner, g.root])
+            .toEqual([spaceDigest(root.did), spaceDigest(root.did), homeRoot]);
+          expect(verifyCose(
+            Uint8Array.fromHex(g.spaceKey),
+            genesisSigningBytes(g),
+            readCoseSign1(Uint8Array.fromHex(g.signature)),
+          )).toBe(root.did);
+        },
+      },
+    );
+    expect(open(device).home).toBeUndefined();
+    expect((await DeviceIdentity.restore(port))?.did).toBe(device.did);
+  });
+
+  it("keeps the previous device when enrollment is rejected", async () => {
+    const port = storage();
+    const expires = BigInt(Date.now()) + hour;
+    const prompt = () => Promise.resolve(new SigningKey());
+    const current = await DeviceIdentity.link(
+      port,
+      prompt,
+      expires,
+      () => Promise.resolve(),
+    );
+    await expect(DeviceIdentity.link(
+      port,
+      prompt,
+      expires,
+      () => Promise.reject(new Error("Recorded a rejected device")),
+      undefined,
+      { open: () => Promise.reject(new Error("Refused")) },
+    )).rejects.toThrow("Refused");
+    expect((await DeviceIdentity.restore(port))?.did).toBe(current.did);
+  });
+
   it("applies server time to renewal deadlines only after welcome verification", async () => {
     const root = new SigningKey();
     const server = new SigningKey();
@@ -69,7 +174,6 @@ describe("DeviceIdentity", () => {
       offers: ["base"],
       requires: [],
     });
-    const encode = new TextEncoder();
     const welcome = {
       kind: "welcome" as const,
       principal: root.did,
@@ -78,11 +182,10 @@ describe("DeviceIdentity", () => {
       retryWindowMs: 1n,
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
-      serverSignature: server.sign(Uint8Array.of(
-        ...encode.encode("cf-row/welcome\0"),
-        ...handshake.message.clientNonce,
-        ...encode.encode(root.did),
-      )),
+      serverKey: server.publicKey,
+      serverSignature: server.signCoseSign1(
+        welcomeStatement(handshake.message.clientNonce, root.did),
+      ),
     };
     expect(() => handshake.accept({ ...welcome, principal: server.did }))
       .toThrow();
@@ -104,6 +207,115 @@ describe("DeviceIdentity", () => {
     await expect(device.reviewBatch([], "Review", "")).rejects.toThrow(
       "Missing review details",
     );
+  });
+
+  it("verifies a welcome with no key on the connection that the login opened", async () => {
+    const root = new SigningKey();
+    const server = new SigningKey();
+    const start = BigInt(Date.now());
+    const expires = start + 86_400_000n;
+    const device = await DeviceIdentity.link(
+      { getItem: () => null, removeItem: () => {} },
+      () => Promise.resolve(root),
+      expires,
+      () => Promise.resolve(),
+      () => start,
+    );
+    // One connection, as the shell shares it between sessions.
+    const sent: Bytes[] = [];
+    const wire = Object.assign(new EventTarget(), {
+      url: "wss://example.org/ws",
+      readyState: Number(WebSocket.OPEN),
+      bufferedAmount: 0,
+      binaryType: "arraybuffer",
+      send(bytes: Bytes) {
+        sent.push(bytes);
+      },
+      close() {},
+    });
+    const deliver = (bytes: Bytes) =>
+      wire.dispatchEvent(new MessageEvent("message", { data: bytes.buffer }));
+    const challenge = {
+      kind: "challenge" as const,
+      nonce: new Uint8Array(16),
+      identity: server.did,
+      time: start,
+      offers: ["base", "d52-compact", "release-session"],
+      requires: ["base"],
+    };
+    const welcome = {
+      kind: "welcome" as const,
+      offers: ["base", "d52-compact", "release-session"],
+      maxSessions: 3,
+      principal: root.did,
+      expires,
+      renewalNonce: new Uint8Array(16),
+      retryWindowMs: 1n,
+      limits: { message: 65536, window: 1, eventsPerSecond: 1 },
+      token: new Uint8Array(32),
+    };
+    const pool = new SessionSockets(() => wire as unknown as WebSocket);
+    const url = new URL(wire.url);
+
+    // The login, as the shell makes it when a person signs in. The server
+    // sends its key in this first welcome of the connection and in no
+    // later one.
+    const login = pool.open(url, true);
+    const driver = RowDriver.authenticate(
+      login,
+      "a".repeat(64),
+      root,
+      server.did,
+      { releaseSession: true },
+    );
+    deliver(encodeControl(challenge));
+    const opened = decodeControl(sent.at(-1)!);
+    if (opened.kind !== "open") throw new Error("Expected an open");
+    deliver(boundWelcomeBytes(
+      {
+        ...welcome,
+        session: 0,
+        serverKey: server.publicKey,
+        serverSignature: server.signCoseSign1(
+          welcomeStatement(opened.clientNonce, root.did),
+        ),
+      },
+      server.did,
+      challenge.nonce,
+      opened,
+    ));
+    await driver;
+    login.close();
+    deliver(encodeControl({ kind: "closing", reason: "restart", session: 0 }));
+
+    // The device waits for the login's release and takes its connection.
+    const channel = pool.open(url);
+    deliver(encodeControl(challenge));
+    const handshake = device.open(
+      new URL("https://example.org"),
+      server.did,
+      challenge,
+    );
+    channel.send(encodeControl(handshake.message));
+    const bytes = boundWelcomeBytes(
+      {
+        ...welcome,
+        session: 1,
+        serverSignature: server.signCoseSign1(
+          welcomeStatement(handshake.message.clientNonce, root.did),
+        ),
+      },
+      server.did,
+      challenge.nonce,
+      handshake.message,
+    );
+    deliver(bytes);
+    const later = decodeControl(bytes);
+    if (later.kind !== "welcome") throw new Error("Expected a welcome");
+
+    expect(later.serverKey).toBeUndefined();
+    expect(() => handshake.accept(later, channel)).not.toThrow();
+    pool.close();
   });
 
   describe("statements a host signs elsewhere", () => {
@@ -137,8 +349,10 @@ describe("DeviceIdentity", () => {
           requires: [],
         },
       );
-      expect(handshake.message.chain).toEqual([signed]);
-      expect(handshake.message.signingKey).toBe(request.did);
+      expect(handshake.message.chain)
+        .toEqual([detachDelegation(signed).statement]);
+      expect(handshake.message.keys).toEqual([person.publicKey]);
+      expect(didFromPublicKey(handshake.message.signingKey)).toBe(request.did);
       // The request's only data is the key's identifier, and the device
       // has none.
       expect([JSON.stringify(request), JSON.stringify(device)])
@@ -148,6 +362,28 @@ describe("DeviceIdentity", () => {
         .toEqual([person.did, request.did, start + hour]);
       await expect(request.accept(signed, person.did, { now: () => start }))
         .rejects.toThrow("already accepted");
+    });
+
+    it("returns no device for a saved statement that does not decode, and forgets it", async () => {
+      const person = new SigningKey();
+      const port = storage();
+      const start = BigInt(Date.now());
+      const request = DeviceIdentity.request(port);
+      const signed = statement(person, request.did, start);
+      await request.accept(signed, person.did, { now: () => start });
+      const saved = await savedDevice(port);
+      // The statement without the head of its `COSE_Sign1`, which is how a
+      // build with another statement format would have saved one.
+      await binaryRecords(port).write("cf.row.device.v1", {
+        ...saved,
+        chain: [signed.slice(8)],
+      });
+
+      const restored = await DeviceIdentity.restore(port, () => start);
+
+      expect(restored).toBeUndefined();
+      expect(await binaryRecords(port).read("cf.row.device.v1"))
+        .toBeUndefined();
     });
 
     it("refuses a statement whose kind, delegate, issuer, scope, times or signature differ", async () => {
@@ -251,7 +487,7 @@ describe("DeviceIdentity", () => {
           offers: ["base"],
           requires: [],
         }).message.chain,
-      ).toEqual([newer]);
+      ).toEqual([detachDelegation(newer).statement]);
 
       // Neither an earlier statement, another principal's, nor another
       // scope replaces it.
@@ -333,7 +569,19 @@ describe("DeviceIdentity", () => {
         persona.did,
         () => Promise.resolve(person),
       );
-      expect(readsFor.byteLength).toBeGreaterThan(0);
+      expect(decodeDelegation(readsFor)).toMatchObject({
+        kind: "reads-for",
+        issuer: person.did,
+        delegate: persona.did,
+        notBefore: start,
+        expires: start + 30n * 86_400_000n,
+        scope: {
+          spaces: [person.did],
+          role: "reader",
+          verbs: [],
+          further: false,
+        },
+      });
       const acting = device.asPersona({
         principal: persona.did,
         control,
@@ -354,8 +602,15 @@ describe("DeviceIdentity", () => {
         },
       );
       expect(handshake.message.chain).toHaveLength(2);
-      expect(handshake.message.chain?.[0]).toEqual(control);
-      expect(handshake.message.readsFor).toEqual(readsFor);
+      // Each delegation is sent without its issuer's key, and `keys`
+      // carries each issuer's key once.
+      expect(handshake.message.chain?.[0])
+        .toEqual(detachDelegation(control).statement);
+      expect(handshake.message.readsFor)
+        .toEqual(detachDelegation(readsFor).statement);
+      expect(handshake.message.keys).toHaveLength(2);
+      expect(handshake.message.keys).toContainEqual(persona.publicKey);
+      expect(handshake.message.keys).toContainEqual(person.publicKey);
       expect(acting.expires).toBe(device.expires);
 
       // Source renewals propagate to the persona and trigger its renewal hooks.
@@ -380,8 +635,9 @@ describe("DeviceIdentity", () => {
           requires: [],
         },
       );
-      expect(reopened.message.chain?.[1]).toEqual(longer);
-      expect(acting.expires).toBe(start + 86_400_000n);
+      expect(reopened.message.chain?.[1])
+        .toEqual(detachDelegation(longer).statement);
+      expect(acting.expires).toBe(start + 30n * 86_400_000n);
 
       // Refuses an expiring statement as a persona control statement.
       expect(() =>

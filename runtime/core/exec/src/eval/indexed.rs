@@ -988,6 +988,9 @@ pub(crate) struct Mount<'a> {
     pub(super) query: QueryId,
     pub(super) access: Access<'a>,
     owner: Option<[u8; 32]>,
+    // A page cannot fall back to an in-memory scan. Charge for the full
+    // source even when only its selected candidates are resident.
+    pub(super) page_bound: Option<usize>,
     pub(super) target: Option<(commonfabric_core_verify::ReferenceLookup, [u8; 32])>,
 }
 
@@ -1018,6 +1021,24 @@ impl Mount<'_> {
 }
 
 impl Evaluator<'_> {
+    /// Restrict this evaluator to the mounted query. A failed seek or a
+    /// full-scan retry requires the host to supply the entire collection.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_instance_page<'a>(
+        &'a self,
+        world: &'a crate::World,
+        bound: usize,
+    ) -> Option<Evaluator<'a>> {
+        let mut mounted = self.mounted?;
+        mounted.owner?;
+        mounted.page_bound = Some(bound);
+        Some(Evaluator {
+            world,
+            mounted: Some(mounted),
+            ..*self
+        })
+    }
+
     /// The host must supply the same owner and snapshot used to project
     /// this per-space collection. Only the verified prefix can use the index.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1038,6 +1059,7 @@ impl Evaluator<'_> {
                     classes,
                 },
                 owner: Some(owner),
+                page_bound: None,
                 target: None,
             }),
             ..*self
@@ -1072,6 +1094,7 @@ impl Evaluator<'_> {
                     classes,
                 },
                 owner: Some(owner(lookup.relation)?),
+                page_bound: None,
                 target: Some((lookup, owner(lookup.target)?)),
             })
         });
@@ -1113,6 +1136,7 @@ impl Evaluator<'_> {
                     query: id,
                     access,
                     owner: None,
+                    page_bound: None,
                     target: None,
                 }),
                 ..*self

@@ -16,15 +16,16 @@ use commonfabric_core_abi::{Core, session::*};
 use commonfabric_core_exec::roles::{Role, SpaceRoles};
 use commonfabric_core_identity::{
     Covered, Delegation, DelegationId, Kind, MlDsa65Did, Revocation, Role as Ceiling, Scope,
-    Target, verify_principal_signature,
+    SigningKey, Target,
 };
 use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_protocol::cose;
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL},
     http::serve_directory,
-    lifecycle::{SessionConfig, Sessions, chain::*, open_bytes, renew_bytes, welcome_bytes},
+    lifecycle::{SessionConfig, Sessions, chain::*, open_bytes, renew_bytes, verify_welcome},
     protocol::{ReasonClass, ServerMessage},
 };
 use commonfabric_core_store::{
@@ -97,9 +98,18 @@ fn open(signer: u8, links: &[Delegation], scope: Option<Scope>, challenge: &[u8]
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [7; 16],
-        signing_key: did(signer).to_string(),
-        signature: key(signer).try_sign(challenge).unwrap().to_vec(),
-        chain: links.iter().map(|link| link.encode().unwrap()).collect(),
+        keys: links
+            .iter()
+            .map(|link| link.issuer_key.to_vec())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        signing_key: key(signer).public_key().to_vec(),
+        signature: key(signer).try_sign1(challenge).unwrap(),
+        chain: links
+            .iter()
+            .map(|link| link.encode_detached().unwrap())
+            .collect(),
         scope: scope.map(|s| s.encode().unwrap()),
         client: None,
     }
@@ -153,10 +163,106 @@ fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
     request.scope = Some(vec![1]);
     refused(&request, 10);
     request.scope = None;
-    for size in [64, 5325, 5261] {
+    for size in [64, 5325, 5261, 3309] {
         request.signature = vec![0; size];
         refused(&request, 10);
     }
+}
+
+/// Reads the fixture that the row client's session test reads.
+#[test]
+fn t_conn_4_open_carries_the_key_and_the_signature_in_separate_fields() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../abi/vectors/open.json")).unwrap();
+    let text = |name: &str| v[name].as_str().unwrap();
+    let bytes = |hex: &serde_json::Value| ::hex::decode(hex.as_str().unwrap()).unwrap();
+    let open = |hex: &serde_json::Value| match Control::decode(&bytes(hex)) {
+        Some(Control::Open(open)) => open,
+        _ => panic!("Expected open"),
+    };
+    let nonce = bytes(&v["nonce"]).try_into().unwrap();
+    let challenge = open_bytes(&nonce, text("identity"), text("authority"));
+    let signer = SigningKey::from_seed(&bytes(&v["seed"]).try_into().unwrap());
+
+    let valid = open(&v["valid"]);
+    let signature = signer
+        .try_sign_deterministic(&cose::to_be_signed(&challenge))
+        .unwrap();
+    assert_eq!(valid.signing_key, signer.public_key());
+    assert_eq!(valid.signature, cose::sign1(&signature));
+    assert_eq!(
+        Control::Open(valid.clone()).encode().unwrap(),
+        bytes(&v["valid"])
+    );
+    let session = verify_open(&key(99), &valid, &challenge, None, 0).unwrap();
+    assert_eq!(session.principal().as_str(), text("signer"));
+
+    for case in v["refused"].as_array().unwrap() {
+        let name = &case["name"];
+        let decodes = case["decodes"].as_bool().unwrap();
+        match Control::decode(&bytes(&case["hex"])) {
+            Some(Control::Open(m)) => {
+                assert!(decodes, "{name}");
+                assert!(
+                    verify_open(&key(99), &m, &challenge, None, 0).is_err(),
+                    "{name}"
+                );
+            }
+            None => assert!(!decodes, "{name}"),
+            _ => panic!("Expected open"),
+        }
+    }
+    let mut short = valid.clone();
+    short.signing_key.pop();
+    assert!(verify_open(&key(99), &short, &challenge, None, 0).is_err());
+    let mut long = valid.clone();
+    long.signature.push(0);
+    assert!(verify_open(&key(99), &long, &challenge, None, 0).is_err());
+
+    let policy = policy();
+    let time = v["time"].as_u64().unwrap();
+    let person = SigningKey::from_seed(&bytes(&v["principalSeed"]).try_into().unwrap());
+    let delegated = open(&v["delegated"]);
+    assert_eq!(delegated.keys, [person.public_key().to_vec()]);
+    // Two keys of other sizes that add up to two keys do not encode.
+    let mut uneven = delegated.clone();
+    uneven.keys = vec![vec![0; 1951], vec![1; 1953]];
+    assert!(Control::Open(uneven).encode().is_none());
+    let session = verify_open(&key(99), &delegated, &challenge, Some(&policy), time).unwrap();
+    assert_eq!(session.principal(), person.did());
+    assert_eq!(session.principal().as_str(), text("principal"));
+    for name in ["missingKey", "unknownKey"] {
+        let refused = open(&v[name]);
+        assert!(
+            verify_open(&key(99), &refused, &challenge, Some(&policy), time).is_err(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn t_conn_14_a_connection_presents_each_key_once() {
+    let policy = policy();
+    let link = issue(1, 2, Kind::Represents, Scope::ALL, 10, Some(120010));
+    let first = open(2, std::slice::from_ref(&link), None, b"nonce");
+    let mut further = first.clone();
+    further.signing_key = commonfabric_core_identity::key_thumbprint(key(2).public_key()).to_vec();
+    further.keys.clear();
+    let verify = |m: &Open, keys: &mut Keys| {
+        verify_further_open(&key(99), m, keys, b"nonce", Some(&policy), 10)
+    };
+
+    let mut keys = Keys::default();
+    assert!(verify(&further, &mut keys).is_err());
+    let mut forged = first.clone();
+    *forged.signature.last_mut().unwrap() ^= 1;
+    assert!(verify(&forged, &mut keys).is_err());
+    assert!(verify(&further, &mut keys).is_err());
+
+    assert_eq!(verify(&first, &mut keys).unwrap().principal(), &did(1));
+    assert_eq!(verify(&further, &mut keys).unwrap().principal(), &did(1));
+    assert_eq!(verify(&first, &mut keys).unwrap().principal(), &did(1));
+    assert!(verify(&further, &mut Keys::default()).is_err());
 }
 
 #[test]
@@ -170,7 +276,7 @@ fn t_ident_3_and_13_gesture_is_bound_to_the_authenticated_device() {
         1,
     )
     .unwrap();
-    let review = |proof: &[u8]| {
+    let review = |key: &[u8], signature: &[u8]| {
         session.event(
             1,
             &did(8),
@@ -179,19 +285,33 @@ fn t_ident_3_and_13_gesture_is_bound_to_the_authenticated_device() {
                 reviewed: true,
                 evidence: Some(Gesture {
                     payload: b"review",
-                    proof,
+                    key,
+                    signature,
                 }),
                 ..event()
             },
         )
     };
-    assert_eq!(review(&key(2).try_sign(b"review").unwrap()), Ok(None));
+    let signed = |n: u8| key(n).try_sign_cose(b"review").unwrap();
+    assert_eq!(review(key(2).public_key(), &signed(2)), Ok(None));
     assert_eq!(
-        review(&key(1).try_sign(b"review").unwrap()),
+        review(key(1).public_key(), &signed(1)),
         Err(ReasonClass::Evidence)
     );
-    assert_eq!(review(&[0; 64]), Err(ReasonClass::Evidence));
-    assert_eq!(review(&[0; 5325]), Err(ReasonClass::Evidence));
+    // The session's key beside another key's signature, and the reverse.
+    assert_eq!(
+        review(key(2).public_key(), &signed(1)),
+        Err(ReasonClass::Evidence)
+    );
+    assert_eq!(
+        review(key(1).public_key(), &signed(2)),
+        Err(ReasonClass::Evidence)
+    );
+    assert_eq!(review(&[0; 64], &signed(2)), Err(ReasonClass::Evidence));
+    assert_eq!(
+        review(key(2).public_key(), &[0; 64]),
+        Err(ReasonClass::Evidence)
+    );
 }
 
 #[test]
@@ -283,13 +403,15 @@ fn t_ident_5_no_reviewed_action_even_for_an_owner() {
     )
     .unwrap();
     let members = home(id(1));
-    let copied = key(1).try_sign(b"review").unwrap();
+    let copier = key(1);
+    let copied = copier.try_sign_cose(b"review").unwrap();
     let action = |e| session.event(1, &did(8), &members, &e);
     assert_eq!(
         action(Event {
             evidence: Some(Gesture {
                 payload: b"review",
-                proof: &copied
+                key: copier.public_key(),
+                signature: &copied,
             }),
             ..event()
         }),
@@ -524,13 +646,16 @@ impl Server {
         let reply = receive(&mut socket).await;
         if let Control::Welcome {
             principal,
+            server_key,
             server_signature,
             ..
         } = &reply
         {
-            verify_principal_signature(
+            verify_welcome(
                 &identity,
-                &welcome_bytes(&[7; 16], principal),
+                &[7; 16],
+                principal,
+                server_key.as_deref().unwrap(),
                 server_signature,
             )
             .unwrap();
@@ -706,7 +831,7 @@ async fn t_ident_6_and_11_four_links_renewal_revocation_and_restore() {
         &mut s,
         Control::Renew {
             signature: key(5)
-                .try_sign(&renew_bytes(&renewal_nonce))
+                .try_sign_cose(&renew_bytes(&renewal_nonce))
                 .unwrap()
                 .to_vec(),
         },

@@ -5,7 +5,7 @@ pub(crate) mod wire;
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
 use crate::SigningKey;
-use crate::{IdentityError, MAX_DELEGATION_CHAIN_LEN, MlDsa65Did, verify_principal_signature};
+use crate::{IdentityError, MAX_DELEGATION_CHAIN_LEN, MlDsa65Did, PublicKey};
 
 type Result<T> = std::result::Result<T, IdentityError>;
 use IdentityError::InvalidDelegation as Invalid;
@@ -97,13 +97,16 @@ pub fn scope_within(child: &Scope, parent: &Scope) -> bool {
         })
 }
 
+/// Returns the public key a reader holds for an issuer, where it holds one.
+pub type KeyOf<'a> = &'a dyn Fn(&MlDsa65Did) -> Option<PublicKey>;
+
 /// A link in the chain that establishes the session principal.
 pub type Delegation = SignedDelegation<Kind>;
 
 /// A person's grant to the profile that acts on the session.
 pub type ReadDelegation = SignedDelegation<ReadsFor>;
 
-/// RULING-PENDING(IDENT-5) The issuer signs every field preceding the proof.
+/// RULING-PENDING(IDENT-5) The issuer signs every field preceding its key.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SignedDelegation<K> {
     pub id: DelegationId,
@@ -113,7 +116,12 @@ pub struct SignedDelegation<K> {
     pub scope: Scope,
     pub not_before: u64,
     pub expires: Option<u64>,
+    /// The issuer's public key. A verifier derives `issuer` from it.
+    pub issuer_key: Box<PublicKey>,
+    /// The signature alone, made with that key.
     pub signature: Vec<u8>,
+    /// How the record is laid out and signed.
+    pub(crate) form: crate::Form,
 }
 
 impl<K: wire::WireKind> SignedDelegation<K> {
@@ -160,9 +168,11 @@ impl<K: wire::WireKind> SignedDelegation<K> {
             scope,
             not_before,
             expires,
+            issuer_key: Box::new(*key.public_key()),
             signature: vec![],
+            form: crate::Form::Current,
         };
-        link.signature = key.try_sign(&link.signing_bytes()?)?.to_vec();
+        link.signature = key.try_sign(&link.to_be_signed()?)?.to_vec();
         Ok(link)
     }
 
@@ -170,12 +180,13 @@ impl<K: wire::WireKind> SignedDelegation<K> {
         if !self.holds_at(time) {
             return Err(Invalid);
         }
-        verify_principal_signature(
-            self.issuer.as_str(),
-            &self.signing_bytes()?,
+        crate::verify_record(
+            self.form,
+            &self.issuer,
+            &self.issuer_key,
+            &self.to_be_signed()?,
             &self.signature,
-        )?;
-        Ok(())
+        )
     }
 }
 
@@ -190,7 +201,13 @@ pub enum Target {
 pub struct Revocation {
     pub issuer: MlDsa65Did,
     pub target: Target,
+    /// The signer's public key: the issuer's, or that of the delegate that
+    /// signs for it. The signature does not cover it.
+    pub key: Box<PublicKey>,
+    /// The signature alone.
     pub signature: Vec<u8>,
+    /// How the record is laid out and signed.
+    pub(crate) form: crate::Form,
 }
 
 impl Revocation {
@@ -214,9 +231,11 @@ impl Revocation {
         let mut statement = Self {
             issuer,
             target,
+            key: Box::new(*key.public_key()),
             signature: vec![],
+            form: crate::Form::Current,
         };
-        statement.signature = key.try_sign(&statement.signing_bytes())?.to_vec();
+        statement.signature = key.try_sign(&statement.to_be_signed())?.to_vec();
         Ok(statement)
     }
 
@@ -229,8 +248,13 @@ impl Revocation {
     ) -> Result<()> {
         let signer = chain.last().map_or(&self.issuer, |link| &link.delegate);
         Self::check_signer(&self.issuer, signer, chain, time, revoked)?;
-        verify_principal_signature(signer.as_str(), &self.signing_bytes(), &self.signature)?;
-        Ok(())
+        crate::verify_record(
+            self.form,
+            signer,
+            &self.key,
+            &self.to_be_signed(),
+            &self.signature,
+        )
     }
 
     fn check_signer(

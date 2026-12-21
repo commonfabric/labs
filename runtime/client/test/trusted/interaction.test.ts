@@ -21,8 +21,7 @@ import { spaceArguments } from "../../src/protocol/space.ts";
 import * as codec from "../../src/trusted/interaction.ts";
 
 const hex = Uint8Array.fromHex;
-const key = new SigningKey(hex(vectors.seed)).sign(new Uint8Array(), true)
-  .slice(0, 1952);
+const key = new SigningKey(hex(vectors.seed)).publicKey;
 const mac = new Uint8Array(32).fill(8);
 const anchor = codec.sessionAnchor(
   vectors.serverDid,

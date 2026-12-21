@@ -43,9 +43,10 @@ fn publish_patterns(
         first_owner: id,
         root: None,
         created_at_ms: 0,
+        space_key: vec![],
         signature: vec![],
     };
-    genesis.signature = key.try_sign(&genesis.signing_bytes())?.to_vec();
+    genesis.sign(key)?;
     if !matches!(
         directory.create(session.principal, &genesis)?,
         CreateResult::Created { .. }
@@ -53,7 +54,7 @@ fn publish_patterns(
         return Err("Cannot open the deployment publication space".into());
     }
     let dir = &directory.shared;
-    let mut turn = dir.available(id).ok_or("Publication space busy")?;
+    let mut turn = dir.available(id).map_err(|_| "Publication space busy")?;
     turn.slot.wake(dir, id)?;
     let live = turn.slot.live.as_mut().ok_or("Missing publication space")?;
     for pattern in patterns {
@@ -92,7 +93,7 @@ fn publish_patterns(
             .map_err(|e| format!("Missing system release candidate: {e:?}"))?;
         let previous = head
             .as_ref()
-            .map(|v| SignedStatement::decode(&v.latest.bytes))
+            .map(|v| SignedStatement::decode_stored(&v.latest.bytes))
             .transpose()?;
         let signed = Statement::Publication(PublicationStatement {
             publisher: key.did().clone(),
@@ -134,7 +135,7 @@ fn publish_patterns(
             return Err(format!("System publication failed: {:?}", receipt.disposition).into());
         }
     }
-    checkpoint(&dir.root, id, live.core.store())?;
+    checkpoint(&dir.space_root(id), id, live.core.store())?;
     drop(turn);
     directory.park_idle(std::time::Duration::ZERO)?;
     Ok(())

@@ -8,6 +8,7 @@ import {
   type Default,
   handler,
   type InstanceRef,
+  type Members,
   pattern,
   type PatternState,
   type PerSession,
@@ -33,7 +34,12 @@ import {
 export { displayName, type ProfileView, viewDisplayName };
 
 /** Stamps the issuer and restricts a field to the declared handlers. */
-type Reviewed<T, Writer> = AuthoredByCurrentUser<TrustedActionWrite<T, Writer>>;
+type Posted<T> = AuthoredByCurrentUser<
+  WritePolicyAnyOf<T, [
+    TrustedActionWrite<unknown, typeof submit, "Post", "FabriChat">,
+    TrustedActionWrite<unknown, typeof obliterate, "Obliterate", "FabriChat">,
+  ]>
+>;
 
 /** One piece in the shared attachment picker. */
 export interface Card {
@@ -46,13 +52,14 @@ export interface Card {
 }
 
 interface Body {
-  author: Reviewed<Principal, typeof submit>;
-  name: Reviewed<string, typeof submit>;
+  author: Posted<Principal>;
+  name: Posted<string>;
   text: AuthoredByCurrentUser<
     WritePolicyAnyOf<string, [
-      TrustedActionWrite<unknown, typeof submit>,
-      TrustedActionWrite<unknown, typeof saveEdit>,
-      TrustedActionWrite<unknown, typeof obliterate>,
+      TrustedActionWrite<unknown, typeof submit, "Post", "FabriChat">,
+      TrustedActionWrite<unknown, typeof submit, "Delete", "FabriChat">,
+      TrustedActionWrite<unknown, typeof saveEdit, "Edit", "FabriChat">,
+      TrustedActionWrite<unknown, typeof obliterate, "Obliterate", "FabriChat">,
     ]>
   >;
 }
@@ -66,12 +73,19 @@ export interface Message {
   replies: number;
   edited: boolean;
   status: string;
-  moderatedBy?: Reviewed<Principal, typeof obliterate>;
+  moderatedBy?: AuthoredByCurrentUser<
+    TrustedActionWrite<Principal, typeof obliterate, "Obliterate", "FabriChat">
+  >;
   quote?: Message;
   root?: Message;
   card?: Card;
   file?: SharedFile;
-  threadTitle?: TrustedActionWrite<string, typeof retitleThread>;
+  threadTitle?: TrustedActionWrite<
+    string,
+    typeof retitleThread,
+    "RenameThread",
+    "FabriChat"
+  >;
 }
 
 /** A roster entry is keyed by actor within one room. */
@@ -99,9 +113,27 @@ export function memberName(member: Member): string {
   return live === "" ? member.name : live;
 }
 
+interface Invitation {
+  role: string;
+  subject: Principal;
+}
+
+/** Room membership, invitations and the shared timeline. */
+export interface Conversation extends Chat {
+  attachments: Members<Attachment>;
+  invitations: Default<Invitation[], []>;
+  departed: PerUser<Default<boolean, false>>;
+  deleted: Default<boolean, false>;
+}
+
 /** Shared rows, personal selections and session editors. */
 export interface Chat {
-  title: TrustedActionWrite<Default<string, "Design studio">, typeof retitle>;
+  title: TrustedActionWrite<
+    Default<string, "Design studio">,
+    typeof retitle,
+    "RenameRoom",
+    "FabriChat"
+  >;
   direct: Default<string, "group">;
   uploads: PerUser<Default<PendingFile[], []>>;
   files: Default<SharedFile[], []>;
@@ -109,9 +141,9 @@ export interface Chat {
   messages: Default<Message[], []>;
   cards: Default<Card[], []>;
   reactions: WritePolicyAnyOf<Default<Reaction[], []>, [
-    TrustedActionWrite<unknown, typeof react>,
-    TrustedActionWrite<unknown, typeof submit>,
-    TrustedActionWrite<unknown, typeof obliterate>,
+    TrustedActionWrite<unknown, typeof react, "React", "FabriChat">,
+    TrustedActionWrite<unknown, typeof submit, "Delete", "FabriChat">,
+    TrustedActionWrite<unknown, typeof obliterate, "Obliterate", "FabriChat">,
   ]>;
   members: Default<Member[], []>;
   profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
@@ -126,6 +158,52 @@ export interface Chat {
   replyDraft: PerSession<Default<string, "">>;
   draft: PerSession<Default<string, "">>;
 }
+
+/** The current room and the viewer's message selection. */
+type Selection = Pick<
+  Chat,
+  | "current"
+  | "messages"
+  | "pending"
+  | "strip"
+  | "editing"
+  | "picked"
+  | "quote"
+>;
+
+/** Selects a message for a quote, edit or removal. */
+export const select = handler<
+  { target: Message; mode: string },
+  Selection
+>(
+  ({ target, mode }, s, { issuer }) => {
+    if (!s.messages.includes(target) || target.room !== s.current) {
+      throw new Error("Message unavailable.");
+    }
+    if (mode === "delete" || mode === "strip") {
+      s.editing = undefined;
+      s.quote = undefined;
+      s.pending = target;
+      s.strip = mode === "strip";
+      return;
+    }
+    s.pending = undefined;
+    if (target.status !== "live") {
+      throw new Error("Message deleted.");
+    }
+    if (mode === "edit") {
+      if (target.body === undefined || target.body.author !== issuer) {
+        throw new Error("Only the author can edit.");
+      }
+      s.editing = target;
+      s.picked = undefined;
+      s.quote = undefined;
+    } else {
+      s.quote = target;
+      s.editing = undefined;
+    }
+  },
+);
 
 /** Lists the verified Home profile once, only on an explicit room join. */
 export const joinAsViewer = handler<

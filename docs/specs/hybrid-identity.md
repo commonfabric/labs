@@ -2,7 +2,10 @@
 
 The [identity package](../../base/identity/README.md) implements this format.
 The [runtime](compiled-row-runtime/22-identity-and-delegation.md)
-accepts ML-DSA-65 proofs only. The transition tool verifies frozen bindings
+identifies a principal by the ML-DSA-65 identifier defined here and signs in a
+form of its own, which
+"[Signatures of the compiled row runtime](#signatures-of-the-compiled-row-runtime)"
+sets beside the form of this document. The transition tool verifies frozen bindings
 before mapping an Ed25519 principal to its ML-DSA-65 identifier.
 
 This document specifies how a principal (a person, a space, a server, an agent)
@@ -71,10 +74,12 @@ This repository adds two requirements to FIPS 204:
   message to be the same bytes; such a signer uses the deterministic form.
   Verifiers cannot tell the forms apart, so no other signer may assume two
   signatures over one message are equal.
-- The context string `ctx` of every signature is the UTF-8 encoding of the DID
-  of the principal the signature is made as. An ML-DSA-65 key's signature made
-  as one principal therefore does not verify as another principal bound to the
-  same ML-DSA-65 key.
+- The context string `ctx` of every principal signature (see
+  "[Principal signatures](#principal-signatures)") is the UTF-8 encoding of the
+  DID of the principal the signature is made as. An ML-DSA-65 key's signature
+  made as one principal therefore does not verify as another principal bound to
+  the same ML-DSA-65 key. A signature of the compiled row runtime has the empty
+  context instead.
 
 Ed25519 signatures stay in two places until cut-over: a bare signature by an
 Ed25519 principal, and the binding statement an Ed25519 principal signs.
@@ -192,8 +197,8 @@ was: `^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}$`, 56 characters, naming a canonical
 point outside the small-order subgroup.
 
 Nothing resolves an ML-DSA-65 identifier, and nothing needs to: the `did:peer:2`
-form is never sent, and every signature carries the ML-DSA-65 key the identifier
-names, from which a verifier recomputes the identifier. That recomputation
+form is never sent, and every signature travels with the ML-DSA-65 key the
+identifier names, from which a verifier recomputes the identifier. That recomputation
 base58-encodes 1,954 bytes, and the usual encoder, which divides the whole
 number by 58 once per digit, takes milliseconds to do it: more than the
 ML-DSA-65 verification beside it. A verifier therefore uses an encoder whose
@@ -230,6 +235,37 @@ that binding then counts is decided by the rules under "Bindings".
 `base/identity/src/principals/principal-signature.ts` implements this, and
 returns what a signature proves (`mldsa65`, `ed25519`, or `bound` with the
 ML-DSA-65 key) for its caller to weigh.
+
+## Signatures of the compiled row runtime
+
+The compiled row runtime identifies a principal by the ML-DSA-65 identifier
+above. It makes no principal signature of the form above, and
+[IDENT-1](compiled-row-runtime/22-identity-and-delegation.md) governs what it
+signs:
+
+- The context string is empty. The algorithm binds a signature to the key that
+  made it, and a verifier derives the signer's identifier from that key.
+- A signature is the 3,309 bytes alone. The signer's key travels beside it as a
+  field or a byte string of its own, and no byte string holds a key followed by
+  its signature.
+- What is signed names the algorithm, wherever a client or a store meets the
+  signature: the handshake messages, the session's signatures, and stored
+  records. A binary statement there is signed as the `Sig_structure` of a
+  `COSE_Sign1` (RFC 9052) whose protected header holds the ML-DSA-65 algorithm
+  of RFC 9964. A JSON document is signed as the signing input of a JSON Web
+  Signature (RFC 7515) whose protected header names `ML-DSA-65`. The handshake
+  between two peers of a deployment is the exception: each peer signs its
+  versioned transcript (`cf-row-peer/handshake/v5`) directly, and the frame
+  magic carries the version of that layout.
+
+A signature made in one form does not verify in the other, because the context
+differs. The runtime signs and verifies no statement that opens with
+`commonfabric/identity/`, whether or not a `Sig_structure` is around it, so a
+runtime key never signs a binding statement.
+
+The runtime's identity crate still makes and verifies the principal signature of
+this document, as `try_sign_hybrid` and `verify_hybrid_signature`, for a service
+that verifies that form. The request to the pattern index is signed that way.
 
 ## Bindings
 

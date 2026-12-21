@@ -647,9 +647,6 @@ impl Branch {
                 .collect::<binding::Result<_>>()?;
             let mut event = event.into_logged(overlay.commit_decision);
             if let Some(proof) = signed {
-                if proof.signature.len() != commonfabric_core_identity::SIGNATURE_LEN {
-                    return Err(binding::Error::Format("Invalid branch signature"));
-                }
                 event.signer_id = Some(crate::signers::intern(writer, &proof.key)?);
                 event.signature = Some(proof.signature);
             }
@@ -721,7 +718,7 @@ pub fn merge_branch(
             super::POLICY_TARGET,
             branch.id,
             overlay,
-            policy,
+            Some(policy),
         )?);
     }
     // LIFE-23. Replay sees no overlay rows or recorded effects.

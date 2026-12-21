@@ -22,6 +22,11 @@ Every Tier 3 spec calls for an agent. The bird poster, stage clock and sky map
 also need a visual description.
 
 Every `evaluation` includes `notes` for the evaluator about fixtures and checks.
+Use `liveUpgrade` for instructions that need a running instance with existing
+data. Set `inspectModelRequests` when an independent observer must verify what
+the pattern sends, including any requests it should withhold. Keep both
+requirements with the runner so the native evaluator can focus on the current
+revision and the changes it has received.
 Tier 3 adds `brings`, a list of resources or capabilities the situation calls
 for, and `great`, a string describing an especially good outcome for the people
 involved. Keep both fields with the evaluator.
@@ -54,14 +59,13 @@ involved. Keep both fields with the evaluator.
 These files are runner-agnostic curriculum inputs for Pipeline 2. Any harness
 that executes them reads `tier1/`, `tier2/` and `tier3/`, copies only `spec`
 into an isolated builder workspace and holds back `evaluation`. Locally, the
-compiled-row toolchain in this repository provides the gates. Run the authoring
-typecheck separately with `checkRowTypes` from
-[`tasks/typecheck.ts`](../../../../tasks/typecheck.ts), as
-[`check-row-patterns`](../../../../tasks/check-row-patterns.ts) does for
-`patterns/`. This selects the pattern language’s JSX declarations.
+compiled-row toolchain in this repository provides the gates. Use the Rust
+compiler's full emission path for type checking, lowering and verification,
+as [`check-row-patterns`](../../../../tasks/check-row-patterns.ts) does for
+`patterns/`.
 
 ```sh
-# After the authoring typecheck, compile natively and initialize the lockfile.
+# Compile the entry and initialize the lockfile.
 cargo run --locked --manifest-path runtime/core/Cargo.toml \
   -p commonfabric-core-compiler --bin commonfabric-compiler -- \
   --compile main.tsx --out-dir ./out --init-lock root.lock

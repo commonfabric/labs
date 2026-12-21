@@ -439,7 +439,7 @@ impl Live {
             },
             generation: self.generation,
         };
-        if peer.verified.bounded() || !peer.verified.permits(super::views::LINEAGE.0, "save") {
+        if !peer.permits_save() {
             return Ok((
                 reply.failure(ReasonClass::NotFound, SaveResult::Refused),
                 false,
@@ -640,9 +640,6 @@ impl Live {
                 false,
             ));
         }
-        if let Err(error) = self.include_prior(lineage, &mut installed) {
-            return Ok((reply.diagnostic("PLAN-7", error.to_string()), false));
-        }
         let result = with_plan_imports(&mut installed, || {
             self.core.save_authenticated(
                 peer.session,
@@ -656,6 +653,7 @@ impl Live {
                 },
                 peer.verified.save_signer(event),
                 peer.provenance(),
+                || peer.active(),
                 || {
                     Ok(CompiledSave {
                         plans: &plans,
@@ -854,31 +852,10 @@ impl Prepared {
 pub(super) struct Prior {
     hash: [u8; 32],
     lock: PlanLock,
-    imports: Imports,
 }
 type Previous = std::collections::BTreeMap<LineageId, Prior>;
 
 impl Live {
-    // The upgrade comparison verifies both roots. A changed dependency
-    // leaves the prior root referring to a hash absent from the new bundle.
-    fn include_prior(&self, lineage: LineageId, installed: &mut Imports) -> HostResult<()> {
-        if let Some(saved) = self.core.running(lineage) {
-            for hash in self.core.lineage_imports(saved)? {
-                let hash = PlanHash(hash);
-                if !installed.contains_key(&hash) {
-                    let bytes = self
-                        .core
-                        .executable_bytes(hash)?
-                        .ok_or("Missing installed import")?;
-                    let imports = installed.values().collect::<Vec<_>>();
-                    let plan = InstalledPlan::install_with_imports(&bytes, hash, &imports)?;
-                    installed.insert(hash, plan);
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn previous_locks(&self, actor: core::PrincipalId) -> Result<Previous, AdminError> {
         let mut locks = Previous::new();
         for v in self.core.lineages(actor)? {
@@ -888,17 +865,7 @@ impl Live {
                     .ok()
                     .and_then(|b| b.lock)
                     .ok_or(call::ReasonClass::Invalid)?;
-                let mut imports = Imports::new();
-                self.include_prior(v.lineage, &mut imports)
-                    .map_err(|_| ReasonClass::Invalid)?;
-                locks.insert(
-                    v.lineage,
-                    Prior {
-                        hash,
-                        lock,
-                        imports,
-                    },
-                );
+                locks.insert(v.lineage, Prior { hash, lock });
             }
         }
         Ok(locks)
@@ -931,7 +898,9 @@ pub(super) fn replay(
     else {
         return Err(AdminError::Save(SaveRefusal::Compile));
     };
-    if req.bundle_hash().ok() != Some(bundle_hash) || peer.verified.live(now()).is_err() {
+    // The signature on the rehearsal records its origin. The principal
+    // merging it must be able to install this save now (LIFE-22, LIFE-23).
+    if req.bundle_hash().ok() != Some(bundle_hash) || !peer.active() || !peer.permits_save() {
         return Err(call::ReasonClass::Policy.into());
     }
     let compiled = NativeEmitter
@@ -961,39 +930,32 @@ pub(super) fn replay(
         .lock
         .upgrade_snapshot()
         .map_err(|_| call::ReasonClass::Invalid)?;
-    let mut prior = previous.remove(&lineage);
-    if let Some(p) = &mut prior {
-        installed.append(&mut p.imports);
-    }
-    let previous_lock = prior
-        .as_ref()
+    let previous_lock = previous
+        .get(&lineage)
         .map(|p| p.lock.upgrade_snapshot().map(|v| (p.hash, v)))
         .transpose()
         .map_err(|_| call::ReasonClass::Invalid)?;
     let result = with_plan_imports(&mut installed, || {
-        save.install(|| {
-            Ok(CompiledSave {
-                plans: &plans,
-                files: &files,
-                compiler_version: &compiled.version,
-                lock: &lock,
-                previous_lock: previous_lock.as_ref().map(|(h, v)| (Some(*h), v)),
-                consumers: &[],
-                diagnostics: vec![],
-            })
-        })
+        save.install(
+            || peer.active(),
+            || {
+                Ok(CompiledSave {
+                    plans: &plans,
+                    files: &files,
+                    compiler_version: &compiled.version,
+                    lock: &lock,
+                    previous_lock: previous_lock.as_ref().map(|(h, v)| (Some(*h), v)),
+                    consumers: &[],
+                    diagnostics: vec![],
+                })
+            },
+        )
     })?;
-    let mut imports = Imports::new();
-    for declaration in &compiled.declarations[..compiled.declarations.len() - 1] {
-        let key = PlanHash(declaration.3);
-        imports.insert(key, installed.remove(&key).ok_or(ReasonClass::Invalid)?);
-    }
     previous.insert(
         lineage,
         Prior {
             hash,
             lock: compiled.lock,
-            imports,
         },
     );
     Ok(result)
@@ -1068,7 +1030,6 @@ impl Live {
             .map_err(|_| "Invalid system lock")?;
         let mut prepared = Prepared::new(&request, compiled)?;
         let mut imports = std::mem::take(&mut prepared.installed);
-        self.include_prior(lineage, &mut imports)?;
         let plans = prepared.plans()?;
         let lock = prepared
             .lock

@@ -297,6 +297,22 @@ State is declared by TypeScript types, and by nothing else.
 
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
+
+  On an entry pattern, `Default<Row[], [{ title: "Dawn" }, { title: "Dusk" }]>`
+  supplies starting rows for an ordinary per-space collection. Each row
+  supplies the required fields. The collection and its columns have no
+  policy or scope overrides. Columns have no defaults and hold strings,
+  numbers, booleans, or string enums. The literal values are public plan
+  data. A pattern declaring starting rows cannot be used as a child, even
+  when its caller supplies the collection.
+  The created rows follow the same labeling and visibility rules as rows
+  supplied at creation.
+
+  An explicit collection argument, including `[]`, replaces the starting
+  rows. Otherwise creation stores them in declaration order in the same
+  transaction as the instance. Equal rows have distinct identities.
+  Removing the last row leaves an empty collection. Reopening the instance
+  or installing a revision leaves the stored collection alone.
 - **LANG-15.** A _statement_ is a row type that extends `Statement`. The
   system records the acting principal as the statement's `issuer` when a
   handler creates it. A handler does not set `issuer`, and only the issuer's
@@ -419,25 +435,33 @@ states that the verb admits a principal whose role is `sender`, and
   through the written type of its `const` (LANG-102). A write by any
   other handler is a compile error at the write (LANG-80), and the commit
   check refuses it in a plan the compiler did not emit (LABEL-103).
-- **LANG-121.** `TrustedActionWrite<T, typeof h>` declares what
-  `WriteAuthorizedBy<T, typeof h>` declares, and also that a write is
-  admitted only in an event that carries evidence of a person's gesture
-  on a reviewed action of `h` (§8.15.9, CLIENT-65). It takes no name for
-  the action or for the surface (LANG-23). The action is an event binding
-  of `h` in a view (LANG-122), and the surface is the template that holds
-  the binding, subject to the deployment policy in CLIENT-70.
-  An event that another handler sends, a rule's firing, an effect's
-  response, an event from a guest frame, an event to `h` as an exported
-  verb from a tool, and an event from a session with an `acts-for` link
-  carry no such evidence, so none of them writes the field. A pattern
-  writes one handler for each act a person reviews, such as sending,
-  editing, and removing a message, and a field that several acts write
-  lists each under `WritePolicyAnyOf`. `AuthoredByCurrentUser` over such
-  a field then says that the principal's own gesture wrote it. How the
-  type names its surface is proposed, and is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
-- **LANG-122.** An event attribute bound to a handler that a
-  `TrustedActionWrite` names is a _reviewed action_. Its element takes
+- **LANG-121.** `TrustedActionWrite<T, typeof h, "AddNote", "TastingRoom">`
+  requires `h` and a verified gesture for the action `AddNote` on the
+  surface `TastingRoom` (§8.15.9, CLIENT-65). The names are nonempty
+  string literals chosen by the author. The required event integrity
+  defaults to the surface name. `TrustedActionWriteWithIntegrity` takes
+  a fifth argument, the ordered tuple of required certifications.
+  `TrustedActionUiContract<T, "AddNote", "TastingRoom">` places the
+  gesture condition on a field independently of its handler restrictions.
+  A named review needs a single target. Use `TrustedActionWrite` to
+  pair a collection row's field with a handler and its control.
+  Under `WritePolicyAnyOf` each writer and its contract form one
+  alternative. Even when two controls bind the same handler, evidence
+  for one action cannot satisfy the other. An ordinary export call,
+  delegated session, guest event, rule, effect response or event that
+  another handler sends supplies no template gesture.
+- **LANG-122.** The view independently declares the surface with
+  `data-ui-pattern` and `data-ui-event-integrity` on the same element.
+  The latter lists the required certification names in order, separated
+  by spaces. The control declares `data-ui-action` and binds one
+  reviewed event. Its nearest surface in the same template includes
+  the control itself. These attributes take quoted literals. The
+  compiler checks all three names against the writer's contract. Each
+  template that directly binds a reviewed writer needs its own paired
+  control. Another control may bind the same handler without the action
+  attribute.
+  Its event waits for server confirmation and supplies no gesture evidence.
+  A reviewed control takes
   the attribute `discloses`, an array of view values, as
   `discloses={[state.title, member.name]}`. They are the action's
   disclosure set: what the person has to have seen for the gesture to
@@ -466,10 +490,17 @@ const addNote = handler<{ text: string }, Pick<RoomState, "notes">>(
 
 interface RoomState {
   title: string;
-  notes: TrustedActionWrite<Note[], typeof addNote>;
+  notes: TrustedActionWrite<Note[], typeof addNote, "AddNote", "TastingRoom">;
 }
 
-<cf-submit-input discloses={[state.title]} onSubmit={addNote(state)} />
+<section data-ui-pattern="TastingRoom" data-ui-event-integrity="TastingRoom">
+  <h2>{state.title}</h2>
+  <cf-submit-input
+    data-ui-action="AddNote"
+    discloses={[state.title]}
+    onSubmit={addNote(state)}
+  />
+</section>
 ```
 
 ### Handlers
@@ -663,14 +694,22 @@ ends.
 
 ### Views
 
-- **LANG-52.** A view is JSX in the record a pattern returns, as the
-  record's `[UI]` property. It uses the existing `cf-*` components and
-  their two-way bindings, such as `$value`. A JSX expression is a _view
+- **LANG-52.** A view is JSX in the record a pattern returns. The `[UI]`
+  property names the default view. Each static member of the imported
+  `UI` object, such as `[UI.web]`, `[UI.terminal]` or `[UI.swiftUI]`, names
+  a separate presentation. Web clients prefer `[UI.web]` and use `[UI]`
+  when the web presentation is absent. Names start with an ASCII letter
+  followed by letters, digits or underscores, up to 64 characters in all.
+  They are case-sensitive. An import alias preserves the key. A string or
+  a member of another object cannot name a presentation. Each view uses
+  the existing `cf-*` components and their two-way bindings, such as `$value`. A JSX expression is a _view
   value_, typed `JSX.Element`. A view value is held in a `const`,
   returned by a helper, chosen by a conditional expression, and placed as
-  a child of an element. It is the type of no field, input, event, or
-  output, and `[UI]` is a key of an object literal and of no written
-  type.
+  a child of an element. A conditional child may pair an inline JSX
+  view with the literal `null` in either arm. Selecting `null` renders no
+  children and binds no event handlers for that arm. No field, input,
+  event, or output has a view type, and `[UI]` is a key of an object
+  literal and of no written type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
   keyed by row identity. An author writes no key.
 - **LANG-54.** An element named by an imported pattern is a sub-pattern. Its
@@ -779,13 +818,12 @@ ends.
   also the type of a handler's state. A pattern whose outputs are declared
   apart from its body is written `pattern<Input, Output>(fn)`, and the
   function's result is then assignable to `Output`, which does not list
-  the view. In both forms the function's result is one record type:
-  every `return` gives a record with the same fields, a verb is a
-  property of that record and of no record nested in it, and the view is
-  its `[UI]` property. A call of `pattern` with one type argument is
+  the views. In both forms every `return` gives a record with the same
+  fields. Verbs and views (LANG-52) are properties of that record and
+  of no record nested in it. A call of `pattern` with one type argument is
   outside the language, because TypeScript gives such a pattern no
   outputs. A pattern is applied by calling it with its inputs, or as a
-  JSX element. Its result is its outputs, its verbs, and its view.
+  JSX element. Its result is its outputs, its verbs, and its views.
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
@@ -800,6 +838,20 @@ ends.
 - **LANG-61.** A recipient states the shape it needs and nothing about how a
   provider stores it. Two providers that store their rows differently
   satisfy the same input type.
+
+  A pattern can spread one bound `InstanceRef` input into its result. In
+  `{ ...page, [UI.terminal]: terminalView, [UI.swiftUI]: swiftView }`, the
+  two named presentations belong to the wrapper. The default view and every
+  other export come from the current instance bound to `page`, including
+  exports added after the wrapper was compiled. The input type states the
+  minimum the body can use. An explicit output type must be satisfied by
+  that minimum and the local fields. A local declaration takes precedence
+  in either source order, even if the caller cannot use it.
+
+  Only the result spread delegates. Spread inside a data expression copies
+  its statically known fields. A pattern that names individual fields in
+  its result exposes only the fields it lists. A wished reference or a
+  choice between providers cannot serve as the delegate.
 - **LANG-62.** A collection may hold instances of different patterns. The
   reader states the interface it needs from each member. A pattern installed
   after the reader was written can be a member if it exports that interface.
@@ -1288,6 +1340,22 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   });
   ```
 
+### Proposed model control for one tab
+
+The [one-tab proposal](../../plans/session-model-requests.md) is a display
+control with a text prompt, a fixed local model and a submit label. For
+example, a baker could combine a shared menu with a preference typed in this
+tab. The final view stage supplies the preview. Only a confirmed gesture
+starts computation. The control exposes no result value, event, status
+property or child slot to the pattern.
+
+The compiler and the independent plan verifier would reject any path from
+the control's state to a pattern expression, handler, template input, guest
+or export. They would also reject use as a derived request. An unsupported
+client rejects the plan before mount. There is no authoring syntax yet.
+LANG-65 and LANG-66 still describe persistent requests, and CLIENT-56 still
+excludes session rows from rules.
+
 ### Search
 
 - **LANG-82.** `searchText` orders the rows of a collection that match a
@@ -1299,14 +1367,17 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
 
 ### Types and inference
 
-The compiler does not run the TypeScript compiler. It types a module with
-a checker of its own, by the rules of this section.
+The Rust compiler decides whether a pattern compiles. It types the source
+by the rules of this section, lowers it and verifies every emitted plan.
+Editors and the compiler's agreement tests (T-LANG-20) use the TypeScript
+declarations. Compiling a pattern requires no TypeScript type check.
 
 - **LANG-99.** The compiler types a module by these rules and by no other.
   The rules accept a subset of what the TypeScript compiler accepts under
   its `strict` setting. A module the compiler accepts is one TypeScript
   accepts, and each declaration has the type TypeScript gives it, as the
-  table of LANG-100 relates the two. Where TypeScript accepts an expression
+  table of LANG-100 relates the two. T-LANG-20 tests this compatibility
+  requirement during compiler development. Where TypeScript accepts an expression
   and these rules give it no type, the compiler reports "Unresolved type"
   at the expression, with the written type that would give it one. It
   never substitutes a wider type. An expression whose type is not
@@ -1340,7 +1411,8 @@ a checker of its own, by the rules of this section.
   are types of the authoring module, and each has the meaning its own
   requirement gives it. The arguments of a scope, default, or policy
   type after its first are declarations and not types of values: a
-  literal type or `[]` for a default (LANG-14), and for a policy a
+  literal type or a tuple of row literals (including `[]`) for a default
+  (LANG-14), and for a policy a
   `readonly` tuple of object types whose fields are literal types and
   subject types of the authoring module, or `typeof h` for a handler `h`
   (LANG-23, LANG-27). The exclusions that follow do not apply to them. A
@@ -1355,7 +1427,10 @@ a checker of its own, by the rules of this section.
 - **LANG-101.** A type alias and an interface, generic or not, are
   expanded where they are used, and an interface that extends another has
   the fields of both, and declares a field of the other again only with
-  the same type. A union that names another union has the members
+  the same type. A field name occurs at most once in the same declaration
+  or as an explicit key in the same object literal. An explicit key may
+  override a spread. A later spread cannot include an explicit key, even
+  as an optional field. A union that names another union has the members
   of both. `Partial`, `Required`, `Readonly`, `Pick`, and `Omit`
   over a record or a row type, with their keys written as string literals,
   are computed by their definitions. `A & B`, where each operand is a
@@ -1391,7 +1466,13 @@ a checker of its own, by the rules of this section.
   `return` statements is the one type every part is assignable to, or the
   union of the parts' types where that union is a type of LANG-100. A
   `const` has its initializer's type. A `let` has its written type, or
-  its initializer's type with a literal type widened to its base.
+  its initializer's type with a literal type widened to its base. Use
+  `const` or `let` for variables. The language excludes `var`. A value
+  use of a local variable in the same function or module must follow its
+  initialization. A destructuring default can read an earlier binding of
+  the same declaration. A nested function can capture a later binding and
+  a named export can precede its declaration. A literal initializer narrows a
+  declared string union until an assignment invalidates that fact.
 - **LANG-104.** A type is assignable to itself. A literal type is
   assignable to its base type and to a union that lists it, `T` to
   `T | undefined`, and a member of a tagged union to the union. A record
@@ -1411,17 +1492,25 @@ a checker of its own, by the rules of this section.
   expression is assignable to the asserted type, and `as const` gives a
   literal its literal type (LANG-69). No assignment converts a value: a
   number is not a string, and `undefined` is not `false`.
-- **LANG-105.** A generic function or type alias of a pattern's own
-  modules is checked once for each distinct list of type arguments it is
-  used with, with the arguments substituted. The type arguments are
-  written at the call, or found by matching each argument's type against
+- **LANG-105.** A generic function, type alias or interface must type-check
+  at its declaration, including when unused. Each type parameter stands
+  for a distinct type. A constraint permits reads of fields its bound
+  declares, arithmetic and ordering operations the bound supports and
+  assignment to the bound. A parameter can compare equal to a literal
+  that fits its bound. A value of the bound alone cannot stand for the
+  parameter. This rule also applies to the result of a compound assignment.
+  A generic function is a named module-level declaration. Each use also
+  checks the body or expands the type with the actual arguments substituted.
+  The compiler checks a declared default against its constraint. Supply
+  every argument explicitly for a generic type. Function type arguments
+  are written at the call or found by matching each argument's type against
   the parameter's written type where the type parameter stands alone, as
   an array's element, as a record's field, or as a callback's parameter or
   result. A call whose matching leaves a type parameter with no type, or
   with two, is an error that asks for written type arguments. A constraint
-  `T extends X` holds when the argument is assignable to `X`. A generic
-  function is in the language when each of its uses is (LANG-69), and no
-  plan holds a generic function.
+  `T extends X` holds when the argument is assignable to `X`. Callback
+  parameters receive their expected types from the other arguments before
+  the compiler infers the callback's result. No plan holds a generic function.
 - **LANG-106.** A type is narrowed, from a test to the end of the branch
   the test guards, by these forms and no others: a comparison with
   `undefined` or `null` by `===` or `!==`; a comparison by `===` or `!==`
@@ -1436,7 +1525,8 @@ a checker of its own, by the rules of this section.
   binding or to the field ends its narrowing. The narrowing of a field
   read through a row also ends at the next write, and at the next call of
   a function that writes (LANG-73), because the field may then hold
-  another value.
+  another value. Comparing distinct literal types by `===` or `!==` is
+  a type error even where both widen to the same base type.
 - **LANG-107.** `value.name` is typed by the type of `value`: it is a
   field of a record or a row, or a member the language's table lists for
   that type (PLAN-5). Of a tagged union that has not been narrowed, an
@@ -1488,7 +1578,8 @@ a checker of its own, by the rules of this section.
   assertion, and a type assertion that the checker cannot prove are compile
   errors. `unknown` is permitted only as the type of an opaque value.
   Interfaces, object literals, discriminated unions, `satisfies`, and
-  generics whose uses resolve to concrete types are in the language.
+  generics whose declarations satisfy LANG-105 and whose uses resolve to
+  concrete types are in the language.
 - **LANG-70.** The call graph of a pattern is closed. Every call resolves at
   compile time to a method of the standard library table, to a function of
   the authoring types, or to a function in the pattern's own modules. A

@@ -37,18 +37,37 @@ export function boundWelcome(
   nonce: Bytes,
   open: Open,
 ) {
-  const bound = decodeControl(attachSession(
-    encodeControl({
-      ...welcome,
-      offers: ["base", "d52-compact"],
-    }),
+  const bound = decodeControl(
+    boundWelcomeBytes(
+      { ...welcome, offers: ["base", "d52-compact"] },
+      identity,
+      nonce,
+      open,
+    ),
+  );
+  if (bound.kind !== "welcome") throw new Error("Expected welcome");
+  return bound;
+}
+
+/**
+ * Returns the bytes of `welcome` with the deployment's interaction limits
+ * attached for the session it names, as a server sends them.
+ */
+export function boundWelcomeBytes(
+  welcome: Welcome,
+  identity: string,
+  nonce: Bytes,
+  open: Pick<Open, "clientNonce" | "signingKey">,
+) {
+  return attachSession(
+    encodeControl(welcome),
     {
-      sessionSlot: 0,
+      sessionSlot: welcome.session ?? 0,
       sessionAnchor: sessionAnchor(
         identity,
         nonce,
         open.clientNonce,
-        open.signature.subarray(0, 1952),
+        open.signingKey,
       ),
       welcome: {
         microMacKey: new Uint8Array(32),
@@ -59,7 +78,5 @@ export function boundWelcome(
         renderValidityMs: 60000n,
       },
     },
-  ));
-  if (bound.kind !== "welcome") throw new Error("Expected welcome");
-  return bound;
+  );
 }

@@ -26,6 +26,7 @@ pub(super) struct Pattern<'a> {
     pub lists: Map<(String, u32), String>,
     pub regions: Map<(String, u32), Vec<[String; 2]>>,
     pub applications: Map<(String, u32), Application>,
+    pub delegate: Option<&'a Expression<'a>>,
     pub output: Fields,
     pub outputs: Map<String, &'a Expression<'a>>,
 }
@@ -114,6 +115,7 @@ pub(super) fn declarations<'a>(
     let file = &req.entry;
     let error = |rule: &str, msg: String| Error::error(file, rule, msg);
     let mut patterns = Map::new();
+    let mut presentation_keys = Set::new();
     let mut application_sites = Set::new();
     let calls = graph
         .facts
@@ -165,24 +167,76 @@ pub(super) fn declarations<'a>(
             ));
         };
         let mut outputs = Map::new();
+        let mut delegate = None;
         let mut regions = Map::new();
         let mut lists = Map::new();
         for prop in &record.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                return Err(graph.error(&body_file, prop.span(), "PLAN-61", "name each output"));
+            let p = match prop {
+                ObjectPropertyKind::ObjectProperty(p) => p,
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    if !matches!(
+                        graph.checked(&body_file, spread.argument.span())?,
+                        Ty::Instance(_)
+                    ) {
+                        return Err(graph.error(
+                            &body_file,
+                            spread.span,
+                            "PLAN-61",
+                            "name each data output",
+                        ));
+                    }
+                    if delegate.replace(&spread.argument).is_some() {
+                        return Err(graph.error(
+                            &body_file,
+                            spread.span,
+                            "PLAN-61",
+                            "spread one instance per pattern result",
+                        ));
+                    }
+                    continue;
+                }
             };
-            let name = if p.computed && graph.author(&body_file, p.key.span(), "UI") {
+            let target = graph
+                .facts
+                .presentations
+                .get(&(body_file.clone(), p.key.span().start));
+            let name = if let Some(target) = target {
+                presentation_keys.insert((body_file.clone(), p.key.span().start));
+                target.name().into()
+            } else if p.computed && graph.author(&body_file, p.key.span(), "UI") {
                 "[UI]".into()
             } else if p.computed && graph.author(&body_file, p.key.span(), "TITLE") {
                 "[TITLE]".into()
             } else if !p.computed
                 && let Some(name) = p.key.static_name()
             {
+                if name == "[UI]" || name.starts_with("[UI.") || name == "[TITLE]" {
+                    return Err(graph.error(
+                        &body_file,
+                        p.span,
+                        "PLAN-4",
+                        "use the imported presentation or title key",
+                    ));
+                }
                 name.into_owned()
             } else {
                 return Err(graph.error(&body_file, p.span, "PLAN-4", "unresolved output key"));
             };
-            if outputs.insert(name.clone(), &p.value).is_some() {
+            let presentation = target.is_some() || name == "[UI]";
+            let mut value = &p.value;
+            if presentation {
+                // A named view owns the slots in its JSX initializer.
+                while let Expression::Identifier(id) = value.get_inner_expression()
+                    && let Some(init) = graph
+                        .symbol(&body_file, id)
+                        .and_then(|k| graph.initializer(&k))
+                    && matches!(graph.checked(&body_file, init.span()), Ok(Ty::View))
+                {
+                    graph.budget.charge(&body_file, 1)?;
+                    value = init;
+                }
+            }
+            if outputs.insert(name.clone(), value).is_some() {
                 return Err(graph.error(&body_file, p.span, "PLAN-61", "duplicate output"));
             }
             let path = format!("{root}.{name}");
@@ -203,18 +257,22 @@ pub(super) fn declarations<'a>(
                 continue;
             }
             decl.views.push(path.clone());
-            if name == "[UI]" {
+            if presentation {
                 decl.templates.push(path.clone());
-                let span = p.value.span();
+                let span = value.span();
+                let mut list_index = 0;
                 for ((module, start, end), (call, method, _)) in graph
                     .facts
                     .calls
                     .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
                 {
                     if matches!(method,Ty::Method(_,name) if name=="map")
-                        && matches!(graph.facts.expressions.get(&(module.clone(),*start,*end)),Some(Ty::Array(t,_)) if matches!(&**t,Ty::View|Ty::Instance(_)))
+                        && let Some(Ty::Array(item, _)) =
+                            graph.facts.expressions.get(&(module.clone(), *start, *end))
+                        && (matches!(&**item, Ty::View | Ty::Instance(_)) || item.nullable_view())
                     {
-                        let list = format!("{path}/list/{}", lists.len());
+                        let list = format!("{path}/list/{list_index}");
+                        list_index += 1;
                         decl.views.push(list.clone());
                         decl.templates.push(list.clone());
                         if let Some(member) = call.callee.as_member_expression() {
@@ -252,7 +310,17 @@ pub(super) fn declarations<'a>(
                                 }
                             }
                         }
-                        lists.insert((module.clone(), call.span.start), list);
+                        if lists
+                            .insert((module.clone(), call.span.start), list)
+                            .is_some()
+                        {
+                            return Err(graph.error(
+                                &body_file,
+                                span,
+                                "PLAN-61",
+                                "give each presentation its own list",
+                            ));
+                        }
                     }
                 }
                 let children = graph
@@ -270,7 +338,14 @@ pub(super) fn declarations<'a>(
                         decl.templates.extend(arms.iter().cloned());
                         nodes.push(arms);
                     }
-                    regions.insert(key.clone(), nodes);
+                    if regions.insert(key.clone(), nodes).is_some() {
+                        return Err(graph.error(
+                            &body_file,
+                            span,
+                            "PLAN-61",
+                            "give each presentation its own conditional",
+                        ));
+                    }
                 }
             }
             decl.derived_sites.push(format!("{path}/apply"));
@@ -288,7 +363,7 @@ pub(super) fn declarations<'a>(
                                 "write policy requires a stored field",
                             )
                         })?;
-                        if !column.attributes.contains(attr) {
+                        if !column.merge_attribute(attr) {
                             column.attributes.push(attr.clone());
                         }
                     }
@@ -297,6 +372,30 @@ pub(super) fn declarations<'a>(
                     .attributes
                     .retain(|(role, _)| !schema::write_attribute(role));
                 schema::declare_policies(&path, &output, decl)?;
+            }
+        }
+        if let Some(source) = delegate {
+            if !outputs.contains_key("[UI]") {
+                let path = format!("{root}/delegate");
+                decl.exports.push(format!("delegate:{root}"));
+                decl.views.push(path.clone());
+                decl.templates.push(path.clone());
+                decl.derived_sites.push(format!("{path}/apply"));
+            }
+            let minimum = graph.checked(&body_file, source.span())?;
+            let mut inherited = Declarations::default();
+            for (name, field) in output.iter().chain(minimum.fields().into_iter().flatten()) {
+                if !outputs.contains_key(name) {
+                    schema::declare_policies(name, field, &mut inherited)?;
+                }
+            }
+            if !inherited.policies.is_empty() {
+                return Err(graph.error(
+                    &body_file,
+                    source.span(),
+                    "PLAN-50",
+                    "export a local projection to apply a policy to an inherited field",
+                ));
             }
         }
         let mut applications = Map::new();
@@ -546,7 +645,7 @@ pub(super) fn declarations<'a>(
                     if field
                         .attributes
                         .iter()
-                        .any(|attr| state.get(name).is_none_or(|f| !f.attributes.contains(attr)))
+                        .any(|attr| state.get_mut(name).is_none_or(|f| !f.merge_attribute(attr)))
                     {
                         return Err(graph.error(
                             module,
@@ -742,6 +841,7 @@ pub(super) fn declarations<'a>(
             lists,
             regions,
             applications,
+            delegate,
             output,
             outputs,
         };
@@ -751,6 +851,18 @@ pub(super) fn declarations<'a>(
                 call.span,
                 "PLAN-12",
                 "give each pattern a separate declaration",
+            ));
+        }
+    }
+    for (file, offset) in graph.facts.presentations.keys() {
+        if reachable.contains(file.as_str())
+            && !presentation_keys.contains(&(file.clone(), *offset))
+        {
+            return Err(graph.error(
+                file,
+                Span::new(*offset, *offset),
+                "PLAN-61",
+                "write a named presentation only on a pattern result",
             ));
         }
     }
@@ -764,7 +876,10 @@ pub(super) fn declarations<'a>(
                 .filter_map(|(_, _, _, args)| args[1].fields())
                 .flat_map(|fields| fields.keys().cloned())
                 .collect::<Set<_>>();
-            (root.clone(), (p.outputs.contains_key("[UI]"), fields))
+            let has_view = p.outputs.contains_key("[UI]")
+                || p.outputs.contains_key(UiTarget::WEB)
+                || p.delegate.is_some();
+            (root.clone(), (has_view, fields))
         })
         .collect::<Map<_, _>>();
     for pattern in patterns.values_mut() {

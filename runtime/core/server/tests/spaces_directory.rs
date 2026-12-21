@@ -34,7 +34,7 @@ use commonfabric_core_server::{
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
-        open_bytes,
+        open_proof,
     },
     protocol::*,
 };
@@ -57,6 +57,102 @@ use tokio_tungstenite::{
 include!("support/directory.rs");
 
 #[tokio::test]
+async fn device_enrollment_establishes_only_the_verified_issuers_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::configured(temp.path(), 99, SessionConfig::default()).await;
+    let start = now() / 1000 * 1000;
+    let month = 30 * 86_400_000u64;
+    let link = |issuer, kind, start, lifetime| {
+        Delegation::issue(
+            &key(issuer),
+            key(2).did().clone(),
+            kind,
+            Scope::ALL,
+            start,
+            Some(start + lifetime),
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
+    let grant = link(1, Kind::Represents, start, month);
+    let enroll = |chain, home| {
+        open_enrolled(
+            server.addr,
+            2,
+            vec![chain],
+            None,
+            vec![],
+            vec!["base".into()],
+            Some(home),
+        )
+    };
+    let mut invalid = grant.clone();
+    *invalid.last_mut().unwrap() ^= 1;
+    let mut unsigned = genesis(1, 1, start);
+    // The last octet is inside the signature, so the `COSE_Sign1` still
+    // reads and its signature does not verify.
+    *unsigned.genesis.signature.last_mut().unwrap() ^= 1;
+    for (chain, home) in [
+        (invalid, genesis(1, 1, start)),
+        (grant.clone(), unsigned),
+        (grant.clone(), genesis(1, 3, start)),
+        (
+            link(3, Kind::Represents, start, month),
+            genesis(3, 3, start),
+        ),
+        (link(1, Kind::ActsFor, start, 60_000), genesis(1, 1, start)),
+        (
+            link(1, Kind::Represents, start, month + 1000),
+            genesis(1, 1, start),
+        ),
+        (
+            link(1, Kind::Represents, start - 120_000, 60_000),
+            genesis(1, 1, start),
+        ),
+    ] {
+        let (_, reply, _) = enroll(chain, home).await;
+        assert!(matches!(reply, Control::Refused { .. }));
+    }
+    // None of the rejected attempts established the issuer's revocation index.
+    assert!(matches!(
+        server.open(2, vec![grant.clone()]).await.1,
+        Control::Refused { .. }
+    ));
+    for time in [start, start + 1] {
+        let (_, reply, _) = enroll(grant.clone(), genesis(1, 1, time)).await;
+        assert!(matches!(reply, Control::Welcome { .. }));
+    }
+    assert!(matches!(
+        server.open(2, vec![grant.clone()]).await.1,
+        Control::Welcome { .. }
+    ));
+    // A fresh genesis cannot replace the original or erase a revocation.
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, start)).await);
+    let proof = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Delegate(key(2).did().clone()),
+    )
+    .unwrap();
+    let args = commonfabric_core_abi::space::arguments(
+        &[(1, call::Value::Bytes(proof.encode().unwrap()))].into(),
+    )
+    .unwrap();
+    let revoke = event(home, 7, SpaceVerbId::RevokeDelegation, args, None);
+    assert!(matches!(
+        invoke(&mut owner, revoke).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    assert!(matches!(
+        enroll(grant, genesis(1, 1, start + 2)).await.1,
+        Control::Refused { .. }
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_space_1_signed_creation_is_serialized_and_survives_restart() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -76,7 +172,8 @@ async fn t_space_1_signed_creation_is_serialized_and_survives_restart() {
     let me = subscribe(&mut a, (id(10), space_instance), 1).await;
     assert!(me.rows.windows(5).any(|w| w == [7, 3, 0, 0, 0]));
     let mut wrong = genesis(11, 1, 8);
-    wrong.genesis.signature[8] ^= 1;
+    // The last byte of the signature, which ends the `COSE_Sign1`.
+    *wrong.genesis.signature.last_mut().unwrap() ^= 1;
     let mut other = server.connect(2).await;
     let no_role = exchange(&mut other, g.encode().unwrap()).await;
     let mut retry = server.connect(1).await;
@@ -467,7 +564,7 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
     check(&control.encode().unwrap());
     let renewal = Control::Renew {
         signature: key(1)
-            .try_sign(&commonfabric_core_server::lifecycle::renew_bytes(
+            .try_sign_cose(&commonfabric_core_server::lifecycle::renew_bytes(
                 &renewal_nonce,
             ))
             .unwrap()
@@ -832,20 +929,14 @@ async fn t_space_1_a_root_requires_a_matching_installed_plan() {
         let server = Server::start(dir.path(), 99).await;
         let mut s = server.connect(1).await;
         g.genesis.root = Some(LineageId([77; 32]));
-        g.genesis.signature = key(10)
-            .try_sign(&g.genesis.signing_bytes())
-            .unwrap()
-            .to_vec();
+        g.genesis.sign(&key(10)).unwrap();
         let refused = exchange(&mut s, g.encode().unwrap()).await;
         assert_eq!(
             Created::decode(&refused).unwrap().result,
             CreateResult::Refused
         );
         g.genesis.root = Some(lineage);
-        g.genesis.signature = key(10)
-            .try_sign(&g.genesis.signing_bytes())
-            .unwrap()
-            .to_vec();
+        g.genesis.sign(&key(10)).unwrap();
         let instance = create(&mut s, &g).await;
         let first = subscribe(&mut s, (id(10), instance), 2).await;
         assert!(first.rows.windows(32).any(|w| w == lineage.0));

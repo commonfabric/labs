@@ -26,7 +26,7 @@ pub struct MlDsa65Did {
 }
 
 impl MlDsa65Did {
-    /// Returns the exact FIPS 204 context as text.
+    /// Returns the identifier as text.
     pub fn as_str(&self) -> &str {
         &self.text
     }

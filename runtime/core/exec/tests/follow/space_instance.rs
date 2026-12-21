@@ -440,6 +440,72 @@ fn standing_follow_scope_replacement_installer_transfer_and_restart() {
 }
 
 #[test]
+fn apply_keeps_the_configured_predecessor_on_reopen() {
+    for (name, source, target) in [
+        (
+            "apply-configured",
+            LineageId([1; 32]),
+            following::Apply::Release(1),
+        ),
+        (
+            "replace-configured",
+            LineageId([2; 32]),
+            following::Apply::Replacement([3; 32]),
+        ),
+    ] {
+        let mut store = create(name, OWNER).into_store().unwrap();
+        let mut candidate = plan(1, 1);
+        candidate.effects.get_mut(&EffectId(1)).unwrap().sink = "updated".into();
+        let lock = fixture_lock(candidate.header.lineage);
+        let verified = verify_plan(&candidate).unwrap();
+        store.install_plan(&candidate).unwrap();
+        store.install_plan(&plan(1, 1)).unwrap();
+        store.install_plan(&plan(2, 1)).unwrap();
+        let mut s = SpaceInstance::open(store, false).unwrap();
+        let lineage = candidate.header.lineage;
+        let prior = s.running(lineage).unwrap();
+        let current = s.running(source).unwrap();
+        assert_ne!(prior.plan_hash, verified.hash());
+        let receipt = s
+            .apply(event(OWNER, &[5; 16]), source, target, |_, request| {
+                assert_eq!(request.current, Some(current));
+                Ok(following::Applied {
+                    plan: &verified,
+                    bundle: None,
+                    locks: Some(LockUpgradeInput {
+                        current: &lock,
+                        candidate: &lock,
+                    }),
+                })
+            })
+            .unwrap();
+        committed(&receipt);
+        let saved = s.running(lineage).unwrap();
+        assert_eq!(saved.revision, prior.revision + 1);
+        drop(s);
+        let s = SpaceInstance::open(Store::open(name).unwrap(), false).unwrap();
+        assert_eq!(s.running(lineage), Some(saved));
+        assert_eq!(s.installations(OWNER).unwrap(), [(prior.plan_hash, saved)]);
+        assert!(
+            s.store()
+                .admin_changes(0)
+                .unwrap()
+                .into_iter()
+                .any(|(batch, _, change)| {
+                    batch == saved.position
+                        && matches!(
+                            change,
+                            commonfabric_core_store::space::AdminChange::Install {
+                                writer_changes: Some(_),
+                                ..
+                            }
+                        )
+                })
+        );
+    }
+}
+
+#[test]
 fn apply_rolls_back_refused_work_and_uses_the_owners_fresh_event() {
     let s = create("apply", OWNER);
     let mut store = s.into_store().unwrap();
@@ -513,6 +579,7 @@ fn apply_rolls_back_refused_work_and_uses_the_owners_fresh_event() {
             Ok(following::Applied {
                 plan: &verified,
                 bundle: None,
+                locks: None,
             })
         })
         .unwrap();

@@ -145,7 +145,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       "runtime/shell/src/row/",
       "base/pattern-language/src/",
       "base/pattern-language/survey/",
-      "base/pattern-compiler/src/",
+      "base/pattern-language/test/",
     ],
   },
   {
@@ -181,7 +181,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       "runtime/core/exec/",
       "runtime/core/abi/",
       "runtime/client/src/",
-      "base/pattern-compiler/src/",
+      "base/pattern-language/test/",
       "tasks/cfc-spec-header.ts",
       "tasks/cfc-spec-snapshot.ts",
       "tasks/check-cfc-correspondence.ts",
@@ -312,6 +312,19 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       "mise.toml",
       "tasks/check-deno-pins.ts",
       "tasks/check.sh",
+    ],
+  },
+  {
+    name: "check-deno-tls",
+    kind: "gate",
+    run: denoTask("check-deno-tls"),
+    // CI installs the Deno that mise.toml pins, so the gate checks the pin.
+    // deno.jsonc grants the task its permissions.
+    reachedBy: [
+      ".github/actions/deno-setup/action.yml",
+      "deno.jsonc",
+      "mise.toml",
+      "tasks/check-deno-tls.ts",
     ],
   },
   {

@@ -45,14 +45,24 @@ pub(super) fn resolve(
     registry: &Registry,
     time: i64,
 ) -> Option<(Site, PrincipalId, Binding)> {
-    let plan = &installed.plan;
+    let verified = commonfabric_core_verify::verify_plan(&installed.plan).ok()?;
+    resolve_site(&verified, instance, id, registry, time)
+}
+
+fn resolve_site(
+    verified: &commonfabric_core_exec::VerifiedPlan,
+    instance: [u8; 32],
+    id: RuleId,
+    registry: &Registry,
+    time: i64,
+) -> Option<(Site, PrincipalId, Binding)> {
+    let plan = verified.executable();
     let rule = plan.rules.get(&id)?;
     let effect = EffectId(id.0);
     let def = plan.effects.get(&effect)?;
-    let (sink, binding) = registry.binding(installed.hash, effect, &def.sink)?;
+    let (sink, binding) = registry.binding(verified.hash(), effect, &def.sink)?;
     let installer = binding.demand_installer?;
-    let verified = commonfabric_core_verify::verify_plan(plan).ok()?;
-    let site = Site::from_plan(&verified, instance, id, &binding.name).ok()?;
+    let site = Site::from_plan(verified, instance, id, &binding.name).ok()?;
     if !matches!(rule.principal, RulePrincipal::InstalledBy)
         || !sink.repeatable
         || site.call_site != binding.site
@@ -111,31 +121,38 @@ impl Subscription {
         peer: &Peer,
         parameters: &[u8],
     ) -> Option<Vec<Activation>> {
-        let installed = self.current(live, peer, None)?;
+        Self::activation_for(
+            live,
+            self.instance(),
+            self.window.slot,
+            commonfabric_core_abi::view_parameters(parameters)?,
+            &self.missing_requests,
+            || self.current(live, peer, None),
+        )
+    }
+
+    fn activation_for(
+        live: &Live,
+        instance: [u8; 32],
+        slot: ViewId,
+        parameters: Vec<Literal>,
+        missing: &[RuleId],
+        current: impl Fn() -> Option<InstancePlan>,
+    ) -> Option<Vec<Activation>> {
+        let installed = current()?;
         let time = (now() / 1000 * 1000) as i64;
-        let parameters = commonfabric_core_abi::view_parameters(parameters)?;
         let mut calls = vec![];
         for (&id, rule) in &installed.plan.rules {
             let RuleTrigger::Demand { view } = rule.trigger else {
                 continue;
             };
-            let direct =
-                view == self.window.slot && installed.plan.queries[&rule.query].inputs.is_empty();
-            let dependent = native::input(&installed.plan, id).is_some_and(|input| {
-                installed.plan.views[&self.window.slot]
-                    .inputs
-                    .contains(&ViewInput::Binding { input })
-            });
-            if !direct && !dependent {
+            let direct = view == slot && installed.plan.queries[&rule.query].inputs.is_empty();
+            if !direct && !missing.contains(&id) {
                 continue;
             }
-            let Some((site, installer, binding)) = resolve(
-                &installed,
-                self.instance(),
-                id,
-                &live.application.effects,
-                time,
-            ) else {
+            let Some((site, installer, binding)) =
+                resolve(&installed, instance, id, &live.application.effects, time)
+            else {
                 continue;
             };
             if !live.core.role(installer).is_some_and(|r| r.can_write()) {
@@ -144,7 +161,7 @@ impl Subscription {
             calls.push(Activation {
                 id,
                 site,
-                installed: self.current(live, peer, None)?,
+                installed: current()?,
                 parameters: if direct { parameters.clone() } else { vec![] },
                 installer,
                 binding,
@@ -368,6 +385,59 @@ pub(super) fn outbox(store: Store) -> HostResult<Outbox> {
 }
 
 impl Live {
+    /// Recheck the live consumer at dispatch. A later release may have
+    /// replaced the request, closed the subscription, or revoked access.
+    pub(super) fn activate_missing(mut self, settings: &CreationPolicy) -> HostResult<Self> {
+        for (id, sub) in std::mem::take(&mut self.application.refresh_demand) {
+            if let Some((peer, request, missing)) = self
+                .engine
+                .as_ref()
+                .and_then(|e| e.missing_requests(id, sub))
+            {
+                let instance = request.instance.as_slice().try_into()?;
+                if peer.accepts_demand()
+                    && peer.read_access(&self).is_some_and(|r| r.can_read())
+                    && let Some(mut calls) = Subscription::activation_for(
+                        &self,
+                        instance,
+                        request.view,
+                        request.params,
+                        &missing,
+                        || {
+                            self.instance_plan(&peer, instance, None)
+                                .filter(|p| p.hash == request.plan)
+                        },
+                    )
+                {
+                    calls.retain(|call| missing.contains(&call.id));
+                    self = self.activate(&peer, sub, calls, settings)?;
+                }
+                continue;
+            }
+            let Some(subscriber) = self.subscribers.get(&id) else {
+                continue;
+            };
+            let Some(peer) = subscriber.peer.upgrade().filter(|p| p.accepts_demand()) else {
+                continue;
+            };
+            let Some(demand) = subscriber.demands.get(&sub).filter(|d| d.branch.is_none()) else {
+                continue;
+            };
+            let Some(read) = demand
+                .application
+                .as_ref()
+                .filter(|r| !r.missing_requests.is_empty())
+            else {
+                continue;
+            };
+            if let Some(mut calls) = read.activation(&self, &peer, &demand.parameters) {
+                calls.retain(|call| read.missing_requests.contains(&call.id));
+                self = self.activate(&peer, sub, calls, settings)?;
+            }
+        }
+        Ok(self)
+    }
+
     pub(in crate::directory) fn activate(
         mut self,
         peer: &Peer,
@@ -376,6 +446,9 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
         for call in calls {
+            if !peer.accepts_demand() {
+                break;
+            }
             self = self.activate_one(peer, sub, call, settings)?;
         }
         Ok(self)
@@ -416,7 +489,7 @@ impl Live {
             && overlay.upserts.is_empty()
             && overlay.deletes.is_empty()
             && let [request] = requests.as_slice()
-            && peer.active()
+            && peer.accepts_demand()
         {
             let key = DerivedRequestKey {
                 instance: target.instance,
@@ -455,15 +528,19 @@ impl Live {
                     sinks: self.application.effects.specs(),
                     subject: did,
                 };
-                let report = requests.fire(&mut outbox, &check, queued)?;
-                self.application.pending |= !report.outbox.is_empty();
-                changed = !report.changed.is_empty();
-                store = Self::install_batch(
-                    &mut self.engine,
-                    &mut self.application,
-                    outbox.into_store(),
-                    &report,
-                )?;
+                if peer.accepts_demand() {
+                    let report = requests.fire(&mut outbox, &check, queued)?;
+                    self.application.pending |= !report.outbox.is_empty();
+                    changed = !report.changed.is_empty();
+                    store = Self::install_batch(
+                        &mut self.engine,
+                        &mut self.application,
+                        outbox.into_store(),
+                        &report,
+                    )?;
+                } else {
+                    store = outbox.into_store();
+                }
             }
         }
         self.application.replenish(&mut store)?;
@@ -483,22 +560,29 @@ fn bucket_expiry(time_ms: u64, interval_ms: u64) -> ProviderExpiry {
     ProviderExpiry(Some((start.saturating_add(interval_ms - 1) / 1000) as i64))
 }
 
-impl Execution<'_> {
+pub(crate) struct Responses<'a> {
+    pub identity: &'a commonfabric_core_ir::identity::SpaceIdentity,
+    pub effects: &'a Registry,
+    pub can_write: &'a dyn Fn(PrincipalId) -> bool,
+}
+
+impl Responses<'_> {
     /// Read only the response for this viewer's current request key. This
     /// projection is side-effect free, including on one-shot reads.
-    pub(super) fn join_responses(
+    pub(crate) fn join_responses(
         &self,
-        installed: &InstancePlan,
+        verified: &commonfabric_core_exec::VerifiedPlan,
         policy: &BrowserPolicy,
         classes: &commonfabric_core_store::labels::LabelStore,
         caller: &commonfabric_core_exec::cfc::Session,
         world: &mut commonfabric_core_exec::World,
         labels: &mut LabelDictionary,
-    ) -> Option<ProviderExpiry> {
-        let plan = &installed.plan;
+    ) -> Option<(ProviderExpiry, Vec<RuleId>)> {
+        let plan = verified.executable();
         let instance = policy.instance;
         let time = (policy.time * 1000) as i64;
         let mut expiry = ProviderExpiry::default();
+        let mut missing = vec![];
         for (&id, rule) in &plan.rules {
             if !matches!(rule.trigger, RuleTrigger::Demand { .. }) {
                 continue;
@@ -515,12 +599,11 @@ impl Execution<'_> {
                 input,
                 relation: RelationId(id.0),
             };
-            let verified = commonfabric_core_verify::verify_plan(plan).ok()?;
             let result = Evaluator::new(
-                &verified,
+                verified,
                 world,
                 caller,
-                &self.application.identity,
+                self.identity,
                 &Default::default(),
                 &Default::default(),
             )
@@ -543,7 +626,7 @@ impl Execution<'_> {
                 continue;
             }
             let Some((site, installer, binding)) =
-                resolve(installed, instance, id, &self.application.effects, time)
+                resolve_site(verified, instance, id, self.effects, time)
             else {
                 slot.status(world, Some(Err("MissingPayer".into())), label);
                 continue;
@@ -552,7 +635,7 @@ impl Execution<'_> {
                 slot.status(world, Some(Err("Denied".into())), label);
                 continue;
             }
-            let sink = self.application.effects.specs().get(&binding.sink_id)?;
+            let sink = self.effects.specs().get(&binding.sink_id)?;
             let Some(class) = request_class(
                 classes,
                 labels,
@@ -562,11 +645,7 @@ impl Execution<'_> {
                 sink,
                 policy.time,
             )
-            .filter(|_| {
-                self.core
-                    .and_then(|core| core.role(installer))
-                    .is_some_and(|r| r.can_write())
-            }) else {
+            .filter(|_| (self.can_write)(installer)) else {
                 slot.status(world, Some(Err("Denied".into())), label);
                 continue;
             };
@@ -581,20 +660,22 @@ impl Execution<'_> {
             }
             let error =
                 at_limit(world, &site, &rule.budget, class, time).then(|| "Budget".to_owned());
-            // A budget window affects only a missing response.
-            if error.is_some()
-                && !world.rows.contains_key(&commonfabric_core_exec::RowKey {
-                    relation: slot.relation,
-                    id: commonfabric_core_ir::identity::Id::from_bytes(
-                        key.row_id(&self.application.identity),
-                    ),
-                })
-            {
-                expiry.include(bucket_expiry(time as u64, budget_interval_ms(&rule.budget)));
+            // A durable pending row already has a dispatcher. A missing
+            // response over budget limits reuse of the cached provider
+            // projection to the current budget interval.
+            if !world.rows.contains_key(&commonfabric_core_exec::RowKey {
+                relation: slot.relation,
+                id: commonfabric_core_ir::identity::Id::from_bytes(key.row_id(self.identity)),
+            }) {
+                if error.is_some() {
+                    expiry.include(bucket_expiry(time as u64, budget_interval_ms(&rule.budget)));
+                } else {
+                    missing.push(id);
+                }
             }
-            request.join(world, labels, &self.application.identity, slot, key, error)?;
+            request.join(world, labels, self.identity, slot, key, error)?;
         }
-        Some(expiry)
+        Some((expiry, missing))
     }
 }
 

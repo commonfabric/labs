@@ -15,9 +15,16 @@ import {
   sessionSocket,
   signSocketInvocation,
 } from "../src/host/transport.ts";
-import { didFromDigest, parseDid, SigningKey } from "../src/identity/mod.ts";
+import {
+  didFromDigest,
+  parseDid,
+  proveOpen,
+  SigningKey,
+} from "../src/identity/mod.ts";
 import {
   type Bytes,
+  coseSign1,
+  coseToBeSigned,
   decodeControl,
   decodeDescription,
   decodeResolution,
@@ -212,19 +219,14 @@ async function handshake(d: Deployment) {
       assert(
         challenge.kind === "challenge" && challenge.identity === d.identity,
       );
-      const text = new TextEncoder();
       const host = wrongOrigin ? "other.invalid" : new URL(socket.url).host;
-      const signature = d.key.sign(Uint8Array.of(
-        ...text.encode("cf-row/open\0"),
-        ...challenge.nonce,
-        ...text.encode(d.identity + host),
-      ));
+      const signature = proveOpen(d.key, challenge, host);
       if (!wrongOrigin) signature[signature.length - 1] ^= 1;
       socket.send(encodeControl({
         kind: "open",
         clientKind: "row",
         clientNonce: crypto.getRandomValues(new Uint8Array(16)),
-        signingKey: d.key.did,
+        signingKey: d.key.publicKey,
         signature,
         understands: ["base"],
         requires: ["base"],
@@ -665,7 +667,10 @@ export const List=pattern((s:PatternState<State>)=>({add:append(s),items:s.items
         requestId: 1,
         genesis: {
           ...genesis,
-          signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
+          spaceKey: signer.publicKey.toHex(),
+          signature: coseSign1(
+            signer.sign(coseToBeSigned(genesisSigningBytes(genesis))),
+          ).toHex(),
         },
       }));
       const reply = decodeSpaceMessage(await receive(owner));

@@ -1,5 +1,6 @@
 /** Shared cf-textarea rendering with scalar bindings for row hosts. */
 
+import { forwardActivation } from "@commonfabric/ui-handles";
 import { css, html } from "lit";
 import { property } from "lit/decorators.js";
 import { ifDefined } from "lit/directives/if-defined.js";
@@ -597,10 +598,15 @@ export class RowCFTextarea extends BaseElement {
 
     // Special handling for Enter key with modifiers
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
-      this.emit("cf-submit", {
-        value: this.getValue(),
-        name: this.name,
-      });
+      forwardActivation(
+        this,
+        event,
+        new CustomEvent("cf-submit", {
+          detail: { value: this.getValue(), name: this.name },
+          bubbles: true,
+          composed: true,
+        }),
+      );
     }
   }
 

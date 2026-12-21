@@ -11,7 +11,7 @@ import {
   type SettledState,
 } from "../protocol/mod.ts";
 import {
-  type PendingEvents,
+  PendingEvents,
   PendingEventsStore,
   type UnconfirmedAction,
 } from "./pending-events.ts";
@@ -66,6 +66,17 @@ async function sent(store: PendingEventsStore, now = 1) {
 }
 
 describe("pending-events", () => {
+  it("retires a preview and its dependent while retaining reply IDs", () => {
+    const queue = new PendingEvents();
+    for (const event of events()) queue.add(1, event);
+    queue.flush(1, new Map(), () => true);
+    queue.cancel("01");
+    expect(queue.spaceFor("01")).toBe("aa");
+    expect(queue.hasTransmission("01")).toBe(false);
+    expect(queue.hasTransmission("02")).toBe(false);
+    expect(queue.hasTransmission("03")).toBe(true);
+  });
+
   describe("CALL-18 journal recovery", () => {
     async function restart(reviewed = true) {
       const disk = storage();

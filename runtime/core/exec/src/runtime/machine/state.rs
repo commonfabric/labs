@@ -907,34 +907,33 @@ impl Machine<'_, '_, '_> {
                 ) {
                     return true;
                 }
-                let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
+                let (Some(id), Some((writer, contract))) = (self.handler, atom.writer()) else {
                     return false;
                 };
-                matches!(atom.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER)
-                    && self.handler.is_some_and(|id| {
-                        if atom.kind == atom_kind::REVIEWED_HANDLER {
-                            #[cfg(target_arch = "wasm32")]
-                            return false;
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if !self.environment.session.permits_template(
-                                self.environment.plan().hash(),
-                                id,
-                                self.ingress,
-                            ) {
-                                return false;
-                            }
-                        }
-                        let artifact = self.environment.plan().hash().0;
-                        u32::try_from(*value).is_ok_and(|symbol| {
-                            authorize_write(
-                                &Writer {
-                                    artifact,
-                                    symbol: id.0,
-                                },
-                                &[Writer { artifact, symbol }],
-                            )
-                        })
-                    })
+                if let Some(_contract) = contract {
+                    #[cfg(target_arch = "wasm32")]
+                    return false;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !self.environment.session.permits_template(
+                        self.environment.plan().hash(),
+                        id,
+                        self.ingress,
+                        &_contract,
+                    ) {
+                        return false;
+                    }
+                }
+                let artifact = self.environment.plan().hash().0;
+                authorize_write(
+                    &Writer {
+                        artifact,
+                        symbol: id.0,
+                    },
+                    &[Writer {
+                        artifact,
+                        symbol: writer.0,
+                    }],
+                )
             })
         })
     }

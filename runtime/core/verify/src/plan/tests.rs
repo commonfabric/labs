@@ -885,6 +885,16 @@ fn query_export_and_template_mutations() {
     mutation(&plan, UnknownHole(HoleId(9)), |plan| {
         plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: HoleId(9) };
     });
+    mutation(&plan, DuplicateReviewedTemplate, |plan| {
+        plan.interface.reviewed_writers.insert(HANDLE);
+        event_mut(plan).target = EventBindingTarget::Reviewed {
+            handler: HANDLE,
+            node: 0,
+            discloses: Default::default(),
+        };
+        plan.templates
+            .insert(TemplateId(9), plan.templates[&TEMPLATE].clone());
+    });
     mutation(&plan, InvalidEventBinding, |plan| {
         event_mut(plan).arguments.clear()
     });
@@ -3995,7 +4005,7 @@ fn collection_field_read_requires_both_relations() {
         target: RELATION,
     };
     let budget = schema::Budget::default();
-    let schema = Schema::new(&plan, &[], &budget).unwrap();
+    let schema = Schema::new(&plan, vec![], &budget).unwrap();
     let mut query = plan.queries[&QUERY].clone();
     query.inputs.extend([source.clone(), target.clone()]);
     query.parameters.push(Parameter {
@@ -4668,7 +4678,7 @@ fn only_control_bindings_can_establish_person_input() {
     events.insert("input".into(), event.clone());
     let direct = |plan: &ExecutablePlan| {
         let budget = schema::Budget::default();
-        let inputs = Schema::new(plan, &[], &budget)
+        let inputs = Schema::new(plan, vec![], &budget)
             .unwrap()
             .display_columns()
             .unwrap();
@@ -4766,7 +4776,9 @@ fn computations_and_captured_verb_state_cannot_read_display_columns() {
         let function = FunctionId(3);
         let check = |plan: &ExecutablePlan| {
             let budget = schema::Budget::default();
-            Schema::new(plan, &[], &budget).unwrap().display_columns()
+            Schema::new(plan, vec![], &budget)
+                .unwrap()
+                .display_columns()
         };
         event_mut(&mut plan)
             .arguments
@@ -5666,6 +5678,13 @@ fn reviewed_write_conditions_require_complete_mandatory_bindings() {
         .unwrap()
         .write_ceiling = Some(POLICY);
     for parameters in [
+        // A well-formed contract cannot name a handler the policy lacks.
+        vec![
+            text("Save"),
+            text("Surface"),
+            tuple.clone(),
+            AtomParameter::Int { value: 0 },
+        ],
         vec![text(""), text("Surface"), tuple.clone()],
         vec![text("Save"), text(""), tuple],
         vec![
@@ -6056,6 +6075,55 @@ fn t_lang_3_verifies_unicode_sets_and_only_numeric_predicates() {
             }
         },
     );
+}
+
+#[test]
+fn instance_spread_requires_an_installed_instance_input() {
+    let mut plan = fixture();
+    let interface = InterfaceId(7);
+    plan.interface.requires.insert(
+        interface,
+        MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        },
+    );
+    let ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::Instance { interface },
+    });
+    let input = InputId(22);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty,
+            kind: InputKind::Reference {
+                reads: Default::default(),
+                writes: Default::default(),
+            },
+            wish: None,
+            scope: None,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    plan.interface.delegate = Some(input);
+    mutation(&plan, InvalidBinding, |p| {
+        p.inputs.get_mut(&input).unwrap().wish = Some(WishSpec {
+            source: WishSource::Space,
+            name: "page".into(),
+        });
+    });
+    mutation(&plan, InvalidBinding, |p| {
+        p.inputs.get_mut(&input).unwrap().ty = ROW_REF;
+    });
+    mutation(&plan, InvalidBinding, |p| {
+        let contract = p.interface.requires.remove(&interface).unwrap();
+        p.interface.provides.insert(interface, contract);
+    });
 }
 
 #[test]

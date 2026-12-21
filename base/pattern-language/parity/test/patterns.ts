@@ -1,6 +1,6 @@
 /** Stages focused pattern tests with the declarations from each rewrite. */
 
-import { join } from "@std/path";
+import { fromFileUrl, join } from "@std/path";
 
 import { run } from "./native.ts";
 
@@ -44,43 +44,81 @@ export async function patternTests() {
       await Deno.copyFile(new URL(item.name, fixtures), target);
       if (/\.test\.tsx?$/.test(item.name)) entries.push(target);
     }
-    // Expose private helpers to the test patterns in the temporary bundle.
-    await Deno.writeTextFile(
-      join(dir, "main.tsx"),
-      await source("apps/lunch-poll/main.tsx") +
-        "\nexport { type SelectedProfile as Profile, selectedProfile };\n",
-    );
+    for (const file of ["main.tsx", "profile.fixture.tsx"]) {
+      await Deno.copyFile(
+        new URL("apps/lunch-poll/" + file, rewrites),
+        join(dir, file),
+      );
+    }
     for (const file of ["ui.tsx", "board.ts", "audit.ts"]) {
       await Deno.writeTextFile(
         join(dir, file),
         await source("apps/topics/" + file),
       );
     }
-    for (const file of ["model.ts", "cards.tsx"]) {
+    for (const file of ["model.ts", "cards.tsx", "inbox.ts"]) {
       await Deno.copyFile(
         new URL("system/home/" + file, rewrites),
         join(dir, file),
       );
     }
     await Deno.writeTextFile(join(dir, "paging.ts"), await paging());
-    const [output] = await run("cargo", [
-      "run",
-      "--quiet",
-      "--locked",
-      "--bin",
-      "cf",
-      "--",
-      "test",
-      "--json",
-      "--seed",
-      "42",
-      ...entries.sort(),
+    return await runTests(entries.sort());
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+async function runTests(entries: string[]) {
+  const [output] = await run("cargo", [
+    "run",
+    "--quiet",
+    "--locked",
+    "--bin",
+    "cf",
+    "--",
+    "test",
+    "--json",
+    "--seed",
+    "42",
+    ...entries,
+  ]);
+  return JSON.parse(output) as {
+    seed: number;
+    kind: string;
+    tests: { name: string; passed: boolean }[];
+  };
+}
+
+/** The pattern runner supplies the external references that the shell resolves. */
+export async function callbackTests() {
+  const dir = await Deno.makeTempDir();
+  try {
+    for (
+      const file of [
+        "model.ts",
+        "cards.tsx",
+        "inbox.ts",
+        "main.tsx",
+        "profile.fixture.tsx",
+      ]
+    ) {
+      await Deno.copyFile(
+        new URL("system/home/" + file, rewrites),
+        join(dir, file),
+      );
+    }
+    const test = join(dir, "profiles.test.tsx");
+    await Deno.copyFile(new URL("support/profiles.test.tsx", fixtures), test);
+    // Check session allocation, retention, grant decisions and writer refusals
+    // on the shipped fixtures as well as on the installed callback controls.
+    const chat = new URL("system/fabrichat/", rewrites);
+    return await runTests([
+      test,
+      ...["starts.test.tsx", "multispace.test.tsx"].map((name) =>
+        fromFileUrl(new URL(name, chat))
+      ),
     ]);
-    return JSON.parse(output) as {
-      seed: number;
-      kind: string;
-      tests: { name: string; passed: boolean }[];
-    };
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

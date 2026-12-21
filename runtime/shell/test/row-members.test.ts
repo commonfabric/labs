@@ -4,11 +4,13 @@ import {
   type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
+  type RowDriver,
 } from "@commonfabric/lib-shell/row";
 import type { Bytes, ResultValue } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { membersPanel } from "../src/row/members.ts";
+import { openDirectory } from "../src/row/membership.ts";
 import { installGlobals } from "./browser-globals.ts";
 
 const owner = new Uint8Array(32).fill(1);
@@ -146,6 +148,97 @@ async function review(
     restore();
   }
 }
+
+describe("openDirectory()", () => {
+  for (const inheritedList of [true, false]) {
+    const test = inheritedList
+      ? "reads the inherited list and submits the local verb to the wrapper"
+      : "reads the local list and pins the inherited verb to the provider";
+    it(test, async () => {
+      const provider = {
+        instance: "provider",
+        planHash: "page",
+        lineage: "line",
+      };
+      const local = { instance: "wrapper", planHash: "shell" };
+      const list = inheritedList ? provider : local;
+      const verb = inheritedList ? local : provider;
+      const description = {
+        planHash: local.planHash,
+        delegated: true,
+        exports: [
+          {
+            kind: "output",
+            name: "spaces",
+            id: 2,
+            origin: inheritedList ? provider : undefined,
+            rows: { kind: "record", fields: [{ id: 1 }] },
+          },
+          {
+            kind: "verb",
+            name: "acknowledgeSpaceAct",
+            id: 2,
+            origin: inheritedList ? undefined : provider,
+          },
+        ],
+      };
+      const fields = new Map<number, ResultValue>(
+        [principal, "membership", "Home", "owner"].map((value, i) => [
+          i,
+          { kind: "text", value },
+        ]),
+      );
+      const update = row(1, {
+        spaces: { kind: "array", items: [{ kind: "record", fields }] },
+      });
+      const driver = {
+        describe(instance: string) {
+          expect(instance).toBe(local.instance);
+          return description;
+        },
+        read(view: number, options: unknown, api: unknown) {
+          expect(view).toBe(2);
+          expect(options).toEqual({ instance: list.instance, projection: [1] });
+          expect(api).toBe(description);
+          return {
+            hasMore: false,
+            edits: [{ kind: "place", id: update.id, at: 0 }, update],
+          };
+        },
+        event(
+          handler: number,
+          _args: Bytes,
+          eventId: string,
+          binding: unknown,
+        ) {
+          return { handler, eventId, binding };
+        },
+        invoke(event: unknown) {
+          expect(event).toEqual({
+            handler: 2,
+            eventId: "event",
+            binding: { instance: verb.instance, planHash: verb.planHash },
+          });
+          return { kind: "committed" };
+        },
+      };
+      const directory = await openDirectory(
+        driver as unknown as RowDriver,
+        principal,
+        local.instance,
+      );
+      expect(await directory.spaces()).toEqual([{
+        did: principal,
+        membershipId: "membership",
+        name: "Home",
+        role: "owner",
+      }]);
+      expect((await directory.acknowledge("run", "step", "event")).kind).toBe(
+        "committed",
+      );
+    });
+  }
+});
 
 describe("membersPanel()", () => {
   for (const button of ["Revoke", "Grant"]) {

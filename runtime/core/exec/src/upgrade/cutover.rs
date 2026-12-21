@@ -288,6 +288,57 @@ impl GenerationChain {
     }
 }
 
+/// A validated chain of cutovers. Inspect the published bytes independently
+/// of whether the current verifier can admit their schema for execution.
+pub struct PublishedGeneration<'a> {
+    home: &'a Store,
+    chain: GenerationChain,
+}
+
+impl<'a> PublishedGeneration<'a> {
+    pub fn open(home: &'a Store, lineage: LineageId) -> Result<Self> {
+        Ok(Self {
+            home,
+            chain: GenerationChain::open(home, lineage)?,
+        })
+    }
+
+    pub fn hash(&self) -> PlanHash {
+        self.chain.anchor.plan
+    }
+
+    /// Only the selected generation can supply the root. Dependencies
+    /// can also live in the home store or an inherited generation.
+    pub fn plan_bytes(&self, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+        let current = self
+            .chain
+            .generations
+            .get(&self.chain.generation)
+            .unwrap_or(self.home);
+        let bytes = current.read(|s| s.plan_bytes(hash))?;
+        if bytes.is_some() || hash == self.hash() {
+            return Ok(bytes);
+        }
+        for store in self.chain.generations.values().chain([self.home]) {
+            if !std::ptr::eq(store, current)
+                && let Some(bytes) = store.read(|s| s.plan_bytes(hash))?
+            {
+                return Ok(Some(bytes));
+            }
+        }
+        crate::space_instance::following::release_bytes(self.home, hash)
+    }
+
+    pub fn succession_chain(&self) -> Result<Vec<succession::Installation>> {
+        UpgradeSpace::read_chain(
+            self.home,
+            self.chain.anchor.lineage,
+            self.chain.generation,
+            &self.chain.history,
+        )
+    }
+}
+
 /// Exclusive lineage view. The host keeps the generation directories with
 /// the home database and routes plan, relation and site reads through here.
 pub struct UpgradeSpace<'s> {
@@ -317,7 +368,9 @@ impl<'s> UpgradeSpace<'s> {
         }
         let executable = match verify_plan(&plan) {
             Ok(verified) if verified.hash() == anchor.plan => true,
-            Err(commonfabric_core_verify::PlanRejection::EventPrediction) => {
+            // A retained schema may supply rows for an upgrade even when
+            // its event or writer declarations no longer admit execution.
+            Err(_) => {
                 commonfabric_core_verify::PlanSchema::stored(&plan, anchor.plan)
                     .map_err(|_| Error::StalePlan)?;
                 false

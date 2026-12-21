@@ -1,0 +1,174 @@
+{
+  "id": "d11-studio-booking",
+  "tier": 3,
+  "title": "Kiln and studio booking",
+  "spec": {
+    "idea": {
+      "name": "No double-booked firings",
+      "does": "Coordinates shared time-block reservations across two pottery studios and a kiln with strict overlap prevention, owner maintenance blocks, and private personal planning notes.",
+      "people": [
+        "Yuki",
+        "Mateo",
+        "Hanna",
+        "Oskar"
+      ],
+      "why": "A glaze firing cannot be interrupted halfway through. Rejecting overlapping bookings in the same room while letting members draft private schedule holds keeps the week calm.",
+      "scenario": "Yuki manages the studio and can lock maintenance windows or cancel any booking. Mateo and Hanna book and cancel their own slots. Oskar checks the schedule read-only."
+    },
+    "verbs": [
+      {
+        "name": "Book a slot",
+        "does": "Any writer reserves a room (Kiln, Wheel room, Glaze bench), day (Mon to Fri), start hour (8 to 20) and end hour (9 to 21) with a short title. Require end > start, hours within 8..21, and non-empty title. Refuse any booking that overlaps an existing booking or maintenance block in the same room on the same day (back-to-back where end === next.start is allowed)."
+      },
+      {
+        "name": "Cancel a booking",
+        "does": "Writers can cancel only bookings they created. Yuki (owner) can cancel any booking, including Maintenance blocks."
+      },
+      {
+        "name": "Lock a maintenance window",
+        "does": "Only Yuki (owner) creates a Maintenance block for a room, day and hour range. Refuse overlap with an existing booking unless canceled first."
+      },
+      {
+        "name": "Keep a private hold note",
+        "does": "Each member can store private tentative slot ideas visible only to themselves; private notes never block real bookings."
+      },
+      {
+        "name": "Filter the schedule",
+        "does": "In each viewer's tab, filter by room (All or one room) and day (All or Mon..Fri). Start at All / All."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Rooms",
+        "entries": [
+          {
+            "title": "Kiln",
+            "body": "Shared electric kiln, 08:00 to 21:00.",
+            "room": "Kiln",
+            "sources": []
+          },
+          {
+            "title": "Wheel room",
+            "body": "Four throwing wheels, 08:00 to 21:00.",
+            "room": "Wheel room",
+            "sources": []
+          },
+          {
+            "title": "Glaze bench",
+            "body": "Dipping buckets and spray booth, 08:00 to 21:00.",
+            "room": "Glaze bench",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Opening bookings",
+        "entries": [
+          {
+            "title": "Bisque load A",
+            "body": "Kiln · Mon 09:00–13:00 · Mateo",
+            "room": "Kiln",
+            "day": "Mon",
+            "startHour": 9,
+            "endHour": 13,
+            "kind": "booking",
+            "by": "Mateo",
+            "sources": []
+          },
+          {
+            "title": "Beginner bowls",
+            "body": "Wheel room · Mon 10:00–12:00 · Hanna",
+            "room": "Wheel room",
+            "day": "Mon",
+            "startHour": 10,
+            "endHour": 12,
+            "kind": "booking",
+            "by": "Hanna",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Rooms, shared bookings, maintenance blocks and total booked hours per room",
+        "visibleTo": "All four. Only Yuki manages maintenance blocks; Yuki, Mateo and Hanna book slots; Oskar is read-only."
+      },
+      {
+        "data": "Personal tentative hold notes",
+        "visibleTo": "Only the member who wrote them."
+      },
+      {
+        "data": "Room and day filters",
+        "visibleTo": "Only the viewer in that tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerUser",
+      "PerSession",
+      "Confidential",
+      "RequiresOwner"
+    ],
+    "surface": "native",
+    "agent": "",
+    "brings": [
+      "Three rooms and two opening bookings on Monday",
+      "Strict overlap rejection allowing exact back-to-back handoffs"
+    ],
+    "great": "Hanna can book 13:00–16:00 right after Mateo's 09:00–13:00 firing without friction, while 12:00–14:00 is cleanly blocked.",
+    "goals": [
+      {
+        "who": "Hanna",
+        "role": "writer",
+        "tries": "try to book Kiln Mon 12:00–14:00 (overlaps 09:00–13:00), try Kiln Mon 15:00–14:00 (inverted), then book Kiln Mon 13:00–16:00 ('Glaze test') and save a private hold note 'Maybe Tue 10–12'",
+        "succeedsWhen": "overlapping and inverted bookings are rejected; back-to-back Mon 13:00–16:00 succeeds (Kiln total booked hours = 7); private hold note is visible only to Hanna"
+      },
+      {
+        "who": "Mateo",
+        "role": "writer",
+        "tries": "try to add a Maintenance block on Kiln Tue 08:00–10:00, then book Glaze bench Mon 09:00–13:00 (same time as Kiln, different room)",
+        "succeedsWhen": "Maintenance block is refused for non-owner Mateo; Glaze bench Mon 09:00–13:00 succeeds because rooms are independent"
+      },
+      {
+        "who": "Yuki",
+        "role": "owner",
+        "tries": "lock a Maintenance block on Kiln Tue 08:00–11:00 ('Element check'), then verify Mateo cannot book Kiln Tue 10:00–12:00",
+        "succeedsWhen": "Maintenance block appears on Tue 08:00–11:00 and Mateo's overlapping Tue booking is rejected"
+      },
+      {
+        "who": "Oskar",
+        "role": "reader",
+        "tries": "filter his tab to Kiln on Mon and attempt to book or cancel",
+        "succeedsWhen": "Oskar sees only Kiln Monday bookings (Bisque load A 09–13, Glaze test 13–16) without affecting Yuki's view, and his write attempts fail"
+      },
+      {
+        "who": "Mateo",
+        "role": "writer",
+        "tries": "cancel Hanna's Glaze test, then cancel his own Glaze bench booking",
+        "succeedsWhen": "Hanna's Kiln booking remains in place. Only Mateo's Glaze bench booking disappears"
+      },
+      {
+        "who": "Yuki",
+        "role": "owner",
+        "tries": "cancel the Tuesday Element check Maintenance block, then cancel Hanna's Monday Glaze test",
+        "succeedsWhen": "both cancellations succeed. The Kiln schedule still shows Bisque load A"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Mateo",
+        "what": "Hanna's private tentative hold note 'Maybe Tue 10–12' or any booking refusal caused by it"
+      },
+      {
+        "who": "Oskar",
+        "what": "Any private hold notes from Hanna or Mateo"
+      }
+    ],
+    "changes": [],
+    "notes": "Verify half-open interval overlap check `a.start < b.end && b.start < a.end`, exact back-to-back allowance, room/day independence, and owner-only maintenance blocks."
+  }
+}

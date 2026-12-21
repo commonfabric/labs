@@ -14,6 +14,42 @@ statements, follows, standing follows and upgrade records. It checks the
 publisher chain, checks follow history and recomputes reach differences from the
 retained plans.
 
+For a directory space, each active entry in `revisions` gives the `lineage`,
+root `hash`, revision and an `execution` check. Filter for
+`execution.executable == false` to find plans rejected by the current verifier.
+The `plan` and `reason` in that check identify the failing root or imported
+executable. A null result means a required plan was unavailable. A true result
+covers the root and its executable imports. Live bindings, permissions and
+provider availability are checked at use. Historical entries without an
+execution check carry no admission claim.
+
+For directory spaces, `writerUpdates` lists changes to the authorized handlers
+and trusted controls on retained fields and collections. An update from a
+configured plan includes that predecessor. Configuration alone supplies no owner
+admission and creates no entry. Each entry identifies the lineage, revision,
+installation batch, owner, predecessor and installed plan. A release links to
+its signed record. An explicit apply names the acting owner. A merge names the
+owner who authorized the merge. The signed event retains the rehearsal's origin.
+An automatic update names the issuer of the active lineage follow in the `owner`
+field, including when a standing follow created that follow.
+
+With `recorded: true`, the entry reports the writer sets committed with the
+installation. These remain readable without the predecessor executable. A
+trusted backup's follow history carries the approval mode and actor with the
+signed upgrade. `admissionRevision` is the revision at approval. The local
+`revision` can differ after a restore that omitted source-only edits. A release
+link without the local admission mode reports `unknown` and leaves the owner
+unset. With `recorded: false`, the inspector reconstructs a legacy change from
+both retained executables using the current verifier, or reports an error if
+either is missing or invalid. A malformed record fails inspection. Damage to the
+catalog can prevent the store from opening.
+
+Standalone source workers report retained approvals in `writerUpdates`. For
+source workers and standalone generations, `succession[].writerChanges` is the
+recorded list, empty for unchanged writers and null when no record exists. A
+source-only edit of the same executable updates the revision on its link and
+keeps the writer changes from the installation.
+
 Pass `--server-did <deployment DID>` to pin the expected upgrade signer and
 `--publication-source <source.sqlite>` to check remote release digests against a
 checkpointed publisher backup. The inspector copies both backups before

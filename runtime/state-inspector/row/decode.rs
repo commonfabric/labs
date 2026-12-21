@@ -2,7 +2,9 @@
 //! recover journals on open, so the input backup never enters this process.
 
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::executable_hash;
+use commonfabric_core_ir::plan::{
+    PlanHash, SubPlanTarget, decode_hashed_executable, executable_hash,
+};
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
     binding::{Row, Store},
@@ -13,6 +15,7 @@ use commonfabric_core_store::{
     outbox::{Egress, Reservation},
     schema::Value,
 };
+use commonfabric_core_verify::InstalledPlan;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value as Json, json};
 use std::{collections::BTreeMap, error::Error};
@@ -22,6 +25,61 @@ mod sections;
 use commonfabric_core_identity::MlDsa65Did;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+// Visit only executable references. A bundle can also contain unused
+// declarations whose admission has no bearing on the active root.
+fn execution(
+    lineage: commonfabric_core_ir::plan::LineageId,
+    root: PlanHash,
+    read: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Vec<u8>>>,
+) -> Result<Json> {
+    let mut stack = vec![(root, None::<Vec<u8>>)];
+    let mut checked = BTreeMap::new();
+    while let Some((hash, pending)) = stack.pop() {
+        if checked.contains_key(&hash) {
+            continue;
+        }
+        if let Some(bytes) = pending {
+            let dependencies = checked.values().collect::<Vec<_>>();
+            match InstalledPlan::install_with_imports(&bytes, hash, &dependencies) {
+                Ok(plan) => {
+                    checked.insert(hash, plan);
+                }
+                Err(reason) => {
+                    return Ok(
+                        json!({"executable":false,"plan":hex(&hash.0),"reason":reason.to_string()}),
+                    );
+                }
+            }
+            continue;
+        }
+        let Some(bytes) = following::retained(read(hash))? else {
+            return Ok(
+                json!({"executable":null,"plan":hex(&hash.0),"reason":"Missing retained plan"}),
+            );
+        };
+        let Ok((plan, actual)) = decode_hashed_executable(&bytes) else {
+            return Ok(
+                json!({"executable":false,"plan":hex(&hash.0),"reason":"Invalid executable"}),
+            );
+        };
+        if actual != hash {
+            return Ok(json!({"executable":false,"plan":hex(&hash.0),"reason":"Hash mismatch"}));
+        }
+        if hash == root && plan.header.lineage != lineage {
+            return Ok(
+                json!({"executable":false,"plan":hex(&hash.0),"reason":"Wrong root lineage"}),
+            );
+        }
+        stack.push((hash, Some(bytes)));
+        for sub in plan.sub_plans.values() {
+            if let SubPlanTarget::Plan { hash } = sub.target {
+                stack.push((hash, None));
+            }
+        }
+    }
+    Ok(json!({"executable":true}))
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -84,6 +142,8 @@ fn main() -> Result<()> {
         .transpose()?;
     let mut changes = Vec::new();
     let mut versions = Vec::new();
+    let writer_updates;
+    let mut worker_links = BTreeMap::new();
     let mut creators = BTreeMap::new();
     let mut active = None;
     let store = if store.space_genesis()?.is_some() {
@@ -103,11 +163,12 @@ fn main() -> Result<()> {
                 "before":c.before.map(|v|v as u8),"role":c.after.map(|v|v as u8)}));
         }
         let actor = PrincipalId(owner);
+        writer_updates = following::writer_updates(&space, actor)?;
         for item in space
             .lineages(actor)
             .map_err(|_| "Missing lineage history")?
         {
-            versions.push(json!({"lineage":hex(&item.lineage.0),"hash":hex(&item.plan_hash.0),"revision":item.revision}));
+            versions.push(json!({"lineage":hex(&item.lineage.0),"hash":hex(&item.plan_hash.0),"revision":item.revision,"execution":execution(item.lineage, item.plan_hash, |hash| space.executable_bytes(hash))?}));
         }
         for item in space
             .instances(actor)
@@ -121,6 +182,7 @@ fn main() -> Result<()> {
         active = space.branches(actor).ok();
         space.into_store()?
     } else {
+        writer_updates = following::worker_updates(&store, &mut worker_links)?;
         store
     };
     let mut store = store;
@@ -150,8 +212,27 @@ fn main() -> Result<()> {
         });
         let lineage = hex(&p.header.lineage.0);
         if !history.contains_key(&lineage) {
-            let versions=store.source_history(hash)?.into_iter().enumerate().map(|(position,(plan,bundle))|
-                json!({"lineage":lineage,"position":position,"plan":hex(&plan.0),"bundle":hex(&bundle)})).collect::<Vec<_>>();
+            // Match the latest occurrences first. A legacy prefix can
+            // include the same executable as a later accepted install.
+            let mut versions = store
+                .source_history(hash)?
+                .into_iter()
+                .enumerate()
+                .rev()
+                .map(|(position, (plan, bundle))| {
+                    let record = worker_links
+                        .get_mut(&(p.header.lineage.0, plan.0))
+                        .and_then(Vec::pop);
+                    let mut entry = json!({"lineage":lineage, "position":position,
+                        "plan":hex(&plan.0),"bundle":hex(&bundle), "writerChanges":null});
+                    if let Some(record) = record {
+                        entry["writerChanges"] = record["writerChanges"].clone();
+                        entry["revision"] = record["revision"].clone();
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>();
+            versions.reverse();
             history.insert(lineage.clone(), versions);
         }
         let key = hex(&hash.0);
@@ -245,7 +326,7 @@ fn main() -> Result<()> {
     let mut report = json!({"space":space_id.map(|id|MlDsa65Did::from_digest(id).as_str().to_owned()),
         "memberChanges":changes,"dictionary":dictionary,"plans":plans,"relations":relations,"batchLog":batches,
         "branches":branches,"sources":sources,"modules":modules,
-        "succession":history.values().flatten().collect::<Vec<_>>()});
+        "writerUpdates":writer_updates,"succession":history.values().flatten().collect::<Vec<_>>()});
     sections::read(&db, &mut report)?;
     report["batchHead"] = sections::position(head.batch);
     report["generation"] = sections::position(head.generation);
@@ -264,9 +345,11 @@ fn main() -> Result<()> {
     for (lineage, versions) in history {
         if !revisions.iter().any(|v| v["lineage"] == lineage) {
             for entry in versions {
-                revisions.push(
-                    json!({"lineage":lineage,"revision":entry["position"].as_u64().unwrap()+1,"hash":entry["plan"]}),
-                );
+                let revision = entry
+                    .get("revision")
+                    .cloned()
+                    .unwrap_or_else(|| json!(entry["position"].as_u64().unwrap() + 1));
+                revisions.push(json!({"lineage":lineage,"revision":revision,"hash":entry["plan"]}));
             }
         }
     }

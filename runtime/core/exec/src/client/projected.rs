@@ -276,7 +276,7 @@ fn hidden_region(
                     } else {
                         &[]
                     };
-                    let base = eval.delivered_slot(query, 0, args);
+                    let base = eval.delivered_slot(query, 0, args)?;
                     let derived;
                     let output = match eval
                         .delivered_window(query, window, args, labels, BUDGET, counters)?
@@ -450,7 +450,13 @@ impl Windows {
                 _ => return Err(Refusal::InvalidInput),
             };
             let child = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
-            if interface.is_some_and(|id| !host.accepts_slot(id, &child)) {
+            if interface.is_some_and(|id| {
+                if matches!(site, TemplateNode::MemberView { .. }) {
+                    !host.accepts_mount(id, &child)
+                } else {
+                    !host.accepts_slot(id, &child)
+                }
+            }) {
                 return Err(Refusal::Refused);
             }
             let scalar = if let TemplateNode::Application { sub_plan, .. } = site
@@ -505,6 +511,8 @@ impl Windows {
                         plan: &host,
                         world: &world,
                         delivered: Some((&owner_images[&m.parent], &[])),
+                        // Query IDs and their room guards belong to one plan.
+                        empty_rooms: None,
                         ..*evaluator
                     };
                     &nested

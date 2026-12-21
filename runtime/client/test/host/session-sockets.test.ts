@@ -4,13 +4,21 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { SessionSockets } from "../../src/host/session-sockets.ts";
+import {
+  rememberServerKey,
+  SessionSockets,
+  welcomeServerKey,
+} from "../../src/host/session-sockets.ts";
+import { PresenceBridge } from "../../src/presence/bridge.ts";
 import {
   type Bytes,
+  coseSign1,
   decodeClientMessage,
   decodeControl,
+  decodePresence,
   encodeControl,
   encodeMessage,
+  encodePresence,
   FrameReader,
   FrameWriter,
   type Welcome,
@@ -20,7 +28,7 @@ import { encodeMicro } from "../../src/trusted/interaction.ts";
 const url = new URL("wss://example.test/session");
 const principal = "a".repeat(57);
 const nonce = new Uint8Array(16);
-const signature = new Uint8Array(5261);
+const signature = new Uint8Array(3309);
 const challenge = encodeControl({
   kind: "challenge",
   nonce,
@@ -35,8 +43,8 @@ const proof = encodeControl({
   understands: ["base", "release-session"],
   requires: ["base"],
   clientNonce: nonce,
-  signingKey: principal,
-  signature,
+  signingKey: new Uint8Array(1952),
+  signature: coseSign1(signature),
   chain: [],
 });
 const welcome: Welcome = {
@@ -49,7 +57,7 @@ const welcome: Welcome = {
   retryWindowMs: 100n,
   limits: { message: 65536, window: 50, eventsPerSecond: 1 },
   token: new Uint8Array(32),
-  serverSignature: signature,
+  serverSignature: coseSign1(signature),
 };
 
 /** Records real envelopes and supplies each handshake message separately. */
@@ -104,6 +112,83 @@ function fixture() {
   }
   return { open, peers, pool };
 }
+
+/** The key a server sends in the first `welcome` of a connection. */
+const serverKey = new Uint8Array(1952).fill(7);
+
+/**
+ * Opens a login and then a device on one connection, as the shell does. With
+ * `keep`, the login keeps the key of its `welcome` while it is in session, as
+ * a session does once it has verified that `welcome`.
+ */
+function loginThenDevice(keep = false) {
+  const { open, peers } = fixture();
+  const login = open(true);
+  const [remote] = peers;
+  remote.authenticate(0, { serverKey });
+  const first = decodeControl(login.received[0]);
+  if (first.kind !== "welcome") throw new Error("Expected a welcome");
+  if (keep) rememberServerKey(login.channel, first);
+  login.channel.close();
+  remote.acknowledge(0);
+  const device = open();
+  remote.authenticate(1);
+  const later = decodeControl(device.received[0]);
+  if (later.kind !== "welcome") throw new Error("Expected a welcome");
+  return { login: login.channel, device: device.channel, first, later, open };
+}
+
+describe("welcomeServerKey()", () => {
+  it("returns the key that a welcome carries", () => {
+    const { login, first } = loginThenDevice();
+
+    expect(welcomeServerKey(login, first)).toEqual(serverKey);
+  });
+
+  it("returns undefined for a later welcome where no session kept the key", () => {
+    const { device, later } = loginThenDevice();
+
+    expect(later.serverKey).toBeUndefined();
+    expect(welcomeServerKey(device, later)).toBeUndefined();
+  });
+
+  it("returns the key that the connection's first session kept, for a later session", () => {
+    const { device, later } = loginThenDevice(true);
+
+    expect(welcomeServerKey(device, later)).toEqual(serverKey);
+  });
+
+  it("returns undefined for a session on another connection", () => {
+    const { later, open } = loginThenDevice(true);
+    const other = open(true).channel;
+
+    expect(welcomeServerKey(other, later)).toBeUndefined();
+  });
+
+  it("returns the key kept for a socket that carries one session", () => {
+    const socket = new EventTarget() as WebSocket;
+    const { first, later } = loginThenDevice();
+    rememberServerKey(socket, first);
+
+    expect(welcomeServerKey(socket, later)).toEqual(serverKey);
+  });
+
+  it("returns undefined for a welcome with no key and no socket", () => {
+    const { later } = loginThenDevice();
+
+    expect(welcomeServerKey(undefined, later)).toBeUndefined();
+  });
+});
+
+describe("rememberServerKey()", () => {
+  it("keeps no key from a welcome that carries none", () => {
+    const { device, later, open } = loginThenDevice();
+    rememberServerKey(device, later);
+    const third = open().channel;
+
+    expect(welcomeServerKey(third, later)).toBeUndefined();
+  });
+});
 
 describe("SessionSockets", () => {
   describe("instance members", () => {
@@ -181,6 +266,74 @@ describe("SessionSockets", () => {
         open();
         remote.authenticate(3);
         expect(peers.length).toBe(1);
+      });
+
+      it("routes presence writes and clears once on each channel", () => {
+        const { open, peers } = fixture();
+        const devices = [open(), open()];
+        const [remote] = peers;
+        for (const [slot, device] of devices.entries()) {
+          remote.authenticate(slot, {
+            offers: [...welcome.offers!, "presence"],
+            limits: {
+              ...welcome.limits,
+              presence: {
+                maxPresenceBytes: 16,
+                maxPresenceRatePerSec: 20,
+                maxRoomEntries: 4,
+                maxPrincipalRoomEntries: 2,
+                presenceFlushIntervalMs: 8,
+              },
+            },
+          });
+          const session = decodeControl(device.received[0]);
+          if (session.kind !== "welcome") throw new Error("Expected welcome");
+          const frames: ((time: number) => void)[] = [];
+          const bridge = new PresenceBridge(
+            session,
+            (bytes) => {
+              device.channel.send(bytes);
+              return true;
+            },
+            () => {},
+            () => {},
+            (frame) => frames.push(frame),
+          );
+          const publication = {
+            kind: "present",
+            room: {
+              space: "01".repeat(32),
+              ownerKind: "instance",
+              owner: "02".repeat(32),
+              field: 7,
+              channel: "field",
+            },
+            subId: 1,
+            label: Uint8Array.of(1),
+          } as const;
+          const route = slot ? { session: slot } : {};
+          const value = Uint8Array.of(slot);
+          const before = remote.sent.length;
+          bridge.update([{ ...publication, value }]);
+          frames.shift()!(0);
+          expect(decodePresence(remote.sent.at(-1)!)).toEqual({
+            ...publication,
+            ...route,
+            value,
+          });
+          bridge.update([publication]);
+          frames.shift()!(50);
+          expect(decodePresence(remote.sent.at(-1)!)).toEqual({
+            ...publication,
+            ...route,
+          });
+          expect(() =>
+            device.channel.send(
+              encodePresence({ ...publication, session: 1 }),
+            )
+          ).toThrow();
+          expect(remote.sent).toHaveLength(before + 2);
+        }
       });
 
       it("preserves the authenticated interaction bytes and rejects a foreign slot", () => {

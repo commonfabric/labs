@@ -316,7 +316,7 @@ fn reload_features(path: PathBuf, sessions: Sessions) -> std::io::Result<impl Fu
         while hup.recv().await.is_some() {
             match Config::read(&path) {
                 Ok(config) => sessions.set_features(config.features),
-                Err(e) => eprintln!("Feature reload failed: {e}"),
+                Err(e) => crate::auth::log_error("Feature reload failed", e),
             }
         }
     })

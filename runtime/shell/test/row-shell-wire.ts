@@ -21,7 +21,7 @@ import {
   sessionSocket,
   signSocketInvocation,
 } from "../../client/src/host/transport.ts";
-import { parseDid } from "../../client/src/identity/mod.ts";
+import { didFromPublicKey, parseDid } from "../../client/src/identity/mod.ts";
 import type { InvitationClient } from "../src/row/mod.ts";
 
 /** The native directory and its pinned signing principal. */
@@ -67,7 +67,7 @@ export async function open(
     challenge,
     core ?? undefined,
   );
-  assert(proof.message.signingKey !== device.principal);
+  assert(didFromPublicKey(proof.message.signingKey) !== device.principal);
   assert(proof.message.chain.length === 1);
   socket.send(encodeControl(proof.message));
   const reply = decodeControl(await receive(socket));

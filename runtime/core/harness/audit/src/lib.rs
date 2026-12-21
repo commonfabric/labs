@@ -11,7 +11,7 @@ mod usage;
 
 use std::{collections::BTreeMap, path::Path};
 
-use commonfabric_core_identity::verify_principal_signature;
+use commonfabric_core_identity::jose::Jws;
 use harness_records::*;
 use serde::Serialize;
 
@@ -67,10 +67,20 @@ fn verify(directory: &Path, signer: Option<&str>) -> Result<(Verified, Records)>
             && seal.digest == ExportSeal::chain(&digests),
         "RUN-19: broken export hash chain",
     )?;
-    let proof = hex::decode(&seal.proof).map_err(|_| "RUN-19: malformed proof")?;
+    // The key has to be the one the stated signer is derived from.
+    let jwk = &seal.header.jwk;
+    let verified_signer = Jws {
+        protected: &seal.protected,
+        key_type: &jwk.kty,
+        algorithm: &jwk.alg,
+        public_key: &jwk.public,
+        signature: &seal.signature,
+    }
+    .verify(&seal.statement())
+    .ok();
     require(
         signer.is_none_or(|pin| pin == seal.signer)
-            && verify_principal_signature(&seal.signer, &seal.statement(), &proof).is_ok(),
+            && verified_signer.is_some_and(|signer| signer.as_str() == seal.signer),
         "RUN-19: invalid signer or signature",
     )?;
     Ok((verified, root))

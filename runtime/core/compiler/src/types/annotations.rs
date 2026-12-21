@@ -1,6 +1,26 @@
 //! Written types, instantiation, and the boundary between decoded and stored data.
 use super::*;
 
+/// Combining two declarations of the same field keeps an independent
+/// gesture requirement from either declaration. All other details must match.
+fn merge_field(fields: &mut Fields, name: String, mut field: Field) -> bool {
+    if let Some(prior) = fields.get_mut(&name) {
+        if prior == &field {
+            return true;
+        }
+        for value in [&mut *prior, &mut field] {
+            for (role, _) in &mut value.attributes {
+                if role == "pairedContract" {
+                    *role = "uiContract".into();
+                }
+            }
+        }
+        return prior == &field;
+    }
+    fields.insert(name, field);
+    true
+}
+
 // LANG-9 orders the wrappers from the outside in. Policy types keep
 // their relative order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,6 +58,17 @@ fn wrapper(name: &str) -> Option<Wrapper> {
         "Default" => Wrapper::Default,
         _ => return None,
     })
+}
+
+// Cfc fields arrive in key order and nested wrappers in declaration
+// order. Compare each adjacent writer and UI contract in the same order
+// as TrustedActionWrite after expanding all aliases.
+fn order_writer_contract(attributes: &mut [(String, Option<Ty>)]) {
+    for i in 1..attributes.len() {
+        if attributes[i - 1].0 == "uiContract" && attributes[i].0 == "WriteAuthorizedBy" {
+            attributes.swap(i - 1, i);
+        }
+    }
 }
 
 impl Ty {
@@ -171,13 +202,12 @@ impl<'a> Checker<'a, '_> {
                         };
                         c.charge_type(&t)?;
                         for (name, field) in fs.iter() {
-                            if fields.get(name).is_some_and(|old| old != field) {
+                            if !merge_field(&mut fields, name.clone(), field.clone()) {
                                 return Err(c.bad(
                                     operand.span(),
                                     &format!("incompatible intersection field {name}"),
                                 ));
                             }
-                            fields.insert(name.clone(), field.clone());
                         }
                     }
                     T::Record(fields.into())
@@ -241,17 +271,31 @@ impl<'a> Checker<'a, '_> {
                                     item.as_ts_type()
                                         .ok_or_else(|| c.bad(s, "expected a write policy"))?,
                                 )?;
-                                let [(name, Some(writer @ (T::Writer(_) | T::ReviewedWriter(_))))] =
-                                    &c.attributes[start..]
-                                else {
-                                    return Err(
-                                        c.error(s, "expected a single writer policy over unknown")
-                                    );
-                                };
-                                if ty != T::Opaque || name != "WriteAuthorizedBy" {
-                                    return Err(c.error(s, "expected a writer policy over unknown"));
+                                order_writer_contract(&mut c.attributes[start..]);
+                                let invalid =
+                                    || c.error(s, "expected a single writer policy over unknown");
+                                if ty != T::Opaque {
+                                    return Err(invalid());
                                 }
-                                writers.push(writer.clone());
+                                let writer = match &c.attributes[start..] {
+                                    [
+                                        (
+                                            name,
+                                            Some(writer @ (T::Writer(_) | T::ReviewedWriter(..))),
+                                        ),
+                                    ] if name == "WriteAuthorizedBy" => writer.clone(),
+                                    [(name, Some(T::Writer(key))), (role, Some(contract))]
+                                        if name == "WriteAuthorizedBy"
+                                            && matches!(
+                                                role.as_str(),
+                                                "pairedContract" | "uiContract"
+                                            ) =>
+                                    {
+                                        T::ReviewedWriter(key.clone(), contract.clone().into())
+                                    }
+                                    _ => return Err(invalid()),
+                                };
+                                writers.push(writer);
                                 c.attributes.truncate(start);
                             }
                             if writers.is_empty() {
@@ -466,11 +510,21 @@ impl<'a> Checker<'a, '_> {
         mut fields: Fields,
         policy_metadata: bool,
     ) -> Result<Fields> {
+        let mut declared = Set::new();
         for prop in props {
             let TSSignature::TSPropertySignature(p) = prop else {
                 return Err(self.bad(prop.span(), "write a named field"));
             };
             let name = self.property_key(&p.key)?;
+            if name.starts_with("[UI.") {
+                return Err(self.error(
+                    p.span,
+                    "write a named presentation only on a pattern result",
+                ));
+            }
+            if !declared.insert(name.clone()) {
+                return Err(self.error(p.span, &format!("duplicate field `{name}`")));
+            }
             if name == "[TITLE]" {
                 return Err(self.error(p.span, "write [TITLE] only in a pattern result"));
             }
@@ -488,6 +542,7 @@ impl<'a> Checker<'a, '_> {
             let mut attributes = std::mem::replace(&mut self.attributes, outer);
             self.check_wrapper_order(written, &attributes)?;
             attributes.retain(|(n, _)| n != "Writable");
+            order_writer_contract(&mut attributes);
             let default = attributes.iter().any(|(n, _)| n == "Default");
             if attributes.iter().any(|(n, _)| n == "Presence") {
                 let mut pending = vec![&ty];
@@ -504,6 +559,7 @@ impl<'a> Checker<'a, '_> {
                         | T::String
                         | T::Bool
                         | T::Int
+                        | T::IntLiteral(_)
                         | T::Principal
                         | T::Bytes
                         | T::Literal(_)
@@ -524,8 +580,8 @@ impl<'a> Checker<'a, '_> {
                 }
                 if attributes.iter().any(|(n, t)| {
                     n == "WriteAuthorizedBy"
-                        || n == "uiContract"
-                        || matches!(t, Some(T::Writer(_) | T::ReviewedWriter(_)))
+                        || matches!(n.as_str(), "uiContract" | "pairedContract")
+                        || matches!(t, Some(T::Writer(_) | T::ReviewedWriter(..)))
                 }) {
                     return Err(Diagnostic::at(
                         &self.file,
@@ -546,11 +602,10 @@ impl<'a> Checker<'a, '_> {
                 readonly: p.readonly,
                 default,
             };
-            if fields.get(&name).is_some_and(|parent| parent != &field) {
+            if !merge_field(&mut fields, name.clone(), field) {
                 let message = format!("keep the inherited type and wrappers of `{name}` unchanged");
                 return Err(self.error(p.span, &message));
             }
-            fields.insert(name, field);
         }
         Ok(fields)
     }
@@ -558,7 +613,23 @@ impl<'a> Checker<'a, '_> {
         if let Some(n) = k.static_name() {
             return Ok(n.into_owned());
         }
+        if let PropertyKey::StaticMemberExpression(member) = k
+            && !member.optional
+            && let Expression::Identifier(id) = member.object.get_inner_expression()
+            && matches!(self.origin(id), Some(Origin::Author(n)) if n == "UI")
+            && matches!(self.identifier(id)?, T::Author(_))
+        {
+            let target =
+                commonfabric_core_ir::plan::UiTarget::member(member.property.name.as_str())
+                    .ok_or_else(|| self.bad(k.span(), "unknown UI target"))?;
+            let name = target.name().to_owned();
+            self.facts
+                .presentations
+                .insert((self.file.clone(), k.span().start), target);
+            return Ok(name);
+        }
         if let PropertyKey::Identifier(id) = k
+            && matches!(self.origin(id), Some(Origin::Author(_)))
             && let T::Author(n) = self.identifier(id)?
             && matches!(n.as_str(), "UI" | "TITLE")
         {
@@ -586,7 +657,7 @@ impl<'a> Checker<'a, '_> {
         } else if items.is_empty() {
             T::Undefined
         } else {
-            if !items.iter().all(T::printable) {
+            if !items.iter().all(|item| item.upper_bound().printable()) {
                 let Some(fields) = items[0].fields() else {
                     return Err(self.bad(s, "write a string enum or tagged record union"));
                 };
@@ -689,6 +760,15 @@ impl<'a> Checker<'a, '_> {
             _ => return Err(self.bad(s, &format!("unsupported type {n}; write a concrete type"))),
         })
     }
+    fn ui_requirement(action: &Ty, surface: &Ty, evidence: Ty) -> Ty {
+        T::record([
+            ("helper", T::Literal("UiAction".into())),
+            ("action", action.clone()),
+            ("trustedPattern", surface.clone()),
+            ("requiredEventIntegrity", evidence),
+        ])
+    }
+
     fn trusted_contract(
         &mut self,
         action: &Ty,
@@ -696,12 +776,7 @@ impl<'a> Checker<'a, '_> {
         evidence: Ty,
         span: Span,
     ) -> Result<()> {
-        let contract = T::record([
-            ("helper", T::Literal("UiAction".into())),
-            ("action", action.clone()),
-            ("trustedPattern", surface.clone()),
-            ("requiredEventIntegrity", evidence),
-        ]);
+        let contract = Self::ui_requirement(action, surface, evidence);
         self.policy_metadata(&T::record([("uiContract", contract)]), span)
     }
 
@@ -851,10 +926,27 @@ impl<'a> Checker<'a, '_> {
                     self.policy_metadata(&T::record([("addIntegrity", claims.clone())]), s)?;
                     t.clone()
                 }
-                ("TrustedActionWrite", [t, T::Writer(key)]) => {
+                (
+                    "TrustedActionWrite",
+                    [t @ T::Array(element, _), T::Writer(key), action, surface],
+                )
+                | (
+                    "TrustedActionWriteWithIntegrity",
+                    [t @ T::Array(element, _), T::Writer(key), action, surface, _],
+                ) if !matches!(element.as_ref(), T::Instance(_)) && element.fields().is_some() => {
+                    // Collection membership is checked at each write. It has no
+                    // singleton column on which to install a field condition.
+                    let evidence = args
+                        .get(4)
+                        .cloned()
+                        .unwrap_or_else(|| T::Tuple(Rc::new(vec![surface.clone()])));
+                    let contract = Self::ui_requirement(action, surface, evidence);
+                    if !contract.ui_contract() {
+                        return Err(self.error(s, "expected literal action and surface names"));
+                    }
                     self.attributes.push((
                         "WriteAuthorizedBy".into(),
-                        Some(T::ReviewedWriter(key.clone())),
+                        Some(T::ReviewedWriter(key.clone(), contract.into())),
                     ));
                     t.clone()
                 }
@@ -863,14 +955,41 @@ impl<'a> Checker<'a, '_> {
                         .push(("WriteAuthorizedBy".into(), Some(writers.clone())));
                     t.clone()
                 }
-                ("TrustedActionWriteWithIntegrity", [t, writer, action, surface, _]) => {
-                    self.attributes
-                        .push(("WriteAuthorizedBy".into(), Some(writer.clone())));
+                // Generic aliases are checked with an open writer parameter.
+                // Lowering each use still requires the concrete handler.
+                (
+                    "TrustedActionWrite",
+                    [
+                        t,
+                        writer @ (T::Writer(_) | T::Parameter(..)),
+                        action,
+                        surface,
+                    ],
+                )
+                | (
+                    "TrustedActionWriteWithIntegrity",
+                    [
+                        t,
+                        writer @ (T::Writer(_) | T::Parameter(..)),
+                        action,
+                        surface,
+                        _,
+                    ],
+                ) => {
                     let evidence = args
                         .get(4)
                         .cloned()
                         .unwrap_or_else(|| T::Tuple(Rc::new(vec![surface.clone()])));
-                    self.trusted_contract(action, surface, evidence, s)?;
+                    let contract = Self::ui_requirement(action, surface, evidence);
+                    if !contract.ui_contract() {
+                        return Err(self.error(s, "expected literal action and surface names"));
+                    }
+                    self.attributes
+                        .push(("WriteAuthorizedBy".into(), Some(writer.clone())));
+                    // Preserve the distinction between a writer's own pair
+                    // and an independently declared field condition.
+                    self.attributes
+                        .push(("pairedContract".into(), Some(contract)));
                     t.clone()
                 }
                 ("TrustedActionUiContract", [t, action, surface]) => {
@@ -909,7 +1028,54 @@ impl<'a> Checker<'a, '_> {
                 ("FieldAnchors", []) => T::Map(T::String.into(), T::Number.into()),
                 ("Default", [t, d]) => {
                     self.attributes.push((n.clone(), Some(d.clone())));
-                    if !matches!((t,d),(T::Array(..),T::Tuple(v)) if v.is_empty()) {
+                    if let (T::Array(element, _), T::Tuple(rows)) = (t, d) {
+                        for row in rows.iter() {
+                            let (Some(expected), T::Record(actual)) = (element.fields(), row)
+                            else {
+                                return Err(self.error(
+                                    s,
+                                    "write a tuple of literal records for a collection default",
+                                ));
+                            };
+                            for (name, field) in actual.iter() {
+                                let Some(column) = expected.get(name) else {
+                                    return Err(self.error(
+                                        s,
+                                        &format!("unknown collection default field {name}"),
+                                    ));
+                                };
+                                if !field.attributes.is_empty()
+                                    || !matches!(
+                                        field.ty,
+                                        T::Literal(_) | T::Numeric(_) | T::Boolean(_)
+                                    )
+                                {
+                                    return Err(
+                                        self.error(s, "collection defaults require literal fields")
+                                    );
+                                }
+                                if matches!(column.ty.present(), T::Text) {
+                                    return Err(self.error(
+                                        s,
+                                        &format!(
+                                            "collection defaults require plain scalar columns. Use string for {name}"
+                                        ),
+                                    ));
+                                }
+                                self.require(&field.ty, &column.ty, s)?;
+                            }
+                            for (name, column) in expected {
+                                if !matches!(column.ty, T::Optional(_))
+                                    && !actual.contains_key(name)
+                                {
+                                    return Err(self.error(
+                                        s,
+                                        &format!("missing collection default field {name}"),
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
                         if !matches!(d, T::Literal(_) | T::Numeric(_) | T::Boolean(_)) {
                             return Err(self.error(s, "write a literal default or `[]`"));
                         }
@@ -1124,6 +1290,17 @@ impl<'a> Checker<'a, '_> {
             Ok(())
         })
     }
+    pub(super) fn open_parameters(
+        &self,
+        params: Option<&TSTypeParameterDeclaration>,
+    ) -> Result<Vec<Ty>> {
+        params
+            .into_iter()
+            .flat_map(|ps| &ps.params)
+            .map(|p| self.key(&p.name).map(|key| T::Parameter(key, None)))
+            .collect()
+    }
+
     pub(super) fn substitute(
         &mut self,
         params: Option<&'a TSTypeParameterDeclaration<'a>>,
@@ -1134,12 +1311,31 @@ impl<'a> Checker<'a, '_> {
         if ps.len() != args.len() {
             return Err(self.bad(s, "write the type arguments"));
         }
+        let mut saw_default = false;
         for (p, t) in ps.iter().zip(args) {
+            let key = self.key(&p.name)?;
+            // Neither the constraint nor the default decorates the use.
+            let start = self.attributes.len();
+            let default = p.default.as_ref().map(|d| self.annotation(d)).transpose()?;
+            self.attributes.truncate(start);
+            if default.is_none() && saw_default {
+                return Err(self.error(p.span, "a required type parameter follows a default"));
+            }
+            saw_default = default.is_some();
+            let mut value = t.clone();
             if let Some(a) = &p.constraint {
                 let constraint = self.annotation(a)?;
-                self.require(t, &constraint, s)?
+                self.attributes.truncate(start);
+                if let Some(d) = &default {
+                    self.require(d, &constraint, p.span)?;
+                }
+                if matches!(t, T::Parameter(k, None) if *k == key) {
+                    value = T::Parameter(key.clone(), Some(constraint.into()));
+                } else {
+                    self.require(t, &constraint, s)?
+                }
             }
-            self.params.insert(self.key(&p.name)?, t.clone());
+            self.params.insert(key, value);
         }
         Ok(())
     }
@@ -1194,10 +1390,7 @@ impl<'a> Checker<'a, '_> {
                         .fields()
                         .ok_or_else(|| self.error(base.span, "expected record"))?
                     {
-                        if fs
-                            .insert(name.clone(), field.clone())
-                            .is_some_and(|old| old != *field)
-                        {
+                        if !merge_field(&mut fs, name.clone(), field.clone()) {
                             return Err(self.error(base.span, "incompatible inherited field"));
                         }
                     }

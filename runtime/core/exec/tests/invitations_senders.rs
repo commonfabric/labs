@@ -132,7 +132,7 @@ fn park(s: SpaceInstance) {
 struct Crypto;
 
 impl SessionCrypto for Crypto {
-    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
+    fn verify_principal(&self, key: &[u8; 32], _: &[u8], bytes: &[u8], signature: &[u8]) -> bool {
         signature == content_hash(&[key.as_slice(), bytes].concat())
     }
 
@@ -170,8 +170,17 @@ fn review(s: &mut SpaceInstance, actor: PrincipalId, verb: SpaceVerb<'_>) -> Rev
     };
     ReviewEvidence {
         review,
-        signature: content_hash(&[actor.0.to_vec(), space_review_signing_bytes(&review)].concat())
-            .to_vec(),
+        key: vec![],
+        signature: content_hash(
+            &[
+                actor.0.to_vec(),
+                commonfabric_core_identity::cose::to_be_signed(&space_review_signing_bytes(
+                    &review,
+                )),
+            ]
+            .concat(),
+        )
+        .to_vec(),
     }
 }
 

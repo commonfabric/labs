@@ -8,6 +8,8 @@ import {
 } from "../src/host/transport.ts";
 import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import {
+  coseSign1,
+  coseToBeSigned,
   decodeServerMessage,
   decodeSpaceMessage,
   encodeSpaceMessage,
@@ -70,7 +72,10 @@ export async function createSpace(
         requestId: 1,
         genesis: {
           ...genesis,
-          signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
+          spaceKey: signer.publicKey.toHex(),
+          signature: coseSign1(
+            signer.sign(coseToBeSigned(genesisSigningBytes(genesis))),
+          ).toHex(),
         },
       }),
     );

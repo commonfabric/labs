@@ -121,12 +121,16 @@ async fn t_read_9_and_t_effect_18() {
         })
         .to_string();
         let signature = key(1)
-            .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+            .try_sign(&commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload))
             .unwrap()
             .to_vec();
         m.evidence = Some(
-            commonfabric_core_kernel::trusted::SignedGesture { payload, signature }
-                .encode_evidence(),
+            commonfabric_core_kernel::trusted::SignedGesture {
+                payload,
+                key: key(1).public_key().to_vec(),
+                signature,
+            }
+            .encode_evidence(),
         );
         let decided = invoke(&mut owner, m).await;
         assert_eq!(result(&decided), &Value::Unit);

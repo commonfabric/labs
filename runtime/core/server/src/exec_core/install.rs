@@ -81,6 +81,20 @@ pub(super) struct DirectoryInputs {
 }
 
 impl DirectoryInputs {
+    #[cfg(test)]
+    pub(super) fn unbound(instance: [u8; 32], creator: PrincipalId, plan: PlanHash) -> Self {
+        Self {
+            instance,
+            creator,
+            plan,
+            bindings: Some(Default::default()),
+            borrowed: Default::default(),
+            lock: None,
+            references: Some(Default::default()),
+            roles: Default::default(),
+        }
+    }
+
     /// A borrowed collection belongs to the supplying instance.
     pub(super) fn collection_instance(&self, relation: RelationId) -> [u8; 32] {
         self.borrowed

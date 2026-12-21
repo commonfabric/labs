@@ -45,7 +45,7 @@ type State = {
   alias?: Wish<string,"home","alias">;
   items: PerSpace<Default<{rank:number}[],[]>>;
   files: PerSpace<Default<{file:BlobRef}[],[]>>;
-  saved: TrustedActionWrite<Default<string, "">, typeof save>;
+  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
 };
 const batch = handler<{items:{rank:number}[]},Pick<State,"items">>(({items},s)=>{
   for (const item of items) s.items.push({rank:item.rank});
@@ -60,7 +60,7 @@ export const Board=pattern((s:PatternState<State>)=>({
   count:s.count, bump:bump(s), save:save(s), saved:s.saved, [TITLE]:s.alias??"Guest",
   [UI]:<div>
     <a href="https://example.com">Link</a><button onClick={bump(s)}>Bump</button>
-    <span>{s.saved}</span><cf-input discloses={[s.saved]} oncf-submit={save(s)}/>
+    <span>{s.saved}</span><cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.saved]} oncf-submit={save(s)}/>
     <span>{s.alias??"Guest"} {s.draft} {myRole()==="owner"?"Owner":"Writer"} {s.count}</span>
     {s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,50).map(item=><a href={item}>{item.rank}</a>)}
     {s.files.map(item=><img src={item.file} alt="file"/>)}
@@ -746,7 +746,7 @@ export const Home = pattern((s:PatternState<State>)=>({
         })
         .unwrap()
     };
-    async fn submit(admin: &mut socket::Socket, bytes: Vec<u8>) {
+    async fn submit(admin: &mut socket::Socket, bytes: Vec<u8>) -> u64 {
         admin.send(Message::Binary(bytes.into())).await.unwrap();
         let (message, o) =
             SourceMessage::decode_with(&admin.next().await.unwrap().unwrap().into_data()).unwrap();
@@ -760,12 +760,16 @@ export const Home = pattern((s:PatternState<State>)=>({
             ),
             "{message:?} {o:?}"
         );
+        o.revision.unwrap()
     }
-    submit(
+    // Attaching source to the configured executable is itself an
+    // installation (LIFE-63), even though the plan hash stays the same.
+    let revision = submit(
         &mut admin,
         save(source.into(), Condition::ExpectedRevision(1), 1),
     )
     .await;
+    assert_eq!(revision, 2);
     let (writer, _) = socket::connect_view(
         addr,
         1,
@@ -785,7 +789,12 @@ export const Home = pattern((s:PatternState<State>)=>({
     )
     .await;
     let edit = source.replace("alias:s.name", r#"alias:s.name+" Lovelace""#);
-    submit(&mut admin, save(edit, Condition::ExpectedRevision(1), 2)).await;
+    let updated = submit(
+        &mut admin,
+        save(edit, Condition::ExpectedRevision(revision), 2),
+    )
+    .await;
+    assert_eq!(updated, 3);
     let changed = tokio::time::timeout(socket::LIMIT, delta(&mut tab, false))
         .await
         .unwrap();
@@ -837,7 +846,7 @@ async fn a_reviewed_role_grant_changes_the_open_peers_view() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    let mut proof = space_review_signing_bytes(&Review {
+    let payload = space_review_signing_bytes(&Review {
         space_id: space,
         verb_id: grant.id(),
         args_digest: commonfabric_core_ir::bundle::content_hash(&args),
@@ -845,7 +854,13 @@ async fn a_reviewed_role_grant_changes_the_open_peers_view() {
         gesture_time_ms: time,
         surface: ReviewSurface::Terminal,
     });
-    proof.extend(socket::key(1).try_sign(&proof).unwrap());
+    let signature = socket::key(1).try_sign_cose(&payload).unwrap();
+    let proof = commonfabric_core_identity::cose::SignedRecord {
+        statement: &payload,
+        signature: &signature,
+        key: socket::key(1).public_key(),
+    }
+    .encode();
     let message = ClientMessage::Event(EventMessage {
         space: space.to_vec(),
         instance: instance.as_bytes().to_vec(),

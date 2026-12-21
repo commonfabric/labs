@@ -382,7 +382,8 @@ describe("source", { ignore: unitOnly }, () => {
           )),
           savePattern(owner, edit, lock, {
             kind: "expectedRevision",
-            revision: 1,
+            // Saving source over the configured plan advanced its revision.
+            revision: 2,
           }),
         ]);
         expect(cold.requests.slice(beforeEdit).filter((k) => k === "save"))

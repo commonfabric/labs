@@ -40,14 +40,13 @@ impl MemoryAccounting {
         #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
         if let Some(limit) = self.0.budget {
             let available = Self::usable(limit);
-            if self.total_bytes().saturating_add(extra) > available {
-                if let Some(blobs) = self.blobs() {
-                    blobs.trim(self, available.saturating_sub(extra));
-                }
+            return self.with_eviction(extra, || {
                 if self.total_bytes().saturating_add(extra) > available {
-                    return Err(super::Error::BUDGET_EXCEEDED);
+                    Err(super::Error::BUDGET_EXCEEDED)
+                } else {
+                    Ok(())
                 }
-            }
+            });
         }
         let _ = extra;
         Ok(())
@@ -101,7 +100,7 @@ impl<T> Allocation<T> {
     pub(super) fn resize(&mut self, buffers: usize) -> super::Result<()> {
         if buffers > self.buffers {
             #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-            self.accounting.try_claim(buffers - self.buffers)?;
+            self.accounting.claim_required(buffers - self.buffers)?;
             #[cfg(not(all(feature = "server", not(target_arch = "wasm32"))))]
             self.accounting
                 .0
@@ -367,7 +366,7 @@ impl<K, V> Map<K, V> {
         let left = Self::from_sorted(arena, &entries[..mid])?.0;
         let right = Self::from_sorted(arena, &entries[mid + 1..])?.0;
         let height = 1 + height(&left).max(height(&right));
-        arena.try_claim(Self::node_bytes())?;
+        arena.claim_required(Self::node_bytes())?;
         Ok(Self(Some(Arc::new(Allocation {
             data: Node {
                 key,
@@ -711,6 +710,27 @@ impl MemoryAccounting {
         limit - (limit / 16).min(4096)
     }
 
+    /// A concurrent scan can fill the cache between a capacity check and the
+    /// actual allocation. Retry the atomic operation before releasing the cache.
+    fn with_eviction(
+        &self,
+        bytes: usize,
+        attempt: impl Fn() -> super::Result<()>,
+    ) -> super::Result<()> {
+        if attempt().is_ok() {
+            return Ok(());
+        }
+        if let Some(blobs) = self.blobs() {
+            let target = Self::usable(self.budget_bytes()).saturating_sub(bytes);
+            return blobs.trim_and_retry(self, target, attempt);
+        }
+        attempt()
+    }
+
+    fn claim_required(&self, bytes: usize) -> super::Result<()> {
+        self.with_eviction(bytes, || self.try_claim(bytes))
+    }
+
     /// Claims capacity atomically so concurrent scans and cache misses
     /// cannot spend the same remaining bytes on their buffers.
     fn try_claim(&self, bytes: usize) -> super::Result<()> {
@@ -724,6 +744,7 @@ impl MemoryAccounting {
             .map_err(|_| super::Error::BUDGET_EXCEEDED)
     }
 
+    /// Cache admission already holds the cache lock and must never evict here.
     pub(super) fn try_charge(&self, bytes: usize) -> super::Result<Charge> {
         self.try_claim(bytes)?;
         Ok(Charge {

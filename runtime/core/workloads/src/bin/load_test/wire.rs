@@ -1,17 +1,17 @@
 //! One signed Row socket per actor, with a durable receipt for each edit.
 use super::fixture::{Fixture, Room};
-use commonfabric_core_client::{Id, Result, now, random};
-use commonfabric_core_identity::{SigningKey, verify_principal_signature};
+use commonfabric_core_client::{ClientConfig, Id, Result, now, random};
+use commonfabric_core_identity::SigningKey;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
-    lifecycle::{PROTOCOL, open_bytes, welcome_bytes},
+    lifecycle::{PROTOCOL, open_proof, verify_welcome},
     protocol::{ClientMessage, EventMessage, ServerMessage, SubscribeMessage, ViewWindow},
     session::{ClientKind, Control, Open},
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{Message, client::IntoClientRequest},
 };
 
@@ -35,7 +35,8 @@ pub async fn login(url: &str, key: SigningKey) -> Result<Socket> {
     request
         .headers_mut()
         .insert("sec-websocket-protocol", PROTOCOL.parse()?);
-    let (mut s, _) = connect_async_with_config(request, None, true).await?;
+    let tls = Connector::Rustls(ClientConfig::default().tls()?);
+    let (mut s, _) = connect_async_tls_with_config(request, None, true, Some(tls)).await?;
     let Some(Control::Challenge {
         nonce, identity, ..
     }) = Control::decode(&receive(&mut s).await?.into_data())
@@ -48,10 +49,9 @@ pub async fn login(url: &str, key: SigningKey) -> Result<Socket> {
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce,
-        signing_key: key.did().to_string(),
-        signature: key
-            .try_sign(&open_bytes(&nonce, &identity, &authority))?
-            .to_vec(),
+        keys: vec![],
+        signing_key: key.public_key().to_vec(),
+        signature: open_proof(&key, &nonce, &identity, &authority)?,
         chain: vec![],
         scope: None,
         client: None,
@@ -60,15 +60,18 @@ pub async fn login(url: &str, key: SigningKey) -> Result<Socket> {
         .await?;
     let Some(Control::Welcome {
         principal,
+        server_key,
         server_signature,
         ..
     }) = Control::decode(&receive(&mut s).await?.into_data())
     else {
         return Err("Login refused".into());
     };
-    verify_principal_signature(
+    verify_welcome(
         &identity,
-        &welcome_bytes(&client_nonce, &principal),
+        &client_nonce,
+        &principal,
+        server_key.as_deref().unwrap(),
         &server_signature,
     )?;
     if principal != key.did().as_str() {

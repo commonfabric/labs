@@ -32,7 +32,12 @@ arrives and when the worker and WebAssembly finish loading. Measure a
 fresh browser with automatic sign-in separately from a signed-in reload.
 Report server startup and cache state. Count physical WebSockets, logical
 session proofs and server description requests separately. Count only
-serial exchanges when estimating the effect of network latency.
+serial exchanges when estimating the effect of network latency. For a
+direct link with `first-view`, verify the address in the engine open message
+and count client requests before the first pattern snapshot. Separate the
+reader and writer counters in `CF_WORK_LOG`. SQLite result rows include
+metadata queries, so use `hydration_rows` for collection hydration. Check
+the first selection after startup for work moved off the opening path.
 
 Run a local browser and wire smoke test with
 `deno task bench-row-demos --suite topics --quick --no-record`. For a

@@ -9,12 +9,13 @@ use std::{
 
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Diagnostic, LockMode, MAX_MODULE_BYTES, PlanLock,
-    collect_modules, compile_in_process,
+    collect_modules, compile_in_process, compile_test_file,
 };
 use serde_json::{Value, json};
 
 const USAGE: &str = "Usage: commonfabric-compiler --compile ENTRY.ts[x] --out-dir DIR [--root DIR]
     [--lock FILE | --init-lock FILE | --check-lock FILE]
+       commonfabric-compiler --check-tests FILE.test.ts[x] ...
 
   --root DIR         Resolve the entry and its imports inside this source root
   --lock FILE        Update an existing lock
@@ -137,6 +138,28 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    if args.peek().is_some_and(|s| s == "--check-tests") {
+        args.next();
+        if args.peek().is_none() {
+            return Err(USAGE.into());
+        }
+        let mut count = 0;
+        let mut reports = Vec::new();
+        for file in args.map(PathBuf::from) {
+            match compile_test_file(&file) {
+                Ok(plan) => count += plan.tests.len(),
+                Err(errors) => {
+                    reports.push(file.display().to_string());
+                    reports.extend(errors.iter().map(diagnostic));
+                }
+            }
+        }
+        if !reports.is_empty() {
+            return Err(reports.join("\n").into());
+        }
+        println!("Compiled {count} pattern tests.");
+        return Ok(());
+    }
     let Options {
         entry,
         out,
@@ -230,7 +253,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         "entry": name,
         "lineage": lineage,
         "bundleHash": hex(&bundle_hash),
-        "rootViewId": plan.updated_lock.views.active.get(&format!("{}.[UI]",plan.root)),
+        "rootViewId": plan.updated_lock.web_view_id(&plan.root),
         "root": root,
         "links": links,
         "lock": "root.lock",

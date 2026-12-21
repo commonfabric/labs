@@ -18,7 +18,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{PlanHash, PlanTable, ViewId},
+    plan::{PlanHash, PlanTable, RuleId, ViewId},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,6 +42,7 @@ impl Pending {
 }
 
 pub(crate) struct Subscription {
+    pub(in crate::directory) missing_requests: Vec<RuleId>,
     pub(in crate::directory) provisional_rev: u64,
     pub(in crate::directory) overlay: Option<super::super::routing::Provisional>,
     pub(in crate::directory) window: Window,
@@ -135,12 +136,17 @@ impl Subscription {
         if self.instance != instance || self.hash != installed.hash {
             return None;
         }
-        let image = self.window.recipient.views(sub)?;
-        Some(views::controllers(
+        let mut views = views::controllers(
             &installed.plan,
             self.window.slot,
-            image.keys().map(|key| key.0),
-        ))
+            self.window
+                .recipient
+                .views(sub)
+                .into_iter()
+                .flat_map(|image| image.keys().map(|key| key.0)),
+        );
+        views.insert(self.window.slot);
+        Some(views)
     }
 
     /// Returns only an actual delivered column of the named subscription.
@@ -240,7 +246,8 @@ impl Subscription {
         options: &ReadOptions,
     ) -> Option<Self> {
         let browser = if peer.engine
-            && crate::http::root_view(&plan.plan) == Some(ViewId(request.view))
+            && !options.rows
+            && crate::http::presentation(&plan.plan, ViewId(request.view))
             && plan
                 .plan
                 .views
@@ -275,6 +282,7 @@ impl Subscription {
             window,
             provisional_rev: 0,
             overlay: None,
+            missing_requests: vec![],
             instance,
             hash: plan.hash,
             destinations: Default::default(),
@@ -436,6 +444,7 @@ impl Subscription {
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
         self.limit = None;
+        self.missing_requests.clear();
         self.deferred = false;
         // Each peer reopens the installation under its own live authority,
         // even when another subscription has already evaluated the view.
@@ -599,7 +608,15 @@ impl Subscription {
                 None
             }
         });
-        let rendered = rendered?;
+        let mut rendered = rendered?;
+        if demand.branch.is_none() {
+            crate::exec_core::window::retain_requests(
+                plan,
+                rendered.image.keys().map(|&(view, _)| view),
+                &mut rendered.missing_requests,
+            );
+            self.missing_requests = std::mem::take(&mut rendered.missing_requests);
+        }
         self.mounted_membership = rendered.mounted_membership;
         // A provider may have no subscribers of its own. Keep its upstream
         // cuts on this demand so a leaf commit reaches the final reader.

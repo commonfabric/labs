@@ -260,8 +260,10 @@ struct Plan {
   rejects a `VerbRef` as the type of a field of a row type, of an event,
   or of a parameter of a pure function.
 - **PLAN-100.** An event binding of a template is marked _reviewed_
-  exactly when the handler it names is named by a trusted-action write
-  policy of the plan (LANG-121). A reviewed binding states its disclosure
+  when its control declares an action for a protected handler. The
+  literal action, nearest surface and ordered integrity declarations in
+  the template must match a complete policy for that handler (LANG-121).
+  A reviewed binding states its disclosure
   set as holes of the template, and states for each argument whether the
   server computes it from rows or the person entered it (CLIENT-67). The
   handler's entry states that it writes under evidence, and the interface
@@ -1031,7 +1033,9 @@ the language and counts which ones compile to a plan that runs.
   template names a handler in the plan, a verb reference, or a field
   reference, and each handler so named is marked bound. The server's
   first frame and the client's rendering of one template show the same
-  elements.
+  elements. In a list with a conditional button, put `null` first and
+  then last (LANG-52). For each order, only the buttons on the selected
+  view arms appear, and each submits its own item's value.
 - **T-PLAN-10. Policy and labels.** For each CFC authoring type, a fixture
   compiles to the expected canonical policy. A policy through an unresolved
   constant fails. Each query's membership derivation includes the labels of

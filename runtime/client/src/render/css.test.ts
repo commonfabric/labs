@@ -2,6 +2,7 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { testDom } from "../../test/dom.ts";
 import {
   element,
   fixture,
@@ -10,8 +11,58 @@ import {
   setHole,
   template,
 } from "../../test/fixtures.ts";
+import { Renderer } from "./renderer.ts";
 
 describe("template styles", () => {
+  it("reduces motion on mount and restores only current, valid transitions", () => {
+    const media = Object.assign(new EventTarget(), {
+      matches: true,
+      media: "(prefers-reduced-motion: reduce)",
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+    });
+    const { document, root } = testDom();
+    const renderer = new Renderer(
+      Object.assign(document, {
+        defaultView: { matchMedia: () => media },
+      }),
+      root,
+    );
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("button", [], [["transition", { kind: "Hole", hole: 0 }]]),
+        [{ kind: "Style" }],
+      ),
+    );
+    const fades = "opacity .5s, background-color 1s, border-color .3s";
+    const full = "left 1s ease .2s, " + fades;
+    expect(renderer.apply([mount(1, 1), setHole(1, 0, full)])).toEqual([]);
+    const button = root.elements("button")[0];
+    const current = () => button.style.getPropertyValue("transition");
+    const reduce = (matches: boolean) => {
+      media.matches = matches;
+      media.dispatchEvent(new Event("change"));
+    };
+    expect(current()).toBe(fades);
+    reduce(false);
+    expect(current()).toBe(full);
+    reduce(true);
+    expect(renderer.apply([setHole(1, 0, "width 1s")])).toEqual([]);
+    expect(current()).toBe("none");
+    expect(renderer.apply([setHole(1, 0, "all 1s")])[0].kind).toBe(
+      "sink-violation",
+    );
+    reduce(false);
+    expect(current()).toBe("");
+    expect(
+      renderer.apply([setHole(1, 0, full), { kind: "Unmount", instance: 1 }]),
+    ).toEqual([]);
+    reduce(true);
+    expect(current()).toBe(full);
+  });
+
   it("mounts numeric typography and solid backgrounds and rejects unsafe replacements", () => {
     const { renderer, root } = fixture();
     const initial =

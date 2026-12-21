@@ -137,7 +137,9 @@ impl Changes {
     pub(super) fn new(event: &SpaceEvent<'_>, applied: bool) -> Self {
         Self {
             space: event.space,
-            signer: event.signer.map(|proof| content_hash(&proof.key)),
+            signer: event
+                .signer
+                .map(|proof| commonfabric_core_identity::key_thumbprint(&proof.key)),
             provenance: event.provenance.cloned(),
             review_nonce: event.review.filter(|_| applied).map(|r| r.nonce),
             mutations: vec![],
@@ -440,15 +442,18 @@ pub(crate) fn load(
     let key = receipt.event.clone().ok_or_else(invalid)?;
     verify(batch)?;
     let mut changes: Changes = rmp_serde::from_slice(record).map_err(|_| invalid())?;
-    let signer = event
+    let signed_by = event
         .signer_id
-        .map(|id| {
-            crate::signers::by_id(source, id)?
-                .map(|key| content_hash(&key))
-                .ok_or_else(invalid)
-        })
+        .map(|id| crate::signers::by_id(source, id)?.ok_or_else(invalid))
         .transpose()?;
+    let signer = signed_by
+        .as_ref()
+        .map(commonfabric_core_identity::key_thumbprint);
     if signer != changes.signer {
+        // An earlier build named the signer by the digest of its key's bytes.
+        if signed_by.is_some_and(|key| changes.signer == Some(content_hash(&key))) {
+            commonfabric_core_identity::warn_old_style("a replay record");
+        }
         return Err(invalid());
     }
     let labels = label_suffix(source, destination, changes.labels)?;

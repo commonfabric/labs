@@ -1,5 +1,8 @@
 {
   "name": "@commonfabric/pattern-language",
+  "imports": {
+    "typescript": "npm:typescript@6.0.3"
+  },
   "compilerOptions": {
     "jsxImportSource": "@commonfabric/pattern-language"
   },
@@ -18,6 +21,6 @@
   "tasks": {
     "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",
     "table-parity": "cd ../../runtime/core && cargo build --locked --bin commonfabric-compiler && cd ../.. && deno test --no-check -A --frozen base/pattern-language/test/table-parity.test.ts --shuffle=$(deno task -q test-seed)",
-    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_ROOT,CF_TEST_SKIP_LIST,\"TSC_*\",NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV --no-check"
+    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --allow-read=.,../static/assets/types --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_ROOT,CF_TEST_SKIP_LIST,\"TSC_*\",NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV --no-check"
   }
 }

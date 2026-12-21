@@ -50,10 +50,9 @@ impl Server {
         Self::start_with(dir, server, SessionConfig::default()).await
     }
     async fn start_with(dir: &Path, server: u8, config: SessionConfig) -> Self {
-        let public = dir.join("public");
-        fs::create_dir_all(&public).unwrap();
-        let auth = Auth::new(
-            key(server),
+        Self::configured(
+            dir,
+            server,
             SessionConfig {
                 delegations: Some(Policy {
                     represents_ms: 120000,
@@ -64,7 +63,12 @@ impl Server {
                 ..config
             },
         )
-        .unwrap();
+        .await
+    }
+    async fn configured(dir: &Path, server: u8, config: SessionConfig) -> Self {
+        let public = dir.join("public");
+        fs::create_dir_all(&public).unwrap();
+        let auth = Auth::new(key(server), config).unwrap();
         let sessions = auth.sessions();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -157,6 +161,17 @@ async fn open_with_anchor(
     requires: Vec<String>,
     understands: Vec<String>,
 ) -> (Socket, Control, [u8; 32]) {
+    open_enrolled(addr, n, chain, scope, requires, understands, None).await
+}
+async fn open_enrolled(
+    addr: SocketAddr,
+    n: u8,
+    chain: Vec<Vec<u8>>,
+    scope: Option<Vec<u8>>,
+    requires: Vec<String>,
+    understands: Vec<String>,
+    home: Option<Create>,
+) -> (Socket, Control, [u8; 32]) {
     let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
     request
         .headers_mut()
@@ -176,21 +191,33 @@ async fn open_with_anchor(
         panic!()
     };
     assert!(requires.iter().all(|name| offers.contains(name)));
+    let socket::Detached { chain, keys, .. } = socket::detach(&chain, None);
     let open = Control::Open(Open {
         kind: ClientKind::Row,
         understands,
         requires,
         client_nonce: [8; 16],
-        signing_key: did(&id(n)),
-        signature: key(n)
-            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()
-            .to_vec(),
+        keys,
+        signing_key: key(n).public_key().to_vec(),
+        signature: open_proof(&key(n), &nonce, &identity, &addr.to_string()).unwrap(),
         chain,
         scope,
         client: None,
     });
-    let reply = exchange(&mut socket, open.encode().unwrap()).await;
+    let mut bytes = open.encode().unwrap();
+    if let Some(home) = home {
+        use commonfabric_core_protocol::wire::{Reader, Writer};
+        let (kind, mut fields) = Reader::message(&bytes).unwrap();
+        let mut writer = Writer::message(kind);
+        writer.u32(fields.u32().unwrap() + 1).unwrap();
+        writer.bytes(fields.remaining()).unwrap();
+        writer.byte(12).unwrap();
+        let create = home.encode().unwrap();
+        writer.len(create.len()).unwrap();
+        writer.bytes(&create).unwrap();
+        bytes = writer.finish_fields();
+    }
+    let reply = exchange(&mut socket, bytes).await;
     let anchor = commonfabric_core_identity::session_anchor(
         &identity,
         &nonce,
@@ -220,9 +247,10 @@ fn genesis(n: u8, owner: u8, time: u64) -> Create {
         first_owner: id(owner),
         created_at_ms: time,
         root: None,
+        space_key: vec![],
         signature: vec![],
     };
-    g.signature = key(n).try_sign(&g.signing_bytes()).unwrap().to_vec();
+    g.sign(&key(n)).unwrap();
     Create {
         request_id: 1,
         genesis: g,
@@ -319,7 +347,7 @@ fn evidence_on(
     args: &[u8],
     nonce: [u8; 32],
 ) -> Vec<u8> {
-    let mut bytes = space_review_signing_bytes(&core::Review {
+    let payload = space_review_signing_bytes(&core::Review {
         space_id: space,
         verb_id: verb,
         args_digest: content_hash(args),
@@ -327,8 +355,15 @@ fn evidence_on(
         gesture_time_ms: now() as i64,
         surface,
     });
-    bytes.extend(key(signer).try_sign(&bytes).unwrap());
-    bytes
+    let signature = key(signer)
+        .try_sign_cose(&payload)
+        .unwrap();
+    commonfabric_core_identity::cose::SignedRecord {
+        statement: &payload,
+        signature: &signature,
+        key: key(signer).public_key(),
+    }
+    .encode()
 }
 
 fn event(

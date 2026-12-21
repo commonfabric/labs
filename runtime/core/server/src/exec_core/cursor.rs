@@ -357,6 +357,9 @@ pub(crate) fn view(
     for id in std::iter::once(root).chain(views) {
         let view = plan.views.get(&id)?;
         let query = plan.queries.get(&view.query)?;
+        // An item template can bind the response without naming its stored
+        // relation. Keep that row available to the same join as a full load.
+        relations.extend(super::window::response_relations(plan, id));
         let inputs = view.inputs.iter().chain(&query.inputs);
         for relation in sources(plan, inputs)? {
             if !relations.insert(relation) {
@@ -467,6 +470,11 @@ pub(crate) fn handler(
     // index. Keep the complete relation for every independent writer use.
     let mut windows = BTreeMap::new();
     if reviewed {
+        // A handler can be reached through several different template roots.
+        // Only a single root proves which index window covers the review.
+        if !plan.interface.presentations.is_empty() {
+            return None;
+        }
         let root = crate::http::root_view(plan)?;
         let display = view(plan, root, &[], None, &projected_windows(plan))?;
         windows = display.windows;

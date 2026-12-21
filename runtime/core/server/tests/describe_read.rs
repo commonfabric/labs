@@ -2,6 +2,8 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "support/first_view.rs"]
+mod first_view;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
@@ -15,16 +17,17 @@ mod socket;
 use commonfabric_core_abi::{
     Core,
     describe::{Callable, Describe, Described, ExportKind, Type},
-    session::{ClientKind, Control, CoreSupport, Open},
+    resolve::{Kind, Resolved, ResolvedMessage},
+    session::{ClientKind, Control, FIRST_VIEW},
 };
 use commonfabric_core_address::Authority;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, Subject};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
-    auth::{Auth, PROTOCOL, did},
+    auth::{Auth, did},
     http::serve_directory,
-    lifecycle::open_bytes,
+    lifecycle::{Features, Sessions},
     protocol::{
         ClientMessage, Positions, ReadOptions, ServerMessage, SubscribeMessage, UnsubscribeMessage,
         ViewWindow, WindowMessage,
@@ -38,14 +41,12 @@ use commonfabric_core_store::{
     labels::LabelStore,
     schema::{RelationKey, Value},
 };
+use first_view::engine_kind;
 use futures_util::{SinkExt, StreamExt};
 use socket::{LIMIT, Socket, key};
 use std::net::SocketAddr;
 use tokio::{net::TcpListener, sync::oneshot};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
-};
+use tokio_tungstenite::tungstenite::Message;
 
 const SPACE: [u8; 32] = [1; 32];
 const REL: RelationKey = RelationKey {
@@ -76,7 +77,8 @@ fn shared_subscribe_vectors() {
                 ReadOptions {
                     generation: Some(8),
                     once: true,
-                    projection: Some(vec![0, 4])
+                    projection: Some(vec![0, 4]),
+                    rows: false,
                 }
             );
             assert_eq!(
@@ -112,6 +114,12 @@ fn install(store: &mut Store, p: &ExecutablePlan) -> Instance {
     root
 }
 
+fn row_id(n: u32) -> [u8; 32] {
+    let mut id = [7; 32];
+    id[..4].copy_from_slice(&n.to_be_bytes());
+    id
+}
+
 fn seed(store: &mut Store, n: u32, private: Option<i64>) -> u32 {
     let mut labels = LabelStore::open(store).unwrap();
     let indexes = store.indexes(REL).unwrap();
@@ -134,8 +142,7 @@ fn seed(store: &mut Store, n: u32, private: Option<i64>) -> u32 {
                     ..Default::default()
                 })?;
                 for i in start..(start + 250).min(end) {
-                    let mut id = [7; 32];
-                    id[..4].copy_from_slice(&i.to_be_bytes());
+                    let id = row_id(i);
                     let existence = if i == n { secret } else { public };
                     let value = if i == n {
                         private.unwrap()
@@ -273,20 +280,15 @@ fn t_read_1_row_is_a_scoped_reference_and_unreadable_equals_absent() {
     let mut ids = SessionIds::default();
     let instance = *space_instance(&store).unwrap().as_bytes();
     ids.sent(SPACE, instance);
-    let id = |n: u32| {
-        let mut id = [7; 32];
-        id[..4].copy_from_slice(&n.to_be_bytes());
-        id
-    };
-    assert!(r.row(&store, &ids, instance, id(0)).is_none());
+    assert!(r.row(&store, &ids, instance, row_id(0)).is_none());
     for n in 0..3 {
-        ids.sent(SPACE, id(n));
+        ids.sent(SPACE, row_id(n));
     }
-    let row = r.row(&store, &ids, instance, id(0)).unwrap();
+    let row = r.row(&store, &ids, instance, row_id(0)).unwrap();
     assert_eq!(row.plan_hash, root.plan);
     assert_eq!(row.fields[&0].0, Value::Int(0));
-    assert_eq!(r.row(&store, &ids, instance, id(1)), None);
-    assert_eq!(r.row(&store, &ids, instance, id(2)), None);
+    assert_eq!(r.row(&store, &ids, instance, row_id(1)), None);
+    assert_eq!(r.row(&store, &ids, instance, row_id(2)), None);
     let mut request = SubscribeMessage {
         sub_id: 1,
         request_id: 1,
@@ -306,7 +308,7 @@ fn t_read_1_row_is_a_scoped_reference_and_unreadable_equals_absent() {
         let mut bytes = 1u32.to_le_bytes().to_vec();
         bytes.push(5);
         bytes.extend(32u32.to_le_bytes());
-        bytes.extend(id(n));
+        bytes.extend(row_id(n));
         bytes
     };
     request.parameters = reference(0);
@@ -324,10 +326,14 @@ fn t_read_1_row_is_a_scoped_reference_and_unreadable_equals_absent() {
         query.parameters = parameter;
         assert_eq!(r.read_row(&store, &ids, &query, &options), None);
     }
-    assert!(r.row(&store, &ids, *root.id.as_bytes(), id(0)).is_none());
+    assert!(
+        r.row(&store, &ids, *root.id.as_bytes(), row_id(0))
+            .is_none()
+    );
 }
 
 struct Server {
+    sessions: Sessions,
     dir: tempfile::TempDir,
     addr: SocketAddr,
     instance: [u8; 32],
@@ -345,6 +351,7 @@ impl Server {
         let public = dir.path().join("public");
         std::fs::create_dir_all(&public).unwrap();
         let auth = Auth::new(key(99), Default::default()).unwrap();
+        let sessions = auth.sessions();
         let instance = installed::root(dir.path(), 1, &key(1), &p);
         {
             let mut store = Store::open(installed::path(dir.path(), 1)).unwrap();
@@ -368,6 +375,7 @@ impl Server {
             },
         ));
         Self {
+            sessions,
             addr,
             instance,
             stop,
@@ -383,48 +391,30 @@ impl Server {
     async fn connect_kind(&self, kind: ClientKind) -> Socket {
         self.connect_as(kind, 1).await
     }
+
     async fn connect_as(&self, kind: ClientKind, signer: u8) -> Socket {
-        let mut request = format!("ws://{}/ws", self.addr)
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
-        let (inner, _) = connect_async(request).await.unwrap();
-        let mut s = Socket {
-            inner,
-            instance: self.instance,
-        };
-        let Some(Control::Challenge {
-            identity,
-            nonce,
-            requires,
-            ..
-        }) = Control::decode(&s.next().await.unwrap().unwrap().into_data())
-        else {
-            panic!()
-        };
-        let signature = key(signer)
-            .try_sign(&open_bytes(&nonce, &identity, &self.addr.to_string()))
-            .unwrap()
-            .to_vec();
-        let open = Control::Open(Open {
-            kind,
-            understands: requires,
-            requires: vec!["base".into()],
-            client_nonce: [1; 16],
-            signing_key: key(signer).did().to_string(),
-            signature,
-            chain: vec![],
-            scope: None,
-            client: None,
-        });
-        assert!(matches!(
-            Control::decode(&exchange(&mut s, open.encode().unwrap()).await),
-            Some(Control::Welcome { .. })
-        ));
-        s
+        let (socket, reply) = self.open(kind, signer, &[]).await;
+        assert!(
+            matches!(reply, Control::Welcome { offers, .. } if !offers.iter().any(|name| name == FIRST_VIEW))
+        );
+        socket
     }
+
+    async fn open(&self, kind: ClientKind, signer: u8, addresses: &[&[u8]]) -> (Socket, Control) {
+        first_view::open(self.addr, self.instance, kind, signer, addresses).await
+    }
+
+    async fn opening(&self, signer: u8, target: &str) -> Socket {
+        let address = format!("cf://{}/{}/{target}", self.addr, did(&installed::id(1)));
+        let (socket, reply) = self
+            .open(engine_kind(), signer, &[address.as_bytes()])
+            .await;
+        assert!(
+            matches!(reply, Control::Welcome { offers, .. } if offers.iter().any(|name| name == FIRST_VIEW))
+        );
+        socket
+    }
+
     async fn stop(self) -> tempfile::TempDir {
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
@@ -460,6 +450,10 @@ impl Server {
 
 async fn exchange(s: &mut Socket, bytes: Vec<u8>) -> Vec<u8> {
     s.send(Message::Binary(bytes.into())).await.unwrap();
+    receive(s).await
+}
+
+async fn receive(s: &mut Socket) -> Vec<u8> {
     tokio::time::timeout(LIMIT, s.next())
         .await
         .unwrap()
@@ -475,6 +469,162 @@ fn once(fields: Option<Vec<u32>>) -> ReadOptions {
         projection: fields,
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn opening_an_engine_mounts_the_authorized_ui_in_session_order() {
+    let server = Server::start(plan(), 1, None).await;
+    let mut browser = server.opening(1, "~root").await;
+    let resolved = ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+    assert_eq!((resolved.seq, resolved.request_id), (1, 1));
+    assert!(
+        matches!(resolved.result, Resolved::Found { kind: Kind::Instance { .. }, entity, .. } if entity == server.instance)
+    );
+    let description = Described::decode(&receive(&mut browser).await).unwrap();
+    assert_eq!((description.seq, description.request_id), (2, 2));
+    assert_eq!(description.plan_hash, server.hash);
+    let ServerMessage::First(first) = ServerMessage::decode(&receive(&mut browser).await).unwrap()
+    else {
+        panic!("Expected a mounted view")
+    };
+    assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
+    assert_ne!(first.dictionaries.plans, [0; 4]);
+    let next = Described::decode(&exchange(&mut browser, server.describe()).await).unwrap();
+    assert_eq!((next.seq, next.request_id), (4, 11));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn opening_an_explicit_presentation_mounts_its_declared_view() {
+    let mut p = plan();
+    p.interface
+        .presentations
+        .insert(fixture::VIEW, UiTarget::member("terminal").unwrap());
+    let server = Server::start(p, 1, None).await;
+    let mut browser = server.opening(1, "~root/%5BUI.terminal%5D").await;
+    let resolved = ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+    assert!(
+        matches!(resolved.result, Resolved::Found {
+        kind: Kind::Export { export, what: ExportKind::View }, ..
+    } if export == fixture::VIEW.0),
+        "{resolved:?}"
+    );
+    let description = Described::decode(&receive(&mut browser).await).unwrap();
+    assert!(
+        description
+            .exports
+            .iter()
+            .any(|e| e.name == "[UI.terminal]")
+    );
+    assert!(!description.exports.iter().any(|e| e.name == "[UI]"));
+    let ServerMessage::First(first) = ServerMessage::decode(&receive(&mut browser).await).unwrap()
+    else {
+        panic!("Expected a mounted presentation")
+    };
+    assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn opening_a_visible_row_mounts_its_owning_instance() {
+    let server = Server::start(plan(), 1, None).await;
+    let row = commonfabric_core_ir::identity::Id::from_bytes(row_id(0));
+    let mut browser = server.opening(1, &row.to_string()).await;
+    let resolved = ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+    assert!(matches!(
+        resolved.result,
+        Resolved::Found { kind: Kind::OwnedRow { instance }, entity, .. }
+            if instance == server.instance && entity == *row.as_bytes()
+    ));
+    let description = Described::decode(&receive(&mut browser).await).unwrap();
+    assert_eq!(description.plan_hash, server.hash);
+    assert!(matches!(
+        ServerMessage::decode(&receive(&mut browser).await),
+        Ok(ServerMessage::First(_))
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_missing_or_unauthorized_opening_target_releases_the_mailbox() {
+    let server = Server::start(plan(), 1, None).await;
+    for (signer, target) in [(1, "~absent"), (2, "~root")] {
+        let mut browser = server.opening(signer, target).await;
+        let resolved = ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+        assert_eq!(resolved.result, Resolved::NotFound);
+        let reply = exchange(&mut browser, server.describe()).await;
+        if signer == 1 {
+            assert_eq!(Described::decode(&reply).unwrap().request_id, 11);
+        } else {
+            let ServerMessage::Refusal(refusal) = ServerMessage::decode(&reply).unwrap() else {
+                panic!("Expected a denied description")
+            };
+            assert_eq!(refusal.request_id, 11);
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_opening_verb_with_the_view_number_does_not_mount_the_view() {
+    let server = Server::start(plan(), 1, None).await;
+    let mut browser = server.opening(1, "~root/add").await;
+    browser
+        .send(Message::Binary(server.describe().into()))
+        .await
+        .unwrap();
+    let resolved = ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+    assert!(matches!(
+        resolved.result,
+        Resolved::Found {
+            kind: Kind::Export {
+                export: 0,
+                what: ExportKind::Verb
+            },
+            ..
+        }
+    ));
+    assert_eq!(
+        Described::decode(&receive(&mut browser).await)
+            .unwrap()
+            .request_id,
+        2
+    );
+    let next = Described::decode(&receive(&mut browser).await).unwrap();
+    assert_eq!((next.seq, next.request_id), (3, 11));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_disabled_first_view_neither_acknowledges_nor_dispatches_the_address() {
+    let server = Server::start(plan(), 1, None).await;
+    let mut features = Features::default();
+    features.offers.retain(|name| name != FIRST_VIEW);
+    server.sessions.set_features(features);
+    let address = format!("cf://{}/{}/~root", server.addr, did(&installed::id(1)));
+    let (mut browser, reply) = server.open(engine_kind(), 1, &[address.as_bytes()]).await;
+    assert!(
+        matches!(reply, Control::Welcome { offers, .. } if !offers.iter().any(|name| name == FIRST_VIEW))
+    );
+    let next = Described::decode(&exchange(&mut browser, server.describe()).await).unwrap();
+    assert_eq!((next.seq, next.request_id), (1, 11));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_opening_address_is_single_bounded_utf8_and_engine_only() {
+    let server = Server::start(plan(), 1, None).await;
+    for (kind, fields) in [
+        (engine_kind(), vec![b"".as_slice()]),
+        (engine_kind(), vec![&[0xff]]),
+        (engine_kind(), vec![&[b'a'; 2049]]),
+        (engine_kind(), vec![b"a", b"b"]),
+        (ClientKind::Row, vec![b"a"]),
+    ] {
+        let (_, reply) = server.open(kind, 1, &fields).await;
+        assert!(matches!(reply, Control::Refused { .. }));
+    }
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -494,12 +644,7 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
     assert_eq!(&first.dictionaries.identifiers[36..68], &server.hash.0);
     assert!(first.support_rows.is_empty() && first.changes.is_none());
     assert!(first.positions.user.is_none());
-    let mut browser = server
-        .connect_kind(ClientKind::Engine(CoreSupport {
-            formats: vec![1],
-            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
-        }))
-        .await;
+    let mut browser = server.connect_kind(engine_kind()).await;
     let engine = exchange(
         &mut browser,
         request.encode_read(&Default::default()).unwrap(),
@@ -509,6 +654,24 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
         panic!()
     };
     assert_ne!(engine.dictionaries.plans, [0; 4]);
+    let rows = exchange(
+        &mut browser,
+        server
+            .request(2)
+            .encode_read(&ReadOptions {
+                rows: true,
+                once: true,
+                ..Default::default()
+            })
+            .unwrap(),
+    )
+    .await;
+    let ServerMessage::First(rows) = ServerMessage::decode(&rows).unwrap() else {
+        panic!("Expected the same export on the engine session")
+    };
+    assert_eq!(rows.dictionaries.plans, [0; 4]);
+    assert_eq!(rows.rows, first.rows);
+    assert!(rows.support_rows.is_empty());
     // Engine deliveries also carry prediction rows. Compare the exported
     // scan at the same window size for first delivery, update and resume.
     let exported = |rows: &[u8], delta| {
@@ -543,12 +706,7 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
     );
     assert_eq!(frame.deltas[0].delta, exported(&peer.deltas[0].delta, true));
     drop(browser);
-    let mut browser = server
-        .connect_kind(ClientKind::Engine(CoreSupport {
-            formats: vec![1],
-            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
-        }))
-        .await;
+    let mut browser = server.connect_kind(engine_kind()).await;
     let bytes = exchange(
         &mut browser,
         request.encode_read(&Default::default()).unwrap(),
@@ -577,6 +735,84 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
     };
     assert_eq!(caught.rows, exported(&refreshed.rows, false));
     assert_eq!(caught.positions, frame.deltas[0].positions);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_resumed_row_subscription_keeps_its_binding_beside_a_live_mount() {
+    use commonfabric_core_protocol::{
+        describe::row_binding,
+        payload::{Edit, decode_projection},
+    };
+
+    let server = Server::start(plan(), 2, None).await;
+    let mut browser = server.connect_kind(engine_kind()).await;
+    let mounted = server
+        .request(1)
+        .encode_read(&ReadOptions::default())
+        .unwrap();
+    let ServerMessage::First(mount) =
+        ServerMessage::decode(&exchange(&mut browser, mounted).await).unwrap()
+    else {
+        panic!("Expected a mounted view")
+    };
+    assert_ne!(mount.dictionaries.plans, [0; 4]);
+
+    // A discontinuity replaces the resumed baseline on the same ID.
+    let mut request = server.request(2);
+    for positions in [Some(mount.positions), None] {
+        request.request_id += 1;
+        request.positions = positions;
+        let bytes = request
+            .encode_read(&ReadOptions {
+                rows: true,
+                generation: positions.map(|_| 0),
+                ..Default::default()
+            })
+            .unwrap();
+        let ServerMessage::First(first) =
+            ServerMessage::decode(&exchange(&mut browser, bytes).await).unwrap()
+        else {
+            panic!("Expected an exported row baseline")
+        };
+        assert_eq!(first.request_id, request.request_id);
+        assert_eq!(first.dictionaries.plans, [0; 4]);
+        assert_eq!(
+            row_binding(&first.dictionaries.identifiers, [2].into_iter(), 2)
+                .unwrap()
+                .unwrap()
+                .instance,
+            server.instance
+        );
+    }
+
+    // A window carries no read options. Its delivery uses the retained demand.
+    request.window.count = 1;
+    let window = ClientMessage::Window(WindowMessage {
+        sub_id: request.sub_id,
+        request_id: request.request_id + 1,
+        window: request.window,
+    });
+    let bytes = exchange(&mut browser, window.encode().unwrap()).await;
+    let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+        panic!("Expected an exported row window")
+    };
+    let ids = frame.deltas.iter().map(|d| d.sub_id);
+    let binding = row_binding(&frame.dictionaries.identifiers, ids, 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.instance, server.instance);
+    assert_eq!(binding.plan_hash, server.hash);
+    let [delta] = frame.deltas.as_slice() else {
+        panic!("Expected only the resized subscription")
+    };
+    assert_eq!(delta.request_id, Some(request.request_id + 1));
+    let changes = decode_projection(&delta.delta, true).unwrap();
+    assert!(
+        changes[&(fixture::VIEW, 0)]
+            .iter()
+            .any(|edit| matches!(edit, Edit::Remove(_)))
+    );
     server.stop().await;
 }
 

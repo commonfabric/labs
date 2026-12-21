@@ -199,11 +199,14 @@ fn open(socket: &mut WebSocket<TcpStream>, authority: &str) -> Control {
         panic!("Expected a challenge")
     };
     let key = SigningKey::from_seed(&[1; 32]);
-    let bytes = commonfabric_core_server::lifecycle::open_bytes(&nonce, &identity, authority);
     let open = Control::Open(Open {
         kind: ClientKind::Row,
-        signing_key: key.did().to_string(),
-        signature: key.try_sign(&bytes).unwrap().to_vec(),
+        keys: vec![],
+        signing_key: key.public_key().to_vec(),
+        signature: commonfabric_core_server::lifecycle::open_proof(
+            &key, &nonce, &identity, authority,
+        )
+        .unwrap(),
         understands: vec!["base".into()],
         requires: vec![],
         chain: vec![],
@@ -275,6 +278,12 @@ fn rejects_invalid_cli_and_file_origins_before_opening_the_server() {
     for (index, invalid) in [
         "*",
         "https://*.example",
+        "https://*.ts.net",
+        "http://*.private-net.ts.net",
+        "https://*.private-net.ts.net:443",
+        "https://*.nested.private-net.ts.net",
+        "https://*.Private-net.ts.net",
+        "https://*.*.ts.net",
         "https://host/path",
         "javascript:alert(1)",
         "https://host/",
@@ -347,8 +356,7 @@ fn configured_origins_still_require_a_loopback_listener_for_development() {
 const HOST_ORIGIN: &str = "https://cfs.example.ts.net";
 const LOCAL_HOST_ORIGIN: &str = "http://127.0.0.1:5173";
 
-/// Lists two host origins, one of them from the environment, beside a
-/// development origin.
+/// The environment supplies exact origins and one HTTPS tailnet beside a development origin.
 fn host_server() -> Server {
     Server::launch(
         json!({"host_origins": ["https://unused.example"]}),
@@ -358,6 +366,7 @@ fn host_server() -> Server {
             &json!([
                 HOST_ORIGIN,
                 LOCAL_HOST_ORIGIN,
+                "https://*.private-net.ts.net",
                 "http://[::ffff:7f00:1]:9000"
             ])
             .to_string(),
@@ -378,10 +387,77 @@ const SHARED: [&str; 7] = [
 ];
 
 #[test]
+fn a_tailnet_requires_an_explicit_rule_and_cannot_overlap_a_development_origin() {
+    let server = Server::start();
+    let address = server.address.to_string();
+    let machine = "https://mac.private-net.ts.net";
+    assert_eq!(server.upgrade(&address, Some(machine)).unwrap_err(), 403);
+    assert_eq!(
+        server
+            .request("GET", "/.well-known/cf-server", &address, &[machine])
+            .status,
+        403
+    );
+    for origin in [
+        machine,
+        "https://MAC.private-net.ts.net",
+        "https://mac.private-net.ts.net:0443",
+    ] {
+        let dev = vec![origin.to_owned()];
+        let hosts = vec!["https://*.private-net.ts.net".to_owned()];
+        assert!(
+            test_auth()
+                .with_host_origins(hosts.clone())
+                .unwrap()
+                .with_dev_origins(dev.clone())
+                .is_err(),
+            "{origin}"
+        );
+        assert!(
+            test_auth()
+                .with_dev_origins(dev)
+                .unwrap()
+                .with_host_origins(hosts)
+                .is_err(),
+            "{origin}"
+        );
+    }
+    test_auth()
+        .with_host_origins(vec!["https://*.private-net.ts.net".into()])
+        .unwrap()
+        .with_dev_origins(vec!["https://mac.private-net.ts.net:9900".into()])
+        .unwrap();
+}
+
+fn test_auth() -> commonfabric_core_server::auth::Auth {
+    commonfabric_core_server::auth::Auth::new(SigningKey::from_seed(&[99; 32]), Default::default())
+        .unwrap()
+}
+
+#[test]
+fn a_second_tailnet_is_refused_even_when_configured_separately() {
+    let hosts = vec!["https://*.private-net.ts.net".to_owned()];
+    let auth = test_auth()
+        .with_host_origins(hosts.clone())
+        .unwrap()
+        .with_host_origins(hosts)
+        .unwrap();
+    assert!(
+        auth.with_host_origins(vec!["https://*.other.ts.net".into()])
+            .is_err()
+    );
+}
+
+#[test]
 fn a_listed_host_origin_opens_a_session_bound_to_the_server_authority() {
     let server = host_server();
     let address = server.address.to_string();
-    for origin in [HOST_ORIGIN, LOCAL_HOST_ORIGIN] {
+    for origin in [
+        HOST_ORIGIN,
+        LOCAL_HOST_ORIGIN,
+        "https://mac.private-net.ts.net",
+        "https://vm-2.private-net.ts.net",
+    ] {
         let mut socket = server.upgrade(&address, Some(origin)).unwrap();
         assert!(matches!(
             open(&mut socket, &address),
@@ -400,14 +476,7 @@ fn a_listed_host_origin_opens_a_session_bound_to_the_server_authority() {
         assert_eq!(reply.all("access-control-allow-origin"), [origin]);
         assert!(reply.varies_by_origin());
         let mut body: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
-        let signature = body.as_object_mut().unwrap().remove("signature").unwrap();
-        let identity = body["identity"].as_str().unwrap().to_owned();
-        commonfabric_core_identity::verify_principal_signature(
-            &identity,
-            &commonfabric_core_server::lifecycle::description_bytes(&address, &body),
-            &hex::decode(signature.as_str().unwrap()).unwrap(),
-        )
-        .unwrap();
+        commonfabric_core_server::lifecycle::verify_description(&address, &mut body).unwrap();
 
         for path in SHARED {
             let method = if path.starts_with("/api/") {
@@ -476,6 +545,22 @@ fn refuses_unlisted_duplicate_and_nearly_matching_host_origins() {
     let address = server.address.to_string();
     for origins in [
         &["https://evil.example"][..],
+        &["https://private-net.ts.net"],
+        &["https://.private-net.ts.net"],
+        &["https://a.b.private-net.ts.net"],
+        &["https://vm.private-net.ts.net.example"],
+        &["https://vm.other-net.ts.net"],
+        &["https://vm.private-net.ts.net:9900"],
+        &["https://vm.private-net.ts.net:443"],
+        &["http://vm.private-net.ts.net"],
+        &["https://vm.private-net.ts.net/"],
+        &["https://*.private-net.ts.net"],
+        &["https://VM.private-net.ts.net"],
+        &["https://-vm.private-net.ts.net"],
+        &[
+            "https://vm.private-net.ts.net",
+            "https://vm.private-net.ts.net",
+        ],
         // The environment replaces the file's list.
         &["https://unused.example"],
         &["http://cfs.example.ts.net"],
@@ -524,6 +609,12 @@ fn rejects_host_origins_a_browser_never_sends_before_opening_the_server() {
     for invalid in [
         "*",
         "https://*.example",
+        "https://*.ts.net",
+        "http://*.private-net.ts.net",
+        "https://*.private-net.ts.net:443",
+        "https://*.nested.private-net.ts.net",
+        "https://*.Private-net.ts.net",
+        "https://*.*.ts.net",
         "https://host/",
         "https://host/path",
         "https://user@host",
@@ -559,21 +650,23 @@ fn rejects_host_origins_a_browser_never_sends_before_opening_the_server() {
             "{invalid:?} {error}"
         );
     }
-    let config = json!({
-        "listen": "127.0.0.1:0", "static_dir": "public", "data_dir": ".",
-        "host_origins": [HOST_ORIGIN],
-    });
-    fs::write(dir.path().join("server.json"), config.to_string()).unwrap();
-    let output = Command::new(SERVER)
-        .current_dir(dir.path())
-        .env("CF_SIGNING_SEED_FILE", "seed")
-        .args(["--dev-origin", HOST_ORIGIN, "server.json"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("also a development origin")
-    );
+    for listed in [HOST_ORIGIN, "https://*.example.ts.net"] {
+        let config = json!({
+            "listen": "127.0.0.1:0", "static_dir": "public", "data_dir": ".",
+            "host_origins": [listed],
+        });
+        fs::write(dir.path().join("server.json"), config.to_string()).unwrap();
+        let output = Command::new(SERVER)
+            .current_dir(dir.path())
+            .env("CF_SIGNING_SEED_FILE", "seed")
+            .args(["--dev-origin", HOST_ORIGIN, "server.json"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("also a development origin")
+        );
+    }
 }

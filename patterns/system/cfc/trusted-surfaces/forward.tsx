@@ -115,15 +115,27 @@ export const TrustedForwardSurface = pattern((
             id="trusted-forward-recipient"
             aria-label="Forward recipient"
             value={s.recipientInput}
-            onChange={editRecipientInput(s)}
+            onInput={editRecipientInput(s)}
             placeholder="ops@hotel.example"
           />
         </label>
         <cf-hstack gap="2" wrap>
-          <cf-button onClick={prepareTrustedForward(s)}>
+          <cf-button
+            data-ui-pattern="TrustedForwardSurface"
+            data-ui-event-integrity="TrustedForwardSurface"
+            data-ui-action="TrustedPrepareForward"
+            discloses={[s.sourceNote, s.recipientInput]}
+            onClick={prepareTrustedForward(s)}
+          >
             Prepare forward
           </cf-button>
-          <cf-button onClick={commitTrustedForward(s)}>
+          <cf-button
+            data-ui-pattern="TrustedForwardSurface"
+            data-ui-event-integrity="TrustedForwardSurface"
+            data-ui-action="TrustedForwardNote"
+            discloses={[s.preparedPreview]}
+            onClick={commitTrustedForward(s)}
+          >
             Forward trusted note
           </cf-button>
         </cf-hstack>

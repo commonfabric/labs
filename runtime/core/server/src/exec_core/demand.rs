@@ -5,11 +5,15 @@ use super::*;
 pub(super) struct Demand {
     pub subscription: BrowserSubscription,
     pub request_id: u32,
+    pub join_responses: bool,
+    pub missing_requests: Vec<RuleId>,
     pub parameters: Vec<u8>,
     pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
     pub mounted: BTreeSet<ViewId>,
+    // Only a selected arm in the renderer's checked walk needs these collections.
+    pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
     pub children: BTreeSet<PlanHash>,
     pub project_children: bool,
     pub captures: BTreeSet<RelationId>,
@@ -75,6 +79,24 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
 }
 
 impl Demand {
+    /// Hydrate response rows for the server-side join, keeping them out of
+    /// the relations released to the browser.
+    pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
+        if self.join_responses {
+            for (&id, rule) in &plan.rules {
+                if matches!(rule.trigger, RuleTrigger::Demand { .. })
+                    && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
+                {
+                    relations.insert(RelationId(id.0));
+                    relations.extend(collections(
+                        plan,
+                        plan.queries[&rule.query].inputs.iter().cloned(),
+                    ));
+                }
+            }
+        }
+    }
+
     pub fn control_values(&self) -> crate::directory::application::Controls {
         self.controls
             .iter()
@@ -428,7 +450,10 @@ impl Demand {
                     || !child.interface.opened_handlers.is_empty()
                     || checked_destinations(&child)
             });
-        let projected_only = project_children
+        // A reviewed control needs confirmed view labels and provenance
+        // for its disclosure set, even on a locally editable root.
+        let projected_only = !plan.interface.reviewed_writers.is_empty()
+            || project_children
             || directory
             || columns::private(plan)
             || checked_destinations(plan)
@@ -441,12 +466,14 @@ impl Demand {
         } else {
             projected_editors.clear();
         }
-        if mounted
-            .iter()
-            .any(|v| plan.interface.text_editors.contains_key(v))
+        let join_responses = mounted.iter().any(|&id| window::needs_responses(plan, id));
+        if join_responses
+            || mounted
+                .iter()
+                .any(|v| plan.interface.text_editors.contains_key(v))
         {
-            // All readers of the editor's column evaluate against the full
-            // server image. The browser receives that column as version steps.
+            // The server joins responses for the viewer and delivers editor
+            // columns as version steps. Every mounted reader uses that image.
             remote.extend(&mounted);
         }
         let wishes = dependencies(
@@ -469,6 +496,8 @@ impl Demand {
         .collect();
         slots.retain(|(id, _)| remote.contains(id));
         Ok(Self {
+            join_responses,
+            missing_requests: vec![],
             wishes,
             children: children_plans,
             project_children,
@@ -477,6 +506,7 @@ impl Demand {
             member_interfaces,
             slots,
             mounted,
+            deferred: BTreeMap::new(),
             targets,
             projected_editors,
             display_views,

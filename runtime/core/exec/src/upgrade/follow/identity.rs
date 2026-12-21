@@ -14,7 +14,7 @@ macro_rules! verify_publication {
             let mut previous = None;
             let mut entries = Vec::new();
             for record in $records {
-                let signed = SignedStatement::decode(&record.bytes).ok()?;
+                let signed = SignedStatement::decode_stored(&record.bytes).ok()?;
                 let Statement::Publication(p) = &signed.statement else {
                     return None;
                 };

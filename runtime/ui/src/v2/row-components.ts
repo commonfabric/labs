@@ -20,6 +20,7 @@ import { RowCFKeybind as CFKeybind } from "./components/cf-keybind/cf-keybind.ts
 import { CFListItem } from "./components/cf-list-item/cf-list-item.ts";
 import { CFMap } from "./components/cf-map/cf-map.ts";
 import { RowCFMarkdown as CFMarkdown } from "./components/cf-markdown/row.ts";
+import { CFMessageInput } from "./components/cf-message-input/cf-message-input.ts";
 import { CFPrincipal, CFPrincipalInput } from "./components/principal.ts";
 import { CFSpaceAct } from "./components/space-act.ts";
 import { CFResizableHandle } from "./components/cf-resizable-handle/cf-resizable-handle.ts";
@@ -60,6 +61,7 @@ export function registerRowComponents() {
     "cf-list-item": CFListItem,
     "cf-map": CFMap,
     "cf-markdown": CFMarkdown,
+    "cf-message-input": CFMessageInput,
     "cf-principal": CFPrincipal,
     "cf-principal-input": CFPrincipalInput,
     "cf-space-act": CFSpaceAct,

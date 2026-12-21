@@ -703,7 +703,7 @@ test("the workspace's capable members are read from their manifests", async () =
       "./base/api",
       "./base/identity",
       "./dashboard",
-      "./base/pattern-compiler",
+      "./base/pattern-language",
     ]
   ) {
     assertEquals(capable.has(member), true, `${member} should take flags`);

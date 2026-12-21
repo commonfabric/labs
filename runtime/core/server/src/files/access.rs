@@ -65,7 +65,7 @@ pub(super) fn current_delivery(live: &Live, peer: &Peer, hash: PlanHash) -> bool
             return false;
         };
         // Row-only releases carry no executable dictionary.
-        if crate::http::root_view(&current.plan) != Some(ViewId(demand.view)) {
+        if !crate::http::presentation(&current.plan, ViewId(demand.view)) {
             return false;
         }
         let request = SubscribeMessage {

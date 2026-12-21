@@ -1,0 +1,129 @@
+{
+  "id": "d12-rhythm-pad",
+  "tier": 3,
+  "title": "Shared loop sequencer",
+  "spec": {
+    "idea": {
+      "name": "Four-track chime loop",
+      "does": "Gives a small music group a shared 8-step, 4-track rhythmic loop grid with synthesized audio playback, shared tempo, and per-tab solo monitoring.",
+      "people": [
+        "Rina",
+        "Sami",
+        "Luka"
+      ],
+      "why": "Sketching a rehearsal groove together is effortless when anyone can tap beats on a luminous step grid and hear the loop right away, while listeners can play along without altering the shared pattern.",
+      "scenario": "Rina and Sami toggle steps, adjust tempo and clear tracks. Luka listens and solos tracks locally in his tab without changing the shared loop.",
+      "look": "Arrange a crisp 4-row by 8-column dark studio step deck alongside compact tempo, track-mute and solo controls so the grid stays comfortable and legible without swallowing the whole page. Give each track its own warm accent color (Kick coral, Snare amber, Chime teal, Bass indigo), highlight beats 1 and 5, sweep a glowing playhead column across the 8 steps during playback, and synthesize clean percussion and chime tones on each active step when the listener taps Play."
+    },
+    "verbs": [
+      {
+        "name": "Toggle a step",
+        "does": "Any writer toggles step index 0..7 on a specific track row (updating that track's step pattern in shared state). Refuse out-of-range step indices."
+      },
+      {
+        "name": "Set tempo",
+        "does": "Any writer updates the shared BPM to a whole number between 60 and 180. Refuse tempos outside 60..180."
+      },
+      {
+        "name": "Mute or clear a track",
+        "does": "Any writer toggles a track's shared mute state or clears all 8 steps of a single track without touching the other tracks."
+      },
+      {
+        "name": "Solo locally",
+        "does": "Any viewer (including reader Luka) can solo one track or return to All tracks in their own tab for local listening without changing shared mutes or steps."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Opening loop (112 BPM)",
+        "entries": [
+          {
+            "title": "Kick",
+            "body": "Steps 0, 4 active (X . . . X . . .). Unmuted.",
+            "name": "Kick",
+            "steps": [true, false, false, false, true, false, false, false],
+            "muted": false,
+            "sources": []
+          },
+          {
+            "title": "Snare",
+            "body": "Steps 2, 6 active (. . X . . . X .). Unmuted.",
+            "name": "Snare",
+            "steps": [false, false, true, false, false, false, true, false],
+            "muted": false,
+            "sources": []
+          },
+          {
+            "title": "Chime",
+            "body": "Steps 1, 5, 7 active (. X . . . X . X). Unmuted.",
+            "name": "Chime",
+            "steps": [false, true, false, false, false, true, false, true],
+            "muted": false,
+            "sources": []
+          },
+          {
+            "title": "Bass",
+            "body": "Steps 0, 3, 6 active (X . . X . . X .). Unmuted.",
+            "name": "Bass",
+            "steps": [true, false, false, true, false, false, true, false],
+            "muted": false,
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Tracks, active steps, shared mute flags, active step counts and shared BPM",
+        "visibleTo": "All three. Rina and Sami edit steps, mutes and BPM; Luka is read-only."
+      },
+      {
+        "data": "Local solo track selection",
+        "visibleTo": "Only the viewer in that tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerSession",
+      "guest"
+    ],
+    "surface": "native-with-guest",
+    "agent": "",
+    "brings": [
+      "Four 8-step tracks at 112 BPM with an immediately playable groove",
+      "Synthesized Web Audio playback with a live step-grid deck"
+    ],
+    "great": "Luka can press Play, hear the groove immediately, solo Chime in his tab, and see Rina's live step edits light up on the grid without ever modifying shared state.",
+    "goals": [
+      {
+        "who": "Rina",
+        "role": "writer",
+        "tries": "toggle Kick step 2 on and Chime step 7 off, and set BPM to 124",
+        "succeedsWhen": "Kick now has 3 active steps (0, 2, 4), Chime has 2 active steps (1, 5), total active steps across all four tracks is 10, and BPM is 124 for everyone"
+      },
+      {
+        "who": "Sami",
+        "role": "writer",
+        "tries": "try BPM 40 and BPM 220 and step index 8, then mute Bass and clear Snare",
+        "succeedsWhen": "all invalid inputs are rejected (BPM remains 124); Bass is muted (still keeping its 3 steps); Snare drops to 0 active steps; total active steps is 8"
+      },
+      {
+        "who": "Luka",
+        "role": "reader",
+        "tries": "solo Chime in his tab and attempt to toggle Kick step 0, clear Bass or set BPM to 90",
+        "succeedsWhen": "Luka's solo selection isolates Chime in his tab without affecting Rina's view, and every shared write attempt is refused"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Rina",
+        "what": "Luka's local solo selection or any change to shared mutes or steps from it"
+      }
+    ],
+    "changes": [],
+    "notes": "Verify explicit wrapper height around the guest frame in Chrome, offline-bundled classic JS guest script with Web Audio synthesis, step toggling via guest verb or native fallback, BPM bounds (60..180), and reader refusal."
+  }
+}

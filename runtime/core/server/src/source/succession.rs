@@ -16,7 +16,8 @@ pub fn record(
     VerifiedSigner::verify(
         crypto,
         claim.signer,
-        &claim.signing_bytes()?,
+        &statement.key,
+        &claim.to_be_signed()?,
         &statement.signature,
     )
     .ok_or(binding::Error::Format("Invalid succession signature"))?;

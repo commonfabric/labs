@@ -10,6 +10,12 @@ import {
   type Session,
 } from "./binary.ts";
 import { queryFields, readQueryFields } from "./codec.ts";
+import {
+  coseRecord,
+  PUBLIC_KEY_LENGTH,
+  readCoseSign1,
+  SIGNATURE_LENGTH,
+} from "./cose.ts";
 import { readValue, type ResultValue, writeValue } from "./outcome.ts";
 import { writeHash } from "./source.ts";
 
@@ -19,6 +25,18 @@ export type Genesis = {
   readonly firstOwner: string;
   readonly root?: string;
   readonly createdAtMs: bigint;
+
+  /**
+   * The space's public key, which `space` is the digest of, in lowercase hex.
+   * The signature does not cover it.
+   */
+  readonly spaceKey: string;
+
+  /**
+   * A `COSE_Sign1` that `coseSign1()` wrote, whose signature that key made,
+   * in lowercase hex. Its payload is detached: it is what
+   * `genesisSigningBytes()` returns.
+   */
   readonly signature: string;
 };
 
@@ -84,7 +102,8 @@ export type SpaceReply =
   );
 
 const kinds = { create: 26, created: 27, review: 28, nonce: 29 };
-const proofLength = 5261;
+// Evidence holds at least a signature and the key that made it.
+const proofLength = SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH;
 
 function field(write: (w: FrameWriter) => void): Bytes {
   const w = new FrameWriter("payload");
@@ -101,10 +120,26 @@ function verb(id: number): ReviewedVerb {
   throw new TypeError("Expected a reviewed verb");
 }
 
+/**
+ * Returns `bytes` where they are the `COSE_Sign1` of a genesis.
+ *
+ * @throws {TypeError} For any other bytes.
+ */
+function genesisSignature(bytes: Bytes) {
+  try {
+    readCoseSign1(bytes);
+  } catch {
+    throw new TypeError("Invalid genesis signature");
+  }
+  return bytes;
+}
+
 /** Covers exactly the genesis facts, including the presence of a root. */
-export function genesisSigningBytes(g: Omit<Genesis, "signature">): Bytes {
+export function genesisSigningBytes(
+  g: Omit<Genesis, "signature" | "spaceKey">,
+): Bytes {
   return field((w) => {
-    w.bytes(new TextEncoder().encode("cf-space-genesis/v1\0"));
+    w.bytes(new TextEncoder().encode("cf-space-genesis/v2\0"));
     writeHash(w, g.space);
     writeHash(w, g.firstOwner);
     w.bool(g.root !== undefined);
@@ -123,7 +158,7 @@ export function spaceReviewSigningBytes(review: {
   surface: "shell" | "terminal" | "native";
 }): Bytes {
   return field((w) => {
-    w.bytes(new TextEncoder().encode("cf-space-review/v1\0"));
+    w.bytes(new TextEncoder().encode("cf-space-review/v2\0"));
     writeHash(w, review.space);
     w.u32(verb(review.verbId));
     w.bytes(
@@ -150,13 +185,18 @@ export function spaceReviewSigningBytes(review: {
   });
 }
 
-/** Carries all signed bytes in the event evidence before the session proof. */
-export function spaceReviewEvidence(signed: Bytes, proof: Bytes): Bytes {
-  if (proof.length !== proofLength) throw new TypeError("Invalid proof");
-  return field((w) => {
-    w.bytes(signed);
-    w.bytes(proof);
-  });
+/**
+ * Writes the event evidence: a `COSE_Sign1` that carries all signed bytes,
+ * and then the session key's public key.
+ *
+ * @throws {RangeError} If `signature` or `key` has the wrong length.
+ */
+export function spaceReviewEvidence(
+  signed: Bytes,
+  signature: Bytes,
+  key: Bytes,
+): Bytes {
+  return coseRecord(signed, signature, key);
 }
 
 /** Writes required tags in ascending order. */
@@ -170,18 +210,24 @@ export function encodeSpaceMessage(m: SpaceRequest | SpaceReply): Bytes {
   switch (m.kind) {
     case "create": {
       const g = m.genesis;
-      if (
-        g.signature.length !== proofLength * 2 ||
-        !/^[0-9a-f]+$/.test(g.signature)
-      ) {
+      if (!/^[0-9a-f]*$/.test(g.signature)) {
         throw new TypeError("Invalid genesis signature");
+      }
+      const signature = Uint8Array.fromHex(g.signature);
+      genesisSignature(signature);
+      if (
+        g.spaceKey.length !== PUBLIC_KEY_LENGTH * 2 ||
+        !/^[0-9a-f]+$/.test(g.spaceKey)
+      ) {
+        throw new TypeError("Invalid genesis key");
       }
       return queryFields(w, m, [
         hash(g.space),
         hash(g.firstOwner),
         g.root === undefined ? new Uint8Array() : hash(g.root),
         field((v) => v.u64(g.createdAtMs)),
-        Uint8Array.fromHex(g.signature),
+        signature,
+        Uint8Array.fromHex(g.spaceKey),
       ]);
     }
     case "created": {
@@ -259,7 +305,7 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
   if (seq === 0n) throw new TypeError("Invalid delivery sequence");
   const { requestId, fields, route } = readQueryFields(
     r,
-    kind === kinds.create ? 6 : kind === kinds.created ? 2 : 3,
+    kind === kinds.create ? 7 : kind === kinds.created ? 2 : 3,
     kind === kinds.review ? 4 : undefined,
   );
   const fixed = (tag: number, width = 32) => {
@@ -278,7 +324,8 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
         firstOwner: fixed(3).toHex(),
         ...(fields.get(4)!.length ? { root: fixed(4).toHex() } : {}),
         createdAtMs: time(5),
-        signature: fixed(6, proofLength).toHex(),
+        spaceKey: fixed(7, PUBLIC_KEY_LENGTH).toHex(),
+        signature: genesisSignature(fields.get(6)!).toHex(),
       },
     };
   }

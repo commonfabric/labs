@@ -15,7 +15,6 @@ on:
       - "base/content-hash/**"
       - "patterns/**"
       - "base/pattern-language/**"
-      - "base/pattern-compiler/**"
       - "deno.jsonc"
       - "deno.lock"
       - ".github/row-binaryen/**"

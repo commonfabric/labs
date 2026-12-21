@@ -6,6 +6,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::OnceLock,
 };
 
 pub fn did(n: u8) -> String {
@@ -13,7 +14,7 @@ pub fn did(n: u8) -> String {
 }
 
 pub struct Server<'a> {
-    child: Child,
+    pub(super) child: Child,
     pub origin: String,
     root: &'a Path,
     cli: &'a Path,
@@ -121,16 +122,21 @@ pub fn database(root: &Path, space: &str) -> PathBuf {
 }
 
 pub fn setup(root: &Path) -> PathBuf {
-    let bin = Path::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
-        .parent()
-        .unwrap();
-    let mut build = Command::new(env!("CARGO"));
-    build.args(["build", "--locked", "-p", "commonfabric-core-cf"]);
-    if bin.ends_with("release") {
-        build.arg("--release");
-    }
-    assert!(build.status().unwrap().success());
-    let cli = bin.join("cf");
+    // Parallel fixtures launch the same executable. A rebuild can replace
+    // it between two commands in another fixture.
+    static CLI: OnceLock<PathBuf> = OnceLock::new();
+    let cli = CLI.get_or_init(|| {
+        let bin = Path::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
+            .parent()
+            .unwrap();
+        let mut build = Command::new(env!("CARGO"));
+        build.args(["build", "--locked", "-p", "commonfabric-core-cf"]);
+        if bin.ends_with("release") {
+            build.arg("--release");
+        }
+        assert!(build.status().unwrap().success());
+        bin.join(format!("cf{}", std::env::consts::EXE_SUFFIX))
+    });
 
     fs::create_dir(root.join("public")).unwrap();
     fs::create_dir(root.join("spaces")).unwrap();
@@ -150,5 +156,5 @@ pub fn setup(root: &Path) -> PathBuf {
     });
     fs::write(root.join("creation.json"), creation.to_string()).unwrap();
     fs::write(root.join("config.json"), config.to_string()).unwrap();
-    cli
+    cli.clone()
 }

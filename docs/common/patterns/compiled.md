@@ -47,16 +47,23 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+To hide a child, use a conditional such as
+`{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
+side. When that side is selected, the child and its controls are absent.
+
 Make changes in synchronous handlers. Type handler and callback parameters
 explicitly. Use string literal unions or tagged records for state variants.
 Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
-Declare a stored collection as `Default<Row[], []>`. Supply starting rows
-through creation inputs or an initializer handler. In a handler, append an
-inline object literal with `rows.push({ flavor: "plum" })` or remove a row
-with `rows.remove(row)`. Never reassign the collection field.
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
+can start a shared collection with public literals such as
+`Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
+policies, scope overrides or field defaults. Passing rows at creation replaces
+the starting rows. Passing `[]` starts empty. In a handler, append an inline
+object literal with `rows.push({ flavor: "pear" })` or remove a row with
+`rows.remove(row)`. Never reassign the collection field.
 
 ## Choose the lifetime and the readers
 
@@ -66,6 +73,35 @@ with `rows.remove(row)`. Never reassign the collection field.
 | `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
 | `PerSession<T>` | A draft or selection local to one tab. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
+
+**Submit a guarded draft.** A baker edits a public notice in
+`draft: PerSession<string | undefined>`. If the edit handler checks the
+issuer against shared state, the server can confirm an edit while a later
+handler still reads an earlier draft. Pass the displayed text to the Post
+button's handler.
+
+In the view, define `const text = s.draft ?? ""` and `const send = post(s)`.
+Use `<cf-input aria-label="Notice" value={text} oncf-input={edit(s)} />`
+and put `onClick={() => send({ text })}` on the Post button.
+
+Both handlers check `context.issuer` against the designated baker before
+writing. Keep any role requirements on both.
+
+- `edit` takes `{ detail: { value: string } }` and writes
+  `s.draft = event.detail.value`.
+- `post` takes `{ text: string }`. Trim `event.text`, reject a blank notice,
+  then save the notice and clear the draft in the same handler.
+
+Use this technique for text the user intends and is allowed to publish.
+Passing an argument grants no permission to disclose confidential text.
+
+**Model requests.** `generateText` and `generateObject` use a rule whose
+response persists. Neither the request nor the condition that triggers it
+can read `PerSession` state. For example, a bakery can ask about its shared
+menu while each tab keeps separate notes. Leave the notes out of the request.
+If the question or answer needs to stay in one tab, these calls do not
+support that. Moving the question to `PerUser` makes it follow the person
+across tabs. Scope alone does not set confidentiality.
 
 **Prefer row references over synthetic IDs.** Every stored row already has a
 runtime identity, even when two rows have identical fields. Skip `nextId`,
@@ -95,6 +131,23 @@ The [live status example](../../../patterns/examples/presence-status/main.tsx)
 shows one entry per session, including separate tabs of the same principal.
 In `cf test`, publishing renews the session's one-hour presence lease.
 Use `wait({ hours: 1 })` to expire idle entries.
+
+**Browser limitation for live joins.**
+[LANG-132](../../specs/compiled-row-runtime/02-pattern-language.md#declarations-by-type)
+calls for the browser to join live entries with stored rows.
+[CLIENT-97](../../specs/compiled-row-runtime/09-client-and-rendering.md#presence)
+requires stored rows and writes to survive a presence relay failure. A
+different problem arises when the browser receives a valid live entry
+but only a checked projection of the stored data. The projection for an
+empty room cannot tell the browser how to combine that entry with the
+missing inputs. The browser currently refuses a session-local pointer
+update in this case. A remote pointer or one published alongside a
+stored write can make the view unavailable until the pointer clears.
+
+Keep the live list independent of the stored data to avoid this limitation.
+For example, render pins in one list and map `present(s.pointer)` to a
+separate overlay of coordinates. Test with a second tab while a pointer
+is visible and again after it leaves.
 
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
@@ -136,6 +189,19 @@ a `reader` to filter, search, or select an item to inspect, wrap the event in
 `AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
 `PerSpace` writes for `writer` or `owner`.
 
+For a reader's button to work in the browser, keep the selection handler
+local to the tab. For example, pass the recipe name from a dinner button
+and store it in a `PerSession` field. Look up the selected recipe in the
+view among the recipes the reader can see. Show no details if the recipe
+is no longer available.
+
+Reading a shared collection inside the handler can send the bound action
+to the server, even if the handler writes only a selection. The server
+requires at least `writer` for that action. If an exported verb must reject
+unknown recipes, keep its validation and use a separate handler for the
+button. Test the button in a browser as a reader and check that a second
+tab keeps its own selection.
+
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
 `@commonfabric/pattern-language` and read the viewer's role in the current space
@@ -143,11 +209,48 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
-For a write requiring review, wrap the protected field in
-`TrustedActionWrite<T, typeof commit>`, bind the named
-handler to the reviewed control and configure the deployment's
-[reviewed action](../../development/cf.md#reviewed-pattern-actions).
-A direct call lacks the required gesture evidence.
+For a write requiring a person's gesture, pair the write policy with its
+control. A field declared as
+`TrustedActionWrite<T, typeof commit, "Reserve", "Bakery">` requires
+`commit` and the named gesture. Declare `data-ui-pattern="Bakery"`
+and `data-ui-event-integrity="Bakery"` on the control or a parent in the
+same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
+on the button. Use `discloses={[state.order]}` when the order shown is
+part of the decision. Show each disclosed value in the same template.
+
+For a conditional event binding, put the three attributes on the control
+itself and show the disclosed values inside it. Each branch has its own
+template. Bind reviewed clicks to the control itself. A click on a `<label>`
+can also activate its associated control, so the verifier rejects reviewed
+clicks on labels.
+
+Patterns choose their own names. By default, a trusted click or keyboard
+activation signs the matching control directly. A control without
+`data-ui-action` supplies no gesture proof, even when it forwards a key
+press. A deployment can require independent
+[endorsement](../../development/cf.md#reviewed-pattern-actions).
+
+## Show a pending action
+
+A browser may have enough information to show a proposed value even when a
+handler reads rows outside the window. Give a button or a submitting
+`cf-textarea` a nonempty `data-pending-group` and a `data-pending-text` string
+computed in the view. Give one `span` the same group as its
+`data-pending-output`. Use an empty element or a single text value. Keep the
+output and controls in ordinary layout elements in the same pattern instance.
+A component, link, control, or trusted surface cannot contain the output.
+
+For a choice among buttons with `aria-pressed`, each button can also supply
+`data-pending-pressed` for a click on itself and `data-pending-rest` for a
+click on another control in the group. Both values are strings, `"true"` or
+`"false"`. Omit an attribute to keep that state unchanged.
+
+After any required confirmation, the browser temporarily shows the supplied
+plain text and marks the output `aria-busy`. The handler still decides the
+write. The browser removes the preview when the action settles or the
+session disconnects. If gestures overlap on one output, it shows confirmed
+values until the outstanding actions settle. Use a stable group name unique
+to the item, and keep any display that requires a confirmed result separate.
 
 ## Show a destination
 
@@ -157,10 +260,17 @@ A direct call lacks the required gesture evidence.
   for a reference. An absent or withheld destination leaves the children
   visible. Use a constant or an unchanged URL entered by the person. The kernel
   withholds URLs composed from query values.
-- To show a newly created row, end the handler with `return open(row)`.
-  The result is `Opened<T>`. Only a confirmed gesture in the originating
-  mounted view requests navigation. Other callers receive the reference.
-  Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
+- To request navigation to a new row's address, end the handler with
+  `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
+  the originating mounted view requests navigation. Other callers receive
+  the reference.
+- The shell displays an owned row through its instance's `[UI]`. It does
+  not assign the row to a selection field. To show details in the current
+  view, store the reference in a `PerSession` field with `s.selected = row`
+  and render the selected row there. Returning `open(row)` can replace the
+  document and lose that selection. If the task requires both navigation and details,
+  check what the person sees after the destination mounts.
+- Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
   application receives titles and navigation requests and controls its page.
 - Wrap controls in `cf-theme` for a shared theme. A `cf-map` accepts a
   `center` with `lat` and `lng`, a numeric `zoom` and `markers` with
@@ -177,7 +287,22 @@ inside the handler, even when the source is disabled in the view.
 The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
 uses `board-card` for both `type` and `accept`.
 
+## Static vector graphics
+
+Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
+`rect` and `line` elements. Use a literal `viewBox`, coordinates and paint.
+For example, a dot can be drawn with
+`<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5" fill="currentColor" /></svg>`.
+Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside
+a native button with an accessible name. Keep handlers and changing values
+outside the SVG.
+
 ## Guest frames
+
+Use a guest only for the part of a view that requires a capability the native
+view lacks. For example, keep the grid, tempo and mute controls of a sequencer
+native and let the guest generate the sound and draw the playhead. A static
+illustration alone can use [inline SVG](#static-vector-graphics).
 
 Declare a sandboxed view with
 `guest<Contract>({ document: "./index.html", script: "./guest.js" })`. Keep

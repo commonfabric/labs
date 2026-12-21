@@ -8,6 +8,7 @@ mod branch;
 pub(crate) use branch::{replay_branch_inputs, step_blobs};
 mod policy;
 mod recovery;
+mod rewind;
 mod undo;
 
 use std::fmt;
@@ -32,6 +33,7 @@ pub use branch::{
 };
 pub use policy::FloorFailure;
 pub use recovery::{RecoveryRefusalReport, RecoveryReport, recover, recover_event};
+pub use rewind::{HOST, RewindReport, rewind_to_timestamp_ms};
 pub use undo::{SkipReason, UndoReport, undo, undo_event};
 
 /// A whole row (field absent) or one permanent field slot.
@@ -150,25 +152,30 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
 const UNDO_TARGET: &[u8] = b"history/undo";
 const RECOVER_TARGET: &[u8] = b"history/recover";
 const POLICY_TARGET: &[u8] = b"history/policy";
+pub(super) const REWIND_TARGET: &[u8] = b"history/rewind";
 
 /// Identifies a direct history commit with no handler plan. Each operation
 /// records one target batch or branch ID as an unlabeled big-endian u64.
 pub(crate) fn is_builtin_history(record: &log::BatchRecord) -> bool {
     matches!(record.events.as_slice(), [event]
         if event.plan_hash == [0; 32]
-        && matches!(event.target.as_slice(), UNDO_TARGET | RECOVER_TARGET | POLICY_TARGET)
+        && matches!(
+            event.target.as_slice(),
+            UNDO_TARGET | RECOVER_TARGET | POLICY_TARGET | REWIND_TARGET
+        )
         && matches!(event.arguments.as_slice(), [arg] if arg.label == 0 && arg.value.len() == 8))
 }
 
 // LIFE-20. History never submits an effect or reverses an authority change.
 // LABEL-51. Only new classes and explicitly merged declarations share this transaction.
+// An operation that writes rows back exactly as recorded has no policy to persist.
 fn commit(
     store: &mut Store,
     input: Input,
     operation: &[u8],
     target: u64,
     mut overlay: EventOverlay,
-    policy: policy::Policy,
+    policy: Option<policy::Policy>,
 ) -> Result<u64> {
     let event = QueuedEvent {
         ingress: input.ingress,
@@ -184,12 +191,16 @@ fn commit(
         admitted_at_ms: input.now_ms,
         random_seed: [0; 32],
     };
-    overlay.plane_records = policy.records()?;
+    if let Some(policy) = &policy {
+        overlay.plane_records = policy.records()?;
+    }
     let mut writes = Some(overlay);
     let mut sequencer = Sequencer::open(store, BatchLimits::default())?;
     let options = BatchOptions {
         coarse_time_ms: input.now_ms.max(sequencer.coarse_time_ms()),
-        write_plane: Some(Box::new(move |writer, _| policy.persist(writer))),
+        write_plane: policy.map(|policy| -> crate::sequencer::PlaneWriter<'_> {
+            Box::new(move |writer, _| policy.persist(writer))
+        }),
         ..Default::default()
     };
     let report = sequencer.submit(

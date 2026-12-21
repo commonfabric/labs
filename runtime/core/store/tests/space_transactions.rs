@@ -112,7 +112,10 @@ fn submit(
     seq.store().take_work();
     let proof = commonfabric_core_store::signers::SignedBy {
         key: [6; 1952],
-        signature: vec![8; commonfabric_core_identity::SIGNATURE_LEN],
+        signature: commonfabric_core_store::log::LoggedSignature::new(
+            &[8; commonfabric_core_identity::SIGNATURE_LEN],
+        )
+        .unwrap(),
     };
     let signed = SpaceEvent {
         signer: Some(&proof),
@@ -1029,7 +1032,9 @@ fn committed_space_verbs_replay_mutations_receipts_and_signatures() -> Result<()
         );
         assert_eq!(
             restored.events[0].signature,
-            Some(vec![8; commonfabric_core_identity::SIGNATURE_LEN])
+            commonfabric_core_store::log::LoggedSignature::new(
+                &[8; commonfabric_core_identity::SIGNATURE_LEN]
+            )
         );
     }
     assert_eq!(copy.review_nonce([42; 32], 100)?, None);
@@ -1045,13 +1050,41 @@ fn committed_space_verbs_replay_mutations_receipts_and_signatures() -> Result<()
         source.space_receipt(OWNER, target(90), &[2])?
     );
     let original = source.read(|s| read_batch(s, 0, 1))?.unwrap();
+    // A record that an earlier build wrote holds the signature alone. It
+    // reads as the bytes it was written as, so a space that holds one still
+    // opens, and it holds no signature that verifies now.
+    let current = original.encode()?;
+    let wrapped = [
+        &[
+            0xc5, 0x0c, 0xf9, 0xd2, 0x84, 0x44, 0xa1, 0x01, 0x38, 0x30, 0xa0, 0xf6, 0x59, 0x0c,
+            0xed,
+        ][..],
+        &[8; commonfabric_core_identity::SIGNATURE_LEN],
+    ]
+    .concat();
+    let at = current
+        .windows(wrapped.len())
+        .position(|window| window == wrapped)
+        .unwrap();
+    let earlier = [
+        &current[..at],
+        &[0xc5, 0x0c, 0xed],
+        &[8; commonfabric_core_identity::SIGNATURE_LEN],
+        &current[at + wrapped.len()..],
+    ]
+    .concat();
+    let read = commonfabric_core_store::log::BatchRecord::decode(&earlier)?;
+    assert_eq!(read.events[0].signature.as_ref().unwrap().signature(), None);
+    assert_eq!(read.encode()?, earlier);
     let db = Connection::open(&path)?;
     for (index, mut broken) in [original.clone(), original].into_iter().enumerate() {
         let event = &mut broken.events[0];
         if index == 0 {
             event.plan_hash = [9; 32];
         } else {
-            event.signature.as_mut().unwrap()[0] ^= 1;
+            event.signature = commonfabric_core_store::log::LoggedSignature::new(
+                &[9; commonfabric_core_identity::SIGNATURE_LEN],
+            );
         }
         db.execute(
             "UPDATE batch_log SET record=? WHERE batch=1",

@@ -133,7 +133,7 @@ impl BatchRecord {
 pub struct SourceInstall<'a> {
     receipt: Option<crate::kept::SaveReceipt>,
     signer: Option<Box<commonfabric_core_identity::PublicKey>>,
-    signature: Option<Vec<u8>>,
+    signature: Option<crate::log::LoggedSignature>,
     event: QueuedEvent,
     plans: &'a [SourcePlan<'a>],
     checked: source::CheckedBundle<'a>,
@@ -222,9 +222,11 @@ impl<'a> SourceInstall<'a> {
     }
 
     pub fn byte_len(&self) -> usize {
-        self.event
-            .byte_len()
-            .saturating_add(self.signature.as_ref().map_or(0, Vec::len))
+        self.event.byte_len().saturating_add(
+            self.signature
+                .as_ref()
+                .map_or(0, |_| crate::log::LoggedSignature::CARRIED_BYTES),
+        )
     }
 }
 

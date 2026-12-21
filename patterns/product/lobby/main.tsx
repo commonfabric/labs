@@ -42,16 +42,16 @@ interface Roster {
   people: PerSpace<Default<Person[], []>>;
   admins: PerSpace<
     WritePolicyAnyOf<Default<{ subject: Principal }[], []>, [
-      TrustedActionWrite<unknown, typeof policy>,
-      TrustedActionWrite<unknown, typeof toggle>,
-      TrustedActionWrite<unknown, typeof remove>,
-      TrustedActionWrite<unknown, typeof leave>,
+      TrustedActionWrite<unknown, typeof policy, "SetAdminPolicy", "Lobby">,
+      TrustedActionWrite<unknown, typeof toggle, "ToggleAdmin", "Lobby">,
+      TrustedActionWrite<unknown, typeof remove, "RemoveParticipant", "Lobby">,
+      TrustedActionWrite<unknown, typeof leave, "LeaveLobby", "Lobby">,
     ]>
   >;
   open: PerSpace<
     WritePolicyAnyOf<Default<boolean, true>, [
-      TrustedActionWrite<unknown, typeof policy>,
-      TrustedActionWrite<unknown, typeof reopen>,
+      TrustedActionWrite<unknown, typeof policy, "SetAdminPolicy", "Lobby">,
+      TrustedActionWrite<unknown, typeof reopen, "ReopenLobby", "Lobby">,
     ]>
   >;
 }
@@ -201,7 +201,17 @@ export default pattern((s: PatternState<State>, { viewer }) => {
         <cf-vstack gap="3">
           <h2>Lobby · {s.people.length} here</h2>
           {editable && (joined
-            ? <button type="button" onClick={leave(s)}>Leave lobby</button>
+            ? (
+              <button
+                type="button"
+                data-ui-pattern="Lobby"
+                data-ui-event-integrity="Lobby"
+                data-ui-action="LeaveLobby"
+                onClick={leave(s)}
+              >
+                Leave lobby
+              </button>
+            )
             : (
               <div>
                 {ownProfile === undefined && (
@@ -224,9 +234,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
           <h3>Who’s here</h3>
           {s.people.length === 0 && <p>No one is here yet.</p>}
           {s.people.map((p) => {
-            const isAdmin = open || s.admins.some((a) =>
-              a.subject === p.principal
-            );
+            const isAdmin = open ||
+              s.admins.some((a) => a.subject === p.principal);
+            const roleAction = isAdmin ? "Demote" : "Promote";
             return (
               <cf-hstack gap="2">
                 <strong>{p.name}</strong>
@@ -237,14 +247,22 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   (!isAdmin || s.admins.length > 1) && (
                   <button
                     type="button"
+                    data-ui-pattern="Lobby"
+                    data-ui-event-integrity="Lobby"
+                    data-ui-action="ToggleAdmin"
+                    discloses={[roleAction, p.name]}
                     onClick={() => change({ person: p })}
                   >
-                    {isAdmin ? "Demote" : "Promote"} {p.name}
+                    {roleAction} {p.name}
                   </button>
                 )}
                 {editable && admin && p.principal !== viewer && (
                   <button
                     type="button"
+                    data-ui-pattern="Lobby"
+                    data-ui-event-integrity="Lobby"
+                    data-ui-action="RemoveParticipant"
+                    discloses={[p.name]}
                     onClick={() => discard({ person: p })}
                   >
                     Remove {p.name}
@@ -262,6 +280,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             ? (
               <button
                 type="button"
+                data-ui-pattern="Lobby"
+                data-ui-event-integrity="Lobby"
+                data-ui-action="SetAdminPolicy"
                 onClick={() => set({ everyoneIsAdmin: false })}
               >
                 Use explicit admins
@@ -270,6 +291,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             : (
               <button
                 type="button"
+                data-ui-pattern="Lobby"
+                data-ui-event-integrity="Lobby"
+                data-ui-action="SetAdminPolicy"
                 onClick={() => set({ everyoneIsAdmin: true })}
               >
                 Make everyone admin
@@ -278,6 +302,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
           {!open && !admin && myRole() === "owner" && (
             <button
               type="button"
+              data-ui-pattern="Lobby"
+              data-ui-event-integrity="Lobby"
+              data-ui-action="ReopenLobby"
               onClick={restore}
             >
               Reopen lobby

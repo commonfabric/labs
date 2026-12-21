@@ -8,13 +8,20 @@ import type { Page } from "playwright-core";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { roomRows } from "../scripts/bench-chat.ts";
-import { compile, install, tools } from "../scripts/bench-install.ts";
+import { compile, install, tools } from "../bench/bench-install.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
 import { testBinDir } from "../scripts/native-fixture.ts";
 import type { SeedRow } from "../scripts/fabrichat-browser.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
-import { bindFixture, chrome, root, unitOnly, withShell } from "./browser.ts";
+import {
+  bindFixture,
+  chrome,
+  root,
+  run,
+  unitOnly,
+  withShell,
+} from "./browser.ts";
 
 const workspace = fromFileUrl(root);
 const exact = { exact: true };
@@ -311,6 +318,139 @@ describe("parity-browser", { ignore: unitOnly }, () => {
     });
   });
 
+  it("saves the visible draft on the first paired click without a dialog", async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      const bin = testBinDir();
+      const patterns = join(workspace, "patterns");
+      const assets = await tools(dir, bin);
+      const app = await compile(
+        join(dir, "save"),
+        bin,
+        join(patterns, "examples/cfc-authorized-save/main.tsx"),
+        patterns,
+      );
+      const space = await install(
+        join(dir, "test"),
+        join(bin, "commonfabric-row-server"),
+        0,
+        assets,
+        app,
+        [],
+        1,
+      );
+      await space.seed((url) =>
+        chrome(async (page) => {
+          const errors: string[] = [];
+          const viewer = await open(
+            page,
+            url + "/?viewer=0",
+            errors,
+            space.credentials(0),
+          );
+          const draft = page.getByLabel("Draft title", exact);
+          await viewer.commit(() => draft.fill("New title"));
+          await page.locator('cf-button[aria-label="Trusted save title"]')
+            .click();
+          await page.getByRole("status", { name: "Saved title" })
+            .filter({ hasText: "New title" }).waitFor();
+          expect(await page.getByRole("dialog").count()).toBe(0);
+          expect(errors).toEqual([]);
+        })
+      );
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+
+  it("reauthorizes removal on an existing FabriChat message across a room upgrade", async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      const bin = testBinDir();
+      const system = join(workspace, "patterns/system");
+      const assets = await tools(dir, bin);
+      // The installed byline can only be written by submit. Keep all
+      // handlers and locked symbols, including the removal control.
+      const prior = join(dir, "prior");
+      await run("cp", ["-R", system, prior]);
+      const rows = join(prior, "fabrichat/rows.tsx");
+      const source = await Deno.readTextFile(rows);
+      const earlier = source.replace(
+        /type Posted<T> = AuthoredByCurrentUser<[\s\S]*?\n>;/,
+        'type Posted<T> = AuthoredByCurrentUser<TrustedActionWrite<T, typeof submit, "Post", "FabriChat">>;',
+      );
+      expect(earlier).not.toBe(source);
+      await Deno.writeTextFile(rows, earlier);
+      const room = (name: string, root: string) =>
+        compile(join(dir, name), bin, join(root, "fabrichat/main.tsx"), root);
+      const space = await install(
+        join(dir, "test"),
+        join(bin, "commonfabric-row-server"),
+        0,
+        assets,
+        await room("first", prior),
+        [],
+        2,
+        await compile(join(dir, "home"), bin, join(system, "home/main.tsx")),
+        await compile(
+          join(dir, "profile"),
+          bin,
+          join(system, "profile/main.tsx"),
+        ),
+      );
+      const text = "Keep the room and its history.";
+      const errors: string[] = [];
+      await space.seed((url) =>
+        chrome(async (page) => {
+          const author = await open(
+            page,
+            url + "/?viewer=0",
+            errors,
+            space.credentials(0),
+          );
+          const draft = page.locator("footer cf-textarea textarea");
+          await author.commit(() => draft.fill(text));
+          await author.click("Send");
+          await page.locator("article").getByText(text, exact).waitFor();
+        })
+      );
+      await space.upgrade(await room("second", system), 1n);
+      await space.seed((url) =>
+        chrome(async (page) => {
+          const reader = await page.context().browser()!.newPage();
+          const owner = await open(
+            page,
+            url + "/?viewer=0",
+            errors,
+            space.credentials(0),
+          );
+          const peer = await open(
+            reader,
+            url + "/?viewer=1",
+            errors,
+            space.credentials(1),
+          );
+          const article = reader.locator("article");
+          await article.getByText(text, exact).waitFor();
+          expect(await article.locator("strong").innerText()).toBe("Member 1");
+          expect(
+            await reader.getByRole("button", { name: "Obliterate" }).count(),
+          ).toBe(0);
+          await owner.click("Obliterate");
+          await owner.click("Remove message and author details");
+          await article.getByText("Message deleted", exact).waitFor();
+          await peer.reload();
+          await article.getByText("Message deleted", exact).waitFor();
+          expect(await article.locator("strong").innerText()).toBe("");
+          await reader.close();
+        })
+      );
+      expect(errors).toEqual([]);
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+
   it("delivers a FabriChat message in a new room and restores it on reload", async () => {
     const dir = await Deno.makeTempDir();
     try {
@@ -373,15 +513,23 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await alice.page.getByText("Best day? ×", exact).waitFor();
           const draft = alice.page.locator("footer cf-textarea textarea");
           const text = "Bring the basil to the garden.";
-          await draft.fill(text);
-          expect(await draft.inputValue()).toBe(text);
-          await alice.page.getByRole("button", { name: "Send", exact: true })
-            .click();
-          const dialog = alice.page.locator("dialog");
-          await dialog.getByText(/Design studio/).waitFor();
           await alice.commit(() =>
-            dialog.getByRole("button", { name: "Confirm", exact: true }).click()
+            draft.fill(text)
           );
+          expect(await draft.inputValue()).toBe(text);
+          const send = alice.page.getByRole("button", {
+            name: "Send",
+            exact: true,
+          });
+          // Scripted activation of either control must leave the draft alone.
+          await send.evaluate((element) =>
+            (element as HTMLButtonElement).click()
+          );
+          await alice.page.locator("footer cf-textarea").dispatchEvent(
+            "cf-submit",
+          );
+          await alice.click("Send");
+          expect(await alice.page.getByRole("dialog").count()).toBe(0);
           const message = async (page: Page, author: string) => {
             const article = page.locator("article");
             await article.getByText(text, exact).waitFor();
@@ -397,6 +545,28 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await bob.reload();
           await room(bob.page);
           await message(bob.page, "Member 1");
+          const next = "Also bring a watering can.";
+          await alice.commit(() => draft.fill(next));
+          await alice.commit(() => draft.press("Control+Enter"));
+          await bob.page.locator("article").getByText(next, exact).waitFor();
+          expect(await alice.page.getByRole("dialog").count()).toBe(0);
+          expect(await bob.page.locator("article").count()).toBe(2);
+          const last = (name: string) =>
+            alice.page.getByRole("button", { name, exact: true }).last();
+          await alice.commit(() => last("Delete").click());
+          await alice.click("Delete message and keep author name");
+          const removed = bob.page.locator("article").last();
+          await removed.getByText("Message deleted", exact).waitFor();
+          expect(await removed.locator("strong").innerText()).toBe("Member 1");
+          await alice.commit(() => last("Obliterate").click());
+          await alice.page.getByText(
+            "Remove “Message deleted” and its author details from",
+          ).waitFor();
+          await alice.click("Remove message and author details");
+          await removed.locator("strong").filter({ hasText: /^$/ }).waitFor({
+            state: "attached",
+          });
+          expect(await removed.locator("strong").innerText()).toBe("");
           await Promise.all([page.close(), peer.close()]);
           expect(errors).toEqual([]);
         })

@@ -90,6 +90,41 @@ pub(super) fn key(n: u8) -> SigningKey {
     SigningKey::from_seed(&[n; 32])
 }
 
+/// The keyless forms of delegations and of a read grant that an `open`
+/// carries, and the keys of their issuers in the order an `open` requires.
+#[allow(dead_code)]
+pub(super) struct Detached {
+    pub chain: Vec<Vec<u8>>,
+    pub grant: Option<Vec<u8>>,
+    pub keys: Vec<Vec<u8>>,
+}
+
+/// Splits encoded delegations and an encoded read grant for an `open`.
+#[allow(dead_code)]
+pub(super) fn detach(chain: &[Vec<u8>], grant: Option<&[u8]>) -> Detached {
+    // A stored delegation ends with the byte string of its issuer's key.
+    use commonfabric_core_identity::cose;
+    let mut keys = std::collections::BTreeSet::new();
+    let mut split = |bytes: &[u8]| {
+        let Some((link, key)) = bytes
+            .len()
+            .checked_sub(cose::KEY_ITEM_BYTES)
+            .and_then(|at| Some((&bytes[..at], cose::read_key(&bytes[at..])?)))
+        else {
+            return bytes.to_vec();
+        };
+        keys.insert(key.to_vec());
+        link.to_vec()
+    };
+    let chain = chain.iter().map(|link| split(link)).collect();
+    let grant = grant.map(&mut split);
+    Detached {
+        chain,
+        grant,
+        keys: keys.into_iter().collect(),
+    }
+}
+
 pub(super) async fn get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
     get_with_bearer(addr, path, None).await
 }
@@ -173,6 +208,21 @@ pub(super) async fn open_with_features(
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
 ) -> (Socket, [u8; 32]) {
+    let (socket, token, _) = open_session(url, signer, kind, reads_for, understands).await;
+    (socket, token)
+}
+
+async fn open_session(
+    url: String,
+    signer: u8,
+    kind: ClientKind,
+    reads_for: Option<&[u8]>,
+    understands: Vec<String>,
+) -> (
+    Socket,
+    [u8; 32],
+    Option<commonfabric_core_protocol::interaction::Session>,
+) {
     let mut request = url.into_client_request().unwrap();
     let authority = request.uri().authority().unwrap().to_string();
     request
@@ -180,23 +230,27 @@ pub(super) async fn open_with_features(
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
     let (mut socket, _) = connect_async(request).await.unwrap();
     use commonfabric_core_abi::session::{Control, Open};
-    use commonfabric_core_server::lifecycle::open_bytes;
+    use commonfabric_core_server::lifecycle::open_proof;
     let Control::Challenge {
         nonce, identity, ..
     } = Control::decode(&socket.next().await.unwrap().unwrap().into_data()).unwrap()
     else {
         panic!()
     };
+    let Detached {
+        grant: reads_for,
+        keys,
+        ..
+    } = detach(&[], reads_for);
+    let reads_for = reads_for.as_deref();
     let open = Control::Open(Open {
         kind,
         understands,
         requires: vec![],
         client_nonce: [8; 16],
-        signing_key: key(signer).did().to_string(),
-        signature: key(signer)
-            .try_sign(&open_bytes(&nonce, &identity, &authority))
-            .unwrap()
-            .to_vec(),
+        keys,
+        signing_key: key(signer).public_key().to_vec(),
+        signature: open_proof(&key(signer), &nonce, &identity, &authority).unwrap(),
         chain: vec![],
         scope: None,
         client: None,
@@ -211,9 +265,8 @@ pub(super) async fn open_with_features(
         .unwrap();
     }
     socket.send(Message::Binary(bytes.into())).await.unwrap();
-    let Some(Control::Welcome { token, .. }) =
-        Control::decode(&socket.next().await.unwrap().unwrap().into_data())
-    else {
+    let reply = socket.next().await.unwrap().unwrap().into_data();
+    let Some(Control::Welcome { token, .. }) = Control::decode(&reply) else {
         panic!("Expected welcome")
     };
     (
@@ -222,7 +275,45 @@ pub(super) async fn open_with_features(
             instance: [0; 32],
         },
         token,
+        commonfabric_core_protocol::interaction::Session::decode(&reply).ok(),
     )
+}
+
+#[allow(dead_code)]
+pub(super) async fn signed_view(
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    signer: u8,
+    view: u32,
+) -> (Socket, commonfabric_core_protocol::interaction::Session) {
+    let (socket, token, session) = open_session(
+        format!("ws://{addr}/ws"),
+        signer,
+        ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        }),
+        None,
+        vec!["base".into(), "d52".into(), "d52-compact".into()],
+    )
+    .await;
+    let instance = lookup(
+        addr,
+        &format!("/spaces/{}", hex(&[n; 32])),
+        Some(hash),
+        token,
+    )
+    .await;
+    let (socket, _) = subscription(
+        socket,
+        key(n).did().digest().to_vec(),
+        instance.to_vec(),
+        false,
+        view,
+    )
+    .await;
+    (socket, session.unwrap())
 }
 
 pub(super) async fn connect(

@@ -3,7 +3,7 @@
 #![cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, num::NonZeroU64, path::Path};
 
 use commonfabric_core_ir::plan::{
     self, AtomParameter, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IntegrityExpr,
@@ -13,9 +13,10 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_store::{
     binding::{Row, RowLabels, SenderLimits, Store},
-    events::{AdmissionConfig, EventAdmission, PrincipalId},
+    events::{AdmissionConfig, EventAdmission, IngressReservations, PrincipalId},
     history::{
-        Branch, Error, Input, Location, SkipReason, UndoReport, merge_branch, recover, undo,
+        Branch, Error, HOST, Input, Location, RewindReport, SkipReason, UndoReport, merge_branch,
+        recover, rewind_to_timestamp_ms, undo,
     },
     labels::{ConsumedClaim, Grant, LabelStore, PolicyKey},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
@@ -345,6 +346,51 @@ fn undo_row_lifetimes() {
 fn sender(mut overlay: EventOverlay, limits: SenderLimits) -> EventOverlay {
     overlay.sender_limits = Some(limits);
     overlay
+}
+
+#[test]
+fn t_share_10_added_columns_charge_the_same_bytes_as_explicit_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    assert!(
+        submit(
+            &mut s,
+            1,
+            sender(writes(vec![row(1, 1)], &[]), SenderLimits::default())
+        )
+        .applied()
+    );
+    let mut p = plan();
+    let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
+    let mut added = fields[&FieldId(2)].clone();
+    added.ty.optional = false;
+    added.default = Some(plan::ConstantId(0));
+    fields.insert(FieldId(4), added);
+    p.constants.push(plan::Constant::Value {
+        ty: TypeId(0),
+        value: plan::Literal::Int { value: 42 },
+    });
+    s.install_plan(&p).unwrap();
+
+    // Each row has a 96-byte header, one visibility class, two integer
+    // slots with field IDs and one explicit field label.
+    let send = |bytes_per_principal| {
+        let mut second = row(2, 1);
+        second.fields.insert(4, Value::Int(42));
+        second.field_labels.insert(4, 0);
+        sender(
+            writes(vec![second], &[]),
+            SenderLimits {
+                bytes_per_principal,
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(
+        submit(&mut s, 2, send(255)),
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
+    );
+    assert!(submit(&mut s, 3, send(256)).applied());
 }
 
 #[test]
@@ -1066,7 +1112,10 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
         .insert(3, Value::Bytes(input.arguments[0].value.clone()));
     let proof = SignedBy {
         key: [5; commonfabric_core_identity::PUBLIC_KEY_LEN],
-        signature: vec![6; commonfabric_core_identity::SIGNATURE_LEN],
+        signature: commonfabric_core_store::log::LoggedSignature::new(
+            &[6; commonfabric_core_identity::SIGNATURE_LEN],
+        )
+        .unwrap(),
     };
     let provenance = Provenance {
         delegate: PrincipalId([8; 32]),
@@ -1257,4 +1306,194 @@ fn branch_member_absence_respects_a_separate_membership_ceiling() {
         branch.member_source(&store, OWNER, &public, R, &[7; 32]),
         Err(Error::Unauthorized(OWNER))
     ));
+}
+
+/// Commits one event's writes as a batch stamped `at_ms`.
+fn submit_at(s: &mut Store, ingress: u64, at_ms: i64, overlay: EventOverlay) {
+    let mut overlay = Some(overlay);
+    Sequencer::open(s, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(ingress)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+            BatchOptions {
+                coarse_time_ms: at_ms,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+/// Four batches, at 1000, 2000, 3000 and 4000 ms. Batch `i` adds row `i`
+/// and sets row 9, which the writer issued under a labelled field, to `i`.
+fn timeline(path: &Path) -> Store {
+    let mut s = setup(path);
+    // Admission reserves every identifier it hands out. These events use 1 to 4.
+    IngressReservations::open(&mut s, NonZeroU64::MIN, 100, |_| Ok(())).unwrap();
+    let class = LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![],
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: "writer".into(),
+                    message_id: None,
+                }],
+            })
+        })
+        .unwrap();
+    for i in 1..=4 {
+        let mut issued = row(9, i.into());
+        issued.issuer = Some(WRITER.0);
+        issued.field_labels.insert(1, class);
+        let rows = vec![row(i, i.into()), issued];
+        submit_at(&mut s, i.into(), i64::from(i) * 1000, writes(rows, &[]));
+    }
+    s
+}
+
+fn ids(s: &Store) -> Vec<u8> {
+    let rows = s.reader().unwrap().read(|s| s.scan_relation(R)).unwrap();
+    let mut ids: Vec<_> = rows.iter().map(|row| row.id[0]).collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn rewind_writes_nothing_at_or_after_the_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = timeline(&dir.path().join("history"));
+    for target_ms in [4000, i64::MAX] {
+        assert_eq!(
+            rewind_to_timestamp_ms(&mut s, target_ms, 9000).unwrap(),
+            RewindReport {
+                target_ms,
+                head_batch_before: 4,
+                target_batch: 4,
+                ..Default::default()
+            }
+        );
+    }
+    assert!(batch(&s, 5).is_none());
+    assert_eq!(ids(&s), [1, 2, 3, 4, 9]);
+}
+
+#[test]
+fn rewind_keeps_each_batch_at_or_before_the_target_exactly_as_recorded() {
+    for (target_ms, kept) in [(1999, 1), (2000, 2), (2999, 2), (3000, 3)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = timeline(&dir.path().join("history"));
+        let recorded = s
+            .reader()
+            .unwrap()
+            .read(|s| log::rebuild_at_batch(s, 0, kept, &[R]))
+            .unwrap()
+            .remove(&R)
+            .unwrap();
+        // A recovery writes row 9 back as the owner's own write, which only
+        // its issuer may make (DATA-57). A host rewind writes it back as it was.
+        assert!(matches!(
+            recover(&mut s, kept, input(5)),
+            Err(Error::WriteDenied(_))
+        ));
+        let report = rewind_to_timestamp_ms(&mut s, target_ms, 9000).unwrap();
+        let kept_rows = usize::try_from(kept).unwrap();
+        assert_eq!(
+            report,
+            RewindReport {
+                target_ms,
+                head_batch_before: 4,
+                target_batch: kept,
+                rewound_batches: 4 - kept,
+                floor_hit: false,
+                batch: Some(5),
+                restored: kept_rows + 1,
+                removed: 4 - kept_rows,
+                expired: vec![],
+            }
+        );
+        let rows = s.reader().unwrap().read(|s| s.scan_relation(R)).unwrap();
+        assert_eq!(rows.len(), recorded.len());
+        for row in rows {
+            // The batch that writes a row back gives it a new version.
+            let mut expected = recorded[&row.id].clone();
+            expected.version = row.version;
+            assert_eq!(row, expected);
+        }
+        let record = batch(&s, 5).unwrap();
+        assert_eq!(record.header.coarse_time_ms, 9000);
+        let [event] = record.events.as_slice() else {
+            panic!("One rewind input")
+        };
+        assert_eq!(
+            (event.principal, event.target.as_slice()),
+            (HOST.0, b"history/rewind".as_slice())
+        );
+        assert_eq!(
+            event.outcome,
+            EventOutcome::Accepted(rmp_serde::to_vec(&report).unwrap())
+        );
+    }
+}
+
+#[test]
+fn rewind_before_retained_history_stops_at_the_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = timeline(&dir.path().join("trimmed"));
+    for floor in 1..=2 {
+        assert_eq!(log::trim_batch_log(&mut s, 2).unwrap(), floor);
+    }
+    let report = rewind_to_timestamp_ms(&mut s, 500, 9000).unwrap();
+    assert_eq!(
+        (
+            report.target_batch,
+            report.rewound_batches,
+            report.floor_hit
+        ),
+        (2, 2, true)
+    );
+    assert_eq!(ids(&s), [1, 2, 9]);
+    assert_eq!(get(&s, 9).unwrap().fields, row(9, 2).fields);
+
+    // With nothing trimmed, the floor is the state before the first batch.
+    let mut s = timeline(&dir.path().join("whole"));
+    let report = rewind_to_timestamp_ms(&mut s, 500, 9000).unwrap();
+    assert_eq!(
+        (report.target_batch, report.floor_hit, report.removed),
+        (0, false, 5)
+    );
+    assert!(ids(&s).is_empty());
+}
+
+#[test]
+fn a_write_after_a_rewind_commits_and_survives_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    let mut s = timeline(&path);
+    rewind_to_timestamp_ms(&mut s, 2500, 9000).unwrap();
+    submit_at(&mut s, 6, 9500, writes(vec![row(5, 5)], &[]));
+    assert_eq!(ids(&s), [1, 2, 5, 9]);
+    s.park().unwrap();
+    let s = Store::open(&path).unwrap();
+    assert_eq!(ids(&s), [1, 2, 5, 9]);
+    assert_eq!(get(&s, 9).unwrap().fields, row(9, 2).fields);
+    assert_eq!(batch(&s, 6).unwrap().header.coarse_time_ms, 9500);
+}
+
+#[test]
+fn rewound_store_passes_format_upgrade_replay_plan_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    let mut s = timeline(&path);
+    rewind_to_timestamp_ms(&mut s, 2500, 9000).unwrap();
+    s.park().unwrap();
+    // Simulate opening a rewound store across a format upgrade (format 5 -> current),
+    // which runs `log::check_replay_plans` over every retained batch including `history/rewind`.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("UPDATE meta SET v = X'35' WHERE k = 'format'", [])
+            .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(ids(&s), [1, 2, 9]);
 }

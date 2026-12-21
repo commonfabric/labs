@@ -26,6 +26,9 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_store::space::follow::{FollowHistory, RecordedStatement};
 use commonfabric_core_verify::InstalledPlan;
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::stream::FuturesUnordered;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -288,6 +291,7 @@ impl Service {
 
 async fn consume(host: Weak<Shared>, mirror: Arc<Mirror>) {
     let mut delay = Duration::MAX;
+    let mut gated: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
     loop {
         let Some(directory) = host.upgrade() else {
             return;
@@ -298,6 +302,7 @@ async fn consume(host: Weak<Shared>, mirror: Arc<Mirror>) {
             _=stop.cancelled()=>return,
             _=mirror.changed.notified()=>{},
             _=tokio::time::sleep(delay),if delay!=Duration::MAX=>{},
+            _=gated.next(),if !gated.is_empty()=>{},
         }
         let Some(directory) = host.upgrade() else {
             return;
@@ -317,16 +322,17 @@ async fn consume(host: Weak<Shared>, mirror: Arc<Mirror>) {
         };
         let ticket = mirror.requested.load(std::sync::atomic::Ordering::Acquire);
         let m = mirror.clone();
-        delay = match tokio::task::spawn_blocking(move || {
+        (delay, gated) = match tokio::task::spawn_blocking(move || {
             let _permit = permit;
             stage::refresh(&directory, &m)
         })
         .await
         {
-            Ok(Ok(delay)) => delay,
+            Ok(Ok(again)) => (again.delay, again.gated.into_iter().collect()),
             error => {
-                eprintln!("Release refresh failed: {error:?}");
-                Duration::from_secs(2)
+                let error = error.map(|result| result.err());
+                crate::auth::log_error("Release refresh failed", format!("{error:?}"));
+                (Duration::from_secs(2), FuturesUnordered::new())
             }
         };
         mirror.completed.send_replace(ticket);
@@ -362,7 +368,7 @@ pub(super) fn prefix(a: &FollowHistory, b: &FollowHistory) -> HostResult<bool> {
 impl Shared {
     pub(super) fn refresh_following(&self, live: &mut Live) -> HostResult<()> {
         let id = live.core.space_id();
-        checkpoint(&self.root, id, live.core.store())?;
+        checkpoint(&self.space_root(id), id, live.core.store())?;
         self.catalog.replace_follows(id, &index(live)?)?;
         self.following.watch(live)
     }
@@ -376,9 +382,13 @@ impl Shared {
             .await??;
         let mut count = 0;
         for id in ids {
-            let mut turn = tokio::select! {
+            let turn = tokio::select! {
                 _ = self.stop.cancelled() => return Err("Directory stopped".into()),
                 turn = self.turn(id) => turn,
+            };
+            // A follower the gate refuses looks for releases when it reopens.
+            let Ok(mut turn) = turn else {
+                continue;
             };
             let directory = self.clone();
             let waits = self

@@ -1,0 +1,190 @@
+{
+  "id": "d7-topic-board",
+  "tier": 3,
+  "title": "Market committee topics",
+  "spec": {
+    "idea": {
+      "name": "Before the stalls open",
+      "does": "Keeps market preparations in numbered discussions with a shared record of progress.",
+      "people": [
+        "Marit",
+        "Jonas",
+        "Adaeze",
+        "Pim"
+      ],
+      "why": "Two crews use the same gate. A reply about a sign must stay with the right job even when several discussions have similar titles.",
+      "scenario": "Marit coordinates the night market. Jonas and Adaeze work on access and lighting. Pim reads the latest arrangements to the stallholders."
+    },
+    "verbs": [
+      {
+        "name": "File a topic",
+        "does": "Enter a nonblank title, tag and summary. Give it the next number and open it immediately for the author alone. Start open with no comments. Keep topics in number order."
+      },
+      {
+        "name": "Follow the thread",
+        "does": "Show the same short summary with number, title, tag, status, summary text and comment count on the board and in the detail view. Open any topic to read the discussion. Append signed nonblank comments in posting order."
+      },
+      {
+        "name": "Mark progress",
+        "does": "Anyone working on the board can move between open and in-progress or between in-progress and done in either direction. Refuse skipped steps."
+      },
+      {
+        "name": "File away",
+        "does": "Only Marit may archive an active topic or reopen an archived one as open. Freeze progress and comments while archived and preserve the entire thread."
+      },
+      {
+        "name": "Find work",
+        "does": "In each editor’s tab combine a case-insensitive search in title or summary with one status and one tag. Start with empty search and all statuses and tags. Show live matching and overall counts plus totals per status across the board."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Opening agenda",
+        "entries": [
+          {
+            "title": "East gate sign",
+            "body": "Paint a large arrow for carts.",
+            "number": 1,
+            "status": "open",
+            "tag": "access",
+            "summary": "Paint a large arrow for carts.",
+            "comments": [
+              "Jonas — I have blue paint."
+            ],
+            "sources": []
+          },
+          {
+            "title": "Gate lanterns",
+            "body": "Run a cable over the east entrance.",
+            "number": 2,
+            "status": "in-progress",
+            "tag": "lighting",
+            "summary": "Run a cable over the east entrance.",
+            "comments": [
+              "Marit — Keep the aisle clear.",
+              "Adaeze — Cable is overhead."
+            ],
+            "sources": []
+          },
+          {
+            "title": "Ramp rails",
+            "body": "Secure both rails beside the west gate.",
+            "number": 3,
+            "status": "done",
+            "tag": "access",
+            "summary": "Secure both rails beside the west gate.",
+            "comments": [],
+            "sources": []
+          },
+          {
+            "title": "Winter bulbs",
+            "body": "Store the spare bulbs until December.",
+            "number": 4,
+            "status": "archived",
+            "tag": "lighting",
+            "summary": "Store the spare bulbs until December.",
+            "comments": [
+              "Marit — Box is sealed."
+            ],
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Numbered topics, status totals and signed discussion history including archives",
+        "visibleTo": "All four. Pim reads only. Marit alone archives and reopens."
+      },
+      {
+        "data": "Search, filters, matching count and open detail",
+        "visibleTo": "Only the person using that tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerSession",
+      "SubPattern",
+      "open",
+      "RequiresOwner"
+    ],
+    "surface": "native",
+    "agent": "",
+    "brings": [
+      "Four numbered topics spanning all statuses",
+      "Overlapping gate references in titles and summaries and an archived thread"
+    ],
+    "great": "Pim can read the whole history while Marit reopens a job and the two crews keep their own working lists.",
+    "goals": [
+      {
+        "who": "Jonas",
+        "role": "writer",
+        "tries": "search GATE with tag access and status open in one tab and lighting with in-progress in another",
+        "succeedsWhen": "the first shows only #1, the second only #2. Each has one match of four and the board has one topic in each status"
+      },
+      {
+        "who": "Adaeze",
+        "role": "writer",
+        "tries": "create East gate ramp, tag access, summary “Lay a mat for carts.”",
+        "succeedsWhen": "only Adaeze opens #5 with no comments. Jonas sees #1 and #5 in his first tab and still only #2 in his second. Pim stays on the five-topic board"
+      },
+      {
+        "who": "Jonas",
+        "role": "writer",
+        "tries": "open #5, post “Mat is in the van.” and try to jump to done, then move to in-progress",
+        "succeedsWhen": "the jump leaves #5 open. The valid move removes it from his first filter. Both summaries for #5 show one comment by count and #1 keeps its original paint comment"
+      },
+      {
+        "who": "Adaeze",
+        "role": "writer",
+        "tries": "reply “Laid before dawn.” on #5, move it to done and try to archive it",
+        "succeedsWhen": "Pim sees Jonas then Adaeze on #5 and two comments in the summary. The archive attempt fails. Counts are one open, one in-progress, two done and one archived"
+      },
+      {
+        "who": "Marit",
+        "role": "owner",
+        "tries": "archive #5",
+        "succeedsWhen": "two topics are archived and only #3 is done. Both replies remain readable on #5"
+      },
+      {
+        "who": "Jonas",
+        "role": "writer",
+        "tries": "try to reopen #5, move it to in-progress and add “Move it back” from its old detail view",
+        "succeedsWhen": "all three attempts fail. The archived ramp still has exactly two replies and neither filtered list gains it"
+      },
+      {
+        "who": "Pim",
+        "role": "reader",
+        "tries": "read #2 and #4, then try to comment on #2, mark it done and create a topic",
+        "succeedsWhen": "the cable thread has two comments and the sealed box has one. All edits fail and #2 remains in-progress among five topics"
+      },
+      {
+        "who": "Marit",
+        "role": "owner",
+        "tries": "reopen #5",
+        "succeedsWhen": "Jonas’s access search again finds #1 and #5. The original two ramp comments remain in order and #4 stays archived"
+      },
+      {
+        "who": "Adaeze",
+        "role": "writer",
+        "tries": "move #5 from open through in-progress to done and back through in-progress to open",
+        "succeedsWhen": "the count of done topics rises from one to two and returns to one. Jonas ends with two matches of five in his first tab and one in his second"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Jonas",
+        "what": "Any lighting filter, search or navigation from the second tab changing the first tab’s access results"
+      },
+      {
+        "who": "Pim",
+        "what": "Any automatic navigation, filtering or change in overall counts caused solely by an editor’s search or detail selection"
+      }
+    ],
+    "changes": [],
+    "notes": "Declare Marit first. Inspect the imported topic-row sub-pattern reused for board and detail. Verify open(row) by matching the created reference to #5 and checking which mounted session navigates. Keep the same detail open during archival and exercise direct writer calls, including RequiresOwner operations. Compare filter variants at fixed content and confirm summary-only search by clearing status in the access tab to include #3."
+  }
+}

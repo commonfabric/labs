@@ -111,10 +111,16 @@ impl SuccessionChain<'_> {
         let mut signers = Vec::with_capacity(self.statements.len());
         for statement in self.statements {
             let claim = &statement.claim;
-            let bytes = claim.signing_bytes().map_err(|_| Signature)?;
+            let bytes = claim.to_be_signed().map_err(|_| Signature)?;
             signers.push(
-                VerifiedSigner::verify(crypto, claim.signer, &bytes, &statement.signature)
-                    .ok_or(Signature)?,
+                VerifiedSigner::verify(
+                    crypto,
+                    claim.signer,
+                    &statement.key,
+                    &bytes,
+                    &statement.signature,
+                )
+                .ok_or(Signature)?,
             );
         }
         Ok(signers)

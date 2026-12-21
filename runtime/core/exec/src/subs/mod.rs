@@ -289,19 +289,21 @@ impl BrowserMounts {
         }
     }
 
+    pub(crate) fn root(&self, id: u32) -> Option<&Mounted> {
+        self.entries.get(&id)?.mounted.as_deref()
+    }
+
     /// Index one root once for a pass that resolves many child slots.
-    pub(crate) fn nodes(&self, id: u32) -> BTreeMap<&render::InstanceRef, &Mounted> {
-        let mut nodes = BTreeMap::new();
-        if let Some(root) = self.entries.get(&id).and_then(|e| e.mounted.as_ref()) {
-            root.index(&mut nodes);
+    pub(crate) fn nodes(&self, id: u32) -> PlanTable<&render::InstanceRef, &Mounted> {
+        let mut nodes = Vec::new();
+        if let Some(root) = self.root(id) {
+            root.collect_nodes(&mut nodes);
         }
-        nodes
+        crate::table(nodes)
     }
 
     pub(crate) fn contains(&self, id: u32, instance: &render::InstanceRef) -> bool {
-        self.entries
-            .get(&id)
-            .and_then(|entry| entry.mounted.as_ref())
+        self.root(id)
             .is_some_and(|tree| tree.find(instance).is_some())
     }
 
@@ -547,7 +549,7 @@ fn refresh(
 ) -> Result<Delivery, Refusal> {
     let mut delivery = Delivery::default();
     let request = &entry.request;
-    match evaluate(evaluator, request, frame) {
+    match evaluate(evaluator, request, frame, entry.mounted.as_ref()) {
         Ok((rows, scene)) => {
             delivery.deltas = diff_rows(&entry.rows, &rows)?;
             renderer.diff(&mut entry.mounted, scene, &mut delivery.render)?;
@@ -593,7 +595,7 @@ pub(crate) fn checked_scene(
     let mut counters = EvalCounters::default();
     let mut frame = Frame::new(labels, &mut counters, budget);
     frame.releasing = true;
-    evaluate(evaluator, request, &mut frame).map(|(_, scene)| scene)
+    evaluate(evaluator, request, &mut frame, None).map(|(_, scene)| scene)
 }
 
 pub(crate) fn compose(
@@ -603,10 +605,22 @@ pub(crate) fn compose(
     counters: &mut EvalCounters,
     budget: u64,
 ) -> Result<render::Scene, Refusal> {
+    compose_from(evaluator, request, labels, counters, budget, None)
+}
+
+pub(crate) fn compose_from(
+    evaluator: &Evaluator,
+    request: &Subscription,
+    labels: &mut LabelDictionary,
+    counters: &mut EvalCounters,
+    budget: u64,
+    previous: Option<&Mounted>,
+) -> Result<render::Scene, Refusal> {
     evaluate(
         evaluator,
         request,
         &mut Frame::new(labels, counters, budget),
+        previous,
     )
     .map(|(_, scene)| scene)
 }
@@ -615,6 +629,7 @@ fn evaluate(
     evaluator: &Evaluator<'_>,
     request: &Subscription,
     frame: &mut Frame<'_>,
+    previous: Option<&Mounted>,
 ) -> Result<(Vec<OutputRow>, render::Scene), Refusal> {
     let plan = evaluator.plan();
     let view = plan.views.get(&request.view).ok_or(Refusal::Missing)?;
@@ -634,6 +649,7 @@ fn evaluate(
         request.plan,
         request.view,
         &rows,
+        previous,
         &mut |view, window| {
             let view = plan.views.get(&view).ok_or(Refusal::Missing)?;
             let frame = &mut **frame.borrow_mut();

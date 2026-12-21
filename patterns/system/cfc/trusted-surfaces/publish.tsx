@@ -126,7 +126,7 @@ export const TrustedPublishSurface = pattern((
           <input
             aria-label="Draft title"
             value={s.draftTitle}
-            onChange={editDraftTitle(s)}
+            onInput={editDraftTitle(s)}
           />
         </label>
         <label>
@@ -134,18 +134,34 @@ export const TrustedPublishSurface = pattern((
           <input
             aria-label="Draft body"
             value={s.draftBody}
-            onChange={editDraftBody(s)}
+            onInput={editDraftBody(s)}
           />
         </label>
         <p className="trusted-save-disclosure">
           Save title copies the draft title into the protected saved title.
         </p>
-        <cf-button onClick={commitTrustedSaveTitle(s)}>Save title</cf-button>
+        <cf-button
+          data-ui-pattern="TrustedSaveSurface"
+          data-ui-event-integrity="TrustedSaveSurface"
+          data-ui-action="TrustedSaveTitle"
+          discloses={[s.draftTitle]}
+          onClick={commitTrustedSaveTitle(s)}
+        >
+          Save title
+        </cf-button>
         <p className="trusted-save-draft-disclosure">
           Save draft snapshots both fields. Review uses the separately saved
           title and this saved body.
         </p>
-        <cf-button onClick={saveTrustedDraftSnapshot(s)}>Save draft</cf-button>
+        <cf-button
+          data-ui-pattern="TrustedSaveDraftSurface"
+          data-ui-event-integrity="TrustedSaveDraftSurface"
+          data-ui-action="TrustedSaveDraft"
+          discloses={[s.draftTitle, s.draftBody]}
+          onClick={saveTrustedDraftSnapshot(s)}
+        >
+          Save draft
+        </cf-button>
         <h3>Trusted review</h3>
         <p className="trusted-review-disclosure">
           Mark reviewed copies the following saved title and body into the
@@ -153,7 +169,15 @@ export const TrustedPublishSurface = pattern((
         </p>
         <div id="trusted-review-source-title">{s.savedTitle}</div>
         <div id="trusted-review-source-body">{s.savedBody}</div>
-        <cf-button onClick={reviewTrustedSnapshot(s)}>Mark reviewed</cf-button>
+        <cf-button
+          data-ui-pattern="TrustedReviewSurface"
+          data-ui-event-integrity="TrustedReviewSurface"
+          data-ui-action="TrustedReviewSnapshot"
+          discloses={[s.savedTitle, s.savedBody]}
+          onClick={reviewTrustedSnapshot(s)}
+        >
+          Mark reviewed
+        </cf-button>
         <h3>Trusted publish</h3>
         <cf-card className="trusted-publish-disclosure">
           <cf-vstack slot="content" gap="1">
@@ -165,7 +189,13 @@ export const TrustedPublishSurface = pattern((
         </cf-card>
         <div id="trusted-publish-source-title">{s.reviewedTitle}</div>
         <div id="trusted-publish-source-body">{s.reviewedBody}</div>
-        <cf-button onClick={publishTrustedSnapshot(s)}>
+        <cf-button
+          data-ui-pattern="TrustedPublishSurface"
+          data-ui-event-integrity="TrustedPublishSurface"
+          data-ui-action="TrustedPublishSnapshot"
+          discloses={[s.reviewedTitle, s.reviewedBody]}
+          onClick={publishTrustedSnapshot(s)}
+        >
           Publish
         </cf-button>
       </cf-vstack>

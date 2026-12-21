@@ -140,3 +140,36 @@ pub fn verify_required_integrity_coherent(
 pub fn authorize_write(handler: &Writer, write_authorized_by: &[Writer]) -> bool {
     write_authorized_by.contains(handler)
 }
+
+/// One alternative on a retained local target, matched by its locked symbol.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriterRequirement {
+    pub symbol: u32,
+    pub gesture: bool,
+}
+
+/// Checks the nonempty replacement and both gesture conditions for one
+/// retained writer set. The upgrade verifier classifies the writer clause,
+/// matches owned targets and checks independent policies. Source save,
+/// follow cutover and standalone succession check authority at commit and
+/// record installation (see the runtime conformance statement).
+/// @spec 08-15-write-authority.md §8.15.12 reauthorizeWriters sha256:0592ef8c8047656051982741e604636db74dc912540604fc9865392b617bfd9d
+pub fn reauthorize_writers(before: &[WriterRequirement], after: &[WriterRequirement]) -> bool {
+    if before.is_empty() || after.is_empty() {
+        return false;
+    }
+    if after.iter().all(|w| w.gesture) {
+        return true;
+    }
+    if before.iter().all(|w| w.gesture) {
+        return false;
+    }
+    // For a mixed policy, the first entry for a symbol is its least
+    // restrictive alternative. A new symbol has no prior requirement.
+    let mut prior: Vec<_> = before.iter().map(|w| (w.symbol, w.gesture)).collect();
+    prior.sort_unstable();
+    after.iter().filter(|w| !w.gesture).all(|w| {
+        let first = prior.partition_point(|(symbol, _)| *symbol < w.symbol);
+        prior.get(first) != Some(&(w.symbol, true))
+    })
+}

@@ -20,6 +20,17 @@ their specification functions by section and digest.
 | Read       | Construct a principal from the clock and authenticated facts. Satisfy an alternative in every confidentiality clause (§4.4.5). |
 | Write      | Check the confidentiality ordering, required witness coherence and writer identity (§§8.12, 8.10, 8.15).                       |
 | Exchange   | Derive a transformed label for an operation and check rule matches and endorsed transformations.                               |
+| Writer reauthorization | Preserve required gestures on each retained writer set (§8.15.12). |
+
+The writer decision takes the two explicit writer sets for one local target.
+`verify/src/upgrade/writers.rs` classifies paired controls and writer sets.
+`verify/src/upgrade.rs` matches owned targets by stable identity and checks
+the remaining policy independently. The source save and replay paths in
+`exec/src/space_instance/admin.rs` and the release paths in
+`server/src/follow/stage.rs` and `exec/src/space_instance/following/cutover.rs`
+supply commit-time admission and install the verified successor atomically.
+The standalone upgrade path checks succession and commits the generation in
+`exec/src/upgrade/`. All paths are under `runtime/core/`.
 
 Run `deno task check-cfc-correspondence` to check source citations and the
 function digests against the committed specification snapshot. A successful
@@ -34,7 +45,11 @@ labels, current facts and the correct operation identity.
   Evidence identifies the plan, template, action, instance, row, positions,
   disclosed values by digest, user inputs and time. Missing records, stale state
   or a digest mismatch prevent the action. A replacement disclosure requires
-  authorization.
+  authorization. For a paired control, the verifier checks its static action,
+  surface and ordered integrity names against the write contract (§8.15.9).
+  A deployment can accept self-declarations or require independent endorsement
+  (CLIENT-70). A matching name alone establishes neither endorsement nor a
+  gesture.
 - **Text and attribution.**
   [Row controls](../../../runtime/client/src/bindings/controls.ts) and
   [UI registration](../../../runtime/ui/src/v2/row-components.ts) select

@@ -12,8 +12,11 @@ import {
   spaceArguments,
   type SpaceRequest,
   spaceVerbs,
+  type Welcome,
 } from "@commonfabric/client/protocol";
 
+import { browserSupport } from "../../../client/src/boot/manifest.ts";
+import { EngineSession } from "../../../client/src/driver/engine.ts";
 import { directorySocket } from "../../../client/src/host/transport.ts";
 import {
   encodeDelegation,
@@ -30,7 +33,7 @@ import {
   signGenesis,
   spaceDigest,
 } from "./device-identity.ts";
-import { type Deployment, deviceSocket } from "./reload.ts";
+import { type Deployment, deviceChannel } from "./reload.ts";
 
 /** The transport closed before the server accepted or refused the device. */
 export class DeviceHandshakeInterrupted extends Error {}
@@ -41,11 +44,12 @@ export async function connectDevice(
   device: DeviceIdentity,
   did: string,
   end: (message: EndSession) => Promise<void>,
+  firstView?: string,
 ) {
   const { identity, base } = deployment;
-  const socket = await deviceSocket(deployment);
+  const { socket, homeRoot, profileRoot } = await deviceChannel(deployment);
   socket.binaryType = "arraybuffer";
-  const ready = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<Welcome>();
   let proof: ReturnType<DeviceIdentity["open"]> | undefined;
   let active = false;
   let ending = false;
@@ -76,11 +80,20 @@ export async function connectDevice(
         return;
       }
       if (message.kind === "challenge" && !proof) {
+        if (!message.offers.includes("first-view")) firstView = undefined;
         serverTime = message.time;
         started = performance.now();
-        // The directory driver decodes projected rows, including panel baselines.
-        proof = device.open(base, identity, message);
-        socket.send(encodeControl(proof.message));
+        proof = device.open(base, identity, message, browserSupport, [
+          "base",
+          "presence",
+          ...(firstView ? ["first-view"] : []),
+        ], homeRoot);
+        const { message: open } = proof;
+        socket.send(
+          encodeControl(
+            open.clientKind === "engine" ? { ...open, firstView } : open,
+          ),
+        );
         return;
       }
       if (message.kind === "welcome" && proof && !active) {
@@ -102,19 +115,32 @@ export async function connectDevice(
           socket.send(encodeControl(device.renew(message.renewalNonce)));
         }
       }, remaining / 2);
-      ready.resolve();
+      if (message.kind === "welcome") ready.resolve(message);
     } catch (error) {
       ready.reject(error);
       socket.close();
     }
   });
-  await ready.promise;
-  const driver = device.driver(socket, did);
+  const welcome = await ready.promise;
+  const engine = new EngineSession(socket);
+  if (firstView && welcome.offers?.includes("first-view")) {
+    engine.prepareFirstView(firstView);
+  }
+  const driver = device.driver(socket, did, engine);
   // Genesis has its own request IDs on the driver's sequence.
   let requestId = 0xffff_ffff;
   const exchange = (request: Extract<SpaceRequest, { kind: "create" }>) =>
     exchangeGenesis(socket, driver, request);
-  return { socket, driver, exchange, nextRequest: () => requestId-- };
+  return {
+    socket,
+    homeRoot,
+    profileRoot,
+    driver,
+    exchange,
+    engine,
+    welcome,
+    nextRequest: () => requestId--,
+  };
 }
 
 /** A connection owns one driver's subscription and request sequence. */
@@ -157,10 +183,11 @@ export async function registerHome(
     driver = await RowDriver.authenticate(socket, space, key, identity, {
       releaseSession: !!channels,
     });
-    const address = `cf://${base.host}/${key.did}/~root`;
     const [result, existing] = await Promise.all([
       driver.resolve(`cf://${base.host}/${key.did}/~space`),
-      homeRoot ? driver.resolve(address) : undefined,
+      homeRoot
+        ? driver.resolve(`cf://${base.host}/${key.did}/~root`)
+        : undefined,
     ]);
     if (result.kind === "notFound") {
       await exchangeGenesis(socket, driver, {
@@ -169,33 +196,52 @@ export async function registerHome(
         genesis: signGenesis(key, key.did, homeRoot),
       });
     }
-    // Another tab can win creation between resolution and genesis.
-    const instance = await driver.spaceInstance();
-    if (!homeRoot) return;
     // A miss can race another tab creating Home. Check again after genesis.
-    const root = result.kind === "found" && existing?.kind === "found"
-      ? existing
-      : await driver.resolve(address);
-    if (root.kind === "found") return;
-    if (root.kind === "unavailable") throw new Error("Home unavailable");
-    // A personal space can have a custom lineage or no declared root.
-    const metadata = await driver.read(2, { instance });
-    const declared = metadata.edits.find((e) => e.kind === "update")?.fields
-      .get(2)?.value;
-    if (declared?.kind !== "bytes" || declared.value.toHex() !== homeRoot) {
-      return;
-    }
-    await installHome(driver, instance, homeRoot, identity, profileRoot);
-    const installed = await driver.resolve(address);
-    if (
-      installed.kind !== "found" || installed.target.kind !== "instance" ||
-      installed.space !== space || installed.target.lineage !== homeRoot
-    ) {
-      throw new Error("Home installation failed");
-    }
+    await Promise.all([
+      driver.spaceInstance(),
+      result.kind === "found" && existing?.kind === "found"
+        ? undefined
+        : ensurePersonalRoot({ base, identity }, {
+          driver,
+          homeRoot,
+          profileRoot,
+        }),
+    ]);
   } finally {
     if (driver) await driver.close();
     else socket.close();
+  }
+}
+
+/** Completes installation for a personal space with the advertised Home lineage. */
+export async function ensurePersonalRoot(
+  { base, identity }: Deployment,
+  { driver, homeRoot, profileRoot }: Pick<
+    DeviceConnection,
+    "driver" | "homeRoot" | "profileRoot"
+  >,
+) {
+  if (!homeRoot) return;
+  const address = `cf://${base.host}/${driver.principal}/~root`;
+  const root = await driver.resolve(address);
+  if (root.kind === "found") return;
+  if (root.kind === "unavailable") throw new Error("Home unavailable");
+  const instance = await driver.spaceInstance();
+  // A personal space can have a custom lineage or no declared root.
+  const metadata = await driver.read(2, { instance });
+  const declared = metadata.edits.find((e) => e.kind === "update")?.fields
+    .get(2)?.value;
+  if (declared?.kind !== "bytes" || declared.value.toHex() !== homeRoot) {
+    return;
+  }
+  await installHome(driver, instance, homeRoot, identity, profileRoot);
+  const installed = await driver.resolve(address);
+  if (
+    installed.kind !== "found" || installed.target.kind !== "instance" ||
+    installed.space !== spaceDigest(driver.principal) ||
+    installed.target.lineage !== homeRoot
+  ) {
+    throw new Error("Home installation failed");
   }
 }
 
@@ -558,8 +604,8 @@ export async function mintPersona(
           w.finish(),
           crypto.getRandomValues(new Uint8Array(16)).toHex(),
           {
-            instance: resolvedHome.entity,
-            planHash: homeApi.planHash,
+            instance: addProfile.origin?.instance ?? resolvedHome.entity,
+            planHash: addProfile.origin?.planHash ?? homeApi.planHash,
           },
         ),
       );
