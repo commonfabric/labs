@@ -11,6 +11,7 @@ import {
   decodeClientMessage,
   decodeControl,
   decodeSpaceMessage,
+  type Described,
   encodeControl,
   encodeMessage,
   type EventMessage,
@@ -52,6 +53,7 @@ import {
   DeviceHandshakeInterrupted,
   DeviceIdentity,
   guestChannel,
+  interfaceView,
   type RecoveryPeer,
   RowSession,
   type UnconfirmedAction,
@@ -329,6 +331,100 @@ function first(generation: bigint, subId = 1): FirstMessage {
 }
 
 describe("Compiled-row shell", () => {
+  it("selects each presentation independently of data exports and declaration order", () => {
+    const page = {
+      kind: "found",
+      target: { kind: "instance", lineage: "line", plan: "hash" },
+      space: "space",
+      entity: "page",
+      canonical: "page",
+    } as const;
+    const view = {
+      kind: "view",
+      name: "[UI.terminal]",
+      id: 2,
+      parameters: [],
+      effects: [],
+      requirements: [],
+      work: {
+        rowsReturned: true,
+        changesSinceRead: false,
+        relationsScanned: [],
+        referenceHops: 0,
+        otherSpaces: 0,
+        firstResultRoundTrips: 1,
+      },
+      rows: { kind: "record", fields: [] },
+    } as const;
+    const api: Described = {
+      kind: "described",
+      requestId: 1,
+      seq: 1n,
+      lineage: "line",
+      planHash: "hash",
+      exports: [
+        view,
+        { ...view, id: 3, name: "[UI.swiftUI]" },
+        { ...view, id: 4, name: "terminal", kind: "output" },
+        { ...view, id: 5, name: "[UI]", kind: "query" },
+      ],
+    };
+    expect(interfaceView(page, api)?.view).toBe(5);
+    const wrapped: Described = {
+      ...api,
+      delegated: true,
+      exports: [view, {
+        ...view,
+        name: "[UI]",
+        kind: "query",
+        origin: { instance: "provider", lineage: "line", planHash: "owner" },
+      }],
+    };
+    expect(interfaceView(page, wrapped)?.instance).toBe("provider");
+    expect(interfaceView(page, wrapped, "terminal")?.instance).toBe("page");
+    expect(interfaceView(page, api, "web")?.view).toBe(5);
+    const web = { ...view, id: 6, name: "[UI.web]" };
+    const both = { ...api, exports: [...api.exports, web] };
+    const projected = {
+      ...wrapped,
+      exports: [...wrapped.exports, {
+        ...web,
+        origin: { instance: "provider", lineage: "line", planHash: "owner" },
+      }],
+    };
+    expect(interfaceView(page, projected)?.view).toBe(6);
+    expect(interfaceView(page, projected)?.instance).toBe("provider");
+    expect(interfaceView({
+      ...page,
+      target: { kind: "export", export: 6, what: "view" },
+    }, projected)).toBeUndefined();
+    expect(interfaceView(page, both)?.view).toBe(6);
+    expect(interfaceView(page, both, "web")?.view).toBe(6);
+    expect(interfaceView(page, { ...api, exports: [web] })?.view).toBe(6);
+    expect(
+      interfaceView({
+        ...page,
+        target: { kind: "row", instance: "page" },
+      }, both)?.view,
+    ).toBe(6);
+    expect(
+      interfaceView({
+        ...page,
+        target: { kind: "export", export: 5, what: "query" },
+      }, both)?.view,
+    ).toBe(5);
+    expect(interfaceView(page, api, "terminal")?.view).toBe(2);
+    expect(interfaceView(page, api, "swiftUI")?.view).toBe(3);
+    expect(interfaceView(page, api, "unknown")).toBeUndefined();
+    expect(interfaceView(page, { ...api, exports: [view] })).toBeUndefined();
+    expect(
+      interfaceView({
+        ...page,
+        target: { kind: "export", export: 2, what: "view" },
+      }, api)?.view,
+    ).toBe(2);
+  });
+
   for (const admitted of [false, true]) {
     it(
       "settles a live event without resending after " +

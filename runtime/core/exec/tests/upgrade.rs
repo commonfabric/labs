@@ -325,10 +325,13 @@ impl Fixture {
     }
 
     fn populate(&self, plan: &ExecutablePlan, count: u64) -> Store {
+        self.populate_stored(plan, count, verify_plan(plan).unwrap().hash())
+    }
+
+    fn populate_stored(&self, plan: &ExecutablePlan, count: u64, hash: PlanHash) -> Store {
         let mut store = self.open();
         store.prepare_instances().unwrap();
         store.install_plan(plan).unwrap();
-        let hash = verify_plan(plan).unwrap().hash();
         for (actor, role) in [
             (OWNER, Role::Owner),
             (SECOND, Role::Owner),
@@ -608,6 +611,46 @@ fn under_load(count: u64) {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn a_stored_handler_only_review_can_supply_rows_but_cannot_execute() {
+    let mut previous = provider(&[], INT);
+    let mut restriction = policy(&[], IntegrityExpr::None);
+    restriction.authorized_writers = Some(Confidentiality {
+        clauses: [PolicyClause {
+            alternatives: [PolicyAtom {
+                kind: atom_kind::REVIEWED_HANDLER,
+                parameters: vec![AtomParameter::Int {
+                    value: HANDLER.0.into(),
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            }]
+            .into(),
+        }]
+        .into(),
+    });
+    previous.interface.reviewed_writers.insert(HANDLER);
+    previous.policies.insert(P, restriction);
+    previous
+        .relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&F)
+        .unwrap()
+        .write_ceiling = Some(P);
+    assert!(verify_plan(&previous).is_err());
+    let hash = executable_hash(&previous).unwrap();
+    let fixture = Fixture::new();
+    let mut store = fixture.populate_stored(&previous, 1, hash);
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    assert_eq!(space.hash(), hash);
+    assert!(matches!(
+        space.submit(R, live(1, hash), &mut edit(0, 1), Default::default()),
+        Err(Error::StalePlan)
+    ));
 }
 
 #[test]

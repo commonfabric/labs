@@ -928,7 +928,9 @@ export class ReviewLabels {
   apply(bytes: Bytes, delta: boolean) {
     if (!delta) this.#windows.clear();
     if (!bytes.length) return;
-    for (const { view, template, edits } of projectionEdits(bytes, delta)) {
+    for (
+      const { view, template, edits } of projectionEdits(bytes, delta, "review")
+    ) {
       const key = view + "/" + template;
       const window: ReviewWindow = this.#windows.get(key) ??
         { rows: new Map() };

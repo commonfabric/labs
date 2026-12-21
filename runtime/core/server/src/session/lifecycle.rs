@@ -529,36 +529,84 @@ impl Deployment {
 }
 
 impl Deployment {
-    /// Leases one interconnect stream's session: `principal` acting as
-    /// itself ([`chain::direct`]), as a row client, at `authority`. The
-    /// router renews its client's session and the session ends with the
-    /// stream, so the lease has no expiry of its own; it ends when it is
-    /// dropped, or when the operator revokes it as any other.
+    /// Leases one interconnect stream's session at `authority`: either
+    /// `principal` acting as itself ([`chain::direct`]) when `delegation` is
+    /// `None`, or a verified delegated/scoped session
+    /// ([`chain::verify_delegated`]) when `delegation` is `Some`. The router
+    /// renews its client's session and the session ends with the stream, so
+    /// the lease has no expiry of its own beyond any delegation expiry; it
+    /// ends when dropped, when a delegation expires, or when the operator
+    /// revokes it as any other.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_routed(
         &self,
         principal: PrincipalId,
         binding: Option<&crate::interconnect::SessionBinding>,
         binding_proof_verified: bool,
+        delegation: Option<&crate::interconnect::SessionDelegation>,
+        client_kind: &ClientKind,
         authority: &str,
         router_identity: Option<String>,
         require_binding: bool,
     ) -> Result<Lease, Closing> {
-        if require_binding && (binding.is_none() || !binding_proof_verified) {
+        if (require_binding || delegation.is_some())
+            && (binding.is_none() || !binding_proof_verified)
+        {
             return Err(Closing::Authority);
         }
-        let mut verified = chain::direct(
-            principal,
-            self.config.delegations.as_ref(),
-            now(),
-            *self.key.redaction_key(),
-        )
-        .map_err(|_| Closing::Authority)?;
-        // A signed session's binding names the key that signed the client's
-        // `open`: what the client signs verifies against it. The header was
-        // decoded only if that key is the principal's.
-        if let Some(b) = binding {
-            verified.public_key = Some(Arc::new(*b.public_key));
+        if let ClientKind::Engine(core) = client_kind
+            && (!core.formats.contains(&1)
+                || !core.profiles.contains(&BOOTSTRAP_EXECUTION_PROFILE.0))
+        {
+            return Err(Closing::Features);
         }
+        let time = now();
+        let verified = match delegation {
+            Some(del) => {
+                let b = binding.ok_or(Closing::Authority)?;
+                let signer = commonfabric_core_identity::did_from_public_key(&b.public_key);
+                let verified = chain::verify_delegated(
+                    signer,
+                    *b.public_key,
+                    &del.chain,
+                    del.scope.as_deref(),
+                    del.reads_for.as_deref(),
+                    None,
+                    None,
+                    self.config.delegations.as_ref(),
+                    time,
+                    *self.key.redaction_key(),
+                )
+                .map_err(|_| Closing::Authority)?;
+                // The verified acting principal (the exact principal
+                // `Control::Welcome` gave the client) must match the header.
+                if PrincipalId(verified.principal().digest()) != principal {
+                    return Err(Closing::Authority);
+                }
+                verified
+            }
+            None => {
+                let mut verified = chain::direct(
+                    principal,
+                    self.config.delegations.as_ref(),
+                    time,
+                    *self.key.redaction_key(),
+                )
+                .map_err(|_| Closing::Authority)?;
+                // A signed direct session's binding names the key that signed
+                // the client's `open`: what the client signs verifies against it.
+                if let Some(b) = binding {
+                    if commonfabric_core_identity::did_from_public_key(&b.public_key).digest()
+                        != principal.0
+                    {
+                        return Err(Closing::Authority);
+                    }
+                    verified.public_key = Some(Arc::new(*b.public_key));
+                }
+                verified
+            }
+        };
+        verified.live(time)?;
         let signing_key = verified.public_key.clone();
         let unavailable = |_: Box<Control>| Closing::Restart;
         let public_id = random().map_err(unavailable)?;
@@ -570,6 +618,25 @@ impl Deployment {
             None
         };
         let (end, ended) = watch::channel(None);
+        let deadline = verified.expires();
+        let expires = deadline.unwrap_or(u64::MAX);
+        if let Some(at) = deadline
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let notify = end.clone();
+            handle.spawn(async move {
+                tokio::select! {
+                    _ = notify.closed() => {},
+                    _ = tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))) => {
+                        notify.send_if_modified(|reason| {
+                            if reason.is_some() { return false; }
+                            *reason = Some(Closing::Authority);
+                            true
+                        });
+                    }
+                }
+            });
+        }
         let mut registry = self.sessions.0.lock().expect("sessions");
         // The router negotiated features with the client, so the session
         // understands exactly what the deployment requires. A signed routed
@@ -588,7 +655,7 @@ impl Deployment {
             token,
             Active {
                 verified,
-                expires: u64::MAX,
+                expires,
                 requirements,
                 end,
                 _client: None,
@@ -637,11 +704,11 @@ impl Deployment {
             authority: authority.to_owned(),
             sessions: self.sessions.clone(),
             public_id,
-            engine: false,
+            engine: matches!(client_kind, ClientKind::Engine(_)),
             signing_key,
             renewal_nonce,
             configured: u64::MAX,
-            deadline: None,
+            deadline,
             token,
             ended,
         })

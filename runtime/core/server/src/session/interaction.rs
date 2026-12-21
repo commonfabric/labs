@@ -1,4 +1,5 @@
 //! Checks the session transcript before an invocation reaches directory admission.
+use crate::session::DeliveryOrigin;
 use commonfabric_core_identity::{did_from_public_key, sha256, space_digest};
 use commonfabric_core_kernel::trusted::interaction::Verifier;
 use commonfabric_core_protocol::{
@@ -21,6 +22,8 @@ pub(crate) enum Evidence {
 }
 
 pub(crate) struct InvocationProof {
+    // Set only after routing selects a mainline UI action or refresh.
+    pub ui_dispatch: bool,
     pub export: bool,
     pub signature: Vec<u8>,
     pub seal: bool,
@@ -51,6 +54,36 @@ impl super::chain::Verified {
     /// The caller signed the export namespace for this exact invocation.
     pub(crate) fn calls_export(&self, event: &EventMessage) -> bool {
         self.signed(event, |proof| proof.export).unwrap_or(false)
+    }
+
+    pub(crate) fn mark_ui_dispatch(&self, event: &EventMessage) {
+        self.signed(event, |proof| proof.ui_dispatch = true);
+    }
+
+    /// Checks the origin before fan-out, while the submitting socket still
+    /// holds the signed event. The other viewers never receive its receipt.
+    fn ui_submission(&self, space: &[u8], id: &[u8]) -> bool {
+        let Ok(guard) = self.invocation.lock() else {
+            return false;
+        };
+        let Some(Evidence::Event(event, proof)) = guard.as_ref() else {
+            return false;
+        };
+        proof.ui_dispatch
+            && !proof.export
+            && !proof.seal
+            && proof.paired.is_none()
+            && event.space == space
+            && event.client_event_id == id
+            && (event.evidence.is_none() || proof.render_deadline.is_some())
+    }
+
+    pub(crate) fn delivery_origin(&self, event: &EventMessage, committed: bool) -> DeliveryOrigin {
+        if committed && self.ui_submission(&event.space, &event.client_event_id) {
+            DeliveryOrigin::Gesture
+        } else {
+            DeliveryOrigin::Other
+        }
     }
 
     pub(crate) fn paired_bytes(&self, event: &EventMessage) -> Option<usize> {
@@ -110,10 +143,10 @@ impl super::chain::Verified {
     fn signed<T>(
         &self,
         event: &EventMessage,
-        select: impl FnOnce(&InvocationProof) -> T,
+        select: impl FnOnce(&mut InvocationProof) -> T,
     ) -> Option<T> {
-        let guard = self.invocation.lock().expect("socket invocation");
-        let Evidence::Event(original, bytes) = guard.as_ref()? else {
+        let mut guard = self.invocation.lock().expect("socket invocation");
+        let Evidence::Event(original, bytes) = guard.as_mut()? else {
             return None;
         };
         (original.space == event.space
@@ -445,6 +478,7 @@ pub(crate) struct Renders {
 
 #[derive(Clone)]
 pub(crate) struct Render {
+    pub view: u32,
     pub positions: Positions,
     pub at: u64,
 }
@@ -481,13 +515,20 @@ impl Renders {
             self.history.pop_first();
         }
         let mut add = |sub, positions| {
-            if !self.subscriptions.contains_key(&sub) {
+            let Some((_, _, view)) = self.subscriptions.get(&sub) else {
                 return;
-            }
+            };
             if self.history.len() >= 65536 {
                 self.history.pop_first();
             }
-            self.history.insert((seq, sub), Render { positions, at });
+            self.history.insert(
+                (seq, sub),
+                Render {
+                    view: *view,
+                    positions,
+                    at,
+                },
+            );
         };
         if bytes[5] == 4
             && let Ok(ServerMessage::First(m)) = ServerMessage::decode(bytes)

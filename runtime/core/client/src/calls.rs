@@ -155,10 +155,11 @@ impl Client {
             .await
     }
 
-    /// Submits only against the described plan, without a gesture or automatic
-    /// replay on uncertain outcomes. A `busy` reply (not admitted) is still
-    /// retried within the outage budget; for any other incomplete outcome the
-    /// caller can query the journal before deciding to replay.
+    /// Submits without a gesture against the declaring plan. Use the plan hash
+    /// from `Described::origin` for an inherited verb and `Described::plan_hash`
+    /// for a local verb. A `busy` reply means the server did not admit the call,
+    /// so the client retries within the outage budget. For any other incomplete
+    /// outcome the caller can check the journal before deciding to replay.
     pub async fn call_pinned(
         &mut self,
         address: &Address,

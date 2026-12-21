@@ -224,7 +224,7 @@ fn subject(principal: PrincipalId) -> String {
     did(&principal.0)
 }
 
-fn partition(principal: PrincipalId) -> u32 {
+pub(crate) fn partition(principal: PrincipalId) -> u32 {
     u32::from_le_bytes(principal.0[..4].try_into().unwrap()).max(1)
 }
 
@@ -377,6 +377,48 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
     ]
 }
 
+/// Reserve the shapes alongside the writer's other classes. Only the
+/// executor attaches a witness after checking the writer and its evidence.
+pub(crate) fn certification_labels(
+    plan: &ExecutablePlan,
+    actor: PrincipalId,
+) -> impl Iterator<Item = Label> {
+    let private = private(&subject(actor)).confidentiality;
+    plan.policies
+        .values()
+        .filter_map(|policy| {
+            let mut names = policy
+                .condition(atom_kind::UI_ACTION)
+                .and_then(PolicyAtom::ui_contract)
+                .map(|contract| contract.required_event_integrity)
+                .unwrap_or_default();
+            if let Some(add) = policy.condition(atom_kind::ADD_INTEGRITY) {
+                names.extend(add.parameters.first()?.certifications()?);
+            }
+            names.sort();
+            names.dedup();
+            (!names.is_empty()).then(|| Label {
+                integrity: names
+                    .into_iter()
+                    .map(|policy_id| IntegrityAtom::PolicyCertified {
+                        policy_id,
+                        enforcer: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        })
+        .flat_map(move |label| {
+            [
+                Label {
+                    confidentiality: private.clone(),
+                    integrity: label.integrity.clone(),
+                },
+                label,
+            ]
+        })
+}
+
 fn claim(atom: IntegrityAtom) -> Label {
     Label {
         integrity: vec![atom],
@@ -408,7 +450,7 @@ pub(crate) fn empty(id: [u8; 32], owner: [u8; 32], partition: u32, indexes: &[In
     }
 }
 
-fn state_id(
+pub(crate) fn state_id(
     identity: &SpaceIdentity,
     lineage: LineageId,
     instance: [u8; 32],
@@ -567,6 +609,9 @@ impl BrowserBindings {
         let mut initial = Vec::new();
         for (_, asset) in self.assets.installed_plans() {
             let plan = asset.installed.verified().executable();
+            for &writer in writers {
+                initial.extend(certification_labels(plan, writer));
+            }
             let rosters: BTreeSet<_> = self
                 .installations
                 .values()
@@ -3635,20 +3680,25 @@ impl ExecSpaceCore {
         id: SessionId,
         instance: [u8; 32],
         hash: PlanHash,
+        requested: ViewId,
     ) -> Option<crate::directory::application::Controls> {
         let plan = self.assets.installed_plan(hash)?.installed.verified();
-        let view = crate::http::root_view(plan.executable())?;
         let peer = self.bindings.peers.get(&id)?;
         if let Some(demand) = peer.demand.values().find(|d| {
             d.subscription.instance == instance
                 && d.subscription.plan == hash
-                && d.subscription.view == view
+                && requested == d.subscription.view
+                && crate::http::presentation(plan.executable(), d.subscription.view)
                 && d.withdrawn.is_none()
         }) {
             return Some(demand.control_values());
         }
         // A member window can bind its own template. Its parent controls
         // belong to a different field namespace.
+        let view = crate::http::web_view(plan.executable())?;
+        if requested != view {
+            return None;
+        }
         let member = Id::from_bytes(instance);
         peer.demand
             .iter()

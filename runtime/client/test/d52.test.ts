@@ -1381,6 +1381,47 @@ describe("D52 session-bound interactions", () => {
     return { labels, packet, target, pinned, digest };
   }
 
+  it("uses only checked windows when a review also receives prediction rows", () => {
+    const { packet, target, digest } = confirmedProjection();
+    const labels = new ReviewLabels();
+    function storage(w: FrameWriter) {
+      w.u32(1);
+      w.bytes(bytes(32, 6));
+      w.u64(1n);
+      w.u32(2);
+      w.bool(true);
+      w.u64(1n);
+      w.bool(false);
+      w.u32(1);
+      w.u32(2);
+      w.u32(3);
+      w.bool(true);
+      w.u8(4);
+      w.text("Unconfirmed");
+    }
+    const first = new FrameWriter("payload");
+    first.u32(1);
+    storage(first);
+    first.bytes(packet(false, 2, 1).subarray(4));
+    labels.apply(first.finish(), false);
+    expect(snapshotDigest(labels.bindings(target)!)).toEqual(digest);
+    const storageOnly = new FrameWriter("payload");
+    storageOnly.u32(1);
+    storageOnly.u8(0);
+    storage(storageOnly);
+    labels.apply(storageOnly.finish(), true);
+    expect(snapshotDigest(labels.bindings(target)!)).toEqual(digest);
+    const changes = new FrameWriter("payload");
+    changes.u32(3);
+    changes.bytes(packet(true, 2, 9).subarray(4));
+    changes.u8(1);
+    changes.bytes(bytes(36));
+    changes.u8(2);
+    storage(changes);
+    labels.apply(changes.finish(), true);
+    expect(snapshotDigest(labels.bindings(target)!)).not.toEqual(digest);
+  });
+
   it("signs the labels of the mounted template when two windows share a view", () => {
     const { labels, packet, target, digest } = confirmedProjection();
     const second = packet(false, 2, 5);

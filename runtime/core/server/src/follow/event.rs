@@ -169,7 +169,7 @@ impl Shared {
         let receipt = stage::apply_release(
             self,
             &mut stage::Destination::Replay(core, stages),
-            event,
+            stage::OwnerApply { event, peer },
             lineage,
             target,
             None,
@@ -321,7 +321,7 @@ impl Shared {
                 Command::Apply(lineage, target) => stage::apply(
                     self,
                     live,
-                    event,
+                    stage::OwnerApply { event, peer },
                     lineage,
                     target,
                     branch.map(|id| (id, m.arguments.as_slice())),

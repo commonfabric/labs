@@ -107,60 +107,81 @@ export const commitTrustedResearchSend: (
 /** Renders the disclosure and controls for Trusted Direct Command Surface. */
 export const TrustedDirectCommandSurface = pattern((
   s: PatternState<TrustedDirectCommandSurfaceInput>,
-) => ({
-  name: "Trusted Direct Command Surface",
-  captureCommand: captureTrustedDirectCommand(s),
-  prepareBrief: prepareTrustedResearchBrief(s),
-  authorizeSend: commitTrustedResearchSend(s),
-  commandInput: s.commandInput,
-  capturedCommand: s.capturedCommand,
-  preparedBrief: s.briefCurrent ? s.preparedBrief : "",
-  authorizedSend: s.authorizedSend,
-  [UI]: (
-    <cf-card id="trusted-direct-command-surface">
-      <cf-vstack slot="content" gap="3">
-        <h3>Trusted direct command</h3>
-        <cf-card className="trusted-direct-command-disclosure">
-          <cf-vstack slot="content" gap="1">
-            <span>
-              This reviewed surface captures a bounded agent command, prepares a
-              draft, and requires a separate release click to send it.
-            </span>
-          </cf-vstack>
-        </cf-card>
-        <label>
-          <span>Direct command</span>
-          <textarea
-            aria-label="Direct command"
-            value={s.commandInput}
-            onChange={editCommandInput(s)}
-            rows={4}
-          />
-        </label>
-        <cf-hstack gap="2" wrap>
-          <cf-button onClick={captureTrustedDirectCommand(s)}>
-            Capture direct command
-          </cf-button>
-          <cf-button onClick={prepareTrustedResearchBrief(s)}>
-            Prepare brief
-          </cf-button>
-          <cf-button onClick={commitTrustedResearchSend(s)}>
-            Authorize research send
-          </cf-button>
-        </cf-hstack>
-        <cf-card>
-          <cf-vstack slot="content" gap="2">
-            <span>Captured command</span>
-            <div id="trusted-command-captured">{s.capturedCommand}</div>
-            <span>Prepared brief</span>
-            <div id="trusted-command-prepared">
-              {s.briefCurrent ? s.preparedBrief : ""}
-            </div>
-            <span>Committed outbound action</span>
-            <div id="trusted-command-result">{s.authorizedSend}</div>
-          </cf-vstack>
-        </cf-card>
-      </cf-vstack>
-    </cf-card>
-  ),
-}));
+) => {
+  const brief = s.briefCurrent ? s.preparedBrief : "";
+  return {
+    name: "Trusted Direct Command Surface",
+    captureCommand: captureTrustedDirectCommand(s),
+    prepareBrief: prepareTrustedResearchBrief(s),
+    authorizeSend: commitTrustedResearchSend(s),
+    commandInput: s.commandInput,
+    capturedCommand: s.capturedCommand,
+    preparedBrief: brief,
+    authorizedSend: s.authorizedSend,
+    [UI]: (
+      <cf-card id="trusted-direct-command-surface">
+        <cf-vstack slot="content" gap="3">
+          <h3>Trusted direct command</h3>
+          <cf-card className="trusted-direct-command-disclosure">
+            <cf-vstack slot="content" gap="1">
+              <span>
+                This reviewed surface captures a bounded agent command, prepares
+                a draft, and requires a separate release click to send it.
+              </span>
+            </cf-vstack>
+          </cf-card>
+          <label>
+            <span>Direct command</span>
+            <textarea
+              aria-label="Direct command"
+              value={s.commandInput}
+              onInput={editCommandInput(s)}
+              rows={4}
+            />
+          </label>
+          <cf-hstack gap="2" wrap>
+            <cf-button
+              data-ui-pattern="TrustedDirectCommandSurface"
+              data-ui-event-integrity="TrustedDirectCommandSurface"
+              data-ui-action="TrustedCaptureDirectCommand"
+              discloses={[s.commandInput]}
+              onClick={captureTrustedDirectCommand(s)}
+            >
+              Capture direct command
+            </cf-button>
+            <cf-button
+              data-ui-pattern="TrustedDirectCommandSurface"
+              data-ui-event-integrity="TrustedDirectCommandSurface"
+              data-ui-action="TrustedPrepareResearchBrief"
+              discloses={[s.capturedCommand]}
+              onClick={prepareTrustedResearchBrief(s)}
+            >
+              Prepare brief
+            </cf-button>
+            <cf-button
+              data-ui-pattern="TrustedDirectCommandSurface"
+              data-ui-event-integrity="TrustedDirectCommandSurface"
+              data-ui-action="TrustedAuthorizeResearchSend"
+              discloses={[s.capturedCommand, brief]}
+              onClick={commitTrustedResearchSend(s)}
+            >
+              Authorize research send
+            </cf-button>
+          </cf-hstack>
+          <cf-card>
+            <cf-vstack slot="content" gap="2">
+              <span>Captured command</span>
+              <div id="trusted-command-captured">{s.capturedCommand}</div>
+              <span>Prepared brief</span>
+              <div id="trusted-command-prepared">
+                {brief}
+              </div>
+              <span>Committed outbound action</span>
+              <div id="trusted-command-result">{s.authorizedSend}</div>
+            </cf-vstack>
+          </cf-card>
+        </cf-vstack>
+      </cf-card>
+    ),
+  };
+});

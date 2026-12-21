@@ -28,6 +28,7 @@ use std::{
 };
 
 use commonfabric_core_identity::MlDsa65Did;
+use commonfabric_core_protocol::session::{ClientKind, CoreSupport};
 use commonfabric_core_store::events::PrincipalId;
 use futures_util::future::BoxFuture;
 use tokio::{
@@ -104,29 +105,264 @@ impl From<WireError> for io::Error {
 /// The header extension carrying a [`SessionBinding`].
 pub const EXTENSION_BINDING: u8 = 1;
 /// The header extension carrying a client ML-DSA-65 proof-of-possession
-/// payload proving the client holding `principal`'s private key bound the
-/// session: either a direct detached signature
+/// payload proving the client holding the session signer's private key bound
+/// the session: either a direct detached signature
 /// ([`commonfabric_core_identity::SIGNATURE_LEN`] bytes over
 /// [`SessionBinding::proof_bytes`]) or an `OPN1` `Control::Open` proof
 /// ([`BINDING_PROOF_OPEN_MAGIC`]).
 pub const EXTENSION_BINDING_PROOF: u8 = 2;
+/// The header extension carrying the client's [`ClientKind`] (`Engine`
+/// capabilities when present; absent means [`ClientKind::Row`]).
+pub const EXTENSION_CLIENT_KIND: u8 = 3;
+/// The header extension carrying a delegated or scoped session's chain,
+/// optional scope, and optional `reads_for` grant ([`SessionDelegation`]).
+pub const EXTENSION_DELEGATION: u8 = 4;
 /// Magic prefix for an [`EXTENSION_BINDING_PROOF`] carrying the client's
 /// signed `Control::Open` proof (`router_did`, `authority`, `challenge_nonce`,
 /// `client_nonce`, detached ML-DSA-65 signature).
 pub const BINDING_PROOF_OPEN_MAGIC: &[u8; 4] = b"OPN1";
-/// The most extensions a header carries, and the largest one.
+/// Maximum number of format or profile entries in [`EXTENSION_CLIENT_KIND`].
+pub const MAX_CLIENT_KIND_ENTRIES: usize = 256;
+/// Maximum byte length of a single raw delegation, scope, or `reads_for`
+/// entry in [`EXTENSION_DELEGATION`].
+pub const MAX_DELEGATION_BYTES: usize = 65_536;
+/// The most extensions a header carries, and the largest single extension.
 pub const MAX_EXTENSIONS: usize = 8;
-pub const MAX_EXTENSION_BYTES: usize = 4096;
+pub const MAX_EXTENSION_BYTES: usize = 65_536;
+/// The largest encoded [`StreamOpenHeader`] accepted on the wire.
+pub const MAX_HEADER_BYTES: usize = 96 * 1024;
 const BINDING_BYTES: usize = 2 + 32 + 8 + commonfabric_core_identity::PUBLIC_KEY_LEN;
 const BINDING_PROOF_DOMAIN: &[u8] = b"cf-crrt-binding-v1\0";
 const OPEN_NONCE_LEN: usize = 16;
 
+/// Raw delegation material carried in [`EXTENSION_DELEGATION`] for a routed
+/// delegated or scoped session.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub struct SessionDelegation {
+    /// Encoded `Delegation` links (`0..=MAX_DELEGATION_CHAIN_LEN`), ordered
+    /// from issuer to session signer. Each carries its issuer's key, as
+    /// `Delegation::encode` writes it, where an `open` carries the link
+    /// without it.
+    pub chain: Vec<Vec<u8>>,
+    /// Optional raw encoded `Scope` narrowing the session's authority.
+    pub scope: Option<Vec<u8>>,
+    /// Optional encoded `ReadDelegation` (`reads_for`) grant, with its
+    /// issuer's key as for `chain`.
+    pub reads_for: Option<Vec<u8>>,
+}
+
+impl SessionDelegation {
+    /// Encodes the delegation material into [`EXTENSION_DELEGATION`] wire
+    /// format, validating chain length (`<= MAX_DELEGATION_CHAIN_LEN`),
+    /// per-entry bounds (`<= MAX_DELEGATION_BYTES`), and total encoded length
+    /// (`<= MAX_DELEGATION_BYTES`).
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        if self.chain.len() > commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN {
+            return Err(WireError::Extension);
+        }
+        let mut out = Vec::new();
+        out.push(u8::try_from(self.chain.len()).map_err(|_| WireError::Extension)?);
+        let push_blob = |out: &mut Vec<u8>, blob: &[u8]| -> Result<(), WireError> {
+            if blob.len() > MAX_DELEGATION_BYTES {
+                return Err(WireError::Extension);
+            }
+            let len = u32::try_from(blob.len()).map_err(|_| WireError::Extension)?;
+            if out
+                .len()
+                .checked_add(4)
+                .and_then(|n| n.checked_add(blob.len()))
+                .is_none_or(|total| total > MAX_DELEGATION_BYTES)
+            {
+                return Err(WireError::Extension);
+            }
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(blob);
+            Ok(())
+        };
+        for link in &self.chain {
+            push_blob(&mut out, link)?;
+        }
+        match &self.scope {
+            Some(scope) => {
+                out.push(1);
+                push_blob(&mut out, scope)?;
+            }
+            None => out.push(0),
+        }
+        match &self.reads_for {
+            Some(reads_for) => {
+                out.push(1);
+                push_blob(&mut out, reads_for)?;
+            }
+            None => out.push(0),
+        }
+        if out.len() > MAX_DELEGATION_BYTES {
+            return Err(WireError::Extension);
+        }
+        Ok(out)
+    }
+
+    /// Decodes [`EXTENSION_DELEGATION`] wire bytes, rejecting oversized entries,
+    /// invalid flags, and trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.len() > MAX_DELEGATION_BYTES {
+            return Err(WireError::Extension);
+        }
+        let mut pos = 0usize;
+        let take = |pos: &mut usize, n: usize| -> Result<&[u8], WireError> {
+            let end = pos.checked_add(n).ok_or(WireError::Extension)?;
+            let slice = bytes.get(*pos..end).ok_or(WireError::Extension)?;
+            *pos = end;
+            Ok(slice)
+        };
+        let take_blob = |pos: &mut usize| -> Result<Vec<u8>, WireError> {
+            let len = u32::from_le_bytes(take(pos, 4)?.try_into().expect("4 bytes")) as usize;
+            if len > MAX_DELEGATION_BYTES {
+                return Err(WireError::Extension);
+            }
+            Ok(take(pos, len)?.to_vec())
+        };
+        let chain_len = usize::from(take(&mut pos, 1)?[0]);
+        if chain_len > commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN {
+            return Err(WireError::Extension);
+        }
+        let mut chain = Vec::with_capacity(chain_len);
+        for _ in 0..chain_len {
+            chain.push(take_blob(&mut pos)?);
+        }
+        let scope = match take(&mut pos, 1)?[0] {
+            0 => None,
+            1 => Some(take_blob(&mut pos)?),
+            _ => return Err(WireError::Extension),
+        };
+        let reads_for = match take(&mut pos, 1)?[0] {
+            0 => None,
+            1 => Some(take_blob(&mut pos)?),
+            _ => return Err(WireError::Extension),
+        };
+        if pos != bytes.len() {
+            return Err(WireError::Extension);
+        }
+        Ok(Self {
+            chain,
+            scope,
+            reads_for,
+        })
+    }
+}
+
+fn encode_engine_capabilities(core: &CoreSupport) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 4 + core.formats.len() * 4 + 4 + core.profiles.len() * 32);
+    out.push(1);
+    out.extend(
+        u32::try_from(core.formats.len())
+            .expect("formats length fits in u32")
+            .to_le_bytes(),
+    );
+    for &format in &core.formats {
+        out.extend(format.to_le_bytes());
+    }
+    out.extend(
+        u32::try_from(core.profiles.len())
+            .expect("profiles length fits in u32")
+            .to_le_bytes(),
+    );
+    for profile in &core.profiles {
+        out.extend_from_slice(profile);
+    }
+    out
+}
+
+fn decode_client_kind_extension(bytes: &[u8]) -> Result<ClientKind, WireError> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Result<&[u8], WireError> {
+        let end = pos.checked_add(n).ok_or(WireError::Extension)?;
+        let slice = bytes.get(*pos..end).ok_or(WireError::Extension)?;
+        *pos = end;
+        Ok(slice)
+    };
+    if take(&mut pos, 1)?[0] != 1 {
+        return Err(WireError::Extension);
+    }
+    let formats_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().expect("4 bytes")) as usize;
+    if formats_len > MAX_CLIENT_KIND_ENTRIES {
+        return Err(WireError::Extension);
+    }
+    let mut formats = Vec::with_capacity(formats_len);
+    for _ in 0..formats_len {
+        formats.push(u32::from_le_bytes(
+            take(&mut pos, 4)?.try_into().expect("4 bytes"),
+        ));
+    }
+    let profiles_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().expect("4 bytes")) as usize;
+    if profiles_len > MAX_CLIENT_KIND_ENTRIES {
+        return Err(WireError::Extension);
+    }
+    let mut profiles = Vec::with_capacity(profiles_len);
+    for _ in 0..profiles_len {
+        profiles.push(take(&mut pos, 32)?.try_into().expect("32 bytes"));
+    }
+    if pos != bytes.len() {
+        return Err(WireError::Extension);
+    }
+    Ok(ClientKind::Engine(CoreSupport { formats, profiles }))
+}
+
+/// Structural, cryptographic, and time-validity verification of
+/// [`EXTENSION_DELEGATION`] material against `signer_did` and
+/// `header_principal`. Revocation policy and deployment duration caps are not
+/// checked here; those are enforced during session admission in
+/// `Deployment::admit_routed` via `chain::verify_delegated`.
+fn verify_delegation_material(
+    header_principal: PrincipalId,
+    signer_did: &MlDsa65Did,
+    delegation: &SessionDelegation,
+    time: u64,
+) -> Result<(), WireError> {
+    let stated = delegation
+        .scope
+        .as_deref()
+        .map(commonfabric_core_identity::Scope::decode)
+        .transpose()
+        .map_err(|_| WireError::Extension)?;
+    if delegation.chain.len() > commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN {
+        return Err(WireError::Extension);
+    }
+    let links = delegation
+        .chain
+        .iter()
+        .map(|bytes| commonfabric_core_identity::Delegation::decode(bytes))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| WireError::Extension)?;
+    let authority =
+        commonfabric_core_identity::verify_chain(&links, signer_did, stated.as_ref(), time, |_| {
+            false
+        })
+        .map_err(|_| WireError::Extension)?;
+    if PrincipalId(authority.principal.digest()) != header_principal {
+        return Err(WireError::Extension);
+    }
+    if let Some(reads_for_bytes) = delegation.reads_for.as_deref() {
+        let grant = commonfabric_core_identity::ReadDelegation::decode(reads_for_bytes)
+            .map_err(|_| WireError::Extension)?;
+        let mut actor = authority.clone();
+        actor.principal = authority.issuer.clone();
+        actor
+            .verify_reads_for(&grant, time, |_| false)
+            .map_err(|_| WireError::Extension)?;
+    }
+    Ok(())
+}
+
 /// What a router's client signed its session to (CONN-26), when the
 /// router welcomed it with `d52-compact`: the session slot and anchor of
 /// the router's handshake, how long a reviewed render stays valid, and the
-/// key that signed the `open`, whose digest is the header's principal.
-/// The host verifies what the client signs against it, as it would for a
-/// client it had welcomed itself.
+/// key that signed the `open`. For direct sessions (`EXTENSION_DELEGATION`
+/// absent), `public_key`'s digest equals `header.principal`; for delegated
+/// sessions (`EXTENSION_DELEGATION` present), `public_key` is the delegate
+/// signer key and the delegation chain connects that signer to
+/// `header.principal`. The host verifies what the client signs against it,
+/// as it would for a client it had welcomed itself.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct SessionBinding {
     pub slot: u16,
@@ -336,6 +572,7 @@ pub(crate) enum BindingProofFailure {
     MissingBinding,
     MissingProof,
     InvalidProof,
+    InvalidDelegation,
     AuthorityMismatch {
         proof_authority: String,
         expected_authority: String,
@@ -348,6 +585,7 @@ impl std::fmt::Display for BindingProofFailure {
             Self::MissingBinding => f.write_str("missing session binding"),
             Self::MissingProof => f.write_str("missing session binding proof"),
             Self::InvalidProof => f.write_str("invalid session binding proof"),
+            Self::InvalidDelegation => f.write_str("invalid session delegation"),
             Self::AuthorityMismatch {
                 proof_authority,
                 expected_authority,
@@ -426,8 +664,54 @@ impl StreamOpenHeader {
         self
     }
 
+    /// Sets [`EXTENSION_CLIENT_KIND`] for [`ClientKind::Engine`] (no-op /
+    /// clears the extension for [`ClientKind::Row`]).
+    pub fn with_client_kind(mut self, kind: &ClientKind) -> Self {
+        match kind {
+            ClientKind::Row => {
+                self.extensions.remove(&EXTENSION_CLIENT_KIND);
+            }
+            ClientKind::Engine(core) => {
+                self.extensions
+                    .insert(EXTENSION_CLIENT_KIND, encode_engine_capabilities(core));
+            }
+        }
+        self
+    }
+
+    /// Decodes [`EXTENSION_CLIENT_KIND`], returning [`ClientKind::Row`] when
+    /// absent.
+    pub fn client_kind(&self) -> Result<ClientKind, WireError> {
+        match self.extensions.get(&EXTENSION_CLIENT_KIND) {
+            None => Ok(ClientKind::Row),
+            Some(bytes) => decode_client_kind_extension(bytes),
+        }
+    }
+
+    /// Attaches delegation material in [`EXTENSION_DELEGATION`].
+    pub fn with_delegation(mut self, delegation: &SessionDelegation) -> Result<Self, WireError> {
+        self.extensions
+            .insert(EXTENSION_DELEGATION, delegation.encode()?);
+        Ok(self)
+    }
+
+    /// Decodes [`EXTENSION_DELEGATION`], returning `Ok(None)` when absent.
+    pub fn delegation(&self) -> Result<Option<SessionDelegation>, WireError> {
+        match self.extensions.get(&EXTENSION_DELEGATION) {
+            None => Ok(None),
+            Some(bytes) => SessionDelegation::decode(bytes).map(Some),
+        }
+    }
+
     /// Whether this header carries both a [`SessionBinding`] and a verified
-    /// client ML-DSA-65 proof-of-possession payload over it.
+    /// client ML-DSA-65 proof-of-possession payload over it (and, when
+    /// [`EXTENSION_DELEGATION`] is present, a valid delegation chain connecting
+    /// the binding signer key to `self.principal`).
+    ///
+    /// Note: the [`EXTENSION_DELEGATION`] check performed here is structural,
+    /// cryptographic, and time-validity only. Deployment duration caps and
+    /// revocation policy are enforced during session admission in
+    /// `Deployment::admit_routed` via `chain::verify_delegated`.
     pub fn verify_binding_proof(&self) -> bool {
         let Some(binding) = &self.binding else {
             return false;
@@ -435,12 +719,34 @@ impl StreamOpenHeader {
         let Some(proof) = self.extensions.get(&EXTENSION_BINDING_PROOF) else {
             return false;
         };
-        binding.verify_proof(self.principal, proof)
+        let signer_did = commonfabric_core_identity::did_from_public_key(&binding.public_key);
+        let signer_principal = PrincipalId(signer_did.digest());
+        match self.delegation() {
+            Err(_) => false,
+            Ok(Some(delegation)) => {
+                binding.verify_proof(signer_principal, proof)
+                    && verify_delegation_material(
+                        self.principal,
+                        &signer_did,
+                        &delegation,
+                        crate::lifecycle::now(),
+                    )
+                    .is_ok()
+            }
+            Ok(None) => binding.verify_proof(self.principal, proof),
+        }
     }
 
-    /// Verifies the header's binding proof and, when it uses the `OPN1`
-    /// `Control::Open` format, verifies its authority against
-    /// `expected_authority` (normalizing default port `:443` and host case).
+    /// Verifies the header's binding proof, any [`EXTENSION_DELEGATION`] chain
+    /// connecting the binding signer key to `self.principal`, and, when the
+    /// proof uses the `OPN1` `Control::Open` format, verifies its authority
+    /// against `expected_authority` (normalizing default port `:443` and host
+    /// case).
+    ///
+    /// Note: the [`EXTENSION_DELEGATION`] check performed here is structural,
+    /// cryptographic, and time-validity only. Deployment duration caps and
+    /// revocation policy are enforced during session admission in
+    /// `Deployment::admit_routed` via `chain::verify_delegated`.
     pub(crate) fn check_binding_proof_for_authority(
         &self,
         expected_authority: &str,
@@ -451,7 +757,23 @@ impl StreamOpenHeader {
         let Some(proof) = self.extensions.get(&EXTENSION_BINDING_PROOF) else {
             return Err(BindingProofFailure::MissingProof);
         };
-        if !binding.verify_proof(self.principal, proof) {
+        let signer_did = commonfabric_core_identity::did_from_public_key(&binding.public_key);
+        let signer_principal = PrincipalId(signer_did.digest());
+        if let Some(delegation) = self
+            .delegation()
+            .map_err(|_| BindingProofFailure::InvalidDelegation)?
+        {
+            if !binding.verify_proof(signer_principal, proof) {
+                return Err(BindingProofFailure::InvalidProof);
+            }
+            verify_delegation_material(
+                self.principal,
+                &signer_did,
+                &delegation,
+                crate::lifecycle::now(),
+            )
+            .map_err(|_| BindingProofFailure::InvalidDelegation)?;
+        } else if !binding.verify_proof(self.principal, proof) {
             return Err(BindingProofFailure::InvalidProof);
         }
         if let Some(authority) = SessionBinding::proof_authority(proof)
@@ -518,12 +840,16 @@ impl StreamOpenHeader {
             .and_then(|text| text.parse().ok())
             .ok_or(WireError::Space)?;
         let principal = PrincipalId(fixed[21..53].try_into().expect("32 bytes"));
-        let mut take = |n: usize| {
-            let taken = bytes.get(end..end + n).ok_or(WireError::Truncated)?;
-            end += n;
-            Ok::<_, WireError>(taken)
+        let take = |end: &mut usize, n: usize| -> Result<&[u8], WireError> {
+            let next = end.checked_add(n).ok_or(WireError::Oversized)?;
+            if next > MAX_HEADER_BYTES {
+                return Err(WireError::Oversized);
+            }
+            let taken = bytes.get(*end..next).ok_or(WireError::Truncated)?;
+            *end = next;
+            Ok(taken)
         };
-        let count = usize::from(take(1)?[0]);
+        let count = usize::from(take(&mut end, 1)?[0]);
         if count > MAX_EXTENSIONS {
             return Err(WireError::Extension);
         }
@@ -531,42 +857,76 @@ impl StreamOpenHeader {
         let mut extensions = BTreeMap::new();
         let mut last = None;
         for _ in 0..count {
-            let tag = take(1)?[0];
-            let len = u32::from_le_bytes(take(4)?.try_into().expect("4 bytes")) as usize;
+            let tag = take(&mut end, 1)?[0];
+            let len = u32::from_le_bytes(take(&mut end, 4)?.try_into().expect("4 bytes")) as usize;
             if len > MAX_EXTENSION_BYTES || last.is_some_and(|last| tag <= last) {
                 return Err(WireError::Extension);
             }
             last = Some(tag);
-            let value = take(len)?;
-            if tag == EXTENSION_BINDING_PROOF {
-                let Some(b) = &binding else {
-                    return Err(WireError::Extension);
-                };
-                if !b.verify_proof(principal, value) {
-                    return Err(WireError::Extension);
+            let value = take(&mut end, len)?;
+            match tag {
+                EXTENSION_BINDING => {
+                    if len != BINDING_BYTES {
+                        return Err(WireError::Extension);
+                    }
+                    let public_key: commonfabric_core_identity::PublicKey =
+                        value[42..].try_into().expect("a public key");
+                    binding = Some(SessionBinding {
+                        slot: u16::from_le_bytes(value[..2].try_into().expect("2 bytes")),
+                        anchor: value[2..34].try_into().expect("32 bytes"),
+                        render_validity_ms: u64::from_le_bytes(
+                            value[34..42].try_into().expect("8 bytes"),
+                        ),
+                        public_key: Box::new(public_key),
+                    });
                 }
-                extensions.insert(tag, value.to_vec());
-                continue;
+                EXTENSION_CLIENT_KIND => {
+                    decode_client_kind_extension(value)?;
+                    extensions.insert(tag, value.to_vec());
+                }
+                EXTENSION_DELEGATION => {
+                    SessionDelegation::decode(value)?;
+                    extensions.insert(tag, value.to_vec());
+                }
+                _ => {
+                    extensions.insert(tag, value.to_vec());
+                }
             }
-            if tag != EXTENSION_BINDING {
-                extensions.insert(tag, value.to_vec());
-                continue;
-            }
-            if len != BINDING_BYTES {
+        }
+        let delegation = extensions
+            .get(&EXTENSION_DELEGATION)
+            .map(|bytes| SessionDelegation::decode(bytes))
+            .transpose()?;
+        if extensions.contains_key(&EXTENSION_BINDING_PROOF) && binding.is_none() {
+            return Err(WireError::Extension);
+        }
+        if let Some(delegation) = &delegation {
+            let Some(b) = &binding else {
                 return Err(WireError::Extension);
-            }
-            let public_key: commonfabric_core_identity::PublicKey =
-                value[42..].try_into().expect("a public key");
-            if commonfabric_core_identity::did_from_public_key(&public_key).digest() != principal.0
+            };
+            let signer_did = commonfabric_core_identity::did_from_public_key(&b.public_key);
+            if let Some(proof) = extensions.get(&EXTENSION_BINDING_PROOF)
+                && !b.verify_proof(PrincipalId(signer_did.digest()), proof)
             {
                 return Err(WireError::Extension);
             }
-            binding = Some(SessionBinding {
-                slot: u16::from_le_bytes(value[..2].try_into().expect("2 bytes")),
-                anchor: value[2..34].try_into().expect("32 bytes"),
-                render_validity_ms: u64::from_le_bytes(value[34..42].try_into().expect("8 bytes")),
-                public_key: Box::new(public_key),
-            });
+            verify_delegation_material(
+                principal,
+                &signer_did,
+                delegation,
+                crate::lifecycle::now(),
+            )?;
+        } else if let Some(b) = &binding {
+            if commonfabric_core_identity::did_from_public_key(&b.public_key).digest()
+                != principal.0
+            {
+                return Err(WireError::Extension);
+            }
+            if let Some(proof) = extensions.get(&EXTENSION_BINDING_PROOF)
+                && !b.verify_proof(principal, proof)
+            {
+                return Err(WireError::Extension);
+            }
         }
         Ok((
             Self {
@@ -590,13 +950,27 @@ impl StreamOpenHeader {
         }
         bytes.resize(FIXED_HEADER + usize::from(bytes[61]) + 1, 0);
         r.read_exact(&mut bytes[FIXED_HEADER..]).await?;
-        for _ in 0..usize::from(*bytes.last().expect("the count")).min(MAX_EXTENSIONS + 1) {
+        let count = usize::from(*bytes.last().expect("the count"));
+        if count > MAX_EXTENSIONS {
+            return Err(WireError::Extension.into());
+        }
+        for _ in 0..count {
             let at = bytes.len();
+            if at + 5 > MAX_HEADER_BYTES {
+                return Err(WireError::Oversized.into());
+            }
             bytes.resize(at + 5, 0);
             r.read_exact(&mut bytes[at..]).await?;
             let len = u32::from_le_bytes(bytes[at + 1..].try_into().expect("4 bytes")) as usize;
             if len > MAX_EXTENSION_BYTES {
                 return Err(WireError::Extension.into());
+            }
+            if at
+                .checked_add(5)
+                .and_then(|n| n.checked_add(len))
+                .is_none_or(|total| total > MAX_HEADER_BYTES)
+            {
+                return Err(WireError::Oversized.into());
             }
             bytes.resize(at + 5 + len, 0);
             r.read_exact(&mut bytes[at + 5..]).await?;
@@ -1530,6 +1904,779 @@ mod authority_tests {
         assert_eq!(
             table.admit_local("did:cf:watched").unwrap_err(),
             GateRefusal::GateClosed { current: None }
+        );
+    }
+
+    fn make_delegated_opn1_header(
+        header_principal: PrincipalId,
+        signer_key: &SigningKey,
+        authority: &str,
+        delegation: &SessionDelegation,
+        client_kind: &ClientKind,
+    ) -> StreamOpenHeader {
+        let router_did = SigningKey::from_seed(&[98; 32]).did().to_string();
+        let challenge_nonce = [0x41u8; OPEN_NONCE_LEN];
+        let client_nonce = [0x42u8; OPEN_NONCE_LEN];
+        let anchor = commonfabric_core_identity::session_anchor(
+            &router_did,
+            &challenge_nonce,
+            &client_nonce,
+            signer_key.public_key(),
+        );
+        let binding = SessionBinding {
+            slot: 1,
+            anchor,
+            render_validity_ms: 60_000,
+            public_key: Box::new(*signer_key.public_key()),
+        };
+        let statement = commonfabric_core_protocol::lifecycle::open_bytes(
+            &challenge_nonce,
+            &router_did,
+            authority,
+        );
+        let detached = &signer_key.try_sign_cose(&statement).unwrap();
+        let proof = SessionBinding::encode_open_proof(
+            &router_did,
+            authority,
+            &challenge_nonce,
+            &client_nonce,
+            detached,
+        )
+        .unwrap();
+        StreamOpenHeader {
+            session_id: [7; 16],
+            principal: header_principal,
+            space: MlDsa65Did::from_digest(SigningKey::from_seed(&[10; 32]).did().digest()),
+            target_epoch: 1,
+            binding: Some(binding),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(proof)
+        .with_client_kind(client_kind)
+        .with_delegation(delegation)
+        .unwrap()
+    }
+
+    #[test]
+    fn client_kind_extension_round_trip_and_validation() {
+        let base = make_opn1_header("router.example.com");
+        assert!(!base.extensions.contains_key(&EXTENSION_CLIENT_KIND));
+        assert_eq!(base.client_kind(), Ok(ClientKind::Row));
+
+        // Row is a no-op and inserts no extension tag.
+        let row = base.clone().with_client_kind(&ClientKind::Row);
+        assert!(!row.extensions.contains_key(&EXTENSION_CLIENT_KIND));
+        assert_eq!(row.client_kind(), Ok(ClientKind::Row));
+
+        // Engine round-trips cleanly.
+        let engine = ClientKind::Engine(CoreSupport {
+            formats: vec![1, 2],
+            profiles: vec![
+                commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0,
+                [0xAB; 32],
+            ],
+        });
+        let with_engine = base.clone().with_client_kind(&engine);
+        assert!(with_engine.extensions.contains_key(&EXTENSION_CLIENT_KIND));
+        assert_eq!(with_engine.client_kind(), Ok(engine.clone()));
+        let encoded = with_engine.encode();
+        let (decoded, len) = StreamOpenHeader::decode(&encoded).unwrap();
+        assert_eq!(len, encoded.len());
+        assert_eq!(decoded, with_engine);
+        assert_eq!(decoded.client_kind(), Ok(engine));
+
+        // Setting Row removes a previously attached Engine extension.
+        let cleared = with_engine.with_client_kind(&ClientKind::Row);
+        assert!(!cleared.extensions.contains_key(&EXTENSION_CLIENT_KIND));
+        assert_eq!(cleared.client_kind(), Ok(ClientKind::Row));
+
+        // Malformed payloads are rejected by both `client_kind()` and `decode()`.
+        let mut valid_engine_bytes = encode_engine_capabilities(&CoreSupport {
+            formats: vec![1],
+            profiles: vec![[0x11; 32]],
+        });
+        let mut trailing = valid_engine_bytes.clone();
+        trailing.push(0);
+        let mut truncated = valid_engine_bytes.clone();
+        truncated.pop();
+        valid_engine_bytes[0] = 2; // invalid tag byte
+        let mut wrong_zero = encode_engine_capabilities(&CoreSupport {
+            formats: vec![],
+            profiles: vec![],
+        });
+        wrong_zero[0] = 0;
+        let too_many_formats = encode_engine_capabilities(&CoreSupport {
+            formats: vec![1; MAX_CLIENT_KIND_ENTRIES + 1],
+            profiles: vec![],
+        });
+        let too_many_profiles = encode_engine_capabilities(&CoreSupport {
+            formats: vec![1],
+            profiles: vec![[0; 32]; MAX_CLIENT_KIND_ENTRIES + 1],
+        });
+
+        for bad in [
+            vec![],
+            wrong_zero,
+            valid_engine_bytes,
+            trailing,
+            truncated,
+            too_many_formats,
+            too_many_profiles,
+        ] {
+            let mut h = base.clone();
+            h.extensions.insert(EXTENSION_CLIENT_KIND, bad);
+            assert_eq!(h.client_kind(), Err(WireError::Extension));
+            assert_eq!(
+                StreamOpenHeader::decode(&h.encode()),
+                Err(WireError::Extension)
+            );
+        }
+    }
+
+    #[test]
+    fn delegation_extension_round_trip_and_opn1_verification() {
+        use commonfabric_core_identity::{
+            Covered, Delegation, Kind, ReadDelegation, ReadsFor, Role as Ceiling, Scope,
+        };
+
+        let person_key = SigningKey::from_seed(&[21; 32]);
+        let persona_key = SigningKey::from_seed(&[22; 32]);
+        let device_key = SigningKey::from_seed(&[23; 32]);
+        let now_ms = crate::lifecycle::now();
+
+        let rep = Delegation::issue(
+            &persona_key,
+            device_key.did().clone(),
+            Kind::Represents,
+            Scope::ALL,
+            now_ms.saturating_sub(1_000),
+            Some(now_ms + 3_600_000),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let reads_for = ReadDelegation::issue(
+            &person_key,
+            persona_key.did().clone(),
+            ReadsFor,
+            Scope {
+                spaces: Covered::Only(vec![person_key.did().clone()]),
+                role: Ceiling::Reader,
+                verbs: Covered::Only(vec![]),
+                reads: None,
+                further: false,
+            },
+            now_ms.saturating_sub(1_000),
+            Some(now_ms + 3_600_000),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+
+        let delegation = SessionDelegation {
+            chain: vec![rep.clone()],
+            scope: None,
+            reads_for: Some(reads_for.clone()),
+        };
+        let engine = ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        });
+        let header = make_delegated_opn1_header(
+            PrincipalId(persona_key.did().digest()),
+            &device_key,
+            "router.example.com",
+            &delegation,
+            &engine,
+        );
+
+        let encoded = header.encode();
+        assert!(
+            encoded.len() <= MAX_HEADER_BYTES,
+            "encoded header {} bytes exceeds MAX_HEADER_BYTES {}",
+            encoded.len(),
+            MAX_HEADER_BYTES
+        );
+        let (decoded, len) = StreamOpenHeader::decode(&encoded).unwrap();
+        assert_eq!(len, encoded.len());
+        assert_eq!(decoded, header);
+        assert_eq!(decoded.client_kind(), Ok(engine.clone()));
+        assert_eq!(decoded.delegation(), Ok(Some(delegation)));
+        assert!(decoded.verify_binding_proof());
+        assert_eq!(
+            decoded.check_binding_proof_for_authority("router.example.com:443"),
+            Ok(())
+        );
+        assert_eq!(
+            decoded.check_binding_proof_for_authority("other.example.com"),
+            Err(BindingProofFailure::AuthorityMismatch {
+                proof_authority: "router.example.com".to_owned(),
+                expected_authority: "other.example.com".to_owned(),
+            })
+        );
+
+        // A full 4-link Represents chain + scope + reads_for stays well within
+        // MAX_EXTENSION_BYTES (64 KiB) and MAX_HEADER_BYTES (96 KiB).
+        let hop1 = SigningKey::from_seed(&[31; 32]);
+        let hop2 = SigningKey::from_seed(&[32; 32]);
+        let hop3 = SigningKey::from_seed(&[33; 32]);
+        let hop4 = SigningKey::from_seed(&[34; 32]);
+        let chain4 = vec![
+            Delegation::issue(
+                &persona_key,
+                hop1.did().clone(),
+                Kind::Represents,
+                Scope::ALL,
+                now_ms.saturating_sub(1_000),
+                Some(now_ms + 3_600_000),
+            )
+            .unwrap()
+            .encode()
+            .unwrap(),
+            Delegation::issue(
+                &hop1,
+                hop2.did().clone(),
+                Kind::Represents,
+                Scope::ALL,
+                now_ms.saturating_sub(1_000),
+                Some(now_ms + 3_600_000),
+            )
+            .unwrap()
+            .encode()
+            .unwrap(),
+            Delegation::issue(
+                &hop2,
+                hop3.did().clone(),
+                Kind::Represents,
+                Scope::ALL,
+                now_ms.saturating_sub(1_000),
+                Some(now_ms + 3_600_000),
+            )
+            .unwrap()
+            .encode()
+            .unwrap(),
+            Delegation::issue(
+                &hop3,
+                hop4.did().clone(),
+                Kind::Represents,
+                Scope::ALL,
+                now_ms.saturating_sub(1_000),
+                Some(now_ms + 3_600_000),
+            )
+            .unwrap()
+            .encode()
+            .unwrap(),
+        ];
+        let scope_bytes = Scope {
+            spaces: Covered::All,
+            role: Ceiling::Writer,
+            verbs: Covered::All,
+            reads: None,
+            further: false,
+        }
+        .encode()
+        .unwrap();
+        let del4 = SessionDelegation {
+            chain: chain4,
+            scope: Some(scope_bytes),
+            reads_for: Some(reads_for),
+        };
+        assert!(del4.encode().unwrap().len() <= MAX_EXTENSION_BYTES);
+        let h4 = make_delegated_opn1_header(
+            PrincipalId(persona_key.did().digest()),
+            &hop4,
+            "router.example.com",
+            &del4,
+            &engine,
+        );
+        let enc4 = h4.encode();
+        assert!(enc4.len() <= MAX_HEADER_BYTES);
+        let (dec4, len4) = StreamOpenHeader::decode(&enc4).unwrap();
+        assert_eq!(len4, enc4.len());
+        assert_eq!(dec4, h4);
+        assert!(dec4.verify_binding_proof_for_authority("router.example.com"));
+    }
+
+    #[test]
+    fn delegation_extension_rejects_forged_expired_wrong_principal_and_malformed() {
+        use commonfabric_core_identity::{
+            Covered, Delegation, Kind, ReadDelegation, ReadsFor, Role as Ceiling, Scope,
+        };
+
+        let person_key = SigningKey::from_seed(&[41; 32]);
+        let persona_key = SigningKey::from_seed(&[42; 32]);
+        let device_key = SigningKey::from_seed(&[43; 32]);
+        let other_key = SigningKey::from_seed(&[44; 32]);
+        let now_ms = crate::lifecycle::now();
+
+        let valid_rep = Delegation::issue(
+            &persona_key,
+            device_key.did().clone(),
+            Kind::Represents,
+            Scope::ALL,
+            now_ms.saturating_sub(1_000),
+            Some(now_ms + 3_600_000),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+
+        // 1. Forged delegation signature.
+        let mut forged_rep = valid_rep.clone();
+        *forged_rep.last_mut().unwrap() ^= 1;
+        let forged_header = make_delegated_opn1_header(
+            PrincipalId(persona_key.did().digest()),
+            &device_key,
+            "router.example.com",
+            &SessionDelegation {
+                chain: vec![forged_rep],
+                scope: None,
+                reads_for: None,
+            },
+            &ClientKind::Row,
+        );
+        assert!(!forged_header.verify_binding_proof());
+        assert_eq!(
+            forged_header.check_binding_proof_for_authority("router.example.com"),
+            Err(BindingProofFailure::InvalidDelegation)
+        );
+        assert_eq!(
+            StreamOpenHeader::decode(&forged_header.encode()),
+            Err(WireError::Extension)
+        );
+
+        // 2. Expired delegation.
+        let expired_rep = Delegation::issue(
+            &persona_key,
+            device_key.did().clone(),
+            Kind::Represents,
+            Scope::ALL,
+            now_ms.saturating_sub(10_000),
+            Some(now_ms.saturating_sub(1_000)),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let expired_header = make_delegated_opn1_header(
+            PrincipalId(persona_key.did().digest()),
+            &device_key,
+            "router.example.com",
+            &SessionDelegation {
+                chain: vec![expired_rep],
+                scope: None,
+                reads_for: None,
+            },
+            &ClientKind::Row,
+        );
+        assert!(!expired_header.verify_binding_proof());
+        assert_eq!(
+            expired_header.check_binding_proof_for_authority("router.example.com"),
+            Err(BindingProofFailure::InvalidDelegation)
+        );
+        assert_eq!(
+            StreamOpenHeader::decode(&expired_header.encode()),
+            Err(WireError::Extension)
+        );
+
+        // 3. Wrong header.principal (device DID instead of persona DID).
+        let wrong_principal = make_delegated_opn1_header(
+            PrincipalId(device_key.did().digest()),
+            &device_key,
+            "router.example.com",
+            &SessionDelegation {
+                chain: vec![valid_rep.clone()],
+                scope: None,
+                reads_for: None,
+            },
+            &ClientKind::Row,
+        );
+        assert!(!wrong_principal.verify_binding_proof());
+        assert_eq!(
+            wrong_principal.check_binding_proof_for_authority("router.example.com"),
+            Err(BindingProofFailure::InvalidDelegation)
+        );
+        assert_eq!(
+            StreamOpenHeader::decode(&wrong_principal.encode()),
+            Err(WireError::Extension)
+        );
+
+        // 4. Wrong binding signer key (other_key instead of device_key).
+        let wrong_signer = make_delegated_opn1_header(
+            PrincipalId(persona_key.did().digest()),
+            &other_key,
+            "router.example.com",
+            &SessionDelegation {
+                chain: vec![valid_rep.clone()],
+                scope: None,
+                reads_for: None,
+            },
+            &ClientKind::Row,
+        );
+        assert!(!wrong_signer.verify_binding_proof());
+        assert_eq!(
+            wrong_signer.check_binding_proof_for_authority("router.example.com"),
+            Err(BindingProofFailure::InvalidDelegation)
+        );
+        assert_eq!(
+            StreamOpenHeader::decode(&wrong_signer.encode()),
+            Err(WireError::Extension)
+        );
+
+        // 5. Empty SessionDelegation cannot bypass binding.public_key != header.principal.
+        let empty_bypass = make_delegated_opn1_header(
+            PrincipalId(persona_key.did().digest()),
+            &device_key,
+            "router.example.com",
+            &SessionDelegation::default(),
+            &ClientKind::Row,
+        );
+        assert!(!empty_bypass.verify_binding_proof());
+        assert_eq!(
+            StreamOpenHeader::decode(&empty_bypass.encode()),
+            Err(WireError::Extension)
+        );
+
+        // 6. Expired reads_for grant is rejected.
+        let expired_reads_for = ReadDelegation::issue(
+            &person_key,
+            persona_key.did().clone(),
+            ReadsFor,
+            Scope {
+                spaces: Covered::Only(vec![person_key.did().clone()]),
+                role: Ceiling::Reader,
+                verbs: Covered::Only(vec![]),
+                reads: None,
+                further: false,
+            },
+            now_ms.saturating_sub(10_000),
+            Some(now_ms.saturating_sub(1_000)),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let bad_reads_for = make_delegated_opn1_header(
+            PrincipalId(persona_key.did().digest()),
+            &device_key,
+            "router.example.com",
+            &SessionDelegation {
+                chain: vec![valid_rep.clone()],
+                scope: None,
+                reads_for: Some(expired_reads_for),
+            },
+            &ClientKind::Row,
+        );
+        assert!(!bad_reads_for.verify_binding_proof());
+        assert_eq!(
+            StreamOpenHeader::decode(&bad_reads_for.encode()),
+            Err(WireError::Extension)
+        );
+
+        // 7. Truncated / malformed EXTENSION_DELEGATION wire encodings never fall back,
+        //    and SessionDelegation::encode validates bounds without panicking.
+        let valid_bytes = SessionDelegation {
+            chain: vec![valid_rep],
+            scope: None,
+            reads_for: None,
+        }
+        .encode()
+        .unwrap();
+        let mut trailing = valid_bytes.clone();
+        trailing.push(0);
+        let mut truncated = valid_bytes.clone();
+        truncated.pop();
+        assert_eq!(
+            SessionDelegation {
+                chain: vec![vec![1]; commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN + 1],
+                scope: None,
+                reads_for: None,
+            }
+            .encode(),
+            Err(WireError::Extension)
+        );
+        assert_eq!(
+            SessionDelegation {
+                chain: vec![vec![0; MAX_DELEGATION_BYTES + 1]],
+                scope: None,
+                reads_for: None,
+            }
+            .encode(),
+            Err(WireError::Extension)
+        );
+        assert_eq!(
+            SessionDelegation {
+                chain: vec![vec![0; 40_000], vec![0; 40_000]],
+                scope: None,
+                reads_for: None,
+            }
+            .encode(),
+            Err(WireError::Extension)
+        );
+        let mut too_long_chain =
+            vec![(commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN + 1) as u8];
+        for _ in 0..=commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN {
+            too_long_chain.extend(1u32.to_le_bytes());
+            too_long_chain.push(1);
+        }
+        too_long_chain.extend([0, 0]);
+        for bad in [
+            vec![],
+            vec![0, 2, 0], // invalid has_scope flag
+            vec![0, 0, 2], // invalid has_reads_for flag
+            trailing,
+            truncated,
+            too_long_chain,
+        ] {
+            let mut h = make_opn1_header("router.example.com");
+            h.extensions.insert(EXTENSION_DELEGATION, bad);
+            assert_eq!(h.delegation(), Err(WireError::Extension));
+            assert!(!h.verify_binding_proof());
+            assert_eq!(
+                h.check_binding_proof_for_authority("router.example.com"),
+                Err(BindingProofFailure::InvalidDelegation)
+            );
+            assert_eq!(
+                StreamOpenHeader::decode(&h.encode()),
+                Err(WireError::Extension)
+            );
+        }
+    }
+
+    #[test]
+    fn admit_routed_accepts_delegated_engine_session_and_enforces_revocation_and_policy() {
+        use commonfabric_core_abi::session::Closing;
+        use commonfabric_core_identity::{
+            Covered, Delegation, Kind, ReadDelegation, ReadsFor, Role as Ceiling, Scope, Target,
+        };
+
+        let server_key = SigningKey::from_seed(&[50; 32]);
+        let person_key = SigningKey::from_seed(&[51; 32]);
+        let persona_key = SigningKey::from_seed(&[52; 32]);
+        let device_key = SigningKey::from_seed(&[53; 32]);
+        let agent_key = SigningKey::from_seed(&[54; 32]);
+        let deployment = crate::lifecycle::Deployment::new(
+            server_key,
+            crate::lifecycle::SessionConfig::default(),
+        )
+        .unwrap();
+        let now_ms = crate::lifecycle::now();
+
+        let rep = Delegation::issue(
+            &persona_key,
+            device_key.did().clone(),
+            Kind::Represents,
+            Scope::ALL,
+            now_ms.saturating_sub(1_000),
+            Some(now_ms + 3_600_000),
+        )
+        .unwrap();
+        let reads_for = ReadDelegation::issue(
+            &person_key,
+            persona_key.did().clone(),
+            ReadsFor,
+            Scope {
+                spaces: Covered::Only(vec![person_key.did().clone()]),
+                role: Ceiling::Reader,
+                verbs: Covered::Only(vec![]),
+                reads: None,
+                further: false,
+            },
+            now_ms.saturating_sub(1_000),
+            Some(now_ms + 3_600_000),
+        )
+        .unwrap();
+        let delegation = SessionDelegation {
+            chain: vec![rep.encode().unwrap()],
+            scope: None,
+            reads_for: Some(reads_for.encode().unwrap()),
+        };
+        let engine = ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        });
+        let header = make_delegated_opn1_header(
+            PrincipalId(persona_key.did().digest()),
+            &device_key,
+            "router.example.com",
+            &delegation,
+            &engine,
+        );
+        assert_eq!(
+            header.check_binding_proof_for_authority("router.example.com"),
+            Ok(())
+        );
+
+        let lease = deployment
+            .admit_routed(
+                header.principal,
+                header.binding.as_ref(),
+                true,
+                Some(&delegation),
+                &engine,
+                "router.example.com",
+                Some("router.test".to_owned()),
+                true,
+            )
+            .expect("valid delegated Engine session must be admitted");
+        assert!(lease.engine);
+        assert!(lease.signed);
+        let verified = lease.verified().unwrap();
+        assert_eq!(verified.principal(), persona_key.did());
+        assert_eq!(
+            verified.access_principal(),
+            PrincipalId(persona_key.did().digest())
+        );
+        assert_eq!(verified.signer(), device_key.did());
+        assert!(!verified.acts_for());
+        assert_eq!(
+            verified.reader(&person_key.did().digest()),
+            Some(PrincipalId(person_key.did().digest()))
+        );
+        drop(lease);
+
+        // Delegated sessions require a verified binding even when require_binding is false.
+        assert_eq!(
+            deployment
+                .admit_routed(
+                    header.principal,
+                    None,
+                    false,
+                    Some(&delegation),
+                    &engine,
+                    "router.example.com",
+                    None,
+                    false,
+                )
+                .err(),
+            Some(Closing::Authority)
+        );
+        assert_eq!(
+            deployment
+                .admit_routed(
+                    header.principal,
+                    header.binding.as_ref(),
+                    false,
+                    Some(&delegation),
+                    &engine,
+                    "router.example.com",
+                    None,
+                    false,
+                )
+                .err(),
+            Some(Closing::Authority)
+        );
+
+        // Engine clients lacking format 1 or BOOTSTRAP_EXECUTION_PROFILE are rejected.
+        for unsupported_engine in [
+            ClientKind::Engine(CoreSupport {
+                formats: vec![2],
+                profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+            }),
+            ClientKind::Engine(CoreSupport {
+                formats: vec![1],
+                profiles: vec![[0xAA; 32]],
+            }),
+        ] {
+            assert_eq!(
+                deployment
+                    .admit_routed(
+                        header.principal,
+                        header.binding.as_ref(),
+                        true,
+                        Some(&delegation),
+                        &unsupported_engine,
+                        "router.example.com",
+                        None,
+                        true,
+                    )
+                    .err(),
+                Some(Closing::Features)
+            );
+        }
+
+        // Wrong header.principal is rejected by admit_routed even if caller bypassed decode.
+        assert_eq!(
+            deployment
+                .admit_routed(
+                    PrincipalId(device_key.did().digest()),
+                    header.binding.as_ref(),
+                    true,
+                    Some(&delegation),
+                    &engine,
+                    "router.example.com",
+                    None,
+                    true,
+                )
+                .err(),
+            Some(Closing::Authority)
+        );
+
+        // ActsFor chain: Control::Welcome.principal is the agent; access_principal is the person.
+        let acts_for = Delegation::issue(
+            &person_key,
+            agent_key.did().clone(),
+            Kind::ActsFor,
+            Scope::ALL,
+            now_ms.saturating_sub(1_000),
+            Some(now_ms + 60_000),
+        )
+        .unwrap();
+        let acts_for_del = SessionDelegation {
+            chain: vec![acts_for.encode().unwrap()],
+            scope: None,
+            reads_for: None,
+        };
+        let acts_for_header = make_delegated_opn1_header(
+            PrincipalId(agent_key.did().digest()),
+            &agent_key,
+            "router.example.com",
+            &acts_for_del,
+            &ClientKind::Row,
+        );
+        let acts_lease = deployment
+            .admit_routed(
+                acts_for_header.principal,
+                acts_for_header.binding.as_ref(),
+                true,
+                Some(&acts_for_del),
+                &ClientKind::Row,
+                "router.example.com",
+                None,
+                true,
+            )
+            .expect("valid ActsFor session must be admitted");
+        assert!(!acts_lease.engine);
+        let acts_verified = acts_lease.verified().unwrap();
+        assert_eq!(acts_verified.principal(), agent_key.did());
+        assert_eq!(
+            acts_verified.access_principal(),
+            PrincipalId(person_key.did().digest())
+        );
+        assert!(acts_verified.acts_for());
+        drop(acts_lease);
+
+        // Revoking the persona -> device delegation rejects admission immediately.
+        deployment
+            .config
+            .delegations
+            .as_ref()
+            .unwrap()
+            .revocations
+            .record(persona_key.did(), &Target::Id(rep.id))
+            .unwrap();
+        assert_eq!(
+            deployment
+                .admit_routed(
+                    header.principal,
+                    header.binding.as_ref(),
+                    true,
+                    Some(&delegation),
+                    &engine,
+                    "router.example.com",
+                    None,
+                    true,
+                )
+                .err(),
+            Some(Closing::Authority)
         );
     }
 }

@@ -40,13 +40,28 @@ export type Designation =
   | { readonly kind: "field"; readonly path: readonly number[] };
 
 /** Selects the UI only when the address designates that interface. */
-export function interfaceExport(target: Designation, description: Described) {
+export function interfaceExport(
+  designation: Designation,
+  description: Described,
+  target = "web",
+) {
+  if (designation.kind === "export") {
+    return description.exports.find((e) =>
+      !e.origin && designation.export === e.id && designation.what === e.kind &&
+      (e.name === "[UI]" && e.kind !== "verb" ||
+        e.kind === "view" && e.name.startsWith("[UI."))
+    );
+  }
+  if (
+    designation.kind !== "instance" &&
+    !(designation.kind === "row" && designation.instance)
+  ) return;
+  const named = description.exports.find((e) =>
+    e.name === `[UI.${target}]` && e.kind === "view"
+  );
+  if (named || target !== "web") return named;
   return description.exports.find((e) =>
-    e.name === "[UI]" && e.kind !== "verb" &&
-    (target.kind === "instance" ||
-      target.kind === "row" && !!target.instance ||
-      target.kind === "export" && target.what === e.kind &&
-        target.export === e.id)
+    e.name === "[UI]" && e.kind !== "verb"
   );
 }
 

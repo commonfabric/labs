@@ -1,6 +1,6 @@
 case	file	line	column	Unresolved type
 mixed-list	survey/mixed-list/main.tsx	196	36	object is outside LANG-100, write a record type or JSX.Element
-test/authoring-types.tsx	test/authoring-types.tsx	57	29	conditional type; write a concrete type
+test/authoring-types.tsx	test/authoring-types.tsx	58	29	conditional type; write a concrete type
 syntax-0	fixture.tsx	1	23	write a parameter type
 syntax-12	fixture.tsx	1	22	write a scalar, record or array type
 syntax-13	fixture.tsx	1	22	write a scalar, record or array type

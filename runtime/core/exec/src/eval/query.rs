@@ -1760,13 +1760,7 @@ impl Read<'_, '_> {
                 },
             )
         };
-        if let Some((_, row)) = world
-            .rows
-            .range(RowKey::start(field.relation)..)
-            .next()
-            .filter(|(k, _)| k.relation == field.relation)
-            && let Some(value) = row.fields.get(&field.field)
-            && !matches!(*value.value, Value::Undefined)
+        if let Some(value) = world.own_presence(field)
             && let Some(viewer) = viewer
             && let Value::Principal(principal) = &*viewer.value
         {
@@ -3035,7 +3029,7 @@ impl Evaluator<'_> {
             return Ok(None);
         }
         let slot = crate::client::views::window_id(self.plan(), window)?;
-        let Some(output) = self.delivered_slot(query, slot, caller) else {
+        let Some(output) = self.delivered_slot(query, slot, caller)? else {
             return Ok(None);
         };
         let params = self.window_parameters(query, window, caller, labels, true)?;

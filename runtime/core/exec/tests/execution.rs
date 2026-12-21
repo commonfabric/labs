@@ -1270,40 +1270,200 @@ fn preview_refuses_an_unreviewed_click_without_consuming_an_ordinal() {
     assert!(event.dependencies.is_empty());
 }
 
+fn review_policy(kind: u32) -> PolicyDef {
+    let mut parameters = vec![
+        AtomParameter::Text {
+            value: "Confirm".into(),
+        },
+        AtomParameter::Text {
+            value: "Review".into(),
+        },
+        AtomParameter::Tuple {
+            values: vec![AtomParameter::certified(AtomParameter::Text {
+                value: "Review".into(),
+            })],
+        },
+    ];
+    if kind == atom_kind::REVIEWED_HANDLER {
+        parameters.insert(
+            0,
+            AtomParameter::Int {
+                value: HANDLER.0.into(),
+            },
+        );
+    }
+    PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: Default::default(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: Some(Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [PolicyAtom {
+                    kind,
+                    parameters,
+                    guards: Default::default(),
+                    evidence: Default::default(),
+                }]
+                .into(),
+            }]
+            .into(),
+        }),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn review_disclosures_match_browser_scalar_strings() {
+    use commonfabric_core_exec::cfc::disclosure_text;
+    let public = LabelDictionary::new().public();
+    let datum = |v| Datum::new(v, public.clone());
+    for (value, text) in [
+        (Value::Int(42), "42"),
+        (Value::Number(Number::new(-0.0)), "0"),
+        (Value::Number(Number::new(1e-7)), "1e-7"),
+        (Value::Number(Number::new(1e21)), "1e+21"),
+        (Value::Bool(false), "false"),
+    ] {
+        let present = datum(Value::Some(datum(value)));
+        assert_eq!(disclosure_text(&present).as_deref(), Some(text));
+    }
+    assert_eq!(disclosure_text(&datum(Value::Undefined)), None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reference_reviews_bind_the_event_occurrence_even_when_an_input_names_a_different_row() {
+    use commonfabric_core_exec::{Reference, cfc::ReviewTarget};
+    let mut plan = fixture();
+    let policy = PolicyId(0);
+    plan.policies
+        .insert(policy, review_policy(atom_kind::UI_ACTION));
+    plan.interface.trusted_actions.insert(HANDLER, policy);
+    let arguments = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [(KEY, field(REF))].into(),
+        },
+    );
+    plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = arguments;
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let labels = LabelDictionary::new();
+    let mut world = world(&labels);
+    let resolve = |world: &World| ReviewTarget::resolve_row(&plan, HANDLER, world);
+    let input = key(&identity, 1);
+    let target = key(&identity, 2);
+    let row = Row {
+        existence: labels.public(),
+        fields: Default::default(),
+    };
+    world.rows.insert(input.clone(), row.clone());
+    world.inputs.insert(InputId(0), (input.clone(), KEY));
+    assert!(resolve(&world).is_err());
+
+    let datum = |v| Datum::new(v, labels.public());
+    let occurrence = datum(Value::Reference(Reference::Row(target.clone())));
+    let event = |destination| {
+        datum(Value::Record(
+            [(0, occurrence.clone()), (1, destination)].into(),
+        ))
+    };
+    let binding = (HANDLER, policy);
+    world.reviewed_events.insert(
+        binding,
+        event(datum(Value::Reference(Reference::Handle(input.id)))),
+    );
+    assert!(resolve(&world).is_err());
+    world.rows.insert(target.clone(), row);
+    assert_eq!(resolve(&world).unwrap().unwrap().0, target);
+    world.inputs.clear();
+    assert_eq!(resolve(&world).unwrap().unwrap().0, target);
+    world
+        .reviewed_events
+        .insert(binding, event(occurrence.clone()));
+    assert!(resolve(&world).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_fixed_reviewed_write_requires_one_admitted_row_when_no_input_names_it() {
+    use commonfabric_core_exec::cfc::ReviewTarget;
+    let mut plan = fixture();
+    let policy = PolicyId(0);
+    plan.policies
+        .insert(policy, review_policy(atom_kind::UI_ACTION));
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .write_ceiling = Some(policy);
+    plan.handlers
+        .get_mut(&HANDLER)
+        .unwrap()
+        .effects
+        .writes
+        .insert(FieldUse {
+            relation: REL,
+            field: KEY,
+        });
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let labels = LabelDictionary::new();
+    let mut world = world(&labels);
+    let resolve = |world: &World| ReviewTarget::resolve_row(&plan, HANDLER, world);
+    assert!(resolve(&world).is_err());
+    let first = key(&identity, 1);
+    let second = key(&identity, 2);
+    let row = Row {
+        existence: labels.public(),
+        fields: Default::default(),
+    };
+    world.rows.insert(first.clone(), row.clone());
+    assert_eq!(resolve(&world).unwrap().unwrap().0, first);
+    world.inputs.insert(InputId(0), (second.clone(), KEY));
+    assert!(resolve(&world).is_err());
+    world.inputs.clear();
+    world.rows.insert(second, row);
+    assert!(resolve(&world).is_err());
+}
+
 #[test]
 fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
     let mut plan = fixture();
     plan.interface.reviewed_writers.insert(HANDLER);
-    plan.policies.insert(
-        PolicyId(0),
-        PolicyDef {
-            confidentiality: Confidentiality {
-                clauses: Default::default(),
-            },
-            integrity: IntegrityExpr::None,
-            authorship: None,
-            represented_principal: None,
-            authorized_writers: Some(Confidentiality {
-                clauses: [PolicyClause {
-                    alternatives: [PolicyAtom {
-                        kind: atom_kind::REVIEWED_HANDLER,
-                        parameters: vec![AtomParameter::Int {
-                            value: HANDLER.0.into(),
-                        }],
-                        guards: Default::default(),
-                        evidence: Default::default(),
-                    }]
-                    .into(),
-                }]
-                .into(),
-            }),
+    plan.policies
+        .insert(PolicyId(0), review_policy(atom_kind::REVIEWED_HANDLER));
+    let text = plan_type(&mut plan, TypeDef::String);
+    let action = plan_constant(
+        &mut plan,
+        text,
+        Literal::String {
+            value: "Confirm".into(),
         },
     );
-    let TemplateNode::Element { events, .. } =
-        &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    let surface = plan_constant(
+        &mut plan,
+        text,
+        Literal::String {
+            value: "Review".into(),
+        },
+    );
+    let TemplateNode::Element {
+        events, attributes, ..
+    } = &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
     else {
         unreachable!()
     };
+    for (name, value) in [
+        ("data-ui-pattern", surface),
+        ("data-ui-event-integrity", surface),
+        ("data-ui-action", action),
+    ] {
+        attributes.insert(name.into(), Attribute::Constant { value });
+    }
     let binding = events.get_mut(&"click".into()).unwrap();
     binding.target = EventBindingTarget::Reviewed {
         handler: HANDLER,
@@ -1327,6 +1487,7 @@ fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
     ));
     let committed = core.submit(click(instance), 2.).unwrap().event.unwrap();
     assert!(committed.id.ends_with(&1u64.to_le_bytes()));
+    assert_eq!(committed.owning_row, None);
     assert!(committed.dependencies.is_empty());
     assert!(
         core.submit(click(instance), 3.)

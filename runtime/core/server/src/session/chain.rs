@@ -7,7 +7,7 @@ use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_abi::space::Genesis;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_identity::{
-    Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, PublicKey,
+    Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
     verify_chain, verify_cose, verify_sign1,
 };
@@ -319,20 +319,53 @@ pub(super) fn verify_session(
         presented.present(key.as_slice().try_into().map_err(|_| invalid)?)?;
     }
     let key_of = |id: &MlDsa65Did| presented.get(id);
-    let stated = open
-        .scope
-        .as_deref()
-        .map(Scope::decode)
-        .transpose()
-        .map_err(|_| invalid)?;
-    if open.chain.len() > commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN {
+    let verified = verify_delegated(
+        signer,
+        public_key,
+        &open.chain,
+        open.scope.as_deref(),
+        reads_for,
+        home,
+        Some(&key_of),
+        policy,
+        time,
+        redaction,
+    )?;
+    *keys = presented;
+    Ok(verified)
+}
+
+/// Verifies a chain from `signer`, whose key is `public_key`, to the
+/// principal it acts for. With `key_of`, each delegation and the `reads_for`
+/// grant come without their issuer's key, as an `open` carries them, and
+/// `key_of` gives the key. Without it, each carries its own key, as the
+/// interconnect forwards them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_delegated(
+    signer: MlDsa65Did,
+    public_key: PublicKey,
+    chain: &[Vec<u8>],
+    scope: Option<&[u8]>,
+    reads_for: Option<&[u8]>,
+    home: Option<&Genesis>,
+    key_of: Option<KeyOf<'_>>,
+    policy: Option<&Policy>,
+    time: u64,
+    redaction: [u8; 32],
+) -> Result<Verified, Refused> {
+    let invalid = Refused::Authentication;
+    let stated = scope.map(Scope::decode).transpose().map_err(|_| invalid)?;
+    if chain.len() > commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN {
         return Err(invalid);
     }
-    let links = open
-        .chain
+    let links = chain
         .iter()
         .map(|bytes| {
-            let link = Delegation::decode_detached(bytes, &key_of).map_err(|_| invalid)?;
+            let link = match key_of {
+                Some(key_of) => Delegation::decode_detached(bytes, key_of),
+                None => Delegation::decode(bytes),
+            }
+            .map_err(|_| invalid)?;
             policy
                 .filter(|p| p.accepts(&link))
                 .map(|_| link)
@@ -372,7 +405,11 @@ pub(super) fn verify_session(
     let read = reads_for
         .map(|bytes| {
             let p = policy.ok_or(invalid)?;
-            let grant = ReadDelegation::decode_detached(bytes, &key_of).map_err(|_| invalid)?;
+            let grant = match key_of {
+                Some(key_of) => ReadDelegation::decode_detached(bytes, key_of),
+                None => ReadDelegation::decode(bytes),
+            }
+            .map_err(|_| invalid)?;
             if grant
                 .expires
                 .ok_or(invalid)?
@@ -391,7 +428,6 @@ pub(super) fn verify_session(
             Ok((grant, access))
         })
         .transpose()?;
-    *keys = presented;
     Ok(Verified {
         invocation: Default::default(),
         renders: Default::default(),

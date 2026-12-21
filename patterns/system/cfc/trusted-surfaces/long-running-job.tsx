@@ -110,15 +110,27 @@ export const TrustedLongRunningJobSurface = pattern((
             id="trusted-job-name"
             aria-label="Job name"
             value={s.jobName}
-            onChange={editJobName(s)}
+            onInput={editJobName(s)}
             placeholder="Bulk export"
           />
         </label>
         <cf-hstack gap="2" wrap>
-          <cf-button onClick={authorizeTrustedLongRunningJob(s)}>
+          <cf-button
+            data-ui-pattern="TrustedLongRunningJobSurface"
+            data-ui-event-integrity="TrustedLongRunningJobSurface"
+            data-ui-action="TrustedAuthorizeLongRunningJob"
+            discloses={[s.jobName]}
+            onClick={authorizeTrustedLongRunningJob(s)}
+          >
             Authorize job
           </cf-button>
-          <cf-button onClick={cancelTrustedLongRunningJob(s)}>
+          <cf-button
+            data-ui-pattern="TrustedLongRunningJobSurface"
+            data-ui-event-integrity="TrustedLongRunningJobSurface"
+            data-ui-action="TrustedCancelLongRunningJob"
+            discloses={[s.jobName, s.jobStatus]}
+            onClick={cancelTrustedLongRunningJob(s)}
+          >
             Cancel job
           </cf-button>
         </cf-hstack>

@@ -239,6 +239,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     drop(seq);
+    if std::env::args().nth(2).as_deref() == Some("--damaged-release") {
+        damaged_release(&mut store, owner, lineage.0, hash.0)?;
+    }
     drop(store);
     let db = rusqlite::Connection::open(file)?;
     db.execute_batch("CREATE TABLE outbox_attempts(request_id BLOB,attempt INTEGER,reservation BLOB); CREATE TABLE outbox_egress(request_id BLOB, attempt INTEGER, outcome BLOB);")?;
@@ -305,4 +308,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rusqlite::params![attempt.idempotency_key, rmp_serde::to_vec_named(&outcome)?],
     )?;
     Ok(())
+}
+
+/// Model a directory whose first release survives only in a damaged
+/// generation. The current plan and the link to its predecessor are intact.
+fn damaged_release(
+    store: &mut Store,
+    owner: PrincipalId,
+    lineage: [u8; 32],
+    current: [u8; 32],
+) -> commonfabric_core_store::binding::Result<()> {
+    use commonfabric_core_exec::space_instance::SPACE_LINEAGE;
+    use commonfabric_core_ir::{identity::Id, plan::RelationId};
+    use commonfabric_core_store::{
+        kept::{Definition, Element},
+        space::AdminChange,
+    };
+    let prior = [41; 32];
+    store.write(|w| {
+        for (batch, plan) in [(1, prior), (2, current)] {
+            w.record_admin(
+                batch,
+                owner,
+                AdminChange::Install {
+                    lineage,
+                    plan,
+                    bundle: None,
+                },
+            )?;
+        }
+        // The generations and release links use the private relations of
+        // space_instance::following::cutover.
+        let publish = |number, id, position, fields| {
+            w.publish_projection(
+                &Definition {
+                    key: RelationKey {
+                        lineage: SPACE_LINEAGE,
+                        relation: RelationId(number),
+                    },
+                    indexes: Default::default(),
+                },
+                &[Element {
+                    id: Id::from_bytes(id),
+                    position,
+                    fields,
+                    existence: 0,
+                    field_labels: Default::default(),
+                    text: Default::default(),
+                }],
+            )
+        };
+        publish(7, prior, 1, [(1, Value::Bytes(vec![0]))].into())?;
+        publish(
+            8,
+            [42; 32],
+            2,
+            [
+                (1, Value::Bytes(current.to_vec())),
+                (2, Value::Bytes(prior.to_vec())),
+                (3, Value::Bytes(2u64.to_le_bytes().to_vec())),
+                (4, Value::Bool(false)),
+            ]
+            .into(),
+        )
+    })
 }

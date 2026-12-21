@@ -101,12 +101,72 @@ async fn open(server: &Server, viewer: u8, app: Space, lock: &PlanLock) -> Serve
     ServerMessage::decode(&bytes).unwrap()
 }
 
+#[track_caller]
 fn shows(reply: ServerMessage, title: &str) -> FirstMessage {
     let ServerMessage::First(first) = reply else {
         panic!("{reply:?}")
     };
     assert_value(&first.rows, text(title));
     first
+}
+
+#[tokio::test]
+async fn opening_a_web_presentation_preserves_the_explicit_default() {
+    use commonfabric_core_abi::session::FIRST_VIEW;
+    use commonfabric_core_ir::identity::Id;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = r#"
+import {pattern, type PatternState, UI as Display} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    [Display]: <p>{"default " + s.title}</p>,
+    [Display.web]: <p>{"web " + s.title}</p>
+}));
+"#;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[("title", text("page"))]).await;
+    let base = format!(
+        "cf://{}/{}/{}",
+        server.addr,
+        did(&app.0),
+        Id::from_bytes(app.1)
+    );
+    for (path, expected) in [
+        ("", "web page"),
+        ("/%5BUI%5D", "default page"),
+        ("/%5BUI.web%5D", "web page"),
+    ] {
+        let address = format!("{base}{path}");
+        let (mut tab, reply) = first_view::open(
+            server.addr,
+            app.1,
+            first_view::engine_kind(),
+            1,
+            &[address.as_bytes()],
+        )
+        .await;
+        assert!(
+            matches!(reply, Control::Welcome { offers, .. } if offers.iter().any(|name| name == FIRST_VIEW))
+        );
+        let resolved = ResolvedMessage::decode(&receive(&mut tab).await).unwrap();
+        assert!(
+            matches!(resolved.result, Resolved::Found { entity, .. } if entity == app.1),
+            "{resolved:?}"
+        );
+        let description = Described::decode(&receive(&mut tab).await).unwrap();
+        for name in ["[UI]", "[UI.web]"] {
+            assert!(description.exports.iter().any(
+                |e| e.name == name && e.id == lock.views.active[&format!("entry#Page.{name}")]
+            ));
+        }
+        shows(
+            ServerMessage::decode(&receive(&mut tab).await).unwrap(),
+            expected,
+        );
+    }
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -1043,6 +1103,608 @@ export const Page = pattern((s:PatternState<{name:string}>):{title:Confidential<
     shows(open(&server, 1, app, &page).await, "Alice only");
     assert!(matches!(
         open(&server, 2, app, &page).await,
+        ServerMessage::Refusal(_)
+    ));
+    server.stop().await;
+}
+
+async fn describe_app(owner: &mut Socket, app: Space) -> Described {
+    let request = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    Described::decode(&exchange(owner, request).await).unwrap()
+}
+
+#[tokio::test]
+async fn named_presentations_have_independent_views_and_leave_web_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let src = r#"
+import {pattern, type PatternState, UI as View} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{name:string}>) => ({
+    terminal: s.name,
+    [View]: <div>{"web " + s.name}</div>,
+    [View.terminal]: <p>{"terminal " + s.name}</p>,
+    [View.swiftUI]: <section>{"swift " + s.name}</section>,
+    [View.kiosk]: <span>{"kiosk " + s.name}</span>
+}));
+"#;
+    let lock = pattern(&mut owner, space, src, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[("name", text("page"))]).await;
+    let description = describe_app(&mut owner, app).await;
+    for (key, expected) in [
+        ("[UI]", "web page"),
+        ("[UI.terminal]", "terminal page"),
+        ("[UI.swiftUI]", "swift page"),
+        ("[UI.kiosk]", "kiosk page"),
+        ("terminal", "page"),
+    ] {
+        let export = description.exports.iter().find(|e| e.name == key).unwrap();
+        assert_eq!(export.id, lock.views.active[&format!("entry#Page.{key}")]);
+        if key.starts_with("[UI.") {
+            assert_eq!(
+                export.kind,
+                commonfabric_core_abi::describe::ExportKind::View
+            );
+        }
+        assert_value(
+            &rows(&mut owner, app, export.id, None).await,
+            text(expected),
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn presentation_can_mount_without_becoming_the_web_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let src = CARD.replace("[UI]", "[UI.terminal]");
+    let lock = pattern(&mut owner, space, &src, 1).await;
+    assert_eq!(lock.root_view_id(), None);
+    let app = instance(&mut owner, space, &lock, 2, &[("title", text("only"))]).await;
+    let description = describe_app(&mut owner, app).await;
+    assert!(!description.exports.iter().any(|e| e.name == "[UI]"));
+    let view = lock.views.active["entry#Page.[UI.terminal]"];
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let bytes = exchange(&mut tab, subscription(app.0, app.1, view)).await;
+    shows(ServerMessage::decode(&bytes).unwrap(), "only");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_spread_preserves_live_provider_exports_across_upgrades() {
+    use commonfabric_core_client::{
+        Client, Credentials, Journal, Read, TypedDelivery, TypedEdit, TypedValue, parse_lenient,
+    };
+    use serde_json::json;
+
+    fn contains(rows: &TypedDelivery, expected: &str) -> bool {
+        rows.changes.values().flatten().any(|edit| {
+            matches!(edit, TypedEdit::Update(row)
+            if row.fields.iter().any(|f| f.value == Some(TypedValue::Text(expected.into()))))
+        })
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let provider = r#"
+import {pattern, type PatternState, type Default, handler, UI} from "@commonfabric/pattern-language";
+type Item = {name:string, rank:number};
+type State = {title:string, items:Default<Item[],[]>};
+const append = handler<Item,State>(({name,rank},s)=>{s.items.push({name,rank});});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title, add:append(s),
+    ranked:s.items.toSorted((a,b)=>a.rank-b.rank),
+    byName:(p:{name:string})=>s.items.filter(i=>i.name===p.name).toSorted((a,b)=>a.rank-b.rank).slice(0,5),
+    [UI]:<div>{"web " + s.title}</div>,
+    [UI.terminal]:<p>{"original " + s.title}</p>
+}));
+"#;
+    let wrapper = r#"
+import {pattern, type PatternState, type InstanceRef, UI as View} from "@commonfabric/pattern-language";
+type State = {page:InstanceRef<{title:string}>};
+export const Page = pattern(({page}:PatternState<State>)=>{
+    const terminalView = <p>{"terminal " + page.title}</p>;
+    const swiftView = <section>{"swift " + page.title}</section>;
+    return {...page, [View.terminal]:terminalView, [View.swiftUI]:swiftView};
+});
+"#;
+    let original = pattern(&mut owner, space, provider, 1).await;
+    let page = instance(&mut owner, space, &original, 2, &[("title", text("page"))]).await;
+    let installed = pattern(&mut owner, space, wrapper, 3).await;
+    let app = instance(
+        &mut owner,
+        space,
+        &installed,
+        4,
+        &[("page", Value::Ref(page.1))],
+    )
+    .await;
+    let endpoint = format!("ws://{}", server.addr);
+    let connect = |n| {
+        Client::connect(
+            &endpoint,
+            Arc::new(Credentials {
+                signer: key(n),
+                chain: vec![],
+                scope: None,
+                deployment: Some(key(99).did().clone()),
+            }),
+            Journal(dir.path().join(format!("journal-{n}"))),
+            None,
+        )
+    };
+    let mut client = connect(1).await.unwrap();
+    let base = parse_lenient(&format!("cf://{}/{}", server.addr, did(&space.0)), None).unwrap();
+    let address = |app: Space, path: &str| {
+        commonfabric_core_client::at(
+            &base,
+            commonfabric_core_client::Entity::Row(app.1),
+            path.strip_prefix('/')
+                .map(String::from)
+                .into_iter()
+                .collect(),
+        )
+        .unwrap()
+    };
+    let at = |path: &str| address(app, path);
+    let opening = async |name: &str, expected: &str| {
+        use commonfabric_core_abi::{resolve::first_target, session::FIRST_VIEW};
+        let address = at("").to_string();
+        let (mut tab, reply) = first_view::open(
+            server.addr,
+            app.1,
+            first_view::engine_kind(),
+            1,
+            &[address.as_bytes()],
+        )
+        .await;
+        assert!(
+            matches!(reply, Control::Welcome { offers, .. } if offers.iter().any(|name| name == FIRST_VIEW))
+        );
+        let resolved = ResolvedMessage::decode(&receive(&mut tab).await).unwrap();
+        assert!(matches!(resolved.result, Resolved::Found { entity, .. } if entity == app.1));
+        let described = Described::decode(&receive(&mut tab).await).unwrap();
+        assert_eq!(described.origin(name).unwrap().instance, page.1);
+        let first = shows(
+            ServerMessage::decode(&receive(&mut tab).await).unwrap(),
+            expected,
+        );
+        assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
+        assert_eq!(first_target(&first.dictionaries.identifiers), Some(page));
+    };
+    opening("[UI]", "web page").await;
+    let before = client.describe_labeled(&at("")).await.unwrap();
+    let origins = before.origins.as_ref().unwrap();
+    for name in ["[UI]", "ranked", "byName", "title", "add"] {
+        assert_eq!(origins[name].instance, page.1);
+    }
+    for (name, value) in [
+        ("[UI]", "web page"),
+        ("[UI.terminal]", "terminal page"),
+        ("[UI.swiftUI]", "swift page"),
+    ] {
+        assert_eq!(origins.contains_key(name), name == "[UI]");
+        let rows = client
+            .read_typed(&at(&format!("/{name}")), Read::default())
+            .await
+            .unwrap();
+        assert!(contains(&rows, value), "{rows:?}");
+    }
+    assert_eq!(
+        client.resolve(&at("/ranked")).await.unwrap()["entity"],
+        hex::encode(page.1)
+    );
+    let mut live = client
+        .follow_handle(&at("/ranked"), Read::default())
+        .await
+        .unwrap();
+    assert!(!live.next().await.unwrap().delta);
+    for (name, rank) in [("second", 2), ("first", 1)] {
+        let reply = client
+            .call(
+                &at("/add"),
+                json!({"name":name,"rank":rank}),
+                [rank + 10; 32],
+                &mut |_| Ok(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "committed", "{reply}");
+        let delta = timeout(LIMIT, live.next()).await.unwrap().unwrap();
+        assert!(delta.delta && contains(&delta, name), "{delta:?}");
+        assert!(
+            delta
+                .changes
+                .values()
+                .flatten()
+                .any(|e| matches!(e, TypedEdit::Place { at: 0, .. })),
+            "{delta:?}"
+        );
+    }
+    live.unfollow().await.unwrap();
+    let direct = client
+        .read_typed(&address(page, "/ranked"), Read::default())
+        .await
+        .unwrap();
+    let shared = client
+        .read_typed(&at("/ranked"), Read::default())
+        .await
+        .unwrap();
+    assert_eq!(direct.changes, shared.changes);
+    let query = before.exports.iter().find(|e| e.name == "byName").unwrap();
+    let parameter = &query.parameters[0];
+    let commonfabric_core_protocol::describe::Type::Record(fields) = &parameter.ty else {
+        panic!("Expected a record parameter")
+    };
+    let parameters = client
+        .parameters(
+            &at("/byName"),
+            query,
+            &json!({(parameter.name.clone()):{(fields[0].name.clone()):"second"}}),
+        )
+        .await
+        .unwrap();
+    let selected = client
+        .read_typed(
+            &at("/byName"),
+            Read {
+                parameters,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        contains(&selected, "second") && !contains(&selected, "first"),
+        "{selected:?}"
+    );
+
+    commit(
+        &mut owner,
+        space,
+        20,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let mut reader = connect(2).await.unwrap();
+    assert!(contains(
+        &reader
+            .read_typed(&at("/ranked"), Read::default())
+            .await
+            .unwrap(),
+        "first"
+    ));
+    let denied_interface = reader.describe_labeled(&at("")).await.unwrap();
+    let add = denied_interface
+        .exports
+        .iter()
+        .find(|e| e.name == "add")
+        .unwrap();
+    assert_eq!(
+        add.callable,
+        Some(commonfabric_core_protocol::describe::Callable::DoesNotMeet)
+    );
+    let denied = reader
+        .call(
+            &at("/add"),
+            json!({"name":"blocked","rank":0}),
+            [21; 32],
+            &mut |_| Ok(false),
+        )
+        .await;
+    let denied = denied.unwrap_or_else(|error| {
+        error
+            .downcast::<commonfabric_core_client::Failure>()
+            .unwrap()
+            .0
+    });
+    assert!(
+        matches!(denied["status"].as_str(), Some("refused" | "rejected")),
+        "{denied}"
+    );
+    assert!(!contains(
+        &client
+            .read_typed(&address(page, "/ranked"), Read::default())
+            .await
+            .unwrap(),
+        "blocked"
+    ));
+
+    let upgrade = SourceMessage::SavePattern {
+        request_id: 22, space: space.0.to_vec(), expected_plan_hash: None, lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(),provider.replace("title:s.title,", "title:s.title, added:s.title + \" later\", [UI.swiftUI]: <span>Provider</span>, [UI.web]: <p>{\"upgraded \" + s.title}</p>,"))].into(),
+            lock: Some(original.to_json().unwrap().into_bytes()),
+        },
+    };
+    let (updated, _) = save_message(
+        &mut owner,
+        upgrade,
+        options(22, Condition::ExpectedRevision(1)),
+    )
+    .await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    let after = client.describe_labeled(&at("")).await.unwrap();
+    assert_eq!(before.plan_hash, after.plan_hash);
+    let next = after.origins.as_ref().unwrap();
+    opening("[UI.web]", "upgraded page").await;
+    assert_eq!(next["[UI.web]"].instance, page.1);
+    assert!(contains(
+        &client
+            .read_typed(&at("/[UI]"), Read::default())
+            .await
+            .unwrap(),
+        "web page"
+    ));
+    assert_eq!(next["added"].instance, page.1);
+    assert_ne!(next["added"].plan_hash, origins["title"].plan_hash);
+    assert!(!next.contains_key("[UI.swiftUI]"));
+    assert!(contains(
+        &client
+            .read_typed(&at("/added"), Read::default())
+            .await
+            .unwrap(),
+        "page later"
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_spread_preserves_the_caller_for_a_second_consumer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let provider = r#"
+import {pattern, type PatternState, handler, UI} from "@commonfabric/pattern-language";
+type State = {title:string};
+const set = handler<{},State>((_,s)=>{s.title="updated";});
+export const Page = pattern((s:PatternState<State>)=>({
+    set:set(s), title:s.title, [UI]:<div>{s.title}</div>
+}));
+"#;
+    let wrapper = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({
+    ...page, local:page.title+" here"
+}));
+"#;
+    let consumer = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,UI} from '@commonfabric/pattern-language';
+interface Wrapped { title:string; local:string; set:Verb<{}> }
+type State = {page:InstanceRef<Wrapped>};
+const send = handler<{},State>((_,s)=>{s.page.set({});});
+export const Page = pattern((s:PatternState<State>)=>({
+    send:send(s),[UI]:<div>{s.page.local+" "+s.page.title}</div>
+}));
+"#;
+    let source = pattern(&mut owner, space, provider, 1).await;
+    let page = instance(&mut owner, space, &source, 2, &[("title", text("old"))]).await;
+    let middle = pattern(&mut owner, space, wrapper, 3).await;
+    let wrapped = instance(
+        &mut owner,
+        space,
+        &middle,
+        4,
+        &[("page", Value::Ref(page.1))],
+    )
+    .await;
+    let installed = pattern(&mut owner, space, consumer, 5).await;
+    let app = instance(
+        &mut owner,
+        space,
+        &installed,
+        6,
+        &[("page", Value::Ref(wrapped.1))],
+    )
+    .await;
+    shows(open(&server, 1, app, &installed).await, "old here old");
+    invoke_unit(&mut owner, app, "send", 7).await;
+    shows(open(&server, 1, page, &source).await, "updated");
+    shows(
+        open(&server, 1, app, &installed).await,
+        "updated here updated",
+    );
+    for (nonce, lock, next) in [
+        (
+            8,
+            &middle,
+            wrapper.replace("...page,", "...page, extra:page.title,"),
+        ),
+        (
+            9,
+            &installed,
+            consumer.replace("send:send(s)", "extra:s.page.title, send:send(s)"),
+        ),
+    ] {
+        let upgrade = SourceMessage::SavePattern {
+            request_id: nonce.into(),
+            space: space.0.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Update,
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), next)].into(),
+                lock: Some(lock.to_json().unwrap().into_bytes()),
+            },
+        };
+        let (result, _) = save_message(
+            &mut owner,
+            upgrade,
+            options(nonce, Condition::ExpectedRevision(1)),
+        )
+        .await;
+        assert!(matches!(result, SaveResult::Accepted { .. }), "{result:?}");
+        shows(
+            open(&server, 1, app, &installed).await,
+            "updated here updated",
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_spread_projects_a_collection_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = pattern(
+        &mut owner,
+        space,
+        r#"
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, [UI]:<p>{s.title}</p>}));
+"#,
+        1,
+    )
+    .await;
+    let page = instance(
+        &mut owner,
+        space,
+        &source,
+        2,
+        &[("title", text("from row"))],
+    )
+    .await;
+    let middle = pattern(
+        &mut owner,
+        space,
+        r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({...page}));
+"#,
+        3,
+    )
+    .await;
+    let wrapped = instance(
+        &mut owner,
+        space,
+        &middle,
+        4,
+        &[("page", Value::Ref(page.1))],
+    )
+    .await;
+    let list = pattern(
+        &mut owner,
+        space,
+        r#"
+import {pattern,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
+type Entry = {page:InstanceRef<{title:string}>};
+export const Page = pattern((s:PatternState<{items:Entry[]}>)=>({
+    [UI]:<div>{s.items.map(item=><p>{item.page.title}{item.page}</p>)}</div>
+}));
+"#,
+        5,
+    )
+    .await;
+    let relation = list.relations.active["entry#Page.items"];
+    let field = list.fields[&relation].active["page"];
+    let entries = |id| Value::Array(vec![Some(Value::Record([(field, Value::Ref(id))].into()))]);
+    let app = instance(
+        &mut owner,
+        space,
+        &list,
+        6,
+        &[("items", entries(wrapped.1))],
+    )
+    .await;
+    let first = shows(open(&server, 1, app, &list).await, "from row");
+    let mounts =
+        commonfabric_core_abi::resolve::released_mounts(&first.dictionaries.identifiers, false)
+            .unwrap();
+    assert!(mounts.contains(&wrapped.1), "{mounts:?}");
+    assert!(mounts.contains(&page.1), "{mounts:?}");
+
+    let local = pattern(
+        &mut owner,
+        space,
+        r#"
+import {pattern,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({
+    ...page, [UI.web]: <section>{"local " + page.title}</section>
+}));
+"#,
+        7,
+    )
+    .await;
+    let selected = instance(
+        &mut owner,
+        space,
+        &local,
+        8,
+        &[("page", Value::Ref(page.1))],
+    )
+    .await;
+    let app = instance(
+        &mut owner,
+        space,
+        &list,
+        9,
+        &[("items", entries(selected.1))],
+    )
+    .await;
+    let first = shows(open(&server, 1, app, &list).await, "from row");
+    let table = &first.dictionaries.identifiers;
+    let mounts = commonfabric_core_abi::resolve::mount_delivery(table, false).unwrap();
+    assert!(mounts.ids.contains(&selected.1));
+    assert!(!mounts.ids.contains(&page.1));
+    assert!(
+        mounts
+            .windows
+            .into_iter()
+            .any(|window| contains_value(&table[window], text("local from row")))
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_spread_never_reveals_a_public_fallback_for_a_denied_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    commit(
+        &mut owner,
+        space,
+        10,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let source = pattern(&mut owner, space, CARD, 11).await;
+    let page = instance(&mut owner, space, &source, 12, &[("title", text("public"))]).await;
+    let wrapper = r#"
+import {pattern,type PatternState,type InstanceRef,type Confidential} from "@commonfabric/pattern-language";
+type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type State = {page:InstanceRef<{title:string}>};
+export const Page = pattern(({page}:PatternState<State>):{title:Confidential<string, Owner>}=>({
+    ...page, title:page.title+" restricted"
+}));
+"#.replace("OWNER",&did(&id(1)));
+    let middle = pattern(&mut owner, space, &wrapper, 13).await;
+    let wrapped = instance(
+        &mut owner,
+        space,
+        &middle,
+        14,
+        &[("page", Value::Ref(page.1))],
+    )
+    .await;
+    let (app, installed) = direct(&mut owner, space, wrapped).await;
+    shows(open(&server, 2, page, &source).await, "public");
+    shows(open(&server, 1, app, &installed).await, "public restricted");
+    assert!(matches!(
+        open(&server, 2, app, &installed).await,
         ServerMessage::Refusal(_)
     ));
     server.stop().await;

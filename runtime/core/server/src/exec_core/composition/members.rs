@@ -9,12 +9,17 @@ pub struct Projection {
     pub(super) view: ViewId,
     pub datum: Datum,
     pub(super) provider: PlanHash,
-    pub(super) instance: Id,
+    pub(crate) instance: Id,
+    // A delegated listing is indexed by its wrapper. Integrity and setter
+    // checks still use the declaring instance and plan.
+    pub(crate) occurrence: Id,
 }
 
 /// The occurrence label guards availability even when an export is absent.
 pub struct ReferenceSite {
     pub handle: Id,
+    /// Fields from one declaring plan, or the whole local interface.
+    pub selected: Option<BTreeSet<ExportFieldId>>,
     pub interface: InterfaceId,
     pub role: commonfabric_core_exec::roles::Role,
     pub audience: TimedLabel,
@@ -82,13 +87,14 @@ impl Frame {
         mut lookup: impl FnMut(&str, &FieldType, &mut LabelDictionary) -> Option<Datum>,
     ) -> HostResult<()> {
         let ReferenceSite {
+            selected,
             handle,
             interface,
             role,
             audience,
             label,
         } = site;
-        if !reader.accepts_slot(interface, &provider.plan) {
+        if selected.is_none() && !reader.accepts_slot(interface, &provider.plan) {
             return Err("Mismatched instance".into());
         }
         if !role.can_read() {
@@ -96,6 +102,12 @@ impl Frame {
         }
         let mut projected = Vec::new();
         for (&field, required) in &reader.interface.requires[&interface].outputs {
+            if selected
+                .as_ref()
+                .is_some_and(|fields| !fields.contains(&field))
+            {
+                continue;
+            }
             let slot = (handle, interface, Some(field));
             let optional_inner = match reader.types[required.ty.ty.0 as usize] {
                 TypeDef::Optional { value } => Some(value),
@@ -155,8 +167,10 @@ impl Frame {
                 } else {
                     return Err("Mismatched export".into());
                 }
-            } else {
+            } else if is_optional {
                 Some(Datum::new(Value::Undefined, label.clone()))
+            } else {
+                return Err("Missing required export".into());
             };
             projected.push((slot, value));
         }
@@ -165,20 +179,16 @@ impl Frame {
         world
             .instance_roles
             .insert(handle, (principal.into(), role, audience));
-        let view = (handle, interface, None);
+        if selected.is_none() {
+            Self::project_view(
+                world,
+                handle,
+                interface,
+                &label,
+                Some(crate::http::web_view(&provider.plan).is_some()),
+            );
+        }
         let flag = |b| Datum::new(Value::Bool(b), label.clone());
-        world.member_unavailable.insert(view, flag(false));
-        world.member_values.insert(
-            view,
-            Datum::new(
-                if crate::http::root_view(&provider.plan).is_some() {
-                    Value::Some(flag(true))
-                } else {
-                    Value::Undefined
-                },
-                label.clone(),
-            ),
-        );
         for (slot, value) in projected {
             let readable = value.as_ref().is_some_and(|v| {
                 commonfabric_core_exec::cfc::readable(v, session.clearance(), labels) == Ok(true)
@@ -191,6 +201,33 @@ impl Frame {
             }
         }
         Ok(())
+    }
+
+    /// Resolve the mount independently of the owners of the scalar fields.
+    pub(crate) fn project_view(
+        world: &mut World,
+        handle: Id,
+        interface: InterfaceId,
+        label: &TimedLabel,
+        available: Option<bool>,
+    ) {
+        let view = (handle, interface, None);
+        let flag = |b| Datum::new(Value::Bool(b), label.clone());
+        world
+            .member_unavailable
+            .insert(view, flag(available.is_none()));
+        let Some(present) = available else {
+            world.member_values.remove(&view);
+            return;
+        };
+        let value = if present {
+            Value::Some(flag(true))
+        } else {
+            Value::Undefined
+        };
+        world
+            .member_values
+            .insert(view, Datum::new(value, label.clone()));
     }
 
     pub fn export(
@@ -265,6 +302,7 @@ impl Frame {
             datum,
             provider: self.hash,
             instance: self.instance,
+            occurrence: self.instance,
         })
     }
 
@@ -345,7 +383,7 @@ impl Frame {
         }
         let row = self.world.rows.get(key).ok_or("Missing occurrence")?;
         let source = row.fields.get(&via).ok_or("Missing member")?;
-        if *source.value != Value::Reference(Reference::Handle(projected.instance)) {
+        if *source.value != Value::Reference(Reference::Handle(projected.occurrence)) {
             return Err("Wrong provider".into());
         }
         let (interface, field) = contract(reader, key.relation, via, provider, projected.view)?;
@@ -354,7 +392,7 @@ impl Frame {
             self.session.clearance(),
             labels,
         )?;
-        let slot = (projected.instance, interface, Some(field));
+        let slot = (projected.occurrence, interface, Some(field));
         let availability = labels.join_ids(&row.existence, &source.label)?;
         self.world
             .member_unavailable
@@ -714,6 +752,7 @@ impl Frame {
             datum: Datum::new(Value::Record(record), labels.public()),
             provider: self.hash,
             instance: self.instance,
+            occurrence: self.instance,
         })
     }
 }

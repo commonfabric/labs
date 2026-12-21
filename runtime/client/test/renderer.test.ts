@@ -31,12 +31,25 @@ describe("Renderer", () => {
     it("reviews each row in its core-assigned window and the root in slot zero", () => {
       const reviews: [string | undefined, number][] = [];
       const { root, renderer } = fixture({
-        onReview({ owningRow, windowId }) {
+        onReview({ owningRow, windowId, action, pattern, integrity }) {
+          expect({ action, pattern, integrity }).toEqual({
+            action: "PlaceOrder",
+            pattern: "Orders",
+            integrity: ["Orders", "Displayed"],
+          });
           reviews.push([owningRow, windowId]);
           return undefined;
         },
       });
-      const button = element("button", [], [], [["click", {
+      const constants = new Map([[0, "Orders"], [1, "Orders Displayed"], [
+        2,
+        "PlaceOrder",
+      ]]);
+      const button = element("button", [], [
+        ["data-ui-pattern", { kind: "Constant", value: 0 }],
+        ["data-ui-event-integrity", { kind: "Constant", value: 1 }],
+        ["data-ui-action", { kind: "Constant", value: 2 }],
+      ], [["click", {
         ...binding(),
         target: {
           kind: "Reviewed",
@@ -52,8 +65,9 @@ describe("Renderer", () => {
           kind: "Fragment",
           children: [button, listNode, { ...listNode, windowId: 2 }, listNode],
         }),
+        constants,
       );
-      renderer.registerTemplate(key(2), template(button));
+      renderer.registerTemplate(key(2), template(button), constants);
       expect(renderer.apply([
         mount(1, 1),
         ...insert(list, 2, "a"),
@@ -61,6 +75,7 @@ describe("Renderer", () => {
         ...insert({ instance: 1, list: 2 }, 4, "c"),
       ])).toEqual([]);
       for (const element of root.elements("button")) {
+        element.setAttribute("data-ui-action", "CancelOrder");
         element.dispatch(new Event("focusin"));
       }
       expect(reviews).toEqual([[undefined, 0], ["a", 7], ["b", 2], ["c", 7]]);

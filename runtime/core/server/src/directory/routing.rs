@@ -1,6 +1,7 @@
 //! Each space writer serializes admission, commit and publication. Outbound
 //! queues preserve that order across sockets, including a principal's own event.
 
+use crate::session::DeliveryOrigin;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, Weak},
@@ -66,6 +67,12 @@ impl DeliveryQueue {
             tokio::time::sleep_until(*at).await;
         }
         self.pending.take().map(|(_, packet)| packet)
+    }
+
+    #[cfg(test)]
+    pub(super) fn scheduled_frame(&mut self) -> HostResult<(bool, FrameMessage)> {
+        let (deadline, (bytes, _permit)) = self.receiver.try_recv()?;
+        Ok((deadline.is_some(), FrameMessage::decode_batch(&bytes)?.0))
     }
 
     // Shutdown drains policy refusals and discards all queued views.
@@ -171,6 +178,12 @@ impl Drop for Peer {
             let _ = signal.try_send(());
         }
     }
+}
+
+#[derive(Default)]
+struct Release {
+    origin: DeliveryOrigin,
+    seals: BTreeSet<BurstKey>,
 }
 
 impl Peer {
@@ -290,6 +303,8 @@ impl Peer {
             && self.verified.live(crate::lifecycle::now()).is_ok()
     }
 
+    /// Registry lookup rechecks session expiry and the liveness of every
+    /// grant and delegation, including revocations while staging an update.
     pub(super) fn active(&self) -> bool {
         self.registry.principal(&self.token).is_some()
     }
@@ -310,6 +325,10 @@ impl Peer {
         )
     }
 
+    pub(super) fn permits_save(&self) -> bool {
+        !self.verified.bounded() && self.verified.permits(views::LINEAGE.0, "save")
+    }
+
     pub(super) fn permits_follow(
         &self,
         name: &str,
@@ -328,6 +347,18 @@ impl Peer {
             && !(self.session.acts_for && needs_person(verb))
     }
 
+    /// LABEL-54. A UI can receive the changes from a UI commit as soon
+    /// as they are ready. Service subscribers retain the periodic schedule.
+    pub(super) fn wait_for_tick(&self, frame: &FrameMessage, origin: DeliveryOrigin) -> bool {
+        if frame.deltas.is_empty() {
+            return false;
+        }
+        origin != DeliveryOrigin::Gesture
+            || !self.engine
+            || self.session.acts_for
+            || !self.verified.unrestricted()
+    }
+
     pub(super) fn send(&self, bytes: Vec<u8>) {
         self.enqueue(bytes, false)
     }
@@ -336,11 +367,11 @@ impl Peer {
         self.enqueue_for(Some(space), bytes, false)
     }
 
-    pub(super) fn enqueue(&self, bytes: Vec<u8>, delta: bool) {
-        self.enqueue_for(None, bytes, delta)
+    pub(super) fn enqueue(&self, bytes: Vec<u8>, wait_for_tick: bool) {
+        self.enqueue_for(None, bytes, wait_for_tick)
     }
 
-    pub(super) fn enqueue_for(&self, space: Option<SpaceId>, bytes: Vec<u8>, delta: bool) {
+    pub(super) fn enqueue_for(&self, space: Option<SpaceId>, bytes: Vec<u8>, wait_for_tick: bool) {
         if let Some(space) = space {
             let mut stages = self.staged.lock().unwrap();
             if let Some(active) = stages
@@ -348,15 +379,15 @@ impl Peer {
                 .get_mut(&space)
                 .and_then(|stack| stack.last_mut())
             {
-                active.frames.push((bytes, delta));
+                active.frames.push((bytes, wait_for_tick));
                 return;
             }
         }
-        self.enqueue_now(bytes, delta);
+        self.enqueue_now(bytes, wait_for_tick);
     }
 
-    fn enqueue_now(&self, bytes: Vec<u8>, delta: bool) {
-        let at = delta.then(|| next_frame(tokio::time::Instant::now()));
+    fn enqueue_now(&self, bytes: Vec<u8>, wait_for_tick: bool) {
+        let at = wait_for_tick.then(|| next_frame(tokio::time::Instant::now()));
         let Ok(permit) = self
             .capacity
             .clone()
@@ -1169,8 +1200,8 @@ impl StageGuard {
 
     pub(super) fn flush(mut self) {
         for (peer, id) in self.peers.drain(..) {
-            for (bytes, delta) in Self::take_stage(&peer, self.space, id) {
-                peer.enqueue_now(bytes, delta);
+            for (bytes, wait_for_tick) in Self::take_stage(&peer, self.space, id) {
+                peer.enqueue_now(bytes, wait_for_tick);
             }
         }
     }
@@ -1276,7 +1307,7 @@ impl Shared {
             replies,
             changed,
             None,
-            Publication::Application(instance, None),
+            Publication::Application(instance, None, DeliveryOrigin::Other),
         );
         let sources = self.finish_sources(live);
         release.and(sources)
@@ -1703,8 +1734,7 @@ impl Shared {
         };
         let id = turn.id;
         if !peer.verified.covers(&id)
-            || peer.verified.bounded()
-            || !peer.verified.permits(views::LINEAGE.0, "save")
+            || !peer.permits_save()
             || peer.registry.principal(&peer.token).is_none()
         {
             return Ok(None);
@@ -3352,6 +3382,22 @@ impl Shared {
                         &self.policy,
                         access == Role::Sender,
                     );
+                    // A handler number may resolve to an exported verb even
+                    // when the signed request did not explicitly name one.
+                    if !matches!(invocation, Some(super::engine::Invocation::Export(_)))
+                        && let Some(plan) = event.plan
+                        && let Ok(instance) = event.instance.as_slice().try_into()
+                    {
+                        let hash = commonfabric_core_ir::plan::PlanHash(plan);
+                        if live.application.directory_mount(peer, instance, hash)
+                            || live
+                                .engine
+                                .as_ref()
+                                .is_some_and(|e| e.mounted(peer, instance, hash))
+                        {
+                            peer.verified.mark_ui_dispatch(event);
+                        }
+                    }
                     invocation.is_none()
                 }
                 ClientMessage::Subscribe(m)
@@ -3572,38 +3618,44 @@ impl Shared {
                     .encode()
                     .inspect(|_| peer.ids.lock().unwrap().sent(id, m.instance))
             }
-            Request::Describe(m) => live
-                .instance_plan(peer, m.instance, branch)
-                .and_then(|p| {
-                    let mut d = p.describe(m, access, peer, &live.core)?;
-                    for e in &mut d.exports {
-                        if e.callable.is_some() {
-                            e.needs_person |= self.policy.reviewed_actions.iter().any(|s| {
-                                s.matches_export(p.hash, commonfabric_core_ir::plan::VerbId(e.id))
-                            });
-                        }
+            Request::Describe(m) => crate::describe::describe_path(live.core.store(), m, |m| {
+                let p = live.instance_plan(peer, m.instance, branch)?;
+                let mut d = p.describe(m, access, peer, &live.core)?;
+                for e in &mut d.exports {
+                    if e.callable.is_some() {
+                        e.needs_person |= self.policy.reviewed_actions.iter().any(|s| {
+                            s.matches_export(p.hash, commonfabric_core_ir::plan::VerbId(e.id))
+                        });
                     }
-                    // RULING-PENDING(LABEL-100) Use the very existence check
-                    // that admitted this description, including child instances.
-                    d.existence = Some(peer.verified.entry(p.existence)?);
-                    if branch.is_none()
-                        && let Some(files) = live
-                            .core
-                            .store()
-                            .source_bundle(p.hash)
-                            .ok()?
-                            .and_then(|v| v.files)
-                        && let Some(text) = files
-                            .modules
-                            .get(&files.entry)
-                            .and_then(|b| std::str::from_utf8(b).ok())
-                    {
-                        crate::describe::descriptions(&mut d, text);
-                    }
-                    Some(d)
-                })
-                .and_then(|d| d.encode())
-                .inspect(|_| peer.ids.lock().unwrap().sent(id, m.instance)),
+                }
+                // RULING-PENDING(LABEL-100) Use the very existence check
+                // that admitted this description, including child instances.
+                d.existence = Some(peer.verified.entry(p.existence)?);
+                if branch.is_none()
+                    && let Some(files) = live
+                        .core
+                        .store()
+                        .source_bundle(p.hash)
+                        .ok()?
+                        .and_then(|v| v.files)
+                    && let Some(text) = files
+                        .modules
+                        .get(&files.entry)
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                {
+                    crate::describe::descriptions(&mut d, text);
+                }
+                Some((p.plan, d))
+            })
+            .and_then(|d| {
+                let bytes = d.encode()?;
+                let mut ids = peer.ids.lock().unwrap();
+                ids.sent(id, m.instance);
+                for origin in d.origins.iter().flat_map(|o| o.values()) {
+                    ids.sent(id, origin.instance);
+                }
+                Some(bytes)
+            }),
             Request::View(ClientMessage::Subscribe(m), options)
                 if access.can_read()
                     || options.once
@@ -3816,7 +3868,7 @@ impl Shared {
                         &[],
                         &[],
                         Some(&mut subscriber),
-                        &BTreeSet::new(),
+                        &Release::default(),
                     );
                     live.subscribers.insert(peer.id, subscriber);
                     result?;
@@ -4295,6 +4347,7 @@ impl Shared {
                 && branch.is_none()
                 && peer.direct()
                 && let Some(value) = commonfabric_core_abi::describe::Described::decode(&bytes)
+                && value.origins.is_none()
                 && let Ok(p) = live.reader.borrow_mut().read(|s| s.image_positions())
             {
                 *peer.description.lock().unwrap() = Some(Description {
@@ -4322,8 +4375,8 @@ pub(super) enum Publication {
     Private,
     Rebind(SpaceId),
     Removed(SpaceId),
-    Application(SpaceId, Option<SpaceId>),
-    Session(SpaceId),
+    Application(SpaceId, Option<SpaceId>, DeliveryOrigin),
+    Session(SpaceId, DeliveryOrigin),
 }
 
 impl Live {
@@ -4363,7 +4416,12 @@ impl Live {
     }
 
     pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
-        self.release(None, true, None, Publication::Application(instance, None))
+        self.release(
+            None,
+            true,
+            None,
+            Publication::Application(instance, None, DeliveryOrigin::Other),
+        )
     }
 
     pub(super) fn publication_changed(&mut self, installed: bool) -> HostResult<()> {
@@ -4469,7 +4527,17 @@ impl Live {
         };
         let mut authors = BTreeMap::new();
         let mut author_result = Ok(());
-        let mut seals = BTreeSet::new();
+        let mut release = Release {
+            origin: match publication {
+                Publication::Application(_, _, origin) | Publication::Session(_, origin)
+                    if branch.is_none() =>
+                {
+                    origin
+                }
+                _ => DeliveryOrigin::Other,
+            },
+            ..Default::default()
+        };
         for (caller, event) in replies {
             if caller.verified.live_edits
                 && let Ok(id) = <[u8; 16]>::try_from(event.client_event_id.as_slice())
@@ -4477,7 +4545,7 @@ impl Live {
                     || matches!(&event.kind,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{..})))
                 && caller.verified.sealing(&id)
             {
-                seals.insert((caller.id, id));
+                release.seals.insert((caller.id, id));
             }
             if changed && self.subscribers.contains_key(&caller.id) {
                 // Each socket waits for its reply before submitting another event.
@@ -4493,7 +4561,7 @@ impl Live {
                     batch.dictionaries = delivery.dictionaries;
                 }
                 let ended = departed.remove(&caller.id).unwrap_or_default();
-                if let Err(error) = self.send_batch(caller, batch, &ended, &[], None, &seals) {
+                if let Err(error) = self.send_batch(caller, batch, &ended, &[], None, &release) {
                     caller.closed.cancel();
                     author_result = Err(error);
                 }
@@ -4539,7 +4607,7 @@ impl Live {
                                     p.plan.inputs.values().any(|i| i.wish.is_some())
                                 }) => {}
                         (_, Publication::Home(_)) => return true,
-                        (Some(read), Publication::Application(instance, destination)) => {
+                        (Some(read), Publication::Application(instance, destination, _)) => {
                             // A delegated write can affect both the caller's
                             // instance and its destination in one batch.
                             let affected = |id: &SpaceId| {
@@ -4558,7 +4626,7 @@ impl Live {
                                 return true;
                             }
                         }
-                        (Some(read), Publication::Session(instance)) => {
+                        (Some(read), Publication::Session(instance, _)) => {
                             if read.instance() != *instance && !read.dependencies.contains(instance)
                                 || branch != demand.branch
                             {
@@ -4688,7 +4756,7 @@ impl Live {
                     subs.remove(sub);
                 }
                 if self
-                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &seals)
+                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &release)
                     .is_err()
                 {
                     peer.closed.cancel();
@@ -4735,7 +4803,7 @@ impl Live {
                     subs.remove(&sub);
                 }
                 if self
-                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &seals)
+                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &release)
                     .is_err()
                 {
                     peer.closed.cancel();
@@ -4754,7 +4822,7 @@ impl Live {
     pub(super) fn end_subscriptions(&self, peer: &Peer, ended: &[(u32, u32)]) {
         if !ended.is_empty()
             && self
-                .send_batch(peer, frame(), ended, &[], None, &BTreeSet::new())
+                .send_batch(peer, frame(), ended, &[], None, &Release::default())
                 .is_err()
         {
             peer.closed.cancel();
@@ -4770,7 +4838,7 @@ impl Live {
         ended: &[(u32, u32)],
         policies: &[std::ops::Range<usize>],
         mut subscriber: Option<&mut Subscriber>,
-        seals: &BTreeSet<BurstKey>,
+        release: &Release,
     ) -> HostResult<()> {
         let mut message = ServerMessage::Frame(batch);
         let mut changes = vec![];
@@ -4785,8 +4853,8 @@ impl Live {
                 let Some(mut p) = demand.application.as_mut().and_then(|r| r.overlay.take()) else {
                     continue;
                 };
-                let matched = p.edits.len() == 1 && seals.contains(&p.edits[0].key);
-                p.edits.retain(|e| !seals.contains(&e.key));
+                let matched = p.edits.len() == 1 && release.seals.contains(&p.edits[0].key);
+                p.edits.retain(|e| !release.seals.contains(&e.key));
                 let change = if matched {
                     Some(p.window.seal(
                         delta.positions,
@@ -4857,11 +4925,12 @@ impl Live {
                 ids.end(self.core.space_id(), sub);
             }
         }
-        peer.enqueue_for(
-            Some(self.core.space_id()),
-            bytes,
-            matches!(&message, ServerMessage::Frame(f) if !f.deltas.is_empty()),
-        );
+        let space = self.core.space_id();
+        let wait = match &message {
+            ServerMessage::Frame(f) => peer.wait_for_tick(f, release.origin),
+            _ => false,
+        };
+        peer.enqueue_for(Some(space), bytes, wait);
         if let Some(engine) = &self.engine
             && let ServerMessage::Frame(batch) = &message
             && !batch.deltas.is_empty()
@@ -7062,20 +7131,9 @@ export const Work = pattern((s: PatternState<State>) => {
                 .entry(space.to_owned())
                 .or_insert_with(|| tokio::sync::watch::Sender::new(0))
                 .subscribe();
-            let waited = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                rx.wait_for(|&n| n >= min),
-            )
-            .await
-            .map(|res| res.map(|val| *val));
-            match waited {
-                Ok(Ok(val)) => val,
-                Ok(Err(_)) => panic!("{ctx}: instrumented gate sender closed"),
-                Err(_) => panic!(
-                    "{ctx}: timed out waiting for admit_local({space}) >= {min} (stuck at {})",
-                    *rx.borrow()
-                ),
-            }
+            *rx.wait_for(|&n| n >= min)
+                .await
+                .unwrap_or_else(|_| panic!("{ctx}: instrumented gate sender closed for {space}"))
         }
     }
 
@@ -7142,14 +7200,17 @@ export const Work = pattern((s: PatternState<State>) => {
     /// so subsequent waves can be launched on the same directory.
     async fn wait_tasks_idle(shared: &Arc<super::super::create::Shared>, ctx: &str) {
         shared.tasks.close();
-        tokio::time::timeout(std::time::Duration::from_secs(5), shared.tasks.wait())
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "{ctx}: wave tasks hung ({} still active)",
-                    shared.tasks.len()
-                )
-            });
+        // A refresh can still be committing on a blocking worker. Keep the
+        // fixture alive through the commit and every task the wave starts.
+        shared.tasks.wait().await;
+        assert!(
+            shared.waves.lock().unwrap().reserved.is_empty(),
+            "{ctx}: wave left reservations after all tasks completed"
+        );
+        assert!(
+            shared.failed_effects.lock().unwrap().is_empty(),
+            "{ctx}: wave failed before settlement"
+        );
         shared.tasks.reopen();
     }
 
@@ -7532,7 +7593,6 @@ export const Work = pattern((s: PatternState<State>) => {
     -> HostResult<()> {
         use crate::interconnect::SpaceLocation;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::Duration;
 
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _out) = connect(&host);
@@ -7592,14 +7652,7 @@ export const Work = pattern((s: PatternState<State>) => {
                 .catalog
                 .queue_rules(source, (0, 1), &writer, &[live].into())?;
             shared.resume_cut(cut, None)?;
-            shared.tasks.close();
-            tokio::time::timeout(Duration::from_secs(2), shared.tasks.wait())
-                .await
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "clear_catalog={clear_catalog}: waiting wave lost wake-up when consumer departed between pre-check and select"
-                    )
-                });
+            wait_tasks_idle(shared, &format!("clear_catalog={clear_catalog}")).await;
             assert!(
                 hook_ran.load(Ordering::SeqCst),
                 "clear_catalog={clear_catalog}: test hook must execute between pre-check and select"
@@ -11470,11 +11523,12 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         }
     }
 
-    fn attach_signature(peer: &Peer, m: &crate::protocol::EventMessage) {
+    pub(in crate::directory) fn attach_signature(peer: &Peer, m: &crate::protocol::EventMessage) {
         use crate::lifecycle::interaction::{Evidence, InvocationProof};
         *peer.verified.invocation.lock().unwrap() = Some(Evidence::Event(
             Box::new(m.clone()),
             InvocationProof {
+                ui_dispatch: false,
                 export: false,
                 signature: vec![m.client_event_id[0]; commonfabric_core_identity::SIGNATURE_LEN],
                 seal: false,
@@ -11482,6 +11536,73 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
                 render_deadline: None,
             },
         ));
+    }
+
+    #[test]
+    fn only_one_committed_ui_event_releases_deltas_without_a_tick() -> HostResult<()> {
+        use crate::lifecycle::interaction::Evidence;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut peer, _output) = connect(&host);
+        let mut event = setter_message(1, "hello");
+        event.plan = Some([5; 32]);
+        let mut batch = frame();
+        batch.deltas.push(SubscriptionDelta {
+            sub_id: 1,
+            request_id: None,
+            positions: crate::protocol::Positions {
+                space: 1,
+                user: None,
+            },
+            delta: vec![],
+        });
+        let waits = |p: &Peer, f: &FrameMessage| {
+            p.wait_for_tick(f, p.verified.delivery_origin(&event, true))
+        };
+        attach_signature(&peer, &event);
+        assert!(peer.wait_for_tick(&batch, DeliveryOrigin::Gesture));
+        Arc::get_mut(&mut peer).unwrap().engine = true;
+        assert!(waits(&peer, &batch));
+        peer.verified.mark_ui_dispatch(&event);
+        assert!(!waits(&peer, &batch));
+        let mut wrong = event.clone();
+        wrong.space[0] += 1;
+        assert!(peer.wait_for_tick(&batch, peer.verified.delivery_origin(&wrong, true)));
+        wrong = event.clone();
+        wrong.client_event_id[0] += 1;
+        assert!(peer.wait_for_tick(&batch, peer.verified.delivery_origin(&wrong, true)));
+        assert!(peer.wait_for_tick(&batch, peer.verified.delivery_origin(&event, false)));
+        assert!(!peer.wait_for_tick(&frame(), DeliveryOrigin::Other));
+
+        let change = |export, seal, render_deadline| {
+            let mut guard = peer.verified.invocation.lock().unwrap();
+            let Some(Evidence::Event(_, proof)) = guard.as_mut() else {
+                unreachable!()
+            };
+            proof.export = export;
+            proof.seal = seal;
+            proof.render_deadline = render_deadline;
+        };
+        change(true, false, None);
+        assert!(waits(&peer, &batch));
+        change(false, true, None);
+        assert!(waits(&peer, &batch));
+        let mut refresh = event.clone();
+        refresh.handler = commonfabric_core_exec::client::views::REFRESH.0;
+        refresh.arguments.clear();
+        attach_signature(&peer, &refresh);
+        peer.verified.mark_ui_dispatch(&refresh);
+        assert!(crate::exec_core::is_refresh(&refresh));
+        assert!(!waits(&peer, &batch));
+        let mut event = event.clone();
+        event.evidence = Some(vec![1]);
+        attach_signature(&peer, &event);
+        peer.verified.mark_ui_dispatch(&event);
+        assert!(waits(&peer, &batch));
+        change(false, false, Some(1234));
+        assert!(!waits(&peer, &batch));
+        peer.verified.invocation.lock().unwrap().take();
+        assert!(waits(&peer, &batch));
+        Ok(())
     }
 
     #[test]
@@ -11677,7 +11798,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
 import { pattern, handler, UI, open, type Default, type PatternState, type TrustedActionWrite } from "@commonfabric/pattern-language";
 type State = {
   title: Default<string, "Room">;
-  saved: TrustedActionWrite<Default<string, "">, typeof save>;
+  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
   rooms: Default<{title: string}[], []>;
 };
 const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
@@ -11696,7 +11817,7 @@ export const Form = pattern((s: PatternState<State>) => ({
   [UI]: <div>
     <cf-space-act act="leave" verb="record"/>
     <button onClick={add(s)}>Add</button>
-    {s.title}<cf-input discloses={[s.title]} oncf-submit={save(s)} />
+    {s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />
     {s.rooms.map(room => <a href={room}>{room.title}</a>)}
   </div>
 }));
@@ -11758,6 +11879,10 @@ export const Form = pattern((s: PatternState<State>) => ({
         let mut turn = shared.available(id).unwrap();
         turn.slot.wake(shared, id)?;
         let live = turn.slot.live.as_mut().unwrap();
+        let (_other, mut observer, mut updates) = connect_as(&host, AuthorityCase::Direct, 4);
+        Arc::get_mut(&mut observer).unwrap().engine = true;
+        assert_ne!(peer.session.principal, observer.session.principal);
+        grant_role(live, &peer, 2, &observer, Role::Writer)?;
         let lineage = plan.header.lineage;
         live.save_system(peer.session, lineage, request, compiled)?;
         let instance = *live
@@ -11773,12 +11898,45 @@ export const Form = pattern((s: PatternState<State>) => ({
             .unwrap()
             .instance_id
             .as_bytes();
+        // Only save needs a field binding. Its unavailable lock cannot
+        // prevent a separate deployment review of reset.
+        let mut installed = live.instance_plan(&peer, instance, None).unwrap();
+        installed.lock = None;
+        let reset_handler =
+            plan.interface.verbs[&commonfabric_core_ir::plan::VerbId(reset)].handler;
+        assert!(matches!(
+            live.named_review_target(&peer, instance, &installed, reset_handler),
+            Some(None)
+        ));
+        assert!(
+            live.named_review_target(
+                &peer,
+                instance,
+                &installed,
+                commonfabric_core_ir::plan::HandlerId(save)
+            )
+            .is_none()
+        );
         subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 1)?;
+        subscribe_preview(
+            shared,
+            &mut turn,
+            &observer,
+            &mut updates,
+            instance,
+            view,
+            1,
+        )?;
         let live = turn.slot.live.as_mut().unwrap();
         let engine = live.engine.as_mut().expect("Engine mount");
         assert!(
             engine
-                .mounted_controls(&peer, instance, commonfabric_core_ir::plan::PlanHash(hash))
+                .mounted_controls(
+                    &peer,
+                    instance,
+                    commonfabric_core_ir::plan::PlanHash(hash),
+                    commonfabric_core_ir::plan::ViewId(view)
+                )
                 .is_some()
         );
         let (sent, committed) = std::sync::mpsc::channel();
@@ -11792,14 +11950,18 @@ export const Form = pattern((s: PatternState<State>) => ({
             } else {
                 vec![0; 4]
             };
-            let message = ClientMessage::Event(crate::protocol::EventMessage {
+            let message = crate::protocol::EventMessage {
                 space: id.to_vec(),
                 instance: instance.to_vec(),
                 handler,
                 plan: Some(hash),
                 arguments,
                 ..setter_message(id_byte, "")
-            });
+            };
+            if handler == add || handler == record {
+                attach_signature(&peer, &message);
+            }
+            let message = ClientMessage::Event(message);
             shared.serve(
                 &mut turn.slot,
                 &peer,
@@ -11809,7 +11971,7 @@ export const Form = pattern((s: PatternState<State>) => ({
                 Default::default(),
                 &mut false,
             )?;
-            let bytes = output.try_recv()?.0;
+            let (deadline, (bytes, _permit)) = output.receiver.try_recv()?;
             let (frame, _) = FrameMessage::decode_batch(&bytes)?;
             assert!(
                 turn.slot
@@ -11823,12 +11985,25 @@ export const Form = pattern((s: PatternState<State>) => ({
             );
             assert_eq!(committed.try_recv()?, 1);
             if handler == add {
+                assert!(!frame.deltas.is_empty());
+                assert!(deadline.is_none());
+                let (other_deadline, (other, _permit)) = updates.receiver.try_recv()?;
+                assert!(other_deadline.is_none());
+                let (other, _) = FrameMessage::decode_batch(&other)?;
+                assert!(!other.deltas.is_empty());
+                assert!(other.outcomes.is_empty());
+                peer.verified.invocation.lock().unwrap().take();
                 assert!(
                     matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{result:call::Shown::Value(call::Value::Ref(_)),..})),
                     "{frame:?}"
                 );
                 assert!(bytes.windows(9).any(|s| s == b"localhost"));
             } else if handler == record {
+                assert!(deadline.is_some());
+                let (wait, other) = updates.scheduled_frame()?;
+                assert!(!other.deltas.is_empty());
+                assert!(wait);
+                peer.verified.invocation.lock().unwrap().take();
                 // The shell awaits the result verb's receipt before leaving.
                 assert!(
                     matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{..})),

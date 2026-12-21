@@ -81,6 +81,16 @@ add the seal as a reader. Unsupported forms give a compile error. An executable
 with a module policy fails PLAN-50 because the kernel cannot install the
 manifest or evaluate the required evidence. Source analysis grants no access.
 
+## Captured lists
+
+A keyed JSX list can read an earlier stage of its own query. For example, a
+callback on filtered rows can look up the first match in the full sorted list.
+For a strict list of scalar records built from stored rows with `map`, `filter`
+and `toSorted`, the compiler can pass the earlier rows to the callback as an
+array. The query builds that stage once and preserves its order and labels. The
+callback still pays for its own lookup on each row. Replaying a list across a
+mutation of its source or captures fails the compiler's replay check.
+
 ## Handler state bindings
 
 An edit to a `PerSession` draft can run locally even when its state type also
@@ -114,9 +124,12 @@ conditional branches. A button inside a branch displays and submits values from
 the same iteration. The lock names the source branch once. Additional copies use
 private template IDs within the plan.
 
-The `data-ui-action` attribute takes a nonempty quoted string on `button`,
-`cf-button`, `cf-submit-input` and `cf-pattern-install`. It identifies the
-control in the DOM. A name by itself supplies no gesture evidence.
+A reviewed control declares `data-ui-action`. The nearest surface in the
+template declares `data-ui-pattern` and `data-ui-event-integrity` together. The
+latter lists the ordered certification names separated by spaces. All three
+attributes take nonempty quoted strings. The verifier checks the binding against
+the field's contract. Only a verified gesture on a matching control can supply
+evidence for that write.
 
 A native `input`, `textarea` or `select` supplies the event's `type` on its own
 `onInput` or `onChange`. A literal checkbox or radio input supplies `checked`.
@@ -227,13 +240,14 @@ lets its trigger respond. The first refused event ends the press.
 Import `controlTest` from the test module to type a test with reviewed buttons.
 It declares a native `test` with two additional step forms.
 
-- `ada.presses(button("Save")).refused("policy")` checks that the unsigned press
-  is refused. An unqualified press still requires a commit.
+- `ada.presses(button("Save"))` signs a paired button's projected disclosures.
+  `ada.presses(button("Shortcut")).refused("policy")` checks that an ordinary
+  button bound to the protected handler cannot write.
 - `ada.reviews(button("Save"), "Save", "Review", ["Review"])` signs an
   activation with Ada's test identity. The selected button must be enabled, have
-  a matching static `data-ui-action` and bind the reviewed handler on the
-  singleton row. The handler contract must match the action, trusted surface and
-  required event integrity.
+  matching static action, surface and integrity declarations and bind the
+  reviewed handler on the singleton row. The handler contract must match the
+  action, trusted surface and required event integrity.
 
 For a principal claim, `.authorshipState` compares the delivered value's
 authorship evidence with the author. With `verifyTextIntegrity`, the test runner

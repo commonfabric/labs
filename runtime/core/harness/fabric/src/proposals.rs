@@ -117,7 +117,8 @@ impl Engine {
             .iter()
             .find(|e| e.kind == ExportKind::Verb && e.name == offer["verb"])
             .ok_or("Missing proposal verb")?;
-        let target = EventMessage::target_for(instance, e.id, None);
+        let owner = d.origin(&e.name).map_or(instance, |o| o.instance);
+        let target = EventMessage::target_for(owner, e.id, None);
         // Approval may arrive while the person's event is still admitted.
         // A missing record cannot authorize a new event by the agent.
         let reply = loop {

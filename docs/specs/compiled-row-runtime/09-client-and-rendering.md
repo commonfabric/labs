@@ -469,7 +469,10 @@ instance of the sub-pattern's template per item.
   in the same response as the rows, whether that is a `first` or a `frame`
   that adds a member of a plan the client does not hold. An item whose
   plan does not export the view the reader asks for is drawn from the
-  reader's minimum interface of DATA-45.
+  reader's minimum interface of DATA-45. A linked web member selects
+  `[UI.web]` when present. Its private adapter supplies the row declared
+  by the member contract and mounts the presentation with its own fields.
+  The adapter is not a public `[UI]` export.
 
 ### Pending events
 
@@ -536,6 +539,19 @@ the only source of confirmed state.
   predicted and which holes of the template the prediction covers.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
   only.
+
+### Pending display values
+
+An ordinary template can supply [pending display values](../../common/patterns/compiled.md#show-a-pending-action)
+for a submission that needs the server. The host selects only the strings
+already supplied by the template and its checked holes. The scope is the
+mounted pattern, excluding nested pattern slots. A preview can replace
+ordinary text and the declared pressed states. It cannot affect a trusted
+surface, event arguments, editor contents, or the state used to run a
+subsequent handler. It starts on submission after any required confirmation.
+A busy reply keeps the submission pending. Settlement, unmount, or session
+interruption removes the preview. Ordinary handler prediction and dependency
+tracking still follow CLIENT-42 through CLIENT-51.
 
 ### A shared editor
 
@@ -815,8 +831,15 @@ Every client interaction is cryptographically attributable to the session's
 signing key ([IDENT-4](22-identity-and-delegation.md#principals), D52), with
 no pre-flight nonce round trip and no repeated 1,952-byte ML-DSA-65 public
 key on the wire. A reviewed surface is a template hash and an action node
-within it, admitted under CLIENT-70. The template
-declares the action's _disclosure set_, which is the bindings a person must
+within it, admitted under CLIENT-70. Browser and native renderers read
+the same constants from the verified template. The control names its
+action with `data-ui-action`. The nearest surface in that template
+declares `data-ui-pattern` and the ordered `data-ui-event-integrity`.
+The plan hash binds the constants, and the template hash and action node
+select the binding. A client never infers either name from the handler or
+reads it back from a mutable widget.
+
+The template declares the action's _disclosure set_, which is the bindings a person must
 have seen for the action to mean what the surface says, and which handler
 arguments are bound to which holes. At commit the core verifies a gesture by
 recomputing the disclosure set over the space's memory image, as the owner
@@ -878,8 +901,9 @@ collaboration were compared against the real-time targets:
   restore gap, and prompting for a fresh gesture only when `NotRecorded`
   proves it never ran) and never re-signs gesture
   evidence without a fresh gesture by the person.
-- **CLIENT-65.** Evidence of a gesture on a reviewed action is produced by
-  the shell's own surface, outside every pattern's elements, and is signed
+- **CLIENT-65.** The shell produces evidence on activation of a control
+  drawn from a verified template or on a separate confirmation (CLIENT-90).
+  The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
   together with the template hash, the action node and its target path, the
@@ -1708,11 +1732,12 @@ run in a native application in place of a browser.
   later state. A subscription from a running worker receives no filled
   change list.
 - **T-CLIENT-24. A reviewed action of a template.** The compiler marks
-  the binding of a handler that a trusted-action policy names. A
-  `discloses` value that fills no hole, and an argument that reads a view
+  the matching declared control. A shortcut bound to the same handler
+  without an action gets no mark. A `discloses` value that fills no hole, and an argument that reads a view
   value outside the disclosure set, fail to compile, and a plan with the
-  mark removed is rejected by the verifier. Focusing and activating the
-  control sends one `event` and zero pre-flight messages. When the
+  mark removed is rejected by the verifier. A trusted click or submit
+  key signs the displayed binding directly. It sends one `event` and
+  zero pre-flight messages. A scripted activation supplies no proof. When the
   disclosed title changes before the gesture commits, the action is
   refused and the client is given the new title; when the title is changed
   and changed back to the disclosed value, or when a non-disclosed field
@@ -1987,11 +2012,12 @@ run in a native application in place of a browser.
 This module depends on these rows of [Rulings
 needed](08-labels-and-policy.md#rulings-needed), each of which the owner has
 ruled: verifying a trusted action by recomputing its disclosure set, release
-on a frame tick to cleared viewers, delivering a person's gestures without a
-cap per pattern, guest frames as opaque functions, what a guest frame's label
-starts from, the label of a presence entry, a label check performed by the
-kernel in the browser on a value computed from session-scope rows, and gesture
-evidence signed with the session's signing key by the shell. The last is
+on a frame tick except for committed gesture updates to UI viewers,
+delivering a person's gestures without a cap per pattern, guest frames as opaque
+functions, what a guest frame's label starts from, the label of a presence
+entry, a label check performed by the kernel in the browser on a value
+computed from session-scope rows, and gesture evidence signed with the
+session's signing key by the shell. The last is
 evidence at the assurance of the client shell and the session's key, and the
 server never mints it.
 

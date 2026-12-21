@@ -84,11 +84,17 @@ export const TrustedSaveSurface = pattern((
             id="trusted-save-draft-input"
             aria-label="Draft title"
             value={s.draftTitle}
-            onChange={editDraftTitle(s)}
+            onInput={editDraftTitle(s)}
             placeholder="Draft title"
           />
         </label>
-        <cf-button onClick={commitTrustedSaveTitle(s)}>
+        <cf-button
+          data-ui-pattern="TrustedSaveSurface"
+          data-ui-event-integrity="TrustedSaveSurface"
+          data-ui-action="TrustedSaveTitle"
+          discloses={[s.draftTitle]}
+          onClick={commitTrustedSaveTitle(s)}
+        >
           Save title
         </cf-button>
       </cf-vstack>

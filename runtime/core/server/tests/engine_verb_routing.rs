@@ -295,7 +295,7 @@ async fn a_template_endorsement_does_not_review_a_colliding_export() {
         .replace("type BlobRef", "type TrustedActionWrite, type BlobRef")
         .replace(
             "type Board = {",
-            r#"type Board = { closed: TrustedActionWrite<Default<string, "">, typeof close>;"#,
+            r#"type Board = { closed: TrustedActionWrite<Default<string, "">, typeof close,"Close","Room">;"#,
         )
         .replace(
             r#"Pick<Board, "title">>((_, s) => {
@@ -303,7 +303,7 @@ async fn a_template_endorsement_does_not_review_a_colliding_export() {
             r#"Pick<Board, "closed">>((_, s) => {
   s.closed = "Closed";"#,
         )
-        .replace("<button onClick", "<button discloses={[s.title]} onClick");
+        .replace("<button onClick", r#"<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Close" discloses={[s.title]} onClick"#);
     let (dir, hash, lock, _) = seed_source(&source, true);
     let bytes = fs::read(dir.path().join(format!("{}.plan", socket::hex(&hash.0)))).unwrap();
     let (plan, _) = decode_hashed_executable(&bytes).unwrap();

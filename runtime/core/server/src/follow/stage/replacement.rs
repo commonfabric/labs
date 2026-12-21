@@ -8,7 +8,7 @@ pub(super) fn install(
     f: Follow,
     source: &Source<'_>,
     history: &History,
-    owner: Option<(Event<'_>, Hash)>,
+    owner: Option<(OwnerApply<'_>, Hash)>,
 ) -> HostResult<Option<Outcome>> {
     let Some(bytes) = history.deprecation.as_ref() else {
         return Ok(None);
@@ -75,7 +75,9 @@ pub(super) fn install(
     }
     let mode = match owner {
         None => follow::Apply::Auto,
-        Some((e, _)) => follow::Apply::Owner(e.session.principal, live.core.store().members()),
+        Some((e, _)) => {
+            follow::Apply::Owner(e.event.session.principal, live.core.store().members())
+        }
     };
     let Some(grant) =
         history
@@ -119,7 +121,7 @@ pub(super) fn install(
         .collect::<Vec<_>>();
     let result = live.core.cutover_release(
         cutover,
-        owner.map(|(event, d)| (event, Apply::Replacement(d))),
+        owner.map(|(owner, _)| (owner.current(), owner.peer.session.principal)),
         |tx| {
             let position = tx.positions.space_position;
             let time = at.now_ms as i64;

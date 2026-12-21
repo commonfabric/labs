@@ -109,7 +109,8 @@ pub(crate) struct Scene {
 pub(crate) struct Node {
     template: TemplateId,
     row: Option<OutputRow>,
-    holes: PlanTable<HoleId, Datum>,
+    holes: Rc<PlanTable<HoleId, Datum>>,
+    leaf_cost: usize,
     regions: Vec<(Option<u32>, Option<Node>)>,
     lists: Vec<Vec<(Id, Node)>>,
     slots: Vec<Slot>,
@@ -179,9 +180,9 @@ impl Scene {
                         continue;
                     }
                     if let Some(value) = next.holes.get(id) {
-                        current.holes.insert(*id, value.clone());
+                        Rc::make_mut(&mut current.holes).insert(*id, value.clone());
                     } else {
-                        current.holes.remove(id);
+                        Rc::make_mut(&mut current.holes).remove(id);
                     }
                     if let (Some(old), Some(new)) = (&mut current.row, &next.row)
                         && let (Ok(fields), Ok(values)) = (old.fields(), new.fields())
@@ -252,6 +253,7 @@ pub(crate) fn scene(
     hash: PlanHash,
     view: ViewId,
     rows: &[OutputRow],
+    previous: Option<&Mounted>,
     read: &mut ReadView<'_>,
     show_hole: &mut ShowHole<'_>,
 ) -> Result<Scene, Refusal> {
@@ -270,7 +272,14 @@ pub(crate) fn scene(
         .get(&view)
         .ok_or(Refusal::Missing)?
         .template
-        .map(|template| builder.node(template, rows.first(), 0))
+        .map(|template| {
+            builder.node(
+                template,
+                rows.first(),
+                0,
+                previous.filter(|m| m.plan == hash),
+            )
+        })
         .transpose()?;
     Ok(Scene {
         plan: hash,
@@ -296,6 +305,7 @@ impl Builder<'_, '_, '_> {
         id: TemplateId,
         row: Option<&OutputRow>,
         depth: usize,
+        previous: Option<&Mounted>,
     ) -> Result<Node, Refusal> {
         if depth >= 32 {
             return Err(Refusal::Limit);
@@ -327,61 +337,73 @@ impl Builder<'_, '_, '_> {
                 },
             );
         }
+        let previous = previous.filter(|m| m.template == id);
+        // A leaf has no structural choices. Recheck every sink against the
+        // current display before sharing any previously published bindings.
+        let leaf = previous.filter(|old| {
+            old.leaf_cost != 0
+                && old.row.as_ref().zip(row).is_some_and(|(r, row)| {
+                    r.id == row.id
+                        && Rc::ptr_eq(&r.record.value, &row.record.value)
+                        && r.record.label == row.record.label
+                })
+        });
         let mut node = Node {
             template: id,
             row: row.cloned(),
-            holes: PlanTable::new(),
+            holes: leaf.map(|m| m.holes.clone()).unwrap_or_default(),
+            leaf_cost: leaf.map_or(0, |m| m.leaf_cost),
             regions: Vec::new(),
             lists: Vec::new(),
             slots: Vec::new(),
         };
         let targets = &self.targets[&id];
         if let Some(row) = row {
-            for (id, hole) in &definition.holes {
-                let native = targets.get(id).copied().unwrap_or_default();
-                if let Ok(value) = row.field(hole.field)
-                    && let Some(value) = (self.show_hole)(node.template, *id, native, value)?
-                {
-                    node.holes.insert(*id, value);
+            for (key, hole) in &definition.holes {
+                let target = targets.get(key).copied().unwrap_or_default();
+                let checked = match row.field(hole.field) {
+                    Ok(value) => (self.show_hole)(id, *key, target, value)?,
+                    Err(_) => None,
+                };
+                if leaf.is_none() {
+                    if let Some(value) = checked {
+                        Rc::make_mut(&mut node.holes).insert(*key, value);
+                    }
+                    continue;
+                }
+                if hole.sink != SinkClass::Title && !targets.contains_key(key) {
+                    continue;
+                }
+                let shown = checked
+                    .map(|v| display_value(self.plan, hole, v))
+                    .transpose()?;
+                if node.holes.get(key) != shown.as_ref() {
+                    let bindings = Rc::make_mut(&mut node.holes);
+                    if let Some(value) = shown {
+                        bindings.insert(*key, value);
+                    } else {
+                        bindings.remove(key);
+                    }
                 }
             }
         }
-        self.visit(&definition.root, &mut node, depth)?;
-        node.holes.retain(|hole, _| {
+        if let Some(old) = leaf {
+            self.budget = self
+                .budget
+                .checked_sub(old.leaf_cost)
+                .ok_or(Refusal::Limit)?;
+            return Ok(node);
+        }
+        let start = self.budget;
+        self.visit(&definition.root, &mut node, depth, previous)?;
+        if node.regions.is_empty() && node.lists.is_empty() && node.slots.is_empty() {
+            node.leaf_cost = start - self.budget;
+        }
+        Rc::make_mut(&mut node.holes).retain(|hole, _| {
             definition.holes[hole].sink == SinkClass::Title || self.targets[&id].contains_key(hole)
         });
-        // Keep the typed row for captures and selectors. Text holes display the case name.
-        for (id, datum) in node.holes.iter_mut() {
-            let hole = &definition.holes[id];
-            // A prediction contains ordinary authored strings or references.
-            // Only the checked server projection carries a link destination.
-            if matches!(hole.sink, SinkClass::InsideLink | SinkClass::OutsideLink) {
-                let shown = match &*datum.value {
-                    Value::Opaque(bytes) => Value::Text(
-                        Text::from_index_key(&bytes.0).map_err(|_| Refusal::InvalidInput)?,
-                    ),
-                    _ => Value::Undefined,
-                };
-                *datum = Datum::new(shown, datum.label.clone());
-                continue;
-            }
-            if !matches!(hole.sink, SinkClass::Text | SinkClass::Title) {
-                continue;
-            }
-            let mut ty = hole.ty;
-            while let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
-                ty = value;
-            }
-            let mut inner = &*datum.value;
-            while let Value::Some(value) = inner {
-                inner = &value.value;
-            }
-            if let (TypeDef::Enum { cases }, Value::Enum(tag)) =
-                (&self.plan.types[ty.0 as usize], inner)
-            {
-                let text = cases.get(tag).ok_or(Refusal::InvalidInput)?;
-                *datum = Datum::new(Value::Text(text.clone()), datum.label.clone());
-            }
+        for (id, datum) in Rc::make_mut(&mut node.holes).iter_mut() {
+            *datum = display_value(self.plan, &definition.holes[id], datum.clone())?;
         }
         Ok(node)
     }
@@ -391,6 +413,7 @@ impl Builder<'_, '_, '_> {
         template: &TemplateNode,
         node: &mut Node,
         depth: usize,
+        previous: Option<&Mounted>,
     ) -> Result<(), Refusal> {
         self.budget = self.budget.checked_sub(1).ok_or(Refusal::Limit)?;
         match template {
@@ -398,7 +421,7 @@ impl Builder<'_, '_, '_> {
             | TemplateNode::Component { children, .. }
             | TemplateNode::Fragment { children } => {
                 for child in children {
-                    self.visit(child, node, depth)?;
+                    self.visit(child, node, depth, previous)?;
                 }
             }
             TemplateNode::Region {
@@ -409,7 +432,7 @@ impl Builder<'_, '_, '_> {
                 let arm = node.holes.get(selector).and_then(selector_arm);
                 let template = arm.and_then(|arm| arms.get(&arm).copied()).or(*default);
                 let child = template
-                    .map(|template| self.node(template, node.row.as_ref(), depth + 1))
+                    .map(|template| self.node(template, node.row.as_ref(), depth + 1, None))
                     .transpose()?;
                 node.regions.push((arm, child));
             }
@@ -419,11 +442,23 @@ impl Builder<'_, '_, '_> {
                 let rows = (self.read)(*view, Some(window))?;
                 let mut list = Vec::with_capacity(rows.len());
                 let mut seen = crate::Positions::default();
+                let old = previous.and_then(|m| m.lists.get(node.lists.len()));
+                let mut positions = None;
                 for row in &rows {
                     if crate::position(&mut seen, row.id, list.len()) != list.len() {
                         return Err(Refusal::InvalidInput);
                     }
-                    list.push((row.id, self.node(*item, Some(row), depth + 1)?));
+                    let prior = old.and_then(|items| {
+                        crate::previous_position(
+                            items,
+                            &mut positions,
+                            list.len(),
+                            row.id,
+                            |item| item.0,
+                        )
+                        .map(|i| &items[i].1)
+                    });
+                    list.push((row.id, self.node(*item, Some(row), depth + 1, prior)?));
                 }
                 node.lists.push(list);
             }
@@ -452,6 +487,39 @@ impl Builder<'_, '_, '_> {
         }
         Ok(())
     }
+}
+
+// Keep the typed row for captures and selectors. Text holes display the case name.
+fn display_value(plan: &ExecutablePlan, hole: &Hole, mut datum: Datum) -> Result<Datum, Refusal> {
+    // A prediction contains ordinary authored strings or references.
+    // Only the checked server projection carries a link destination.
+    if matches!(hole.sink, SinkClass::InsideLink | SinkClass::OutsideLink) {
+        let shown = match &*datum.value {
+            Value::Opaque(bytes) => {
+                Value::Text(Text::from_index_key(&bytes.0).map_err(|_| Refusal::InvalidInput)?)
+            }
+            _ => Value::Undefined,
+        };
+        datum = Datum::new(shown, datum.label.clone());
+        return Ok(datum);
+    }
+    if !matches!(hole.sink, SinkClass::Text | SinkClass::Title) {
+        return Ok(datum);
+    }
+    let mut ty = hole.ty;
+    while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
+        ty = value;
+    }
+    let mut inner = &*datum.value;
+    while let Value::Some(value) = inner {
+        inner = &value.value;
+    }
+    if let (TypeDef::Enum { cases }, Value::Enum(tag)) = (&plan.types[ty.0 as usize], inner) {
+        let text = cases.get(tag).ok_or(Refusal::InvalidInput)?;
+        datum = Datum::new(Value::Text(text.clone()), datum.label.clone());
+    }
+
+    Ok(datum)
 }
 
 fn selector_arm(value: &Datum) -> Option<u32> {
@@ -535,9 +603,97 @@ pub(crate) fn event_binding<'a>(
 }
 
 mod composition;
+pub(crate) use composition::MountedRoot;
 pub use composition::{
     ChildKey, ChildSnapshot, Command, ComposedBatch, Composition, SlotRef, Snapshot,
 };
 
 mod diff;
 pub(crate) use diff::{Mounted, Renderer};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{browser_fixture as fixture, runtime::QueryOrder};
+    use commonfabric_core_kernel::LabelDictionary;
+
+    #[test]
+    fn list_bindings_follow_their_keys_and_recheck_display_access() {
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let item = TemplateId(1);
+        plan.templates
+            .insert(item, plan.templates[&TemplateId(0)].clone());
+        let root = plan.templates.get_mut(&TemplateId(0)).unwrap();
+        root.holes.clear();
+        root.root = TemplateNode::List {
+            view: fixture::VIEW,
+            item,
+            key: ElementIdentity::Input { from: NodeId(0) },
+            window: Window {
+                order: vec![],
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: None,
+                count: QueryArgument::Constant { id: ConstantId(0) },
+            },
+        };
+        let hash = executable_hash(&plan).unwrap();
+        let public = LabelDictionary::default().public();
+        let row = |id, value| OutputRow {
+            id: Id::from_bytes([id; 32]),
+            record: Datum::new(
+                Value::Record(
+                    [(
+                        fixture::KEY.0,
+                        Datum::new(Value::Int(value), public.clone()),
+                    )]
+                    .into(),
+                ),
+                public.clone(),
+            ),
+            order: Rc::new(QueryOrder::Ordinal(0)),
+        };
+        let mut renderer = Renderer::default();
+        let mut paint = |previous: Option<&Mounted>, rows: Vec<OutputRow>, allowed: bool| {
+            let scene = scene(
+                &plan,
+                hash,
+                fixture::VIEW,
+                &[],
+                previous,
+                &mut |_, _| Ok(rows.clone()),
+                &mut |_, _, _, v| Ok(allowed.then(|| v.clone())),
+            )
+            .unwrap();
+            let mut batch = RenderBatch::default();
+            let root = renderer
+                .render(previous, scene, &mut batch)
+                .unwrap()
+                .unwrap();
+            (root, batch)
+        };
+        let first: Vec<_> = (0..50).map(|i| row(i, 1)).collect();
+        let (old, _) = paint(None, first.clone(), true);
+        let mut next = first;
+        next.rotate_right(1);
+        next[8] = row(7, 2);
+        let (current, batch) = paint(Some(&old), next.clone(), true);
+        assert_eq!(
+            batch
+                .changes
+                .iter()
+                .filter(|c| matches!(c, Change::SetHole { .. }))
+                .count(),
+            1
+        );
+        for (i, (_, child)) in current.lists[0].iter().enumerate() {
+            let prior = &old.lists[0][(i + 49) % 50].1;
+            assert_eq!(child.instance, prior.instance);
+            assert_eq!(Rc::ptr_eq(&child.holes, &prior.holes), i != 8);
+        }
+        let (hidden, batch) = paint(Some(&current), next, false);
+        assert_eq!(batch.changes.len(), 50);
+        assert!(hidden.lists[0].iter().all(|(_, m)| m.holes.is_empty()));
+    }
+}

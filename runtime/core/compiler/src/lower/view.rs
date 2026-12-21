@@ -41,6 +41,15 @@ pub(super) struct ExtraArms {
     reserved: Set<u32>,
 }
 
+/// A conditional binding can be absent from some arms. Each present
+/// binding signs the disclosures of this control in its own template.
+#[derive(Default)]
+struct ControlEvents<'a> {
+    pending: Vec<(Text, &'a Expression<'a>)>,
+    disclosed: Option<Vec<ValueId>>,
+    paired: bool,
+}
+
 struct Projection {
     item: bool,
     view: ViewId,
@@ -49,8 +58,22 @@ struct Projection {
     affected: Map<InputId, Set<HoleId>>,
     nodes: u32,
     disclosures: Vec<Vec<ValueId>>,
+    forwarded_columns: Map<ValueId, (ValueId, FieldId)>,
     editors: PlanMap<HoleId, InputId>,
     deferred: Map<FieldId, TypeId>,
+}
+
+// Each spelling of item.title may emit another RowResolve and RowGet.
+// Match the owner parameter and column, never the value.
+fn row_column(frame: &Frame, value: ValueId) -> Option<(ValueId, FieldId)> {
+    let Operation::RowGet { row, field } = frame.definition(value)? else {
+        return None;
+    };
+    let row = match frame.definition(*row) {
+        Some(Operation::RowResolve { row, .. }) => *row,
+        _ => *row,
+    };
+    Some((row, *field))
 }
 
 impl Projection {
@@ -63,6 +86,7 @@ impl Projection {
             affected: Map::new(),
             nodes: 0,
             disclosures: vec![],
+            forwarded_columns: Map::new(),
             editors: PlanMap::new(),
             deferred: Map::new(),
         }
@@ -190,8 +214,13 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    fn reviewable(&self, id: HandlerId) -> bool {
+        self.plan.interface.reviewed_writers.contains(&id)
+            || self.plan.field_actions(id).next().is_some()
+    }
+
     fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {
-        if self.plan.interface.reviewed_writers.contains(&id)
+        if self.reviewable(id)
             || self.plan.interface.owner_handlers.contains(&id)
             || self.plan.interface.trusted_actions.contains_key(&id)
             || self.plan.interface.event_floors.contains_key(&id)
@@ -615,7 +644,7 @@ impl<'a> Lower<'a, '_> {
                     let value = self.expected(f, &prop.value, want)?;
                     // LANG-122 admits literals independently of the disclosure set.
                     // Keep them in the signed template, including inside a region.
-                    let argument = if self.plan.interface.reviewed_writers.contains(&handler)
+                    let argument = if self.reviewable(handler)
                         && let Some(Operation::Constant { constant }) = f.definition(value.id)
                     {
                         EventArgument::Constant { value: *constant }
@@ -699,19 +728,11 @@ impl<'a> Lower<'a, '_> {
         mut root: TemplateNode,
         p: &mut Projection,
     ) -> Result<()> {
-        // Each spelling of item.title may emit another RowResolve and
-        // RowGet. Match the owner parameter and column, never the value.
         let column = |value: ValueId| {
-            let frame = frame?;
-            let op = |id| frame.definition(id);
-            let Operation::RowGet { row, field } = op(value)? else {
-                return None;
-            };
-            let row = match op(*row) {
-                Some(Operation::RowResolve { row, .. }) => *row,
-                _ => *row,
-            };
-            Some((row, *field))
+            p.forwarded_columns
+                .get(&value)
+                .copied()
+                .or_else(|| row_column(frame?, value))
         };
         let same = |a, b| a == b || column(a).is_some_and(|v| column(b) == Some(v));
         let mut pending = vec![&mut root];
@@ -1260,27 +1281,48 @@ impl<'a> Lower<'a, '_> {
         let JSXElementName::Identifier(id) = &open.name else {
             return self.child_element(f, p, x);
         };
-        let Some(paths) = self.regions.get(&(f.file.clone(), open.span.start)) else {
-            return self.element_body(f, p, x, id.name.as_str(), &mut vec![]);
+        let mut choices = ControlEvents::default();
+        let node = if let Some(paths) = self.regions.get(&(f.file.clone(), open.span.start)) {
+            let ids = paths
+                .iter()
+                .map(|pair| {
+                    pair.each_ref()
+                        .map(|path| TemplateId(self.lock.templates.active[path]))
+                })
+                .collect::<Vec<_>>();
+            // The template owns a static event map. Share the element's ordinary
+            // holes and children across its arms, evaluating event arguments only
+            // in the arm that binds them.
+            let start = p.values.len();
+            let mut shared = Projection::new(p.view);
+            shared.item = p.item;
+            shared.values = std::mem::take(&mut p.values);
+            let node = self.element_body(f, &mut shared, x, id.name.as_str(), &mut choices)?;
+            // A branch forwards outer values as parameters with the same IDs
+            // but no definitions. Preserve the origins of shared disclosures,
+            // holes and arguments before lowering the conditional handlers.
+            if choices.disclosed.is_some() || !shared.disclosures.is_empty() {
+                for id in shared.values[start..]
+                    .iter()
+                    .map(|(_, v)| v.id)
+                    .chain(shared.disclosures.iter().flatten().copied())
+                    .chain(choices.disclosed.iter().flatten().copied())
+                {
+                    if let Some(origin) = row_column(f, id) {
+                        shared.forwarded_columns.insert(id, origin);
+                    }
+                }
+            }
+            p.values = std::mem::take(&mut shared.values);
+            p.deferred.append(&mut shared.deferred);
+            self.event_tree(f, p, &mut ids.into_iter(), &shared, &node, &mut choices)?
+        } else {
+            self.element_body(f, p, x, id.name.as_str(), &mut choices)?
         };
-        let ids = paths
-            .iter()
-            .map(|pair| {
-                pair.each_ref()
-                    .map(|path| TemplateId(self.lock.templates.active[path]))
-            })
-            .collect::<Vec<_>>();
-        // The template owns a static event map. Share the element's ordinary
-        // holes and children across its arms, evaluating event arguments only
-        // in the arm that binds them.
-        let mut shared = Projection::new(p.view);
-        shared.item = p.item;
-        shared.values = std::mem::take(&mut p.values);
-        let mut events = vec![];
-        let node = self.element_body(f, &mut shared, x, id.name.as_str(), &mut events)?;
-        p.values = std::mem::take(&mut shared.values);
-        p.deferred.append(&mut shared.deferred);
-        self.event_tree(f, p, &mut ids.into_iter(), &shared, &node, events)
+        if !choices.paired && choices.disclosed.is_some() {
+            return Err(f.fail("discloses requires a reviewed event"));
+        }
+        Ok(node)
     }
 
     fn event_tree(
@@ -1290,39 +1332,91 @@ impl<'a> Lower<'a, '_> {
         ids: &mut impl Iterator<Item = [TemplateId; 2]>,
         shared: &Projection,
         node: &TemplateNode,
-        mut pending: Vec<(Text, &'a Expression<'a>)>,
+        choices: &mut ControlEvents<'a>,
     ) -> Result<TemplateNode> {
-        if let Some((index, c)) =
-            pending
-                .iter()
-                .enumerate()
-                .find_map(|(i, (_, expr))| match *expr {
-                    Expression::ConditionalExpression(c) => Some((i, c)),
-                    _ => None,
-                })
+        if let Some((index, c)) = choices
+            .pending
+            .iter()
+            .enumerate()
+            .find_map(|(i, (_, expr))| match *expr {
+                Expression::ConditionalExpression(c) => Some((i, c)),
+                _ => None,
+            })
         {
             let pair = ids.next().ok_or_else(|| f.fail("missing event region"))?;
-            return self.branch_template(f, p, &c.test, pair, |this, inner, arm, i| {
-                pending[index].1 = [&c.alternate, &c.consequent][i].get_inner_expression();
-                this.event_tree(inner, arm, ids, shared, node, pending.clone())
-            });
+            let original = choices.pending[index].1;
+            let region = self.branch_template(f, p, &c.test, pair, |this, inner, arm, i| {
+                choices.pending[index].1 = [&c.alternate, &c.consequent][i].get_inner_expression();
+                this.event_tree(inner, arm, ids, shared, node, choices)
+            })?;
+            choices.pending[index].1 = original;
+            return Ok(region);
         }
         p.holes.clone_from(&shared.holes);
         p.nodes = shared.nodes;
         p.affected.clone_from(&shared.affected);
+        // Shared children keep their editor and disclosure bindings in each arm.
+        p.editors.clone_from(&shared.editors);
+        p.disclosures.clone_from(&shared.disclosures);
+        p.forwarded_columns.clone_from(&shared.forwarded_columns);
         let mut node = node.clone();
-        let (TemplateNode::Element { events, .. } | TemplateNode::Component { events, .. }) =
-            &mut node
+        let (TemplateNode::Element {
+            events, attributes, ..
+        }
+        | TemplateNode::Component {
+            events,
+            properties: attributes,
+            ..
+        }) = &mut node
         else {
             unreachable!()
         };
-        for (key, e) in pending {
+        for (key, e) in &choices.pending {
             if !self.undefined(f, e) {
-                let binding = self.event(f, p, e, &key)?;
-                events.insert(key, binding);
+                let binding = self.event(f, p, e, key)?;
+                if events.insert(key.clone(), binding).is_some() {
+                    return Err(f.fail("duplicate event"));
+                }
             }
         }
+        self.pair_control(f, p, attributes, events, choices)?;
         Ok(node)
+    }
+
+    fn pair_control(
+        &self,
+        f: &Frame,
+        p: &mut Projection,
+        attributes: &Map<Text, Attribute>,
+        events: &mut Map<Text, EventBinding>,
+        choices: &mut ControlEvents<'a>,
+    ) -> Result<()> {
+        let mut reviewed = false;
+        if attributes.contains_key(&Text::from("data-ui-action")) {
+            for binding in events.values_mut() {
+                let EventBindingTarget::Handler { handler } = binding.target else {
+                    continue;
+                };
+                if !self.reviewable(handler) {
+                    continue;
+                }
+                if reviewed {
+                    return Err(f.fail("bind one reviewed event per control"));
+                }
+                binding.prediction = Prediction::ConfirmedOnly;
+                let node = p.disclosures.len() as u32;
+                p.disclosures
+                    .push(choices.disclosed.clone().unwrap_or_default());
+                binding.target = EventBindingTarget::Reviewed {
+                    handler,
+                    node,
+                    discloses: Set::new(),
+                };
+                reviewed = true;
+            }
+        }
+        choices.paired |= reviewed;
+        Ok(())
     }
 
     fn element_body(
@@ -1331,12 +1425,11 @@ impl<'a> Lower<'a, '_> {
         p: &mut Projection,
         x: &'a JSXElement<'a>,
         tag: &str,
-        choices: &mut Vec<(Text, &'a Expression<'a>)>,
+        choices: &mut ControlEvents<'a>,
     ) -> Result<TemplateNode> {
         let open = &x.opening_element;
         let mut principal = None;
         let component = tag.starts_with("cf-");
-        let mut disclosed = None;
         let mut attributes = Map::new();
         let mut events = Map::new();
         p.nodes += 1;
@@ -1387,14 +1480,14 @@ impl<'a> Lower<'a, '_> {
                                 .id,
                             );
                         }
-                        disclosed = Some(values);
+                        choices.disclosed = Some(values);
                         continue;
                     }
                     if let Some(event) = key.strip_prefix("on") {
                         let event = event.to_ascii_lowercase().as_str().into();
                         let e = e.get_inner_expression();
                         if matches!(e, Expression::ConditionalExpression(_)) {
-                            choices.push((event, e));
+                            choices.pending.push((event, e));
                             continue;
                         }
                         if self.undefined(f, e) {
@@ -1509,23 +1602,8 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("duplicate attribute"));
             }
         }
-        let mut reviewed = false;
-        for binding in events.values_mut() {
-            if let EventBindingTarget::Handler { handler } = binding.target
-                && self.plan.interface.reviewed_writers.contains(&handler)
-            {
-                let node = p.disclosures.len() as u32;
-                p.disclosures.push(disclosed.clone().unwrap_or_default());
-                binding.target = EventBindingTarget::Reviewed {
-                    handler,
-                    node,
-                    discloses: Set::new(),
-                };
-                reviewed = true;
-            }
-        }
-        if !reviewed && disclosed.is_some() {
-            return Err(f.fail("discloses requires a reviewed event"));
+        if choices.pending.is_empty() {
+            self.pair_control(f, p, &attributes, &mut events, choices)?;
         }
         let first_child = HoleId(p.holes.len() as u32);
         let children = if let Some(hole) = principal {
@@ -1674,6 +1752,7 @@ impl<'a> Lower<'a, '_> {
         root: &str,
         outputs: Map<String, &'a Expression<'a>>,
         declared: &Fields,
+        delegate: Option<&'a Expression<'a>>,
     ) -> Result<()> {
         let mut f = self.frame(file, true);
         let mut parameters = vec![];
@@ -1921,11 +2000,45 @@ impl<'a> Lower<'a, '_> {
         {
             self.projection = Some(ProjectionSnapshot::new(&f, &parameters, self.graph.budget)?);
         }
+        if let Some(source) = delegate {
+            let Some(Binding::Field(name)) = self.binding(&f, source) else {
+                return Err(self.graph.error(
+                    file,
+                    source.span(),
+                    "PLAN-61",
+                    "spread a bound InstanceRef input",
+                ));
+            };
+            let input = self.state[&name].input;
+            let def = &self.plan.inputs[&input];
+            if def.wish.is_some()
+                || !matches!(
+                    self.plan.types[def.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Instance { .. }
+                    }
+                )
+            {
+                return Err(f.fail("spread a bound InstanceRef input"));
+            }
+            self.plan.interface.delegate = Some(input);
+        }
         let base = f;
         let mut first = true;
         let title = outputs.get("[TITLE]").copied();
-        for (name, e) in outputs {
-            let path = format!("{root}.{name}");
+        // A nested mount must keep the wrapper as the parent of its provider.
+        // Give it a private member template, outside the public export set.
+        let fallback = delegate.filter(|_| !outputs.contains_key("[UI]"));
+        let projections = outputs
+            .into_iter()
+            .map(|(name, e)| (name, e, false))
+            .chain(fallback.map(|source| ("[UI]".into(), source, true)));
+        for (name, e, forwarding) in projections {
+            let path = if forwarding {
+                format!("{root}/delegate")
+            } else {
+                format!("{root}.{name}")
+            };
             if declared.get(&name).is_some_and(|field| {
                 field
                     .attributes
@@ -1956,7 +2069,11 @@ impl<'a> Lower<'a, '_> {
                 }
             }
             let verb = self.verb(&base, e)?;
-            let key = export_path(Some(&self.lock), &path, verb.is_some());
+            let key = if forwarding {
+                format!("delegate:{root}")
+            } else {
+                export_path(Some(&self.lock), &path, verb.is_some())
+            };
             let id = *self.lock.exports.active.get(&key).ok_or_else(|| {
                 self.graph.error(
                     file,
@@ -2044,7 +2161,9 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             };
             let query = QueryId(id);
-            let pipeline = if name == "[UI]" {
+            let target = UiTarget::from_export(&name);
+            let presentation = target.is_some() || name == "[UI]";
+            let pipeline = if presentation {
                 None
             } else if let Some(returned) = caller
                 && self.caller_collection(&f, returned, &parameters)?
@@ -2065,7 +2184,7 @@ impl<'a> Lower<'a, '_> {
             let window = pipeline.as_ref().and_then(|p| p.window.clone());
             let untraced = pipeline.as_ref().is_some_and(|p| p.untraced);
             let mapped = pipeline.as_ref().is_some_and(|v| v.mapped);
-            if name != "[UI]"
+            if !presentation
                 && pipeline.is_none()
                 && collection_output
                 && !self
@@ -2096,8 +2215,10 @@ impl<'a> Lower<'a, '_> {
             let mut fields = Map::new();
             let mut template = None;
             let mut collection_type = None;
-            let (value, dynamic) = if name == "[UI]" {
-                if let Some(title) = title
+            let (value, dynamic) = if presentation {
+                if !forwarding
+                    && (target.is_none() || name == UiTarget::WEB)
+                    && let Some(title) = title
                     && !self.undefined(&f, title)
                 {
                     let value = self.expr(&mut f, title)?;
@@ -2573,6 +2694,14 @@ impl<'a> Lower<'a, '_> {
                     label: label.clone(),
                 },
             );
+            if forwarding {
+                self.plan.interface.delegate_mount = Some(view);
+                continue;
+            }
+            if let Some(target) = target {
+                self.plan.interface.presentations.insert(view, target);
+                continue;
+            }
             let def = &self.plan.queries[&query];
             if !def.presence_fields(&self.plan).is_empty() {
                 if template.is_some() {

@@ -81,6 +81,26 @@ function digest(bindings: Record<string, string>) {
   return sha256(bytes).toHex();
 }
 
+/** Encodes the same frozen action for direct and separately confirmed gestures. */
+export function gesturePayload(
+  review: Review,
+  user_inputs: Record<string, string>,
+  gesture_time: number,
+) {
+  return JSON.stringify({
+    plan_hash: review.plan_hash,
+    template_hash: review.template_hash,
+    action_node: review.action_node,
+    instance: review.instance,
+    owning_row: review.owning_row,
+    positions: review.positions,
+    disclosed_digest: digest(review.disclosed_bindings),
+    user_inputs,
+    nonce: review.nonce,
+    gesture_time,
+  });
+}
+
 /**
  * Displays the server's review in the shell document's top layer. The caller
  * retains the signing key in the shell's authenticated session.
@@ -96,18 +116,8 @@ export function confirmAction(
   ) {
     throw new Error("Expected the shell's session key and top-level document");
   }
-  const {
-    disclosed_bindings,
-    inputs,
-    decision,
-    plan_hash,
-    template_hash,
-    action_node,
-    instance,
-    owning_row,
-    positions,
-    nonce,
-  } = structuredClone(review);
+  const frozen = structuredClone(review);
+  const { disclosed_bindings, inputs, decision, action_node } = frozen;
   const dialog = document.createElement("dialog");
   const heading = document.createElement("h2");
   heading.textContent = decision?.title ?? action_node;
@@ -161,19 +171,7 @@ export function confirmAction(
     close();
     result.resolve(
       Promise.resolve().then(() => {
-        const disclosed_digest = digest(disclosed_bindings);
-        const payload = JSON.stringify({
-          plan_hash,
-          template_hash,
-          action_node,
-          instance,
-          owning_row,
-          positions,
-          disclosed_digest,
-          user_inputs,
-          nonce,
-          gesture_time,
-        });
+        const payload = gesturePayload(frozen, user_inputs, gesture_time);
         // CLIENT-65 signs the payload in the invocation. Only a standalone
         // challenge needs the detached signature over these frozen bytes.
         let signature: Uint8Array | undefined;

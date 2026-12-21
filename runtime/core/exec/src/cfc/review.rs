@@ -1,8 +1,9 @@
 //! Binds a verified shell gesture to one invocation and its exact write target.
 
 use super::{Session, ir};
-use crate::RowKey;
+use crate::{Datum, Reference, RowKey, Value};
 use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::trusted::{self, Refusal, Request, SessionCrypto, Transaction};
 
 /// Host snapshot for the reviewed action. The template commits to the
@@ -16,6 +17,19 @@ pub struct ReviewTarget {
     pub ingress: u64,
 }
 
+/// The mounted template and the row it shows. Its item can be a projection
+/// of a different row from the singleton the handler will write.
+pub struct TemplateTarget {
+    pub plan: ir::PlanHash,
+    pub handler: ir::HandlerId,
+    pub ingress: u64,
+    pub instance: [u8; 32],
+    pub template: [u8; 32],
+    pub node: u32,
+    pub owner: [u8; 32],
+    pub contract: ir::UiContract,
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(bytes.len() * 2);
@@ -25,7 +39,55 @@ pub fn hex(bytes: &[u8]) -> String {
     result
 }
 
+/// The browser signs the ECMAScript string of each displayed scalar.
+/// An absent value or an object cannot stand in for a displayed string.
+pub fn disclosure_text(mut value: &Datum) -> Option<String> {
+    use commonfabric_core_oplib::{Fuel, numeric};
+    while let Value::Some(inner) = &*value.value {
+        value = inner;
+    }
+    match &*value.value {
+        Value::Text(v) | Value::Principal(v) => String::from_utf16(&v.to_utf16()).ok(),
+        Value::Number(n) => {
+            let v = numeric::to_decimal(f64::from_bits(n.bits()), &mut Fuel::new(8)).ok()?;
+            String::from_utf16(&v.to_utf16()).ok()
+        }
+        Value::Int(v) => Some(v.to_string()),
+        Value::Bool(v) => Some(v.to_string()),
+        _ => None,
+    }
+}
+
 impl ReviewTarget {
+    /// A reference review names one occurrence and one disclosed destination.
+    pub fn reference_binding(
+        relation: ir::RelationId,
+        event: &Datum,
+    ) -> Result<(RowKey, Id), Refusal> {
+        let Value::Record(fields) = &*event.value else {
+            return Err(Refusal::Binding);
+        };
+        let mut owner = None;
+        let mut destination = None;
+        for value in fields.values() {
+            match &*value.value {
+                Value::Reference(Reference::Row(row))
+                    if row.relation == relation && owner.is_none() =>
+                {
+                    owner = Some(row.clone())
+                }
+                Value::Reference(Reference::Handle(id)) if destination.is_none() => {
+                    destination = Some(*id)
+                }
+                _ => return Err(Refusal::Binding),
+            }
+        }
+        Ok((
+            owner.ok_or(Refusal::Target)?,
+            destination.ok_or(Refusal::Binding)?,
+        ))
+    }
+
     /// Resolves direct writes and writable parameters against the installed
     /// input bindings. One review can cover several fields of one row.
     pub fn resolve(
@@ -91,6 +153,61 @@ impl ReviewTarget {
         Ok(target)
     }
 
+    /// Binds a singleton write to the installed input row or, for a fixed
+    /// write without an input, the only admitted row of its relation.
+    pub fn resolve_row(
+        plan: &ir::ExecutablePlan,
+        handler: ir::HandlerId,
+        world: &crate::World,
+    ) -> Result<Option<(RowKey, ir::UiContract)>, Refusal> {
+        let Some((relation, contract)) = Self::resolve(plan, handler, |input| {
+            let (key, field) = world.inputs.get(&input)?;
+            Some(ir::FieldUse {
+                relation: key.relation,
+                field: *field,
+            })
+        })?
+        else {
+            return Ok(None);
+        };
+        // Only a reviewed event supplies an occurrence and destination.
+        // A singleton input cannot substitute for the reference argument.
+        if let Some(&policy) = plan.interface.trusted_actions.get(&handler) {
+            let event = world
+                .reviewed_events
+                .get(&(handler, policy))
+                .ok_or(Refusal::Missing)?;
+            let (row, _) = Self::reference_binding(relation, event)?;
+            if !world.rows.contains_key(&row) {
+                return Err(Refusal::Target);
+            }
+            return Ok(Some((row, contract)));
+        }
+        let mut keys = world
+            .inputs
+            .values()
+            .map(|(key, _)| key)
+            .filter(|key| key.relation == relation);
+        let row = if let Some(row) = keys.next() {
+            if keys.any(|other| other != row) || !world.rows.contains_key(row) {
+                return Err(Refusal::Target);
+            }
+            row
+        } else {
+            // Fixed writes can name a relation without a captured input.
+            let mut rows = world
+                .rows
+                .range(RowKey::start(relation)..)
+                .take_while(|(key, _)| key.relation == relation);
+            let (row, _) = rows.next().ok_or(Refusal::Target)?;
+            if rows.next().is_some() {
+                return Err(Refusal::Target);
+            }
+            row
+        };
+        Ok(Some((row.clone(), contract)))
+    }
+
     pub fn template_hash(handler: ir::HandlerId, contract: &ir::UiContract) -> String {
         let mut bytes = b"cf-ui-action\0".to_vec();
         bytes.extend(handler.0.to_le_bytes());
@@ -116,6 +233,7 @@ impl Session {
         target: ReviewTarget,
     ) -> Result<(), Refusal> {
         self.review = None;
+        self.template_review = None;
         if request.session != hex(&self.trust_context) || self.trust_context.is_empty() {
             return Err(Refusal::Session);
         }
@@ -141,20 +259,37 @@ impl Session {
         crypto: &impl SessionCrypto,
         tx: &mut impl Transaction,
         request: Request<'_>,
-        target: (ir::PlanHash, ir::HandlerId, u64),
+        target: TemplateTarget,
+        field: Option<ReviewTarget>,
     ) -> Result<(), Refusal> {
         self.template_review = None;
+        self.review = None;
         let evidence = crypto
             .decode(&request.gesture.ok_or(Refusal::Missing)?.payload)
             .ok_or(Refusal::Missing)?;
-        if evidence.plan_hash != hex(&target.0.0)
+        if evidence.plan_hash != hex(&target.plan.0)
+            || evidence.instance != hex(&target.instance)
+            || evidence.template_hash != hex(&target.template)
+            || evidence.action_node != target.node.to_string()
+            || evidence.owning_row != hex(&target.owner)
+            || field.as_ref().is_some_and(|f| {
+                (f.plan, f.handler, f.ingress) != (target.plan, target.handler, target.ingress)
+                    || f.instance != target.instance
+                    || f.contract != target.contract
+            })
             || request.session != hex(&self.trust_context)
             || self.trust_context.is_empty()
         {
             return Err(Refusal::Target);
         }
         trusted::commit(crypto, tx, request)?;
-        self.template_review = Some(target);
+        self.review = field.map(Into::into);
+        self.template_review = Some((
+            target.plan,
+            target.handler,
+            target.ingress,
+            target.contract.into(),
+        ));
         Ok(())
     }
 
@@ -163,8 +298,11 @@ impl Session {
         plan: ir::PlanHash,
         handler: ir::HandlerId,
         ingress: u64,
+        contract: &ir::UiContract,
     ) -> bool {
-        self.template_review == Some((plan, handler, ingress))
+        self.template_review.as_ref().is_some_and(|(p, h, i, c)| {
+            (*p, *h, *i) == (plan, handler, ingress) && c.as_ref() == contract
+        })
     }
 
     pub(crate) fn reviewed(

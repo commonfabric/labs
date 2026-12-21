@@ -165,7 +165,7 @@ async function callback(connect: Connect, proposal: Room | Change) {
   const { origin } = proposal;
   const { driver, api, instance } = await resolve(connect, origin.address);
   const verb = api.exports.find((e) =>
-    e.name === origin.verb && e.kind === "verb"
+    !e.origin && e.name === origin.verb && e.kind === "verb"
   );
   if (
     instance !== origin.instance || api.planHash !== origin.planHash ||

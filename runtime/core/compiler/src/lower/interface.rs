@@ -8,6 +8,7 @@ fn contract_shape(t: &Ty) -> String {
         Ty::Record(fields) | Ty::Row(_, fields) => {
             let parts = fields
                 .iter()
+                .filter(|(name, _)| UiTarget::from_export(name).is_none())
                 .map(|(n, f)| {
                     let mut wrappers = f
                         .attributes
@@ -123,6 +124,16 @@ pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
         declare(input, d)?;
     }
     for (name, field) in output.fields().into_iter().flatten() {
+        if UiTarget::from_export(name).is_some() {
+            if input.is_some() && matches!(field.ty, Ty::View) {
+                continue;
+            }
+            return Err(Error::error(
+                "",
+                "PLAN-50",
+                "declare named presentations on a pattern result, outside the instance contract",
+            ));
+        }
         schema::declare_policies(&format!("{path}.{name}"), field, d)?;
         if let Ty::Verb(event) = &field.ty {
             check_contract_field(field, false)?;
@@ -163,7 +174,12 @@ impl<'a> Lower<'a, '_> {
                 },
             );
         }
-        for (i, (name, field)) in output.fields().ok_or_else(fail)?.iter().enumerate() {
+        let fields = output
+            .fields()
+            .ok_or_else(fail)?
+            .iter()
+            .filter(|(name, _)| UiTarget::from_export(name).is_none());
+        for (i, (name, field)) in fields.enumerate() {
             if let Ty::Verb(event) = &field.ty {
                 let verb = VerbId(self.lock.handlers.active[&format!("provide:{path}.{name}")]);
                 let mut fields = Map::new();
@@ -297,29 +313,25 @@ impl<'a> Lower<'a, '_> {
                 return Err(fail());
             }
         }
-        if !self.lock.views.active.contains_key(&format!("{root}.[UI]"))
-            && output
-                .fields()
-                .and_then(|fs| fs.get("[UI]"))
-                .is_some_and(|f| matches!(f.ty, Ty::Optional(_)))
-        {
+        let default = self.lock.views.active.get(&format!("{root}.[UI]")).copied();
+        let web = self.plan.interface.web_presentation();
+        let field = output.fields().and_then(|fs| fs.get("[UI]"));
+        if default.is_none() && field.is_some_and(|f| !matches!(f.ty, Ty::Optional(_))) {
+            return Err(fail());
+        }
+        let Some(local) = web.or(default.map(ViewId)) else {
+            if field.is_none() {
+                return Err(fail());
+            }
             self.plan.interface.provides.insert(id, def);
             return Ok(());
-        }
+        };
         let alias = ViewId(id.0);
-        let local = ViewId(
-            *self
-                .lock
-                .views
-                .active
-                .get(&format!("{root}.[UI]"))
-                .ok_or_else(fail)?,
-        );
         let row_type = def.queries[&ExportQueryId(id.0)].row_type;
         self.member_view(local, alias, row_type)?;
-        // Several interfaces can share this implementation. Each needs
-        // its view ID for discovery, but name resolution needs one export.
-        if self.plan.interface.provides.is_empty() {
+        // A web adapter is private to the contract. Publishing it as [UI]
+        // would replace an explicit default or invent one on a web-only page.
+        if web.is_none() && self.plan.interface.provides.is_empty() {
             self.plan.interface.outputs.insert(
                 alias,
                 ExportOutput {
@@ -474,4 +486,17 @@ impl<'a> Lower<'a, '_> {
             event: event.id,
         });
     }
+}
+
+#[test]
+fn a_presentation_does_not_change_the_contract_identity() {
+    let mut fields = Fields::new();
+    fields.insert("title".into(), Field::new(Ty::String));
+    let original = Ty::Record(fields.clone().into());
+    let path = contract_path(Some(&original), &original);
+    fields.insert("[UI.terminal]".into(), Field::new(Ty::View));
+    assert_eq!(
+        contract_path(Some(&original), &Ty::Record(fields.into())),
+        path
+    );
 }

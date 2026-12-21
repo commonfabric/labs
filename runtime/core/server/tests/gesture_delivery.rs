@@ -92,6 +92,45 @@ async fn ui_only_shared_click_reaches_server() {
 }
 
 #[tokio::test]
+async fn an_empty_room_keeps_the_checked_scalar_and_list_count_after_a_commit() {
+    let source = r#"
+import {handler, pattern, present, type Default, type PatternState, type Presence, TITLE, UI} from "@commonfabric/pattern-language";
+type Pin = { label: string };
+interface State {
+  pointer: Presence<number>;
+  stored: Default<number, 2>;
+  pins: Default<Pin[], []>;
+}
+const add = handler<void, State>((_, s) => {
+  s.stored++;
+  s.pins.push({ label: "New pin" });
+});
+export const Board = pattern((s: PatternState<State>) => ({
+  [TITLE]: "Board",
+  [UI]: <main>
+    <b>{present(s.pointer).length}</b><span>{s.stored}</span><strong>{s.pins.length}</strong>
+    <button onClick={add(s)}>Add</button>
+  </main>
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let check = |app: &Harness, stored: &str, pins: &str| {
+        for viewer in [0, 1] {
+            let view = app.view(viewer);
+            assert_eq!(view.one("b").text, "0");
+            assert_eq!(view.one("span").text, stored);
+            assert_eq!(view.one("strong").text, pins);
+        }
+    };
+    check(&app, "2", "0");
+    let result = app.fire(0, click("Add")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    check(&app, "3", "1");
+    app.reload(1).await;
+    check(&app, "3", "1");
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn shared_prediction_updates_the_active_conditional_arm() {
     let source = COUNTER
         .replace("return { bump,", "return {")
@@ -1088,6 +1127,11 @@ async fn reviewed_owner_write_consumes_one_durable_claim() {
 }
 
 #[tokio::test]
+async fn reviewed_session_write_uses_the_browser_partition() {
+    reviewed_commit(Reception::Session).await;
+}
+
+#[tokio::test]
 async fn t_label_38_t_client_24_template_review_commits_once_over_the_socket() {
     reviewed_commit(Reception::Template).await;
 }
@@ -1104,13 +1148,15 @@ async fn t_client_67_template_checks_the_exact_signed_component_record() {
 
 enum Reception {
     Export,
+    Session,
     Template,
     Rename,
     Input,
 }
 
 async fn reviewed_commit(case: Reception) {
-    let reviewed = !matches!(case, Reception::Export);
+    let reviewed = !matches!(case, Reception::Export | Reception::Session);
+    let session = matches!(case, Reception::Session);
     let rename = matches!(case, Reception::Rename);
     let component = matches!(case, Reception::Input);
     fn now() -> u64 {
@@ -1144,9 +1190,19 @@ async fn reviewed_commit(case: Reception) {
     export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved}));"#;
     let source = if reviewed {
         r#"import {pattern,handler,UI,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWrite} from "@commonfabric/pattern-language";
-        type State={title:Default<string,"Room">; notes:TrustedActionWrite<{text:string}[],typeof save>;saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save>,{ownerPrincipal:CurrentPrincipal}>};
+        type State={title:Default<string,"Room">; notes:TrustedActionWrite<{text:string}[],typeof save,"Save","Room">;saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","Room">,{ownerPrincipal:CurrentPrincipal}>};
         const save=handler<{},State>((_,s)=>{s.saved="saved";s.notes.push({text:"one"});});
-        export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#
+        export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#
+    } else {
+        source
+    };
+    let scoped;
+    let source = if session {
+        scoped = source
+            .replace("type Cfc,", "type Cfc,type PerSession,")
+            .replace("saved:Cfc<", "saved:PerSession<Cfc<")
+            .replace("CurrentPrincipal}>", "CurrentPrincipal}>>");
+        scoped.as_str()
     } else {
         source
     };
@@ -1161,8 +1217,8 @@ async fn reviewed_commit(case: Reception) {
                     s.saved=detail.value;"#,
             )
             .replace(
-                "<button discloses={[s.title]} onClick={save(s)}>Save</button>",
-                "<cf-input discloses={[s.title]} oncf-submit={save(s)} />",
+                "<button data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Save\" discloses={[s.title]} onClick={save(s)}>Save</button>",
+                "<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Save\" discloses={[s.title]} oncf-submit={save(s)} />",
             );
         component_source.as_str()
     } else {
@@ -1210,10 +1266,33 @@ async fn reviewed_commit(case: Reception) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
-    installed::synthetic(root, 7, &plan);
-    installed::writer(root, 7, 2);
+    if session {
+        use commonfabric_core_ir::plan::Scope;
+        use commonfabric_core_server::{exec_core::Bootstrap, http::PlanAssets};
+
+        assert_eq!(plan.relations[&relation].scope, Scope::PerSession);
+        let path = root.join(format!("{}.plan", hex(&compiled.plan_hash)));
+        std::fs::write(&path, &compiled.plan_bytes).unwrap();
+        installed::seed(
+            root,
+            7,
+            &plan,
+            PlanAssets::load(&[path]).unwrap(),
+            &[1, 2],
+            Bootstrap {
+                inputs: bundle::singleton_inputs(&compiled.updated_lock),
+                ..Default::default()
+            },
+        );
+    } else {
+        installed::synthetic(root, 7, &plan);
+        installed::writer(root, 7, 2);
+    }
     let db = installed::path(root, 7);
     let mut store = Store::open(&db).unwrap();
+    if session {
+        assert!(store.installation(plan.header.lineage).unwrap().is_some());
+    }
     let instance = *store
         .configured_instance(plan.header.lineage)
         .unwrap()
@@ -1241,7 +1320,6 @@ async fn reviewed_commit(case: Reception) {
         .read(|s| Ok(s.image_positions()?.space_position))
         .unwrap();
     store.park().unwrap();
-    let row = session_key(instance, relation, 0);
     let space = installed::id(7);
     let hash = hex(&compiled.plan_hash);
     let mut replay = None;
@@ -1372,7 +1450,12 @@ async fn reviewed_commit(case: Reception) {
             let owner = if reviewed {
                 hex(&instance)
             } else {
-                hex(row.id.as_bytes())
+                let partition = if session {
+                    u32::from_le_bytes(installed::id(signer)[..4].try_into().unwrap()).max(1)
+                } else {
+                    0
+                };
+                hex(session_key(instance, relation, partition).id.as_bytes())
             };
             let digest = if reviewed {
                 hex(&content_hash(br#"[["0","Room"]]"#))

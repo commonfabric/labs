@@ -390,14 +390,21 @@ impl<'a> Checker<'a, '_> {
                         .fields()
                         .ok_or_else(|| self.error(sp.span, "spread requires a record"))?;
                     self.budget.charge(&self.file, items.len())?;
-                    for key in items.keys() {
-                        if declared.contains(key) {
-                            return Err(
-                                self.error(sp.span, &format!("spread overwrites field `{key}`"))
-                            );
+                    if matches!(t, T::Instance(_)) {
+                        // An instance supplies only missing names. Explicit
+                        // fields win on either side of the delegate.
+                        for (name, field) in items {
+                            fs.entry(name.clone()).or_insert_with(|| field.clone());
                         }
+                    } else {
+                        for key in items.keys() {
+                            if declared.contains(key) {
+                                return Err(self
+                                    .error(sp.span, &format!("spread overwrites field `{key}`")));
+                            }
+                        }
+                        fs.extend(items.clone());
                     }
-                    fs.extend(items.clone());
                 }
                 ObjectPropertyKind::ObjectProperty(p) => {
                     if p.method || p.kind != PropertyKind::Init {
@@ -418,7 +425,13 @@ impl<'a> Checker<'a, '_> {
                             };
                         field
                     } else {
-                        if fields.is_some() && !matches!(k.as_str(), "[UI]" | "[TITLE]") {
+                        if fields.is_some()
+                            && !matches!(k.as_str(), "[UI]" | "[TITLE]")
+                            && !self
+                                .facts
+                                .presentations
+                                .contains_key(&(self.file.clone(), p.key.span().start))
+                        {
                             return Err(self.error(p.span, &format!("unexpected field {k}")));
                         }
                         let context = match (&*k, p.value.get_inner_expression()) {
@@ -439,6 +452,14 @@ impl<'a> Checker<'a, '_> {
                             actual.wide()
                         })
                     };
+                    if self
+                        .facts
+                        .presentations
+                        .contains_key(&(self.file.clone(), p.key.span().start))
+                        && !matches!(field.ty, T::View)
+                    {
+                        return Err(self.error(p.span, "expected JSX for a named presentation"));
+                    }
                     if k == "[TITLE]"
                         && (!p.computed
                             || !matches!(field.ty.present().wide(), T::String | T::Undefined))

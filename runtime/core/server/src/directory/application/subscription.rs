@@ -136,12 +136,17 @@ impl Subscription {
         if self.instance != instance || self.hash != installed.hash {
             return None;
         }
-        let image = self.window.recipient.views(sub)?;
-        Some(views::controllers(
+        let mut views = views::controllers(
             &installed.plan,
             self.window.slot,
-            image.keys().map(|key| key.0),
-        ))
+            self.window
+                .recipient
+                .views(sub)
+                .into_iter()
+                .flat_map(|image| image.keys().map(|key| key.0)),
+        );
+        views.insert(self.window.slot);
+        Some(views)
     }
 
     /// Returns only an actual delivered column of the named subscription.
@@ -242,7 +247,7 @@ impl Subscription {
     ) -> Option<Self> {
         let browser = if peer.engine
             && !options.rows
-            && crate::http::root_view(&plan.plan) == Some(ViewId(request.view))
+            && crate::http::presentation(&plan.plan, ViewId(request.view))
             && plan
                 .plan
                 .views

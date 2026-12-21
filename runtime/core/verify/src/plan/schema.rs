@@ -94,7 +94,7 @@ impl<'a> Schema<'a> {
 
     pub fn new(
         plan: &'a ExecutablePlan,
-        imports: &[&'a InstalledPlan],
+        imports: Vec<(PlanHash, &'a ExecutablePlan)>,
         budget: &'a Budget,
     ) -> Check<Self> {
         // Relation order says nothing about row type order. Build the index
@@ -107,10 +107,6 @@ impl<'a> Schema<'a> {
                 }
             }
         }
-        let mut imported = Vec::with_capacity(imports.len());
-        for plan in imports {
-            imported.push((plan.hash, &plan.plan));
-        }
         let mut schema = Self {
             predecessor: false,
             budget,
@@ -120,7 +116,7 @@ impl<'a> Schema<'a> {
             role_query: Cell::new(false),
             runtime_reads: vec![Cell::new(false); plan.functions.len()],
             parameter_reads: vec![Cell::new(0); plan.functions.len()],
-            imports: PlanMap::from_entries(imported),
+            imports: PlanMap::from_entries(imports),
             plan,
             relations_by_row: vec![Vec::new(); plan.types.len()],
             unstorable_types: vec![None; plan.types.len()],

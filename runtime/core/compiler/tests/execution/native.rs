@@ -2240,6 +2240,143 @@ fn inserted_items(changes: impl IntoIterator<Item = render::Change>) -> Vec<(Id,
 }
 
 #[test]
+fn captured_ordered_lists_keep_filtered_leaders_without_recomputing_their_totals() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+        interface Item { rank: number; group: number }
+        interface Part { amount: number }
+        export const Board = pattern((s: PatternState<{
+            items: Item[]; parts: Part[]; minimum: number; offset: number;
+        }>) => {
+            const ranked = s.items.map(r => ({
+                rank: r.rank, group: r.group,
+                total: s.parts.reduce((n, p) => n + p.amount, r.rank),
+            })).toSorted((a, b) => a.rank - b.rank);
+            const shown = ranked.filter(r => r.rank >= s.minimum).map(r => {
+                const first = ranked.find(other => other.group === r.group);
+                return { result: (first?.total ?? 0) + r.rank + s.parts.length + s.offset };
+            });
+            return { [UI]: <ul>{shown.map(r => <li>{r.result}</li>)}</ul> };
+        });
+        "#,
+    );
+    app.set_input("minimum", number(2.));
+    app.set_input("offset", number(100.));
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    for id in 1..=40 {
+        let rank = 40 - id;
+        let label = if rank == 0 {
+            private.clone()
+        } else {
+            app.labels.public()
+        };
+        app.supply(
+            "items",
+            id,
+            &[
+                ("rank", Datum::new(number(rank as f64), label)),
+                ("group", app.value(number((rank % 2) as f64))),
+            ],
+        );
+        app.supply("parts", id + 40, &[("amount", app.value(number(2.)))]);
+    }
+    let view = ViewId(app.lock.views.active[&format!("{}.[UI]/list/0", app.root)]);
+    let query = app.plan.views[&view].query;
+    let mut counts = EvalCounters::default();
+    let output = app.query_output(query, &mut counts);
+    assert_eq!(output.rows.len(), 38);
+    for (rank, row) in (2..40).zip(output.rows) {
+        assert_eq!(row.id, Id::from_bytes([40 - rank; 32]));
+        assert_eq!(
+            *row.fields().unwrap()[&0].value,
+            number(220. + f64::from(rank + rank % 2))
+        );
+        assert_eq!(row.record.label, private);
+    }
+    assert!(matches!(
+        app.query_with_budget(query, &mut EvalCounters::default(), counts.fuel_used - 1),
+        Err(Refusal::Limit)
+    ));
+}
+
+#[test]
+fn captured_lists_with_the_same_shape_keep_their_own_order_and_argument_slots() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+        interface Item { n: number }
+        export const Board = pattern((s: PatternState<{ items: Item[]; factor: number }>) => {
+            const projected = s.items.map(r => ({ n: r.n }));
+            const input = projected;
+            const sorted = input.toSorted((a, b) => a.n - b.n);
+            return { [UI]: <ul>{sorted.map(r =>
+                <li>{r.n > 0 ? (input.at(0)?.n ?? 0) * s.factor + (sorted.at(0)?.n ?? 0) + r.n : 0}</li>
+            )}</ul> };
+        });
+        "#,
+    );
+    app.set_input("factor", number(10.));
+    for (id, n) in [(1, 6.), (2, 2.)] {
+        app.supply("items", id, &[("n", app.value(number(n)))]);
+    }
+    let view = ViewId(app.lock.views.active[&format!("{}.[UI]/list/0", app.root)]);
+    let query = app.plan.views[&view].query;
+    let def = &app.plan.queries[&query];
+    let Operator::Project { sources, .. } = &def.nodes[def.output.node.0 as usize].operator else {
+        panic!("expected a list projection")
+    };
+    assert_eq!(sources.len(), 2);
+    let rows = app.query_output(query, &mut EvalCounters::default()).rows;
+    assert_eq!(rows.len(), 2);
+    for (row, result) in rows.iter().zip([64., 68.]) {
+        assert_eq!(*row.fields().unwrap()[&0].value, number(result));
+    }
+}
+
+#[test]
+fn a_later_window_keeps_the_element_limit_on_a_captured_array() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+        interface Item { n: number }
+        export const Board = pattern((s: PatternState<{ items: Item[] }>) => {
+            const rows = s.items.map(r => ({ n: r.n }));
+            const page = rows.map(r => ({ n: r.n + rows.length })).slice(0, 1);
+            return { [UI]: <ul>{page.map(r => <li>{r.n}</li>)}</ul> };
+        });
+        "#,
+    );
+    let first = app.supply("items", 1, &[("n", app.value(number(4.)))]);
+    for i in 0..4096u32 {
+        let mut id = [0; 32];
+        id[..4].copy_from_slice(&i.to_be_bytes());
+        let key = RowKey {
+            relation: first.relation,
+            id: Id::from_bytes(id),
+        };
+        app.world.rows.insert(key, app.world.rows[&first].clone());
+    }
+    let view = ViewId(app.lock.views.active[&format!("{}.[UI]/list/0", app.root)]);
+    let query = app.plan.views[&view].query;
+    let mut counts = EvalCounters::default();
+    assert!(matches!(
+        app.query_with_budget(query, &mut counts, 1_000_000),
+        Err(Refusal::Limit)
+    ));
+    assert_eq!(
+        counts.limit,
+        Some((commonfabric_core_exec::runtime::Limit::Elements, 4096))
+    );
+}
+
+#[test]
 fn reversed_lists_keep_duplicate_keys_and_observe_each_stage_in_order() {
     for (pipeline, expected) in [
         ("toReversed()", vec![4, 3, 2, 1]),
@@ -4427,11 +4564,11 @@ fn t_label_38_neither_writer_can_commit_without_a_reviewed_event() {
     let mut room = Survey::source(
         r#"import {pattern,handler,UI,type PatternState,type TrustedActionWrite,type WritePolicyAnyOf} from "@commonfabric/pattern-language";
         type Note={text:string};
-        type State={notes:WritePolicyAnyOf<Note[],[TrustedActionWrite<unknown,typeof addNote>,TrustedActionWrite<unknown,typeof other>]>};
+        type State={notes:WritePolicyAnyOf<Note[],[TrustedActionWrite<unknown,typeof addNote,"AddNote","Room">,TrustedActionWrite<unknown,typeof other,"Other","Room">]>};
         const addNote=handler<void,State>((_,s)=>{s.notes.push({text:"one"});});
         const other=handler<void,State>((_,s)=>{s.notes.push({text:"two"});});
         export const Room=pattern((s:PatternState<State>)=>({[UI]:<div>
-            <button onClick={addNote(s)}>One</button><button onClick={other(s)}>Two</button>
+            <button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" onClick={addNote(s)}>One</button><button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Other" onClick={other(s)}>Two</button>
         </div>}));"#,
     );
     let count = room.world.rows.len();

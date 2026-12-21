@@ -10,6 +10,7 @@ pub(super) struct Catalog {
     pub exports: BTreeMap<String, Export>,
     pub address: Address,
     pub plan: Id,
+    pub origins: Option<BTreeMap<String, commonfabric_core_protocol::describe::ExportOrigin>>,
     pub space_plan: Id,
 }
 
@@ -32,7 +33,10 @@ pub(super) fn allowed(e: &Export, d: &Described, scope: &Scope) -> bool {
         return scope.role >= Role::Reader;
     }
     matches!(e.callable, Some(Callable::Meets | Callable::AtCommit))
-        && scope.verbs.contains(&(d.lineage.0, e.name.clone()))
+        && scope.verbs.contains(&(
+            d.origin(&e.name).map_or(d.lineage, |o| o.lineage).0,
+            e.name.clone(),
+        ))
         && !e.requirements.iter().any(|r| match r.as_str() {
             "owner" => scope.role < Role::Owner,
             "writer" => scope.role < Role::Writer,
@@ -213,6 +217,7 @@ impl Catalog {
         let mut catalog = Self {
             tools: BTreeMap::new(),
             exports: BTreeMap::new(),
+            origins: None,
             address: target.clone(),
             plan: [0; 32],
             space_plan: admin.plan_hash.0,
@@ -355,6 +360,7 @@ impl Catalog {
             self.tools.insert(name, item.clone());
             changed.push(item);
         }
+        self.origins = d.origins;
         self.exports = exports;
         Ok(changed)
     }

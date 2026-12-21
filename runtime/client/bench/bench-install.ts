@@ -25,6 +25,7 @@ import {
   decodeServerMessage,
   FrameWriter,
   type ResultValue,
+  type SaveCondition,
   spaceArguments,
   spaceVerbs,
 } from "../src/protocol/mod.ts";
@@ -424,6 +425,7 @@ export async function install(
   const saveCompiled = async (
     driver: RowDriver,
     compiled: Awaited<ReturnType<typeof compile>>,
+    condition: SaveCondition = { kind: "first" },
   ) => {
     const modules: Record<string, string> = JSON.parse(
       await run(build.fixture, ["--modules"], undefined, [
@@ -444,7 +446,7 @@ export async function install(
       },
       "check",
       compiled.hash,
-      { condition: { kind: "first" }, clientEventId: random().toHex() },
+      { condition, clientEventId: random().toHex() },
     );
     if (result.kind !== "accepted" || result.outcome.kind !== "committed") {
       throw new Error("Failed to save pattern " + Deno.inspect(result));
@@ -753,6 +755,25 @@ export async function install(
     credentials: (viewer: number) =>
       JSON.stringify({ seed: secrets[viewer].toHex(), identity, space }),
     servers,
+    /** Saves a verified successor over the installed room without reseeding its rows. */
+    async upgrade(next: Awaited<ReturnType<typeof compile>>, revision: bigint) {
+      await host(source, "upgrade", async (url) => {
+        const driver = await RowDriver.connectDirectory(
+          url,
+          keys[0],
+          identity,
+          space,
+        );
+        try {
+          await saveCompiled(driver, next, {
+            kind: "expectedRevision",
+            revision,
+          });
+        } finally {
+          await driver.close();
+        }
+      });
+    },
     async seed(visit: (url: string) => Promise<void>) {
       await host(source, "seed", visit);
       return await directorySizes(source);
