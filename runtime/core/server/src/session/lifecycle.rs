@@ -548,31 +548,25 @@ impl Deployment {
         router_identity: Option<String>,
         require_binding: bool,
     ) -> Result<Lease, Closing> {
-        if require_binding && (binding.is_none() || !binding_proof_verified) {
+        if (require_binding || delegation.is_some())
+            && (binding.is_none() || !binding_proof_verified)
+        {
             return Err(Closing::Authority);
+        }
+        if let ClientKind::Engine(core) = client_kind
+            && (!core.formats.contains(&1)
+                || !core.profiles.contains(&BOOTSTRAP_EXECUTION_PROFILE.0))
+        {
+            return Err(Closing::Features);
         }
         let time = now();
         let verified = match delegation {
             Some(del) => {
-                let (signer, public_key) = match binding {
-                    Some(b) => (
-                        commonfabric_core_identity::did_from_public_key(&b.public_key),
-                        Some(*b.public_key),
-                    ),
-                    None => {
-                        let signer = if let Some(last) = del.chain.last() {
-                            commonfabric_core_identity::Delegation::decode(last)
-                                .map_err(|_| Closing::Authority)?
-                                .delegate
-                        } else {
-                            commonfabric_core_identity::MlDsa65Did::from_digest(principal.0)
-                        };
-                        (signer, None)
-                    }
-                };
+                let b = binding.ok_or(Closing::Authority)?;
+                let signer = commonfabric_core_identity::did_from_public_key(&b.public_key);
                 let verified = chain::verify_delegated(
                     signer,
-                    public_key,
+                    *b.public_key,
                     &del.chain,
                     del.scope.as_deref(),
                     del.reads_for.as_deref(),

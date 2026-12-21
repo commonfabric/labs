@@ -3593,7 +3593,8 @@ async fn routed_browser_shell_delegated_engine_session_and_rejections() {
         }
         .with_binding_proof(device_proof.clone())
         .with_client_kind(&engine)
-        .with_delegation(&delegation);
+        .with_delegation(&delegation)
+        .unwrap();
 
         let (mut send, recv) = connection.open_bi().await.unwrap();
         send.write_all(&header.encode()).await.unwrap();
@@ -3808,7 +3809,8 @@ export const Page = pattern((_s:PatternState<{}>)=>({
         }
         .with_binding_proof(device_proof.clone())
         .with_client_kind(&engine)
-        .with_delegation(&delegation);
+        .with_delegation(&delegation)
+        .unwrap();
 
         let (mut send, recv) = connection.open_bi().await.unwrap();
         send.write_all(&header_with_reads_for.encode())
@@ -3843,7 +3845,8 @@ export const Page = pattern((_s:PatternState<{}>)=>({
             chain: vec![rep.clone()],
             scope: None,
             reads_for: None,
-        });
+        })
+        .unwrap();
         let (mut send, recv) = connection.open_bi().await.unwrap();
         send.write_all(&header_without_reads_for.encode())
             .await
@@ -3894,7 +3897,8 @@ export const Page = pattern((_s:PatternState<{}>)=>({
             chain: vec![forged_rep],
             scope: None,
             reads_for: None,
-        }),
+        })
+        .unwrap(),
         // Expired delegation
         StreamOpenHeader {
             session_id: [41; 16],
@@ -3910,7 +3914,8 @@ export const Page = pattern((_s:PatternState<{}>)=>({
             chain: vec![expired_rep],
             scope: None,
             reads_for: None,
-        }),
+        })
+        .unwrap(),
         // Wrong header.principal (claims person_seed instead of persona_seed)
         StreamOpenHeader {
             session_id: [42; 16],
@@ -3922,7 +3927,8 @@ export const Page = pattern((_s:PatternState<{}>)=>({
         }
         .with_binding_proof(device_proof.clone())
         .with_client_kind(&engine)
-        .with_delegation(&delegation),
+        .with_delegation(&delegation)
+        .unwrap(),
         // Truncated EXTENSION_DELEGATION on an otherwise valid direct header
         {
             let (persona_binding, persona_proof) =

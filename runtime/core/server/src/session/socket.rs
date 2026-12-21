@@ -1976,7 +1976,8 @@ pub(super) async fn routed(
     let has_proof = header
         .extensions
         .contains_key(&crate::interconnect::EXTENSION_BINDING_PROOF);
-    if (require_session_binding && (header.binding.is_none() || !binding_proof_verified))
+    if ((require_session_binding || delegation.is_some())
+        && (header.binding.is_none() || !binding_proof_verified))
         || (has_proof && !binding_proof_verified)
     {
         let router = router_identity.as_deref().unwrap_or("unknown");

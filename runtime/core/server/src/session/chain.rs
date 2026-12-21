@@ -235,7 +235,7 @@ pub(super) fn verify_session(
         .map_err(|_| invalid)?;
     verify_delegated(
         signer,
-        Some(public_key),
+        public_key,
         &open.chain,
         open.scope.as_deref(),
         reads_for,
@@ -249,7 +249,7 @@ pub(super) fn verify_session(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_delegated(
     signer: MlDsa65Did,
-    public_key: Option<commonfabric_core_identity::PublicKey>,
+    public_key: commonfabric_core_identity::PublicKey,
     chain: &[Vec<u8>],
     scope: Option<&[u8]>,
     reads_for: Option<&[u8]>,
@@ -333,7 +333,7 @@ pub(crate) fn verify_delegated(
         mount_reuse: false,
         validity: 0,
         interaction: None,
-        public_key: public_key.map(Arc::new),
+        public_key: Some(Arc::new(public_key)),
         redaction,
         stated_reads: stated.is_some_and(|s| s.reads.is_some()),
         entries: Default::default(),
