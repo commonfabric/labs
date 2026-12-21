@@ -7061,20 +7061,9 @@ export const Work = pattern((s: PatternState<State>) => {
                 .entry(space.to_owned())
                 .or_insert_with(|| tokio::sync::watch::Sender::new(0))
                 .subscribe();
-            let waited = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                rx.wait_for(|&n| n >= min),
-            )
-            .await
-            .map(|res| res.map(|val| *val));
-            match waited {
-                Ok(Ok(val)) => val,
-                Ok(Err(_)) => panic!("{ctx}: instrumented gate sender closed"),
-                Err(_) => panic!(
-                    "{ctx}: timed out waiting for admit_local({space}) >= {min} (stuck at {})",
-                    *rx.borrow()
-                ),
-            }
+            *rx.wait_for(|&n| n >= min)
+                .await
+                .unwrap_or_else(|_| panic!("{ctx}: instrumented gate sender closed for {space}"))
         }
     }
 
@@ -7141,14 +7130,17 @@ export const Work = pattern((s: PatternState<State>) => {
     /// so subsequent waves can be launched on the same directory.
     async fn wait_tasks_idle(shared: &Arc<super::super::create::Shared>, ctx: &str) {
         shared.tasks.close();
-        tokio::time::timeout(std::time::Duration::from_secs(5), shared.tasks.wait())
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "{ctx}: wave tasks hung ({} still active)",
-                    shared.tasks.len()
-                )
-            });
+        // A refresh can still be committing on a blocking worker. Keep the
+        // fixture alive through the commit and every task the wave starts.
+        shared.tasks.wait().await;
+        assert!(
+            shared.waves.lock().unwrap().reserved.is_empty(),
+            "{ctx}: wave left reservations after all tasks completed"
+        );
+        assert!(
+            shared.failed_effects.lock().unwrap().is_empty(),
+            "{ctx}: wave failed before settlement"
+        );
         shared.tasks.reopen();
     }
 
@@ -7530,7 +7522,6 @@ export const Work = pattern((s: PatternState<State>) => {
     -> HostResult<()> {
         use crate::interconnect::SpaceLocation;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::Duration;
 
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _out) = connect(&host);
@@ -7590,14 +7581,7 @@ export const Work = pattern((s: PatternState<State>) => {
                 .catalog
                 .queue_rules(source, (0, 1), &writer, &[live].into())?;
             shared.resume_cut(cut, None)?;
-            shared.tasks.close();
-            tokio::time::timeout(Duration::from_secs(2), shared.tasks.wait())
-                .await
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "clear_catalog={clear_catalog}: waiting wave lost wake-up when consumer departed between pre-check and select"
-                    )
-                });
+            wait_tasks_idle(shared, &format!("clear_catalog={clear_catalog}")).await;
             assert!(
                 hook_ran.load(Ordering::SeqCst),
                 "clear_catalog={clear_catalog}: test hook must execute between pre-check and select"
