@@ -132,6 +132,62 @@ fn a_button_can_supply_or_omit_an_optional_event_field() {
 }
 
 #[test]
+fn switching_a_null_branch_replaces_the_buttons_and_their_bindings() {
+    let source = r#"
+        import { handler, pattern, type PatternState, type Default, type PerSession, UI }
+            from "@commonfabric/pattern-language";
+        type List = {
+            first: PerSession<Default<boolean, false>>;
+            draft: PerSession<Default<string, "">>;
+        };
+        const flip = handler<void, List>((_, s) => { s.first = !s.first; });
+        const choose = handler<{ title: string }, List>((e, s) => { s.draft = e.title; });
+        export const ListView = pattern((s: PatternState<List>) => {
+            const pick = choose(s);
+            return { [UI]: <div>
+                <button onClick={flip(s)}>Switch</button>
+                {["Red", "Blue"].map(title => s.first
+                    ? <button onClick={() => pick({title})}>{title}</button> : null)}
+                {["Green", "Gold"].map(title => s.first
+                    ? null : <button onClick={() => pick({title})}>{title}</button>)}
+                <p>{s.draft}</p>
+            </div> };
+        });
+    "#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    let mut previous = Vec::new();
+    for (time, titles) in [(2., ["Red", "Blue"]), (3., ["Green", "Gold"])] {
+        let switched = core.submit_with(click(instance), time, Ok).unwrap();
+        assert!(switched.event.is_none());
+        for hidden in previous.drain(..) {
+            assert!(matches!(
+                core.submit_with(click_on(hidden), time, Ok),
+                Err(Refusal::Missing)
+            ));
+        }
+        let buttons: Vec<_> = switched
+            .render
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::SetHole {
+                    instance, value, ..
+                } if matches!(*value.value, Value::Text(_)) => {
+                    Some((instance.clone(), value.value.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), titles.len());
+        for ((button, shown), title) in buttons.into_iter().zip(titles) {
+            assert_eq!(*shown, Value::Text(title.into()));
+            previous.push(button.clone());
+            assert_draft(core.submit_with(click_on(button), time, Ok).unwrap(), title);
+        }
+    }
+}
+
+#[test]
 fn a_bound_verb_receives_a_present_optional_argument() {
     let source = r#"
     import {

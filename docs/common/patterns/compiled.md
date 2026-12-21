@@ -47,6 +47,10 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+To hide a child, use a conditional such as
+`{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
+side. When that side is selected, the child and its controls are absent.
+
 Make changes in synchronous handlers. Type handler and callback parameters
 explicitly. Use string literal unions or tagged records for state variants.
 Binding `add(state)` supplies the state. Returning that binding as `add` also
