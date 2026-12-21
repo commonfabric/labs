@@ -130,7 +130,14 @@ export const M1Tracker = pattern(
       steps: state.steps,
       runScorecards: state.runScorecards,
       pullRequests: mergePullRequests(liveStorePrs, state.githubSnapshotPrs),
-      watchedPrs: state.watchedPrs,
+      watchedPrs: state.watchedPrs.map((w) => ({
+        addedAt: w.addedAt,
+        key: w.key,
+        number: w.number,
+        reason: w.reason,
+        repo: w.repo,
+        track: w.track,
+      })),
       trackedTopics: state.trackedTopics,
       topicRollups: buildTopicRollups(
         state.trackedTopics,

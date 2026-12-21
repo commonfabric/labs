@@ -12,6 +12,8 @@ import {
   encodeLexicalRecord,
   encodePublishGitHubSnapshotArgs,
   encodePublishTopicsSnapshotArgs,
+  extractWindowRecordArray,
+  extractWindowSingletonValue,
   isSessionSelfNote,
   normalizePrNode,
   type RawGraphQlPr,
@@ -285,4 +287,39 @@ test("encodeLexicalRecord encodes nested records in lexical key order for bin/cf
   // Key 15 is "key" and key 24 is "track" in lexical order of the 27 SnapshotPrInput fields.
   assertEquals(snapArgs.pullRequests[0]["15"], "commonfabric/cfs#13510");
   assertEquals(snapArgs.pullRequests[0]["24"], "s3");
+});
+
+test("extractWindowSingletonValue and extractWindowRecordArray decode Watershed cf read deliveries", () => {
+  const rowAddr =
+    "cf://watershed.saga-castor.ts.net/did:peer:3zQmSpace/cfrow1:" +
+    "a".repeat(64);
+  const scalarReply = {
+    status: "first",
+    edits: [
+      { op: "place", address: rowAddr, at: 0 },
+      { op: "update", address: rowAddr, fields: { "1340696417": 1340 } },
+    ],
+  };
+  assertEquals(extractWindowSingletonValue(scalarReply), 1340);
+
+  const arrayReply = {
+    status: "first",
+    edits: [
+      { op: "place", address: rowAddr, at: 0 },
+      {
+        op: "update",
+        address: rowAddr,
+        fields: {
+          "1847756900": [
+            { "6": "top/4271", "7": 4271 },
+            { "6": "top/4554", "7": 4554 },
+          ],
+        },
+      },
+    ],
+  };
+  assertEquals(extractWindowRecordArray(arrayReply), [
+    { "6": "top/4271", "7": 4271 },
+    { "6": "top/4554", "7": 4554 },
+  ]);
 });

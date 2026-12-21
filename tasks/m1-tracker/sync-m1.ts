@@ -27,12 +27,9 @@
  */
 
 import { fromFileUrl } from "@std/path/from-file-url";
-import {
-  assemble,
-  boardFor,
-  cf,
-  row as rowAddressSchema,
-} from "../topics/board.ts";
+import { boardFor, cf, row as rowAddressSchema } from "../topics/board.ts";
+import { Session } from "../topics/session.ts";
+import { discussion, Window } from "../topics/views.ts";
 
 export type TrackId = "m0" | "s1" | "s2" | "s3" | "overlap";
 export type PrState = "open" | "draft" | "merged" | "closed";
@@ -93,7 +90,7 @@ const DEFAULT_REPOS: readonly [string, string][] = [
 const DEFAULT_LOGIN = "mathpirate";
 const LAUNCHER = fromFileUrl(new URL("../../bin/cf", import.meta.url));
 const M1_M0_BRANCH_RE =
-  /^(fable|opus|neon|carbon|hydrogen)\/(m1-s[123]-|m0-|row-)/i;
+  /^(fable|opus|neon|carbon|hydrogen)\/(m1-s[123]-|m1-tracker|m0-|row-)/i;
 
 // Session-note filters tightened so Astra reviews mentioning "CI is green"
 // are never dropped.
@@ -688,6 +685,25 @@ async function listM1PullNumbers(
   return [...nums];
 }
 
+const TRACK_ENUM_BY_ORDINAL: readonly TrackId[] = [
+  "m0",
+  "overlap",
+  "s1",
+  "s2",
+  "s3",
+];
+
+function decodeTrackValue(raw: unknown): TrackId {
+  if (typeof raw === "number" && Number.isInteger(raw)) {
+    return TRACK_ENUM_BY_ORDINAL[raw] ?? "overlap";
+  }
+  const s = String(raw ?? "");
+  if (s === "m0" || s === "s1" || s === "s2" || s === "s3" || s === "overlap") {
+    return s;
+  }
+  return "overlap";
+}
+
 function cfEnvForInstance(
   instance: string,
   keyFile?: string,
@@ -703,18 +719,47 @@ function cfEnvForInstance(
   return env;
 }
 
+/**
+ * Extracts the single projected field value from a `bin/cf read` Window reply
+ * (used for scalar exports like `revision` and singleton derived-array exports
+ * like `watchedPrs` and `topicRollups`).
+ */
+export function extractWindowSingletonValue(reply: unknown): unknown {
+  const rows = new Window().apply(reply);
+  if (rows.length === 0) return undefined;
+  const values = Object.values(rows[0]);
+  return values.length === 1 ? values[0] : rows[0];
+}
+
+/**
+ * Decodes a `bin/cf read` Window reply into plain record objects, supporting
+ * both singleton derived-array exports (`fields: { "<id>": [record, ...] }`)
+ * and multi-row view exports.
+ */
+export function extractWindowRecordArray(
+  reply: unknown,
+): Record<string, unknown>[] {
+  const rows = new Window().apply(reply);
+  if (rows.length === 0) return [];
+  if (rows.length === 1) {
+    const values = Object.values(rows[0]);
+    if (values.length === 1 && Array.isArray(values[0])) {
+      return values[0].filter(
+        (item): item is Record<string, unknown> =>
+          item !== null && typeof item === "object" && !Array.isArray(item),
+      );
+    }
+  }
+  return rows;
+}
+
 async function readInstanceRows(
   instance: string,
   view: string,
   env: Record<string, string>,
 ): Promise<Record<string, unknown>[]> {
   const raw = await runCmd(LAUNCHER, ["read", `${instance}/${view}`], env);
-  const parsed = JSON.parse(raw) as {
-    rows?: { value?: Record<string, unknown> }[];
-  };
-  return (parsed.rows ?? [])
-    .map((r) => r.value)
-    .filter((v): v is Record<string, unknown> => Boolean(v));
+  return extractWindowRecordArray(JSON.parse(raw));
 }
 
 async function syncTopicsFromWatershed(
@@ -723,49 +768,54 @@ async function syncTopicsFromWatershed(
   keyFile?: string,
   dryRun = false,
 ): Promise<void> {
-  const trackedRows = await readInstanceRows(instance, "trackedTopics", env);
   const trackedNumbers = new Set<number>();
-  for (const r of trackedRows) {
-    const num = Number(r["number"] ?? r["2"] ?? 0);
-    if (Number.isSafeInteger(num) && num > 0) trackedNumbers.add(num);
+  try {
+    const rollupRows = await readInstanceRows(instance, "topicRollups", env);
+    for (const r of rollupRows) {
+      const num = Number(r["number"] ?? r["7"] ?? 0);
+      if (Number.isSafeInteger(num) && num > 0) trackedNumbers.add(num);
+    }
+  } catch (err) {
+    console.error(
+      `Warning: could not read topicRollups from instance (using default tracked topics): ${err}`,
+    );
   }
   if (trackedNumbers.size === 0) {
     for (const n of [4271, 4554, 4480, 4616]) trackedNumbers.add(n);
   }
 
   const board = await boardFor(keyFile);
-  const revisionResp = await cf(board, "read", `${board.address}/revision`) as {
-    rows?: { value?: number }[];
-  };
-  const revision = Number(revisionResp.rows?.[0]?.value ?? 0);
-  const [threads, replies, links, mentions] = await Promise.all([
-    cf(board, "read", `${board.address}/topics`),
-    cf(board, "read", `${board.address}/comments`),
-    cf(board, "read", `${board.address}/links`),
-    cf(board, "read", `${board.address}/mentions`),
-  ]) as { rows: { address: string; value: unknown }[] }[];
-  const assembled = assemble([
-    threads.rows,
-    replies.rows,
-    links.rows,
-    mentions.rows,
-  ]);
+  const revision = Number(
+    extractWindowSingletonValue(
+      await cf(board, "read", `${board.address}/revision`),
+    ) ?? 0,
+  );
 
   const payloads: TopicSnapshotPayload[] = [];
-  for (const t of assembled) {
-    const num = Number(t.number);
-    if (!trackedNumbers.has(num)) continue;
-    const cleanBody = t.body.replace(/\s+/g, " ").trim();
-    payloads.push({
-      author: t.createdBy,
-      bodySnippet: cleanBody.length > 220
-        ? `${cleanBody.slice(0, 219)}…`
-        : cleanBody,
-      commentCount: t.comments.length,
-      lastActivityMs: t.lastActivityAt,
-      number: num,
-      title: t.title,
-    });
+  const session = new Session(board);
+  try {
+    for (const num of [...trackedNumbers].sort((a, b) => a - b)) {
+      try {
+        const t = await discussion(session, String(num));
+        const cleanBody = t.body.replace(/\s+/g, " ").trim();
+        payloads.push({
+          author: t.createdBy,
+          bodySnippet: cleanBody.length > 220
+            ? `${cleanBody.slice(0, 219)}…`
+            : cleanBody,
+          commentCount: t.comments.length,
+          lastActivityMs: t.lastActivityAt,
+          number: num,
+          title: t.title,
+        });
+      } catch (err) {
+        console.error(
+          `Warning: could not fetch Watershed Topic top/${num}: ${err}`,
+        );
+      }
+    }
+  } finally {
+    await session[Symbol.asyncDispose]();
   }
 
   const encoded = encodePublishTopicsSnapshotArgs(revision, payloads);
@@ -821,7 +871,7 @@ if (import.meta.main) {
       for (const w of rows) {
         const repo = String(w["repo"] ?? w["4"] ?? "");
         const num = Number(w["number"] ?? w["2"] ?? 0);
-        const track = String(w["track"] ?? w["5"] ?? "overlap") as TrackId;
+        const track = decodeTrackValue(w["track"] ?? w["5"]);
         if (repo && Number.isSafeInteger(num) && num > 0) {
           addWatch(repo, num, track);
         }
