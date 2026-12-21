@@ -1156,7 +1156,10 @@ describe("row-shell-live", () => {
       expect(consumed).toEqual(new Uint8Array(32));
       if (!target) throw new Error("Missing redeemed target");
       await reload(deployment, disk, target, manifest);
-      expect(disk.writes.join("")).not.toContain(url.hash.slice(1));
+      // The tab keeps the link until the join, then nothing holds it (SHARE-27).
+      expect([...disk.data.values()].join("")).not.toContain(
+        url.hash.slice(1),
+      );
     });
   });
 });
