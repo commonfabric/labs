@@ -53,10 +53,13 @@ Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
-Declare a stored collection as `Default<Row[], []>`. Supply starting rows
-through creation inputs or an initializer handler. In a handler, append an
-inline object literal with `rows.push({ flavor: "plum" })` or remove a row
-with `rows.remove(row)`. Never reassign the collection field.
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
+can start a shared collection with public literals such as
+`Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
+policies, scope overrides or field defaults. Passing rows at creation replaces
+the starting rows. Passing `[]` starts empty. In a handler, append an inline
+object literal with `rows.push({ flavor: "pear" })` or remove a row with
+`rows.remove(row)`. Never reassign the collection field.
 
 ## Choose the lifetime and the readers
 

@@ -1695,6 +1695,21 @@ impl SpaceInstance {
         {
             return Err(ReasonClass::Invalid.into());
         }
+        let (descriptor, mut rows) = initial
+            .map(|state| (state.descriptor, state.rows))
+            .unwrap_or_default();
+        let defaults = super::collection_defaults(
+            &self.store,
+            instance,
+            &plan,
+            existence.unwrap_or(0),
+            |input, relation| {
+                derived.contains(&input)
+                    || bindings.contains_key(&input)
+                    || rows.iter().any(|(key, _)| key.relation == relation)
+            },
+        )?;
+        rows.extend(defaults);
         let founder = self.founder;
         // A represented device signs as the person. Retain its identity
         // only on the creation record, never in ordinary event provenance.
@@ -1717,16 +1732,14 @@ impl SpaceInstance {
                 if let Some(class) = existence {
                     writer.label_instance(id, class)?;
                 }
-                if let Some(state) = initial {
-                    if let Some(descriptor) = state.descriptor {
-                        writer.insert_installation(lineage, &descriptor)?;
+                if let Some(descriptor) = descriptor {
+                    writer.insert_installation(lineage, &descriptor)?;
+                }
+                for (key, row) in rows {
+                    if key.lineage != lineage || writer.get(key, &row.id)?.is_some() {
+                        return Err(INVALID);
                     }
-                    for (key, row) in state.rows {
-                        if key.lineage != lineage || writer.get(key, &row.id)?.is_some() {
-                            return Err(INVALID);
-                        }
-                        writer.upsert(key, &row)?;
-                    }
+                    writer.upsert(key, &row)?;
                 }
                 if is_root {
                     writer.initialize_root(Some(founder))?;

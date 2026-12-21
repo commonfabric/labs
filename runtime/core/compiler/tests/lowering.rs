@@ -8747,3 +8747,99 @@ export default pattern((s: PatternState<State>) => {
         }
     ));
 }
+
+#[test]
+fn collection_defaults_require_plain_rows_and_matching_inputs() {
+    use commonfabric_core_ir::plan::{Literal, RowKind};
+    let source = r#"import { type Default, pattern, type PatternState } from "@commonfabric/pattern-language";
+type Book = { title: string; copies: number; read: boolean; status?: "new" | "used" };
+type State = { books: Default<Book[], [{ title: "Dawn"; copies: 2; read: false; status: "new" }, { title: "Dusk"; copies: 1; read: true }]> };
+export default pattern((s: PatternState<State>) => ({ titles: s.books.map(b => b.title) }));"#;
+    let (_, plan) = accepted(&request(source));
+    let (&id, defaults) = plan
+        .interface
+        .collection_defaults
+        .first_key_value()
+        .unwrap();
+    assert_eq!(defaults.rows.len(), 2);
+    for duplicate in [false, true] {
+        let mut changed = plan.clone();
+        let rows = &mut changed
+            .interface
+            .collection_defaults
+            .get_mut(&id)
+            .unwrap()
+            .rows;
+        let Literal::Record { fields } = &mut rows[0] else {
+            panic!()
+        };
+        if duplicate {
+            fields[1].field = fields[0].field;
+        } else {
+            fields.swap(0, 1);
+        }
+        assert!(verify_plan(&changed).is_err());
+    }
+    let mut changed = plan.clone();
+    changed
+        .interface
+        .collection_defaults
+        .get_mut(&id)
+        .unwrap()
+        .rows[0] = Literal::Record { fields: vec![] };
+    assert!(verify_plan(&changed).is_err());
+    let mut changed = plan.clone();
+    changed.inputs.get_mut(&defaults.input).unwrap().default = None;
+    assert!(verify_plan(&changed).is_err());
+    let mut changed = plan.clone();
+    changed.relations.get_mut(&id).unwrap().scope = Scope::PerUser;
+    assert!(verify_plan(&changed).is_err());
+    let mut changed = plan.clone();
+    changed.relations.get_mut(&id).unwrap().kind = RowKind::Statement {
+        subject: *plan.relations[&id].fields.keys().next().unwrap(),
+    };
+    assert!(verify_plan(&changed).is_err());
+    for replacement in [
+        "",
+        "copies: number;",
+        "copies: true;",
+        "copies: 1; other: 2;",
+    ] {
+        let source = source.replace("copies: 2;", replacement);
+        assert!(
+            matches!(
+                compile_in_process(&request(&source)),
+                CompileResponse::Rejected(_)
+            ),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn collection_defaults_reject_collaborative_text_columns() {
+    let source = r#"import { type Default, pattern, type PatternState, type Text } from "@commonfabric/pattern-language";
+type Book = { title: Text };
+type State = { books: Default<Book[], [{ title: "Dawn" }]> };
+export default pattern((s: PatternState<State>) => ({ count: s.books.length }));"#;
+    let diagnostic = refused(&request(source), "Type error");
+    assert!(diagnostic.message.contains("Use string for title"));
+}
+
+#[test]
+fn collection_defaults_reject_linked_children() {
+    let mut request = composites::home();
+    let child = request.modules.get_mut("library.tsx").unwrap();
+    *child = child
+        .replace("type PatternState,", "type PatternState, type Default,")
+        .replace(
+            "items:Favorite[]",
+            r#"items:Favorite[]; books:Default<{title:string}[],[{title:"Dawn"}]>"#,
+        );
+    let diagnostic = refused(&request, "PLAN-50");
+    assert!(
+        diagnostic
+            .message
+            .contains("starting rows require an entry pattern")
+    );
+}

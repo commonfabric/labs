@@ -718,6 +718,7 @@ impl<'a> Schema<'a> {
                 }
             }
         }
+        self.collection_defaults()?;
         for input in self.plan.inputs.values() {
             if matches!(
                 &input.wish,
@@ -767,6 +768,96 @@ impl<'a> Schema<'a> {
                         InvalidInputKind,
                     )?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn collection_defaults(&self) -> Check {
+        if self.plan.interface.collection_defaults.is_empty() {
+            return Ok(());
+        }
+        let mut seen = PlanKeys::new();
+        let mut singletons = PlanKeys::new();
+        for input in self.plan.inputs.values() {
+            if let TypeDef::Reference {
+                kind: RefKind::Writable { row_type, .. },
+            } = self.ty(input.ty)?
+            {
+                singletons.insert(*row_type);
+            }
+        }
+        for (&id, defaults) in &self.plan.interface.collection_defaults {
+            let relation = self.relation(id)?;
+            let input = self.input(defaults.input)?;
+            let Constant::Value {
+                value: Literal::Array { elements },
+                ..
+            } = self.constant(input.default.ok_or(InvalidConstant)?)?
+            else {
+                return Err(InvalidConstant);
+            };
+            require(
+                seen.insert(defaults.input)
+                    && input.kind == InputKind::Value
+                    && input.wish.is_none()
+                    && input.scope.is_none()
+                    && input.requires_integrity.is_none()
+                    && elements.is_empty(),
+                InvalidInputKind,
+            )?;
+            let TypeDef::Array { element } = self.ty(input.ty)? else {
+                return Err(InvalidInputKind);
+            };
+            require(
+                self.reference(*element)?
+                    == &RefKind::RowRef {
+                        row_type: relation.row_type,
+                    },
+                InvalidInputKind,
+            )?;
+            require(
+                relation.kind == RowKind::Record
+                    && relation.scope == Scope::PerSpace
+                    && relation.source == RelationSource::Stored
+                    && relation.owner_column.is_none()
+                    && relation.policies == RelationPolicies::default()
+                    && !singletons.contains(&relation.row_type),
+                InvalidRelationShape,
+            )?;
+            for (&field, def) in &relation.fields {
+                require(
+                    def.storage == StorageClass::Column
+                        && def.nested_path.is_none()
+                        && def.default.is_none()
+                        && def.write_ceiling.is_none()
+                        && def.floor.is_none()
+                        && def.ty.requires_integrity.is_none()
+                        && !self.plan.interface.field_scopes.contains_key(&FieldUse {
+                            relation: id,
+                            field,
+                        })
+                        && matches!(
+                            self.ty(def.ty.ty)?,
+                            TypeDef::Bool
+                                | TypeDef::String
+                                | TypeDef::Number
+                                | TypeDef::Enum { .. }
+                        ),
+                    InvalidRelationShape,
+                )?;
+            }
+            require(!defaults.rows.is_empty(), InvalidConstant)?;
+            for row in &defaults.rows {
+                self.charge(1 + relation.fields.len() + relation.indexes.len())?;
+                let Literal::Record { fields } = row else {
+                    return Err(InvalidConstant);
+                };
+                require(
+                    fields.windows(2).all(|pair| pair[0].field < pair[1].field),
+                    InvalidConstant,
+                )?;
+                self.literal(relation.row_type, row)?;
             }
         }
         Ok(())

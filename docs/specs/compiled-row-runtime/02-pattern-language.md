@@ -297,6 +297,22 @@ State is declared by TypeScript types, and by nothing else.
 
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
+
+  On an entry pattern, `Default<Row[], [{ title: "Dawn" }, { title: "Dusk" }]>`
+  supplies starting rows for an ordinary per-space collection. Each row
+  supplies the required fields. The collection and its columns have no
+  policy or scope overrides. Columns have no defaults and hold strings,
+  numbers, booleans, or string enums. The literal values are public plan
+  data. A pattern declaring starting rows cannot be used as a child, even
+  when its caller supplies the collection.
+  The created rows follow the same labeling and visibility rules as rows
+  supplied at creation.
+
+  An explicit collection argument, including `[]`, replaces the starting
+  rows. Otherwise creation stores them in declaration order in the same
+  transaction as the instance. Equal rows have distinct identities.
+  Removing the last row leaves an empty collection. Reopening the instance
+  or installing a revision leaves the stored collection alone.
 - **LANG-15.** A _statement_ is a row type that extends `Statement`. The
   system records the acting principal as the statement's `issuer` when a
   handler creates it. A handler does not set `issuer`, and only the issuer's
@@ -1340,7 +1356,8 @@ a checker of its own, by the rules of this section.
   are types of the authoring module, and each has the meaning its own
   requirement gives it. The arguments of a scope, default, or policy
   type after its first are declarations and not types of values: a
-  literal type or `[]` for a default (LANG-14), and for a policy a
+  literal type or a tuple of row literals (including `[]`) for a default
+  (LANG-14), and for a policy a
   `readonly` tuple of object types whose fields are literal types and
   subject types of the authoring module, or `typeof h` for a handler `h`
   (LANG-23, LANG-27). The exclusions that follow do not apply to them. A

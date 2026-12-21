@@ -433,6 +433,81 @@ fn policy<T: std::fmt::Debug>(result: Result<T, AdminError>) {
 }
 
 #[test]
+fn starting_rows_inherit_the_instance_floor_and_retry_identity() {
+    use commonfabric_core_kernel::{Atom, Label};
+    let fixture = Fixture::new("starting-rows");
+    let mut space = fixture.create();
+    let mut p = plan();
+    stored(&mut p, &[(F, field(BOOL))]);
+    p.types.push(TypeDef::Reference {
+        kind: RefKind::RowRef { row_type: ROW },
+    });
+    p.types.push(TypeDef::Array { element: TypeId(3) });
+    p.constants.push(Constant::Value {
+        ty: TypeId(4),
+        value: Literal::Array { elements: vec![] },
+    });
+    p.inputs.insert(
+        INPUT,
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: TypeId(4),
+            kind: InputKind::Value,
+            default: Some(ConstantId(0)),
+            requires_integrity: None,
+        },
+    );
+    p.interface.collection_defaults.insert(
+        R,
+        CollectionDefault {
+            input: INPUT,
+            rows: vec![Literal::Record {
+                fields: vec![LiteralField {
+                    field: F.0,
+                    value: Literal::Bool { value: true },
+                }],
+            }],
+        },
+    );
+    install(&mut space, 1, &p, "defaulted");
+    let floor = space
+        .admin_class(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(floor, 0);
+    let create = |space: &mut SpaceInstance| {
+        space
+            .instantiate_resolved(
+                Creation {
+                    session: session(OWNER),
+                    lineage: LINEAGE,
+                    bindings: &BTreeMap::new(),
+                    is_root: false,
+                    now_ms: 101,
+                    operation: Some((&[2; 16], 2)),
+                },
+                &Default::default(),
+                Some(floor),
+                |_, _| Ok(None),
+            )
+            .unwrap()
+            .instance_id
+    };
+    let instance = create(&mut space);
+    assert_eq!(create(&mut space), instance);
+    let rows = space.store().read(|s| s.scan_relation(REL)).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.owner, *instance.as_bytes());
+    assert_eq!(row.labels.existence, floor);
+    assert_eq!(row.field_labels[&F.0], floor);
+    assert_eq!(row.visibility[&Index::Owner], floor);
+}
+
+#[test]
 fn conditional_saves_detect_handler_and_comment_edits_in_either_order() {
     for changed in [true, false] {
         for first in [2, 3] {

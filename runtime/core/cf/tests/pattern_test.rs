@@ -708,6 +708,48 @@ export const anchors = test("comment range", (t) => {
 }
 
 #[test]
+fn starting_rows_are_independent_and_can_be_overridden_or_removed() {
+    let dir = scenario(
+        r#"import { type Default, handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+type Book = { title: string };
+type State = { books: Default<Book[], [{ title: "Dawn" }, { title: "Dawn" }, { title: "Dusk" }]> };
+const remove = handler<void, State>((_, s) => {
+  const first = s.books.at(0);
+  if (first !== undefined) s.books.remove(first);
+});
+const add = handler<void, State>((_, s) => { s.books.push({ title: "Night" }); });
+export default pattern((s: PatternState<State>) => ({
+  remove: remove(s), add: add(s), titles: s.books.map(b => b.title),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Books from "./main.tsx";
+export const setup = test("starting rows", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const shelf = Books({});
+  const empty = Books({ books: [] });
+  const supplied = Books({ books: [{ title: "Noon" }] });
+  return [
+    ada.sees(shelf.titles, ["Dawn", "Dawn", "Dusk"]),
+    ada.sends(shelf.remove, undefined),
+    ben.sees(shelf.titles, ["Dawn", "Dusk"]),
+    ada.sends(shelf.remove, undefined),
+    ada.sends(shelf.remove, undefined),
+    ben.sees(shelf.titles, []),
+    ada.sends(shelf.add, undefined),
+    ben.sees(shelf.titles, ["Night"]),
+    ada.sees(empty.titles, []),
+    ada.sees(supplied.titles, ["Noon"]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS starting rows\n"
+    );
+}
+
+#[test]
 fn seeds_default_collections_and_sends_record_arrays() {
     let dir = scenario(
         r#"import { type Default, handler, pattern, type PatternState } from "@commonfabric/pattern-language";
