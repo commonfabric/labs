@@ -1164,6 +1164,42 @@ impl Subscription {
                     projection.historical.as_deref_mut(),
                     dependencies,
                 )?
+            } else if browser
+                && plan.inputs.values().any(|input| {
+                    input.wish.is_none()
+                        && matches!(plan.types[input.ty.0 as usize], TypeDef::Array { .. })
+                })
+            {
+                // A list over an array field reads through an input operator,
+                // even on a root without members. Resolve its rows in the
+                // viewer's snapshot so the membership label survives an empty list.
+                let (mut views, _) = super::cursor::mounted(plan, request.view, false)?;
+                views.insert(request.view);
+                let mut lists = views
+                    .iter()
+                    .map(|id| &plan.views[id])
+                    .filter(|view| {
+                        plan.queries[&view.query].nodes.iter().any(|node| {
+                            matches!(&node.operator, Operator::Input { input, arguments }
+                            if arguments.is_empty() && plan.inputs[input].wish.is_none())
+                        })
+                    })
+                    .peekable();
+                if lists.peek().is_some() {
+                    assets_for_members = windows.assets(live, installed.hash)?;
+                    Some(Members::Configured(
+                        crate::exec_core::Provider::arrays(
+                            &eval,
+                            &assets_for_members,
+                            Id::from_bytes(policy.instance),
+                            labels,
+                            lists,
+                        )
+                        .ok()?,
+                    ))
+                } else {
+                    None
+                }
             } else {
                 None
             };
