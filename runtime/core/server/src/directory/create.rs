@@ -256,7 +256,12 @@ impl SpaceSlot {
         let directory = live.application.directory.clone();
         let id = live.core.space_id();
         match apply(*live) {
-            Ok(live) => self.live = Some(Box::new(live)),
+            Ok(mut live) => {
+                if let Some(engine) = &mut live.engine {
+                    engine.queue_missing_requests(&mut live.application);
+                }
+                self.live = Some(Box::new(live));
+            }
             Err(mut error) => {
                 self.readers.lock().unwrap().take();
                 if let Some(panic) = error.downcast_mut::<super::engine::EnginePanic>() {
@@ -1534,6 +1539,10 @@ impl SpaceSlot {
 }
 
 impl Shared {
+    pub(super) fn effects_for(&self, id: SpaceId) -> Arc<Effects> {
+        self.effects.select(id)
+    }
+
     pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
         let Ok(_permit) = self.admit_local(id) else {
             return false;
@@ -2070,7 +2079,7 @@ impl Shared {
         let reader = store.reader()?;
         store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, &self.policy)?;
-        application.effects = self.effects.select(id);
+        application.effects = self.effects_for(id);
         let mut core = SpaceInstance::create(
             store,
             space_instance::Genesis {

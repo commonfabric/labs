@@ -439,6 +439,10 @@ fn a_damaged_module_fails_only_the_source_read() {
     drop(db);
     let store = Store::open(&path).unwrap();
     assert_eq!(store.retained_plans().unwrap(), std::slice::from_ref(&plan));
+    assert_eq!(
+        store.source_bundle_hash(hash(&plan)).unwrap(),
+        Some(files.record("compiler").unwrap().bundle_hash)
+    );
     assert!(store.source_bundle(hash(&plan)).is_err());
 }
 
@@ -449,6 +453,7 @@ fn a_legacy_plan_migrates_on_a_read_lease_without_acquiring_source() {
     let mut store = Store::open(&path).unwrap();
     let plan = plan();
     store.install_plan(&plan).unwrap();
+    assert_eq!(store.source_bundle_hash(hash(&plan)).unwrap(), None);
     assert_eq!(store.source_bundle(hash(&plan)).unwrap(), None);
     store.park().unwrap();
     Connection::open(&path)

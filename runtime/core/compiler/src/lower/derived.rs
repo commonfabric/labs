@@ -171,8 +171,12 @@ impl Lower<'_, '_> {
             matches!(p.source, ParameterSource::Input { input }
             if self.plan.inputs[&input].scope == Some(Scope::PerSession))
         }) {
-            return Err(self.graph.error(file, span, "CLIENT-56",
-                "Reactive rules cannot read `PerSession` state. Use `PerUser` or `PerSpace` state, or submit the draft from an event handler."));
+            return Err(self.graph.error(
+                file,
+                span,
+                "CLIENT-56",
+                crate::Diagnostic::SESSION_REQUEST,
+            ));
         }
         let row = projection.push(
             row_type,

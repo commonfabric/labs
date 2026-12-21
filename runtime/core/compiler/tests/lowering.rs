@@ -1358,6 +1358,70 @@ export const App=pattern((s:PatternState<Counter>)=>({[UI]:<Button count={s.coun
 }
 
 #[test]
+fn child_handler_keeps_the_parents_supplied_state() {
+    use commonfabric_core_ir::plan::{Binding, InputId, TemplateNode};
+    let (app, plan) = linked(&request(
+        r#"
+        import {UI,pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+        interface Counter {count:Default<number,0>; other:Default<number,1>}
+        const increment=handler<void,Counter>((_,s)=>{s.count+=1;});
+        export const Button=pattern((s:PatternState<Counter>)=>({
+            [UI]:<button onClick={increment(s)}>{s.count}</button>
+        }));
+        export const App=pattern((s:PatternState<Counter>)=>({[UI]:<Button count={s.count} other={s.other}/>}));
+    "#,
+    ));
+    let child = child_plan(&app, "Button");
+    let TemplateNode::Application { bindings, .. } = &plan.templates.values().next().unwrap().root
+    else {
+        panic!()
+    };
+    let handler = child.handlers.values().next().unwrap();
+    let state =
+        |name: &str| InputId(app.updated_lock.exports.active[&format!("state:entry#{name}.other")]);
+    assert!(handler.state.values().any(|&id| id == state("Button")));
+    assert_eq!(
+        bindings[&state("Button")],
+        Binding::Input {
+            input: state("App")
+        }
+    );
+}
+
+#[test]
+fn child_verb_captures_only_the_compacted_handler_arguments() {
+    use commonfabric_core_ir::plan::{Binding, InputId, ParameterId, TemplateNode};
+    let (app, plan) = linked(&request(
+        r#"
+        import {UI,pattern,handler,type PatternState,type Default,type Verb} from '@commonfabric/pattern-language';
+        interface Counter {a:Default<number,1>; count:Default<number,0>}
+        const increment=handler<{n:number},Counter>(({n},s)=>{if (s.count===0) s.count=n;});
+        export const Button=pattern((s:PatternState<{add:Verb<{n:number}>}>)=>({
+            [UI]:<button onClick={()=>s.add({n:1})}>Add</button>
+        }));
+        export const App=pattern((s:PatternState<Counter>)=>({[UI]:<Button add={increment(s)}/>}));
+    "#,
+    ));
+    let TemplateNode::Application { bindings, .. } = &plan.templates.values().next().unwrap().root
+    else {
+        panic!()
+    };
+    let input = InputId(app.updated_lock.exports.active["input:entry#Button.add"]);
+    let Binding::Verb { handler, state } = &bindings[&input] else {
+        panic!()
+    };
+    let count = InputId(app.updated_lock.exports.active["state:entry#App.count"]);
+    assert_eq!(
+        plan.handlers[handler].state,
+        [(ParameterId(1), count)].into()
+    );
+    assert_eq!(
+        *state,
+        [(ParameterId(1), Binding::Input { input: count })].into()
+    );
+}
+
+#[test]
 fn two_named_slots_keep_their_ids_when_reordered() {
     let mut req = request(
         r#"
@@ -4347,6 +4411,155 @@ fn exchange_implementation_identity_is_the_defining_export_even_with_matching_bo
 }
 
 #[test]
+fn session_handlers_omit_only_unused_default_state() {
+    use commonfabric_core_ir::plan::{InputId, ParameterId, Prediction, TemplateNode};
+    let src = r#"
+    import {handler,pattern,UI,type PatternState,type Confidential,type CurrentPrincipal,
+        type Default,type PerUser,type PerSession} from '@commonfabric/pattern-language';
+    type Private=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+    type S={a:Default<number,0>; b:PerUser<Confidential<Default<number,0>,Private>>; draft:PerSession<Default<number,0>>};
+    const set=handler<void,S>((_,s)=>{BODY});
+    export const App=pattern((s:PatternState<S>)=>({set:set(s),[UI]:<button onClick={set(s)}>Set</button>}));
+    "#;
+    for body in [
+        "s.draft=1;",
+        "if(s.draft===0) throw new Error('invalid'); s.draft=1;",
+        "if(s.draft>0){if(s.draft>1){s.draft=2;}}",
+        "let total=0; for(const i of [1,2]) {if(i>1) total+=i;} s.draft=total;",
+        "function setDraft(n:number){if(n>0) s.draft=n;} setDraft(1);",
+    ] {
+        let source = src.replace("BODY", body);
+        let (compiled, plan) = accepted(&request(&source));
+        let narrow = source.replace(
+            "handler<void,S>",
+            "handler<void,{draft:PerSession<Default<number,0>>}>",
+        );
+        let (expected, _) = accepted(&request(&narrow));
+        assert_eq!(compiled.plan_bytes, expected.plan_bytes, "{body}");
+        let handler = plan.handlers.values().next().unwrap();
+        let draft = InputId(compiled.updated_lock.exports.active["state:entry#App.draft"]);
+        assert_eq!(handler.state, [(ParameterId(1), draft)].into(), "{body}");
+        let function = &plan.functions[handler.function.0 as usize];
+        assert_eq!(function.body.parameters.len(), 2);
+        assert_eq!(function.body.parameters[0], handler.argument_row_type);
+        assert!(
+            handler
+                .effects
+                .writes_through_parameters
+                .contains_key(&ParameterId(1))
+        );
+        let TemplateNode::Element { events, .. } = &plan.templates.values().next().unwrap().root
+        else {
+            panic!()
+        };
+        assert_eq!(
+            events.values().next().unwrap().prediction,
+            Prediction::SessionLocal
+        );
+    }
+}
+
+#[test]
+fn captured_state_keeps_the_read_and_write_on_distinct_fields() {
+    use commonfabric_core_ir::plan::{InputId, ParameterId};
+    let (app, plan) = accepted(&request(
+        r#"
+        import {UI,pattern,handler,type PatternState,type Default,type PerSession} from '@commonfabric/pattern-language';
+        type Draft=PerSession<Default<number,0>>;
+        type State={first:Draft; middle:Draft; second:Draft};
+        const update=handler<{n:number},State>(({n},s)=>{
+            function store(value:number) {
+                if (value>0) {
+                    if (s.first>value) s.second=s.first;
+                }
+            }
+            store(n);
+        });
+        export const App=pattern((s:PatternState<State>)=>({
+            [UI]:<button onClick={()=>update(s)({n:1})}>Update</button>
+        }));
+    "#,
+    ));
+    let handler = plan.handlers.values().next().unwrap();
+    let input =
+        |name: &str| InputId(app.updated_lock.exports.active[&format!("state:entry#App.{name}")]);
+    assert_eq!(
+        handler.state,
+        [
+            (ParameterId(1), input("first")),
+            (ParameterId(2), input("second"))
+        ]
+        .into()
+    );
+    let reads = &handler.effects.reads.through_parameters;
+    let writes = &handler.effects.writes_through_parameters;
+    assert!(reads.keys().copied().eq([ParameterId(1)]));
+    assert!(writes.keys().copied().eq([ParameterId(2)]));
+
+    // Both paths transfer the same live slots and observe their labels.
+    let caller = &plan.functions[handler.function.0 as usize];
+    let helper = caller.calls.iter().next().unwrap();
+    let body = &plan.functions[helper.0 as usize].body;
+    let (yes, no) = body
+        .instructions
+        .iter()
+        .find_map(|i| match &i.operation {
+            Operation::If { yes, no, .. } => Some((yes, no)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(yes.arguments, no.arguments);
+    assert!(no.arguments.len() >= body.parameters.len());
+}
+
+#[test]
+fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
+    use commonfabric_core_ir::plan::{InputId, Prediction, TemplateNode};
+    let src = r#"
+    import {handler,pattern,UI,type PatternState,type Default,type PerSession,type Wish,type Writable,
+        type RequiresIntegrity,type Principal,type CurrentPrincipal} from '@commonfabric/pattern-language';
+    type S={a:Default<number,0>; b:FIELD; draft:PerSession<Default<number,0>>};
+    const set=handler<void,S>((_,s)=>{BODY s.draft=1;});
+    export const App=pattern((s:PatternState<S>)=>({set:set(s),[UI]:<button onClick={set(s)}>Set</button>}));
+    "#;
+    for (field, body) in [
+        ("number", ""),
+        ("Principal", ""),
+        ("Writable<Default<number,1>>", ""),
+        ("Wish<number,'home','x'>", ""),
+        (
+            "RequiresIntegrity<Default<number,1>,readonly [{kind:'authored-by';subject:CurrentPrincipal}]>",
+            "",
+        ),
+        ("Default<number,1>", "const ignored=s.b;"),
+        ("Default<number,1>", "if (s.draft>0) {s.b=1;}"),
+    ] {
+        let (compiled, plan) =
+            accepted(&request(&src.replace("FIELD", field).replace("BODY", body)));
+        let handler = plan.handlers.values().next().unwrap();
+        let prefix = if field.starts_with("Wish") {
+            "input"
+        } else {
+            "state"
+        };
+        let other = InputId(compiled.updated_lock.exports.active[&format!("{prefix}:entry#App.b")]);
+        assert_eq!(handler.state.len(), 2, "{field} {body}");
+        assert!(handler.state.values().any(|&input| input == other));
+        if !body.is_empty() || prefix == "input" {
+            let TemplateNode::Element { events, .. } =
+                &plan.templates.values().next().unwrap().root
+            else {
+                panic!()
+            };
+            assert_ne!(
+                events.values().next().unwrap().prediction,
+                Prediction::SessionLocal
+            );
+        }
+    }
+}
+
+#[test]
 fn session_local_needs_only_session_state_and_no_server_authority() {
     use commonfabric_core_ir::plan::{Prediction, TemplateNode};
     let source = r#"
@@ -5611,6 +5824,51 @@ fn t_lang_28_presence_is_local_until_a_stored_drop() {
     accepted(&request(
         &src.replace("Presence<number>", "Presence<Default<number,1>>"),
     ));
+}
+
+#[test]
+fn t_lang_28_closed_presence_region_keeps_the_durable_projection() {
+    use commonfabric_core_ir::plan::{ParameterSource, ViewId};
+    let source = r#"
+        import {pattern,present,type Presence,type PatternState,type Default,UI} from '@commonfabric/pattern-language';
+        interface State { status:Presence<string>; saved:Default<string,'ready'> }
+        export default pattern((s:PatternState<State>)=>{
+            const busy=present(s.status).filter(e=>e.value==='busy');
+            return {[UI]:<main>{s.saved}{s.saved==='ready' && <section>
+                {busy.length===0 && <p role="status">Nobody</p>}
+            </section>}</main>};
+        });
+    "#;
+    let (compiled, plan) = accepted(&request(source));
+    let view = ViewId(compiled.updated_lock.views.active[&format!("{}.[UI]", compiled.root)]);
+    let root = &plan.queries[&plan.views[&view].query];
+    assert!(
+        root.parameters
+            .iter()
+            .any(|p| matches!(p.source, ParameterSource::Input { .. }))
+    );
+    assert!(root.presence_fields(&plan).is_empty());
+    let child = plan.views.iter().find(|(id, _)| **id != view).unwrap().1;
+    let local = &plan.queries[&child.query];
+    assert_eq!(local.presence_fields(&plan).len(), 1);
+    assert!(local.parameters.is_empty());
+    let mut checked = request(source);
+    checked.lock_mode = LockMode::Check;
+    checked.lock = Some(compiled.updated_lock.clone());
+    assert_eq!(accepted(&checked).0.plan_bytes, compiled.plan_bytes);
+    for mixed in [
+        source.replace("busy.length===0", "busy.length===s.saved.length"),
+        source.replace("Nobody", "{s.saved}"),
+    ] {
+        let (_, plan) = accepted(&request(&mixed));
+        assert_eq!(plan.views.len(), 1);
+        assert_eq!(
+            plan.queries[&plan.views.values().next().unwrap().query]
+                .presence_fields(&plan)
+                .len(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -8746,4 +9004,100 @@ export default pattern((s: PatternState<State>) => {
             kind: RefKind::Instance { .. }
         }
     ));
+}
+
+#[test]
+fn collection_defaults_require_plain_rows_and_matching_inputs() {
+    use commonfabric_core_ir::plan::{Literal, RowKind};
+    let source = r#"import { type Default, pattern, type PatternState } from "@commonfabric/pattern-language";
+type Book = { title: string; copies: number; read: boolean; status?: "new" | "used" };
+type State = { books: Default<Book[], [{ title: "Dawn"; copies: 2; read: false; status: "new" }, { title: "Dusk"; copies: 1; read: true }]> };
+export default pattern((s: PatternState<State>) => ({ titles: s.books.map(b => b.title) }));"#;
+    let (_, plan) = accepted(&request(source));
+    let (&id, defaults) = plan
+        .interface
+        .collection_defaults
+        .first_key_value()
+        .unwrap();
+    assert_eq!(defaults.rows.len(), 2);
+    for duplicate in [false, true] {
+        let mut changed = plan.clone();
+        let rows = &mut changed
+            .interface
+            .collection_defaults
+            .get_mut(&id)
+            .unwrap()
+            .rows;
+        let Literal::Record { fields } = &mut rows[0] else {
+            panic!()
+        };
+        if duplicate {
+            fields[1].field = fields[0].field;
+        } else {
+            fields.swap(0, 1);
+        }
+        assert!(verify_plan(&changed).is_err());
+    }
+    let mut changed = plan.clone();
+    changed
+        .interface
+        .collection_defaults
+        .get_mut(&id)
+        .unwrap()
+        .rows[0] = Literal::Record { fields: vec![] };
+    assert!(verify_plan(&changed).is_err());
+    let mut changed = plan.clone();
+    changed.inputs.get_mut(&defaults.input).unwrap().default = None;
+    assert!(verify_plan(&changed).is_err());
+    let mut changed = plan.clone();
+    changed.relations.get_mut(&id).unwrap().scope = Scope::PerUser;
+    assert!(verify_plan(&changed).is_err());
+    let mut changed = plan.clone();
+    changed.relations.get_mut(&id).unwrap().kind = RowKind::Statement {
+        subject: *plan.relations[&id].fields.keys().next().unwrap(),
+    };
+    assert!(verify_plan(&changed).is_err());
+    for replacement in [
+        "",
+        "copies: number;",
+        "copies: true;",
+        "copies: 1; other: 2;",
+    ] {
+        let source = source.replace("copies: 2;", replacement);
+        assert!(
+            matches!(
+                compile_in_process(&request(&source)),
+                CompileResponse::Rejected(_)
+            ),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn collection_defaults_reject_collaborative_text_columns() {
+    let source = r#"import { type Default, pattern, type PatternState, type Text } from "@commonfabric/pattern-language";
+type Book = { title: Text };
+type State = { books: Default<Book[], [{ title: "Dawn" }]> };
+export default pattern((s: PatternState<State>) => ({ count: s.books.length }));"#;
+    let diagnostic = refused(&request(source), "Type error");
+    assert!(diagnostic.message.contains("Use string for title"));
+}
+
+#[test]
+fn collection_defaults_reject_linked_children() {
+    let mut request = composites::home();
+    let child = request.modules.get_mut("library.tsx").unwrap();
+    *child = child
+        .replace("type PatternState,", "type PatternState, type Default,")
+        .replace(
+            "items:Favorite[]",
+            r#"items:Favorite[]; books:Default<{title:string}[],[{title:"Dawn"}]>"#,
+        );
+    let diagnostic = refused(&request, "PLAN-50");
+    assert!(
+        diagnostic
+            .message
+            .contains("starting rows require an entry pattern")
+    );
 }

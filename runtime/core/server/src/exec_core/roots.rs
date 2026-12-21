@@ -1020,6 +1020,7 @@ impl BrowserBindings {
     pub(super) fn install_roots(&mut self, store: &mut Store) -> HostResult<()> {
         store.prepare_instances()?;
         let mut instances = Vec::new();
+        let mut rows = Vec::new();
         for (&hash, asset) in self.assets.installed_plans() {
             let lineage = asset.installed.verified().header.lineage;
             let Some(state) = self.configured_state(lineage) else {
@@ -1030,12 +1031,25 @@ impl BrowserBindings {
                 lineage,
                 self.identity.as_ref().ok_or("Missing mint")?,
             )?;
-            instances.push(Instance {
+            let instance = Instance {
                 id: Id::from_bytes(state.owner),
                 plan: hash,
                 lineage,
                 owner: None,
-            });
+            };
+            let plan = asset.installed.verified().executable();
+            if !plan.interface.collection_defaults.is_empty()
+                && store.read(|s| s.instance(instance.id))?.is_none()
+            {
+                rows.extend(commonfabric_core_exec::space_instance::collection_defaults(
+                    store,
+                    instance,
+                    plan,
+                    0,
+                    |_, relation| state.rows.iter().any(|row| row.relation == relation.0),
+                )?);
+            }
+            instances.push(instance);
         }
         self.roots.roles = self.roots.roles.clone().with_members(store.members());
         let owner = store.root_founder()?;
@@ -1047,6 +1061,9 @@ impl BrowserBindings {
             let new = w.initialize_root(owner)?;
             for instance in &instances {
                 w.install_root_candidate(*instance)?;
+            }
+            for (key, row) in rows {
+                w.upsert(key, &row)?;
             }
             if new
                 && self.directory_instances.is_none()

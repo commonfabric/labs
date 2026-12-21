@@ -253,7 +253,10 @@ cf read "$app/count"
   Resolving names requires access to the saved source lock. Use numeric IDs
   when the lock is unavailable. Array inputs take JSON arrays of the declared
   element type. For example, a `Principal[]` role takes an array of principal
-  DID strings. For an empty collection, pass `[]`. For
+  DID strings. To replace a collection's starting rows, supply an array of
+  records keyed by the decimal field IDs in the saved lock. For example,
+  `--bindings '{"books":[{"5":"Dawn"}]}'` supplies a book whose title field
+  has ID 5. For an empty collection, pass `[]`. For
   example, FabriChat accepts `--bindings '{"attachments":[]}'` or, when its
   lock assigns that input ID 1807219663, `--bindings '{"1807219663":[]}'`.
   `--root` makes the new instance the root.

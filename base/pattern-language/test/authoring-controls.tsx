@@ -6,8 +6,10 @@ import {
   type Default,
   type FieldAnchors,
   handler,
+  type Presence,
   type Text,
   type TextRange,
+  type Verb,
 } from "@commonfabric/pattern-language";
 
 type Picked = { picked: string; count: number };
@@ -175,3 +177,50 @@ export const sharedEditor = (body: Text, range: TextRange) => (
 
 // @ts-expect-error An ordinary string has no version.
 export const unboundEditor = <cf-code-editor $value="plain" />;
+
+/** Native inputs supply the field that the person edited. */
+export const inputControls = (
+  state: Picked,
+  check: Verb<{ checked: boolean }>,
+  kind: Verb<{ type: string }>,
+  price: Verb<{ value: number }>,
+  presence: Presence<string>,
+  checked: Presence<{ checked: boolean }>,
+  value: Presence<{ value: string }>,
+  inputType: Presence<{ type: string }>,
+) => (
+  <div>
+    <input onInput={needsValue(state)} />
+    <input type="number" onInput={needsValue(state)} />
+    <input type="checkbox" onInput={check} />
+    <input type="radio" onInput={check} />
+    <input type="rAdIo" onInput={check} />
+    <input type={state.picked} onInput={kind} />
+    <input type="text" onInput={clear(state)} />
+    <input onInput={() => clear(state)()} />
+    <input onInput={presence} />
+    <input type="number" onInput={value} />
+    <input type="ChEcKbOx" onInput={checked} />
+    <input type={state.picked} onInput={inputType} />
+    {/* @ts-expect-error A number input still supplies a string. */}
+    <input type="number" onInput={price} />
+    {/* @ts-expect-error A checkbox supplies checked. */}
+    <input type="checkbox" onInput={needsValue(state)} />
+    {/* @ts-expect-error A radio button cannot publish a text value. */}
+    <input type="RADIO" onInput={presence} />
+    {/* @ts-expect-error A dynamic type has no fixed value for presence. */}
+    <input type={state.picked} onInput={presence} />
+    {/* @ts-expect-error Only checkable inputs publish a check mark. */}
+    <input type="number" onInput={checked} />
+    {/* @ts-expect-error A compiled binding has no access to the DOM event. */}
+    <input onInput={(_event: Event) => clear(state)()} />
+    {/* @ts-expect-error Text inputs supply value. */}
+    <input onInput={check} />
+    {/* @ts-expect-error A dynamic type can switch to a radio button. */}
+    <input type={state.picked} onInput={needsValue(state)} />
+    {/* @ts-expect-error A dynamic type can switch to a text input. */}
+    <input type={state.picked} onInput={check} />
+    {/* @ts-expect-error Inputs supply no label. */}
+    <input onInput={pickLabel(state)} />
+  </div>
+);

@@ -6,6 +6,7 @@ use commonfabric_core_ir::plan::Function;
 mod application;
 mod guest;
 mod list;
+mod presence;
 mod selection;
 mod style;
 
@@ -794,6 +795,44 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
+    // A closed application has no source arrays or parameters. Its
+    // function can still depend on the queries it reads.
+    fn closed_query(
+        &mut self,
+        query: QueryId,
+        row_type: TypeId,
+        function: FunctionId,
+        inputs: Set<ViewInput>,
+    ) {
+        let node = NodeId(0);
+        self.plan.queries.insert(
+            query,
+            QueryDef {
+                parameters: vec![],
+                nodes: vec![QueryNode {
+                    row_type,
+                    operator: Operator::Apply {
+                        sources: vec![],
+                        function,
+                    },
+                }],
+                output: QueryEdge { node, row_type },
+                viewer_dependent: false,
+                inputs,
+                identity: ElementIdentity::Untraced,
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+                guards: vec![],
+            },
+        );
+        for target in [
+            LabelTarget::ElementOrder { query, node },
+            LabelTarget::ElementExistence { query, node },
+        ] {
+            self.plan.labels.insert(target, LabelExpr::Dynamic);
+        }
+    }
+
     /// Mounts one provider projection behind a parameterless interface row.
     /// The nested view owns the typed holes, captures and region selectors,
     /// which can differ even between providers of the same interface.
@@ -817,33 +856,7 @@ impl<'a> Lower<'a, '_> {
             value: Some(rows.id),
         };
         let function = self.finish(frame, rows.ty, false)?;
-        let node = NodeId(0);
-        self.plan.queries.insert(
-            query,
-            QueryDef {
-                parameters: vec![],
-                nodes: vec![QueryNode {
-                    row_type,
-                    operator: Operator::Apply {
-                        sources: vec![],
-                        function,
-                    },
-                }],
-                output: QueryEdge { node, row_type },
-                viewer_dependent: false,
-                inputs: Set::new(),
-                identity: ElementIdentity::Untraced,
-                row_set_mode: RowSetMode::Strict,
-                evaluation: Evaluation::Recompute,
-                guards: vec![],
-            },
-        );
-        for target in [
-            LabelTarget::ElementOrder { query, node },
-            LabelTarget::ElementExistence { query, node },
-        ] {
-            self.plan.labels.insert(target, LabelExpr::Dynamic);
-        }
+        self.closed_query(query, row_type, function, Set::new());
         let view = &self.plan.views[&local];
         let item = view
             .template
@@ -965,9 +978,18 @@ impl<'a> Lower<'a, '_> {
             }
             _ => return Err(f.fail("expected a conditional JSX child")),
         };
-        self.branch_template(f, p, test, ids, |this, inner, arm, i| {
+        let start = p.values.len();
+        let region = self.branch_template(f, p, test, ids, |this, inner, arm, i| {
             this.template_root(inner, arm, branches[i])
-        })
+        })?;
+        if branches[0].is_none()
+            && p.values.len() == start + 1
+            && let TemplateNode::Region { selector, .. } = &region
+            && let Some(list) = self.presence_region(f, p, test, ids, *selector)?
+        {
+            return Ok(list);
+        }
+        Ok(region)
     }
 
     fn branch_template(
@@ -1838,7 +1860,7 @@ impl<'a> Lower<'a, '_> {
                 .facts
                 .calls
                 .values()
-                .any(|(_, t, _)| matches!(t,Ty::Author(name) if name=="members"))
+                .any(|(_, t, _)| matches!(t,Ty::Author(name) if name=="members" || name=="present"))
         {
             self.projection = Some(ProjectionSnapshot::new(&f, &parameters, self.graph.budget)?);
         }
@@ -2748,14 +2770,124 @@ fn needs_iteration(block: &Block) -> bool {
     })
 }
 
-/// Compacts forwarded arguments along with the receiving block. Unchanged
-/// loop arguments on the back edge alone do not keep a parameter alive.
 fn compact_block(
     functions: &[Function],
     block: &mut Block,
     keep: Option<ValueId>,
 ) -> Result<Map<ValueId, ValueId>> {
-    let mut live = Set::from_iter(keep);
+    compact_slots(
+        Compaction::Projection(functions),
+        block,
+        Set::from_iter(keep),
+    )
+}
+
+/// Keeps every instruction and its site in a handler or helper. A read
+/// contributes to admission even if its result is discarded.
+pub(super) fn compact_arguments(
+    block: &mut Block,
+    mut unused: Set<ValueId>,
+) -> Result<Option<Map<ValueId, ValueId>>> {
+    state_uses(block, &mut unused)?;
+    if unused.is_empty() {
+        return Ok(None);
+    }
+    compact_slots(Compaction::Arguments(&unused), block, Set::new()).map(Some)
+}
+
+// Handler arms and loops forward the frame in slot order. A parameter
+// used anywhere keeps its transfers on every path, including their labels.
+fn state_uses(block: &mut Block, unused: &mut Set<ValueId>) -> Result<()> {
+    if unused.is_empty() {
+        return Ok(());
+    }
+    match &block.exit {
+        Exit::Return { value } | Exit::Yield { value } => {
+            if let Some(id) = value {
+                unused.remove(id);
+            }
+        }
+        Exit::Fault { reason } => {
+            unused.remove(reason);
+        }
+        Exit::Branch { target } => {
+            for (i, arg) in target.arguments.iter().enumerate() {
+                if target.kind != BranchKind::Continue || arg.0 != i as u32 {
+                    unused.remove(arg);
+                    if target.kind == BranchKind::Continue {
+                        unused.remove(&ValueId(i as u32));
+                    }
+                }
+            }
+        }
+        Exit::InvalidValue => {}
+        Exit::BranchIf { .. } => unused.clear(),
+    }
+    for ins in &mut block.instructions {
+        if unused.is_empty() {
+            break;
+        }
+        match &mut ins.operation {
+            Operation::If { condition: id, .. } | Operation::Switch { value: id, .. } => {
+                unused.remove(id);
+            }
+            Operation::Block { .. } | Operation::Loop { .. } => {}
+            // The operand names a function parameter, even from a nested block.
+            Operation::ReasonOf { .. } => unused.clear(),
+            op => block_operands(op, false, |id| {
+                unused.remove(id);
+            })?,
+        }
+        visit_frames(&mut ins.operation, |args, body| {
+            if !args
+                .iter()
+                .copied()
+                .eq((0..body.parameters.len() as u32).map(ValueId))
+                || unused.last().is_some_and(|id| id.0 as usize >= args.len())
+            {
+                unused.clear();
+            }
+            state_uses(body, unused)
+        })?;
+    }
+    Ok(())
+}
+
+fn visit_frames(
+    op: &mut Operation,
+    mut visit: impl FnMut(&mut Vec<ValueId>, &mut Block) -> Result<()>,
+) -> Result<()> {
+    let mut arm = |a: &mut Arm| visit(&mut a.arguments, &mut a.body);
+    match op {
+        Operation::Block { arm: a } => arm(a)?,
+        Operation::If { yes, no, .. } => {
+            arm(yes)?;
+            arm(no)?;
+        }
+        Operation::Switch { arms, default, .. } => {
+            for a in arms.values_mut().chain(default.as_deref_mut()) {
+                arm(a)?;
+            }
+        }
+        Operation::Loop { initial, body } => visit(initial, body)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Compaction<'a> {
+    Projection(&'a [Function]),
+    Arguments(&'a Set<ValueId>),
+}
+
+/// Compacts forwarded arguments along with the receiving block. Unchanged
+/// loop arguments on the back edge alone do not keep a parameter alive.
+fn compact_slots(
+    mode: Compaction,
+    block: &mut Block,
+    mut live: Set<ValueId>,
+) -> Result<Map<ValueId, ValueId>> {
     match &block.exit {
         Exit::Return { value } | Exit::Yield { value } => live.extend(value),
         Exit::InvalidValue => {}
@@ -2769,42 +2901,80 @@ fn compact_block(
                 }
             }
         }
-        _ => return Err(Error::error("", "PLAN-61", "unsupported projection exit")),
+        Exit::BranchIf { .. } => {
+            return Err(Error::error(
+                "",
+                "PLAN-61",
+                "unsupported conditional branch exit",
+            ));
+        }
     }
+    for ins in &mut block.instructions {
+        // An arm or loop initially forwards every slot. Prune those
+        // arguments before counting uses so unused forwarding does not
+        // make a fresh accumulator look shared.
+        visit_frames(&mut ins.operation, |args, body| {
+            let ids = compact_slots(mode, body, Set::new())?;
+            prune(args, &ids);
+            Ok(())
+        })?;
+    }
+    match mode {
+        Compaction::Projection(functions) => retain_projection(functions, block, &mut live)?,
+        Compaction::Arguments(unused) => {
+            let results = block
+                .instructions
+                .iter()
+                .filter(|ins| ins.result.is_some())
+                .count();
+            let slots = block.parameters.len() + results;
+            live.extend(
+                (0..slots as u32)
+                    .map(ValueId)
+                    .filter(|id| !unused.contains(id)),
+            );
+        }
+    }
+    let ids = live
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (v, ValueId(i as u32)))
+        .collect::<Map<_, _>>();
+    prune(&mut block.parameters, &ids);
+    let rename = |v: &mut ValueId| *v = ids[v];
+    for ins in &mut block.instructions {
+        block_operands(
+            &mut ins.operation,
+            matches!(mode, Compaction::Projection(_)),
+            rename,
+        )?
+    }
+    match &mut block.exit {
+        Exit::Return { value } | Exit::Yield { value } => value.iter_mut().for_each(rename),
+        Exit::InvalidValue => {}
+        Exit::Fault { reason } => rename(reason),
+        Exit::Branch { target } => {
+            if target.kind == BranchKind::Continue {
+                prune(&mut target.arguments, &ids)
+            }
+            target.arguments.iter_mut().for_each(rename)
+        }
+        Exit::BranchIf { .. } => unreachable!(),
+    }
+    Ok(ids)
+}
+
+fn retain_projection(
+    functions: &[Function],
+    block: &mut Block,
+    live: &mut Set<ValueId>,
+) -> Result<()> {
     // A dead slot can alias a live collection. A fresh allocation is
     // private at its first use if no later operation reads it. An earlier
     // use could have stored it in a record or another collection.
     let mut first_use = Map::new();
     let mut next = block.parameters.len() as u32;
     for (index, ins) in block.instructions.iter_mut().enumerate() {
-        // An arm or loop initially forwards every slot. Prune those
-        // arguments before counting uses so unused forwarding does not
-        // make a fresh accumulator look shared.
-        let arm = |a: &mut Arm| -> Result<()> {
-            let ids = compact_block(functions, &mut a.body, None)?;
-            prune(&mut a.arguments, &ids);
-            Ok(())
-        };
-        match &mut ins.operation {
-            Operation::Block { arm: a } => arm(a)?,
-            Operation::If { yes, no, .. } => {
-                arm(yes)?;
-                arm(no)?;
-            }
-            Operation::Switch { arms, default, .. } => {
-                for a in arms.values_mut() {
-                    arm(a)?
-                }
-                if let Some(a) = default {
-                    arm(a)?
-                }
-            }
-            Operation::Loop { initial, body } => {
-                let ids = compact_block(functions, body, None)?;
-                prune(initial, &ids);
-            }
-            _ => {}
-        }
         operands(&mut ins.operation, |arg| {
             if let Some(first) = first_use.get_mut(arg) {
                 *first = index.min(*first);
@@ -2846,30 +3016,8 @@ fn compact_block(
             live.insert(*v);
         })?;
     }
-    let ids = live
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| (v, ValueId(i as u32)))
-        .collect::<Map<_, _>>();
-    prune(&mut block.parameters, &ids);
     block.instructions.retain(|_| retained.pop().unwrap());
-    let rename = |v: &mut ValueId| *v = ids[v];
-    for ins in &mut block.instructions {
-        operands(&mut ins.operation, rename)?
-    }
-    match &mut block.exit {
-        Exit::Return { value } | Exit::Yield { value } => value.iter_mut().for_each(rename),
-        Exit::InvalidValue => {}
-        Exit::Fault { reason } => rename(reason),
-        Exit::Branch { target } => {
-            if target.kind == BranchKind::Continue {
-                prune(&mut target.arguments, &ids)
-            }
-            target.arguments.iter_mut().for_each(rename)
-        }
-        _ => unreachable!(),
-    }
-    Ok(ids)
+    Ok(())
 }
 
 pub(super) fn compact_helper(
@@ -2882,7 +3030,7 @@ pub(super) fn compact_helper(
     Ok(())
 }
 
-fn prune<T>(slots: &mut Vec<T>, ids: &Map<ValueId, ValueId>) {
+pub(super) fn prune<T>(slots: &mut Vec<T>, ids: &Map<ValueId, ValueId>) {
     let mut index = 0;
     slots.retain(|_| {
         index += 1;
@@ -2890,7 +3038,15 @@ fn prune<T>(slots: &mut Vec<T>, ids: &Map<ValueId, ValueId>) {
     })
 }
 
-fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<()> {
+fn operands(op: &mut Operation, visit: impl FnMut(&mut ValueId)) -> Result<()> {
+    block_operands(op, true, visit)
+}
+
+fn block_operands(
+    op: &mut Operation,
+    projection: bool,
+    mut visit: impl FnMut(&mut ValueId),
+) -> Result<()> {
     use Operation::*;
     match op {
         RowSeek { values, .. } => values.iter_mut().for_each(visit),
@@ -3084,12 +3240,116 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
             visit(key);
             visit(value)
         }
-        _ => {
+        _ if projection => {
             return Err(Error::error(
                 "",
                 "PLAN-61",
                 "unsupported projection operation",
             ));
+        }
+        Context { .. } | PatternRef { .. } => {}
+        RowCreate { record: value, .. }
+        | RowRemove { row: value }
+        | Enqueue { request: value, .. }
+        | Send { event: value, .. }
+        | Copy { value } => visit(value),
+        FieldSet {
+            reference: left,
+            value: right,
+        }
+        | RowSet {
+            row: left,
+            value: right,
+            ..
+        }
+        | RowMoveAfter {
+            row: left,
+            previous: right,
+        }
+        | SendVerb {
+            reference: left,
+            event: right,
+        }
+        | SendMember {
+            member: left,
+            event: right,
+            ..
+        }
+        | Distance { left, right, .. } => {
+            visit(left);
+            visit(right)
+        }
+        InstanceCreate { bindings, .. } => bindings.values_mut().for_each(visit),
+        InstanceCreateRef {
+            reference,
+            bindings,
+            ..
+        }
+        | PatternBind {
+            reference,
+            bindings,
+        } => {
+            visit(reference);
+            bindings.values_mut().for_each(visit)
+        }
+        ReasonOf { .. } => {}
+        Null => {}
+        IntNegate { value }
+        | DecimalNegate { value }
+        | UnionTag { value }
+        | MapSize { map: value }
+        | RowExists { row: value }
+        | CollectionRead { collection: value }
+        | OutputRead { output: value, .. } => visit(value),
+        DecimalArithmetic { left, right, .. }
+        | DecimalCompare { left, right, .. }
+        | CollectionAppend {
+            collection: left,
+            value: right,
+        }
+        | CollectionRemove {
+            collection: left,
+            occurrence: right,
+        }
+        | CollectionPointRead {
+            collection: left,
+            reference: right,
+        } => {
+            visit(left);
+            visit(right)
+        }
+        RecordWith { record, fields } => {
+            visit(record);
+            fields.iter_mut().for_each(|field| visit(&mut field.value))
+        }
+        CollectionInsert {
+            collection,
+            value,
+            before,
+        } => {
+            visit(collection);
+            visit(value);
+            visit(before)
+        }
+        CollectionMove {
+            collection,
+            occurrence,
+            before,
+        } => {
+            visit(collection);
+            visit(occurrence);
+            before.iter_mut().for_each(visit)
+        }
+        TextSearch { arguments, .. } | Nearest { arguments, .. } => {
+            arguments.iter_mut().for_each(visit)
+        }
+        QueryRef {
+            reference,
+            arguments,
+            ..
+        } => {
+            visit(reference);
+            arguments.iter_mut().for_each(visit)
         }
     }
     Ok(())

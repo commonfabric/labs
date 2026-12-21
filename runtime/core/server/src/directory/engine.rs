@@ -230,6 +230,47 @@ pub(super) struct Engine {
 }
 
 impl Engine {
+    /// Carry only identities back from checked queue releases. A one-shot
+    /// view has already left the subscription table by the end of the turn.
+    pub(super) fn queue_missing_requests(&mut self, application: &mut super::application::Worker) {
+        let mut pending = self.core.get_mut().take_pending_requests();
+        if pending.is_empty() {
+            return;
+        }
+        let paused = self.paused.as_ref().expect("paused engine");
+        for (&id, client) in &self.clients {
+            let session = client.session.acting.id;
+            if let Some(subs) = pending.remove(&session) {
+                for sub in subs {
+                    if paused.is_subscribed(session, sub) {
+                        application.refresh_demand.insert((id, sub));
+                        application.pending = true;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn missing_requests(
+        &self,
+        id: SpaceId,
+        sub: u32,
+    ) -> Option<(
+        Arc<Peer>,
+        commonfabric_core_exec::client::BrowserSubscription,
+        Vec<commonfabric_core_ir::plan::RuleId>,
+    )> {
+        let client = self.clients.get(&id)?;
+        let session = client.session.acting.id;
+        if !self.paused.as_ref()?.is_subscribed(session, sub) {
+            return None;
+        }
+        let peer = client.peer.upgrade()?;
+        let core = self.core.borrow();
+        let (request, missing) = core.missing_requests(session, sub)?;
+        Some((peer, request.clone(), missing.to_vec()))
+    }
+
     pub(super) fn take_ingress(
         &self,
         bound: u64,
@@ -1477,6 +1518,8 @@ impl Engine {
                 *ceiling,
             );
         }
+        // Recovery also opens a new engine to replay admitted events.
+        core.bind_effects(directory.effects_for(id));
         core.bind_columns(directory.columns.clone());
         core.opening_actor(actor);
         core.bind_directory_instances(&space)?;

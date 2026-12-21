@@ -25,7 +25,7 @@
     // its own server took in, and no narrower grant reaches the one batch that
     // shares a set of flags. The preload gives each process a cache directory
     // of its own.
-    "deno-test": "deno run --allow-read --allow-write --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../tasks/run-test-batches.ts . --all-access=favicon-raster.test.ts,regenerate-favicons.test.ts,test/runners-feed-socket.test.ts -- --no-check --preload=test/cache-directory-preload.ts --allow-env --allow-read --allow-write --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\",git --ignore='**/*.browser.test.ts' --shuffle=$(deno task -q test-seed)",
+    "deno-test": "deno run --allow-read --allow-write --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../tasks/run-test-batches.ts . --all-access=favicon-raster.test.ts,regenerate-favicons.test.ts,test/runners-feed-socket.test.ts -- --no-check --preload=test/cache-directory-preload.ts --allow-env --allow-read --allow-write --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\",git --shuffle=$(deno task -q test-seed)",
     "browser-test": "deno run --allow-env --allow-read --allow-write --allow-run --allow-net ../runtime/deno-web-test/cli.ts **/*.browser.test.ts",
     "regenerate-favicons": "deno run --allow-read --allow-write=favicon-png.generated.ts --allow-ffi --allow-sys=cpus,networkInterfaces,hostname regenerate-favicons.ts"
   }
