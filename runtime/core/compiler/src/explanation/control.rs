@@ -146,7 +146,7 @@ impl Walk<'_> {
                 Op::Loop {
                     test, body, first, ..
                 } => {
-                    if !test.is_empty() && !(i == 0 && *first) {
+                    if !test.is_empty() && (i != 0 || !first) {
                         let checked = self.block(file, test, paths)?;
                         let (enter, leave) = self.split(file, span, checked, false)?;
                         done.extend(leave);

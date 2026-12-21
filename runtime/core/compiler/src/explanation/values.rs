@@ -13,6 +13,17 @@ enum Kind {
     Data,
 }
 
+/// Both null and undefined select the default of `??`, but they compare
+/// differently under strict equality. An unknown value keeps both paths.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Presence {
+    #[default]
+    Unknown,
+    Present,
+    Null,
+    Undefined,
+}
+
 #[derive(Clone)]
 pub(super) struct Value {
     kind: Kind,
@@ -20,7 +31,7 @@ pub(super) struct Value {
     pub(super) reads: Reads,
     pub(super) roots: Allocations,
     number: Option<f64>,
-    absent: bool,
+    presence: Presence,
     pub(super) truth: Option<bool>,
     pub(super) length: Option<usize>,
 }
@@ -33,7 +44,7 @@ impl Default for Value {
             reads: Reads::new(),
             roots: Allocations::empty(),
             number: None,
-            absent: false,
+            presence: Presence::Unknown,
             truth: None,
             length: None,
         }
@@ -56,8 +67,11 @@ impl Value {
             reads: self.reads,
             ..Default::default()
         };
-        if self.absent && right.absent && matches!(op, "===" | "!==") {
-            result.truth = Some(op == "===");
+        if matches!(self.presence, Presence::Undefined | Presence::Null)
+            && matches!(right.presence, Presence::Undefined | Presence::Null)
+            && matches!(op, "===" | "!==")
+        {
+            result.truth = Some((self.presence == right.presence) == (op == "==="));
         }
         if let (Some(x), Some(y)) = (self.number, right.number) {
             match op {
@@ -130,6 +144,7 @@ impl Walk<'_> {
             }
             Kind::StateField(_) => return Err(unsupported(file, span, "state binding")),
             Kind::Data => {
+                result.field = base.field.clone();
                 result.roots = path
                     .heap
                     .project(&base.roots, place.clone(), file, self.budget)?;
@@ -223,7 +238,18 @@ impl Walk<'_> {
             let selector = method
                 && (matches!(name.as_ref(), "remove" | "moveAfter" | "delete")
                     || (matches!(name.as_ref(), "index" | "set") && i > 0));
-            if !direct && !selector && (i == 0 || name.as_ref() == "push") {
+            if direct
+                && self
+                    .fields
+                    .get(name.as_ref())
+                    .is_some_and(|f| !scalar(&f.ty))
+            {
+                self.budget.charge(file, 64)?;
+                let staged = path
+                    .heap
+                    .snapshot(&arg.roots, &arg.reads, file, self.budget)?;
+                path.state.insert(name.clone(), staged);
+            } else if !direct && !selector && (i == 0 || name.as_ref() == "push") {
                 self.store(path, file, span, &owner.roots, key.clone(), &mut arg)?;
             }
             let inputs = arg.consume(path, file, self.budget)?;
@@ -247,6 +273,17 @@ impl Walk<'_> {
                 .collect();
             let affected = path.heap.write(&owner.roots, &inputs, file, self.budget)?;
             escapes = affected.escapes();
+            if escapes
+                && method
+                && owner.field.is_none()
+                && let Some(id) = path.heap.external_owner(&affected, file, self.budget)?
+            {
+                self.budget.charge(file, path.state.len())?;
+                owner.field = path
+                    .state
+                    .iter()
+                    .find_map(|(name, roots)| roots.ids.contains(&id).then(|| name.clone()));
+            }
             self.budget
                 .charge(file, path.work() + 8 * (affected.ids.len() + inputs.len()))?;
             let origin = self.origin(file, span)?;
@@ -337,20 +374,29 @@ impl Walk<'_> {
             }
             Op::Event(name) => v.kind = Kind::Event(name.clone()),
             Op::Context(name) => v.kind = Kind::Context(name.clone()),
-            Op::Constant(n) => v.number = *n,
+            Op::Constant(n) => {
+                v.number = *n;
+                v.presence = Presence::Present;
+            }
             Op::Bool(b) => v.truth = Some(*b),
-            Op::Absent => {
-                v.absent = true;
+            Op::Absent | Op::Null => {
+                v.presence = if matches!(step.op, Op::Null) {
+                    Presence::Null
+                } else {
+                    Presence::Undefined
+                };
                 v.truth = Some(false);
             }
             Op::Present => {
                 let operand = path.pop(file, span)?;
                 // A known false boolean and the number zero are both present.
-                if operand.absent {
-                    v.truth = Some(false);
-                } else if operand.truth.is_some() || operand.number.is_some() {
-                    v.truth = Some(true);
-                }
+                v.truth = match operand.presence {
+                    Presence::Null | Presence::Undefined => Some(false),
+                    Presence::Present => Some(true),
+                    Presence::Unknown => {
+                        (operand.truth.is_some() || operand.number.is_some()).then_some(true)
+                    }
+                };
                 v.reads = operand.reads;
             }
             Op::Membership => {

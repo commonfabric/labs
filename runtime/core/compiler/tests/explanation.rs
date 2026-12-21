@@ -7,6 +7,9 @@ use commonfabric_core_compiler::{
     flow::Decision,
 };
 
+#[path = "explanation/aliases.rs"]
+mod aliases;
+
 fn request(body: &str) -> CompileRequest {
     let source = r#"import {handler,pattern,type PatternState,type Confidential,type MaxConfidentiality} from '@commonfabric/pattern-language';
 type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
@@ -92,6 +95,38 @@ fn completed_batches_include_late_reads_and_abandoned_writes() {
     assert_eq!(r.completions[1].staged, [0]);
     assert_eq!(r.completions[2].staged, [0, 1]);
     assert_eq!(r.writes[1].paths[0].completions, [2]);
+}
+
+#[test]
+fn a_known_nullish_operand_selects_only_the_reachable_default() {
+    for (left, expected) in [
+        ("null", Outcome::Refused),
+        ("undefined", Outcome::Refused),
+        ("'x'", Outcome::Allowed),
+        ("''", Outcome::Allowed),
+        ("false", Outcome::Allowed),
+        ("0", Outcome::Allowed),
+    ] {
+        let r = report(&format!("const v={left} ?? s.secret; s.visible=1;"));
+        assert_eq!(r.writes[0].outcome, expected, "{left}");
+        assert_eq!(r.writes[0].paths.len(), 1);
+    }
+}
+
+#[test]
+fn text_and_bytes_use_declared_scalar_policies() {
+    let mut req = request("s.title='ok';s.picture=s.source;");
+    let src = req.modules.get_mut("main.tsx").unwrap();
+    *src = src
+        .replace("type PatternState", "type Text,type PatternState")
+        .replace(
+            "type State={",
+            "type State={title:Text;picture:Bytes;source:Confidential<Bytes,Team>;",
+        );
+    let r = explain_flows(&req).unwrap().remove(0).body.unwrap();
+    assert_eq!(r.writes[0].outcome, Outcome::Allowed);
+    assert_eq!(r.writes[1].outcome, Outcome::Refused);
+    assert!(r.runtime_reads.is_empty());
 }
 
 #[test]

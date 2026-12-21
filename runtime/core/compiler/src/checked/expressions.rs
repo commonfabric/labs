@@ -46,9 +46,8 @@ impl<'a> Builder<'_, 'a, '_> {
             {
                 Op::Aggregate(vec![])
             }
-            Expression::StringLiteral(_)
-            | Expression::NullLiteral(_)
-            | Expression::BigIntLiteral(_) => Op::Constant(None),
+            Expression::StringLiteral(_) | Expression::BigIntLiteral(_) => Op::Constant(None),
+            Expression::NullLiteral(_) => Op::Null,
             Expression::Identifier(id) if id.name == "undefined" => Op::Absent,
             Expression::StaticMemberExpression(m) => {
                 self.expr(file, &m.object, out)?;
@@ -327,6 +326,7 @@ impl<'a> Builder<'_, 'a, '_> {
                 Op::Load(_)
                     | Op::Constant(_)
                     | Op::Bool(_)
+                    | Op::Null
                     | Op::Absent
                     | Op::Get(_)
                     | Op::Combine(_)

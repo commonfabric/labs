@@ -121,6 +121,7 @@ pub(crate) enum Op {
     Context(Option<Rc<str>>),
     Constant(Option<f64>),
     Bool(bool),
+    Null,
     Absent,
     Load(Key),
     Bind(Key),

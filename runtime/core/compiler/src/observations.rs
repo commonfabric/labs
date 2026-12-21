@@ -36,6 +36,9 @@ pub enum Aspect {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
     Value(ValueId),
+    Local(LocalId),
+    /// The context selector is part of the instruction at this site.
+    Context,
     RowField(ValueId, FieldId),
     Function(FunctionId),
     Node(NodeId),
@@ -50,6 +53,7 @@ pub enum Source {
     Query(QueryId),
     Application(SubPlanUseId),
     Effect(EffectId),
+    Policy(PolicyId),
     Grants,
 }
 

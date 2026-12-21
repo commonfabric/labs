@@ -109,6 +109,8 @@ fn scalar(ty: &Ty) -> bool {
         Ty::Bool
             | Ty::Boolean(_)
             | Ty::String
+            | Ty::Text
+            | Ty::Bytes
             | Ty::Literal(_)
             | Ty::Number
             | Ty::Numeric(_)

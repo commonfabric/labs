@@ -23,11 +23,14 @@ pub enum Evidence {
     LockName,
 }
 
+type Roles = Vec<(QuerySite, Aspect)>;
+
 #[derive(Default)]
 pub(super) struct Uses {
     nodes: Set<QuerySite>,
-    inputs: Map<InputId, Vec<(QuerySite, Aspect)>>,
-    relations: Map<RelationId, Vec<(QuerySite, Aspect)>>,
+    inputs: Map<InputId, Roles>,
+    relations: Map<RelationId, Roles>,
+    fields: Map<RelationId, Map<FieldId, Roles>>,
 }
 
 impl PlanReport {
@@ -73,8 +76,19 @@ impl PlanReport {
                         budget.charge("plan", 16 * reads.len())?;
                         pending.extend(reads.iter().map(|&q| (q, plan.queries[&q].output.node)));
                     }
-                    Source::Relation(relation) => {
-                        uses.relations.entry(relation).or_default().push(key)
+                    Source::Relation(relation)
+                    | Source::Index(relation, _)
+                    | Source::Field(relation, _) => {
+                        uses.relations.entry(relation).or_default().push(key);
+                        if let Source::Field(_, field) = observation.source {
+                            budget.charge("plan", 48)?;
+                            uses.fields
+                                .entry(relation)
+                                .or_default()
+                                .entry(field)
+                                .or_default()
+                                .push(key);
+                        }
                     }
                     Source::Input(input) => uses.inputs.entry(input).or_default().push(key),
                     Source::Parameter(parameter) => {
@@ -127,8 +141,9 @@ impl Uses {
         }
         if read.input.is_none() {
             budget.charge("plan", 2 * (8 + plan.root.len() + read.read.len()))?;
+            budget.charge("plan", self.fields.len() * (16 + read.read.len()))?;
         }
-        let mut add = |keys: Option<&Vec<(QuerySite, Aspect)>>, via| -> Result<()> {
+        let mut add = |keys: Option<&Roles>, via| -> Result<()> {
             for &(site, aspect) in keys.into_iter().flatten() {
                 budget.charge("plan", 32)?;
                 matches.insert(QueryMatch { site, aspect, via });
@@ -142,10 +157,68 @@ impl Uses {
             if let Some(&id) = lock.relations.active.get(&path) {
                 add(self.relations.get(&RelationId(id)), Evidence::LockName)?;
             }
+            // Presence fields share a singleton relation. A read names the
+            // individual field, so only its own operators match this way.
+            for (relation, fields) in &self.fields {
+                if let Some(names) = lock.fields.get(&relation.0)
+                    && let Some(&id) = names.active.get(&read.read)
+                {
+                    add(fields.get(&FieldId(id)), Evidence::LockName)?;
+                }
+            }
             if let Some(&id) = lock.exports.active.get(&format!("input:{path}")) {
                 add(self.inputs.get(&InputId(id)), Evidence::LockName)?;
             }
         }
         Ok(matches)
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn matches_only_the_named_presence_field_within_a_shared_relation() {
+    use crate::{CompileRequest, CompileResponse, LockMode, compile_in_process};
+
+    let source = r#"
+        import {pattern,present,type Presence,type PatternState,UI} from '@commonfabric/pattern-language';
+        type State={pointer:Presence<number>; status:Presence<string>};
+        export const Board=pattern((s:PatternState<State>)=>({
+            [UI]:<span>{present(s.pointer).length}-{present(s.status).length}</span>
+        }));
+    "#;
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        limits: Default::default(),
+        edits: Default::default(),
+        lock: None,
+        lock_mode: LockMode::Init,
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let report = analyze(&compiled, Limits::default()).unwrap();
+    assert_eq!(report.origins.len(), 2);
+    for (origin, occurrences) in &report.origins {
+        let name = &source[origin.start as usize + 2..(origin.start + origin.length) as usize];
+        let query =
+            QueryId(compiled.updated_lock.exports.active[&format!("input:entry#Board.{name}")]);
+        let matches = occurrences[0]
+            .queries
+            .iter()
+            .filter(|m| m.via == Evidence::LockName)
+            .map(|m| (m.site, m.aspect))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            matches,
+            [
+                ((query, NodeId(0)), Aspect::Payload),
+                ((query, NodeId(0)), Aspect::Membership)
+            ]
+        );
     }
 }

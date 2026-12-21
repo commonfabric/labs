@@ -245,6 +245,10 @@ impl<T: Ord + Clone, F: Ord + Clone> Sites<T, F> {
         Ok(())
     }
 
+    /// Return whether another loop pass can propagate new aliases or reads.
+    /// Preserve the write sequence for capture checks at the enclosing
+    /// boundary. A replay increments it even for the same constant write,
+    /// so counting it as growth would prevent the loop from converging.
     pub(crate) fn merge(&mut self, inner: &Self, file: &str, budget: &mut Budget) -> Result<bool> {
         inner.charge(file, budget)?;
         let mut changed = false;
@@ -301,6 +305,69 @@ impl<T: Ord + Clone, F: Ord + Clone> Heap<T, F> {
         value.all_local = false;
         self.external.extend(&value.ids);
         Ok(value)
+    }
+
+    /// A row write freezes the contents of the selected value (PLAN-34).
+    /// Copy reachable projections once, even through shared children and
+    /// cycles. Only the copy belongs to the staged field (CORE-64).
+    pub(crate) fn snapshot(
+        &mut self,
+        roots: &Allocations,
+        selection: &Set<T>,
+        file: &str,
+        budget: &mut Budget,
+    ) -> Result<Allocations> {
+        budget.charge(file, 96 + 32 * roots.ids.len())?;
+        let root = fresh_site(&self.next);
+        let mut copies = Map::<usize, Allocation<T, F>>::new();
+        copies
+            .entry(root)
+            .or_default()
+            .merge_writes(selection, file, budget)?;
+        let mut remap = Map::new();
+        let mut pending = vec![];
+        for &id in &roots.ids {
+            remap.insert(id, root);
+            pending.push(id);
+        }
+        while let Some(source) = pending.pop() {
+            let original = &self.places.sites[&source];
+            budget.charge(file, 32 * original.contents.len())?;
+            let id = remap[&source];
+            if self.external.contains(&source) {
+                self.external.insert(id);
+            }
+            let copy = copies.entry(id).or_default();
+            copy.merge_writes(&original.writes, file, budget)?;
+            for (key, children) in &original.contents {
+                budget.charge(file, ENTRY_WORK * children.ids.len())?;
+                let edge = copy
+                    .contents
+                    .entry(key.clone())
+                    .or_insert_with(Allocations::empty);
+                edge.all_local &= children.all_local;
+                edge.resolved &= children.resolved;
+                for &child in &children.ids {
+                    let target = match remap.get(&child) {
+                        Some(&known) => known,
+                        None => {
+                            budget.charge(file, 96)?;
+                            let new = fresh_site(&self.next);
+                            remap.insert(child, new);
+                            pending.push(child);
+                            new
+                        }
+                    };
+                    edge.ids.insert(target);
+                }
+            }
+        }
+        self.places.sites.extend(copies);
+        self.external.insert(root);
+        Ok(Allocations {
+            all_local: false,
+            ..Allocations::one(root)
+        })
     }
 
     /// An unresolved alternative may select any live root. Preserve this
@@ -398,6 +465,22 @@ impl<T: Ord + Clone, F: Ord + Clone> Heap<T, F> {
             resolved: roots.resolved,
             ids,
         })
+    }
+
+    /// An alias carried through a local container can still have a single
+    /// external owner. A computed reference may select additional roots.
+    pub(crate) fn external_owner(
+        &self,
+        affected: &Allocations,
+        file: &str,
+        budget: &mut Budget,
+    ) -> Result<Option<usize>> {
+        if !affected.resolved {
+            return Ok(None);
+        }
+        budget.charge(file, affected.ids.len())?;
+        let mut owners = affected.ids.iter().filter(|id| self.external.contains(id));
+        Ok(owners.next().copied().filter(|_| owners.next().is_none()))
     }
 
     pub(crate) fn fork(&self, file: &str, budget: &mut Budget) -> Result<Self> {
@@ -507,6 +590,23 @@ mod tests {
         assert!(parent.places.merge(&arm.places, FILE, b)?);
         assert_eq!(reads(&parent, &captured)?, [1, 2].into());
         assert!(!parent.places.merge(&arm.places, FILE, b)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_constant_write_crosses_a_join_without_restarting_the_loop() -> Result<()> {
+        let mut heap = Source::default();
+        let b = &mut Budget(4096);
+        let captured = heap.fresh(FILE, b)?;
+        let boundary = heap.next.get();
+        for _ in 0..2 {
+            let before = heap.sequence;
+            let mut body = heap.fork(FILE, b)?;
+            body.write(&captured, &Set::new(), FILE, b)?;
+            assert!(!heap.places.merge(&body.places, FILE, b)?);
+            assert!(heap.places.wrote_capture(boundary, before, FILE, b)?);
+            heap.sequence = body.sequence;
+        }
         Ok(())
     }
 

@@ -128,6 +128,50 @@ fn distinguishes_membership_sort_keys_window_bounds_and_payloads() {
 }
 
 #[test]
+fn unwrapping_an_optional_observes_the_payload_as_well_as_presence() {
+    let compiled = compile(
+        r#"
+import {pattern,handler,type PatternState} from '@commonfabric/pattern-language';
+type State={x?:number; y:number};
+const copy=handler<void,State>((_,s)=>{s.y=s.x ?? 0;});
+export const Board=pattern((s:PatternState<State>)=>({copy:copy(s)}));
+"#,
+    );
+    let report = analyze(&compiled, Limits::default()).unwrap();
+    let p = &report.plans[0];
+    let mut seen = vec![];
+    for (key, site) in &p.instructions {
+        let mut block = &p.executable.functions[key.function.0 as usize].body;
+        for step in key.block_path.chunks_exact(2) {
+            let Operation::If { yes, no, .. } = &block.instructions[step[0] as usize].operation
+            else {
+                panic!("expected a conditional for the default value")
+            };
+            block = if step[1] == 0 { &yes.body } else { &no.body };
+        }
+        let (operand, unwrap) = match block.instructions[key.instruction as usize].operation {
+            Operation::OptionalIsSome { value } => (value, false),
+            Operation::OptionalGet { value } => (value, true),
+            _ => continue,
+        };
+        let source = Source::Value(operand);
+        let mut expected = vec![Observation {
+            aspect: Aspect::Absence,
+            source,
+        }];
+        if unwrap {
+            expected.push(Observation {
+                aspect: Aspect::Payload,
+                source,
+            });
+        }
+        assert_eq!(site.observations, expected);
+        seen.push(unwrap);
+    }
+    assert_eq!(seen, [false, true]);
+}
+
+#[test]
 fn keeps_a_constant_payload_separate_from_the_chosen_destination() {
     let compiled = compile(
         r#"
@@ -365,6 +409,7 @@ export const Board=pattern((s:PatternState<State>)=>({mark:mark(s)}));
         for (aspect, source) in [
             (Aspect::Slot, Source::Index(relation, index)),
             (Aspect::Membership, Source::Field(relation, field)),
+            (Aspect::Order, Source::Field(relation, field)),
             (Aspect::Order, Source::Relation(relation)),
             (Aspect::Slot, Source::Relation(relation)),
         ] {

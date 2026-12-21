@@ -138,6 +138,17 @@ impl Recorder<'_> {
                     if let Some(value) = aggregate.value {
                         self.observe(Payload, Function(value))?;
                     }
+                    if let Some(empty) = aggregate.empty
+                        && matches!(
+                            aggregate.kind,
+                            AggregateKind::Sum
+                                | AggregateKind::Min
+                                | AggregateKind::Max
+                                | AggregateKind::Average
+                        )
+                    {
+                        self.observe(Payload, Source::Constant(empty))?;
+                    }
                     match aggregate.kind {
                         AggregateKind::Count | AggregateKind::Average => {
                             self.observe(Count, Node(from.node))?
@@ -237,18 +248,9 @@ impl Recorder<'_> {
                 for edge in sources {
                     self.observe(aspect, Node(edge.node))?;
                 }
-                // The verified signature puts source arrays first. A direct
-                // length operation can therefore name the edge it counts.
                 if !sources.is_empty() {
                     let body = &plan.functions[function.0 as usize].body;
-                    self.budget.charge("plan", body.instructions.len())?;
-                    for ins in &body.instructions {
-                        if let Operation::ArrayLen { array } = ins.operation
-                            && let Some(edge) = sources.get(array.0 as usize)
-                        {
-                            self.observe(Count, Node(edge.node))?;
-                        }
-                    }
+                    self.count_inputs(body, sources)?;
                 }
                 self.observe(aspect, Function(*function))
             }
@@ -285,5 +287,267 @@ impl Recorder<'_> {
                 self.observe(Order, Function(*function))
             }
         }
+    }
+
+    fn count_inputs(&mut self, body: &Block, sources: &[QueryEdge]) -> Result<()> {
+        let mut trace = Counts::default();
+        trace.block(body, &[], 0, self.budget)?;
+        // Each slot is expanded once, including loop-carried arguments.
+        // The verified callback takes its source arrays as the first slots.
+        while let Some(id) = trace.pending.pop() {
+            let slot = &mut trace.slots[id];
+            if !slot.visited {
+                slot.visited = true;
+                if let Some(edge) = sources.get(id) {
+                    self.observe(Aspect::Count, Source::Node(edge.node))?;
+                }
+                trace.pending.append(&mut slot.inputs);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    inputs: Vec<usize>,
+    visited: bool,
+}
+
+/// Value IDs restart at zero in each block. Give each frame its own slots
+/// and connect only operations that forward the array itself. Walking back
+/// from ArrayLen then covers joins without evaluating loop iterations.
+#[derive(Default)]
+struct Counts {
+    slots: Vec<Slot>,
+    pending: Vec<usize>,
+    frames: Vec<(usize, usize)>,
+}
+
+impl Counts {
+    fn forward(
+        &mut self,
+        to: usize,
+        from: usize,
+        args: &[ValueId],
+        budget: &mut Budget,
+    ) -> Result<()> {
+        // Includes the work of visiting these edges from the length operands.
+        budget.charge("plan", 24 * args.len())?;
+        for (i, arg) in args.iter().enumerate() {
+            self.slots[to + i].inputs.push(from + arg.0 as usize);
+        }
+        Ok(())
+    }
+
+    fn block(
+        &mut self,
+        block: &Block,
+        args: &[ValueId],
+        result: usize,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        // Independent verification bounds the depth and validates each
+        // argument, branch target and result slot before this walk.
+        let base = self.slots.len();
+        let mut next = base + block.parameters.len();
+        let limit = next + block.instructions.len();
+        budget.charge("plan", 24 + 32 * (limit - base))?;
+        self.slots.resize_with(limit, Slot::default);
+        if let Some(&(outer, _)) = self.frames.last() {
+            self.forward(base, outer, args, budget)?;
+        }
+        self.frames.push((base, result));
+        for instruction in &block.instructions {
+            let mut arm = |a: &Arm| self.block(&a.body, &a.arguments, next, budget);
+            match &instruction.operation {
+                Operation::ArrayLen { array } => self.pending.push(base + array.0 as usize),
+                Operation::Copy { value } => self.forward(next, base, &[*value], budget)?,
+                Operation::Block { arm: nested } => arm(nested)?,
+                Operation::If { yes, no, .. } => {
+                    arm(yes)?;
+                    arm(no)?;
+                }
+                Operation::Switch { arms, default, .. } => {
+                    for case in arms.values().chain(default.as_deref()) {
+                        arm(case)?;
+                    }
+                }
+                Operation::Loop { initial, body } => self.block(body, initial, next, budget)?,
+                _ => {}
+            }
+            next += usize::from(instruction.result.is_some());
+        }
+        let mut branch = |target: &Branch| {
+            let (params, output) = self.frames[self.frames.len() - 1 - target.depth as usize];
+            let to = match target.kind {
+                BranchKind::Leave => output,
+                BranchKind::Continue => params,
+            };
+            self.forward(to, base, &target.arguments, budget)
+        };
+        match &block.exit {
+            Exit::Yield { value } => self.forward(result, base, value.as_slice(), budget)?,
+            Exit::Branch { target } => branch(target)?,
+            Exit::BranchIf { yes, no, .. } => {
+                branch(yes)?;
+                branch(no)?;
+            }
+            _ => {}
+        }
+        self.frames.pop();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instruction(operation: Operation) -> Instruction {
+        Instruction {
+            operation,
+            result: Some(TypeId(0)),
+        }
+    }
+
+    fn source(i: u32) -> QueryEdge {
+        QueryEdge {
+            node: NodeId(i),
+            row_type: TypeId(0),
+        }
+    }
+
+    fn counts(body: &Block, budget: &mut Budget) -> Result<Vec<Source>> {
+        let mut site = Site::default();
+        Recorder {
+            site: &mut site,
+            budget,
+        }
+        .count_inputs(body, &[source(7), source(8), source(9)])?;
+        Ok(site
+            .observations
+            .into_iter()
+            .filter(|o| o.aspect == Aspect::Count)
+            .map(|o| o.source)
+            .collect())
+    }
+
+    #[test]
+    fn length_in_an_arm_follows_its_argument_and_excludes_non_source_arrays() {
+        let arm = |input| {
+            Box::new(Arm {
+                arguments: vec![ValueId(input)],
+                body: Block {
+                    parameters: vec![TypeId(0)],
+                    result: Some(TypeId(1)),
+                    instructions: vec![instruction(Operation::ArrayLen { array: ValueId(0) })],
+                    exit: Exit::Yield {
+                        value: Some(ValueId(1)),
+                    },
+                },
+            })
+        };
+        let body = Block {
+            parameters: vec![TypeId(0); 5],
+            result: None,
+            instructions: vec![
+                instruction(Operation::Copy { value: ValueId(2) }),
+                instruction(Operation::If {
+                    condition: ValueId(4),
+                    yes: arm(5),
+                    no: arm(3),
+                }),
+            ],
+            exit: Exit::Return {
+                value: Some(ValueId(6)),
+            },
+        };
+        assert_eq!(
+            counts(&body, &mut Budget(4096)).unwrap(),
+            [Source::Node(NodeId(9))]
+        );
+        assert_eq!(counts(&body, &mut Budget(400)).unwrap_err().rule, "D16");
+    }
+
+    #[test]
+    fn length_of_a_loop_result_includes_both_sides_of_a_swap() {
+        let body = Block {
+            parameters: vec![TypeId(0); 4],
+            result: None,
+            instructions: vec![
+                instruction(Operation::Loop {
+                    initial: vec![ValueId(1), ValueId(2), ValueId(3)],
+                    body: Box::new(Block {
+                        parameters: vec![TypeId(0); 3],
+                        result: Some(TypeId(0)),
+                        instructions: vec![],
+                        exit: Exit::BranchIf {
+                            condition: ValueId(2),
+                            yes: Branch {
+                                depth: 0,
+                                kind: BranchKind::Continue,
+                                arguments: vec![ValueId(1), ValueId(0), ValueId(2)],
+                            },
+                            no: Branch {
+                                depth: 0,
+                                kind: BranchKind::Leave,
+                                arguments: vec![ValueId(0)],
+                            },
+                        },
+                    }),
+                }),
+                instruction(Operation::ArrayLen { array: ValueId(4) }),
+            ],
+            exit: Exit::Return {
+                value: Some(ValueId(5)),
+            },
+        };
+        let consumed = counts(&body, &mut Budget(4096)).unwrap();
+        assert_eq!(consumed.len(), 2);
+        assert!(consumed.contains(&Source::Node(NodeId(8))));
+        assert!(consumed.contains(&Source::Node(NodeId(9))));
+    }
+
+    #[test]
+    fn only_aggregates_that_use_empty_defaults_observe_their_payloads() {
+        use AggregateKind::*;
+        let aggregates = [Sum, Min, Max, Average, Count, Exists]
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                (
+                    FieldId(i as u32),
+                    Aggregate {
+                        value: (i < 4).then_some(FunctionId(1)),
+                        kind,
+                        predicate: None,
+                        empty: Some(ConstantId(i as u32)),
+                    },
+                )
+            })
+            .collect();
+        let group = Operator::Group {
+            from: source(1),
+            key: FunctionId(0),
+            aggregates,
+            site: SiteId([0; 32]),
+        };
+        let mut site = Site::default();
+        Recorder {
+            site: &mut site,
+            budget: &mut Budget(4096),
+        }
+        .operator(&group, &crate::emit::new_plan(LineageId([0; 32])))
+        .unwrap();
+        let defaults = site
+            .observations
+            .iter()
+            .filter_map(|o| match o.source {
+                Source::Constant(id) => Some((o.aspect, id.0)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(defaults, [0, 1, 2, 3].map(|i| (Aspect::Payload, i)));
     }
 }

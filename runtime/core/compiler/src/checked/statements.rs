@@ -203,7 +203,7 @@ impl<'a> Builder<'_, 'a, '_> {
                 } else {
                     out.push(Step {
                         span,
-                        op: Op::Constant(None),
+                        op: Op::Absent,
                     })
                 }
                 Op::Return

@@ -121,9 +121,8 @@ impl Recorder<'_> {
                 };
                 for key in keys {
                     match key.column {
-                        OrderColumn::Field { field } => {
-                            self.aspects(Source::Field(relation, field), &[Slot, Membership])?
-                        }
+                        OrderColumn::Field { field } => self
+                            .aspects(Source::Field(relation, field), &[Slot, Membership, Order])?,
                         OrderColumn::InputOrder => {
                             self.observe(Order, Source::Relation(relation))?
                         }
@@ -146,7 +145,12 @@ impl Recorder<'_> {
                 self.observe(Absence, Source::Field(relation, field))?;
                 self.observe(Control, Source::Grants)
             }
-            RowResolve { row, .. } | RowExists { row } => {
+            RowResolve { relation, row } => {
+                self.site.access = Some(Access::Point);
+                self.observe(Slot, Value(row))?;
+                self.aspects(Source::Relation(relation), &[Membership, Absence])
+            }
+            RowExists { row } => {
                 self.site.access = Some(Access::Point);
                 self.aspects(Value(row), &[Slot, Membership, Absence])
             }
@@ -355,7 +359,7 @@ impl Recorder<'_> {
             | ArrayFill {
                 array, start, end, ..
             } => {
-                self.aspects(Value(array), &[Order, Count])?;
+                self.aspects(Value(array), &[Order, Count, Payload])?;
                 self.observe(Slot, Value(start))?;
                 if let Some(end) = end {
                     self.observe(Slot, Value(end))?;
@@ -371,7 +375,7 @@ impl Recorder<'_> {
                 delete,
                 ref insert,
             } => {
-                self.aspects(Value(array), &[Order, Count])?;
+                self.aspects(Value(array), &[Order, Count, Payload])?;
                 self.observe(Slot, Value(start))?;
                 self.observe(Count, Value(delete))?;
                 self.values(Payload, insert)
@@ -381,11 +385,11 @@ impl Recorder<'_> {
                 compare,
                 ref captures,
             } => {
-                self.observe(Order, Value(array))?;
+                self.aspects(Value(array), &[Order, Payload])?;
                 self.observe(Order, Source::Function(compare))?;
                 self.values(Order, captures)
             }
-            ArrayReverse { array } => self.observe(Order, Value(array)),
+            ArrayReverse { array } => self.aspects(Value(array), &[Order, Payload]),
             ArrayPop { array } | ArrayShift { array } => {
                 self.aspects(Value(array), &[Order, Absence, Payload])
             }
@@ -396,16 +400,14 @@ impl Recorder<'_> {
             | SetDelete {
                 set: map,
                 value: key,
-            }
-            | SetAdd {
-                set: map,
-                value: key,
             } => self.values(Slot, &[map, key]),
-            ArrayPush { array, value } => {
+            MapClear { map } | SetClear { set: map } => self.observe(Slot, Value(map)),
+            SetAdd { set: array, value } | ArrayPush { array, value } => {
                 self.observe(Slot, Value(array))?;
                 self.observe(Payload, Value(value))
             }
-            OptionalIsSome { value } | OptionalGet { value } | ReasonIs { value, .. } => {
+            OptionalGet { value } => self.aspects(Value(value), &[Absence, Payload]),
+            OptionalIsSome { value } | ReasonIs { value, .. } => {
                 self.observe(Absence, Value(value))
             }
             RefEq { left, right } => self.values(Slot, &[left, right]),
@@ -428,19 +430,99 @@ impl Recorder<'_> {
                 }
                 Ok(())
             }
-            LabelMeets { value, .. } => {
+            LabelMeets { value, requirement } => {
                 self.observe(Control, Source::Grants)?;
+                self.observe(Control, Source::Policy(requirement))?;
+                self.observe(Payload, Value(value))
+            }
+            RequireIntegrity { value, meets } => {
+                self.observe(Control, Value(meets))?;
                 self.observe(Payload, Value(value))
             }
             SearchRanks { keys, target, .. } => self.values(Order, &[keys, target]),
             RecordNew { ref fields } | RecordWith { ref fields, .. } => {
+                if let RecordWith { record, .. } = op {
+                    self.observe(Payload, Value(*record))?;
+                }
                 for field in fields {
                     self.observe(Payload, Value(field.value))?;
                 }
                 Ok(())
             }
-            Copy { value } | RecordGet { record: value, .. } => self.observe(Payload, Value(value)),
-            _ => Ok(()),
+            ArrayNew { ref elements }
+            | SetNew {
+                values: ref elements,
+            } => self.values(Payload, elements),
+            ArrayConcat { ref arrays } => {
+                for &array in arrays {
+                    self.aspects(Value(array), &[Order, Count, Payload])?;
+                }
+                Ok(())
+            }
+            MapNew { ref entries } => {
+                for entry in entries {
+                    self.observe(Slot, Value(entry.key))?;
+                    self.observe(Payload, Value(entry.value))?;
+                }
+                Ok(())
+            }
+            LocalSet { local, value } => {
+                self.observe(Slot, Source::Local(local))?;
+                self.observe(Payload, Value(value))
+            }
+            LocalGet { local } => self.observe(Payload, Source::Local(local)),
+            Context { .. } => self.observe(Payload, Source::Context),
+            ReasonOf { input } => self.observe(Absence, Source::Parameter(input)),
+            Constant { constant } => self.observe(Payload, Source::Constant(constant)),
+            Copy { value }
+            | OptionalSome { value }
+            | RecordGet { record: value, .. }
+            | UnionNew { value, .. }
+            | UnionTag { value }
+            | UnionGet { union: value, .. }
+            | Not { value }
+            | NumberNegate { value }
+            | IntNegate { value }
+            | DecimalNegate { value }
+            | Convert { value, .. }
+            | ContextNumber { value }
+            | BlobType { value }
+            | ToVector { numbers: value } => self.observe(Payload, Value(value)),
+            BlobSize { value } => self.observe(Count, Value(value)),
+            NumberArithmetic { left, right, .. }
+            | IntArithmetic { left, right, .. }
+            | DecimalArithmetic { left, right, .. }
+            | NumberCompare { left, right, .. }
+            | IntCompare { left, right, .. }
+            | DecimalCompare { left, right, .. }
+            | BoolEq { left, right }
+            | EnumEq { left, right }
+            | BlobEq { left, right }
+            | Distance { left, right, .. } => self.values(Payload, &[left, right]),
+            PrincipalOf { ref values, .. } => self.values(Payload, values),
+            Library {
+                op,
+                ref arguments,
+                regex,
+            } => {
+                if let Some(id) = regex {
+                    self.observe(Payload, Source::Constant(id))?;
+                }
+                if matches!(op, LibraryOpId::SPACE_MEMBERS | LibraryOpId::VIEWER_MEMBERS) {
+                    self.observe(Membership, Source::Grants)?;
+                }
+                let aspect = match op.member_parts() {
+                    Some((LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE, ..)) => {
+                        Absence
+                    }
+                    _ if op == LibraryOpId::UNAVAILABLE => Absence,
+                    _ => Payload,
+                };
+                self.values(aspect, arguments)
+            }
+            // Forwarding a slot to another block is not a read of its
+            // contents. The child records its own direct uses.
+            Block { .. } | Loop { .. } | OptionalNone | Null => Ok(()),
         }
     }
 
@@ -453,5 +535,88 @@ impl Recorder<'_> {
                 Cardinality::OptionalRow => &[Payload, Membership, Absence],
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Aspect::*;
+    use Source::Value;
+
+    fn observed(op: Operation) -> Vec<(Aspect, Source)> {
+        let mut site = Site::default();
+        let mut budget = Budget(4096);
+        let plan = crate::emit::new_plan(LineageId([0; 32]));
+        Recorder {
+            site: &mut site,
+            budget: &mut budget,
+        }
+        .instruction(&op, &[], &plan)
+        .unwrap();
+        site.observations
+            .into_iter()
+            .map(|o| (o.aspect, o.source))
+            .collect()
+    }
+
+    #[test]
+    fn resolving_a_row_observes_the_target_relation() {
+        let row = ValueId(3);
+        let relation = RelationId(4);
+        assert_eq!(
+            observed(Operation::RowResolve { row, relation }),
+            [
+                (Slot, Value(row)),
+                (Membership, Source::Relation(relation)),
+                (Absence, Source::Relation(relation))
+            ]
+        );
+    }
+
+    #[test]
+    fn record_updates_and_array_ranges_retain_the_original_payload() {
+        let base = ValueId(1);
+        let value = ValueId(2);
+        let start = ValueId(3);
+        let record = Operation::RecordWith {
+            record: base,
+            fields: vec![RecordEntry { field: 0, value }],
+        };
+        assert_eq!(
+            observed(record),
+            [(Payload, Value(base)), (Payload, Value(value))]
+        );
+        for op in [
+            Operation::ArraySlice {
+                array: base,
+                start,
+                end: None,
+            },
+            Operation::ArrayFill {
+                array: base,
+                start,
+                end: None,
+                value,
+            },
+        ] {
+            let uses = observed(op);
+            assert!(uses.contains(&(Payload, Value(base))));
+            assert!(uses.contains(&(Slot, Value(start))));
+        }
+    }
+
+    #[test]
+    fn a_set_insertion_supplies_a_value_and_a_deletion_selects_it() {
+        let set = ValueId(1);
+        let value = ValueId(2);
+        assert_eq!(
+            observed(Operation::SetAdd { set, value }),
+            [(Slot, Value(set)), (Payload, Value(value))]
+        );
+        assert_eq!(
+            observed(Operation::SetDelete { set, value }),
+            [(Slot, Value(set)), (Slot, Value(value))]
+        );
     }
 }
