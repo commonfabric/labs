@@ -89,6 +89,9 @@ Each of these gates fails CI on its own, and none of them run as part of
   on every pull request. It scans comments and string literals as well as code
 - `deno task check-single-copy-deps`, `check-unused-deps`, `check-deno-pins` —
   dependency declarations across the workspace
+- `deno task check-deno-tls` — a Deno whose TLS clients do not list the hybrid
+  post-quantum key exchange X25519MLKEM768 first, or do not send their first
+  key share for it; CI runs it under the Deno that `mise.toml` pins
 - `deno task check-package-cycles` — two packages that import each other
 - `deno task check-dependency-direction` — a production import that runs against
   the order in `AGENTS.md`, "Pace Layers": from a package to one in a later

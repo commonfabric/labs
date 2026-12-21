@@ -9,6 +9,19 @@ use commonfabric_core_protocol::{cose, interaction};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::protocol::Role as SocketRole;
 
+#[test]
+fn wss_sessions_offer_hybrid_post_quantum_key_exchange_first() {
+    assert_eq!(
+        ClientConfig::default()
+            .tls()
+            .unwrap()
+            .crypto_provider()
+            .kx_groups[0]
+            .name(),
+        tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+    );
+}
+
 async fn pair() -> Result<(Socket, Socket)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let tcp = TcpStream::connect(listener.local_addr()?).await?;

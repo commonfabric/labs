@@ -466,18 +466,14 @@ impl Endpoint {
     }
 }
 
-#[expect(
-    deprecated,
-    reason = "the workspace uses ring for TLS, without post-quantum key exchange"
-)]
 fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
-    Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+    Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn connector(roots: RootCertStore) -> TlsConnector {
     let config = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions")
+        .expect("aws-lc-rs supports the default TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
     TlsConnector::from(Arc::new(config))
@@ -663,6 +659,15 @@ mod tests {
             pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
         },
     };
+
+    #[test]
+    fn connectors_offer_hybrid_post_quantum_key_exchange_first() {
+        let connector = connector(RootCertStore::empty());
+        assert_eq!(
+            connector.config().crypto_provider().kx_groups[0].name(),
+            tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 
     fn endpoint(url: &str) -> Arc<Endpoint> {
         Endpoint::new(HttpConfig {

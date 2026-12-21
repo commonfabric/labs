@@ -279,6 +279,8 @@ leaves out; read it when one fails, or before adding a check exemption.
   specification snapshot
 - `check-single-copy-deps`, `check-unused-deps`, `check-deno-pins` — dependency
   declarations
+- `check-deno-tls` — a Deno whose TLS clients do not offer the post-quantum key
+  exchange X25519MLKEM768 first, with their first key share for it
 - `check-package-cycles` — two packages that import each other
 - `check-dependency-direction` — a production import from a package to a later
   layer, or from a pattern to a later category

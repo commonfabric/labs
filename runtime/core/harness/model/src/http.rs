@@ -200,15 +200,10 @@ async fn drive<T>(connection: &mut Option<Connection>, work: impl Future<Output 
 
 /// The TLS configuration of every adapter: the web's root certificates, the
 /// protocol versions the library holds safe, and no client certificate.
-#[expect(
-    deprecated,
-    reason = "the workspace's TLS provider is ring, as in the client crate; rustls marks it \
-              deprecated for lacking post-quantum key exchange"
-)]
 pub(crate) fn tls() -> Result<Arc<ClientConfig>, String> {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|error| error.to_string())?
@@ -546,6 +541,14 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapters_offer_hybrid_post_quantum_key_exchange_first() {
+        assert_eq!(
+            tls().unwrap().crypto_provider().kx_groups[0].name(),
+            tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 
     #[test]
     fn an_address_is_read_into_its_origin_and_its_path() {
