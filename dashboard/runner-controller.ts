@@ -139,6 +139,7 @@ export async function readReport(
     idleVms,
     bootingVms,
     otherVms,
+    entered: {},
     requested,
     rogue: number(15),
     requestsLeft: number(10),
@@ -256,7 +257,8 @@ export class RunnerController {
    * as a VM is deleted, replaces the pass held and ends the failure held,
    * each only if it ended no earlier than that report, so that what happened
    * since is kept; when either does not say when it ended, the one held is
-   * kept.
+   * kept. A pass it holds says when each VM entered its list, by the passes
+   * held before it, as `#entering()` says.
    */
   async #read(connection: RelayConnection): Promise<void> {
     const frames = new FrameReader(connection.readable);
@@ -264,6 +266,13 @@ export class RunnerController {
     this.#readAt = Date.now();
     const notBefore = (report: ControllerReport, held: ControllerReport | null) =>
       held === null || (report.at !== null && held.at !== null && report.at >= held.at);
+    // Whether a pass held came from this connection, which carries every
+    // pass after the first.
+    let following = false;
+    const hold = (report: ControllerReport) => {
+      this.#pass = RunnerController.#entering(report, this.#pass, following);
+      following = true;
+    };
     try {
       for (;;) {
         const record = await readReport(frames);
@@ -275,12 +284,12 @@ export class RunnerController {
           const pass = notBefore(report, this.#pass);
           const ended = this.#failure !== null && notBefore(report, this.#failure);
           if (!pass && !ended) continue;
-          if (pass) this.#pass = report;
+          if (pass) hold(report);
           if (ended) this.#failure = null;
         } else if (kind === "failure") {
           this.#failure = report;
         } else {
-          this.#pass = report;
+          hold(report);
           this.#failure = null;
         }
         this.#tell();
@@ -297,6 +306,35 @@ export class RunnerController {
       }
     }
     this.#tell();
+  }
+
+  /**
+   * Helper for `#read()`, which returns `report` with when each VM it lists
+   * entered its list, or `report` itself when it does not say when its pass
+   * ended. The dashboard has seen every pass since `held` when
+   * `following` says that `held` came from the same connection, or when
+   * `report` is `held`'s pass again. Then a VM that `held` lists in the same
+   * list entered it as `held` says, or no later than when `report`'s pass
+   * ended when `held` does not say. Any other VM entered its list no later
+   * than when `report`'s pass ended, and, when the dashboard has seen every
+   * pass since `held` and `held` gives all three lists, after `held`'s pass
+   * ended.
+   */
+  static #entering(report: ControllerReport, held: ControllerReport | null, following: boolean): ControllerReport {
+    const at = report.at;
+    if (at === null) return report;
+    const lists = (of: ControllerReport | null) => [of?.idleVms ?? null, of?.bootingVms ?? null, of?.otherVms ?? null];
+    // Which list names each VM: 0 for idle, 1 for booting, 2 for other.
+    const listOf = (of: ControllerReport | null) =>
+      new Map(lists(of).flatMap((names, list) => (names ?? []).map((name) => [name, list])));
+    const [now, before] = [listOf(report), listOf(held)];
+    const seenAll = held !== null && (following || at === held.at);
+    const known = seenAll && held.at !== null && lists(held).every((names) => names !== null);
+    const entered = Object.fromEntries([...now].map(([name, list]) => {
+      const stayed = seenAll && before.get(name) === list;
+      return [name, (stayed ? held.entered[name] : undefined) ?? { at, earlier: stayed || !known }];
+    }));
+    return { ...report, entered };
   }
 
   /** Helper for `#read()`, which calls every listener. */

@@ -102,6 +102,7 @@ export function controllerReport(fields: Partial<ControllerReport> = {}): Contro
     idleVms: null,
     bootingVms: null,
     otherVms: null,
+    entered: {},
     requested: null,
     rogue: null,
     requestsLeft: null,

@@ -457,7 +457,7 @@ function snapshot(
   return {
     type: "snapshot",
     version: "v1",
-    tracker: { jobs, runs: [], pullRequests: [[4, 12]], outcomes, recent: [] },
+    tracker: { jobs, runs: [], pullRequests: [[4, 12]], outcomes, freed: [], recent: [] },
     runners,
     larger: [],
     trouble: { silent: false, failures: 0, latest: null },

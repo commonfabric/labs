@@ -36,13 +36,14 @@ const token = (id: number): Token => ({
 const slot = (
   id: string,
   job: Token | null = null,
-  { online = true, outOfService = false, place = false, occupant = null }: {
+  { online = true, outOfService = false, place = false, occupant = null, since = null }: {
     online?: boolean;
     outOfService?: boolean;
     place?: boolean;
     occupant?: Slot["occupant"];
+    since?: Slot["since"];
   } = {},
-): Slot => ({ id, name: id, machine: id, label: id, online, outOfService, job, place, occupant });
+): Slot => ({ id, name: id, machine: id, label: id, online, outOfService, job, place, occupant, since });
 
 const box = (fields: Partial<Box> & { id: string }): Box => ({
   title: "",
@@ -67,7 +68,7 @@ const pool = (fields: Partial<Pool> & { id: string }): Pool => ({
   ...fields,
 });
 
-const board = (pools: Pool[]): Board => ({ pools, runs: [] });
+const board = (pools: Pool[]): Board => ({ pools, runs: [], freed: {} });
 
 /** A pool of runners that come and go, running `running` jobs from `first`. */
 const busyPool = (id: string, first: number, running: number): Pool =>
