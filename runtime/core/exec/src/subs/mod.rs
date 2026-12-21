@@ -549,7 +549,7 @@ fn refresh(
 ) -> Result<Delivery, Refusal> {
     let mut delivery = Delivery::default();
     let request = &entry.request;
-    match evaluate(evaluator, request, frame) {
+    match evaluate(evaluator, request, frame, None) {
         Ok((rows, scene)) => {
             delivery.deltas = diff_rows(&entry.rows, &rows)?;
             renderer.diff(&mut entry.mounted, scene, &mut delivery.render)?;
@@ -595,7 +595,7 @@ pub(crate) fn checked_scene(
     let mut counters = EvalCounters::default();
     let mut frame = Frame::new(labels, &mut counters, budget);
     frame.releasing = true;
-    evaluate(evaluator, request, &mut frame).map(|(_, scene)| scene)
+    evaluate(evaluator, request, &mut frame, None).map(|(_, scene)| scene)
 }
 
 pub(crate) fn compose(
@@ -605,10 +605,22 @@ pub(crate) fn compose(
     counters: &mut EvalCounters,
     budget: u64,
 ) -> Result<render::Scene, Refusal> {
+    compose_from(evaluator, request, labels, counters, budget, None)
+}
+
+pub(crate) fn compose_from(
+    evaluator: &Evaluator,
+    request: &Subscription,
+    labels: &mut LabelDictionary,
+    counters: &mut EvalCounters,
+    budget: u64,
+    previous: Option<&Mounted>,
+) -> Result<render::Scene, Refusal> {
     evaluate(
         evaluator,
         request,
         &mut Frame::new(labels, counters, budget),
+        previous,
     )
     .map(|(_, scene)| scene)
 }
@@ -617,6 +629,7 @@ fn evaluate(
     evaluator: &Evaluator<'_>,
     request: &Subscription,
     frame: &mut Frame<'_>,
+    previous: Option<&Mounted>,
 ) -> Result<(Vec<OutputRow>, render::Scene), Refusal> {
     let plan = evaluator.plan();
     let view = plan.views.get(&request.view).ok_or(Refusal::Missing)?;
@@ -636,6 +649,7 @@ fn evaluate(
         request.plan,
         request.view,
         &rows,
+        previous,
         &mut |view, window| {
             let view = plan.views.get(&view).ok_or(Refusal::Missing)?;
             let frame = &mut **frame.borrow_mut();
