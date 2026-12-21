@@ -6,7 +6,7 @@ import {
   parseTopics,
   replayTopics,
   type SnapshotTopic,
-} from "./bench-topics-snapshot.ts";
+} from "../bench/bench-topics-snapshot.ts";
 
 describe("bench-topics-snapshot", () => {
   const author = { name: "Taylor" };

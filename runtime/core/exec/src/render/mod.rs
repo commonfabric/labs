@@ -33,6 +33,8 @@ pub struct Registration {
     pub plan: PlanHash,
     pub id: TemplateId,
     pub definition: PlanTemplate,
+    /// Browser projection slots in document order, populated at publication.
+    pub list_windows: Vec<u32>,
     pub constants: PlanTable<ConstantId, Literal>,
 }
 
@@ -320,6 +322,7 @@ impl Builder<'_, '_, '_> {
                     plan: self.hash,
                     id,
                     definition: registered,
+                    list_windows: Vec::new(),
                     constants,
                 },
             );

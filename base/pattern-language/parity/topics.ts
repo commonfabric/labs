@@ -76,8 +76,9 @@ export const decisions: ParityMap = [
   {
     originalTest:
       "integration/topic-board-child-contract.test.ts#records a self-mention without earning the topic an inbound edge",
-    status: "covered",
-    counterpart: "self",
+    status: "dropped",
+    reason:
+      "The board excludes the selected topic from the mention picker. Only other topics can receive a mention.",
   },
   {
     originalTest:

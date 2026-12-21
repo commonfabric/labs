@@ -1,4 +1,4 @@
-//! Permanent declaration IDs and the version 1 JSON contract in pattern-compiler.
+//! Permanent declaration IDs and the version 1 JSON lock contract.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 pub enum LockMode {
     Check,
 
-    /// Deterministic compatibility mode for the TypeScript compiler.
+    /// Deterministic lineage for reproducible fixture builds.
     Init,
 
     Update,
@@ -152,7 +152,7 @@ pub(crate) fn reachable<'a>(analysis: &'a crate::Analysis, entry: &'a str) -> BT
     seen
 }
 
-/// Matches the TypeScript compiler's default lineage over reachable pattern
+/// Derives a deterministic lineage from the names of reachable pattern
 /// bindings. Use `InitWithLineage` for independent saves.
 pub fn default_lineage(analysis: &crate::Analysis, entry: &str) -> String {
     let mut names: Vec<&String> = reachable(analysis, entry)
@@ -215,7 +215,7 @@ impl PlanLock {
         Ok(lock)
     }
 
-    /// Reads the TypeScript compiler's lock, preserving every reservation.
+    /// Reads a version 1 lock, preserving every reservation.
     pub fn parse(json: &str) -> Result<Self, LockError> {
         // Serde also accepts positional arrays for structs. JSON locks
         // require named objects even though the binary transport uses tuples.

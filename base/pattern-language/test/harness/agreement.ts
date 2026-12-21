@@ -1,23 +1,21 @@
 /** Runs T-LANG-20 against the strict TypeScript oracle and the native checker. */
 
-// deno-lint-ignore no-external-import -- Match the authoring harness's pinned TypeScript.
-import ts from "npm:typescript@6.0.3";
+import ts from "typescript";
 
-import { authoringMatrix } from "../../../../base/pattern-compiler/test/harness/authoring-matrix.ts";
-import { generatedPrograms } from "../../../../base/pattern-compiler/test/harness/generated.ts";
-import type { HarnessFixture } from "../../../../base/pattern-compiler/test/harness/mod.ts";
-import { createHarnessProgram } from "../../../../base/pattern-compiler/test/harness/program.ts";
-import {
-  stdlibContexts,
-  stdlibMatrix,
-} from "../../../../base/pattern-compiler/test/harness/stdlib-matrix.ts";
-import { surveyWorkloads } from "../../../../base/pattern-compiler/test/harness/survey.ts";
-import { syntaxMatrix } from "../../../../base/pattern-compiler/test/harness/syntax-matrix.ts";
+import { authoringMatrix } from "./authoring-matrix.ts";
+import { generatedPrograms } from "./generated.ts";
+import type { HarnessFixture } from "./mod.ts";
+import { createHarnessProgram } from "./program.ts";
+import { stdlibContexts, stdlibMatrix } from "./stdlib-matrix.ts";
+import { surveyWorkloads } from "./survey.ts";
+import { syntaxMatrix } from "./syntax-matrix.ts";
 
-import typing from "./fixtures/typing.json" with { type: "json" };
+import typing from "../../../../runtime/core/compiler/tests/fixtures/typing.json" with {
+  type: "json",
+};
 
 const jsx = Deno.readTextFileSync(
-  new URL("../../../../base/pattern-language/src/dom.d.ts", import.meta.url),
+  new URL("../../src/dom.d.ts", import.meta.url),
 );
 function planKind(c: ts.TypeChecker, t: ts.Type): string {
   const f = ts.TypeFlags;
@@ -154,11 +152,17 @@ const cases = new Map<string, HarnessFixture>();
 for (const [name, { fixture }] of Object.entries(surveyWorkloads)) {
   cases.set(name, fixture);
 }
-for (const file of ["survey/topics/ui.tsx", "test/authoring-types.tsx"]) {
+for (
+  const file of [
+    "survey/topics/ui.tsx",
+    "test/authoring-types.tsx",
+    "test/authoring-controls.tsx",
+  ]
+) {
   cases.set(file, {
     file: "/" + file,
     source: Deno.readTextFileSync(
-      new URL("../../../../base/pattern-language/" + file, import.meta.url),
+      new URL("../../" + file, import.meta.url),
     ),
   });
 }
@@ -184,7 +188,7 @@ for (const [group, tests] of Object.entries(typing)) {
 }
 const child = new Deno.Command("cargo", {
   args: ["run", "--offline", "--locked", "--quiet", "--example", "agreement"],
-  cwd: new URL("../../", import.meta.url),
+  cwd: new URL("../../../../runtime/core/", import.meta.url),
   stdin: "piped",
   stdout: "piped",
 }).spawn();
@@ -211,11 +215,33 @@ const unresolved: string[] = [];
 const typeErrors = new Set([
   "syntax-18",
   "syntax-43",
-  "stdlib-bulk collection rewrites",
   "stdlib-array length assignment",
   "stdlib-number bitwise operator",
   "stdlib-parseInt without radix",
   "stdlib-JSON replacer",
+]);
+// TypeScript consumes the controls fixture's @ts-expect-error directives.
+// The native checker reports the invalid tone. The board survey and the
+// mutating collection probe also have specific native diagnostics.
+const rejections = new Map([
+  ["test/authoring-controls.tsx", {
+    rule: "Type error",
+    message: "String is not assignable to Optional",
+    line: 56,
+    column: 16,
+  }],
+  ["mixed-board", {
+    rule: "Type error",
+    message: "the event sends no detail",
+    line: 260,
+    column: 23,
+  }],
+  ["stdlib-bulk collection rewrites", {
+    rule: "EFFECT-21",
+    message: "`.reverse()` mutates in place.",
+    line: 2,
+    column: 79,
+  }],
 ]);
 let compared = 0;
 let accepted = 0, strict = 0, bad = 0;
@@ -295,23 +321,33 @@ for (const [name, { file = "/fixture.tsx", source, modules }] of cases) {
     }
   } else if (!errors.length) {
     for (const d of response.Rejected) {
-      if (d.rule === "Unresolved type") {
+      const expected = rejections.get(name);
+      if (
+        expected && d.rule === expected.rule &&
+        d.message.startsWith(expected.message) && d.line === expected.line &&
+        d.column === expected.column && d.file === file.replace(/^\//, "")
+      ) {
+        rejections.delete(name);
+      } else if (d.rule === "Unresolved type") {
         unresolved.push([name, d.file, d.line, d.column, d.message].join("\t"));
       } else if (
         d.rule !== "Type error" ||
         !(name.startsWith("typing-") || typeErrors.delete(name))
       ) {
-        console.error("Unexpected rejection", name, d.rule, d.message);
+        console.error("Unexpected rejection", name, d);
         bad++;
       }
     }
-  } else if (file.includes("survey") || file.includes("authoring-types")) {
+  } else if (file.includes("survey") || file.includes("authoring-")) {
     console.error(name, errors.map((d) => [d.code, d.messageText]));
     bad++;
   }
   if (name.startsWith("generated-") && !response.Analyzed) bad++;
 }
-const record = new URL("./fixtures/unresolved.tsv", import.meta.url);
+const record = new URL(
+  "../../../../runtime/core/compiler/tests/fixtures/unresolved.tsv",
+  import.meta.url,
+);
 const report = ["case\tfile\tline\tcolumn\tUnresolved type", ...unresolved, ""]
   .join("\n");
 if (Deno.args.includes("--record")) Deno.writeTextFileSync(record, report);
@@ -326,6 +362,8 @@ console.log({
   accepted,
   bad,
 });
-if (bad || responses.length || typeErrors.size) {
+const missing = [...typeErrors, ...rejections.keys()];
+if (missing.length) console.error("Missing expected rejection", missing);
+if (bad || responses.length || missing.length) {
   throw new Error("T-LANG-20 disagreement");
 }

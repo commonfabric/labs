@@ -1,9 +1,9 @@
 /** Encodes the historical CLI output and its matching typed trace for native replay. */
-import { ballot } from "../../../../base/pattern-compiler/test/harness/ballot.ts";
+import { ballot } from "../../../../base/pattern-language/test/harness/ballot.ts";
 import {
   decodeExecutablePlan,
   parsePlanLock,
-} from "../../../../base/pattern-compiler/src/mod.ts";
+} from "../../../../base/pattern-language/test/plan/mod.ts";
 const [binary, registry] = Deno.args;
 const planBytes = await Deno.readFile(binary);
 if (planBytes.length !== 97704) {

@@ -1,6 +1,6 @@
 /** A two-principal trace bound by permanent declaration IDs. */
-import type { ExecutablePlan } from "../../src/plan/schema.ts";
-import type { PlanLock } from "../../src/plan/lock.ts";
+import type { ExecutablePlan } from "../plan/schema.ts";
+import type { PlanLock } from "../plan/lock.ts";
 
 export const colors = ["green", "red", "yellow"];
 export type Ref = { relation: number; id: string | number };

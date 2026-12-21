@@ -2,7 +2,7 @@
 
 import { fromFileUrl, join, resolve } from "@std/path";
 
-import { decodeExecutablePlan, parsePlanLock } from "../../src/plan/mod.ts";
+import { decodeExecutablePlan, parsePlanLock } from "../plan/mod.ts";
 
 const core = fromFileUrl(new URL("../../../../runtime/core/", import.meta.url));
 const output = resolve(

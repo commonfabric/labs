@@ -51,7 +51,6 @@ const DIRS = [
   "runtime/lib-shell",
   "base/logger",
   "runtime/navigation",
-  "base/pattern-compiler",
   "base/pattern-contract",
   "base/pattern-language",
   "base/ui-handles",

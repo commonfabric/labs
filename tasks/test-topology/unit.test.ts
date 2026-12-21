@@ -77,11 +77,11 @@ describe("the workspace unit suites", () => {
 
   it("leaves plan fixtures and packaged shell tests to the native workflow", async () => {
     const root = await workspace({
-      "./base/pattern-compiler": {
+      "./base/pattern-language": {
         tasks: { test: "deno test test/" },
         files: [
-          "test/plain-eval.test.ts",
-          "test/plan-codec.test.ts",
+          "test/harness/plain-eval.test.ts",
+          "test/harness/plan-codec.test.ts",
           "test/harness/topics.test.ts",
         ],
       },

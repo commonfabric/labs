@@ -16,7 +16,7 @@ use std::{io, path::PathBuf, sync::Arc};
 
 use commonfabric_core_exec::client::{self, ConfirmedRow};
 use commonfabric_core_ir::{
-    identity::{Cause, Partition, mint},
+    identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
 use commonfabric_core_kernel::LabelDictionary;
@@ -44,6 +44,9 @@ fn value(v: &Json, ids: &BTreeMap<String, [u8; 32]>, subject: &str) -> Value {
         Json::Bool(b) => Value::Bool(*b),
         Json::Array(a) => Value::Array(a.iter().map(|x| Some(value(x, ids, subject))).collect()),
         _ if v["principal"] == true => Value::Opaque(Text::from(subject).index_key().to_vec()),
+        _ if v["instance"].is_array() => {
+            Value::Ref(serde_json::from_value(v["instance"].clone()).unwrap())
+        }
         _ if v["ref"].is_string() => Value::Ref(ids[v["ref"].as_str().unwrap()]),
         _ if v["enum"].is_u64() => Value::Enum(v["enum"].as_u64().unwrap().try_into().unwrap()),
         _ if v["tag"].is_u64() => Value::Union(
@@ -51,6 +54,36 @@ fn value(v: &Json, ids: &BTreeMap<String, [u8; 32]>, subject: &str) -> Value {
             Some(Box::new(value(&v["payload"], ids, subject))),
         ),
         _ => Value::Record(fields(v, ids, subject)),
+    }
+}
+
+// Ordered rows and the member interface for each occurrence share this ID.
+fn fixture_row_id(
+    identity: &SpaceIdentity,
+    owner: Id,
+    key: RelationKey,
+    ordinal: Option<u64>,
+) -> Id {
+    let mut site = key.lineage.0;
+    site[..4].copy_from_slice(&key.relation.0.to_le_bytes());
+    let state = mint(
+        identity,
+        &Cause::State {
+            owner,
+            site: SiteId(site),
+            partition: Partition::Space,
+        },
+    );
+    match ordinal {
+        Some(ordinal) => mint(
+            identity,
+            &Cause::Occurrence {
+                collection: state,
+                ingress: 0,
+                ordinal,
+            },
+        ),
+        None => state,
     }
 }
 
@@ -86,30 +119,9 @@ fn install(
     for (index, item) in request.iter().enumerate() {
         let relation = RelationId(item["relation"].as_u64().unwrap().try_into()?);
         let key = RelationKey { lineage, relation };
-        let mut site = lineage.0;
-        site[..4].copy_from_slice(&relation.0.to_le_bytes());
-        let state = mint(
-            &identity,
-            &Cause::State {
-                owner,
-                site: SiteId(site),
-                partition: Partition::Space,
-            },
-        );
-        let ordinal = index as u64;
-        let mut id = state;
-        let mut occurrence = None;
-        if item["singleton"] != true {
-            id = mint(
-                &identity,
-                &Cause::Occurrence {
-                    collection: state,
-                    ingress: 0,
-                    ordinal,
-                },
-            );
-            occurrence = Some(ordinal.to_be_bytes().to_vec());
-        }
+        let ordinal = (item["singleton"] != true).then_some(index as u64);
+        let id = fixture_row_id(&identity, owner, key, ordinal);
+        let occurrence = ordinal.map(|n| n.to_be_bytes().to_vec());
         if let Some(name) = item["id"].as_str() {
             assert!(ids.insert(name.to_owned(), *id.as_bytes()).is_none());
         }
