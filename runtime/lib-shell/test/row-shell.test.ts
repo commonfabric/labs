@@ -103,6 +103,7 @@ function deployment(tamper = false) {
   const path = assetPath("build-manifest.json", sha256(bytes).toHex());
   const body = {
     socket: "/socket",
+    requires: ["base"],
     builds: [{ manifest: path }, { manifest: "old" }],
     identity: key.did,
   };

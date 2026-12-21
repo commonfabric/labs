@@ -83,11 +83,14 @@ export async function connectDevice(
         if (!message.offers.includes("first-view")) firstView = undefined;
         serverTime = message.time;
         started = performance.now();
-        proof = device.open(base, identity, message, browserSupport, [
-          "base",
-          "presence",
-          ...(firstView ? ["first-view"] : []),
-        ], homeRoot);
+        proof = device.open(
+          base,
+          identity,
+          message,
+          browserSupport,
+          firstView ? ["base", "presence", "first-view"] : ["base", "presence"],
+          homeRoot,
+        );
         const { message: open } = proof;
         socket.send(
           encodeControl(

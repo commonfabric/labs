@@ -22,6 +22,7 @@ import {
 import { bindSigningSocket } from "../../../client/src/host/transport.ts";
 import {
   checkedWelcome,
+  type Feature,
   interactionFeatures,
   sessionAnchor,
 } from "../../../client/src/trusted/interaction.ts";
@@ -442,7 +443,7 @@ export class DeviceIdentity {
     identity: string,
     challenge: Challenge,
     core?: CoreSupport,
-    understands: readonly string[] = ["base"],
+    understands: readonly Feature[] = ["base"],
     homeRoot?: string,
   ) {
     if (identity !== challenge.identity || !parseDid(identity)) {

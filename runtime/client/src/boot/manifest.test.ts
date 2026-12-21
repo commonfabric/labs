@@ -138,7 +138,12 @@ describe("manifest", () => {
 
   it("refreshes expired descriptions while keeping the verified identity", async () => {
     const signed = (key: SigningKey, socket: string) => {
-      const description = { identity: key.did, socket, validFor: 60_000 };
+      const description = {
+        identity: key.did,
+        requires: ["base"],
+        socket,
+        validFor: 60_000,
+      };
       const signature = key.sign(
         joseToBeSigned(descriptionStatement(origin.host, description)),
       );
@@ -171,6 +176,7 @@ describe("manifest", () => {
     const description = {
       builds: [{ manifest: path }, { manifest: "/missing" }],
       identity: key.did,
+      requires: ["base"],
       socket: "/socket",
       validFor: 60_000,
     };
@@ -211,5 +217,51 @@ describe("manifest", () => {
     await expect(newestBuild(origin, key.did, request)).rejects.toThrow(
       "signature",
     );
+  });
+
+  it("reports update-required for the features it lacks when it cannot read the signature", async () => {
+    const key = new SigningKey();
+    const description = (requires: unknown) => ({
+      identity: key.did,
+      requires,
+      socket: "/socket",
+      validFor: 60_000,
+    });
+    const endpoint = (body: object) =>
+      directoryEndpoint(origin, key.did, {
+        origin: origin.origin,
+        received: performance.now(),
+        date: Date.now(),
+        body: JSON.stringify(body),
+      });
+    // A signature in a form this client cannot decode, as a deployment that
+    // requires a later feature may send.
+    const unreadable = (requires: unknown) =>
+      endpoint({
+        ...description(requires),
+        protected: "later",
+        signature: "not hex",
+      });
+    await expect(unreadable(["base", "later", "d52-compact", "newer"])).rejects
+      .toThrow(new Error("update-required later, newer"));
+    await expect(unreadable(["base", "d52-compact"])).rejects.toThrow(
+      new Error("Invalid server description signature"),
+    );
+    for (const requires of [undefined, "base", [1]]) {
+      await expect(unreadable(requires)).rejects.toThrow(
+        "Invalid description requirements",
+      );
+    }
+    // A verified description that requires a later feature is still used,
+    // so that an engine client can load the build it lists.
+    const later = description(["base", "later"]);
+    const signature = key.sign(
+      joseToBeSigned(descriptionStatement(origin.host, later)),
+    );
+    const verified = await endpoint({
+      ...later,
+      ...jws(signature, key.publicKey),
+    });
+    expect(verified.socket.href).toBe("wss://server.invalid/socket");
   });
 });

@@ -40,8 +40,7 @@ export async function rowServer(base: string, request = fetch) {
   if (description.kind === "legacy") return;
   if (
     typeof description.identity !== "string" ||
-    !parseDid(description.identity) || typeof description.socket !== "string" ||
-    typeof description.signature !== "string"
+    !parseDid(description.identity) || typeof description.socket !== "string"
   ) throw new MountError("EACCES");
   return description.identity;
 }
