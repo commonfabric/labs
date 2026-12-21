@@ -1404,20 +1404,25 @@ impl<'a> Checker<'a, '_> {
                     return Ok(t.clone());
                 }
             }
-            c.budget
-                .charge(&c.file, c.values.len() + c.params.len() + c.aliases.len())?;
+            c.budget.charge(&c.file, c.values.len() + c.params.len())?;
             let prior = c.params.clone();
             let values = c.values.clone();
-            // A local alias can name a parameter of this instantiation.
-            let aliases = c.aliases.clone();
-            let attributes = c.alias_attributes.clone();
             c.substitute(Some(params), &types, s)?;
             c.active.insert(k.clone());
             let ty = c.function(f)?;
             c.params = prior;
             c.values = values;
-            c.aliases = aliases;
-            c.alias_attributes = attributes;
+            // Only a local alias can capture these parameters. Recursive
+            // rows first expanded here still need their module declarations.
+            c.budget.charge(&c.file, c.aliases.len())?;
+            let decls = &c.sources[k.0.as_str()].decls;
+            c.aliases.retain(|key, _| {
+                if key.0 == k.0 && f.span.contains_inclusive(decls[&key.1].span()) {
+                    c.alias_attributes.remove(key);
+                    return false;
+                }
+                true
+            });
             c.instantiations
                 .entry(k.clone())
                 .or_default()

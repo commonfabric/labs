@@ -306,6 +306,14 @@
     ],
     [
       "Type error",
+      "function weigh(box:{weight?:number}){return {weight:'heavy',...box}}"
+    ],
+    [
+      "ok",
+      "function weigh(box:{weight?:number}){return {...box,weight:2}}"
+    ],
+    [
+      "Type error",
       "const mode='add'; const remove=mode==='remove'"
     ],
     [
@@ -423,6 +431,18 @@
     [
       "Type error",
       "function maybe<T extends string>(x:string):T|undefined{return x}"
+    ],
+    [
+      "ok",
+      "function size<T extends 'small'|'medium'>(x:T):T|'large'{return x}"
+    ],
+    [
+      "Type error",
+      "function size<T extends 'small'|'medium'>(x:T):T|'large'{return 'small'}"
+    ],
+    [
+      "ok",
+      "function read<T>(key:T):Box{throw 'missing'} const weight=read(1).next.weight; interface Box{next:Box;weight:number}"
     ],
     [
       "ok",

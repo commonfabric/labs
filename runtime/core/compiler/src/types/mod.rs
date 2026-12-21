@@ -421,6 +421,11 @@ impl<'a> Source<'a> {
             AstKind::TSTypeAliasDeclaration(d) => Some(&d.id),
             AstKind::Function(f) => f.id.as_ref(),
             AstKind::VariableDeclarator(v) => v.id.get_binding_identifier(),
+            AstKind::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Var => {
+                self.forbidden
+                    .push((v.span, "use const or let instead of var"));
+                None
+            }
             AstKind::TSConditionalType(_) => {
                 self.forbidden
                     .push((node.span(), "conditional type; write a concrete type"));
@@ -764,13 +769,15 @@ impl<'a> Checker<'a, '_> {
                 | (T::IntLiteral(_), T::Int)
                 | (T::Boolean(_), T::Bool) => true,
                 (T::Parameter(_, Some(bound)), _) => {
-                    // Preserve T's identity in T | undefined and similar
-                    // wrappers before checking what its bound guarantees.
+                    // Preserve T's identity in an optional or union target
+                    // before checking what its bound guarantees.
                     let mut target = b;
                     while let T::Optional(t) | T::Nullable(t) | T::Available(t) = target {
                         target = t;
                     }
-                    a == target || c.assignable(bound, b)?
+                    a == target
+                        || matches!(target, T::Union(xs) if xs.contains(a))
+                        || c.assignable(bound, b)?
                 }
                 (T::Available(x), T::Available(y))
                 | (T::Optional(x), T::Optional(y))

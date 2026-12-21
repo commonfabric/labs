@@ -390,8 +390,8 @@ impl<'a> Checker<'a, '_> {
                         .fields()
                         .ok_or_else(|| self.error(sp.span, "spread requires a record"))?;
                     self.budget.charge(&self.file, items.len())?;
-                    for (key, field) in items {
-                        if declared.contains(key) && !matches!(field.ty, T::Optional(_)) {
+                    for key in items.keys() {
+                        if declared.contains(key) {
                             return Err(
                                 self.error(sp.span, &format!("spread overwrites field `{key}`"))
                             );

@@ -30,15 +30,16 @@ ending in `.test.ts` or `.test.tsx` are native tests. Run
 persistent `root.lock` holds one entry. The checker passes that lock to the
 compiler in read-only mode.
 
-Run `deno task check` for browser code. This includes `guest.ts` or `guest.tsx`
-beside a generated `guest.js`, the bundles, browser modules and tests such as
-`.mts` and `.cjs`, and declaration files. Both Deno and Rust check a
-`contract.ts` beside a guest bundle. For a new guest, run
+Run `deno task check` to type-check browser code. This includes `guest.ts` or
+`guest.tsx` beside a generated `guest.js`, browser modules and tests such as
+`.mts` and `.cjs`, and declaration files. Run `deno task check-iframe-bundles`
+to verify that each committed `guest.js` matches its source. Both Deno and Rust
+check a `contract.ts` beside a guest bundle. For a new guest, run
 `deno bundle --platform browser --minify guest.ts -o guest.js` in the guest's
 directory, substituting `guest.tsx` if needed. The repository tasks discover
 guests by looking for existing `guest.js` files. After editing the TypeScript
 source, run `deno task bundle-iframe-guests` from the repository root to rebuild
-stale bundles and `deno task check-iframe-bundles` to verify them.
+stale bundles.
 
 Start with the [guest counter](examples/guest-counter/) for a scalar input or
 the [guest list](examples/guest-list/) for a collection. The list sends a row

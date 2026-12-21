@@ -85,7 +85,7 @@ fn rejected_before_execution() {
             "[{ name: \"plum\", votes: 1 }]",
             "rows => 'one' === 'two'",
             17,
-            "pure",
+            "no overlap",
         ),
         (
             "tasting.tally, [{ name: \"plum\", votes: 1 }]",

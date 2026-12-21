@@ -1393,8 +1393,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   the fields of both, and declares a field of the other again only with
   the same type. A field name occurs at most once in the same declaration
   or as an explicit key in the same object literal. An explicit key may
-  override a spread. A later spread cannot supply a required field that
-  overwrites an explicit key. A union that names another union has the members
+  override a spread. A later spread cannot include an explicit key, even
+  as an optional field. A union that names another union has the members
   of both. `Partial`, `Required`, `Readonly`, `Pick`, and `Omit`
   over a record or a row type, with their keys written as string literals,
   are computed by their definitions. `A & B`, where each operand is a
@@ -1430,7 +1430,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   `return` statements is the one type every part is assignable to, or the
   union of the parts' types where that union is a type of LANG-100. A
   `const` has its initializer's type. A `let` has its written type, or
-  its initializer's type with a literal type widened to its base. A value
+  its initializer's type with a literal type widened to its base. Use
+  `const` or `let` for variables. The language excludes `var`. A value
   use of a local variable in the same function or module must follow its
   declaration. A nested function can capture a later binding and a named
   export can precede its declaration. A literal initializer narrows a

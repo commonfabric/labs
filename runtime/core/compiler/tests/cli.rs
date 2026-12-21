@@ -39,9 +39,12 @@ fn check_tests_compiles_every_scenario_without_running_it() {
     assert!(check(&[&entry]).status.success());
     let second = dir.0.join("second.test.tsx");
     fs::write(&second, source.replace("votes: 1", "votes: false")).unwrap();
+    fs::write(&entry, source.replace("votes: 1", "votes: true")).unwrap();
     let failed = check(&[&entry, &second]);
     assert!(!failed.status.success());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("second.test.tsx:17:"));
+    let errors = String::from_utf8_lossy(&failed.stderr);
+    assert!(errors.contains("main.test.ts:17:"), "{errors}");
+    assert!(errors.contains("second.test.tsx:17:"), "{errors}");
 }
 
 struct Temp(PathBuf);

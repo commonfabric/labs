@@ -58,6 +58,21 @@ fn declaration_checks() {
     fixtures("declaration_checks");
 }
 #[test]
+fn deferred_fields_and_hoisted_variables_report_the_unsupported_declaration() {
+    for (source, message) in [
+        ("class Box { weight = n } const n=1", "record or function"),
+        (
+            "function f(){const n=weight;var weight=1;return n}",
+            "const or let",
+        ),
+    ] {
+        let CompileResponse::Rejected(errors) = check(source) else {
+            panic!("accepted {source}");
+        };
+        assert!(errors[0].message.contains(message), "{errors:?}");
+    }
+}
+#[test]
 fn generic_locals_are_scoped_to_each_instantiation() {
     // The two uses of Local have different concrete shapes at the same
     // source offset. Check both results instead of comparing one shape.

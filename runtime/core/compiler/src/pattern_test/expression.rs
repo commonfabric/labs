@@ -373,6 +373,7 @@ impl Context<'_> {
                 let ty = match op {
                     "===" | "!=="
                         if matches!((&x, &y), (Expr::Number(l), Expr::Number(r)) if l != r)
+                            || matches!((&x, &y), (Expr::String(l), Expr::String(r)) if l != r)
                             || matches!((&x, &y), (Expr::Bool(l), Expr::Bool(r)) if l != r) =>
                     {
                         return Err(m.error(b.span, "compared literals have no overlap"));

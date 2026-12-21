@@ -144,12 +144,18 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
             return Err(USAGE.into());
         }
         let mut count = 0;
+        let mut reports = Vec::new();
         for file in args.map(PathBuf::from) {
-            let plan = compile_test_file(&file).map_err(|errors| {
-                let report = errors.iter().map(diagnostic).collect::<Vec<_>>().join("\n");
-                format!("{}\n{report}", file.display())
-            })?;
-            count += plan.tests.len();
+            match compile_test_file(&file) {
+                Ok(plan) => count += plan.tests.len(),
+                Err(errors) => {
+                    reports.push(file.display().to_string());
+                    reports.extend(errors.iter().map(diagnostic));
+                }
+            }
+        }
+        if !reports.is_empty() {
+            return Err(reports.join("\n").into());
         }
         println!("Compiled {count} pattern tests.");
         return Ok(());

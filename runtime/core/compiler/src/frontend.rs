@@ -24,7 +24,7 @@ use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
 use oxc_syntax::{
     module_record::{ExportExportName, ExportImportName, ImportImportName},
-    symbol::SymbolId,
+    symbol::{SymbolFlags, SymbolId},
 };
 use serde::{Deserialize, Serialize};
 
@@ -415,12 +415,17 @@ pub(crate) fn parse<'a>(
                 if let Some(reference) = id.reference_id.get().map(|r| scopes.get_reference(r))
                     && let Some(symbol) = reference.symbol_id()
                 {
-                    // A function can capture a later binding. A read in the
-                    // declaration's own execution context must wait for it.
+                    // Function bodies and instance initializers can capture
+                    // a later binding. Only check immediate lexical reads.
                     if reference.is_value()
-                        && scopes.symbol_flags(symbol).is_variable()
+                        && scopes
+                            .symbol_flags(symbol)
+                            .contains(SymbolFlags::BlockScopedVariable)
                         && id.span.start < scopes.symbol_span(symbol).start
                         && !matches!(nodes.parent_kind(node.id()), AstKind::ExportSpecifier(_))
+                        && !nodes.ancestor_kinds(node.id()).any(
+                            |kind| matches!(kind, AstKind::PropertyDefinition(p) if !p.r#static),
+                        )
                     {
                         let owner = scopes.symbol_scope_id(symbol);
                         if scopes.scope_ancestors(node.scope_id()).find(|&scope| {
