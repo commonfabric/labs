@@ -161,7 +161,9 @@ describe("check-row-patterns", () => {
         await Deno.writeTextFile(join(dir, "guest.js"), "");
         await Deno.writeTextFile(
           join(dir, "guest.ts"),
-          'const n: number = "bad";',
+          `import type { PatternState } from "@commonfabric/pattern-language";
+          export type State = PatternState<{ boxes: number }>;
+          const n: number = "bad";`,
         );
         await Deno.writeTextFile(
           join(dir, "main.ts"),
@@ -181,6 +183,7 @@ describe("check-row-patterns", () => {
         );
         expect(result.success).toBe(false);
         expect(result.output).toContain("TS2322");
+        expect(result.output).not.toContain("TS2307");
         expect(result.output).toContain("guest.ts");
         expect(result.output).not.toContain("main.ts");
       } finally {

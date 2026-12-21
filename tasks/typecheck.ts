@@ -10,7 +10,7 @@
  * native patterns and scenarios. `UNCHECKED_TREES` records other omissions.
  */
 
-import { expandGlob, walkSync } from "@std/fs";
+import { existsSync, expandGlob, walkSync } from "@std/fs";
 import { parse as parseJsonc } from "@std/jsonc";
 import * as path from "@std/path";
 
@@ -21,7 +21,7 @@ import {
   ROW_PATTERNS_DIR,
   withoutPackageParent,
 } from "./package-layout.ts";
-import { collectRowFiles } from "./pattern-files.ts";
+import { collectRowFiles, REPO_ROOT } from "./pattern-files.ts";
 import { readWorkspaceMembers } from "./workspace-tests.ts";
 
 // Directory paths (no glob expansion needed).
@@ -512,20 +512,24 @@ export async function checkGroup(
   cwd: string = Deno.cwd(),
 ): Promise<GroupResult> {
   const startedAt = performance.now();
-  const args = [
-    "check",
-    ...(scope === ROW_PATTERNS_DIR ? ["--frozen"] : []),
-    ...(reload ? ["--reload"] : []),
-    ...paths,
-  ];
   let success = false;
   let output = "";
   try {
+    const args = ["check"];
+    if (scope === ROW_PATTERNS_DIR) {
+      // Temporary guest trees can contain just the source files. In a full
+      // checkout, resolve the workspace imports against that checkout.
+      const config = ["deno.json", "deno.jsonc"].find((file) =>
+        existsSync(path.join(cwd, file))
+      ) ?? path.join(REPO_ROOT, "deno.jsonc");
+      args.push("--config", config, "--frozen");
+    }
+    if (reload) args.push("--reload");
     // The paths are collected relative to the tree they were found in,
     // so the check runs there. Without this a caller pointing at another
     // tree would collect that tree's paths and check this one's.
     const result = await new Deno.Command(execPath, {
-      args,
+      args: [...args, ...paths],
       cwd,
       env: { DENO_V8_FLAGS: "--max-old-space-size=8192" },
       stdout: "piped",

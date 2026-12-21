@@ -68,17 +68,10 @@ def jsonc(path):
     return json.loads(strip(strip(read(path / "deno.jsonc"))))
 
 
-def deno_config(labs):
-    config = jsonc(labs)
-    language = jsonc(labs / "base/pattern-language")["compilerOptions"]["jsxImportSource"]
-    config["compilerOptions"].update(jsxImportSource=language, jsxImportSourceTypes=language)
-    return config
-
-
 def mirror_workspace(labs, directory):
     # The keys in deno.lock are workspace-relative. Keep those names exactly,
     # routing their top-level directories to absolute checkout paths.
-    config = deno_config(labs)
+    config = jsonc(labs)
     paths = [*config["workspace"], *config["imports"].values(), *config["compilerOptions"]["types"]]
     for name in {Path(p).parts[0] for p in paths if p.startswith("./")}:
         (directory / name).symlink_to(labs / name)
@@ -113,17 +106,23 @@ def offline(argv):
 
 def run_typecheck(root, labs=DEFAULT_LABS, *, dry=False):
     start = time.monotonic()
-    if not dry:
+    if dry:
+        print("  Inspect imports and run deno check only for browser and auxiliary modules.")
+        paths = [root / "guest.ts", root / "contract.ts"]
+    else:
         inspection = inspect_source(root)
         if inspection["errors"]:
             return dict(passed=False, infra=False, command=[], exit_code=None,
                         seconds=time.monotonic() - start, error="\n".join(inspection["errors"]),
                         guest=inspection["guest"])
+        paths = [root.resolve() / file for file in inspection["browser"]]
+        if not paths:
+            return dict(passed=True, infra=False, command=[], exit_code=None,
+                        seconds=round(time.monotonic() - start, 4), guest=inspection["guest"])
     with tempfile.TemporaryDirectory(prefix="crr-deno-") as tmp:
         workspace = Path(tmp).resolve()
         if not dry:
             mirror_workspace(labs.resolve(), workspace)
-        paths = [root.resolve() / p for p in sources(root)] or [root / "main.tsx", root / "main.test.tsx"]
         result = execute(offline(["deno", "check", "--config", workspace / "deno.jsonc",
                                   "--lock", workspace / "deno.lock", "--cached-only",
                                   "--node-modules-dir=none", "--frozen=true", *paths]),

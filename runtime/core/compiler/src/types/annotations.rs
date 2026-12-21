@@ -591,10 +591,7 @@ impl<'a> Checker<'a, '_> {
         } else if items.is_empty() {
             T::Undefined
         } else {
-            if !items.iter().all(|item| match item {
-                T::Parameter(_, Some(bound)) => bound.printable(),
-                other => other.printable(),
-            }) {
+            if !items.iter().all(|item| item.upper_bound().printable()) {
                 let Some(fields) = items[0].fields() else {
                     return Err(self.bad(s, "write a string enum or tagged record union"));
                 };

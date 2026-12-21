@@ -558,14 +558,42 @@ class GateTests(Temporary):
                 self.assertFalse(result["infra"])
                 self.assertEqual([call.args[0][0] for call in run.call_args_list], ["node"])
 
+    def test_only_browser_modules_reach_deno(self):
+        (self.root / "main.tsx").write_text('import "./helper.ts";')
+        (self.root / "helper.ts").write_text('const weight: number = "wrong";')
+        (self.root / "main.test.tsx").write_text('import "./fixture.ts";')
+        (self.root / "fixture.ts").write_text('const qty: number = "wrong";')
+        with patch.object(gates, "execute", wraps=gates.execute) as run:
+            check = gates.run_typecheck(self.root)
+            self.assertTrue(check["passed"], check)
+            self.assertEqual([call.args[0][0] for call in run.call_args_list], ["node"])
+        browser = self.root / "display.mts"
+        browser.write_text('import "./main.tsx";')
+        self.assertIn("imports native module main.tsx", gates.run_typecheck(self.root)["error"])
+        browser.write_text("export const count = 0;")
+        self.assertEqual(gates.inspect_source(self.root)["browser"], ["display.mts"])
+
+    def test_reference_directives_do_not_remove_workspace_coverage(self):
+        (self.root / "main.tsx").write_text('/// <reference path="./details.ts"/>\n')
+        (self.root / "details.ts").write_text('const count: number = "wrong";')
+        self.assertEqual(gates.inspect_source(self.root)["browser"], ["details.ts"])
+
+    def test_builder_helpers_are_not_reclassified_during_evaluation(self):
+        (self.root / "main.tsx").write_text("export default 1;")
+        (self.root / "fixture.ts").write_text('import "./main.tsx";')
+        inspection = gates.inspect_source(self.root, evaluate=True)
+        self.assertEqual(inspection["errors"], [])
+        self.assertEqual(inspection["browser"], [])
+
     def test_network_and_artifact_errors_are_infra(self):
         failure = dict(passed=False, infra=False, exit_code=1, stderr="dns error: failed to lookup address")
-        with patch.object(gates, "inspect_source", return_value=dict(guest=False, errors=[])), \
+        inspection = dict(guest=False, errors=[], browser=["guest.ts"])
+        with patch.object(gates, "inspect_source", return_value=inspection), \
                 patch.object(gates, "execute", return_value=failure) as execute:
             self.assertTrue(gates.run_typecheck(self.root)["infra"])
             self.assertEqual(execute.call_args.kwargs["env"]["DENO_NO_REMOTE"], "1")
         diagnostic = 'TS2322 [ERROR]: Type string is not assignable to number.\nconst x: number = "failed to fetch";'
-        with patch.object(gates, "inspect_source", return_value=dict(guest=False, errors=[])), \
+        with patch.object(gates, "inspect_source", return_value=inspection), \
                 patch.object(gates, "execute", return_value=dict(failure, infra=False, stderr=diagnostic)):
             self.assertFalse(gates.run_typecheck(self.root)["infra"])
         for msg in ["cannot publish manifest", "commonfabric-compiler: could not read root.lock"]:
@@ -851,31 +879,30 @@ class RealToolTests(Temporary):
         self.assertEqual(summary["avg_builder_iters"], 1)
         self.assertFalse((folder / "work/builder/feedback.md").exists())
 
-    def test_frozen_parity_with_labs_check_row_types(self):
+    def test_frozen_guest_parity_with_labs_workspace(self):
         workspace = self.root / "workspace"
         workspace.mkdir()
         gates.mirror_workspace(LABS, workspace)
-        # Labs writes its own temporary config under the supplied root.
-        # Supply a disposable mirror with the unmodified root configuration.
-        shutil.copyfile(LABS / "deno.jsonc", workspace / "deno.jsonc")
         (workspace / "reference.ts").write_text(
-            'import {checkRowTypes} from "./tasks/typecheck.ts";\n'
-            'const r = await checkRowTypes(Deno.cwd(), Deno.args);\n'
-            'console.error(new TextDecoder().decode(r.stderr)); Deno.exit(r.code);')
+            'import {checkGroup} from "./tasks/typecheck.ts";\n'
+            'const r = await checkGroup("patterns", Deno.args, false);\n'
+            'console.error(r.output); Deno.exit(r.success ? 0 : 1);')
         root = self.root / "pattern"
-        shutil.copytree(COUNTER, root)
+        shutil.copytree(LABS / "patterns/examples/guest-counter", root)
+        browser = [root / name for name in ("contract.ts", "guest.js", "guest.ts")]
         for extra in ("", 'const x: number = "wrong";', 'const x = <button style={false}>Click</button>;'):
             with self.subTest(extra=extra):
-                if extra:
-                    (root / "extra.tsx").write_text(extra)
+                (root / "extra.tsx").write_text(extra)
                 reference = gates.execute(gates.offline(
                     ["deno", "run", "--cached-only", "--frozen=true", "--node-modules-dir=none",
-                     "-A", "reference.ts", root]), workspace,
+                     "-A", "reference.ts", *browser, root / "extra.tsx"]), workspace,
                     env=dict(os.environ, DENO_NO_UPDATE_CHECK="1", DENO_NO_REMOTE="1"))
                 result = gates.run_typecheck(root)
                 self.assertEqual(reference["passed"], not extra, reference)
                 self.assertEqual(result["passed"], reference["passed"], result)
                 self.assertFalse(result["infra"])
+                self.assertEqual([Path(arg).name for arg in result["command"] if arg.startswith(str(root))],
+                                 ["contract.ts", "extra.tsx", "guest.js", "guest.ts"])
                 if extra:
                     for r in [reference, result]:
                         self.assertIn("TS2322", r["stderr"])
@@ -935,6 +962,7 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
         lock = (LABS / "deno.lock").read_bytes()
         result = gates.run_typecheck(root)
         self.assertTrue(result["passed"], result)
+        self.assertEqual(result["command"], [])
         self.assertEqual((LABS / "deno.lock").read_bytes(), lock)
         result = gates.run_compile(root, COMPILER)
         self.assertTrue(result["passed"], result)

@@ -415,13 +415,39 @@ pub(crate) fn parse<'a>(
                 if let Some(reference) = id.reference_id.get().map(|r| scopes.get_reference(r))
                     && let Some(symbol) = reference.symbol_id()
                 {
+                    let before_initialization = || {
+                        let binding = scopes.symbol_span(symbol);
+                        if id.span.start < binding.start {
+                            return true;
+                        }
+                        let AstKind::VariableDeclarator(decl) =
+                            nodes.kind(scopes.symbol_declaration(symbol))
+                        else {
+                            return false;
+                        };
+                        if id.span.start >= decl.span.end {
+                            return false;
+                        }
+                        // The initializer runs before any binding. Inside a
+                        // destructuring default, earlier bindings are ready.
+                        if let Some(init) = &decl.init
+                            && init.span().contains_inclusive(id.span)
+                        {
+                            return true;
+                        }
+                        nodes.ancestor_kinds(node.id()).any(|kind| {
+                            matches!(kind, AstKind::AssignmentPattern(p)
+                                if p.left.span().contains_inclusive(binding)
+                                    && p.right.span().contains_inclusive(id.span))
+                        })
+                    };
                     // Function bodies and instance initializers can capture
                     // a later binding. Only check immediate lexical reads.
                     if reference.is_value()
                         && scopes
                             .symbol_flags(symbol)
                             .contains(SymbolFlags::BlockScopedVariable)
-                        && id.span.start < scopes.symbol_span(symbol).start
+                        && before_initialization()
                         && !matches!(nodes.parent_kind(node.id()), AstKind::ExportSpecifier(_))
                         && !nodes.ancestor_kinds(node.id()).any(
                             |kind| matches!(kind, AstKind::PropertyDefinition(p) if !p.r#static),

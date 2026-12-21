@@ -501,6 +501,7 @@ impl<'a> Checker<'a, '_> {
     }
     fn binary(&mut self, op: &str, l: Ty, r: Ty, s: Span) -> Result<Ty> {
         let operand = |t: &Ty| {
+            let t = t.upper_bound();
             if matches!(op, "+" | "<" | ">" | "<=" | ">=") && t.string_enum() {
                 T::String
             } else {
@@ -622,7 +623,7 @@ impl<'a> Checker<'a, '_> {
                 let r = c.expr(&b.right, None)?;
                 let op = b.operator.as_str();
                 if matches!(op, "<" | ">" | "<=" | ">=" | "===" | "!==") {
-                    let literal = match (a.wide(), r.wide()) {
+                    let literal = match (a.upper_bound().wide(), r.upper_bound().wide()) {
                         (T::Int, T::Number) => Some(&b.right),
                         (T::Number, T::Int) => Some(&b.left),
                         _ => None,
@@ -651,7 +652,7 @@ impl<'a> Checker<'a, '_> {
             }
             UnaryExpression(u) => {
                 let argument = c.expr(&u.argument, None)?;
-                let t = argument.wide();
+                let t = argument.upper_bound().wide();
                 match u.operator.as_str() {
                     "!" => T::Bool,
                     "-" => match (u.argument.without_parentheses(), argument) {
@@ -739,9 +740,11 @@ impl<'a> Checker<'a, '_> {
                         .as_simple_assignment_target()
                         .ok_or_else(|| c.bad(s, "write a single assignment"))?,
                 )?;
-                let v = c.checked(&a.right, if t == T::Text { &T::String } else { &t })?;
+                let target = if t == T::Text { &T::String } else { &t };
+                let mut v = c.checked(&a.right, target)?;
                 if !matches!(a.operator.as_str(), "=" | "??=" | "||=" | "&&=") {
-                    c.binary(a.operator.as_str().trim_end_matches('='), t, v.clone(), s)?;
+                    v = c.binary(a.operator.as_str().trim_end_matches('='), t.clone(), v, s)?;
+                    c.require(&v, target, s)?;
                 }
                 if !a
                     .left

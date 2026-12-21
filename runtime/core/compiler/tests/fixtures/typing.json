@@ -266,6 +266,26 @@
     ],
     [
       "Type error",
+      "function count(){const total:number=total+1;return total}"
+    ],
+    [
+      "Type error",
+      "const {weight}={weight}"
+    ],
+    [
+      "Type error",
+      "const {weight=weight}={weight:1}"
+    ],
+    [
+      "ok",
+      "function count(){const [a,b=a]=[1,2];return b}"
+    ],
+    [
+      "ok",
+      "function count(){const [[a,b=a]=[1,2]]=[[1,2]];return b}"
+    ],
+    [
+      "Type error",
       "const price=1; function cost(){if(true){return price} let price=2;return price}"
     ],
     [
@@ -415,6 +435,42 @@
     [
       "Type error",
       "function size<T extends number>(value:T):T{return 1} const count=size(1)"
+    ],
+    [
+      "ok",
+      "function cost<T extends number>(x:T):number{return -x+1} const n=cost(2)"
+    ],
+    [
+      "ok",
+      "function credit<T extends bigint>(x:T):bigint{return x+1n}"
+    ],
+    [
+      "ok",
+      "function copy<T extends number>(x:T):T{let y=x;return y}"
+    ],
+    [
+      "Type error",
+      "function cost<T extends number>(x:T):T{return x+1}"
+    ],
+    [
+      "Type error",
+      "function cost<T extends number>(x:T):T{return -x}"
+    ],
+    [
+      "Type error",
+      "function add<T extends number>(x:T,y:T):T{let z=x;z+=y;return z}"
+    ],
+    [
+      "ok",
+      "function add<T extends number>(x:T,y:T):number{let z:number=x;z+=y;return z}"
+    ],
+    [
+      "Type error",
+      "function add<T extends number>(x:T):T{let z:number=1;return z+=x}"
+    ],
+    [
+      "Type error",
+      "function cost<T>(x:T):number{return x+1}"
     ],
     [
       "ok",

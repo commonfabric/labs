@@ -1433,8 +1433,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
   its initializer's type with a literal type widened to its base. Use
   `const` or `let` for variables. The language excludes `var`. A value
   use of a local variable in the same function or module must follow its
-  declaration. A nested function can capture a later binding and a named
-  export can precede its declaration. A literal initializer narrows a
+  initialization. A destructuring default can read an earlier binding of
+  the same declaration. A nested function can capture a later binding and
+  a named export can precede its declaration. A literal initializer narrows a
   declared string union until an assignment invalidates that fact.
 - **LANG-104.** A type is assignable to itself. A literal type is
   assignable to its base type and to a union that lists it, `T` to
@@ -1458,8 +1459,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
 - **LANG-105.** A generic function, type alias or interface must type-check
   at its declaration, including when unused. Each type parameter stands
   for a distinct type. A constraint permits reads of fields its bound
-  declares and assignment to the bound. A value of the bound alone cannot
-  stand for the parameter.
+  declares, arithmetic and ordering operations the bound supports and
+  assignment to the bound. A value of the bound alone cannot stand for
+  the parameter. This rule also applies to the result of a compound assignment.
   A generic function is a named module-level declaration. Each use also
   checks the body or expands the type with the actual arguments substituted.
   The compiler checks a declared default against its constraint. Supply

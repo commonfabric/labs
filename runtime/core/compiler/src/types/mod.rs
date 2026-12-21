@@ -220,6 +220,15 @@ impl Ty {
         .ok_or(COLLECTION_KEY_ERROR)
     }
 
+    /// Operators can use a constraint, but storing a parameter in a local
+    /// must preserve its identity when the inferred type is widened.
+    fn upper_bound(&self) -> &Self {
+        let mut ty = self;
+        while let Self::Parameter(_, Some(bound)) = ty {
+            ty = bound;
+        }
+        ty
+    }
     fn wide(&self) -> Self {
         match self {
             Self::Literal(_) | Self::Text => Self::String,

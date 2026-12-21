@@ -19,6 +19,8 @@ const jsx = Deno.readTextFileSync(
 );
 function planKind(c: ts.TypeChecker, t: ts.Type): string {
   const f = ts.TypeFlags;
+  // A generic local can retain T even when T's constraint has members.
+  if (t.flags & f.TypeParameter) return "Type parameter";
   const alias = t.aliasSymbol?.name ?? t.getSymbol()?.name;
   if (c.isTupleType(t)) return "Record";
   if (alias === "CurrentPrincipal") return "CurrentPrincipal";
