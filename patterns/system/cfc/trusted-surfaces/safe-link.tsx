@@ -99,15 +99,27 @@ export const TrustedSafeLinkSurface = pattern((
             id="trusted-safe-link-source"
             aria-label="Source URL"
             value={s.sourceUrl}
-            onChange={editSourceUrl(s)}
+            onInput={editSourceUrl(s)}
             placeholder="https://source.example.com/private/report"
           />
         </label>
         <cf-hstack gap="2" wrap>
-          <cf-button onClick={prepareTrustedSafeLink(s)}>
+          <cf-button
+            data-ui-pattern="TrustedSafeLinkSurface"
+            data-ui-event-integrity="TrustedSafeLinkSurface"
+            data-ui-action="TrustedPrepareSafeLink"
+            discloses={[s.sourceUrl]}
+            onClick={prepareTrustedSafeLink(s)}
+          >
             Prepare safe link
           </cf-button>
-          <cf-button onClick={commitTrustedSafeLink(s)}>
+          <cf-button
+            data-ui-pattern="TrustedSafeLinkSurface"
+            data-ui-event-integrity="TrustedSafeLinkSurface"
+            data-ui-action="TrustedReleaseSafeLink"
+            discloses={[s.preparedSafeLink]}
+            onClick={commitTrustedSafeLink(s)}
+          >
             Release safe link
           </cf-button>
         </cf-hstack>

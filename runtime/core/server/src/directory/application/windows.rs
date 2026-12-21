@@ -196,6 +196,7 @@ impl mounts::Source for DirectoryWindows<'_> {
 
 /// Rebuilds only bindings of a currently mounted control under the viewer's display ceiling.
 pub(in crate::directory) struct Action {
+    pub contract: commonfabric_core_ir::plan::UiContract,
     pub disclosed: BTreeMap<String, String>,
     pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pub inputs: BTreeMap<u32, String>,
@@ -318,11 +319,15 @@ impl Live {
     ) -> Option<Action> {
         let mut installed = self.instance_plan(peer, instance, None)?;
         let plan = &installed.plan;
-        let (&id, template) = plan
+        let mut candidates = plan
             .templates
             .iter()
-            .find(|(_, t)| template_hash(t).ok() == Some(action.template_hash))?;
-        let event = template.reviewed(action.action_node)?;
+            .filter(|(_, t)| template_hash(t).ok() == Some(action.template_hash));
+        let (&id, template) = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let (event, contract) = template.reviewed_action(action.action_node, &plan.constants)?;
         let EventBindingTarget::Reviewed {
             handler: writer,
             discloses,
@@ -519,6 +524,7 @@ impl Live {
             bindings::restore_controls(saved, &projection.policy, &mut projection.world)?;
         }
         Some(Action {
+            contract,
             disclosed,
             bindings,
             inputs,

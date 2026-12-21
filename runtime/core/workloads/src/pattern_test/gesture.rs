@@ -15,6 +15,8 @@ pub(super) enum Surface<'a> {
         hash: [u8; 32],
         node: u32,
         owner: [u8; 32],
+        contract: UiContract,
+        disclosed: Values,
     },
 }
 
@@ -26,6 +28,7 @@ pub(super) struct ActionTarget {
     pub owner: [u8; 32],
     pub template: String,
     pub action: String,
+    pub disclosed: Values,
 }
 
 impl From<&ReviewTarget> for ActionTarget {
@@ -37,6 +40,7 @@ impl From<&ReviewTarget> for ActionTarget {
             owner: *target.row.id.as_bytes(),
             template: ReviewTarget::template_hash(target.handler, &target.contract),
             action: target.contract.action.clone(),
+            disclosed: Values::new(),
         }
     }
 }
@@ -49,7 +53,7 @@ pub(super) struct Review {
 
 pub(super) enum Verification {
     Named(ReviewTarget),
-    Template(PlanHash, HandlerId, u64),
+    Template(PlanHash, HandlerId, u64, UiContract, Option<ReviewTarget>),
 }
 
 impl From<ReviewTarget> for Verification {
@@ -86,7 +90,7 @@ impl Review {
                     ("batch".into(), positions.batch),
                 ]
                 .into(),
-                disclosed_bindings: Values::new(),
+                disclosed_bindings: target.disclosed,
             },
             arguments: hex(payload),
             claimed: false,
@@ -142,9 +146,15 @@ impl Review {
         };
         match target.into() {
             Verification::Named(target) => session.verify_review(actor, self, request, target),
-            Verification::Template(plan, handler, ingress) => {
-                session.verify_template(actor, self, request, (plan, handler, ingress))
-            }
+            Verification::Template(plan, handler, ingress, contract, field) => session
+                .verify_template(
+                    actor,
+                    self,
+                    request,
+                    (plan, handler, ingress),
+                    &contract,
+                    field,
+                ),
         }
     }
 }

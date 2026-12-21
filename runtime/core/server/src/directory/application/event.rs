@@ -1663,6 +1663,7 @@ impl Live {
         let bound = HandlerId(m.handler);
         if peer.engine
             && !peer.verified.calls_export(m)
+            && !crate::directory::gesture::export_review(peer, m, installed.hash)
             && (branch.is_some()
                 || crate::exec_core::is_refresh(m)
                 || m.plan.is_some() && installed.plan.interface.reviewed_writers.contains(&bound)
@@ -2067,8 +2068,9 @@ impl Execution<'_> {
         };
         // An exact view and its writer see the same rows in this turn. Run
         // the display admission checks even when the writer can share them.
-        let reviewed =
-            matches!(input, Input::Verb(..)) && plan.interface.reviewed_writers.contains(&handler);
+        let reviewed = matches!(input, Input::Verb(peer, message, ..)
+            if plan.interface.reviewed_writers.contains(&handler)
+                && !crate::directory::gesture::export_review(peer, message, installed.hash));
         let share = reviewed
             && self.request.is_none()
             && installed.branch.is_none()
@@ -2238,6 +2240,12 @@ impl Execution<'_> {
             } else {
                 None
             };
+            if let Some((_, state)) = &template
+                && target.is_none()
+                && !plan.template_actions(handler).any(|c| c == state.contract)
+            {
+                return Err(ReasonClass::Evidence);
+            }
             let surface = settings.and_then(|settings| match template.as_ref() {
                 Some((action, state)) => {
                     settings.surface(installed.hash, handler.0, Some((action, state)))

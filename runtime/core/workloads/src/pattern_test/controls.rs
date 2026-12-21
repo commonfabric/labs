@@ -393,7 +393,7 @@ impl<'a> Tree<'a> {
         let role = attr("role")?.unwrap_or_else(|| {
             match tag_name.as_str() {
                 "input" | "textarea" | "cf-principal-input" | "cf-message-input" | "cf-input"
-                | "cf-textarea" => "textbox",
+                | "cf-textarea" | "cf-submit-input" => "textbox",
                 "button" | "cf-button" | "cf-list-item" => "button",
                 "cf-chip" if presses.is_some() => "button",
                 "a" => "link",
@@ -639,22 +639,25 @@ impl Runner<'_> {
             ));
         }
         if let Some(contract) = review {
-            // A named surface uses the singleton row. Reviewed templates
-            // bind their own row below.
             let root = &projection[&(plan.views[&view].query, 0)].rows[0];
-            let action = attributes.get(&Text::from("data-ui-action"));
+            let declared = events.get(&Text::from("click")).and_then(|event| {
+                let EventBindingTarget::Reviewed { node, .. } = event.target else {
+                    return None;
+                };
+                plan.templates[template].reviewed_action(node, &plan.constants)
+            });
             if !std::ptr::eq(*row, root)
                 || !matches!(tag.as_str(), "button" | "cf-button")
-                || !events.contains_key(&Text::from("click"))
-                || !matches!(action, Some(Attribute::Constant {value}) if matches!(&*tree.constant(*value)?.value, Value::Text(name) if text(name)==contract.action))
+                || !declared.is_some_and(|(_, actual)| &actual == contract)
             {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));
             }
         }
-        let reviewed_click = events
-            .get(&Text::from("click"))
-            .is_some_and(|binding| matches!(binding.target, EventBindingTarget::Reviewed { .. }));
-        if (review.is_some() || reviewed_click)
+        let reviewed = events
+            .values()
+            .any(|binding| matches!(binding.target, EventBindingTarget::Reviewed { .. }));
+        if reviewed
+            && matches!(action, Activation::Press)
             && let Some(attr) = attributes.get(&Text::from("disabled"))
         {
             let disabled = match attr {
@@ -757,7 +760,7 @@ impl Runner<'_> {
             .get(&Text::from("click"))
             .or_else(|| events.get(&Text::from("submit")))
         {
-            (binding, None)
+            (binding, (tag == "cf-submit-input").then_some("text"))
         } else {
             (
                 events
@@ -767,31 +770,40 @@ impl Runner<'_> {
             )
         };
         let (handler, review) = match &binding.target {
-            EventBindingTarget::Handler { handler } => {
-                (*handler, review.map(gesture::Surface::Named))
-            }
+            EventBindingTarget::Handler { handler } => (*handler, None),
             EventBindingTarget::Reviewed {
                 handler,
                 node,
                 discloses,
-            } if review.is_none()
-                && reviewed_click
-                && matches!(tag.as_str(), "button" | "cf-button")
-                && matches!(action, Activation::Press)
-                && discloses.is_empty() =>
-            {
+            } if matches!(action, Activation::Press) => {
                 let definition = &plan.templates[template];
+                let (_, contract) = definition
+                    .reviewed_action(*node, &plan.constants)
+                    .ok_or("missing reviewed action declaration")?;
                 let owner = if definition.view == view {
                     self.instances[index].id
                 } else {
                     *row.id.as_bytes()
                 };
+                let mut disclosed = commonfabric_core_kernel::trusted::Values::new();
+                for hole in discloses {
+                    let value = tree.hole(row, *template, *hole)?;
+                    let shown = match &*value.value {
+                        Value::Text(v) | Value::Principal(v) => text(v),
+                        Value::Int(v) => v.to_string(),
+                        Value::Bool(v) => v.to_string(),
+                        _ => return Ok(Some(execution::refused(ReasonClass::Evidence))),
+                    };
+                    disclosed.insert(hole.0.to_string(), shown);
+                }
                 (
                     *handler,
                     Some(gesture::Surface::Template {
                         hash: template_hash(definition).map_err(debug)?,
                         node: *node,
                         owner,
+                        contract,
+                        disclosed,
                     }),
                 )
             }

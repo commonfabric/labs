@@ -116,6 +116,7 @@ impl Session {
         target: ReviewTarget,
     ) -> Result<(), Refusal> {
         self.review = None;
+        self.template_review = None;
         if request.session != hex(&self.trust_context) || self.trust_context.is_empty() {
             return Err(Refusal::Session);
         }
@@ -142,19 +143,28 @@ impl Session {
         tx: &mut impl Transaction,
         request: Request<'_>,
         target: (ir::PlanHash, ir::HandlerId, u64),
+        contract: &ir::UiContract,
+        field: Option<ReviewTarget>,
     ) -> Result<(), Refusal> {
         self.template_review = None;
+        self.review = None;
         let evidence = crypto
             .decode(&request.gesture.ok_or(Refusal::Missing)?.payload)
             .ok_or(Refusal::Missing)?;
         if evidence.plan_hash != hex(&target.0.0)
+            || field.as_ref().is_some_and(|f| {
+                (f.plan, f.handler, f.ingress) != target
+                    || evidence.instance != hex(&f.instance)
+                    || &f.contract != contract
+            })
             || request.session != hex(&self.trust_context)
             || self.trust_context.is_empty()
         {
             return Err(Refusal::Target);
         }
         trusted::commit(crypto, tx, request)?;
-        self.template_review = Some(target);
+        self.review = field.map(Into::into);
+        self.template_review = Some((target.0, target.1, target.2, contract.clone().into()));
         Ok(())
     }
 
@@ -163,8 +173,11 @@ impl Session {
         plan: ir::PlanHash,
         handler: ir::HandlerId,
         ingress: u64,
+        contract: &ir::UiContract,
     ) -> bool {
-        self.template_review == Some((plan, handler, ingress))
+        self.template_review.as_ref().is_some_and(|(p, h, i, c)| {
+            (*p, *h, *i) == (plan, handler, ingress) && c.as_ref() == contract
+        })
     }
 
     pub(crate) fn reviewed(

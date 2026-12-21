@@ -190,8 +190,13 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    fn reviewable(&self, id: HandlerId) -> bool {
+        self.plan.interface.reviewed_writers.contains(&id)
+            || self.plan.field_actions(id).next().is_some()
+    }
+
     fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {
-        if self.plan.interface.reviewed_writers.contains(&id)
+        if self.reviewable(id)
             || self.plan.interface.owner_handlers.contains(&id)
             || self.plan.interface.trusted_actions.contains_key(&id)
             || self.plan.interface.event_floors.contains_key(&id)
@@ -615,7 +620,7 @@ impl<'a> Lower<'a, '_> {
                     let value = self.expected(f, &prop.value, want)?;
                     // LANG-122 admits literals independently of the disclosure set.
                     // Keep them in the signed template, including inside a region.
-                    let argument = if self.plan.interface.reviewed_writers.contains(&handler)
+                    let argument = if self.reviewable(handler)
                         && let Some(Operation::Constant { constant }) = f.definition(value.id)
                     {
                         EventArgument::Constant { value: *constant }
@@ -1510,10 +1515,18 @@ impl<'a> Lower<'a, '_> {
             }
         }
         let mut reviewed = false;
-        for binding in events.values_mut() {
-            if let EventBindingTarget::Handler { handler } = binding.target
-                && self.plan.interface.reviewed_writers.contains(&handler)
-            {
+        if attributes.contains_key(&Text::from("data-ui-action")) {
+            for binding in events.values_mut() {
+                let EventBindingTarget::Handler { handler } = binding.target else {
+                    continue;
+                };
+                if !self.reviewable(handler) {
+                    continue;
+                }
+                if reviewed {
+                    return Err(f.fail("bind one reviewed event per control"));
+                }
+                binding.prediction = Prediction::ConfirmedOnly;
                 let node = p.disclosures.len() as u32;
                 p.disclosures.push(disclosed.clone().unwrap_or_default());
                 binding.target = EventBindingTarget::Reviewed {

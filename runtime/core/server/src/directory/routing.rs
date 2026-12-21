@@ -10403,7 +10403,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
 import { pattern, handler, UI, open, type Default, type PatternState, type TrustedActionWrite } from "@commonfabric/pattern-language";
 type State = {
   title: Default<string, "Room">;
-  saved: TrustedActionWrite<Default<string, "">, typeof save>;
+  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
   rooms: Default<{title: string}[], []>;
 };
 const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
@@ -10422,7 +10422,7 @@ export const Form = pattern((s: PatternState<State>) => ({
   [UI]: <div>
     <cf-space-act act="leave" verb="record"/>
     <button onClick={add(s)}>Add</button>
-    {s.title}<cf-input discloses={[s.title]} oncf-submit={save(s)} />
+    {s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />
     {s.rooms.map(room => <a href={room}>{room.title}</a>)}
   </div>
 }));

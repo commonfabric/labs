@@ -65,7 +65,7 @@ async function open(
 }
 
 describe("shell boundaries", { ignore: unitOnly }, () => {
-  it("T-CLIENT-24 confirms a live template action by Enter and click", async () => {
+  it("T-CLIENT-24 signs a paired template action directly on Enter and click", async () => {
     const dir = await Deno.makeTempDir();
     try {
       await Deno.mkdir(join(dir, "public"));
@@ -135,14 +135,14 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
                 index === 0 ? null : "1",
               );
               if (index === 0) {
-                await input.press("Enter");
+                await page.locator("cf-submit-input").dispatchEvent("submit", {
+                  detail: { text: "scripted" },
+                });
+                await page.keyboard.down("Enter");
+                await page.keyboard.down("Enter");
+                await page.keyboard.up("Enter");
               } else await page.locator("cf-submit-input button").click();
-              const dialog = page.locator("dialog");
-              expect(await dialog.innerText({ timeout: 5000 })).toContain(
-                "Garden room",
-              );
-              expect(await dialog.innerText()).toContain(note);
-              await dialog.getByText("Confirm").click();
+              expect(await page.getByRole("dialog").count()).toBe(0);
               await page.locator("main p", { hasText: note }).waitFor({
                 timeout: 5000,
               });

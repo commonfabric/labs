@@ -45,7 +45,7 @@ type State = {
   alias?: Wish<string,"home","alias">;
   items: PerSpace<Default<{rank:number}[],[]>>;
   files: PerSpace<Default<{file:BlobRef}[],[]>>;
-  saved: TrustedActionWrite<Default<string, "">, typeof save>;
+  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
 };
 const batch = handler<{items:{rank:number}[]},Pick<State,"items">>(({items},s)=>{
   for (const item of items) s.items.push({rank:item.rank});
@@ -60,7 +60,7 @@ export const Board=pattern((s:PatternState<State>)=>({
   count:s.count, bump:bump(s), save:save(s), saved:s.saved, [TITLE]:s.alias??"Guest",
   [UI]:<div>
     <a href="https://example.com">Link</a><button onClick={bump(s)}>Bump</button>
-    <span>{s.saved}</span><cf-input discloses={[s.saved]} oncf-submit={save(s)}/>
+    <span>{s.saved}</span><cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.saved]} oncf-submit={save(s)}/>
     <span>{s.alias??"Guest"} {s.draft} {myRole()==="owner"?"Owner":"Writer"} {s.count}</span>
     {s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,50).map(item=><a href={item}>{item.rank}</a>)}
     {s.files.map(item=><img src={item.file} alt="file"/>)}

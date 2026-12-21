@@ -761,7 +761,7 @@ pub struct InterfaceDef {
     pub member_requirements: PlanMap<HandlerId, PlanMap<FieldId, MemberRequirement>>,
     /// Trusted gestures required for the exact event at handler admission.
     pub trusted_actions: PlanMap<HandlerId, PolicyId>,
-    /// Handlers named by a trusted-action writer clause, including exported verbs.
+    /// Trusted-action writer alternatives and bound writers of fields with a UI contract.
     pub reviewed_writers: PlanKeys<HandlerId>,
     /// Direct reads at a pattern application site.
     pub ref_sites: PlanMap<SubPlanUseId, Binding>,

@@ -431,6 +431,8 @@ pub(crate) fn build(
             }
         }
         l.outputs(&body_file, body, &root, outputs, &output)?;
+        let named: Vec<_> = l.plan.bound_field_writers().collect();
+        l.plan.interface.reviewed_writers.extend(named);
         l.link_issues()?;
         l.declare_window_indexes();
         if l.graph.facts.listing_permissions.contains(&origin) {

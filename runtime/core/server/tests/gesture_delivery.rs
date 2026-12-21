@@ -1144,9 +1144,9 @@ async fn reviewed_commit(case: Reception) {
     export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved}));"#;
     let source = if reviewed {
         r#"import {pattern,handler,UI,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWrite} from "@commonfabric/pattern-language";
-        type State={title:Default<string,"Room">; notes:TrustedActionWrite<{text:string}[],typeof save>;saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save>,{ownerPrincipal:CurrentPrincipal}>};
+        type State={title:Default<string,"Room">; notes:TrustedActionWrite<{text:string}[],typeof save,"Save","Room">;saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","Room">,{ownerPrincipal:CurrentPrincipal}>};
         const save=handler<{},State>((_,s)=>{s.saved="saved";s.notes.push({text:"one"});});
-        export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#
+        export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#
     } else {
         source
     };
@@ -1161,8 +1161,8 @@ async fn reviewed_commit(case: Reception) {
                     s.saved=detail.value;"#,
             )
             .replace(
-                "<button discloses={[s.title]} onClick={save(s)}>Save</button>",
-                "<cf-input discloses={[s.title]} oncf-submit={save(s)} />",
+                "<button data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Save\" discloses={[s.title]} onClick={save(s)}>Save</button>",
+                "<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Save\" discloses={[s.title]} oncf-submit={save(s)} />",
             );
         component_source.as_str()
     } else {

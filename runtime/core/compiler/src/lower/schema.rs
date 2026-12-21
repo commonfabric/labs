@@ -92,6 +92,32 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
     Ok(())
 }
 
+/// A collection field has no singleton target for a named review. Keep its
+/// handler and gesture together, as for a writer inside WritePolicyAnyOf.
+fn row_policy(f: &Field) -> Option<Field> {
+    let Ty::Writer(key) = attribute(f, "WriteAuthorizedBy")? else {
+        return None;
+    };
+    let contract = attribute(f, "uiContract")?;
+    // Leave duplicates for declare_policies to reject.
+    if f.attributes
+        .iter()
+        .filter(|(name, _)| name == "uiContract")
+        .count()
+        != 1
+    {
+        return None;
+    }
+    let mut field = f.clone();
+    field.attributes.retain(|(name, _)| name != "uiContract");
+    let (_, writer) = field
+        .attributes
+        .iter_mut()
+        .find(|(name, _)| name == "WriteAuthorizedBy")?;
+    *writer = Some(Ty::ReviewedWriter(key.clone(), contract.clone().into()));
+    Some(field)
+}
+
 /// A child that receives a row must resolve it with the owner's permanent
 /// relation and field IDs. A second owner makes that choice ambiguous.
 #[derive(Default)]
@@ -305,7 +331,12 @@ pub(super) fn inventory(
                 {
                     return Err(format!("unsupported nested scope on {key}"));
                 }
-                declare_policies(&format!("{path}.{key}"), field, d).map_err(|e| e.message)?;
+                declare_policies(
+                    &format!("{path}.{key}"),
+                    row_policy(field).as_ref().unwrap_or(field),
+                    d,
+                )
+                .map_err(|e| e.message)?;
             }
             rows.insert(
                 path.clone(),
@@ -428,7 +459,12 @@ pub(super) fn inventory(
                 if field.attributes.iter().any(|(n, _)| n.starts_with("Per")) {
                     return Err(format!("unsupported nested scope on {n}"));
                 }
-                declare_policies(&format!("{path}.{n}"), field, d).map_err(|e| e.message)?;
+                declare_policies(
+                    &format!("{path}.{n}"),
+                    row_policy(field).as_ref().unwrap_or(field),
+                    d,
+                )
+                .map_err(|e| e.message)?;
             }
             nested.push(Row {
                 path,
@@ -730,9 +766,9 @@ impl Lower<'_, '_> {
         };
         let mut alternatives = Set::new();
         for writer in writers {
-            let (key, kind) = match writer {
-                Ty::Writer(key) => (key, atom_kind::HANDLER),
-                Ty::ReviewedWriter(key) => (key, atom_kind::REVIEWED_HANDLER),
+            let (key, requirement) = match writer {
+                Ty::Writer(key) => (key, None),
+                Ty::ReviewedWriter(key, contract) => (key, Some(contract)),
                 _ => return Err(fail()),
             };
             let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
@@ -742,14 +778,21 @@ impl Lower<'_, '_> {
                 .handlers
                 .get(&(key.0.clone(), call.span.start))
                 .ok_or_else(fail)?;
-            if kind == atom_kind::REVIEWED_HANDLER {
+            let mut parameters = vec![AtomParameter::Int {
+                value: i64::from(handler.0),
+            }];
+            let kind = if let Some(contract) = requirement {
+                let action = write_condition("uiContract", contract)
+                    .ok_or_else(|| policy_error(&format!("invalid UI contract on {path}")))?;
+                parameters.extend(action.parameters);
                 self.plan.interface.reviewed_writers.insert(*handler);
-            }
+                atom_kind::REVIEWED_HANDLER
+            } else {
+                atom_kind::HANDLER
+            };
             alternatives.insert(PolicyAtom {
                 kind,
-                parameters: vec![AtomParameter::Int {
-                    value: i64::from(handler.0),
-                }],
+                parameters,
                 guards: Default::default(),
                 evidence: Default::default(),
             });
@@ -1230,8 +1273,13 @@ impl Lower<'_, '_> {
                     .map(|literal| self.constant(ty, literal));
                 let floor = self.policy(&path, f, "Confidential")?;
                 let write_ceiling = self.policy(&path, f, "MaxConfidentiality")?;
+                let policy = if row.collection.is_some() || row.key.is_some() {
+                    row_policy(f)
+                } else {
+                    None
+                };
                 let write_ceiling = self
-                    .write_conditions(&path, f, write_ceiling.or(floor))?
+                    .write_conditions(&path, policy.as_ref().unwrap_or(f), write_ceiling.or(floor))?
                     .or(write_ceiling);
                 let floor = self.claims(&path, f, floor);
                 let requirement = self.requirement(&path, f)?;

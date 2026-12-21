@@ -16,11 +16,11 @@ use serde_json::json;
 
 const SOURCE: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
-type Room = {title:Default<string,"Garden room">; notes:TrustedActionWrite<{text:string}[],typeof addNote>};
+type Room = {title:Default<string,"Garden room">; notes:TrustedActionWrite<{text:string}[],typeof addNote,"AddNote","Room">};
 const addNote=handler<{text:string},Room>(({text},s)=>{s.notes.push({text});});
 export default pattern((s:PatternState<Room>)=>({[UI]:<div>
   <strong>{s.title}</strong>
-  <cf-submit-input discloses={[s.title]} onSubmit={addNote(s)}/>
+  <cf-submit-input discloses={[s.title]} data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" onSubmit={addNote(s)}/>
   {s.notes.map(note=><p>{note.text}</p>)}
 </div>}));
 "#;

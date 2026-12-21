@@ -183,26 +183,86 @@ tagged! {
     }
 }
 
+type ReviewedSite<'a> = (
+    &'a EventBinding,
+    &'a PlanTable<Text, Attribute>,
+    Option<&'a PlanTable<Text, Attribute>>,
+);
+
 impl TemplateDef {
+    /// Whether this template participates in gesture routing by hash.
+    pub fn has_reviewed_event(&self) -> bool {
+        self.reviewed_site(None).is_some()
+    }
+
     /// Returns the event at a reviewed action of this template.
     pub fn reviewed(&self, node: u32) -> Option<&EventBinding> {
-        let mut pending = vec![&self.root];
-        while let Some(item) = pending.pop() {
+        self.reviewed_site(Some(node)).map(|(event, _, _)| event)
+    }
+
+    /// Resolves the declaration on the control and its nearest surface in
+    /// this template. The signed plan fixes the values of the constant IDs.
+    pub fn reviewed_action(
+        &self,
+        node: u32,
+        constants: &[Constant],
+    ) -> Option<(&EventBinding, UiContract)> {
+        let (event, control, surface) = self.reviewed_site(Some(node))?;
+        let text = |attributes: &PlanTable<Text, Attribute>, name: &str| {
+            let Attribute::Constant { value } = attributes.get(&Text::from(name))? else {
+                return None;
+            };
+            let Constant::Value {
+                value: Literal::String { value },
+                ..
+            } = constants.get(value.0 as usize)?
+            else {
+                return None;
+            };
+            let text = String::from_utf16(&value.to_utf16()).ok()?;
+            (!text.trim().is_empty()).then_some(text)
+        };
+        let surface = surface?;
+        let contract = UiContract {
+            action: text(control, "data-ui-action")?,
+            trusted_pattern: text(surface, "data-ui-pattern")?,
+            required_event_integrity: text(surface, "data-ui-event-integrity")?
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+        };
+        Some((event, contract))
+    }
+
+    fn reviewed_site(&self, node: Option<u32>) -> Option<ReviewedSite<'_>> {
+        let mut pending = vec![(&self.root, None)];
+        while let Some((item, mut surface)) = pending.pop() {
             match item {
                 TemplateNode::Element {
-                    events, children, ..
+                    events,
+                    children,
+                    attributes,
+                    ..
                 }
                 | TemplateNode::Component {
-                    events, children, ..
+                    events,
+                    children,
+                    properties: attributes,
+                    ..
                 } => {
-                    if let Some(binding) = events.values().find(
-                        |e| matches!(e.target,EventBindingTarget::Reviewed {node:n,..} if n==node),
-                    ) {
-                        return Some(binding);
+                    if attributes.contains_key(&Text::from("data-ui-pattern")) {
+                        surface = Some(attributes);
                     }
-                    pending.extend(children);
+                    if let Some(binding) = events.values().find(
+                        |e| matches!(e.target,EventBindingTarget::Reviewed {node:n,..} if node.is_none_or(|id| id == n)),
+                    ) {
+                        return Some((binding, attributes, surface));
+                    }
+                    pending.extend(children.iter().map(|child| (child, surface)));
                 }
-                TemplateNode::Fragment { children } => pending.extend(children),
+                TemplateNode::Fragment { children } => {
+                    pending.extend(children.iter().map(|child| (child, surface)))
+                }
                 _ => {}
             }
         }

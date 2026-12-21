@@ -1,4 +1,5 @@
 import { parseDid } from "@commonfabric/identity/peer";
+import { takeActivation } from "@commonfabric/ui-handles";
 
 import { bindLink } from "./links.ts";
 import {
@@ -160,6 +161,28 @@ interface Editor {
 }
 
 const activations = new WeakMap<RenderEvent, () => boolean>();
+const boundClicks = new WeakSet<Event>();
+
+/** A control owns clicks on its text and icons. A nested control owns its own click. */
+function ownsClick(element: DomElement, event: Event) {
+  if (boundClicks.has(event)) return false;
+  boundClicks.add(event);
+  if (typeof Element === "undefined" || !(event.target instanceof Element)) {
+    return true;
+  }
+  for (
+    let at: Element | null = event.target;
+    at && !Object.is(at, element);
+    at = at.parentElement
+  ) {
+    if (
+      at.matches(
+        "button, a[href], input, select, textarea, label, summary, [contenteditable], [role=button], [role=link], [role=checkbox], [role=switch], [role=textbox]",
+      )
+    ) return false;
+  }
+  return true;
+}
 
 /** Returns a local mount check only for an original browser activation. */
 export function activation(event: RenderEvent) {
@@ -238,10 +261,26 @@ export interface RendererOptions {
 
     handler: number;
     node: number;
+
+    /** Surface name from the signed template's constants. */
+    pattern: string;
+
+    /** Action name on this control. */
+    action: string;
+
+    /** Evidence names declared on the surface, in order. */
+    integrity: readonly string[];
+
     owningRow?: string;
     disclosed: Record<string, string>;
     view: number;
     columns: ReadonlyMap<string, number>;
+
+    /** A challenge protocol can prepare the binding before activation. */
+    onFocus: boolean;
+
+    /** Native submit events can originate outside the submitter. */
+    form: boolean;
   }) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
@@ -716,7 +755,7 @@ export class Renderer {
       }
       const editor = this.#bindEditor(element, eventType, cleanups);
       let challenge: ((event: RenderEvent) => void) | undefined;
-      const focus = () => {
+      const focus = (focusEvent?: Event) => {
         if (!review || challenge || this.#disposed || this.#applying) return;
         let owner: Mounted | undefined = mounted;
         while (owner && !owner.item) owner = owner.owner;
@@ -730,6 +769,8 @@ export class Renderer {
         }
         challenge = this.#options.onReview?.({
           ...review,
+          onFocus: !!focusEvent,
+          form: element.localName === "form",
           windowId: owner?.list?.windowId ?? 0,
           planHash: templateKey.planHash,
           owningRow: owner?.item?.key.toString(),
@@ -739,6 +780,18 @@ export class Renderer {
         });
       };
       if (review) {
+        // A held Enter key makes the browser synthesize repeated clicks
+        // both on a button and on a form's default submitter.
+        const once: EventListener = (event) => {
+          if (
+            event instanceof KeyboardEvent && event.key === "Enter" &&
+            event.repeat
+          ) {
+            event.preventDefault();
+          }
+        };
+        element.addEventListener("keydown", once, true);
+        cleanups.push(() => element.removeEventListener("keydown", once, true));
         element.addEventListener("focusin", focus);
         cleanups.push(() => element.removeEventListener("focusin", focus));
       }
@@ -752,6 +805,7 @@ export class Renderer {
           handles,
           payload,
           editor,
+          !!review,
           review
             ? (event) => {
               const send = challenge;
@@ -1113,10 +1167,15 @@ export class Renderer {
     handleNames: readonly string[],
     payloadNames: readonly string[],
     editor: Editor | undefined,
+    reviewed: boolean,
     send: RendererOptions["onEvent"],
   ): void {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
+    }
+    if (event.type === "click") {
+      const owns = ownsClick(element, event);
+      if (reviewed && (!owns || element.localName === "label")) return;
     }
     // A nested control owns its edits. Ordinary clicks can still activate
     // a button through a child such as an icon.
@@ -1175,8 +1234,8 @@ export class Renderer {
       }
     }
     if (
-      event.isTrusted &&
-      ["click", "keydown", "keyup", "submit"].includes(event.type)
+      reviewed ? takeActivation(event) : event.isTrusted &&
+        ["click", "keydown", "keyup", "submit"].includes(event.type)
     ) {
       const origin = this.#instance(instance);
       if (origin) {

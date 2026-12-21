@@ -295,16 +295,12 @@ impl<'a> Checker<'a, '_> {
                     props.insert(n.into(), Field::new(T::String.optional()));
                 }
             }
-            if tag == "div" {
-                for key in ["data-ui-pattern", "data-ui-event-integrity"] {
-                    props.insert(key.into(), Field::new(T::String.optional()));
-                }
-            }
-            if matches!(
-                tag,
-                "cf-pattern-install" | "button" | "cf-button" | "cf-submit-input"
-            ) {
-                props.insert("data-ui-action".into(), Field::new(T::String.optional()));
+            for key in [
+                "data-ui-pattern",
+                "data-ui-event-integrity",
+                "data-ui-action",
+            ] {
+                props.insert(key.into(), Field::new(T::String.optional()));
             }
             if tag == "p" {
                 for key in ["data-from", "data-to"] {
@@ -411,7 +407,7 @@ impl<'a> Checker<'a, '_> {
                     };
                     let k = id.name.as_str();
                     if k.starts_with("data-ui-")
-                        && !matches!(&a.value,Some(JSXAttributeValue::StringLiteral(l)) if !l.value.is_empty())
+                        && !matches!(&a.value,Some(JSXAttributeValue::StringLiteral(l)) if !l.value.trim().is_empty())
                     {
                         return Err(c.error(a.span, "use literal trusted surface metadata"));
                     }

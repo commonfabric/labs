@@ -126,7 +126,7 @@ export const TrustedAudiencePublishSurface = pattern((
             id="trusted-audience-target"
             aria-label="Audience"
             value={s.targetAudience}
-            onChange={editTargetAudience(s)}
+            onInput={editTargetAudience(s)}
             placeholder="public"
           />
         </label>
@@ -136,7 +136,7 @@ export const TrustedAudiencePublishSurface = pattern((
             id="trusted-audience-subject"
             aria-label="Subject"
             value={s.publishSubject}
-            onChange={editPublishSubject(s)}
+            onInput={editPublishSubject(s)}
             placeholder="Status update"
           />
         </label>
@@ -146,15 +146,27 @@ export const TrustedAudiencePublishSurface = pattern((
             id="trusted-audience-body"
             aria-label="Body"
             value={s.publishBody}
-            onChange={editPublishBody(s)}
+            onInput={editPublishBody(s)}
             rows={3}
           />
         </label>
         <cf-hstack gap="2" wrap>
-          <cf-button onClick={prepareTrustedAudiencePublish(s)}>
+          <cf-button
+            data-ui-pattern="TrustedAudiencePublishSurface"
+            data-ui-event-integrity="TrustedAudiencePublishSurface"
+            data-ui-action="TrustedPrepareAudiencePublish"
+            discloses={[s.targetAudience, s.publishSubject, s.publishBody]}
+            onClick={prepareTrustedAudiencePublish(s)}
+          >
             Prepare publish
           </cf-button>
-          <cf-button onClick={commitTrustedAudiencePublish(s)}>
+          <cf-button
+            data-ui-pattern="TrustedAudiencePublishSurface"
+            data-ui-event-integrity="TrustedAudiencePublishSurface"
+            data-ui-action="TrustedPublishAudiencePost"
+            discloses={[s.preparedAudiencePublish]}
+            onClick={commitTrustedAudiencePublish(s)}
+          >
             Publish to audience
           </cf-button>
         </cf-hstack>

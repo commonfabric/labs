@@ -80,7 +80,7 @@ export const Gallery = pattern((s: PatternState<Pin>) => {
 });
 type State={
  title:PerSpace<Default<string,"Room">>;
- saved:TrustedActionWrite<Default<string,"">,typeof send>;
+ saved:TrustedActionWrite<Default<string,"">,typeof send,"Send","Room">;
  alias?:Wish<string,"home","alias">;
  items:PerSpace<Default<{rank:number}[],[]>>;
  files:PerSpace<Default<{file:BlobRef}[],[]>>;
@@ -98,7 +98,7 @@ const send=handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{s
 export default pattern((s:PatternState<State>)=>({
  retitle:retitle(s),rename:rename(s),append:batch(s),attach:attach(s),edit:edit(s),title:s.title,send:send(s),saved:s.saved,
  page:s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,50),
- [UI]:<div>{s.title}<cf-input discloses={[s.title]} oncf-submit={send(s)}/>{s.saved}
+ [UI]:<div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send" discloses={[s.title]} oncf-submit={send(s)}/>{s.saved}
  <a href="https://example.com">Link</a>
  <span>{s.alias??"Guest"} {myRole()==="owner"?"Owner":"Writer"}</span>
  {s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,50).map(item=><span>{item.rank}</span>)}
@@ -111,12 +111,12 @@ export default pattern((s:PatternState<State>)=>({
 
 const EDITOR: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
-type State={title:Default<string,"Room">;saved:TrustedActionWrite<Default<string,"">,typeof send>};
+type State={title:Default<string,"Room">;saved:TrustedActionWrite<Default<string,"">,typeof send,"Send","Room">};
 const send=handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{s.saved=detail.value;});
 const edit=handler<{value:string},Pick<State,"title">>(({value},s)=>{s.title=value;});
 export const Board=pattern((s:PatternState<State>)=>({
  send:send(s),saved:s.saved,edit:edit(s),title:s.title,
- [UI]:<div>{s.title}<cf-input discloses={[s.title]} oncf-submit={send(s)}/>{s.saved}</div>
+ [UI]:<div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send" discloses={[s.title]} oncf-submit={send(s)}/>{s.saved}</div>
 }));
 "#;
 
@@ -2328,14 +2328,14 @@ fn reviewed_file_board(files: &str) -> String {
         .replace("{file:BlobRef}[]", "{file:BlobRef,name:string}[]")
         .replace("s.files.push({file})", r#"s.files.push({file,name:"Room"})"#)
         .replace(r#"Pick<State,"title">>(({value},s)=>{s.title=value;"#, r#"Pick<State,"files">>(({value},s)=>{const row=s.files.find(r=>r.name===value); if(row!==undefined)s.files.remove(row);"#)
-        .replace("<cf-input discloses={[s.title]} oncf-submit={send(s)}/>", "")
+        .replace("<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Send\" discloses={[s.title]} oncf-submit={send(s)}/>", "")
         .replace(r#"s.files.map(item=><img src={item.file} alt="file"/>)"#, files)
 }
 
 #[tokio::test]
 async fn reviewed_slice_after_owner_deletion() -> HostResult<()> {
     let source = reviewed_file_board(
-        r#"s.files.map(item=><div><img src={item.file} alt="file"/>{item.name}<cf-input discloses={[item.name]} oncf-submit={send(s)}/></div>)"#,
+        r#"s.files.map(item=><div><img src={item.file} alt="file"/>{item.name}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send" discloses={[item.name]} oncf-submit={send(s)}/></div>)"#,
     );
     reviewed_after_edit(&source, ReviewEdit::Delete).await
 }
@@ -2345,7 +2345,7 @@ async fn reviewed_slice_after_search_result_deletion() -> HostResult<()> {
     let source = reviewed_file_board(
         r#"searchText(s.files,"Room",{fields:r=>[r.name]}).map(hit=>{
             const name=hit.row.name;
-            return <div><img src={hit.row.file} alt="file"/>{name}<cf-input discloses={[name]} oncf-submit={send(s)}/></div>;
+            return <div><img src={hit.row.file} alt="file"/>{name}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send" discloses={[name]} oncf-submit={send(s)}/></div>;
         })"#,
     );
     reviewed_after_edit(&source, ReviewEdit::Delete).await
@@ -2364,8 +2364,8 @@ async fn reviewed_slice_after_space_member_departure() -> HostResult<()> {
  return { retitle:"#,
         )
         .replace(
-            "{s.title}<cf-input discloses={[s.title]}",
-            "{status}<cf-input discloses={[status]}",
+            "{s.title}<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Send\" discloses={[s.title]}",
+            "{status}<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Send\" discloses={[status]}",
         )
         .replace(" </div>\n}));", " </div>\n};});");
     let (lock, plan, hash) = setup_source(dir, 100, &[1, 2], 1, &source).await;
@@ -2408,7 +2408,7 @@ async fn reviewed_slice_after_same_space_role_change() -> HostResult<()> {
 import {pattern,handler,UI,myRole,type Default,type InstanceRef,type PatternState,
  type TrustedActionWrite} from "@commonfabric/pattern-language";
 type Entry={piece:InstanceRef<{title:string}>};
-type State={entries:Default<Entry[],[]>;saved:TrustedActionWrite<Default<string,"">,typeof send>};
+type State={entries:Default<Entry[],[]>;saved:TrustedActionWrite<Default<string,"">,typeof send,"Send","Room">};
 const append=handler<Entry,Pick<State,"entries">>(({piece},s)=>{s.entries.push({piece});});
 const send=handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{s.saved=detail.value;});
 export const Board=pattern((s:PatternState<State>)=>({
@@ -2416,7 +2416,7 @@ export const Board=pattern((s:PatternState<State>)=>({
  [UI]:<div>{s.entries.map(row=>{
    const viewer=myRole(row.piece);
    const role=viewer==="owner"?"Owner":viewer==="writer"?"Writer":"Other";
-   return <span>{role}<cf-input discloses={[role]} oncf-submit={send(s)}/></span>;
+   return <span>{role}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send" discloses={[role]} oncf-submit={send(s)}/></span>;
  })}</div>
 }));
 "#;
@@ -2480,8 +2480,8 @@ export const Board=pattern((s:PatternState<State>)=>({
 #[tokio::test]
 async fn reviewed_slice_after_configured_member_rename() -> HostResult<()> {
     let source = BOARD
-        .replace("<cf-input discloses={[s.title]} oncf-submit={send(s)}/>", "")
-        .replace("card=><span>{card.title}</span>", "card=>{const title=card.title; return <span>{title}<cf-input discloses={[title]} oncf-submit={send(s)}/></span>;}");
+        .replace("<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Send\" discloses={[s.title]} oncf-submit={send(s)}/>", "")
+        .replace("card=><span>{card.title}</span>", "card=>{const title=card.title; return <span>{title}<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Send\" discloses={[title]} oncf-submit={send(s)}/></span>;}");
     reviewed_after_edit(&source, ReviewEdit::Rename).await
 }
 
@@ -2495,8 +2495,8 @@ async fn reviewed_slice_after_configured_text_provider_removal() -> HostResult<(
         .replace(r#"title: "Poll""#, "title: s.body")
         .replace("interface Card { title: string", "interface Card { title: Text")
         .replace("s.cardTitle=value;", r#"s.cardTitle="packed";"#)
-        .replace("<cf-input discloses={[s.title]} oncf-submit={send(s)}/>", "")
-        .replace("card=><span>{card.title}</span>", "card=>{const title=card.title; return <span>{title}<cf-input discloses={[title]} oncf-submit={send(s)}/></span>;}");
+        .replace("<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Send\" discloses={[s.title]} oncf-submit={send(s)}/>", "")
+        .replace("card=><span>{card.title}</span>", "card=>{const title=card.title; return <span>{title}<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Send\" discloses={[title]} oncf-submit={send(s)}/></span>;}");
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
     let (lock, plan, hash) = setup_source(dir, 100, &[1], 1, &source).await;
@@ -2849,8 +2849,8 @@ async fn configured_text_review_reconstructs_the_window_after_removal() -> HostR
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
     let source = text_ordered_board()
-        .replace("<cf-input discloses={[s.title]} oncf-submit={send(s)}/>", "")
-        .replace("s.cards.map(card=><span>{card.title}</span>)", "s.cards.slice(0,1).map(card=>{const title=card.title; return <span>{title}<cf-input discloses={[title]} oncf-submit={send(s)}/></span>;})");
+        .replace("<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Send\" discloses={[s.title]} oncf-submit={send(s)}/>", "")
+        .replace("s.cards.map(card=><span>{card.title}</span>)", "s.cards.slice(0,1).map(card=>{const title=card.title; return <span>{title}<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Send\" discloses={[title]} oncf-submit={send(s)}/></span>;})");
     let (lock, plan, hash) = setup_source(dir, 100, &[1], 2, &source).await;
     let instance = installed::root(dir, 7, &key(1), &plan);
     let db = Store::open(installed::path(dir, 7))?;

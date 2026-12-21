@@ -1287,9 +1287,22 @@ fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
                 clauses: [PolicyClause {
                     alternatives: [PolicyAtom {
                         kind: atom_kind::REVIEWED_HANDLER,
-                        parameters: vec![AtomParameter::Int {
-                            value: HANDLER.0.into(),
-                        }],
+                        parameters: vec![
+                            AtomParameter::Int {
+                                value: HANDLER.0.into(),
+                            },
+                            AtomParameter::Text {
+                                value: "Confirm".into(),
+                            },
+                            AtomParameter::Text {
+                                value: "Review".into(),
+                            },
+                            AtomParameter::Tuple {
+                                values: vec![AtomParameter::certified(AtomParameter::Text {
+                                    value: "Review".into(),
+                                })],
+                            },
+                        ],
                         guards: Default::default(),
                         evidence: Default::default(),
                     }]
@@ -1299,11 +1312,34 @@ fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
             }),
         },
     );
-    let TemplateNode::Element { events, .. } =
-        &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    let text = plan_type(&mut plan, TypeDef::String);
+    let action = plan_constant(
+        &mut plan,
+        text,
+        Literal::String {
+            value: "Confirm".into(),
+        },
+    );
+    let surface = plan_constant(
+        &mut plan,
+        text,
+        Literal::String {
+            value: "Review".into(),
+        },
+    );
+    let TemplateNode::Element {
+        events, attributes, ..
+    } = &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
     else {
         unreachable!()
     };
+    for (name, value) in [
+        ("data-ui-pattern", surface),
+        ("data-ui-event-integrity", surface),
+        ("data-ui-action", action),
+    ] {
+        attributes.insert(name.into(), Attribute::Constant { value });
+    }
     let binding = events.get_mut(&"click".into()).unwrap();
     binding.target = EventBindingTarget::Reviewed {
         handler: HANDLER,

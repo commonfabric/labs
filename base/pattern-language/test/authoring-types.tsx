@@ -635,7 +635,12 @@ type DraftRoom = {
   title: string;
   editor: PatternRef<{ text: Writable<string> }, { title: string }>;
   draft: Writable<string>;
-  notes: TrustedActionWrite<{ text: string }[], typeof addNote>;
+  notes: TrustedActionWrite<
+    { text: string }[],
+    typeof addNote,
+    "AddNote",
+    "Room"
+  >;
 };
 
 const addNote: (state: DraftRoom) => Verb<{ text: string }> = handler<
@@ -654,7 +659,13 @@ export function composerTypeChecks(room: DraftRoom) {
       {room.title}
       {editor.title}
       <room.editor text={room.draft} />
-      <cf-submit-input discloses={[room.title]} onSubmit={addNote(room)} />
+      <cf-submit-input
+        discloses={[room.title]}
+        data-ui-pattern="Room"
+        data-ui-event-integrity="Room"
+        data-ui-action="AddNote"
+        onSubmit={addNote(room)}
+      />
     </div>
   );
 }

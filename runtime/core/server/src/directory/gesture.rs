@@ -132,6 +132,11 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
         .to_vec();
     let signed = SignedGesture { payload, signature };
     let template = super::application::TemplateAction {
+        contract: commonfabric_core_ir::plan::UiContract {
+            action: "Confirm".into(),
+            trusted_pattern: "Review".into(),
+            required_event_integrity: vec!["Review".into()],
+        },
         disclosed: Default::default(),
         bindings: Default::default(),
         inputs: Default::default(),
@@ -236,7 +241,10 @@ impl super::CreationPolicy {
             verb,
             template: hex(&action.template_hash),
             action: action.action_node.to_string(),
-            purpose: format!("Reviewed handler {verb}"),
+            purpose: format!(
+                "{} ({})",
+                state.contract.action, state.contract.trusted_pattern
+            ),
             inputs: state.inputs.clone(),
         }))
     }
@@ -271,7 +279,8 @@ impl Live {
         if peer.session.acts_for
             || !installed.plan.handlers.contains_key(&handler)
             || peer.access(self)? < crate::describe::verb_role(&installed.plan, handler)
-            || installed.plan.interface.reviewed_writers.contains(&handler) != action.is_some()
+            || (action.is_some() && !installed.plan.interface.reviewed_writers.contains(&handler))
+            || (action.is_none() && installed.plan.template_actions(handler).next().is_some())
         {
             return None;
         }
@@ -545,6 +554,32 @@ fn confirmation(
     Some((proof, record, slice))
 }
 
+/// A named review can address an export of a handler that also has a
+/// mounted control. Route by the session's challenge before interpreting
+/// the number as a handler ID. Commit still verifies the signature.
+pub(super) fn export_review(peer: &Peer, message: &EventMessage, plan: PlanHash) -> bool {
+    let Some(payload) = message
+        .evidence
+        .as_deref()
+        .and_then(SignedGesture::evidence_payload)
+    else {
+        return false;
+    };
+    let Ok(lookup) = serde_json::from_slice::<Lookup<'_>>(&payload) else {
+        return false;
+    };
+    peer.reviews.lock().ok().is_some_and(|records| {
+        records
+            .get(lookup.nonce.as_ref())
+            .and_then(|r| r.claim(SurfaceKind::Verb, message.handler))
+            .is_some_and(|r| {
+                r.instance == hex(&message.instance)
+                    && r.plan_hash == hex(&plan.0)
+                    && r.expires_at >= now()
+            })
+    })
+}
+
 /// Resolves signed delivery handles or a legacy challenge.
 pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateReview> {
     if let Some((r, render)) = rendered(peer, message) {
@@ -681,12 +716,19 @@ pub(super) fn verify_gesture(
         gesture: Some(&signed),
         presence: None,
     };
-    if let Some((_, plan, handler, ingress)) = template {
+    if let Some((state, plan, handler, ingress)) = template {
         let crypto = GestureCrypto {
             verified: tx.direct.as_ref().map(|_| &signed),
             principal: peer.session.session_signing_key,
         };
-        session.verify_template(&crypto, &mut tx, request, (plan, handler, ingress))?;
+        session.verify_template(
+            &crypto,
+            &mut tx,
+            request,
+            (plan, handler, ingress),
+            &state.contract,
+            target,
+        )?;
     } else if let Some(target) = target {
         session.verify_review(&ReviewCrypto, &mut tx, request, target)?;
     } else {

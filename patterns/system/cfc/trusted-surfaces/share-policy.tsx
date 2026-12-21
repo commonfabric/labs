@@ -88,7 +88,7 @@ export const TrustedSharePolicySurface = pattern((
             id="trusted-share-policy-audience"
             aria-label="Audience"
             value={s.policyAudience}
-            onChange={editPolicyAudience(s)}
+            onInput={editPolicyAudience(s)}
             placeholder="internal"
           />
         </label>
@@ -98,11 +98,17 @@ export const TrustedSharePolicySurface = pattern((
             id="trusted-share-policy-scope"
             aria-label="Scope"
             value={s.policyScope}
-            onChange={editPolicyScope(s)}
+            onInput={editPolicyScope(s)}
             placeholder="shared notes"
           />
         </label>
-        <cf-button onClick={saveTrustedSharePolicy(s)}>
+        <cf-button
+          data-ui-pattern="TrustedSharePolicySurface"
+          data-ui-event-integrity="TrustedSharePolicySurface"
+          data-ui-action="TrustedSaveSharePolicy"
+          discloses={[s.policyAudience, s.policyScope]}
+          onClick={saveTrustedSharePolicy(s)}
+        >
           Save policy
         </cf-button>
         <cf-card>

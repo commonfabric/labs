@@ -15,6 +15,41 @@ export interface ValueHandle<T> {
   reset?(): void;
 }
 
+// A custom event has no browser trust bit of its own. Keep its origin
+// only during the component's synchronous dispatch to the renderer.
+const forwarded = new WeakMap<Event, Event>();
+const consumed = new WeakSet<Event>();
+
+/** Forwards one activation from a control's own click or keyboard listener. */
+export function forwardActivation(
+  host: HTMLElement,
+  source: Event,
+  event: Event,
+) {
+  const original = forwarded.get(source) ?? source;
+  if (
+    original.isTrusted && original.eventPhase !== Event.NONE &&
+    source.composedPath().includes(host) &&
+    (original.type === "click" ||
+      (original instanceof KeyboardEvent && original.type === "keydown" &&
+        !original.repeat && !original.isComposing))
+  ) forwarded.set(event, original);
+  try {
+    host.dispatchEvent(event);
+  } finally {
+    forwarded.delete(event);
+  }
+}
+
+/** A click can bubble through several bindings but approves only one action. */
+export function takeActivation(event: Event) {
+  const origin = forwarded.get(event) ??
+    (event.type === "click" && event.isTrusted ? event : undefined);
+  if (!origin || consumed.has(origin)) return false;
+  consumed.add(origin);
+  return true;
+}
+
 /** A single destination for a gesture's payload. */
 export interface EventHandle<E> {
   /** Delivers one gesture. */

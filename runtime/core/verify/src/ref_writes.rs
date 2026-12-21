@@ -98,14 +98,15 @@ fn declares_writer(writers: &Confidentiality, writer: Writer) -> bool {
             ) {
                 return true;
             }
-            let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
-                return false;
-            };
-            let Ok(symbol) = u32::try_from(*value) else {
-                return false;
-            };
-            matches!(atom.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER)
-                && authorize_write(&writer, &[Writer { symbol, ..writer }])
+            atom.writer().is_some_and(|(handler, _)| {
+                authorize_write(
+                    &writer,
+                    &[Writer {
+                        symbol: handler.0,
+                        ..writer
+                    }],
+                )
+            })
         })
     })
 }

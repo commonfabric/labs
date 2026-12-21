@@ -815,8 +815,15 @@ Every client interaction is cryptographically attributable to the session's
 signing key ([IDENT-4](22-identity-and-delegation.md#principals), D52), with
 no pre-flight nonce round trip and no repeated 1,952-byte ML-DSA-65 public
 key on the wire. A reviewed surface is a template hash and an action node
-within it, admitted under CLIENT-70. The template
-declares the action's _disclosure set_, which is the bindings a person must
+within it, admitted under CLIENT-70. Browser and native renderers read
+the same constants from the verified template. The control names its
+action with `data-ui-action`. The nearest surface in that template
+declares `data-ui-pattern` and the ordered `data-ui-event-integrity`.
+The plan hash binds the constants, and the template hash and action node
+select the binding. A client never infers either name from the handler or
+reads it back from a mutable widget.
+
+The template declares the action's _disclosure set_, which is the bindings a person must
 have seen for the action to mean what the surface says, and which handler
 arguments are bound to which holes. At commit the core verifies a gesture by
 recomputing the disclosure set over the space's memory image, as the owner
@@ -876,8 +883,9 @@ collaboration were compared against the real-time targets:
   restore gap, and prompting for a fresh gesture only when `NotRecorded`
   proves it never ran) and never re-signs gesture
   evidence without a fresh gesture by the person.
-- **CLIENT-65.** Evidence of a gesture on a reviewed action is produced by
-  the shell's own surface, outside every pattern's elements, and is signed
+- **CLIENT-65.** The shell produces evidence on activation of a control
+  drawn from a verified template or on a separate confirmation (CLIENT-90).
+  The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
   together with the template hash, the action node and its target path, the
@@ -1706,11 +1714,12 @@ run in a native application in place of a browser.
   later state. A subscription from a running worker receives no filled
   change list.
 - **T-CLIENT-24. A reviewed action of a template.** The compiler marks
-  the binding of a handler that a trusted-action policy names. A
-  `discloses` value that fills no hole, and an argument that reads a view
+  the matching declared control. A shortcut bound to the same handler
+  without an action gets no mark. A `discloses` value that fills no hole, and an argument that reads a view
   value outside the disclosure set, fail to compile, and a plan with the
-  mark removed is rejected by the verifier. Focusing and activating the
-  control sends one `event` and zero pre-flight messages. When the
+  mark removed is rejected by the verifier. A trusted click or submit
+  key signs the displayed binding directly. It sends one `event` and
+  zero pre-flight messages. A scripted activation supplies no proof. When the
   disclosed title changes before the gesture commits, the action is
   refused and the client is given the new title; when the title is changed
   and changed back to the disclosed value, or when a non-disclosed field

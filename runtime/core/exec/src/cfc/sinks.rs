@@ -40,7 +40,10 @@ pub(crate) fn sink_at(
         // Action names belong to the static template. Even a cleared viewer
         // cannot supply one through a property hole.
         SinkClass::ComponentProperty { property }
-            if property.index_key().eq_ignore_ascii_case(b"data-ui-action") =>
+            if property
+                .index_key()
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data-ui-")) =>
         {
             return Ok(false);
         }
@@ -222,6 +225,8 @@ mod tests {
         for (property, text, public) in [
             ("data-ui-action", "CreateProfile", false),
             ("DATA-UI-ACTION", "CreateProfile", false),
+            ("data-ui-pattern", "Profile", false),
+            ("data-ui-event-integrity", "Profile", false),
             ("url", "https://example.org/", true),
             ("url", "javascript:alert(1)", false),
             ("url", "//example.org", false),

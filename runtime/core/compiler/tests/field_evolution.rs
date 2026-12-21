@@ -8,8 +8,11 @@ use std::collections::BTreeMap;
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Limits, LockMode, PlanLock, compile_in_process, lock::Edits,
 };
-use commonfabric_core_ir::plan::{ExecutablePlan, FieldId, RelationId, decode_executable};
-use commonfabric_core_verify::{upgrade::*, verify_plan};
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, FieldId, PolicyClause, RelationId, TemplateNode, atom_kind, decode_executable,
+    executable_hash,
+};
+use commonfabric_core_verify::{PlanSchema, upgrade::*, verify_plan};
 
 const LIST: &str = r#"
 import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
@@ -280,15 +283,105 @@ fn a_recompiled_request_keeps_its_locked_site_and_fixed_response_layout() {
 fn t_label_38_upgrade_cannot_drop_the_reviewed_membership_policy() {
     let reviewed = r#"import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
         type Item = {title:string};
-        type State = {items:TrustedActionWrite<Default<Item[],[]>,typeof append>};
+        type State = {items:TrustedActionWrite<Default<Item[],[]>,typeof append,"Append","Room">};
         const append = handler<{text:string},State>(({text},s)=>{s.items.push({title:text});});
         export const List = pattern((s:PatternState<State>)=>({
-            [UI]:<cf-submit-input onSubmit={append(s)}/>
+            [UI]:<cf-submit-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Append" onSubmit={append(s)}/>
         }));"#;
     let before = version(reviewed, LockMode::Init, None);
+    let mut legacy = before.plan.clone();
+    for writers in legacy
+        .policies
+        .values_mut()
+        .filter_map(|p| p.authorized_writers.as_mut())
+    {
+        writers.clauses = std::mem::take(&mut writers.clauses)
+            .into_iter()
+            .map(|clause| PolicyClause {
+                alternatives: clause
+                    .alternatives
+                    .into_iter()
+                    .map(|mut atom| {
+                        assert_eq!(atom.kind, atom_kind::REVIEWED_HANDLER);
+                        atom.parameters.truncate(1);
+                        atom
+                    })
+                    .collect(),
+            })
+            .collect();
+    }
+    let TemplateNode::Component { properties, .. } =
+        &mut legacy.templates.values_mut().next().unwrap().root
+    else {
+        panic!()
+    };
+    properties.retain(|name, _| !name.index_key().starts_with(b"data-ui-"));
+    assert!(verify_plan(&legacy).is_err());
+    let hash = executable_hash(&legacy).unwrap();
+    let stored = PlanSchema::stored(&legacy, hash).unwrap();
+    let parent = version(LIST, LockMode::Init, None);
+    let root = executable_hash(&parent.plan).unwrap();
+    PlanSchema::stored_bundle(&parent.plan, root, &[(hash, legacy.clone())]).unwrap();
+    assert!(PlanSchema::stored_bundle(&parent.plan, root, &[(root, legacy.clone())]).is_err());
+    let paired = verify_plan(&before.plan).unwrap();
+    let lock = before.lock.upgrade_snapshot().unwrap();
+    verify_upgrade(&UpgradeCheckInput::new(
+        &stored,
+        &paired,
+        LockUpgradeInput {
+            current: &lock,
+            candidate: &lock,
+        },
+    ))
+    .unwrap();
+    for changed in [
+        reviewed.replace("Append", "Archive"),
+        reviewed.replace("Room", "Studio"),
+        reviewed
+            .replace("TrustedActionWrite", "TrustedActionWriteWithIntegrity")
+            .replace(r#""Append","Room">"#, r#""Append","Room",["Approved"]>"#)
+            .replace(
+                r#"data-ui-event-integrity="Room""#,
+                r#"data-ui-event-integrity="Approved""#,
+            ),
+        reviewed
+            .replace("type TrustedActionWrite}", "type TrustedActionWrite,type WritePolicyAnyOf}")
+            .replace(
+                r#"TrustedActionWrite<Default<Item[],[]>,typeof append,"Append","Room">"#,
+                r#"WritePolicyAnyOf<Default<Item[],[]>,[TrustedActionWrite<unknown,typeof append,"Append","Room">,TrustedActionWrite<unknown,typeof another,"Append","Room">]>"#,
+            )
+            .replace("export const List", r#"const another = handler<{text:string},State>(({text},s)=>{s.items.push({title:text});}); export const List"#)
+            .replace("[UI]:", "another:another(s),[UI]:"),
+    ] {
+        let next = version(&changed, LockMode::Update, Some(&before.lock));
+        let next_plan = verify_plan(&next.plan).unwrap();
+        let snapshot = next.lock.upgrade_snapshot().unwrap();
+        let check = |current| {
+            verify_upgrade(&UpgradeCheckInput::new(
+                current,
+                &next_plan,
+                LockUpgradeInput {
+                    current: &lock,
+                    candidate: &snapshot,
+                },
+            ))
+        };
+        assert!(
+            matches!(check(&paired), Err(UpgradeRejection::LoosenedIntegrity(_))),
+            "{changed}"
+        );
+        if changed.contains("another") {
+            assert!(matches!(
+                check(&stored),
+                Err(UpgradeRejection::LoosenedIntegrity(_))
+            ));
+        } else {
+            check(&stored).unwrap();
+        }
+    }
     let after = version(
         &reviewed.replace(
-            "TrustedActionWrite<Default<Item[],[]>,typeof append>",
+            r#"TrustedActionWrite<Default<Item[],[]>,typeof append,"Append","Room">"#,
             "Default<Item[],[]>",
         ),
         LockMode::Update,
@@ -300,9 +393,70 @@ fn t_label_38_upgrade_cannot_drop_the_reviewed_membership_policy() {
         current: &before.lock.upgrade_snapshot().unwrap(),
         candidate: &after.lock.upgrade_snapshot().unwrap(),
     };
+    let result = verify_upgrade(&UpgradeCheckInput::new(
+        &stored,
+        &candidate,
+        LockUpgradeInput {
+            current: locks.current,
+            candidate: locks.candidate,
+        },
+    ));
+    assert!(
+        matches!(result, Err(UpgradeRejection::LoosenedIntegrity(_))),
+        "{result:?}"
+    );
     let result = verify_upgrade(&UpgradeCheckInput::new(&current, &candidate, locks));
     assert!(
         matches!(result, Err(UpgradeRejection::LoosenedIntegrity(_))),
         "{result:?}"
     );
+}
+
+#[test]
+fn a_scalar_upgrade_requires_the_same_writer_and_a_mandatory_gesture() {
+    let source = r#"import {pattern,handler,type PatternState,type WriteAuthorizedBy,type TrustedActionWrite} from "@commonfabric/pattern-language";
+        const save=handler<void,{title:string}>((_,s)=>{s.title="saved";});
+        type Input={title:WriteAuthorizedBy<string,typeof save>};
+        export const App=pattern((s:PatternState<Input>)=>({save:save(s)}));"#;
+    let before = version(source, LockMode::Init, None);
+    let mut previous = before.plan.clone();
+    let handler = *previous.handlers.keys().next().unwrap();
+    previous.interface.reviewed_writers.insert(handler);
+    let writers = previous
+        .policies
+        .values_mut()
+        .find_map(|p| p.authorized_writers.as_mut())
+        .unwrap();
+    let mut clause = writers.clauses.pop_first().unwrap();
+    let mut atom = clause.alternatives.pop_first().unwrap();
+    assert_eq!(atom.kind, atom_kind::HANDLER);
+    atom.kind = atom_kind::REVIEWED_HANDLER;
+    clause.alternatives.insert(atom);
+    writers.clauses.insert(clause);
+    let current = PlanSchema::stored(&previous, executable_hash(&previous).unwrap()).unwrap();
+    let lock = before.lock.upgrade_snapshot().unwrap();
+    let check = |version: &Version| {
+        let next = verify_plan(&version.plan).unwrap();
+        verify_upgrade(&UpgradeCheckInput::new(
+            &current,
+            &next,
+            LockUpgradeInput {
+                current: &lock,
+                candidate: &version.lock.upgrade_snapshot().unwrap(),
+            },
+        ))
+    };
+    assert!(matches!(
+        check(&before),
+        Err(UpgradeRejection::LoosenedIntegrity(_))
+    ));
+    let after = version(
+        &source.replace(
+            "WriteAuthorizedBy<string,typeof save>",
+            r#"TrustedActionWrite<string,typeof save,"Save","Editor">"#,
+        ),
+        LockMode::Update,
+        Some(&before.lock),
+    );
+    check(&after).unwrap();
 }

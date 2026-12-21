@@ -196,15 +196,10 @@ describe("large-relations", () => {
             await page.locator("footer cf-textarea textarea").fill(
               "Chrome send",
             );
-            await page.getByRole("button", { name: "Send", exact: true })
-              .click();
             await commitGesture(
               socket,
               () =>
-                page.locator("dialog").getByRole("button", {
-                  name: "Confirm",
-                  exact: true,
-                }).click(),
+                page.getByRole("button", { name: "Send", exact: true }).click(),
             );
             expected.shift();
             expected.push("Chrome send");

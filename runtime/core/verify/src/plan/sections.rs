@@ -18,6 +18,20 @@ enum EventSource {
 }
 
 impl Schema<'_> {
+    /// A stored predecessor supplies a schema for row carry only. Its original
+    /// handler-only gesture condition can never authorize a new execution.
+    pub(super) fn writer_id(&self, atom: &PolicyAtom) -> Option<HandlerId> {
+        if self.predecessor
+            && atom.kind == atom_kind::REVIEWED_HANDLER
+            && atom.guards.is_empty()
+            && atom.evidence.is_empty()
+            && let [AtomParameter::Int { value }] = atom.parameters.as_slice()
+        {
+            return Some(HandlerId(u32::try_from(*value).ok()?));
+        }
+        atom.writer().map(|(handler, _)| handler)
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn bindings_and_templates(&self) -> Check<editors::Editors> {
         let mut editors = editors::Editors::default();
@@ -66,19 +80,11 @@ impl Schema<'_> {
             for clause in policy.authorized_writers.iter().flat_map(|w| &w.clauses) {
                 for atom in &clause.alternatives {
                     if atom.kind == atom_kind::REVIEWED_HANDLER {
-                        let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
-                            return Err(InvalidPolicy);
-                        };
-                        writers
-                            .insert(HandlerId(u32::try_from(*value).map_err(|_| InvalidPolicy)?));
+                        writers.insert(self.writer_id(atom).ok_or(InvalidPolicy)?);
                     }
                 }
             }
         }
-        require(
-            writers == self.plan.interface.reviewed_writers,
-            InvalidPolicy,
-        )?;
         for (&id, captures) in &self.plan.interface.verb_captures {
             let sub = self.sub_plan(id)?;
             let SubPlanTarget::Reference { interface } = sub.target else {
@@ -120,6 +126,18 @@ impl Schema<'_> {
             };
             self.sub_bindings(sub, &sub.bindings, row, &mut bound)?;
         }
+        if !self.predecessor && !self.plan.interface.reviewed_writers.is_empty() {
+            let mut seen = std::collections::BTreeSet::new();
+            for template in self
+                .plan
+                .templates
+                .values()
+                .filter(|t| t.has_reviewed_event())
+            {
+                let hash = template_hash(template).map_err(|_| InvalidTemplate)?;
+                require(seen.insert(hash), DuplicateReviewedTemplate)?;
+            }
+        }
         for (&template_id, template) in &self.plan.templates {
             let view = self.view(template.view)?;
             for hole in template.holes.values() {
@@ -149,6 +167,13 @@ impl Schema<'_> {
                 &mut PlanTable::new(),
             )?;
         }
+        if !self.predecessor || writers != self.plan.interface.reviewed_writers {
+            writers.extend(self.plan.bound_field_writers());
+        }
+        require(
+            writers == self.plan.interface.reviewed_writers,
+            InvalidPolicy,
+        )?;
         for (&id, handler) in &self.plan.handlers {
             require(
                 handler.bound == bound.contains(&id),
@@ -1371,7 +1396,29 @@ impl Schema<'_> {
                         }
                     }
                 }
+                let declared = attributes.contains_key(&Text::from("data-ui-action"));
+                require(
+                    self.predecessor
+                        || attributes.contains_key(&Text::from("data-ui-pattern"))
+                            == attributes.contains_key(&Text::from("data-ui-event-integrity")),
+                    InvalidTemplate,
+                )?;
+                let mut reviewed = false;
                 for (name, event) in events {
+                    if let EventBindingTarget::Handler { handler }
+                    | EventBindingTarget::Reviewed { handler, .. } = event.target
+                    {
+                        let candidate =
+                            declared && self.plan.interface.reviewed_writers.contains(&handler);
+                        require(
+                            self.predecessor
+                                || (candidate
+                                    == matches!(event.target, EventBindingTarget::Reviewed { .. })
+                                    && !(candidate && reviewed)),
+                            InvalidEventBinding,
+                        )?;
+                        reviewed |= candidate;
+                    }
                     let file_event = name.index_key() == b"cf-files";
                     let principal_input = tag.index_key() == b"cf-principal-input";
                     if principal_input {
@@ -1460,15 +1507,8 @@ impl Schema<'_> {
                     {
                         require(
                             matches!(
-                                (tag.index_key(), name.index_key()),
-                                (b"div", b"data-ui-pattern" | b"data-ui-event-integrity")
-                                    | (
-                                        b"cf-pattern-install"
-                                            | b"button"
-                                            | b"cf-button"
-                                            | b"cf-submit-input",
-                                        b"data-ui-action"
-                                    )
+                                name.index_key(),
+                                b"data-ui-pattern" | b"data-ui-event-integrity" | b"data-ui-action"
                             ),
                             InvalidTemplate,
                         )?;
@@ -1476,7 +1516,9 @@ impl Schema<'_> {
                             return Err(InvalidTemplate);
                         };
                         require(
-                            matches!(self.plan.constants.get(value.0 as usize),Some(Constant::Value{value:Literal::String{value},..}) if !value.index_key().is_empty()),
+                            matches!(self.plan.constants.get(value.0 as usize),
+                                Some(Constant::Value { value: Literal::String { value }, .. })
+                                if String::from_utf16(&value.to_utf16()).is_ok_and(|s| !s.trim().is_empty())),
                             InvalidTemplate,
                         )?;
                     }
@@ -1713,20 +1755,25 @@ impl Schema<'_> {
             EventBindingTarget::Handler { handler }
             | EventBindingTarget::Reviewed { handler, .. } => {
                 // RULING-PENDING(LANG-122) Check the arguments independently of the compiler.
-                let reviewed = self.plan.interface.reviewed_writers.contains(handler);
-                require(
-                    reviewed == matches!(event.target, EventBindingTarget::Reviewed { .. }),
-                    InvalidEventBinding,
-                )?;
                 if let EventBindingTarget::Reviewed {
                     node, discloses, ..
                 } = &event.target
                 {
                     require(
-                        event.prediction == Prediction::ConfirmedOnly
-                            && template
-                                .reviewed(*node)
-                                .is_some_and(|first| std::ptr::eq(event, first)),
+                        self.plan.interface.reviewed_writers.contains(handler)
+                            && event.prediction == Prediction::ConfirmedOnly
+                            && if self.predecessor {
+                                template
+                                    .reviewed(*node)
+                                    .is_some_and(|first| std::ptr::eq(event, first))
+                            } else {
+                                template
+                                    .reviewed_action(*node, &self.plan.constants)
+                                    .is_some_and(|(first, contract)| {
+                                        std::ptr::eq(event, first)
+                                            && self.plan.admits_action(*handler, &contract)
+                                    })
+                            },
                         InvalidEventBinding,
                     )?;
                     let mut columns = PlanKeys::new();
@@ -2386,16 +2433,8 @@ impl Schema<'_> {
             )?;
         }
         if matches!(atom.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER) {
-            let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
-                return Err(InvalidPolicy);
-            };
-            let handler = HandlerId(u32::try_from(*value).map_err(|_| InvalidPolicy)?);
-            require(
-                atom.guards.is_empty()
-                    && atom.evidence.is_empty()
-                    && self.plan.handlers.contains_key(&handler),
-                InvalidPolicy,
-            )?;
+            let handler = self.writer_id(atom).ok_or(InvalidPolicy)?;
+            require(self.plan.handlers.contains_key(&handler), InvalidPolicy)?;
         }
         if matches!(
             atom.kind,

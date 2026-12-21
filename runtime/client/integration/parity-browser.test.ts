@@ -311,6 +311,46 @@ describe("parity-browser", { ignore: unitOnly }, () => {
     });
   });
 
+  it("saves the visible draft on the first paired click without a dialog", async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      const bin = testBinDir();
+      const patterns = join(workspace, "patterns");
+      const assets = await tools(dir, bin);
+      const app = await compile(
+        join(dir, "save"),
+        bin,
+        join(patterns, "examples/cfc-authorized-save/main.tsx"),
+        patterns,
+      );
+      const space = await install(
+        join(dir, "test"),
+        join(bin, "commonfabric-row-server"),
+        0,
+        assets,
+        app,
+        [],
+        1,
+      );
+      await space.seed((url) =>
+        chrome(async (page) => {
+          const errors: string[] = [];
+          await open(page, url + "/?viewer=0", errors, space.credentials(0));
+          const draft = page.getByLabel("Draft title", exact);
+          await draft.fill("New title");
+          await page.locator('cf-button[aria-label="Trusted save title"]')
+            .click();
+          await page.getByRole("status", { name: "Saved title" })
+            .filter({ hasText: "New title" }).waitFor();
+          expect(await page.getByRole("dialog").count()).toBe(0);
+          expect(errors).toEqual([]);
+        })
+      );
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+
   it("delivers a FabriChat message in a new room and restores it on reload", async () => {
     const dir = await Deno.makeTempDir();
     try {
@@ -373,15 +413,23 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await alice.page.getByText("Best day? ×", exact).waitFor();
           const draft = alice.page.locator("footer cf-textarea textarea");
           const text = "Bring the basil to the garden.";
-          await draft.fill(text);
-          expect(await draft.inputValue()).toBe(text);
-          await alice.page.getByRole("button", { name: "Send", exact: true })
-            .click();
-          const dialog = alice.page.locator("dialog");
-          await dialog.getByText(/Design studio/).waitFor();
           await alice.commit(() =>
-            dialog.getByRole("button", { name: "Confirm", exact: true }).click()
+            draft.fill(text)
           );
+          expect(await draft.inputValue()).toBe(text);
+          const send = alice.page.getByRole("button", {
+            name: "Send",
+            exact: true,
+          });
+          // Scripted activation of either control must leave the draft alone.
+          await send.evaluate((element) =>
+            (element as HTMLButtonElement).click()
+          );
+          await alice.page.locator("footer cf-textarea").dispatchEvent(
+            "cf-submit",
+          );
+          await alice.click("Send");
+          expect(await alice.page.getByRole("dialog").count()).toBe(0);
           const message = async (page: Page, author: string) => {
             const article = page.locator("article");
             await article.getByText(text, exact).waitFor();
@@ -397,6 +445,21 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await bob.reload();
           await room(bob.page);
           await message(bob.page, "Member 1");
+          const next = "Also bring a watering can.";
+          await alice.commit(() => draft.fill(next));
+          await alice.commit(() => draft.press("Control+Enter"));
+          await bob.page.locator("article").getByText(next, exact).waitFor();
+          expect(await alice.page.getByRole("dialog").count()).toBe(0);
+          expect(await bob.page.locator("article").count()).toBe(2);
+          const last = alice.page.getByRole("button", {
+            name: "Obliterate",
+            exact: true,
+          }).last();
+          await alice.commit(() => last.click());
+          await alice.click("Confirm removal · Design studio");
+          const removed = bob.page.locator("article").last();
+          await removed.getByText("Message deleted", exact).waitFor();
+          expect(await removed.locator("strong").innerText()).toBe("");
           await Promise.all([page.close(), peer.close()]);
           expect(errors).toEqual([]);
         })

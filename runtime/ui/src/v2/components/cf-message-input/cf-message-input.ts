@@ -1,3 +1,4 @@
+import { forwardActivation } from "@commonfabric/ui-handles";
 import { css, html } from "lit";
 import { BaseElement } from "../../core/base-element.ts";
 
@@ -78,8 +79,8 @@ export class CFMessageInput extends BaseElement {
     ) as HTMLElement;
   }
 
-  private _handleSend(event?: Event) {
-    event?.preventDefault();
+  private _handleSend(event: Event) {
+    event.preventDefault();
 
     const input = this._inputElement as any;
     if (!input || !input.value?.trim()) return;
@@ -90,17 +91,27 @@ export class CFMessageInput extends BaseElement {
     input.value = "";
     this.value = "";
 
-    // Emit the send event
-    this.emit("cf-send", { message });
+    forwardActivation(
+      this,
+      event,
+      new CustomEvent("cf-send", {
+        detail: { message },
+        bubbles: true,
+        composed: true,
+      }),
+    );
 
     // Restore focus to input for rapid entry (chat, list-building workflows)
     input.focus();
   }
 
   private _handleKeyDown(event: KeyboardEvent) {
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (
+      event.key === "Enter" && !event.shiftKey && !event.repeat &&
+      !event.isComposing
+    ) {
       event.preventDefault();
-      this._handleSend();
+      this._handleSend(event);
     }
   }
 

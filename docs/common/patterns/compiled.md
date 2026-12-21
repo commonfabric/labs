@@ -179,11 +179,19 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
-For a write requiring review, wrap the protected field in
-`TrustedActionWrite<T, typeof commit>`, bind the named
-handler to the reviewed control and configure the deployment's
-[reviewed action](../../development/cf.md#reviewed-pattern-actions).
-A direct call lacks the required gesture evidence.
+For a write requiring a person's gesture, pair the write policy with its
+control. A field declared as
+`TrustedActionWrite<T, typeof commit, "Reserve", "Bakery">` requires
+`commit` and the named gesture. Declare `data-ui-pattern="Bakery"`
+and `data-ui-event-integrity="Bakery"` on the control or a parent in the
+same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
+on the button. Use `discloses={[state.order]}` when the order shown is
+part of the decision. Show each disclosed value in the same template.
+
+Choose the names in the pattern. A trusted activation signs the matching
+control directly. A shortcut without the action and a direct handler call
+lack that proof. The deployment sets the
+[endorsement policy](../../development/cf.md#reviewed-pattern-actions).
 
 ## Show a destination
 

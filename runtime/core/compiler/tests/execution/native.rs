@@ -4427,11 +4427,11 @@ fn t_label_38_neither_writer_can_commit_without_a_reviewed_event() {
     let mut room = Survey::source(
         r#"import {pattern,handler,UI,type PatternState,type TrustedActionWrite,type WritePolicyAnyOf} from "@commonfabric/pattern-language";
         type Note={text:string};
-        type State={notes:WritePolicyAnyOf<Note[],[TrustedActionWrite<unknown,typeof addNote>,TrustedActionWrite<unknown,typeof other>]>};
+        type State={notes:WritePolicyAnyOf<Note[],[TrustedActionWrite<unknown,typeof addNote,"AddNote","Room">,TrustedActionWrite<unknown,typeof other,"Other","Room">]>};
         const addNote=handler<void,State>((_,s)=>{s.notes.push({text:"one"});});
         const other=handler<void,State>((_,s)=>{s.notes.push({text:"two"});});
         export const Room=pattern((s:PatternState<State>)=>({[UI]:<div>
-            <button onClick={addNote(s)}>One</button><button onClick={other(s)}>Two</button>
+            <button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" onClick={addNote(s)}>One</button><button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Other" onClick={other(s)}>Two</button>
         </div>}));"#,
     );
     let count = room.world.rows.len();

@@ -435,25 +435,28 @@ states that the verb admits a principal whose role is `sender`, and
   through the written type of its `const` (LANG-102). A write by any
   other handler is a compile error at the write (LANG-80), and the commit
   check refuses it in a plan the compiler did not emit (LABEL-103).
-- **LANG-121.** `TrustedActionWrite<T, typeof h>` declares what
-  `WriteAuthorizedBy<T, typeof h>` declares, and also that a write is
-  admitted only in an event that carries evidence of a person's gesture
-  on a reviewed action of `h` (§8.15.9, CLIENT-65). It takes no name for
-  the action or for the surface (LANG-23). The action is an event binding
-  of `h` in a view (LANG-122), and the surface is the template that holds
-  the binding, subject to the deployment policy in CLIENT-70.
-  An event that another handler sends, a rule's firing, an effect's
-  response, an event from a guest frame, an event to `h` as an exported
-  verb from a tool, and an event from a session with an `acts-for` link
-  carry no such evidence, so none of them writes the field. A pattern
-  writes one handler for each act a person reviews, such as sending,
-  editing, and removing a message, and a field that several acts write
-  lists each under `WritePolicyAnyOf`. `AuthoredByCurrentUser` over such
-  a field then says that the principal's own gesture wrote it. How the
-  type names its surface is proposed, and is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
-- **LANG-122.** An event attribute bound to a handler that a
-  `TrustedActionWrite` names is a _reviewed action_. Its element takes
+- **LANG-121.** `TrustedActionWrite<T, typeof h, "AddNote", "TastingRoom">`
+  requires `h` and a verified gesture for the action `AddNote` on the
+  surface `TastingRoom` (§8.15.9, CLIENT-65). The names are nonempty
+  string literals chosen by the author. The required event integrity
+  defaults to the surface name. `TrustedActionWriteWithIntegrity` takes
+  a fifth argument, the ordered tuple of required certifications.
+  `TrustedActionUiContract<T, "AddNote", "TastingRoom">` places the
+  gesture condition on a field independently of its handler restrictions.
+  Under `WritePolicyAnyOf` each writer and its contract form one
+  alternative. Even when two controls bind the same handler, evidence
+  for one action cannot satisfy the other. An ordinary export call,
+  delegated session, guest event, rule, effect response or event that
+  another handler sends supplies no template gesture.
+- **LANG-122.** The view independently declares the surface with
+  `data-ui-pattern` and `data-ui-event-integrity` on the same element.
+  The latter lists the required certification names in order, separated
+  by spaces. The control declares `data-ui-action` and binds one
+  reviewed event. Its nearest surface in the same template includes
+  the control itself. These attributes take quoted literals. The
+  compiler checks all three names against the writer's contract. A
+  control without the action attribute supplies no gesture evidence,
+  even if it calls the same handler. A reviewed control takes
   the attribute `discloses`, an array of view values, as
   `discloses={[state.title, member.name]}`. They are the action's
   disclosure set: what the person has to have seen for the gesture to
@@ -482,10 +485,17 @@ const addNote = handler<{ text: string }, Pick<RoomState, "notes">>(
 
 interface RoomState {
   title: string;
-  notes: TrustedActionWrite<Note[], typeof addNote>;
+  notes: TrustedActionWrite<Note[], typeof addNote, "AddNote", "TastingRoom">;
 }
 
-<cf-submit-input discloses={[state.title]} onSubmit={addNote(state)} />
+<section data-ui-pattern="TastingRoom" data-ui-event-integrity="TastingRoom">
+  <h2>{state.title}</h2>
+  <cf-submit-input
+    data-ui-action="AddNote"
+    discloses={[state.title]}
+    onSubmit={addNote(state)}
+  />
+</section>
 ```
 
 ### Handlers

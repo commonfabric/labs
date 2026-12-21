@@ -21,7 +21,7 @@ pub mod atom_kind {
     pub const UI_ACTION: u32 = 9;
     pub const ADD_INTEGRITY: u32 = 10;
     pub const MODULE_POLICY: u32 = 11;
-    // RULING-PENDING(LANG-121) A reviewed writer names only its handler.
+    /// One writer alternative binds a handler to its complete UI contract.
     pub const REVIEWED_HANDLER: u32 = 12;
     pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
 }
@@ -73,7 +73,29 @@ impl PolicyAtom {
         {
             return None;
         }
-        let [action, pattern, integrity] = self.parameters.as_slice() else {
+        UiContract::decode(&self.parameters)
+    }
+
+    /// Keeps the contract with its own writer in an alternative (LANG-121).
+    pub fn writer(&self) -> Option<(HandlerId, Option<UiContract>)> {
+        if !self.guards.is_empty() || !self.evidence.is_empty() {
+            return None;
+        }
+        let [AtomParameter::Int { value }, rest @ ..] = self.parameters.as_slice() else {
+            return None;
+        };
+        let handler = HandlerId(u32::try_from(*value).ok()?);
+        match self.kind {
+            atom_kind::HANDLER if rest.is_empty() => Some((handler, None)),
+            atom_kind::REVIEWED_HANDLER => Some((handler, Some(UiContract::decode(rest)?))),
+            _ => None,
+        }
+    }
+}
+
+impl UiContract {
+    fn decode(parameters: &[AtomParameter]) -> Option<Self> {
+        let [action, pattern, integrity] = parameters else {
             return None;
         };
         Some(UiContract {
@@ -245,4 +267,79 @@ tagged! {
         7 => SinkDestination { site: InstructionSite },
         8 => SinkBranch { site: InstructionSite },
     } operands([0u32; 3])
+}
+
+impl ExecutablePlan {
+    /// Finds field contracts on direct writes and the local backing columns
+    /// of writable parameters. Admission resolves the installed inputs again.
+    pub fn field_actions(&self, handler: HandlerId) -> impl Iterator<Item = &PolicyAtom> {
+        self.handlers.get(&handler).into_iter().flat_map(move |h| {
+            let direct = h.effects.writes.iter().filter_map(|field| {
+                self.relations
+                    .get(&field.relation)?
+                    .fields
+                    .get(&field.field)?
+                    .write_ceiling
+            });
+            let through =
+                h.effects
+                    .writes_through_parameters
+                    .iter()
+                    .flat_map(move |(param, fields)| {
+                        let reference = h
+                            .state
+                            .get(param)
+                            .and_then(|id| self.inputs.get(id))
+                            .and_then(|input| self.types.get(input.ty.0 as usize));
+                        self.relations.values().filter_map(move |relation| {
+                            let TypeDef::Reference {
+                                kind: RefKind::Writable { row_type, field },
+                            } = reference?
+                            else {
+                                return None;
+                            };
+                            if *row_type != relation.row_type || !fields.contains(field) {
+                                return None;
+                            }
+                            relation.fields.get(field)?.write_ceiling
+                        })
+                    });
+            direct
+                .chain(through)
+                .filter_map(|id| self.policies.get(&id)?.condition(atom_kind::UI_ACTION))
+        })
+    }
+
+    /// Adds bound field writers to the routing index. Export-only verbs use
+    /// their deployment's named review route.
+    pub fn bound_field_writers(&self) -> impl Iterator<Item = HandlerId> {
+        let named = self
+            .policies
+            .values()
+            .any(|p| p.condition(atom_kind::UI_ACTION).is_some());
+        self.handlers.iter().filter_map(move |(&id, h)| {
+            (named && h.bound && self.field_actions(id).next().is_some()).then_some(id)
+        })
+    }
+
+    /// The alternatives for which a named export cannot substitute for a template.
+    pub fn template_actions(&self, handler: HandlerId) -> impl Iterator<Item = UiContract> {
+        self.policies
+            .values()
+            .filter_map(|p| p.authorized_writers.as_ref())
+            .flat_map(|w| &w.clauses)
+            .flat_map(|clause| &clause.alternatives)
+            .filter_map(move |a| {
+                let (id, required) = a.writer()?;
+                required.filter(|_| id == handler)
+            })
+    }
+
+    /// Checks the handler and gesture together for each writer alternative.
+    pub fn admits_action(&self, handler: HandlerId, contract: &UiContract) -> bool {
+        self.template_actions(handler).any(|c| &c == contract)
+            || self
+                .field_actions(handler)
+                .any(|a| a.ui_contract().as_ref() == Some(contract))
+    }
 }

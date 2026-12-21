@@ -1,4 +1,5 @@
 import { getLogger } from "@commonfabric/logger";
+import { forwardActivation } from "@commonfabric/ui-handles";
 import type { ReactiveController, ReactiveControllerHost } from "lit";
 
 /**
@@ -106,7 +107,7 @@ export class HostActivationController implements ReactiveController {
   #onKeydown = (event: KeyboardEvent): void => {
     // A key something inside already handled (a nested control) is spent:
     // acting on it again would activate twice for one press.
-    if (event.defaultPrevented) return;
+    if (event.defaultPrevented || event.target !== this.#host) return;
     if (!this.#host.isConnected || this.#options.isDisabled()) return;
     const key = event.key === "Spacebar" ? " " : event.key;
     if (!this.#options.keys.includes(key)) return;
@@ -114,6 +115,14 @@ export class HostActivationController implements ReactiveController {
     // A held key repeats; like a native checkbox, the control activates
     // once per press. The repeats are still taken, so Space does not scroll.
     if (event.repeat) return;
-    this.#host.click();
+    forwardActivation(
+      this.#host,
+      event,
+      new MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      }),
+    );
   };
 }
