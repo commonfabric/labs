@@ -306,6 +306,12 @@ browser root. Pass a browser `Document` and root container to
 DOM interface. The renderer owns the nodes it mounts under the root. Call
 `dispose()` to release the mounts, listeners, and blueprint cache.
 
+The renderer honors `prefers-reduced-motion: reduce` on native template
+transitions, including when the viewer changes the setting while a view is open.
+Position and size changes take effect immediately. Only `opacity`, `color`,
+`background-color` and `border-color` keep their transitions and delays. The
+preference stays in the browser. Patterns receive no new input.
+
 ## Templates and addresses
 
 Register each decoded `TemplateDef` with

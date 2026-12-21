@@ -26,8 +26,12 @@ count. A native replacement has to preserve the requested behavior.
 for a fixed roofline. Put each star in a labeled native button. Change the
 button's `left` and `top` as the slider moves. The
 [CSS subset](../../../runtime/client/src/render/css.ts) supports finite
-transitions on these properties. Keep events and changing values outside the
-SVG. The [renderer](../../../runtime/client/src/render/template.ts) requires
+transitions on these properties. When the viewer prefers reduced motion,
+the [renderer](../../../runtime/client/README.md#renderer) moves the star
+immediately and preserves opacity and color feedback. Check that switching
+the preference mid-glide keeps the same target and keyboard focus.
+Keep events and changing values outside the SVG. The
+[template compiler](../../../runtime/client/src/render/template.ts) requires
 constant attributes and [checks geometry and paint](../../../runtime/client/src/render/svg.ts).
 
 For a pulse, nest two spans inside the button. Paint the light only on the

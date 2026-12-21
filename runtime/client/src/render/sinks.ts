@@ -255,15 +255,25 @@ export function makeWriter(
   sink: SinkClass,
   registry: ComponentBindingRegistry | undefined,
   component: boolean,
+  styleChanged?: (element: DomElement) => void,
 ): Writer {
   const writer = name !== undefined && sink.kind === "ComponentProperty"
     ? propertyWriter(node as DomElement, sink.property, registry, component)
     : { write: textOrAttributeWriter(node, name, sink) };
+  const field = (sink.kind === "ComponentProperty" ? sink.property : name)
+    ?.toLowerCase();
+  const style = sink.kind === "Style"
+    ? field === "style" || field === "transition"
+    : field === "style" &&
+      (sink.kind === "Attribute" || sink.kind === "Trusted" ||
+        (component && sink.kind === "ComponentProperty"));
   return {
     dispose: writer.dispose,
     write(value) {
       try {
-        return writer.write(value);
+        const accepted = writer.write(value);
+        if (style) styleChanged?.(node as DomElement);
+        return accepted;
       } catch {
         return false;
       }
