@@ -668,7 +668,10 @@ none (D6).
   (LIFE-59) can replace the explicit set of handlers and their paired UI
   contracts (§8.15.12). The verifier compares the locked symbols and
   checks mandatory gestures both across the field and on retained
-  symbols. A field with only a UI condition keeps that condition. Owner
+  symbols. A field keeps an independent UI condition even if it has
+  just one handler. A scalar pair identifies that handler in the
+  condition. A condition without this binding remains independent when
+  the same field is compiled against its existing lock. Owner
   requirements, authorship, represented principals, certification
   conditions, reference contracts and LABEL-86 still apply. The new set
   governs later writes to all rows. Each gesture still needs fresh

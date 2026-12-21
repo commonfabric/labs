@@ -38,7 +38,7 @@ impl WriterBinding {
 // The compiler emits one disjunction of writers and separate conditions.
 // Conjunctions of several writer lists and mixed clauses stay on the
 // ordinary implication path. A UI contract with no writer is independent.
-fn split(policy: &PolicyDef, scalar_pair: bool) -> Option<(Vec<WriterBinding>, PolicyDef)> {
+fn split(policy: &PolicyDef) -> Option<(Vec<WriterBinding>, PolicyDef)> {
     let mut clauses = policy
         .authorized_writers
         .as_ref()?
@@ -63,10 +63,9 @@ fn split(policy: &PolicyDef, scalar_pair: bool) -> Option<(Vec<WriterBinding>, P
     let clauses = &mut rest.authorized_writers.as_mut()?.clauses;
     clauses.remove(clause);
     if let Some(ui) = policy.condition(atom_kind::UI_ACTION) {
-        // A scalar TrustedActionWrite stores its pair in two clauses.
-        // A shared condition still governs every plain handler in the
-        // report, even when it stays in both policies for comparison.
-        if scalar_pair && matches!(bindings.as_slice(), [WriterBinding::Handler(_)]) {
+        // Only a verified scalar pair moves with its writer. An independent
+        // condition stays mandatory even when there is only one handler.
+        if ui.paired_handler().is_some() {
             clauses.retain(|c| !c.alternatives.contains(ui));
         }
         for binding in &mut bindings {
@@ -78,19 +77,11 @@ fn split(policy: &PolicyDef, scalar_pair: bool) -> Option<(Vec<WriterBinding>, P
     Some((bindings, rest))
 }
 
-fn split_target(
-    target: Target,
-    policy: &PolicyDef,
-    other: &PolicyDef,
-) -> Option<(Vec<WriterBinding>, PolicyDef)> {
+fn split_target(policy: &PolicyDef, other: &PolicyDef) -> Option<(Vec<WriterBinding>, PolicyDef)> {
     if policy.authorized_writers == other.authorized_writers {
         return None;
     }
-    // A shared condition stays on both policies even when a writer list
-    // shrinks to one. Membership pairs are always inline in the alternative.
-    let scalar_pair = matches!(target, Target::Field(..))
-        && policy.condition(atom_kind::UI_ACTION) != other.condition(atom_kind::UI_ACTION);
-    split(policy, scalar_pair)
+    split(policy)
 }
 
 /// Reconstructs the writer changes of a recorded installation from its two
@@ -103,8 +94,8 @@ pub fn writer_changes(old: &ExecutablePlan, new: &ExecutablePlan) -> Vec<SchemaC
     let mut visit = |target, from: Option<PolicyId>, to: Option<PolicyId>| {
         if let Some(a) = from.and_then(|id| old.policies.get(&id))
             && let Some(b) = to.and_then(|id| new.policies.get(&id))
-            && let Some((before, _)) = split_target(target, a, b)
-            && let Some((after, _)) = split_target(target, b, a)
+            && let Some((before, _)) = split_target(a, b)
+            && let Some((after, _)) = split_target(b, a)
             && before != after
         {
             changes.push(SchemaChange {
@@ -169,10 +160,10 @@ pub(super) fn compare(
     old: &PolicyDef,
     new: &PolicyDef,
 ) -> Result<Option<Comparison>, UpgradeRejection> {
-    let Some((before, a)) = split_target(target, old, new) else {
+    let Some((before, a)) = split_target(old, new) else {
         return Ok(None);
     };
-    let Some((after, mut b)) = split_target(target, new, old) else {
+    let Some((after, mut b)) = split_target(new, old) else {
         return Err(LoosenedIntegrity(target));
     };
     let requirements = |writers: &[WriterBinding]| {

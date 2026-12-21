@@ -2340,7 +2340,12 @@ impl Schema<'_> {
                                 }
                                 _ => false,
                             },
-                            atom_kind::UI_ACTION => atom.ui_contract().is_some(),
+                            atom_kind::UI_ACTION => {
+                                atom.ui_contract().is_some()
+                                    && atom
+                                        .paired_handler()
+                                        .is_none_or(|id| policy.sole_handler() == Some(id))
+                            }
                             atom_kind::ADD_INTEGRITY => {
                                 matches!(atom.parameters.as_slice(), [p] if p.certifications().is_some())
                             }

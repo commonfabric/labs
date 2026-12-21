@@ -13,6 +13,7 @@ use commonfabric_core_identity::releases::{
     Action, Hash, SignedStatement, Statement, verify_statement,
 };
 use commonfabric_core_ir::plan::{LineageId, PlanHash, decode_hashed_executable};
+use commonfabric_core_store::binding;
 use commonfabric_core_store::space::follow::{Audience, Follow, Origin, Settings, Status, Target};
 use commonfabric_core_verify::upgrade::{
     Change, Target as WriterTarget, WriterBinding, writer_changes,
@@ -285,6 +286,15 @@ fn binding(writer: &WriterBinding) -> Json {
     }
 }
 
+/// A malformed retained plan leaves its update unverifiable. Propagate
+/// storage failures so an unreadable database cannot appear complete.
+fn retained(result: binding::Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+    match result {
+        Err(binding::Error::Format(_)) => Ok(None),
+        other => Ok(other?),
+    }
+}
+
 /// Derive each change from the ordered installations, including releases
 /// whose source was not retained. Never infer an issuer from the viewer.
 pub fn writer_updates(
@@ -296,7 +306,7 @@ pub fn writer_updates(
         .map(|link| (link.batch, link))
         .collect::<BTreeMap<_, _>>();
     let read = |hash: PlanHash| -> Result<_> {
-        let Some(bytes) = space.executable_bytes(hash)? else {
+        let Some(bytes) = retained(space.executable_bytes(hash))? else {
             return Ok(None);
         };
         Ok(decode_hashed_executable(&bytes)
@@ -316,7 +326,11 @@ pub fn writer_updates(
         if let Some(link) = release {
             item["admittedBy"] = json!(release_admission(link.owner_applied));
             item["recordDigest"] = json!(hex(&link.record));
-            item["owner"] = json!(link.owner_applied.map(|_| did(saved.actor.0)));
+            // For a follow the saved actor is the issuer. Only a link
+            // without an admission mode leaves the owner unknown.
+            if link.owner_applied.is_none() {
+                item["owner"] = Json::Null;
+            }
         }
         let (Some(before), Some(after)) = (read(prior)?, read(saved.plan_hash)?) else {
             item["error"] = json!("Missing or invalid retained executable");
@@ -494,9 +508,11 @@ pub fn inspect(
     if !wanted.is_empty() {
         read_plans(db, &wanted, &mut plans)?;
         for hash in wanted {
-            if let Some(bytes) = commonfabric_core_exec::space_instance::following::release_bytes(
-                store,
-                commonfabric_core_ir::plan::PlanHash(hash),
+            if let Some(bytes) = retained(
+                commonfabric_core_exec::space_instance::following::release_bytes(
+                    store,
+                    PlanHash(hash),
+                ),
             )? && let Ok((plan, actual)) = decode_hashed_executable(&bytes)
                 && actual.0 == hash
             {

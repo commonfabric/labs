@@ -3285,11 +3285,14 @@ fn trusted_contracts_resolve_and_require_enforceable_gesture_evidence() {
             .flat_map(|r| r.fields.values())
             .find_map(|f| f.write_ceiling)
             .unwrap();
-        let contract = plan.policies[&id]
+        let condition = plan.policies[&id]
             .condition(commonfabric_core_ir::plan::atom_kind::UI_ACTION)
-            .unwrap()
-            .ui_contract()
             .unwrap();
+        let contract = condition.ui_contract().unwrap();
+        assert_eq!(
+            condition.paired_handler().is_some(),
+            !(policy.starts_with("Cfc<") || policy.starts_with("TrustedActionUiContract<"))
+        );
         assert_eq!(contract.action, "Save");
         assert_eq!(contract.trusted_pattern, "Surface");
         assert_eq!(
@@ -3392,6 +3395,22 @@ fn trusted_aliases_preserve_action_surface_writer_and_every_required_claim() {
     let (_, short_plan) = accepted(&request(&shorthand));
     let (_, long_plan) = accepted(&request(src));
     assert_eq!(short_plan.policies, long_plan.policies);
+    let declarations = src.replace("interface Input extends Base", "interface Paired");
+    for extension in [
+        "type Input = Base & Paired;",
+        "interface Input extends Paired, Base {}",
+    ] {
+        let merged =
+            declarations.replace("export const App", &format!("{extension} export const App"));
+        let (_, plan) = accepted(&request(&merged));
+        assert_eq!(plan.policies, long_plan.policies);
+        assert!(
+            plan.policies
+                .values()
+                .filter_map(|p| p.condition(commonfabric_core_ir::plan::atom_kind::UI_ACTION))
+                .all(|ui| ui.paired_handler().is_none())
+        );
+    }
     let inherited = src
         .replace("type Cfc,", "type Cfc,type TrustedActionUiContract,")
         .replace(
@@ -3447,6 +3466,33 @@ export default pattern((s:PatternState<State>)=>({title:s.title.get()}));"#;
         &request(&output_only.replace("s.title.get()", "s.title.get() + '!'")),
         "PLAN-50",
     );
+
+    let direct = r#"import {handler,pattern,type TrustedActionWrite,type TrustedActionUiContract} from "@commonfabric/pattern-language";
+        type Title = TrustedActionUiContract<string,"Save","Surface">;
+        type State = {title:TrustedActionWrite<string,typeof save,"Save","Surface">};
+        const save = handler<void,{title:string}>((_,s)=>{s.title="ok";});
+        export default pattern<State,{title:Title}>((s)=>({title:s.title}));"#;
+    let from_handler = direct.replace("title:string", "title:Title").replace(
+        "pattern<State,{title:Title}>",
+        "pattern<State,{title:string}>",
+    );
+    for source in [direct, &from_handler] {
+        let (_, plan) = accepted(&request(source));
+        let ui = plan
+            .policies
+            .values()
+            .find_map(|p| p.condition(commonfabric_core_ir::plan::atom_kind::UI_ACTION))
+            .unwrap();
+        assert!(ui.paired_handler().is_none());
+        let conflict = source.replace(
+            r#"UiContract<string,"Save""#,
+            r#"UiContract<string,"Other""#,
+        );
+        assert!(matches!(
+            parity(&request(&conflict)),
+            CompileResponse::Rejected(_)
+        ));
+    }
 }
 
 #[test]
@@ -5020,6 +5066,8 @@ fn conditional_events_pair_each_present_handler_with_its_own_disclosures() {
     );
     for bad in [
         source.replace("{s.title}</button>", "Save</button>"),
+        source.replace("const save=", "const other=handler<{text:string},State>(({text},s)=>{s.saved=text;}); const save=")
+            .replace("const commit=save(s)", "const commit=other(s)"),
         source.replace(r#"data-ui-action="Save""#, r#"data-ui-action="Other""#),
         source.replace("undefined", "()=>commit({text:s.title})"),
     ] {
@@ -5115,6 +5163,18 @@ fn t_label_38_t_client_24_reviewed_writers_and_disclosed_holes() {
     let conflict = source.replace("type TrustedActionWrite,", "type TrustedActionUiContract,type TrustedActionWrite,")
         .replace("text:string };", r#"text:TrustedActionUiContract<TrustedActionWrite<string,typeof addNote,"AddNote","Room">,"Other","OtherRoom"> };"#);
     refused(&request(&conflict), "PLAN-50");
+    let row = source.replace("type TrustedActionWrite,", "type TrustedActionUiContract,type WriteAuthorizedBy,type TrustedActionWrite,")
+        .replace("text:string };", r#"text:TrustedActionUiContract<WriteAuthorizedBy<string,typeof addNote>,"AddNote","Room"> };"#);
+    assert!(
+        refused(&request(&row), "PLAN-50")
+            .message
+            .contains("TrustedActionWrite")
+    );
+    let paired = row.replace(
+        r#"TrustedActionUiContract<WriteAuthorizedBy<string,typeof addNote>,"#,
+        "TrustedActionWrite<string,typeof addNote,",
+    );
+    accepted(&request(&paired));
     let ordered = source
         .replace("TrustedActionWrite", "TrustedActionWriteWithIntegrity")
         .replace(

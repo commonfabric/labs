@@ -254,6 +254,8 @@ pub(crate) fn build(
     for name in &mut decl.policies {
         if let Some(path) = name.strip_suffix(":Confidential") {
             *name = schema::policy_path(req.lock.as_ref(), path, "Confidential");
+        } else if let Some(path) = name.strip_suffix(":pairedContract") {
+            *name = schema::policy_path(req.lock.as_ref(), path, "pairedContract");
         }
     }
     let (lock, _) = req

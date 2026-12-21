@@ -746,7 +746,7 @@ export const Home = pattern((s:PatternState<State>)=>({
         })
         .unwrap()
     };
-    async fn submit(admin: &mut socket::Socket, bytes: Vec<u8>) {
+    async fn submit(admin: &mut socket::Socket, bytes: Vec<u8>) -> u64 {
         admin.send(Message::Binary(bytes.into())).await.unwrap();
         let (message, o) =
             SourceMessage::decode_with(&admin.next().await.unwrap().unwrap().into_data()).unwrap();
@@ -760,12 +760,16 @@ export const Home = pattern((s:PatternState<State>)=>({
             ),
             "{message:?} {o:?}"
         );
+        o.revision.unwrap()
     }
-    submit(
+    // Attaching source to the configured executable is itself an
+    // installation (LIFE-63), even though the plan hash stays the same.
+    let revision = submit(
         &mut admin,
         save(source.into(), Condition::ExpectedRevision(1), 1),
     )
     .await;
+    assert_eq!(revision, 2);
     let (writer, _) = socket::connect_view(
         addr,
         1,
@@ -785,7 +789,12 @@ export const Home = pattern((s:PatternState<State>)=>({
     )
     .await;
     let edit = source.replace("alias:s.name", r#"alias:s.name+" Lovelace""#);
-    submit(&mut admin, save(edit, Condition::ExpectedRevision(1), 2)).await;
+    let updated = submit(
+        &mut admin,
+        save(edit, Condition::ExpectedRevision(revision), 2),
+    )
+    .await;
+    assert_eq!(updated, 3);
     let changed = tokio::time::timeout(socket::LIMIT, delta(&mut tab, false))
         .await
         .unwrap();

@@ -513,9 +513,20 @@ fn changing_writers_preserves_independent_conditions_and_stored_floors() {
     let pair = r#"TrustedActionUiContract<WritePolicyAnyOf<string,[WriteAuthorizedBy<unknown,typeof a>, WriteAuthorizedBy<unknown,typeof b>]>,"Save","Editor">"#;
     let inline =
         r#"WritePolicyAnyOf<string,[TrustedActionWrite<unknown,typeof a,"Save","Editor">]>"#;
-    for (a, b) in [(single, inline), (inline, single)] {
+    let scalar = r#"TrustedActionWrite<string,typeof a,"Save","Editor">"#;
+    for (a, b) in [(scalar, inline), (inline, scalar)] {
         assert!(compare(a, b).unwrap().changes.is_empty());
     }
+    // A lock with an unmarked UI condition keeps that condition when
+    // recompiled, even if the source uses the shorthand for a pair.
+    let locked = version(&source.replace("POLICY", single), LockMode::Init, None);
+    let recompiled = version(
+        &source.replace("POLICY", scalar),
+        LockMode::Check,
+        Some(&locked.lock),
+    );
+    assert_eq!(locked.plan.policies, recompiled.plan.policies);
+    assert!(upgrade(&locked, &recompiled).changes.is_empty());
     let other = single.replace("typeof a", "typeof b");
     for (a, b) in [(single, pair), (pair, single), (single, other.as_str())] {
         let report = compare(a, b).unwrap();
@@ -529,6 +540,24 @@ fn changing_writers_preserves_independent_conditions_and_stored_floors() {
         }));
     }
     let post = r#"TrustedActionWrite<string,typeof a,"Post","Room">"#;
+    // A standalone condition remains independent even on a single writer.
+    for next in [
+        post.to_owned(),
+        // An intermediate update cannot convert the condition to a pair
+        // and thereby let a later update discard the condition.
+        inline.to_owned(),
+        single.replace("Save", "Publish"),
+        single.replace("Editor", "Room"),
+        single.replace(r#""Editor">"#, r#""Editor",["Other"]>"#),
+    ] {
+        assert!(
+            matches!(
+                compare(single, &next),
+                Err(UpgradeRejection::LoosenedIntegrity(_))
+            ),
+            "{next}"
+        );
+    }
     let removal = r#"TrustedActionWrite<string,typeof b,"Remove","Room">"#;
     let secret = format!(
         "Confidential<{post},readonly [{{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}}]>"

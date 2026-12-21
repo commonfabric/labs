@@ -229,7 +229,9 @@ cf read "$app/count"
   in the `check` report. It shows the target and both declarations.
   A direct save or explicit `apply` uses the owner's current update
   authority, which can be delegated. A qualifying automatic release uses
-  the standing follow. Opening the space can trigger a release check
+  the issuer's authority under the active automatic follow for that
+  lineage. An owner can set it directly or through a standing follow.
+  Opening the space can trigger a release check
   without giving the visitor any update rights. This changes no stored
   value, read permission or required integrity floor. An action on the
   installed plan still needs its own evidence.
@@ -262,12 +264,15 @@ cf read "$app/count"
   `check` leaves the lock on disk untouched.
   For a FabriChat room whose lock names `entry#select` and both
   `region/27` templates, preserve the selection handler's ID and retire
-  the two removed regions. Use the room's lock and installed revision.
+  the two removed regions. Use the room's lock and find the installed
+  revision for the room's lineage with `cf lineages "$space"`. The
+  example assumes revision 1.
   Confirm that `check` shows `Post` and `Obliterate` for the message
   author and display name. Use these decisions only when they match
   the names in the lock and the diagnostic.
 
   ```sh
+  revision=1
   cf check "$space" patterns/system/fabrichat/main.tsx --root patterns/system \
     --lock room.lock --update-lock --revision "$revision" \
     --rename 'handlers:entry#select=fabrichat/rows.tsx#select' \

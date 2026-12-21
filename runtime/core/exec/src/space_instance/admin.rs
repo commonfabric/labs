@@ -143,7 +143,7 @@ pub struct SaveCheck {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Saved {
-    /// The effective owner on a save or apply, or the standing follow's issuer.
+    /// The effective owner on a save or apply, or the active lineage follow's issuer.
     /// At position zero this is the founder placeholder for configured plans.
     pub actor: PrincipalId,
     pub lineage: LineageId,

@@ -303,6 +303,8 @@ impl Peer {
             && self.verified.live(crate::lifecycle::now()).is_ok()
     }
 
+    /// Registry lookup rechecks session expiry and the liveness of every
+    /// grant and delegation, including revocations while staging an update.
     pub(super) fn active(&self) -> bool {
         self.registry.principal(&self.token).is_some()
     }
