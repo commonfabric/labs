@@ -1,7 +1,8 @@
 //! Confirmed rows in the portable memory image.
 
+use crate::runtime::{RowTable, SnapshotTable};
 use crate::try_map;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
@@ -315,6 +316,264 @@ fn column(plan: &ExecutablePlan, ty: TypeId) -> image::FieldKind {
     })
 }
 
+/// The confirmed image owns the bytes. Only the current subscription keeps
+/// decoded values, never a clearance, a policy decision or a speculative write.
+pub(super) struct Decoded {
+    pub index: RowIndex,
+    rows: SnapshotTable<Row>,
+    order: SnapshotTable<(u64, TimedLabel)>,
+    partitions: RowTable<Vec<u8>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RowIndex {
+    references: Rc<PlanTable<[u8; 32], RelationId>>,
+    // Count uses so replacing the last field releases its pinned class.
+    pub classes: PlanTable<u32, usize>,
+    pub expiry: Rc<Vec<(Id, i64)>>,
+}
+
+fn row_classes(row: &image::Row) -> impl Iterator<Item = u32> + '_ {
+    [row.labels.existence, row.labels.derived]
+        .into_iter()
+        .chain(row.field_labels.values().copied())
+        .filter(|&id| id != 0)
+}
+
+fn reference_map(rows: &[ConfirmedRow]) -> Result<PlanTable<[u8; 32], RelationId>, Refusal> {
+    let references = crate::table(crate::map_vec(rows, |r| (r.row.id, r.relation)));
+    if references.len() != rows.len() {
+        return Err(Refusal::InvalidInput);
+    }
+    Ok(references)
+}
+
+impl RowIndex {
+    fn include(&mut self, row: &image::Row) {
+        for id in row_classes(row) {
+            *self.classes.entry(id).or_default() += 1;
+        }
+        if let Some(end) = row.expiry {
+            Rc::make_mut(&mut self.expiry).push((parse_id(&row.id), end));
+        }
+    }
+
+    fn new(rows: &[ConfirmedRow]) -> Result<Self, Refusal> {
+        let mut index = Self {
+            references: Rc::new(reference_map(rows)?),
+            ..Default::default()
+        };
+        for row in rows {
+            index.include(&row.row);
+        }
+        Ok(index)
+    }
+}
+
+/// A deletion can invalidate a reference anywhere, including a nested field.
+/// Validate that complete image again. Otherwise existing references keep
+/// their targets and the changed rows can refer to any new row in this batch.
+pub(super) struct Refresh<'a> {
+    pub index: RowIndex,
+    previous: Option<&'a Decoded>,
+    rows: Vec<ConfirmedRow>,
+}
+
+impl Decoded {
+    pub fn refresh(
+        &self,
+        confirmed: &Confirmed,
+        edits: &[RowEdit],
+    ) -> Result<Refresh<'_>, Refusal> {
+        let mut removed = false;
+        for edit in edits {
+            let relation = match edit {
+                RowEdit::Put(row) | RowEdit::PutSupport(row) => row.relation,
+                RowEdit::Remove { relation, .. } => {
+                    removed = true;
+                    *relation
+                }
+            };
+            // The store ignores unloaded relations. Even an expired row
+            // would otherwise reserve its ID in the reference map.
+            if confirmed.relations.binary_search(&relation).is_err() {
+                return Err(Refusal::InvalidInput);
+            }
+        }
+        if removed {
+            let rows = confirmed.rows(edits);
+            if rows.len() > super::MAX_ROWS {
+                return Err(Refusal::Limit);
+            }
+            return Ok(Refresh {
+                index: RowIndex::new(&rows)?,
+                rows,
+                previous: None,
+            });
+        }
+        let changes = PlanMap::from_entries(crate::map_vec(edits, |edit| {
+            let (RowEdit::Put(row) | RowEdit::PutSupport(row)) = edit else {
+                unreachable!()
+            };
+            ((row.relation, row.row.id), row.as_ref())
+        }));
+        let mut index = self.index.clone();
+        if !changes.is_empty() && !index.expiry.is_empty() {
+            Rc::make_mut(&mut index.expiry).retain(|(id, _)| {
+                let relation = index.references[id.as_bytes()];
+                !changes.contains_key(&(relation, *id.as_bytes()))
+            });
+        }
+        let mut added = Vec::new();
+        let mut rows = Vec::with_capacity(changes.len());
+        for ((relation, id), row) in changes {
+            if let Some(&old) = self.index.references.get(&id) {
+                if old != relation {
+                    return Err(Refusal::InvalidInput);
+                }
+                if !self.index.classes.is_empty() {
+                    let key = RelationKey {
+                        relation,
+                        lineage: confirmed.lineage,
+                    };
+                    let image = confirmed.image.relation(key).ok_or(Refusal::InvalidInput)?;
+                    let old = image
+                        .slot(&id)
+                        .and_then(|s| image.row(s))
+                        .ok_or(Refusal::InvalidInput)?;
+                    for class in row_classes(&old) {
+                        let count = index.classes.get_mut(&class).ok_or(Refusal::InvalidInput)?;
+                        *count -= 1;
+                        if *count == 0 {
+                            index.classes.remove(&class);
+                        }
+                    }
+                }
+            } else {
+                added.push((id, relation));
+            }
+            index.include(&row.row);
+            rows.push(row.clone());
+        }
+        if !added.is_empty() {
+            let count = index.references.len() + added.len();
+            if count > super::MAX_ROWS {
+                return Err(Refusal::Limit);
+            }
+            added.extend(
+                index
+                    .references
+                    .iter()
+                    .map(|(&id, &relation)| (id, relation)),
+            );
+            index.references = Rc::new(crate::table(added));
+            if index.references.len() != count {
+                return Err(Refusal::InvalidInput);
+            }
+        }
+        Ok(Refresh {
+            index,
+            rows,
+            previous: Some(self),
+        })
+    }
+
+    fn copy_into(&self, world: &mut World) {
+        world.rows = self.rows.clone();
+        world.row_order = self.order.clone();
+        world.partitions = self.partitions.clone();
+    }
+
+    pub fn world(
+        &self,
+        policy: &super::BrowserPolicy,
+        plan: &ExecutablePlan,
+        dictionary: &mut LabelDictionary,
+        classes: &PlanTable<u32, TimedLabel>,
+    ) -> Result<World, Refusal> {
+        let mut world = World::default();
+        crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
+        self.copy_into(&mut world);
+        self.index.expire(&mut world, policy.time);
+        bind_inputs(&mut world, policy, plan, &dictionary.public())?;
+        Ok(world)
+    }
+}
+
+impl RowIndex {
+    fn expire(&self, world: &mut World, time: u64) {
+        for &(id, end) in self.expiry.iter() {
+            if end < 0 || (end as u64) < time {
+                let key = RowKey {
+                    relation: self.references[id.as_bytes()],
+                    id,
+                };
+                if world.rows.contains_key(&key) {
+                    world.rows.remove(&key);
+                    if world.row_order.contains_key(&key) {
+                        world.row_order.remove(&key);
+                    }
+                    world.partitions.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+impl Refresh<'_> {
+    pub fn first(rows: &[ConfirmedRow]) -> Result<Self, Refusal> {
+        Ok(Self {
+            index: RowIndex::new(rows)?,
+            rows: rows.to_vec(),
+            previous: None,
+        })
+    }
+
+    pub fn decode(
+        self,
+        policy: &super::BrowserPolicy,
+        plan: &ExecutablePlan,
+        dictionary: &mut LabelDictionary,
+        classes: &PlanTable<u32, TimedLabel>,
+    ) -> Result<Decoded, Refusal> {
+        let mut world = World::default();
+        crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
+        if let Some(previous) = self.previous {
+            previous.copy_into(&mut world);
+            for row in &self.rows {
+                // A replacement can drop its occurrence or already be expired.
+                let key = RowKey {
+                    relation: row.relation,
+                    id: parse_id(&row.row.id),
+                };
+                if world.row_order.contains_key(&key) {
+                    world.row_order.remove(&key);
+                }
+            }
+            self.index.expire(&mut world, policy.time);
+        }
+        let public = dictionary.public();
+        update_rows(
+            &mut world,
+            policy,
+            plan,
+            self.rows,
+            classes,
+            &public,
+            &self.index.references,
+        )?;
+        let decoded = Decoded {
+            index: self.index,
+            rows: world.rows.clone(),
+            order: world.row_order.clone(),
+            partitions: world.partitions.clone(),
+        };
+        // Default session singletons belong to this invocation only.
+        bind_inputs(&mut world, policy, plan, &public)?;
+        Ok(decoded)
+    }
+}
+
 pub fn materialize(
     policy: &super::BrowserPolicy,
     plan: &ExecutablePlan,
@@ -326,10 +585,7 @@ pub fn materialize(
     let public = dictionary.public();
     crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
     let rows: Vec<_> = rows.into_iter().collect();
-    let references = crate::table(crate::map_vec(&rows, |r| (r.row.id, r.relation)));
-    if references.len() != rows.len() {
-        return Err(Refusal::InvalidInput);
-    }
+    let references = reference_map(&rows)?;
     update_rows(
         &mut world,
         policy,
@@ -835,4 +1091,80 @@ fn confirmed_rows_merge_last_edits_in_relation_and_id_order() {
         [(0, 2, 1), (1, 2, 1), (1, 3, 1), (1, 6, 3), (2, 2, 1)]
     );
     assert_eq!(keys(&[]), [(1, 2, 1), (1, 4, 1), (1, 6, 1)]);
+}
+
+#[test]
+fn removing_a_target_revalidates_unchanged_references() {
+    use crate::browser_fixture as fixture;
+
+    let mut plan = fixture::fixture();
+    plan.relations
+        .get_mut(&fixture::REL)
+        .unwrap()
+        .fields
+        .get_mut(&fixture::KEY)
+        .unwrap()
+        .ty
+        .ty = fixture::REF;
+    let referenced = |id| {
+        let mut row = fixture::confirmed(id, 1);
+        row.row.fields.insert(0, Stored::Ref([2; 32]));
+        row
+    };
+    let mut labels = LabelDictionary::new();
+    let policy = super::BrowserPolicy::default();
+    let classes = PlanTable::new();
+    let initial = vec![referenced(2)];
+    let first = Refresh::first(&initial)
+        .unwrap()
+        .decode(&policy, &plan, &mut labels, &classes)
+        .unwrap();
+    let mut confirmed = Confirmed::new(&plan, initial).unwrap();
+    let edits = vec![RowEdit::Put(Box::new(referenced(1)))];
+    let next = first
+        .refresh(&confirmed, &edits)
+        .unwrap()
+        .decode(&policy, &plan, &mut labels, &classes)
+        .unwrap();
+    confirmed.stage(edits).unwrap();
+    confirmed.finish(true);
+    let remove = RowEdit::Remove {
+        relation: fixture::REL,
+        id: [2; 32],
+    };
+    let result =
+        next.refresh(&confirmed, &[remove])
+            .unwrap()
+            .decode(&policy, &plan, &mut labels, &classes);
+    assert!(matches!(result, Err(Refusal::Refused)));
+    assert_eq!(next.rows.len(), 2);
+}
+
+#[test]
+fn expired_rows_cannot_reserve_ids_in_unloaded_relations() {
+    use crate::browser_fixture as fixture;
+
+    let plan = fixture::fixture();
+    let mut labels = LabelDictionary::new();
+    let decoded = Refresh::first(&[])
+        .unwrap()
+        .decode(&Default::default(), &plan, &mut labels, &PlanTable::new())
+        .unwrap();
+    let confirmed = Confirmed::new(&plan, []).unwrap();
+    let mut row = fixture::confirmed(1, 1);
+    row.row.expiry = Some(-1);
+    row.relation = RelationId(9);
+    let mut edits = vec![RowEdit::Put(Box::new(row))];
+    assert!(matches!(
+        decoded.refresh(&confirmed, &edits),
+        Err(Refusal::InvalidInput)
+    ));
+    edits.push(RowEdit::Remove {
+        relation: fixture::REL,
+        id: [2; 32],
+    });
+    assert!(matches!(
+        decoded.refresh(&confirmed, &edits),
+        Err(Refusal::InvalidInput)
+    ));
 }
