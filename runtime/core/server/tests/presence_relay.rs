@@ -601,7 +601,13 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
     interface State { pointer:Presence<number>; saved:Default<number,0> }
     const move=handler<void,State>((_,s)=>{s.pointer=3;});
     const drop=handler<void,State>((_,s)=>{s.saved=3;s.pointer=undefined;});
-    export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><button onClick={move(s)}>move</button><button onClick={drop(s)}>drop</button>{present(s.pointer).map(e=><span>{e.own ? e.value : s.saved + e.value}</span>)}</div>}));
+    export const Board=pattern((s:PatternState<State>)=>({[UI]:<div>
+        <button onClick={move(s)}>move</button>
+        <button onClick={drop(s)}>drop</button>
+        <strong>{s.saved}</strong>
+        {present(s.pointer).length===0 && <p>Idle</p>}
+        {present(s.pointer).map(e=><span>{e.own ? e.value : s.saved + e.value}</span>)}
+    </div>}));
     "#;
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
@@ -649,6 +655,28 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
     let Change::Mount { instance, .. } = initial.changes[0] else {
         panic!("missing root")
     };
+    let (idle, key) = initial
+        .changes
+        .iter()
+        .find_map(|change| match change {
+            Change::ListInsert { list, key, .. } => Some((list.clone(), *key)),
+            _ => None,
+        })
+        .expect("empty room shows the idle message");
+    let value = Value::Number(3f64.to_bits());
+    let field = core.publications()[0].field;
+    core.replace_presence(1, field, vec![(17, [7; 32], value.clone())])
+        .unwrap();
+    let remote = core.tick(0.25).unwrap();
+    assert!(remote.changes.contains(&Change::ListRemove {
+        list: idle.clone(),
+        key
+    }));
+    core.replace_presence(1, field, vec![]).unwrap();
+    let empty = core.tick(0.5).unwrap();
+    assert!(empty.changes.iter().any(|c| {
+        matches!(c, Change::ListInsert { list, key: again, .. } if *list == idle && *again == key)
+    }));
     let click = |binding| Gesture {
         instance: InstanceRef::Explicit(instance),
         binding,
@@ -664,7 +692,11 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
             .iter()
             .any(|c| matches!(c, Change::ListInsert { .. }))
     );
-    let value = Value::Number(3f64.to_bits());
+    assert!(
+        drag.render
+            .changes
+            .contains(&Change::ListRemove { list: idle, key })
+    );
     let rooms = core.publications();
     assert_eq!(rooms.len(), 1);
     assert_eq!(rooms[0].value.as_ref(), Some(&value));
