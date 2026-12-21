@@ -22,12 +22,9 @@ impl Schema<'_> {
     /// handler-only gesture condition can never authorize a new execution.
     pub(super) fn writer_id(&self, atom: &PolicyAtom) -> Option<HandlerId> {
         if self.predecessor
-            && atom.kind == atom_kind::REVIEWED_HANDLER
-            && atom.guards.is_empty()
-            && atom.evidence.is_empty()
-            && let [AtomParameter::Int { value }] = atom.parameters.as_slice()
+            && let Some(handler) = crate::plan::predecessor_writer(atom)
         {
-            return Some(HandlerId(u32::try_from(*value).ok()?));
+            return Some(handler);
         }
         atom.writer().map(|(handler, _)| handler)
     }

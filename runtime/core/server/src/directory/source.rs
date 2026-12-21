@@ -439,7 +439,7 @@ impl Live {
             },
             generation: self.generation,
         };
-        if peer.verified.bounded() || !peer.verified.permits(super::views::LINEAGE.0, "save") {
+        if !peer.permits_save() {
             return Ok((
                 reply.failure(ReasonClass::NotFound, SaveResult::Refused),
                 false,
@@ -634,14 +634,14 @@ impl Live {
             }
         };
         let version = prepared.version.clone();
+        if let Err(error) = self.include_prior(lineage, &mut installed) {
+            return Ok((reply.diagnostic("PLAN-7", error.to_string()), false));
+        }
         if peer.access(self) != Some(core::Role::Owner) {
             return Ok((
                 reply.failure(ReasonClass::NotFound, SaveResult::Refused),
                 false,
             ));
-        }
-        if let Err(error) = self.include_prior(lineage, &mut installed) {
-            return Ok((reply.diagnostic("PLAN-7", error.to_string()), false));
         }
         let result = with_plan_imports(&mut installed, || {
             self.core.save_authenticated(
@@ -656,6 +656,7 @@ impl Live {
                 },
                 peer.verified.save_signer(event),
                 peer.provenance(),
+                || peer.active(),
                 || {
                     Ok(CompiledSave {
                         plans: &plans,
@@ -931,7 +932,9 @@ pub(super) fn replay(
     else {
         return Err(AdminError::Save(SaveRefusal::Compile));
     };
-    if req.bundle_hash().ok() != Some(bundle_hash) || peer.verified.live(now()).is_err() {
+    // The signature on the rehearsal records its origin. The principal
+    // merging it must be able to install this save now (LIFE-22, LIFE-23).
+    if req.bundle_hash().ok() != Some(bundle_hash) || !peer.active() || !peer.permits_save() {
         return Err(call::ReasonClass::Policy.into());
     }
     let compiled = NativeEmitter
@@ -971,17 +974,20 @@ pub(super) fn replay(
         .transpose()
         .map_err(|_| call::ReasonClass::Invalid)?;
     let result = with_plan_imports(&mut installed, || {
-        save.install(|| {
-            Ok(CompiledSave {
-                plans: &plans,
-                files: &files,
-                compiler_version: &compiled.version,
-                lock: &lock,
-                previous_lock: previous_lock.as_ref().map(|(h, v)| (Some(*h), v)),
-                consumers: &[],
-                diagnostics: vec![],
-            })
-        })
+        save.install(
+            || peer.active(),
+            || {
+                Ok(CompiledSave {
+                    plans: &plans,
+                    files: &files,
+                    compiler_version: &compiled.version,
+                    lock: &lock,
+                    previous_lock: previous_lock.as_ref().map(|(h, v)| (Some(*h), v)),
+                    consumers: &[],
+                    diagnostics: vec![],
+                })
+            },
+        )
     })?;
     let mut imports = Imports::new();
     for declaration in &compiled.declarations[..compiled.declarations.len() - 1] {

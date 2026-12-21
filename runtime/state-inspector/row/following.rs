@@ -12,8 +12,11 @@ use commonfabric_core_exec::upgrade::{
 use commonfabric_core_identity::releases::{
     Action, Hash, SignedStatement, Statement, verify_statement,
 };
-use commonfabric_core_ir::plan::{LineageId, decode_hashed_executable};
+use commonfabric_core_ir::plan::{LineageId, PlanHash, decode_hashed_executable};
 use commonfabric_core_store::space::follow::{Audience, Follow, Origin, Settings, Status, Target};
+use commonfabric_core_verify::upgrade::{
+    Change, Target as WriterTarget, WriterBinding, writer_changes,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn did(id: Hash) -> String {
@@ -263,6 +266,84 @@ fn difference(diff: &Difference) -> Json {
         json!({"item":format!("{k:?}"),"before":hex(before),"after":hex(after)})).collect::<Vec<_>>()})
 }
 
+fn release_admission(applied: Option<bool>) -> &'static str {
+    match applied {
+        Some(true) => "owner",
+        Some(false) => "follow",
+        None => "unknown",
+    }
+}
+
+fn binding(writer: &WriterBinding) -> Json {
+    match writer {
+        WriterBinding::Handler(id) => json!({"handler":id.0,"gesture":false}),
+        WriterBinding::Reviewed(id) => json!({"handler":id.0,"gesture":true}),
+        WriterBinding::Paired(id, ui) => json!({
+            "handler":id.0,"gesture":true,"action":ui.action,
+            "surface":ui.trusted_pattern,"eventIntegrity":ui.required_event_integrity
+        }),
+    }
+}
+
+/// Derive each change from the ordered installations, including releases
+/// whose source was not retained. Never infer an issuer from the viewer.
+pub fn writer_updates(
+    space: &commonfabric_core_exec::space_instance::SpaceInstance,
+    actor: commonfabric_core_store::events::PrincipalId,
+) -> Result<Vec<Json>> {
+    let releases = commonfabric_core_exec::space_instance::following::release_links(space.store())?
+        .into_iter()
+        .map(|link| (link.batch, link))
+        .collect::<BTreeMap<_, _>>();
+    let read = |hash: PlanHash| -> Result<_> {
+        let Some(bytes) = space.executable_bytes(hash)? else {
+            return Ok(None);
+        };
+        Ok(decode_hashed_executable(&bytes)
+            .ok()
+            .filter(|(_, actual)| *actual == hash)
+            .map(|(plan, _)| plan))
+    };
+    let mut updates = Vec::new();
+    for (prior, saved) in space
+        .installations(actor)
+        .map_err(|_| "Missing installation history")?
+    {
+        let release = releases.get(&saved.position);
+        let mut item = json!({"lineage":hex(&saved.lineage.0),"revision":position(saved.revision),
+            "batch":position(saved.position),"owner":did(saved.actor.0),
+            "priorPlan":hex(&prior.0),"plan":hex(&saved.plan_hash.0),"admittedBy":"owner"});
+        if let Some(link) = release {
+            item["admittedBy"] = json!(release_admission(link.owner_applied));
+            item["recordDigest"] = json!(hex(&link.record));
+            item["owner"] = json!(link.owner_applied.map(|_| did(saved.actor.0)));
+        }
+        let (Some(before), Some(after)) = (read(prior)?, read(saved.plan_hash)?) else {
+            item["error"] = json!("Missing or invalid retained executable");
+            updates.push(item);
+            continue;
+        };
+        let mut changes = Vec::new();
+        for edit in writer_changes(&before, &after) {
+            let (relation, field) = match edit.target {
+                WriterTarget::Relation(r) => (r.0, None),
+                WriterTarget::Field(r, f) => (r.0, Some(f.0)),
+                _ => continue,
+            };
+            if let Change::ReauthorizedWriters { before, after } = edit.change {
+                changes.push(json!({"relation":relation,"field":field,
+                    "before":before.iter().map(binding).collect::<Vec<_>>(),
+                    "after":after.iter().map(binding).collect::<Vec<_>>()}));
+            }
+        }
+        if !changes.is_empty() {
+            item["changes"] = json!(changes);
+            updates.push(item);
+        }
+    }
+    Ok(updates)
+}
+
 type Plans = BTreeMap<Hash, (Hash, Reach)>;
 
 // An upgrade may refer to an executable retained in an earlier generation.
@@ -391,11 +472,11 @@ pub fn inspect(
     let installs = store
         .admin_changes(0)?
         .into_iter()
-        .filter_map(|(batch, _, change)| {
+        .filter_map(|(batch, actor, change)| {
             if let commonfabric_core_store::space::AdminChange::Install { lineage, plan, .. } =
                 change
             {
-                Some((batch, (lineage, plan)))
+                Some((batch, (lineage, plan, actor)))
             } else {
                 None
             }
@@ -403,11 +484,11 @@ pub fn inspect(
         .collect::<BTreeMap<_, _>>();
     let mut wanted = BTreeSet::new();
     for link in commonfabric_core_exec::space_instance::following::release_links(store)? {
-        if let Some(&(lineage, plan)) = installs.get(&link.batch)
+        if let Some(&(lineage, plan, actor)) = installs.get(&link.batch)
             && link.plan == plan
         {
             wanted.extend([plan, link.prior]);
-            directory.insert(hex(&link.record), (lineage, link));
+            directory.insert(hex(&link.record), (lineage, actor, link));
         }
     }
     if !wanted.is_empty() {
@@ -453,10 +534,11 @@ pub fn inspect(
         let signature =
             verify_statement(&signed, None, server.as_ref().unwrap_or(&u.server), 0).is_ok();
         by_digest.insert(digest.clone(), records.len());
-        if let Some((lineage, link)) = directory.get(&digest) {
+        if let Some((lineage, actor, link)) = directory.get(&digest) {
             report["succession"].as_array_mut().unwrap().push(json!({
                 "lineage":hex(lineage),"plan":hex(&link.plan),"priorPlan":hex(&link.prior),
-                "batchPosition":position(link.position),"admittedBy":"follow","recordDigest":digest,
+                "batchPosition":position(link.position),"recordDigest":digest,
+                "admittedBy":release_admission(link.owner_applied),"owner":link.owner_applied.map(|_|did(actor.0)),
                 "followId":hex(&id),"number":position(number),"releaseDigest":hex(&u.release_digest)
             }));
         }
@@ -550,7 +632,7 @@ pub fn inspect(
         });
     }
     for link in report["succession"].as_array_mut().unwrap() {
-        if link["admittedBy"] != "follow" {
+        if link["recordDigest"].is_null() {
             continue;
         }
         link["valid"] = json!(false);

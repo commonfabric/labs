@@ -8,7 +8,10 @@ use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel as kernel;
 
 use crate::{PlanSchema, VerifiedPlan, verify_plan};
+
+mod writers;
 use UpgradeRejection::*;
+pub use writers::{WriterBinding, writer_changes};
 
 /// The version 1 lock reserves numbers across all declaration scopes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -359,7 +362,7 @@ pub enum RowWork {
 
 /// Default values for old rows take their declaration from the candidate.
 /// Neither a constant nor an absent value carries principal integrity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Change {
     AddedRelation,
     AddedField {
@@ -372,10 +375,14 @@ pub enum Change {
     Transform,
     TightenedConfidentiality,
     RaisedIntegrityFloor,
+    ReauthorizedWriters {
+        before: Vec<WriterBinding>,
+        after: Vec<WriterBinding>,
+    },
 }
 
 /// Independent obligations may apply to the same target in a single event.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SchemaChange {
     pub target: Target,
     pub change: Change,
@@ -392,6 +399,7 @@ impl SchemaChange {
             | Change::AddedField { .. }
             | Change::BuildIndexInBackground
             | Change::Renamed
+            | Change::ReauthorizedWriters { .. }
             | Change::RetiredForMaintenance => RowWork::NoRowRewrite,
         }
     }
@@ -421,7 +429,9 @@ pub enum UpgradeRejection {
     ConsumerContractBroken(LineageId),
 }
 
-/// Compares two admitted plans by permanent identity before any row is read.
+/// Compares verified schemas by permanent identity before any row is read.
+/// The resulting changes can be previewed without authority. Installing them
+/// requires admission of this exact transition at the writer (§8.15.12).
 pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, UpgradeRejection> {
     let (old, new) = (input.current, input.candidate);
     if old.header.lineage != new.header.lineage {
@@ -492,7 +502,12 @@ impl UpgradePlan {
             }
             self.rename(locks, Target::Relation(id), LockScope::Relation, id.0)?;
             let (a, b) = (&base.policies, &relation.policies);
-            self.labels(input, Target::Existence(id), &[(a.existence, b.existence)])?;
+            self.labels(
+                input,
+                Target::Existence(id),
+                &[(a.existence, b.existence)],
+                None,
+            )?;
             self.labels(
                 input,
                 Target::Relation(id),
@@ -501,8 +516,8 @@ impl UpgradePlan {
                     (a.write_ceiling, b.write_ceiling),
                     (a.authorship, b.authorship),
                     (a.represented_principal, b.represented_principal),
-                    (a.authorized_writers, b.authorized_writers),
                 ],
+                Some((a.authorized_writers, b.authorized_writers)),
             )?;
             for field in base.fields.keys() {
                 if !relation.fields.contains_key(field) {
@@ -545,9 +560,9 @@ impl UpgradePlan {
                     target,
                     &[
                         (base.floor, slot.floor),
-                        (base.write_ceiling, slot.write_ceiling),
                         (base.ty.requires_integrity, slot.ty.requires_integrity),
                     ],
+                    Some((base.write_ceiling, slot.write_ceiling)),
                 )?;
                 if !mapped
                     && (base.ty.optional && !slot.ty.optional
@@ -616,14 +631,13 @@ impl UpgradePlan {
         input: &UpgradeCheckInput<'_>,
         target: Target,
         pairs: &[(Option<PolicyId>, Option<PolicyId>)],
+        writers: Option<(Option<PolicyId>, Option<PolicyId>)>,
     ) -> Result<(), UpgradeRejection> {
         let mut confidentiality = false;
         let mut integrity = false;
-        for &(from, to) in pairs {
-            let old = from.map(|id| &input.current.policies[&id]);
-            let new = to.map(|id| &input.candidate.policies[&id]);
+        let mut compare = |old: Option<&PolicyDef>, new: Option<&PolicyDef>| {
             if old == new {
-                continue;
+                return Ok(());
             }
             let a = old.map(|p| &p.confidentiality);
             let b = new.map(|p| &p.confidentiality);
@@ -635,6 +649,24 @@ impl UpgradePlan {
                 return Err(LoosenedIntegrity(target));
             }
             integrity |= !requires(old, new);
+            Ok(())
+        };
+        for &(from, to) in pairs {
+            compare(policy(input.current, from), policy(input.candidate, to))?;
+        }
+        if let Some((from, to)) = writers {
+            let old = policy(input.current, from);
+            let new = policy(input.candidate, to);
+            if let (Some(a), Some(b)) = (old, new)
+                && let Some(residual) = writers::compare(input, target, a, b)?
+            {
+                compare(Some(&residual.before), Some(&residual.after))?;
+                if let Some(change) = residual.change {
+                    self.push(target, change);
+                }
+            } else {
+                compare(old, new)?;
+            }
         }
         if confidentiality {
             self.push(target, Change::TightenedConfidentiality);
@@ -716,8 +748,8 @@ fn requires(proposed: Option<&PolicyDef>, required: Option<&PolicyDef>) -> bool 
 }
 
 // A predecessor's handler-only gesture is implied by a named gesture for
-// that handler. Project only for the old comparison. Once a pair is stored,
-// changing either name, the writer or any certification requires a migration.
+// that handler. Project only for the old comparison. A supplied reference
+// retains the complete contract even when the local writers can change.
 fn requires_writers(proposed: Option<&PolicyDef>, required: Option<&Confidentiality>) -> bool {
     let writers = proposed.and_then(|p| p.authorized_writers.as_ref());
     let Some(required) = required else {

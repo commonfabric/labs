@@ -38,6 +38,7 @@ interface Native {
   standingFollows: RecordRow[];
   followHistoryValid: boolean;
   upgradeRecords: RecordRow[];
+  writerUpdates: RecordRow[];
   revisions: RecordRow[];
   sources: RecordRow[];
   modules: RecordRow[];

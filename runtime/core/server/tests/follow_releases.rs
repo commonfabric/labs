@@ -429,6 +429,26 @@ fn merge_records_the_original_apply_delegation_after_reopen() {
     merge_release(true);
 }
 
+// Granting a second owner opens a streaming restore journal. Give the
+// server a clean shutdown to checkpoint that grant before taking the
+// backup and before restoring it. Drop alone simulates a crash.
+fn stop_for_restore(server: Server<'_>) {
+    #[cfg(unix)]
+    {
+        let mut server = server;
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-TERM", &server.child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(server.child.wait().unwrap().success());
+    }
+    #[cfg(not(unix))]
+    drop(server);
+}
+
 fn merge_release(delegated: bool) {
     use commonfabric_core_identity::{Delegation, Kind, Scope};
     use commonfabric_core_server::directory::Directory;
@@ -445,6 +465,13 @@ fn merge_release(delegated: bool) {
     s.call(1, &["publish", source, lineage, "--audience", "everyone"]);
     let consumer = s.call(1, &["create"]);
     let space = consumer["address"].as_str().unwrap();
+    let approver = if delegated { 3 } else { 1 };
+    if delegated {
+        s.call(
+            1,
+            &["grant", space, &did(approver), "owner", "--confirm-stdin"],
+        );
+    }
     let follow = s.call(
         1,
         &[
@@ -491,7 +518,7 @@ fn merge_release(delegated: bool) {
         }
     });
     s.call(signer, &args);
-    drop(s);
+    stop_for_restore(s);
     let path = database(root, space);
     let original = {
         let store = Store::open(&path).unwrap();
@@ -533,7 +560,7 @@ fn merge_release(delegated: bool) {
             .clone()
     };
     assert_eq!(fields(&s, &space)["17"], "staged");
-    let merge = s.call(1, &["merge", &space, &id.to_string()]);
+    let merge = s.call(approver, &["merge", &space, &id.to_string()]);
     let live = fields(&s, &space);
     assert_eq!(live["17"], "current", "{merge}");
     assert!(live["22"].is_null());
@@ -543,7 +570,7 @@ fn merge_release(delegated: bool) {
         s.call(1, &["lineages", &space]).to_string().contains(plan),
         "{merge}"
     );
-    drop(s);
+    stop_for_restore(s);
     let store = Store::open(&path).unwrap();
     let space_id = store.space_genesis().unwrap().unwrap().space_id;
     let history = store.follow_history().unwrap();
@@ -561,6 +588,19 @@ fn merge_release(delegated: bool) {
         })
         .unwrap();
     assert_eq!(store.event_provenance(ingress).unwrap(), expected);
+    use commonfabric_core_exec::space_instance::following::release_links;
+    let link = &release_links(&store).unwrap()[0];
+    assert_eq!(link.owner_applied, Some(true));
+    let (_, actor, _) = store
+        .admin_changes(0)
+        .unwrap()
+        .into_iter()
+        .find(|(batch, _, _)| *batch == link.batch)
+        .unwrap();
+    assert_eq!(
+        actor.0,
+        SigningKey::from_seed(&[approver; 32]).did().digest()
+    );
     drop(store);
     Directory::restore_backup(&root.join("spaces"), space_id, &backup, false).unwrap();
     assert_eq!(
@@ -572,4 +612,129 @@ fn merge_release(delegated: bool) {
     s.call(1, &["wake-followers", &s.address(&source), lineage]);
     assert_eq!(fields(&s, &space)["16"], live["16"]);
     assert!(s.call(1, &["lineages", &space]).to_string().contains(plan));
+    drop(s);
+    let restored = Store::open(&path).unwrap();
+    assert_eq!(release_links(&restored).unwrap()[0].owner_applied, None);
+}
+
+/// A publishes, B follows in two spaces and C opens the apps. A release
+/// carries a new pair, but only B can apply it in the review space.
+#[test]
+fn writer_changes_follow_the_installers_auto_or_review_decision() {
+    use commonfabric_core_exec::space_instance::{SpaceInstance, following::release_links};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let creation = root.join("creation.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&creation).unwrap()).unwrap();
+    config["creators"][did(2)] = 2.into();
+    fs::write(creation, config.to_string()).unwrap();
+    let code = r#"import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
+        type Item = {title:string};
+        type State = {items:TrustedActionWrite<Default<Item[],[]>,typeof append,"Append","Room">};
+        const append = handler<{text:string},State>(({text},s)=>{s.items.push({title:text});});
+        export const List = pattern((s:PatternState<State>)=>({
+            [UI]:<cf-submit-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Append" onSubmit={append(s)}/>
+        }));"#;
+    let file = root.join("main.tsx");
+    fs::write(&file, code).unwrap();
+    let s = Server::start(root, &cli);
+    let catalog = s.call(1, &["create"]);
+    let source = catalog["address"].as_str().unwrap();
+    let first = s.call(1, &["save", source, "main.tsx", "--first"]);
+    let lineage = first["lineage"].as_str().unwrap();
+    fs::write(root.join("lock"), first["lock"].as_str().unwrap()).unwrap();
+    s.call(1, &["publish", source, lineage, "--audience", "everyone"]);
+    let [auto, review] = ["auto", "review"].map(|mode| {
+        let space = s.call(2, &["create"])["address"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.call(
+            2,
+            &[
+                "follow",
+                &space,
+                lineage,
+                "--source",
+                source,
+                "--publisher",
+                &did(1),
+                "--mode",
+                mode,
+                "--hold-ms",
+                "0",
+            ],
+        );
+        s.call(1, &["wake-followers", source, lineage]);
+        if mode == "review" {
+            s.call(2, &["apply", &space, lineage, "1"]);
+        }
+        let app = s.call(2, &["instantiate", &space, lineage])["instance"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.call(2, &["grant", &space, &did(3), "reader", "--confirm-stdin"]);
+        (space, app)
+    });
+    drop(s);
+    // Neither following space is resident when A publishes the successor.
+    let s = Server::start(root, &cli);
+    let source = s.address(source);
+    fs::write(file, code.replace("Append", "Post")).unwrap();
+    let next = s.call(
+        1,
+        &[
+            "save",
+            &source,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--update-lock",
+            "--revision",
+            "1",
+        ],
+    );
+    assert_ne!(first["plan_hash"], next["plan_hash"]);
+    s.call(1, &["publish", &source, lineage, "--base", "1"]);
+    let open = |app: &str| s.call(3, &["describe", &s.address(app)])["plan_hash"].clone();
+    // Opening a space need not wait for the release. Drain the host work
+    // before asserting which plan it installed (FOLLOW-18).
+    open(&auto.1);
+    open(&review.1);
+    s.call(1, &["wake-followers", &source, lineage]);
+    assert_eq!(open(&auto.1), next["plan_hash"]);
+    assert_eq!(open(&review.1), first["plan_hash"]);
+    let reviewed = s.address(&review.0);
+    let apply = ["apply", &reviewed, lineage, "2"];
+    assert!(!s.command(3, &apply).output().unwrap().status.success());
+    assert_eq!(open(&review.1), first["plan_hash"]);
+    s.call(2, &apply);
+    assert_eq!(open(&review.1), next["plan_hash"]);
+    drop(s);
+    let issuer = PrincipalId(SigningKey::from_seed(&[2; 32]).did().digest());
+    for ((space, _), manual) in [(auto, false), (review, true)] {
+        let core = SpaceInstance::open(Store::open(database(root, &space)).unwrap(), true).unwrap();
+        let updates = core.installations(issuer).unwrap();
+        let [(prior, saved)] = updates.as_slice() else {
+            panic!("{updates:?}")
+        };
+        assert_eq!(saved.actor, issuer);
+        assert_eq!(saved.revision, 2);
+        assert_eq!(hex::encode(prior.0), first["plan_hash"]);
+        assert_eq!(hex::encode(saved.plan_hash.0), next["plan_hash"]);
+        let read = |hash| {
+            let bytes = core.executable_bytes(hash).unwrap().unwrap();
+            commonfabric_core_ir::plan::decode_executable(&bytes).unwrap()
+        };
+        let changes = commonfabric_core_verify::upgrade::writer_changes(
+            &read(*prior),
+            &read(saved.plan_hash),
+        );
+        assert_eq!(changes.len(), 1);
+        let links = release_links(core.store()).unwrap();
+        assert_eq!(links.len(), 2);
+        assert!(links.iter().all(|link| link.owner_applied == Some(manual)));
+    }
 }

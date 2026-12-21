@@ -664,9 +664,15 @@ none (D6).
   field (LABEL-47). It names a handler by the plan that holds the handler
   and by the handler's permanent identifier, which are the pair of
   §8.15.1, and it does not change from one write to the next (§8.15.3).
-  An upgrade's plan states the policy again over its own handlers, and
-  adding, dropping, or changing one is a change of declared policy that
-  LABEL-86 checks. A write under a trusted-action policy (LANG-121) is
+  For an existing field or collection membership, an admitted update
+  (LIFE-59) can replace the explicit set of handlers and their paired UI
+  contracts (§8.15.12). The verifier compares the locked symbols and
+  checks mandatory gestures both across the field and on retained
+  symbols. A field with only a UI condition keeps that condition. Owner
+  requirements, authorship, represented principals, certification
+  conditions, reference contracts and LABEL-86 still apply. The new set
+  governs later writes to all rows. Each gesture still needs fresh
+  evidence. A write under a trusted-action policy (LANG-121) is
   subject to §8.15.9. The handler that writes must be authorized. The
   binding's action, surface and ordered integrity requirements must match
   that writer's contract. The event carries evidence that the server verified

@@ -323,6 +323,10 @@ impl Peer {
         )
     }
 
+    pub(super) fn permits_save(&self) -> bool {
+        !self.verified.bounded() && self.verified.permits(views::LINEAGE.0, "save")
+    }
+
     pub(super) fn permits_follow(
         &self,
         name: &str,
@@ -1728,8 +1732,7 @@ impl Shared {
         };
         let id = turn.id;
         if !peer.verified.covers(&id)
-            || peer.verified.bounded()
-            || !peer.verified.permits(views::LINEAGE.0, "save")
+            || !peer.permits_save()
             || peer.registry.principal(&peer.token).is_none()
         {
             return Ok(None);

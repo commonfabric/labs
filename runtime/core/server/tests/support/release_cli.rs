@@ -13,7 +13,7 @@ pub fn did(n: u8) -> String {
 }
 
 pub struct Server<'a> {
-    child: Child,
+    pub(super) child: Child,
     pub origin: String,
     root: &'a Path,
     cli: &'a Path,

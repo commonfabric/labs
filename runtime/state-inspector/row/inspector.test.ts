@@ -357,6 +357,7 @@ describe("Compiled space inspection", () => {
         field: 0,
         payload: { writable: false },
       });
+      expect(inspection.writerUpdates).toEqual([]);
       expect(inspection.succession[0]).toMatchObject({
         position: 0,
         plan: plans[0].hash,

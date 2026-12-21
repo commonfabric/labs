@@ -224,6 +224,15 @@ cf read "$app/count"
   plain scalar columns with inline values when the update only adds
   columns to that table. A default needing a separate blob or a policy
   label requires migration for existing rows.
+- A successful update can replace the handlers and paired controls
+  authorized to modify existing fields. Look for `ReauthorizedWriters`
+  in the `check` report. It shows the target and both declarations.
+  A direct save or explicit `apply` uses the owner's current update
+  authority, which can be delegated. A qualifying automatic release uses
+  the standing follow. Opening the space can trigger a release check
+  without giving the visitor any update rights. This changes no stored
+  value, read permission or required integrity floor. An action on the
+  installed plan still needs its own evidence.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,
@@ -251,6 +260,25 @@ cf read "$app/count"
   `--rename fields/4252057499:profile=principal` and
   `--retire fields/4252057499:alias` to each command. A successful
   `check` leaves the lock on disk untouched.
+  For a FabriChat room whose lock names `entry#select` and both
+  `region/27` templates, preserve the selection handler's ID and retire
+  the two removed regions. Use the room's lock and installed revision.
+  Confirm that `check` shows `Post` and `Obliterate` for the message
+  author and display name. Use these decisions only when they match
+  the names in the lock and the diagnostic.
+
+  ```sh
+  cf check "$space" patterns/system/fabrichat/main.tsx --root patterns/system \
+    --lock room.lock --update-lock --revision "$revision" \
+    --rename 'handlers:entry#select=fabrichat/rows.tsx#select' \
+    --retire 'templates:entry#FabriChat.[UI]/region/27/0' \
+    --retire 'templates:entry#FabriChat.[UI]/region/27/1'
+  cf save "$space" patterns/system/fabrichat/main.tsx --root patterns/system \
+    --lock room.lock --update-lock --revision "$revision" \
+    --rename 'handlers:entry#select=fabrichat/rows.tsx#select' \
+    --retire 'templates:entry#FabriChat.[UI]/region/27/0' \
+    --retire 'templates:entry#FabriChat.[UI]/region/27/1'
+  ```
 - `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
   lock and compiler information directly. It needs no running instance or
   subscription. A plan without source returns `no-source`.
