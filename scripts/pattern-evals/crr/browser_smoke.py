@@ -12,6 +12,7 @@ import tempfile
 import urllib.parse
 
 import first_open
+import principal_inputs
 import runner_process
 import visual_judge
 from staging import DEFAULT_LABS, public_spec
@@ -36,7 +37,13 @@ def run_cli(argv, *, cwd=None):
     return proc.stdout.strip()
 
 
-def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF):
+def fresh_principal(cf_bin):
+    """Only the returned identifier survives. No membership is granted."""
+    with tempfile.TemporaryDirectory(prefix="crr-role-") as tmp:
+        return json.loads(run_cli([cf_bin, "keygen", Path(tmp) / "role.key"]))["did"]
+
+
+def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF, principal_shapes=None):
     """Inspect pattern state/input interface across pattern sources to supply defaults for required inputs."""
     main_tsx = pattern_dir / "main.tsx"
     if not main_tsx.is_file():
@@ -115,6 +122,8 @@ def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF):
         field, opt, typ = m.groups()
         if not opt and field in role_inputs and re.sub(r"\s+", "", typ) in (
                 "Default<Principal[],[]>", "Default<Array<Principal>,[]>"):
+            if principal_shapes is not None:
+                principal_shapes[field] = "default roster"
             bindings[field] = [owner_did]
             continue
         if opt == "?" or "Default<" in typ or "PerSession<" in typ or "PerUser<" in typ or "Presence<" in typ or "| undefined" in typ:
@@ -124,17 +133,20 @@ def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF):
         if inner:
             t = inner.group(1).strip()
         if t in ("Principal[]", "Array<Principal>"):
+            if principal_shapes is not None:
+                principal_shapes[field] = "Principal[]"
             bindings[field] = [owner_did]
         elif t.endswith("[]") or t.startswith("Array<"):
             bindings[field] = []
         elif t == "Principal":
+            if principal_shapes is not None:
+                principal_shapes[field] = "Principal"
             if field in bindings:
                 continue
             did = owner_did
             if principals:
                 # Keep the roles distinct. Only the owner joins the space.
-                with tempfile.TemporaryDirectory(prefix="crr-role-") as tmp:
-                    did = json.loads(run_cli([cf_bin, "keygen", Path(tmp) / "role.key"]))["did"]
+                did = fresh_principal(cf_bin)
                 if did in principals:
                     raise RuntimeError("Repeated identity for distinct principal inputs")
             principals.add(did)
@@ -204,12 +216,15 @@ def discover_items(run_dir, curriculum_dir=None):
     run_dir = Path(run_dir).resolve()
     specs_by_id = {}
     openings = {}
+    actors = {}
     if curriculum_dir:
         path = Path(curriculum_dir)
         for p in sorted(path.rglob("*.json")) if path.is_dir() else [path]:
             data = json.loads(p.read_text("utf-8"))
             if isinstance(data, dict) and "id" in data and "spec" in data:
                 specs_by_id[data["id"]] = public_spec(data)
+                if "principalInputs" in data.get("evaluation", {}):
+                    actors[data["id"]] = principal_inputs.validate(data["evaluation"]["principalInputs"])
                 if "firstOpen" in data.get("evaluation", {}):
                     openings[data["id"]] = first_open.validate(data["evaluation"]["firstOpen"])
 
@@ -251,6 +266,7 @@ def discover_items(run_dir, curriculum_dir=None):
             report=report,
             spec=spec,
             opening=openings.get(spec_id),
+            principal_inputs=actors.get(spec_id),
             expect_guest=expect_guest,
         ))
     return items
@@ -419,10 +435,18 @@ def deploy(cf_bin, ws_origin, owner_key, journal_dir, owner_did, item):
 
     space = cli("create")["address"]
     saved = cli("save", "--first", space, item["pattern_dir"] / "main.tsx")
-    bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"], cf_bin=cf_bin)
+    shapes = {}
+    bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"], cf_bin=cf_bin,
+                                    principal_shapes=shapes)
+    config = item.get("principal_inputs")
+    if config:
+        roles = principal_inputs.resolve(config, saved, shapes, owner_did, lambda: fresh_principal(cf_bin))
+        bindings.update(roles)
     if item.get("opening"):
         first_open.supply(item["opening"], bindings, saved)
     inst = cli("instantiate", "--bindings", json.dumps(bindings), space, saved["lineage"])
+    if config:
+        item["principal_inputs_status"] = "applied" if roles else "not_applicable"
     item["bindings"] = bindings
     return urllib.parse.quote(inst["instance"], safe="")
 
@@ -499,12 +523,15 @@ def summarize_item(entry, do_visual_judge):
         else:
             visual = "verified" if judge["passed"] else "failed"
     opening = smoke.get("first_open_status")
-    states = (smoke["status"], opening, interaction["status"], visual)
+    roles = smoke.get("principal_inputs_status")
+    states = (smoke["status"], opening, interaction["status"], visual, roles)
     status = next(s for s in ("failed", "infra", "unverified", "verified") if s in states)
     return dict(id=entry["id"], repeat=entry["repeat"], status=status,
                 smoke_passed=smoke["passed"], smoke_errors=smoke.get("errors", []),
                 smoke_warnings=smoke.get("warnings", []), render_status=smoke["status"],
                 first_open_status=opening, first_open_config=entry.get("opening"),
+                principal_inputs=entry.get("principal_inputs"),
+                principal_inputs_status=roles,
                 interaction=interaction, interaction_status=interaction["status"],
                 visual_status=visual, visual_judge=judge)
 
@@ -566,6 +593,10 @@ def run_browser_smoke(
             smoke = dict(status="infra", errors=["browser_runner_failed"], exception=failure)
         smoke.update(id=item["key"], label=item["label"], passed=smoke["status"] == "verified",
                      bindings=item.get("bindings"))
+        if item.get("principal_inputs"):
+            smoke["principal_inputs"] = item["principal_inputs"]
+            if "build_not_compiled" not in smoke.get("errors", []):
+                smoke["principal_inputs_status"] = principal_inputs.recorded(item)
         if item.get("opening"):
             smoke["first_open_status"] = first_open.verdict(smoke)
         smoke.setdefault("interaction", dict(status="unverified", completed=0, reason="render_unavailable"))

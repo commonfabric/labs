@@ -13,7 +13,7 @@ class ComparisonTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
 
-    def run_dir(self, model, name="tally", gap=False, missing=False, opening=None, **kwargs):
+    def run_dir(self, model, name="tally", gap=False, missing=False, opening=None, roles=None, **kwargs):
         path = self.base / model
         attempt = path / name / "1"
         attempt.mkdir(parents=True)
@@ -32,6 +32,8 @@ class ComparisonTests(unittest.TestCase):
         write(attempt / "report.json", report)
         item = dict(id=name, repeat="1", render_status="verified", visual_status="verified",
                     interaction_status="verified")
+        if roles:
+            item.update(roles)
         if opening:
             item.update(first_open_config=opening, first_open_status="failed")
         write(path / "browser_smoke_summary.json", dict(items=[] if missing else [item]))
@@ -69,6 +71,30 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(row["first_open_config"], config)
         self.assertIsNone(row["first_open"])
         self.assertEqual(row["failures"], ["compiler"])
+
+    def test_matches_role_configuration_and_preserves_application_evidence(self):
+        config = {"team": ["owner", "Pat"], "guest": "Jo"}
+
+        def setup(status):
+            return dict(principal_inputs=config, principal_inputs_status=status)
+
+        a = self.run_dir("a", roles=setup("applied"))
+        b = self.run_dir("b", roles=setup("not_applicable"))
+        c = self.run_dir("c", roles=dict(principal_inputs=config))
+        d = self.run_dir("d", roles=dict(principal_inputs=config),
+                         phases=dict(compiler=dict(passed=False)), passed=False, failures=["compiler"])
+        result = compare([a, b, c, d])
+        rows = [result["models"][key][0] for key in "abcd"]
+        self.assertEqual([r["principal_inputs_status"] for r in rows],
+                         ["applied", "not_applicable", "infra", None])
+        self.assertTrue(all(r["principal_inputs"] == config for r in rows))
+        self.assertEqual([r["combined"] for r in rows], [True, True, False, False])
+        self.assertIn("principal inputs infra", markdown(result))
+        self.assertEqual(rows[-1]["failures"], ["compiler"])
+        config["team"].reverse()
+        for other in (self.run_dir("e", roles=setup("applied")), self.run_dir("f")):
+            with self.assertRaisesRegex(ValueError, "principal inputs"):
+                compare([a, other])
 
     def test_rejects_unmatched_attempts_and_conditions(self):
         a = self.run_dir("a")
