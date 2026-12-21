@@ -846,6 +846,34 @@ impl InterfaceDef {
     }
 }
 
+impl ExecutablePlan {
+    /// A linked provider uses its local contract ID for the member's empty
+    /// row. Only this private list can embed the named web root directly.
+    pub fn web_member_template(&self, id: ViewId) -> Option<TemplateId> {
+        let interface = &self.interface;
+        let contract = interface.provides.get(&InterfaceId(id.0))?;
+        let query = contract.queries.get(&ExportQueryId(id.0))?;
+        let member = self.views.get(&id)?;
+        if query.name.current.index_key() != b"[UI]"
+            || query.row_type != member.row_type
+            || !query.parameters.is_empty()
+            || !self.queries.get(&member.query)?.parameters.is_empty()
+            || interface.presentations.contains_key(&id)
+            || interface.outputs.contains_key(&id)
+            || interface.queries.contains_key(&ExportQueryId(id.0))
+        {
+            return None;
+        }
+        let template = member.template?;
+        let TemplateNode::List { view, item, .. } = &self.templates.get(&template)?.root else {
+            return None;
+        };
+        (interface.presentations.get(view)?.name() == UiTarget::WEB
+            && self.views.get(view)?.template == Some(*item))
+        .then_some(template)
+    }
+}
+
 impl Wire for InterfaceDef {
     fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
         writer.nested(|writer| {

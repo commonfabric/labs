@@ -492,9 +492,14 @@ impl VerifiedPlan<'_> {
                 return Ok(None);
             };
             let id = if expected.name.current.index_key() == b"[UI]"
-                && let Some(web) = provider.interface.web_presentation()
+                && provider.interface.web_presentation().is_some()
             {
-                web
+                let member = ViewId(interface.0);
+                require(
+                    provider.web_member_template(member).is_some(),
+                    InvalidBinding,
+                )?;
+                member
             } else {
                 let Some((&id, output)) = named(
                     provider
@@ -509,8 +514,11 @@ impl VerifiedPlan<'_> {
                 require(query.row_type == output.row_type, InvalidBinding)?;
                 id
             };
+            let selected = provider.views.get(&id).ok_or(UnknownView(id))?;
             require(
-                query.parameters.is_empty() && expected.parameters.is_empty(),
+                selected.row_type == query.row_type
+                    && query.parameters.is_empty()
+                    && expected.parameters.is_empty(),
                 InvalidBinding,
             )?;
             require(
@@ -523,7 +531,7 @@ impl VerifiedPlan<'_> {
                 )?,
                 InvalidBinding,
             )?;
-            Ok(provider.views[&id].template.map(|_| id))
+            Ok(selected.template.map(|_| id))
         };
         check().map_err(|failure| budget.rejection(failure))
     }

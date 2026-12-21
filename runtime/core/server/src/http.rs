@@ -1483,6 +1483,7 @@ pub(crate) fn root_view(plan: &ExecutablePlan) -> Option<ViewId> {
     }
     let mut roots = plan.views.iter().filter_map(|(&id, view)| {
         (!plan.interface.presentations.contains_key(&id)
+            && plan.web_member_template(id).is_none()
             && !nested.contains(&id)
             && !children.contains(&view.template?))
         .then_some(id)

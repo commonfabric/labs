@@ -313,25 +313,25 @@ impl<'a> Lower<'a, '_> {
                 return Err(fail());
             }
         }
-        let Some(&local) = self.lock.views.active.get(&format!("{root}.[UI]")) else {
-            // A named web view can mount without publishing a default alias.
-            let allows_no_default = match output.fields().and_then(|fs| fs.get("[UI]")) {
-                Some(field) => matches!(field.ty, Ty::Optional(_)),
-                None => self.plan.interface.web_presentation().is_some(),
-            };
-            if !allows_no_default {
+        let default = self.lock.views.active.get(&format!("{root}.[UI]")).copied();
+        let web = self.plan.interface.web_presentation();
+        let field = output.fields().and_then(|fs| fs.get("[UI]"));
+        if default.is_none() && field.is_some_and(|f| !matches!(f.ty, Ty::Optional(_))) {
+            return Err(fail());
+        }
+        let Some(local) = web.or(default.map(ViewId)) else {
+            if field.is_none() {
                 return Err(fail());
             }
             self.plan.interface.provides.insert(id, def);
             return Ok(());
         };
         let alias = ViewId(id.0);
-        let local = ViewId(local);
         let row_type = def.queries[&ExportQueryId(id.0)].row_type;
         self.member_view(local, alias, row_type)?;
-        // Several interfaces can share this implementation. Each needs
-        // its view ID for discovery, but name resolution needs one export.
-        if self.plan.interface.provides.is_empty() {
+        // A web adapter is private to the contract. Publishing it as [UI]
+        // would replace an explicit default or invent one on a web-only page.
+        if web.is_none() && self.plan.interface.provides.is_empty() {
             self.plan.interface.outputs.insert(
                 alias,
                 ExportOutput {

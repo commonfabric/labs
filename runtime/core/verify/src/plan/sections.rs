@@ -202,7 +202,7 @@ impl Schema<'_> {
             }
         }
         let ordinary = |view, field| require(!reserved.contains(&(view, field)), InvalidTemplate);
-        for template in self.plan.templates.values() {
+        for (&template_id, template) in &self.plan.templates {
             let view = template.view;
             for hole in template.holes.values() {
                 if !display(&hole.sink) {
@@ -281,7 +281,9 @@ impl Schema<'_> {
                         let item = self.template(*item)?;
                         require(
                             item.view == *view
-                                && !self.plan.interface.presentations.contains_key(view),
+                                && (!self.plan.interface.presentations.contains_key(view)
+                                    || self.plan.web_member_template(template.view)
+                                        == Some(template_id)),
                             InvalidTemplate,
                         )?;
                         for key in &window.order {
