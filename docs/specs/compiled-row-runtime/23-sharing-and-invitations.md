@@ -149,17 +149,38 @@ once, and every page that reads it reads it the same way.
   it, whichever ends first. The shell reads that copy only on a `/join`
   page that has no query and no fragment, and any other start of the
   shell in the tab removes it.
-- **SHARE-28.** A _carrier_ is a server on another origin, such as a
-  link domain, that brings a person from a join link to the deployment
-  its `address` names. It checks the query as SHARE-26 says, and answers
-  with a redirect to `/join` at the origin of the address's authority,
-  with `address`, `invite`, and `instance`, when present, written again in
-  that order and every other parameter dropped. A messaging app that adds
-  its own parameters to a link therefore does not break it. A carrier
-  answers with a redirect and serves no page that runs script, so the
-  fragment never reaches it: the browser does not send a fragment, and
-  keeps it across a redirect whose target has none. A carrier that
-  refuses a link redirects nowhere.
+- **SHARE-28.** A _carrier_ is a page or server on another origin, such
+  as a link domain, that brings a person from a join link to the
+  deployment its `address` names, or to Weaver. It sends the link on with
+  `address`, `invite`, and `instance`, when present, written again in that
+  order and every other parameter dropped, so a messaging app that adds
+  its own parameters to a link does not break it. A carrier takes one of
+  two shapes:
+
+  - A _redirect carrier_ checks the query as SHARE-26 says and answers
+    with an HTTP redirect to `/join` at the origin of the address's
+    authority. It serves no page that runs script, so the fragment never
+    reaches it: the browser does not send a fragment, and keeps it across
+    a redirect whose target has none.
+  - A _page carrier_ reads the fragment in its page, which a static site
+    such as `https://fbrc.social` needs because it cannot redirect on a
+    query. The page makes no network connection, which its content
+    security policy enforces, and runs only script that policy names by
+    its hash. It removes the query and the fragment from the address bar
+    before it checks them, as SHARE-27 says. It sends the secret nowhere
+    but to `/join` at the origin of the address's authority, or to Weaver
+    as `fbrc://join` with the same query and fragment. It may ask the
+    person before it continues, and does when continuing in the browser
+    might spend a single-use invitation on an identity the person will
+    not keep, such as one made in a browser beside an installed Weaver.
+
+  A carrier sends a person only to a deployment on a fixed list of
+  authorities it carries for. For an address whose authority is not on
+  the list, it says the link is not one it carries and offers no way to
+  continue. A page that looks like a shell and asks for a recovery phrase
+  is the threat this rules out: a lookalike host reached through a
+  trusted link domain would collect the phrase. A carrier that refuses a
+  link sends the person nowhere.
 - **SHARE-29.** A _space link_ designates a space, or a row in it, and
   grants nothing ([ADDR-18](18-addresses.md)). Its path is `/` followed by
   the canonical address as one percent-encoded component
