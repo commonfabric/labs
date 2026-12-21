@@ -203,9 +203,31 @@ pub struct Event {
     pub dependencies: Vec<Vec<u8>>,
 }
 
-// The evaluator can keep a labeled presence wrapper on an optional column.
-// CLIENT-53 sends the field's declared value or undefined. Keep a real
-// optional type's tag and leave the original values in the pending overlay.
+// A sparse field stores absence separately from its declared type. Preserve
+// both observations when the evaluator wraps a present value. A tag belonging
+// to the declared type itself remains part of the value.
+fn field_payload(
+    plan: &ExecutablePlan,
+    ty: &FieldType,
+    value: &mut Datum,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    if ty.optional
+        && let Value::Some(inner) = &*value.value
+        && !matches!(
+            plan.types[ty.ty.0 as usize],
+            TypeDef::Optional { .. } | TypeDef::Available { .. }
+        )
+    {
+        let mut payload = inner.clone();
+        payload.label = crate::cfc::observe(labels, &payload.label, &value.label)?;
+        *value = payload;
+    }
+    Ok(())
+}
+
+// CLIENT-53 sends the field's declared value or undefined. Leave the
+// original values in the pending overlay.
 fn session_payload(
     plan: &ExecutablePlan,
     mut fields: PlanTable<(crate::RowKey, FieldId), Datum>,
@@ -213,17 +235,7 @@ fn session_payload(
 ) -> Result<PlanTable<(crate::RowKey, FieldId), Datum>, Refusal> {
     for ((row, field), value) in fields.iter_mut() {
         let ty = &plan.relations[&row.relation].fields[field].ty;
-        if ty.optional
-            && let Value::Some(inner) = &*value.value
-            && !matches!(
-                plan.types[ty.ty.0 as usize],
-                TypeDef::Optional { .. } | TypeDef::Available { .. }
-            )
-        {
-            let mut payload = inner.clone();
-            payload.label = crate::cfc::observe(labels, &payload.label, &value.label)?;
-            *value = payload;
-        }
+        field_payload(plan, ty, value, labels)?;
     }
     Ok(fields)
 }
@@ -2630,7 +2642,12 @@ mod tests {
             ..Label::default()
         };
         let presence = labels.intern(private("alice")).unwrap();
-        let content = labels.intern(private("bob")).unwrap();
+        let content = labels
+            .intern(Label {
+                integrity: supplied_label("writer".into()).integrity,
+                ..private("bob")
+            })
+            .unwrap();
         let text = Value::Text("Milk".into());
         let draft = Datum::new(
             Value::Some(Datum::new(text.clone(), content.clone())),
@@ -2641,7 +2658,16 @@ mod tests {
         let sent = &fields[&slot];
         assert!(valid_input(&plan, &column.ty, sent));
         assert_eq!(*sent.value, text);
-        assert_eq!(sent.label, labels.join_ids(&presence, &content).unwrap());
+        let expected = labels
+            .intern(Label {
+                confidentiality: vec![
+                    vec![Atom::User("alice".into())],
+                    vec![Atom::User("bob".into())],
+                ],
+                ..supplied_label("writer".into())
+            })
+            .unwrap();
+        assert_eq!(sent.label, expected);
     }
 
     /// CLIENT-50 rules out a prediction from unseen state. Only the public
