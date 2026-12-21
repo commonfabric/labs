@@ -1044,7 +1044,7 @@ async fn cross_origin(
         .filter(|origin| {
             origin
                 .to_str()
-                .is_ok_and(|o| state.auth.host_origins.contains(o))
+                .is_ok_and(|o| state.auth.admits_host_origin(o))
         })
         .cloned();
     let mut response = match (&listed, request.method()) {
