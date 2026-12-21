@@ -6,17 +6,14 @@
  * here.
  *
  * Every `deno test` runs under `--no-check`, so the paths listed here are
- * the only type check a test file, and anything it loads, gets; the lanes
- * run this task as the `typecheck` suite. `UNCHECKED_TREES` records what
- * the list leaves out, and why. Removing a path removes the checking this
- * task gives it.
+ * the type check for Deno tests and their imports. The Rust compiler checks
+ * native patterns and scenarios. `UNCHECKED_TREES` records other omissions.
  */
 
-import { expandGlob, walkSync } from "@std/fs";
+import { existsSync, expandGlob, walkSync } from "@std/fs";
 import { parse as parseJsonc } from "@std/jsonc";
 import * as path from "@std/path";
 
-import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { FragmentWriter } from "@commonfabric/test-support/records";
 
 import {
@@ -24,6 +21,7 @@ import {
   ROW_PATTERNS_DIR,
   withoutPackageParent,
 } from "./package-layout.ts";
+import { collectRowFiles, REPO_ROOT } from "./pattern-files.ts";
 import { readWorkspaceMembers } from "./workspace-tests.ts";
 
 // Directory paths (no glob expansion needed).
@@ -54,7 +52,6 @@ const DIRS = [
   "base/pattern-contract",
   "base/pattern-language",
   "base/ui-handles",
-  ROW_PATTERNS_DIR,
   "base/platform",
   "runtime/client",
   "runtime/shell",
@@ -67,6 +64,7 @@ const DIRS = [
   "runtime/ui",
   "skills",
   "scripts/implementation-progress",
+  "scripts/pattern-evals",
   "tasks",
 ];
 
@@ -99,13 +97,13 @@ export interface UncheckedTree {
 }
 
 /**
- * Every tree the checked paths deliberately leave out.
+ * Every tree without a workspace or native pattern check.
  *
  * A list of what is checked cannot on its own distinguish a tree somebody
  * decided to leave out from one the list forgot: both are simply absent, and
  * the task reports a clean run over either. Recording the decision is what
  * tells them apart, and `typecheck.test.ts` holds the pair to being
- * exhaustive — a file anywhere in the repository that is neither checked nor
+ * exhaustive — a module anywhere in the repository that is neither checked nor
  * named by an entry here fails that test, naming the file.
  */
 export const UNCHECKED_TREES: readonly UncheckedTree[] = [
@@ -139,6 +137,10 @@ export async function collectPathsByScope(
   root: string = Deno.cwd(),
 ): Promise<Map<string, string[]>> {
   const paths: string[] = [...DIRS];
+  const { assets } = await collectRowFiles(root);
+  for (const file of assets) {
+    if (MODULE_EXTENSIONS.includes(path.extname(file))) paths.push(file);
+  }
   for (const pattern of GLOBS) {
     for await (
       const entry of expandGlob(pattern, { root, includeDirs: false })
@@ -501,22 +503,6 @@ interface GroupResult {
   output: string;
 }
 
-/** Use the workspace JSX declarations even for patterns in temporary trees. */
-export function checkRowTypes(root: string, files: string[]) {
-  return runDenoCommandWithTemporaryLock({
-    root,
-    args: (lock) => [
-      "check",
-      "--config",
-      "deno.jsonc",
-      "--lock",
-      lock,
-      "--frozen",
-      ...files,
-    ],
-  });
-}
-
 /** Runs one scope's `deno check`; a spawn failure is that group's failure. */
 export async function checkGroup(
   scope: string,
@@ -526,22 +512,29 @@ export async function checkGroup(
   cwd: string = Deno.cwd(),
 ): Promise<GroupResult> {
   const startedAt = performance.now();
-  const args = [...(reload ? ["--reload"] : []), ...paths];
   let success = false;
   let output = "";
   try {
+    const args = ["check"];
+    if (scope === ROW_PATTERNS_DIR) {
+      // Temporary guest trees can contain just the source files. In a full
+      // checkout, resolve the workspace imports against that checkout.
+      const config = ["deno.json", "deno.jsonc"].find((file) =>
+        existsSync(path.join(cwd, file))
+      ) ?? path.join(REPO_ROOT, "deno.jsonc");
+      args.push("--config", config, "--frozen");
+    }
+    if (reload) args.push("--reload");
     // The paths are collected relative to the tree they were found in,
     // so the check runs there. Without this a caller pointing at another
     // tree would collect that tree's paths and check this one's.
-    const result = scope === ROW_PATTERNS_DIR
-      ? await checkRowTypes(cwd, args)
-      : await new Deno.Command(execPath, {
-        args: ["check", ...args],
-        cwd,
-        env: { DENO_V8_FLAGS: "--max-old-space-size=8192" },
-        stdout: "piped",
-        stderr: "piped",
-      }).output();
+    const result = await new Deno.Command(execPath, {
+      args: [...args, ...paths],
+      cwd,
+      env: { DENO_V8_FLAGS: "--max-old-space-size=8192" },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
     success = result.success;
     output = new TextDecoder().decode(result.stdout) +
       new TextDecoder().decode(result.stderr);

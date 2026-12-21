@@ -9154,7 +9154,7 @@ export const Page = pattern((s: PatternState<{ count: number }>) => {
     );
     refused(
         &request(&src.replace("[Display.terminal]", "[Display.swiftUI]")),
-        "PLAN-61",
+        "Type error",
     );
     refused(
         &request(&src.replace(

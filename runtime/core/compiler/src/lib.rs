@@ -102,6 +102,11 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    const SESSION_REQUEST: &str = "A reactive rule cannot read `PerSession` state. \
+        Keep tab-only values out of both the request and the condition that triggers it. \
+        Both `PerUser` and `PerSpace` persist. `PerUser` follows a person across tabs. \
+        `PerSpace` belongs to the space. Neither scope sets confidentiality.";
+
     fn at(file: &str, source: &str, start: usize, rule: &str, message: impl Into<String>) -> Self {
         let prefix = &source[..source.floor_char_boundary(start.min(source.len()))];
         let mut line = 1;

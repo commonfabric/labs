@@ -25,6 +25,17 @@ directory, including extensionless paths and directory indexes. It writes
 installation order. Append a plan's debug frame to its executable to decode it
 with `decode_plan`.
 
+Before parsing, the compiler checks each source module for excessive nesting,
+long operator chains and a total of more than 2,048 syntax markers such as
+opening delimiters and operators. Each diagnostic uses D16 and points to the
+first excess marker. For a module over the total, move helpers or views into an
+imported file. Flattening a single expression can help with nesting, but a flat
+list of expressions still counts toward the module total.
+
+In source modules and guest scripts, each operator chain can contain up to 256
+operator markers. For example, `+` contributes one marker and `&&` contributes
+two. Guest scripts are exempt from the 2,048-marker module total.
+
 Choose one flag for a durable lock. Its path may be the output directory's
 `root.lock`.
 
@@ -42,6 +53,14 @@ same names would share that lineage.
 
 With no arguments the binary runs one isolated request using framed standard
 input and output. The filesystem mode calls `compile_in_process` directly.
+
+`commonfabric-compiler --check-tests FILE...` compiles each named native test
+and its imported patterns. It reports diagnostics for every failing file or the
+total number of cases on success. It writes no plans and runs no steps. Use
+`bin/cf test patterns/` from the repository root to execute them.
+`deno task check-row-patterns` uses both `--compile` and `--check-tests`. The
+library's `check_types` alone cannot detect errors in lowering or plan
+verification.
 
 ## Module exchange declarations
 

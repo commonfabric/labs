@@ -203,8 +203,10 @@ the release is not read as a Deno version.
 ### TypeScript
 
 Check the root import map and `deno.lock` together. The workspace
-[checker](../../tasks/typecheck.ts) and [pattern verification](../../tasks/check-row-patterns.ts)
-consume TypeScript. After a roll run both checks and the compiler tests.
+[checker](../../tasks/typecheck.ts) uses Deno's type checker.
+[Pattern verification](../../tasks/check-row-patterns.ts) uses TypeScript
+to parse static imports and re-exports. Rust checks the pattern language.
+After a roll run both checks and the compiler tests.
 
 #### The vendored type libraries
 

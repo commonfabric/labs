@@ -199,9 +199,10 @@ pull request will not run; prefer it to choosing tests by hand
 (`docs/development/TESTING.md`, "Running what a pull request leaves out"). The
 type check is its own step: a package's `test` task runs its tests, and whatever
 those happen to type-check on the way is no substitute for checking the
-workspace. The workspace check uses the pattern language JSX declarations for
-`patterns/`. Run `deno task check-row-patterns` for native verification and
-`bin/cf test patterns/` for the pattern tests.
+workspace. In `patterns/` the workspace check covers browser modules and shared
+contracts. Run `deno task check-row-patterns` to compile the patterns and their
+tests with Rust, verify plans and check locks. Run `bin/cf test patterns/` to
+execute the tests.
 
 A pull request's `ci:` label changes how much its continuous integration runs
 ([details](docs/development/test-selection.md#how-continuous-integration-runs-the-lanes)).

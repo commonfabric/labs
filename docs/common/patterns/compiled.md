@@ -70,6 +70,35 @@ object literal with `rows.push({ flavor: "pear" })` or remove a row with
 | `PerSession<T>` | A draft or selection local to one tab. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
+**Submit a guarded draft.** A baker edits a public notice in
+`draft: PerSession<string | undefined>`. If the edit handler checks the
+issuer against shared state, the server can confirm an edit while a later
+handler still reads an earlier draft. Pass the displayed text to the Post
+button's handler.
+
+In the view, define `const text = s.draft ?? ""` and `const send = post(s)`.
+Use `<cf-input aria-label="Notice" value={text} oncf-input={edit(s)} />`
+and put `onClick={() => send({ text })}` on the Post button.
+
+Both handlers check `context.issuer` against the designated baker before
+writing. Keep any role requirements on both.
+
+- `edit` takes `{ detail: { value: string } }` and writes
+  `s.draft = event.detail.value`.
+- `post` takes `{ text: string }`. Trim `event.text`, reject a blank notice,
+  then save the notice and clear the draft in the same handler.
+
+Use this technique for text the user intends and is allowed to publish.
+Passing an argument grants no permission to disclose confidential text.
+
+**Model requests.** `generateText` and `generateObject` use a rule whose
+response persists. Neither the request nor the condition that triggers it
+can read `PerSession` state. For example, a bakery can ask about its shared
+menu while each tab keeps separate notes. Leave the notes out of the request.
+If the question or answer needs to stay in one tab, these calls do not
+support that. Moving the question to `PerUser` makes it follow the person
+across tabs. Scope alone does not set confidentiality.
+
 **Prefer row references over synthetic IDs.** Every stored row already has a
 runtime identity, even when two rows have identical fields. Skip `nextId`,
 `.length + 1` and generated string keys. Reserve explicit IDs for values people
@@ -180,7 +209,22 @@ inside the handler, even when the source is disabled in the view.
 The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
 uses `board-card` for both `type` and `accept`.
 
+## Static vector graphics
+
+Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
+`rect` and `line` elements. Use a literal `viewBox`, coordinates and paint.
+For example, a dot can be drawn with
+`<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5" fill="currentColor" /></svg>`.
+Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside
+a native button with an accessible name. Keep handlers and changing values
+outside the SVG.
+
 ## Guest frames
+
+Use a guest only for the part of a view that requires a capability the native
+view lacks. For example, keep the grid, tempo and mute controls of a sequencer
+native and let the guest generate the sound and draw the playhead. A static
+illustration alone can use [inline SVG](#static-vector-graphics).
 
 Declare a sandboxed view with
 `guest<Contract>({ document: "./index.html", script: "./guest.js" })`. Keep
