@@ -2047,14 +2047,14 @@ async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
 import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
 type State = {
   title: Default<string, "Room">;
-  saved: TrustedActionWrite<Default<string, "">, typeof save>;
+  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
 };
 const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
   s.saved = detail.value;
 });
 export default pattern((s: PatternState<State>) => ({
   save: save(s), saved: s.saved,
-  [UI]: <div>{s.title}<cf-input discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
+  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
 }));
 "#;
 

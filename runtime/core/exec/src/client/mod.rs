@@ -15,6 +15,8 @@ use crate::{
 };
 
 mod image;
+#[cfg(test)]
+mod local_model;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod member;
 #[cfg(not(target_arch = "wasm32"))]
@@ -345,6 +347,8 @@ struct Pending {
 /// The same browser execution path is available to native hosts and WebAssembly.
 #[derive(Default)]
 pub struct BrowserCore {
+    #[cfg(test)]
+    local_models: local_model::Controls,
     labels: LabelDictionary,
     classes: PlanTable<u32, TimedLabel>,
     plans: PlanMap<PlanHash, Rc<InstalledPlan>>,
@@ -364,7 +368,7 @@ pub struct BrowserCore {
     session_id_pending: bool,
     last_sequence: u64,
     last_event: u32,
-    // A remote submission can reuse only a fully published paint at this cut.
+    // A submission can reuse only a fully published paint at this cut.
     painted: Option<(u64, i64)>,
     counters: EvalCounters,
 }
@@ -472,6 +476,10 @@ impl BrowserCore {
 
     /// Marks the start of a new socket session before its first delivery.
     pub fn reconnect(&mut self) {
+        #[cfg(test)]
+        {
+            self.local_models = Default::default();
+        }
         self.session_id_pending = self.session.is_some() || !self.snapshots.is_empty();
         for snapshot in self.snapshots.values_mut() {
             snapshot.awaiting_resume = true;
@@ -976,8 +984,8 @@ impl BrowserCore {
         }
         for (old, new) in rekeys {
             for &subscription in self.snapshots.keys() {
-                // Composition owns its own keyed diff. Apply provisional rekeys
-                // only to subscriptions using the standalone renderer.
+                // Child keys depend on their owning rows. Only standalone
+                // subscriptions can rekey the root without remounting children.
                 if self.trees.contains(subscription) {
                     continue;
                 }
@@ -1401,17 +1409,18 @@ impl BrowserCore {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
                 return Err(Refusal::Refused);
             }
+            let same_projection = |s: &&Snapshot| {
+                s.request.plan == plan
+                    && s.request.space == request.space
+                    && s.request.instance == request.instance
+                    && !s.views.is_empty()
+            };
             let inputs = views::session_fields(
                 verified.executable(),
                 &policy,
                 self.snapshots
                     .values()
-                    .filter(|s| {
-                        s.request.plan == plan
-                            && s.request.space == request.space
-                            && s.request.instance == request.instance
-                    })
-                    .filter(|s| !s.views.is_empty())
+                    .filter(same_projection)
                     .flat_map(|s| {
                         views::controllers(
                             verified.executable(),
@@ -1429,6 +1438,16 @@ impl BrowserCore {
                     relation: key.relation,
                     field: *field,
                 };
+                if verified.relations[&key.relation].fields[field].storage == StorageClass::Presence
+                    && !matches!(*value.value, Value::Undefined)
+                    && self
+                        .snapshots
+                        .values()
+                        .filter(same_projection)
+                        .any(|s| views::needs_empty_room(&verified, s, &input))
+                {
+                    return Err(Refusal::Missing);
+                }
                 if inputs.contains(&input)
                     && !views::guarded_editor(&evaluator, &policy, &input, &mut self.labels)
                 {
@@ -1528,9 +1547,17 @@ impl BrowserCore {
                 handler: destination,
                 target: routed,
                 created_at: now_ms,
-                // A synthetic query result has a render identity but owns no state.
+                // A root review signs the instance, encoded by omitting
+                // owning_row. An item review signs its rendered row even
+                // when the projection omits the row from local storage.
+                // The server checks the write destination separately.
                 owning_row: row
                     .filter(|r| {
+                        if root_event
+                            && matches!(binding.target, EventBindingTarget::Reviewed { .. })
+                        {
+                            return verified.templates[&template].view != request.view;
+                        }
                         causes.contains_key(&r.id)
                             || fields.values().any(|value| names_row(value, r.id))
                             || world.rows.keys().any(|key| key.id == r.id)
@@ -1542,10 +1569,10 @@ impl BrowserCore {
                 session_values: payload,
             })
         };
-        // A remote handler has no predicted edits. Keep its dependencies and
-        // session captures pending, and publish only the invocation when every
-        // subscription already reflects the same delivery and clock tick.
-        let unchanged = remote.is_some()
+        // Without a handler to replay, the new pending event contributes no
+        // edits to the scene. Session-local edits have their own overlay.
+        let unchanged = !session_local
+            && handler.is_none()
             && self.painted == Some((self.last_sequence, time))
             && self.staged.is_empty();
         let submit = |render: BrowserBatch| {
@@ -1636,6 +1663,8 @@ impl BrowserCore {
         self.painted = Some((self.last_sequence, time));
         self.trees = trees;
         self.subscriptions = subscriptions;
+        #[cfg(test)]
+        self.reconcile_local_models();
         self.staged.clear();
         Ok(result)
     }
@@ -1683,6 +1712,8 @@ impl BrowserCore {
         self.painted = None;
         self.trees.remove(id);
         self.snapshots.remove(&id);
+        #[cfg(test)]
+        self.reconcile_local_models();
         self.presence.retain(|(sub, _), _| *sub != id);
         let mut retired = PlanSet::new();
         self.pending.retain(|event| {
@@ -1861,6 +1892,8 @@ impl BrowserCore {
 
     // A second frame can settle a gesture before the host requests a paint.
     fn rebase(&mut self) {
+        #[cfg(test)]
+        self.reconcile_local_models();
         let Some(browser) = self.session.clone() else {
             return;
         };
@@ -1951,6 +1984,7 @@ impl BrowserCore {
             let snapshot = &self.snapshots[&request.id];
             let views = &snapshot.views;
             let mut delivered = snapshot.delivered.clone();
+            let empty_rooms = views::projected_rooms(&verified, &policy, &mut delivered);
             views::overlay(
                 &Evaluator::new(
                     &verified, &world, &session, &identity, &bindings, &authority,
@@ -1980,12 +2014,13 @@ impl BrowserCore {
                 let mut evaluator =
                     Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
                 evaluator.delivered = Some((&delivered, &sub.parameters));
+                evaluator.empty_rooms = Some(&empty_rooms);
                 crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
             };
             // A presence write can add or remove a list item. The ordinary
             // prediction mask can update only scalar holes. Paint these
             // session edits separately so other stored predictions remain masked.
-            let preview = presence::preview(
+            let mut preview = presence::preview(
                 &world,
                 &verified,
                 &request,
@@ -1993,6 +2028,7 @@ impl BrowserCore {
                 &self.session_local,
                 session.partition(),
             );
+            let start = self.counters.fuel_used;
             let mut scene = compose(
                 preview.as_ref().unwrap_or(&world),
                 &mut self.labels,
@@ -2003,11 +2039,14 @@ impl BrowserCore {
                     || !verified.executable().interface.requires.is_empty()
                     || !verified.executable().interface.provides.is_empty())
             {
-                world.rows.retain(|key, _| !support.contains(&key.id));
+                // The mount owners must see the same pending entries as the scene.
+                let visible = preview.as_mut().unwrap_or(&mut world);
+                visible.rows.retain(|key, _| !support.contains(&key.id));
                 let mut evaluator = Evaluator::new(
-                    &verified, &world, &session, &identity, &bindings, &authority,
+                    &verified, visible, &session, &identity, &bindings, &authority,
                 );
                 evaluator.delivered = Some((&delivered, &sub.parameters));
+                evaluator.empty_rooms = Some(&empty_rooms);
                 let mut roots = subscriptions.browser_scene(request.id, scene)?;
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);
@@ -2033,6 +2072,10 @@ impl BrowserCore {
                                     sub: &sub,
                                     evaluator: &evaluator,
                                     library,
+                                    root: subscriptions.root(request.id),
+                                    remaining: BUDGET
+                                        .checked_sub(counters.fuel_used - start)
+                                        .ok_or(Refusal::Limit)?,
                                     labels: &mut labels,
                                     counters: &mut counters,
                                 },
@@ -2605,6 +2648,80 @@ pub fn event_relations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_composes_the_root_once_with_its_child() {
+        use crate::browser_fixture as fixture;
+
+        let child = fixture::fixture();
+        let hash = executable_hash(&child).unwrap();
+        let mut parent = fixture::fixture();
+        parent.header.lineage = LineageId([7; 32]);
+        let sub_plan = SubPlanUseId(0);
+        parent.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                target: SubPlanTarget::Plan { hash },
+                mode: SubPlanMode::Once,
+                bindings: Default::default(),
+                site: SiteId([4; 32]),
+            },
+        );
+        let root = parent.templates.get_mut(&TemplateId(0)).unwrap();
+        root.holes.clear();
+        root.root = TemplateNode::Application {
+            sub_plan,
+            bindings: Default::default(),
+        };
+        parent.handlers.get_mut(&fixture::HANDLER).unwrap().bound = false;
+        let mut first = fixture::baseline(&parent);
+        first.plans.push(PlanBytes {
+            hash,
+            bytes: encode_executable(&child).unwrap(),
+        });
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let batch = core.tick_composed(0.).unwrap();
+        assert!(
+            batch
+                .children
+                .iter()
+                .any(|cmd| matches!(cmd, render::Command::MountSlot { .. }))
+        );
+        assert_eq!(core.counters.query_evaluations, 2);
+        let steady = core.tick_composed(1.).unwrap();
+        assert!(steady.changes.is_empty() && steady.children.is_empty());
+        assert_eq!(core.counters.query_evaluations, 4);
+    }
+
+    #[test]
+    fn confirmed_submission_reuses_only_a_current_paint() {
+        use crate::browser_fixture as fixture;
+
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
+            Prediction::ConfirmedOnly;
+        let mut core = BrowserCore::default();
+        core.first(fixture::baseline(&plan)).unwrap();
+        core.tick(0.).unwrap();
+        let instance = (*core.subscriptions.nodes(1).keys().next().unwrap()).clone();
+        let click = || Gesture {
+            instance: instance.clone(),
+            binding: 0,
+            event_type: "click".into(),
+            handles: Default::default(),
+            payload: Default::default(),
+        };
+        let painted = core.counters.clone();
+        assert!(painted.query_evaluations > 0);
+        let submission = core.submit(click(), 1.).unwrap();
+        assert!(submission.render.changes.is_empty());
+        assert_eq!(submission.event.unwrap().id, core.pending[0].id);
+        assert_eq!(core.counters, painted);
+
+        core.submit(click(), 1000.).unwrap();
+        assert!(core.counters.query_evaluations > painted.query_evaluations);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

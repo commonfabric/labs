@@ -59,14 +59,11 @@ impl Ui {
         self.inputs.is_some()
     }
 
-    /// Resolves principal-dependent classes from the live catalog. A branch
-    /// cannot install new authority to satisfy a missing binding.
-    pub(super) fn bind(
+    /// Column resolution does not need a materialized viewer or its labels.
+    pub(super) fn bind_columns(
         &self,
         plan: &ExecutablePlan,
         policy: &mut BrowserPolicy,
-        store: &LabelStore,
-        actor: PrincipalId,
     ) -> Option<()> {
         if let Some(inputs) = &self.inputs {
             for &[input, relation, field] in inputs {
@@ -85,6 +82,19 @@ impl Ui {
                 }
             }
         }
+        Some(())
+    }
+
+    /// Resolves principal-dependent classes from the live catalog. A branch
+    /// cannot install new authority to satisfy a missing binding.
+    pub(super) fn bind(
+        &self,
+        plan: &ExecutablePlan,
+        policy: &mut BrowserPolicy,
+        store: &LabelStore,
+        actor: PrincipalId,
+    ) -> Option<()> {
+        self.bind_columns(plan, policy)?;
         let name = did(&actor.0);
         for (&id, definition) in &plan.policies {
             let label = crate::exec_core::audience(definition, &name, &BTreeMap::new()).ok()?;
@@ -239,6 +249,7 @@ fn project_windows(
     assets: Option<&crate::http::PlanAssets>,
 ) -> Option<bool> {
     if is_directory(installed)
+        || !installed.plan.interface.reviewed_writers.is_empty()
         || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
         || installed.plan.templates.values().any(|template| {
             template
@@ -649,12 +660,35 @@ impl Live {
         branch: u64,
         instance: [u8; 32],
         hash: PlanHash,
+        view: ViewId,
     ) -> Option<State> {
         if branch == 0
             && let Some(engine) = &self.engine
-            && let Some(values) = engine.mounted_controls(peer, instance, hash)
+            && let Some(values) = engine.mounted_controls(peer, instance, hash, view)
         {
             return Some(Arc::new(Mutex::new(values)));
+        }
+        if !self
+            .subscribers
+            .get(&peer.id)?
+            .demands
+            .values()
+            .any(|demand| {
+                demand.branch.unwrap_or(0) == branch
+                    && demand.application.as_ref().is_some_and(|app| {
+                        app.browser.as_ref().is_some_and(|browser| {
+                            app.instance() == instance
+                                && app.hash == hash
+                                && app.window.slot == view
+                                || browser.providers.contains_key(&instance)
+                                    && self.inspect_plan(peer, instance, |h, p| {
+                                        h == hash && crate::http::web_view(p) == Some(view)
+                                    }) == Some(true)
+                        })
+                    })
+            })
+        {
+            return None;
         }
         self.application
             .mounts

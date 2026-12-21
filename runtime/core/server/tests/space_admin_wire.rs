@@ -2,6 +2,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "support/first_view.rs"]
+mod first_view;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
@@ -1331,6 +1333,10 @@ fn fabrichat_modules() -> &'static [(&'static str, &'static str)] {
         (
             "fabrichat/logic.ts",
             include_str!("../../../../patterns/system/fabrichat/logic.ts"),
+        ),
+        (
+            "fabrichat/membership.ts",
+            include_str!("../../../../patterns/system/fabrichat/membership.ts"),
         ),
         (
             "fabrifile/main.tsx",

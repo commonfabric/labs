@@ -8,6 +8,21 @@ restrictions on stored values, symbol resolution, and reference provenance.
 Those rules disallow `any` and reserve `unknown` for opaque values. The package
 uses the policy definitions in `@commonfabric/api/cfc-authoring`.
 
+Use `[UI]` for the default view. A pattern can also return JSX under `[UI.web]`,
+`[UI.terminal]`, `[UI.swiftUI]`, or another static member of the imported `UI`
+object. Web clients prefer `[UI.web]` and use `[UI]` when `[UI.web]` is absent.
+An explicit address selects the named export. Names start with an ASCII letter
+and contain up to 64 ASCII letters, digits, or underscores. Clients discover
+these as separate views in the instance description. A data field named
+`terminal` remains an ordinary output.
+
+To add presentations to an existing page, bind it as an `InstanceRef` input and
+return `{ ...page, [UI.terminal]: terminalView, [UI.swiftUI]: swiftView }`. Web
+clients use the page's `[UI.web]` if present and fall back to its `[UI]`. The
+input type guarantees what the wrapper can read. Clients can also discover
+provider exports added later. List individual fields instead of spreading the
+instance to expose a fixed set of names.
+
 The [reference tests](test/README.md) cover plain evaluation, agreement with
 strict TypeScript and binary plan compatibility.
 

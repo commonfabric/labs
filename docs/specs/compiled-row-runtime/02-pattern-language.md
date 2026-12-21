@@ -435,25 +435,33 @@ states that the verb admits a principal whose role is `sender`, and
   through the written type of its `const` (LANG-102). A write by any
   other handler is a compile error at the write (LANG-80), and the commit
   check refuses it in a plan the compiler did not emit (LABEL-103).
-- **LANG-121.** `TrustedActionWrite<T, typeof h>` declares what
-  `WriteAuthorizedBy<T, typeof h>` declares, and also that a write is
-  admitted only in an event that carries evidence of a person's gesture
-  on a reviewed action of `h` (§8.15.9, CLIENT-65). It takes no name for
-  the action or for the surface (LANG-23). The action is an event binding
-  of `h` in a view (LANG-122), and the surface is the template that holds
-  the binding, subject to the deployment policy in CLIENT-70.
-  An event that another handler sends, a rule's firing, an effect's
-  response, an event from a guest frame, an event to `h` as an exported
-  verb from a tool, and an event from a session with an `acts-for` link
-  carry no such evidence, so none of them writes the field. A pattern
-  writes one handler for each act a person reviews, such as sending,
-  editing, and removing a message, and a field that several acts write
-  lists each under `WritePolicyAnyOf`. `AuthoredByCurrentUser` over such
-  a field then says that the principal's own gesture wrote it. How the
-  type names its surface is proposed, and is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
-- **LANG-122.** An event attribute bound to a handler that a
-  `TrustedActionWrite` names is a _reviewed action_. Its element takes
+- **LANG-121.** `TrustedActionWrite<T, typeof h, "AddNote", "TastingRoom">`
+  requires `h` and a verified gesture for the action `AddNote` on the
+  surface `TastingRoom` (§8.15.9, CLIENT-65). The names are nonempty
+  string literals chosen by the author. The required event integrity
+  defaults to the surface name. `TrustedActionWriteWithIntegrity` takes
+  a fifth argument, the ordered tuple of required certifications.
+  `TrustedActionUiContract<T, "AddNote", "TastingRoom">` places the
+  gesture condition on a field independently of its handler restrictions.
+  A named review needs a single target. Use `TrustedActionWrite` to
+  pair a collection row's field with a handler and its control.
+  Under `WritePolicyAnyOf` each writer and its contract form one
+  alternative. Even when two controls bind the same handler, evidence
+  for one action cannot satisfy the other. An ordinary export call,
+  delegated session, guest event, rule, effect response or event that
+  another handler sends supplies no template gesture.
+- **LANG-122.** The view independently declares the surface with
+  `data-ui-pattern` and `data-ui-event-integrity` on the same element.
+  The latter lists the required certification names in order, separated
+  by spaces. The control declares `data-ui-action` and binds one
+  reviewed event. Its nearest surface in the same template includes
+  the control itself. These attributes take quoted literals. The
+  compiler checks all three names against the writer's contract. Each
+  template that directly binds a reviewed writer needs its own paired
+  control. Another control may bind the same handler without the action
+  attribute.
+  Its event waits for server confirmation and supplies no gesture evidence.
+  A reviewed control takes
   the attribute `discloses`, an array of view values, as
   `discloses={[state.title, member.name]}`. They are the action's
   disclosure set: what the person has to have seen for the gesture to
@@ -482,10 +490,17 @@ const addNote = handler<{ text: string }, Pick<RoomState, "notes">>(
 
 interface RoomState {
   title: string;
-  notes: TrustedActionWrite<Note[], typeof addNote>;
+  notes: TrustedActionWrite<Note[], typeof addNote, "AddNote", "TastingRoom">;
 }
 
-<cf-submit-input discloses={[state.title]} onSubmit={addNote(state)} />
+<section data-ui-pattern="TastingRoom" data-ui-event-integrity="TastingRoom">
+  <h2>{state.title}</h2>
+  <cf-submit-input
+    data-ui-action="AddNote"
+    discloses={[state.title]}
+    onSubmit={addNote(state)}
+  />
+</section>
 ```
 
 ### Handlers
@@ -679,9 +694,15 @@ ends.
 
 ### Views
 
-- **LANG-52.** A view is JSX in the record a pattern returns, as the
-  record's `[UI]` property. It uses the existing `cf-*` components and
-  their two-way bindings, such as `$value`. A JSX expression is a _view
+- **LANG-52.** A view is JSX in the record a pattern returns. The `[UI]`
+  property names the default view. Each static member of the imported
+  `UI` object, such as `[UI.web]`, `[UI.terminal]` or `[UI.swiftUI]`, names
+  a separate presentation. Web clients prefer `[UI.web]` and use `[UI]`
+  when the web presentation is absent. Names start with an ASCII letter
+  followed by letters, digits or underscores, up to 64 characters in all.
+  They are case-sensitive. An import alias preserves the key. A string or
+  a member of another object cannot name a presentation. Each view uses
+  the existing `cf-*` components and their two-way bindings, such as `$value`. A JSX expression is a _view
   value_, typed `JSX.Element`. A view value is held in a `const`,
   returned by a helper, chosen by a conditional expression, and placed as
   a child of an element. A conditional child may pair an inline JSX
@@ -797,13 +818,12 @@ ends.
   also the type of a handler's state. A pattern whose outputs are declared
   apart from its body is written `pattern<Input, Output>(fn)`, and the
   function's result is then assignable to `Output`, which does not list
-  the view. In both forms the function's result is one record type:
-  every `return` gives a record with the same fields, a verb is a
-  property of that record and of no record nested in it, and the view is
-  its `[UI]` property. A call of `pattern` with one type argument is
+  the views. In both forms every `return` gives a record with the same
+  fields. Verbs and views (LANG-52) are properties of that record and
+  of no record nested in it. A call of `pattern` with one type argument is
   outside the language, because TypeScript gives such a pattern no
   outputs. A pattern is applied by calling it with its inputs, or as a
-  JSX element. Its result is its outputs, its verbs, and its view.
+  JSX element. Its result is its outputs, its verbs, and its views.
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
@@ -818,6 +838,20 @@ ends.
 - **LANG-61.** A recipient states the shape it needs and nothing about how a
   provider stores it. Two providers that store their rows differently
   satisfy the same input type.
+
+  A pattern can spread one bound `InstanceRef` input into its result. In
+  `{ ...page, [UI.terminal]: terminalView, [UI.swiftUI]: swiftView }`, the
+  two named presentations belong to the wrapper. The default view and every
+  other export come from the current instance bound to `page`, including
+  exports added after the wrapper was compiled. The input type states the
+  minimum the body can use. An explicit output type must be satisfied by
+  that minimum and the local fields. A local declaration takes precedence
+  in either source order, even if the caller cannot use it.
+
+  Only the result spread delegates. Spread inside a data expression copies
+  its statically known fields. A pattern that names individual fields in
+  its result exposes only the fields it lists. A wished reference or a
+  choice between providers cannot serve as the delegate.
 - **LANG-62.** A collection may hold instances of different patterns. The
   reader states the interface it needs from each member. A pattern installed
   after the reader was written can be a member if it exports that interface.

@@ -225,14 +225,16 @@ def parse_cf_report(stdout, exit_code):
         return dict(infra=True, passed=False, exit_code=exit_code, error=f"Invalid cf report: {exc}")
 
 
-def run_cf_test(root, cf, seed=42, target=None, *, dry=False):
+def run_cf_test(root, cf, seed=42, target=None, *, dry=False, store_dir=None):
     targets = [target] if target else ["./" + str(p) for p in sources(root)
                                        if p.name.endswith((".test.ts", ".test.tsx"))]
     if not targets and not dry:
         return dict(passed=False, infra=False, kind="MissingTests", seconds=0,
                     tests=[], diagnostics=[], error="No pattern tests")
-    result = execute([cf, "test", "--json", "--seed", str(seed), "--root", ".", *(targets or ["./main.test.tsx"])],
-                     root, dry=dry)
+    command = [cf, "test", "--json", "--seed", str(seed), "--root", "."]
+    if store_dir is not None:
+        command.extend(["--store-dir", store_dir])
+    result = execute([*command, *(targets or ["./main.test.tsx"])], root, dry=dry)
     if not result["infra"] and not dry:
         result.update(parse_cf_report(result["stdout"], result["exit_code"]))
         if not result["infra"]:

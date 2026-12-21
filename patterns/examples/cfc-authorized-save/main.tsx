@@ -40,11 +40,12 @@ export default pattern((s: PatternState<TrustedSaveSurfaceInput>) => {
               <input
                 aria-label="Draft title"
                 value={s.draftTitle}
-                onChange={edit(s)}
+                onInput={edit(s)}
               />
               <cf-button
                 aria-label="Trusted save title"
                 data-ui-action="TrustedSaveTitle"
+                discloses={[s.draftTitle]}
                 onClick={save}
               >
                 Save title

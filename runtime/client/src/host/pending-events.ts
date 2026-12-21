@@ -104,6 +104,11 @@ export class PendingEvents {
     return this.#events.get(clientEventId)?.space;
   }
 
+  /** Canceled sends can still have an ID while a reply is in flight. */
+  hasTransmission(id: string): boolean {
+    return this.#events.get(id)?.transmission !== undefined;
+  }
+
   /** Retains the canonical copy of an event the core has produced. */
   add(
     subId: number,

@@ -317,7 +317,9 @@ impl<'s> UpgradeSpace<'s> {
         }
         let executable = match verify_plan(&plan) {
             Ok(verified) if verified.hash() == anchor.plan => true,
-            Err(commonfabric_core_verify::PlanRejection::EventPrediction) => {
+            // A retained schema may supply rows for an upgrade even when
+            // its event or writer declarations no longer admit execution.
+            Err(_) => {
                 commonfabric_core_verify::PlanSchema::stored(&plan, anchor.plan)
                     .map_err(|_| Error::StalePlan)?;
                 false

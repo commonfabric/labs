@@ -136,37 +136,9 @@ impl<'a> Provider<'a> {
         collection: Id,
     ) -> HostResult<()> {
         let array = checked(evaluator.input(input, labels))?;
-        let Value::Array(items) = &*array.value else {
-            return Err("Expected collection input".into());
-        };
-        let rows = items
-            .iter()
-            .enumerate()
-            .map(|(index, record)| {
-                let ordinal = index as u64;
-                let id = mint(
-                    self.identity,
-                    &Cause::Occurrence {
-                        collection,
-                        ingress: u64::from(input.0),
-                        ordinal,
-                    },
-                );
-                OutputRow {
-                    id,
-                    record: record.clone(),
-                    order: Rc::new(QueryOrder::Ordinal(ordinal)),
-                }
-            })
-            .collect();
-        self.inputs.insert(
-            input,
-            QueryOutput {
-                rows,
-                existence: array.label,
-                cursors: Default::default(),
-            },
-        );
+        let output = QueryOutput::array_input(self.identity, collection, input, array)
+            .ok_or("Expected collection input")?;
+        self.inputs.insert(input, output);
         Ok(())
     }
 
@@ -811,6 +783,53 @@ impl BrowserBindings {
         Ok(())
     }
 
+    /// Resolve a declared field against the authenticated input edges of
+    /// this image. A lookup never changes the principal or the reader handle.
+    fn field_provider<'a>(
+        &'a self,
+        mut edge: &'a commonfabric_core_store::instances::InstanceSource,
+        token: &str,
+        visible: &dyn Fn(Id) -> bool,
+    ) -> HostResult<Option<&'a commonfabric_core_store::instances::InstanceSource>> {
+        let mut path = crate::resolve::ExportPath::default();
+        loop {
+            let id = Id::from_bytes(edge.instance);
+            if !self
+                .directory_instances
+                .as_ref()
+                .is_some_and(|live| live.contains(&id))
+                || !self.installations.contains_key(&edge.instance)
+                || !visible(id)
+            {
+                return Ok(None);
+            }
+            let Some(program) = self.programs.get(&PlanHash(edge.provider)) else {
+                return Ok(None);
+            };
+            let owner = program.declaration();
+            let Some(input) = owner.plan.interface.delegate else {
+                return Ok(Some(edge));
+            };
+            if crate::resolve::lock::owns_member(
+                &owner.plan,
+                std::slice::from_ref(owner.lock),
+                token,
+            )? {
+                return Ok(Some(edge));
+            }
+            if !path.visit(edge.instance) {
+                return Ok(None);
+            }
+            let Some(next) = self
+                .instance_inputs(edge.instance)
+                .find(|e| e.input == input.0 && e.consumer == edge.provider && e.label == 0)
+            else {
+                return Ok(None);
+            };
+            edge = next;
+        }
+    }
+
     /// Follows authenticated input edges in the reader's image. The provider
     /// gets its own policies and dictionary, including the accepted event prefix.
     #[allow(clippy::too_many_arguments)]
@@ -863,106 +882,148 @@ impl BrowserBindings {
                 return Err("Mismatched instance binding".into());
             }
             let mark = parent.dictionary.join_ids(&row.existence, &datum.label)?;
-            let unavailable = |parent: &mut world::Projection| {
-                crate::directory::application::unavailable_instance(
-                    &mut parent.world,
-                    &reader.declaration().plan,
-                    id,
-                    interface,
-                    mark.clone(),
-                )
+            let contract = &consumer.interface.requires[&interface];
+            let delegated = self
+                .programs
+                .get(&PlanHash(edge.provider))
+                .is_some_and(|p| p.declaration().plan.interface.delegate.is_some());
+            let mut sources = BTreeMap::new();
+            let unavailable_field = |parent: &mut world::Projection, field| {
+                let slot = (id, interface, Some(field));
+                parent.world.member_values.remove(&slot);
+                parent.world.member_unavailable.insert(
+                    slot,
+                    Datum::new(commonfabric_core_exec::Value::Bool(true), mark.clone()),
+                );
             };
-            let Some(provider) = self.programs.get(&PlanHash(edge.provider)).filter(|_| {
-                self.directory_instances
-                    .as_ref()
-                    .is_some_and(|live| live.contains(&id))
-                    && self.installations.contains_key(&edge.instance)
-                    && visible(id)
-            }) else {
-                unavailable(parent);
-                continue;
-            };
-            let plan = provider.declaration().plan;
-            let Some(nested) = self.reader_policy(
-                edge.instance,
-                &plan,
-                labels,
-                actor,
-                policy.time.saturating_mul(1000).try_into()?,
-            )?
-            else {
-                unavailable(parent);
-                continue;
-            };
-            let mut guard = worlds.project(
-                &plan,
-                self.viewer(actor, edge.instance, source),
-                &nested,
-                labels,
-                root,
-                source.overlay(),
-            )?;
-            self.compose_inputs(
-                &mut guard,
-                actor,
-                browser,
-                &nested,
-                labels,
-                source,
-                visible,
-                demand.as_deref_mut(),
-                depth + 1,
-            )?;
-            let source = &mut *guard;
-            self.roots
-                .check_local(actor, labels, source.classes.keys().copied())?;
-            let (session, _) = checked(nested.session(browser, 0, &source.dictionary))?;
-            let mut world = source.world.clone();
-            let homes = self.roots.attach(actor, &plan, &mut world);
-            if let Some(demand) = demand.as_deref_mut() {
-                homes.track(&self.roots, actor, &plan, &nested, demand, true);
+            if delegated {
+                let view = self
+                    .field_provider(edge, "[UI]", visible)?
+                    .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
+                    .map(|p| crate::http::web_view(&p.declaration().plan).is_some());
+                composition::Frame::project_view(&mut parent.world, id, interface, &mark, view);
+                for (&field, required) in &contract.outputs {
+                    let name = String::from_utf16(&required.name.current.to_utf16())?;
+                    let Some(owner) = self.field_provider(edge, &name, visible)? else {
+                        unavailable_field(parent, field);
+                        continue;
+                    };
+                    let (_, fields) = sources.entry(owner.instance).or_insert((owner, None));
+                    fields.get_or_insert_with(BTreeSet::new).insert(field);
+                }
+            } else {
+                sources.insert(edge.instance, (edge, None));
             }
-            if let Err(error) = homes.bind(
-                &plan,
-                &mut world,
-                &session,
-                identity,
-                &mut source.dictionary,
-            ) {
-                // A refused wish withdraws this provider. Continue tracking
-                // siblings so the consumer can recover in any order.
-                if demand.is_some() && error.is::<roots::WishRefused>() {
+            for (edge, selected) in sources.into_values() {
+                let unavailable = |parent: &mut world::Projection| {
+                    if let Some(fields) = &selected {
+                        for &field in fields {
+                            unavailable_field(parent, field);
+                        }
+                    } else {
+                        crate::directory::application::unavailable_instance(
+                            &mut parent.world,
+                            &consumer,
+                            id,
+                            interface,
+                            mark.clone(),
+                        );
+                    }
+                };
+                let provider_id = Id::from_bytes(edge.instance);
+                let Some(provider) = self.programs.get(&PlanHash(edge.provider)).filter(|_| {
+                    self.directory_instances
+                        .as_ref()
+                        .is_some_and(|live| live.contains(&provider_id))
+                        && self.installations.contains_key(&edge.instance)
+                        && visible(provider_id)
+                }) else {
                     unavailable(parent);
                     continue;
+                };
+                let plan = provider.declaration().plan;
+                let Some(nested) = self.reader_policy(
+                    edge.instance,
+                    &plan,
+                    labels,
+                    actor,
+                    policy.time.saturating_mul(1000).try_into()?,
+                )?
+                else {
+                    unavailable(parent);
+                    continue;
+                };
+                let mut guard = worlds.project(
+                    &plan,
+                    self.viewer(actor, edge.instance, source),
+                    &nested,
+                    labels,
+                    root,
+                    source.overlay(),
+                )?;
+                self.compose_inputs(
+                    &mut guard,
+                    actor,
+                    browser,
+                    &nested,
+                    labels,
+                    source,
+                    visible,
+                    demand.as_deref_mut(),
+                    depth + 1,
+                )?;
+                let source = &mut *guard;
+                self.roots
+                    .check_local(actor, labels, source.classes.keys().copied())?;
+                let (session, _) = checked(nested.session(browser, 0, &source.dictionary))?;
+                let mut world = source.world.clone();
+                let homes = self.roots.attach(actor, &plan, &mut world);
+                if let Some(demand) = demand.as_deref_mut() {
+                    homes.track(&self.roots, actor, &plan, &nested, demand, true);
                 }
-                return Err(error);
+                if let Err(error) = homes.bind(
+                    &plan,
+                    &mut world,
+                    &session,
+                    identity,
+                    &mut source.dictionary,
+                ) {
+                    // A refused wish withdraws this provider. Continue tracking
+                    // siblings so the consumer can recover in any order.
+                    if demand.is_some() && error.is::<roots::WishRefused>() {
+                        unavailable(parent);
+                        continue;
+                    }
+                    return Err(error);
+                }
+                let frame = composition::Frame::directory(
+                    plan.hash(),
+                    provider_id,
+                    browser.clone(),
+                    session,
+                    world,
+                    root.positions().space_position,
+                );
+                let site = composition::ReferenceSite {
+                    handle: id,
+                    interface,
+                    selected,
+                    label: mark.clone(),
+                    audience: parent.dictionary.public(),
+                    role: nested.viewer_role.ok_or("Missing reader role")?,
+                };
+                arguments.extend(reader.project_input(
+                    name,
+                    site,
+                    provider,
+                    &frame,
+                    identity,
+                    &mut parent.dictionary,
+                    Some(&mut source.dictionary),
+                    &mut parent.world,
+                    &caller,
+                )?);
             }
-            let frame = composition::Frame::directory(
-                plan.hash(),
-                id,
-                browser.clone(),
-                session,
-                world,
-                root.positions().space_position,
-            );
-            let site = composition::ReferenceSite {
-                handle: id,
-                interface,
-                label: mark,
-                audience: parent.dictionary.public(),
-                role: nested.viewer_role.ok_or("Missing reader role")?,
-            };
-            arguments.extend(reader.project_input(
-                name,
-                site,
-                provider,
-                &frame,
-                identity,
-                &mut parent.dictionary,
-                Some(&mut source.dictionary),
-                &mut parent.world,
-                &caller,
-            )?);
         }
         Ok(arguments)
     }

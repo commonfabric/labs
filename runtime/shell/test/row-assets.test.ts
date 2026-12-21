@@ -1251,6 +1251,42 @@ async function createHomeProfile(page: Page, name: string) {
     .waitFor();
 }
 
+/** Holds the signed gesture and everything behind it in socket order. */
+async function holdGestures(page: Page) {
+  let gate:
+    | { sent: PromiseWithResolvers<void>; queue: (() => void)[] }
+    | undefined;
+  await page.routeWebSocket("**/*", (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((payload) => {
+      if (
+        gate &&
+        (gate.queue.length ||
+          (typeof payload !== "string" && payload[5] === 41))
+      ) {
+        gate.queue.push(() => server.send(payload));
+        gate.sent.resolve();
+      } else {
+        server.send(payload);
+      }
+    });
+  });
+  return async (submit: () => Promise<void>, check: () => Promise<void>) => {
+    const sent = Promise.withResolvers<void>();
+    const queue: (() => void)[] = [];
+    gate = { sent, queue };
+    try {
+      await submit();
+      await withStuckNet(sent.promise, "Signed gesture");
+      await withStuckNet(check(), "Local prediction");
+    } finally {
+      gate = undefined;
+      for (const send of queue) send();
+    }
+    await settled(page);
+  };
+}
+
 /** Checks what the shell discloses before approving a reviewed action. */
 async function approve(page: Page, ...values: string[]) {
   const dialog = page.getByRole("dialog");
@@ -1334,11 +1370,11 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await invitee.blur();
         await settled(ada);
         await button(ada, "Prepare direct chat").click();
-        await approve(ada);
+        await settled(ada);
         await button(ada, "Discard proposal").click();
         await settled(ada);
         await button(ada, "Prepare group").click();
-        await approve(ada, group);
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         await settled(ada);
         await ada.locator("cf-space-act button").click();
         await approve(ada, source, group, '"grants": []');
@@ -1378,8 +1414,8 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await ada.locator("footer cf-textarea textarea").fill(message);
         await settled(ada);
         await button(ada, "Send").click();
-        await approve(ada, group);
         await settled(ada);
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         const posted = bea.locator("article").filter({ hasText: message });
         await posted.waitFor();
         expect(await posted.innerText()).toContain("Ada");
@@ -1404,7 +1440,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         expect(await button(bea, "Obliterate").count()).toBe(0);
         await peer.denied(room + "/obliterate", { confirm: true });
         await button(bea, "👍 0").click();
-        await approve(bea);
+        expect(await bea.getByRole("dialog").count()).toBe(0);
         await button(ada, "👍 1").waitFor();
         const draft = bea.locator("footer cf-textarea textarea");
         await draft.fill("Still drafting");
@@ -1413,8 +1449,8 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await bea.locator("main aside cf-textarea textarea").fill(reply);
         await settled(bea);
         await button(bea, "Reply in thread").click();
-        await approve(bea, group);
         await settled(bea);
+        expect(await bea.getByRole("dialog").count()).toBe(0);
         expect(
           await bea.locator("main aside cf-textarea textarea").inputValue(),
         ).toBe("");
@@ -2279,8 +2315,61 @@ describe("row-assets", () => {
         await settled(page);
         expect(await alert.innerText()).toBe("Option already listed.");
         expect(await input(page, "Option title").inputValue()).toBe(title);
+        const beforeReceipt = await holdGestures(page);
         await page.reload();
         await page.getByRole("heading", { name: title, exact: true }).waitFor();
+
+        const green = page.getByRole("button", { name: "green", exact: true });
+        const tally = page.getByRole("listitem").filter({
+          hasText: title + ": 1 green, 0 yellow, 0 red",
+        });
+        await beforeReceipt(() => green.click(), async () => {
+          await tally.waitFor();
+          expect(await green.getAttribute("aria-pressed")).toBe("true");
+        });
+        expect(await tally.count()).toBe(1);
+        expect(await green.getAttribute("aria-pressed")).toBe("true");
+        const red = page.getByRole("button", { name: "red", exact: true });
+        const switched = page.getByRole("listitem").filter({
+          hasText: title + ": 0 green, 0 yellow, 1 red",
+        });
+        await beforeReceipt(() => red.click(), async () => {
+          await switched.waitFor();
+          expect(await green.getAttribute("aria-pressed")).toBe("false");
+          expect(await red.getAttribute("aria-pressed")).toBe("true");
+        });
+        expect(await switched.count()).toBe(1);
+        await beforeReceipt(() => red.click(), async () => {
+          await page.getByRole("listitem").filter({
+            hasText: title + ": 0 green, 0 yellow, 0 red",
+          }).waitFor();
+          expect(await red.getAttribute("aria-pressed")).toBe("false");
+        });
+        expect(await switched.count()).toBe(0);
+
+        await open(chat);
+        const composer = page.locator("footer cf-textarea textarea");
+        const message = "See you at lunch";
+        const pending = page.locator('footer span[aria-busy="true"]').filter({
+          hasText: message,
+        });
+        const posted = page.locator("article cf-markdown").filter({
+          hasText: message,
+        });
+        // Hold the edit too. Sending must not require a draft round trip.
+        await beforeReceipt(async () => {
+          await composer.fill(message);
+          await page.getByRole("button", { name: "Send", exact: true }).click();
+          expect(await page.getByRole("dialog").count()).toBe(0);
+        }, async () => {
+          await pending.waitFor();
+          expect(await posted.count()).toBe(0);
+          await composer.fill("Next draft");
+          expect(await pending.isVisible()).toBe(true);
+        });
+        expect(await pending.count()).toBe(0);
+        expect(await posted.count()).toBe(1);
+        expect(await composer.inputValue()).toBe("Next draft");
       }));
   }
 

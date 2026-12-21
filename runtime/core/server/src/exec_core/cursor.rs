@@ -470,6 +470,11 @@ pub(crate) fn handler(
     // index. Keep the complete relation for every independent writer use.
     let mut windows = BTreeMap::new();
     if reviewed {
+        // A handler can be reached through several different template roots.
+        // Only a single root proves which index window covers the review.
+        if !plan.interface.presentations.is_empty() {
+            return None;
+        }
         let root = crate::http::root_view(plan)?;
         let display = view(plan, root, &[], None, &projected_windows(plan))?;
         windows = display.windows;

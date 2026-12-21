@@ -146,6 +146,7 @@ pub struct Evaluator<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     pub prepared_search: Option<&'a postings::Prepared>,
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
+    pub(crate) empty_rooms: Option<&'a PlanTable<QueryId, PlanKeys<FieldUse>>>,
     pub(crate) depth: usize,
 }
 
@@ -212,6 +213,7 @@ impl<'a> Evaluator<'a> {
             #[cfg(not(target_arch = "wasm32"))]
             prepared_search: None,
             delivered: None,
+            empty_rooms: None,
             depth: 0,
         }
     }
@@ -239,20 +241,42 @@ impl<'a> Evaluator<'a> {
         query: QueryId,
         slot: u32,
         arguments: &[Datum],
-    ) -> Option<&QueryOutput> {
-        let (outputs, params) = self.delivered?;
+    ) -> Result<Option<&QueryOutput>, Refusal> {
+        let Some((outputs, params)) = self.delivered else {
+            return Ok(None);
+        };
+        let guarded = self.empty_rooms.and_then(|rooms| rooms.get(&query));
+        // A prediction may have opened a room since the confirmed frame.
+        // Check the actual paint world, including pending and local edits.
+        if let Some(fields) = guarded
+            && fields.iter().any(|field| {
+                // A cleared default may still be present in the server baseline.
+                self.plan.relations[&field.relation].fields[&field.field]
+                    .default
+                    .is_some()
+                    || self.world.own_presence(field).is_some()
+                    || self
+                        .world
+                        .presence
+                        .get(field)
+                        .is_some_and(|rows| !rows.is_empty())
+            })
+        {
+            return Err(Refusal::Missing);
+        }
         let caller = self
             .plan
             .queries
-            .get(&query)?
+            .get(&query)
+            .ok_or(Refusal::Missing)?
             .parameters
             .iter()
             .filter(|p| p.source == ParameterSource::Caller)
             .count();
         if arguments.len() != caller || (caller != 0 && arguments != params) {
-            return None;
+            return Ok(None);
         }
-        outputs.get(&(query, slot))
+        Ok(outputs.get(&(query, slot)))
     }
 
     /// Computes one query, using caller arguments in the declared signature order.
@@ -264,7 +288,7 @@ impl<'a> Evaluator<'a> {
         budget: u64,
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
-        if let Some(output) = self.delivered_slot(query, 0, arguments) {
+        if let Some(output) = self.delivered_slot(query, 0, arguments)? {
             return Ok(output.clone());
         }
         self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)

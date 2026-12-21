@@ -217,6 +217,25 @@ cf read "$app/count"
   writes through a read-only link. In both cases the installed source and local
   lock stay unchanged. Use `--json` to omit the additional refusal summary
   on stderr.
+- An update can add a public stored column with a literal default, such as
+  `note: Default<string, "">`, to a populated record table. The store reads
+  that default without rewriting existing rows or crediting a writer.
+  Changing the default later leaves those values intact. This applies to
+  plain scalar columns with inline values when the update only adds
+  columns to that table. A default needing a separate blob or a policy
+  label requires migration for existing rows.
+- A successful update can replace the handlers and paired controls
+  authorized to modify existing fields or collections. Look for
+  `ReauthorizedWriters` in the `check` report. It shows the target and
+  both declarations.
+  A direct save or explicit `apply` uses the owner's current update
+  authority, which can be delegated. A qualifying automatic release uses
+  the issuer's authority under the active automatic follow for that
+  lineage. An owner can set it directly or through a standing follow.
+  Opening the space can trigger a release check
+  without giving the visitor any update rights. This changes no stored
+  value, read permission or required integrity floor. An action on the
+  installed plan still needs its own evidence.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,
@@ -244,6 +263,28 @@ cf read "$app/count"
   `--rename fields/4252057499:profile=principal` and
   `--retire fields/4252057499:alias` to each command. A successful
   `check` leaves the lock on disk untouched.
+  For a FabriChat room whose lock names `entry#select` and both
+  `region/27` templates, preserve the selection handler's ID and retire
+  the two removed regions. Use the room's lock and find the installed
+  revision for the room's lineage with `cf lineages "$space"`. The
+  example assumes revision 1.
+  Confirm that `check` shows `Post` and `Obliterate` for the message
+  author and display name. Use these decisions only when they match
+  the names in the lock and the diagnostic.
+
+  ```sh
+  revision=1
+  cf check "$space" patterns/system/fabrichat/main.tsx --root patterns/system \
+    --lock room.lock --update-lock --revision "$revision" \
+    --rename 'handlers:entry#select=fabrichat/rows.tsx#select' \
+    --retire 'templates:entry#FabriChat.[UI]/region/27/0' \
+    --retire 'templates:entry#FabriChat.[UI]/region/27/1'
+  cf save "$space" patterns/system/fabrichat/main.tsx --root patterns/system \
+    --lock room.lock --update-lock --revision "$revision" \
+    --rename 'handlers:entry#select=fabrichat/rows.tsx#select' \
+    --retire 'templates:entry#FabriChat.[UI]/region/27/0' \
+    --retire 'templates:entry#FabriChat.[UI]/region/27/1'
+  ```
 - `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
   lock and compiler information directly. It needs no running instance or
   subscription. A plan without source returns `no-source`.
@@ -504,11 +545,15 @@ drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
 
 ## Reviewed pattern actions
 
-For a `TrustedActionWrite` handler, use the control that discloses the
-reviewed values in the shell. The person confirms the action there.
-By default, any pattern can declare these controls in its own verified
-templates. This temporary policy applies even if `endorsed_plans` has
-entries. It grants no space permissions or authority to release private data.
+The protected field names the required action and surface. A verified
+template declares the same pair with `data-ui-action` and `data-ui-pattern`
+and states the ordered `data-ui-event-integrity`. The shell signs a person's
+activation of the matching control directly. A separate shell decision,
+such as granting space access, still requires its own confirmation.
+
+The [temporary default](EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
+allows any pattern to declare these controls in its own verified templates,
+even if `endorsed_plans` has entries. It grants no space permissions or authority to release private data.
 
 For independent approval, set `require_plan_endorsement` to `true` in
 `creation.json` and restart the server. List each approved plan's lowercase
@@ -528,6 +573,30 @@ Each plan can have one entry per exported verb ID and one per distinct
 combination of handler ID, template hash, and action node. The directory
 rejects duplicate entries at startup. A handler and an exported verb can
 share a number. A review nonce is valid only for the kind that issued it.
+
+### Surveying trust decisions
+
+Start with the controls under `patterns/` that implement a protected
+write. Each row below describes a question for an independent reviewer.
+The names are author-chosen and can recur in unrelated plans. Review the
+plan hash, template hash, action node, handler and disclosure bindings
+together before endorsing a particular use.
+
+| Controls | Actions | What would an independent verifier need to establish? |
+| --- | --- | --- |
+| FabriChat room and thread | `Post`, `Edit`, `Delete`, `Obliterate`, `React`, `RenameRoom`, `RenameThread` | Which room, author, message and attachment does the control affect? Does removal keep the byline or clear it? |
+| FabriChat manager | `PrepareRoom` | Does the proposal name the intended conversation? Space creation and grants have their own shell decisions. |
+| Lobby | `LeaveLobby`, `RemoveParticipant`, `ToggleAdmin`, `SetAdminPolicy`, `ReopenLobby` | Who gains or loses membership or administrative rights? Is the effect on existing members visible? |
+| Save, draft, review and publish surfaces, Authorized Save and Staged Publish | `TrustedSaveTitle`, `TrustedSaveDraft`, `TrustedReviewSnapshot`, `TrustedPublishSnapshot` | Is the released snapshot the one reviewed, with evidence for the earlier stages? |
+| Audience, conversation, forwarding, recipient and sharing surfaces | `TrustedPrepareAudiencePublish`, `TrustedPublishAudiencePost`, `TrustedConversationSend`, `TrustedPrepareForward`, `TrustedForwardNote`, `TrustedConfirmRecipientRelease`, `TrustedSaveSharePolicy` | Which people can receive which content, and does the recipient see more than the preview? |
+| Direct command and long-running job surfaces | `TrustedCaptureDirectCommand`, `TrustedPrepareResearchBrief`, `TrustedAuthorizeResearchSend`, `TrustedAuthorizeLongRunningJob`, `TrustedCancelLongRunningJob` | What work is authorized, for how long, and which gesture permits sending the result? |
+| Disclaimer, fact check, provenance, redaction, safe link and song identification surfaces | `TrustedAcknowledgeDisclaimer`, `TrustedApproveFactCheckGate`, `TrustedReviewProvenance`, `TrustedReleaseRedactedContent`, `TrustedPrepareSafeLink`, `TrustedReleaseSafeLink`, `TrustedRecordSongId` | Which displayed material and transformation justify each requested certification? |
+
+For a new survey, follow each `data-ui-action` to its writer contract.
+A name on its own can also be ordinary metadata. Home's `SetDefaultProfile`
+uses an owner check and has no trusted-action write. Conversely, Authorized
+Save's host shortcut binds the protected handler without a declaration.
+It cannot supply evidence. Neither control belongs in the endorsement set.
 
 ## Membership and sharing
 

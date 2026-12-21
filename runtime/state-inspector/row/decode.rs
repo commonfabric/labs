@@ -84,6 +84,7 @@ fn main() -> Result<()> {
         .transpose()?;
     let mut changes = Vec::new();
     let mut versions = Vec::new();
+    let mut writer_updates = Vec::new();
     let mut creators = BTreeMap::new();
     let mut active = None;
     let store = if store.space_genesis()?.is_some() {
@@ -103,6 +104,7 @@ fn main() -> Result<()> {
                 "before":c.before.map(|v|v as u8),"role":c.after.map(|v|v as u8)}));
         }
         let actor = PrincipalId(owner);
+        writer_updates = following::writer_updates(&space, actor)?;
         for item in space
             .lineages(actor)
             .map_err(|_| "Missing lineage history")?
@@ -245,7 +247,7 @@ fn main() -> Result<()> {
     let mut report = json!({"space":space_id.map(|id|MlDsa65Did::from_digest(id).as_str().to_owned()),
         "memberChanges":changes,"dictionary":dictionary,"plans":plans,"relations":relations,"batchLog":batches,
         "branches":branches,"sources":sources,"modules":modules,
-        "succession":history.values().flatten().collect::<Vec<_>>()});
+        "writerUpdates":writer_updates,"succession":history.values().flatten().collect::<Vec<_>>()});
     sections::read(&db, &mut report)?;
     report["batchHead"] = sections::position(head.batch);
     report["generation"] = sections::position(head.generation);

@@ -188,7 +188,7 @@ impl<'a> Lower<'a, '_> {
         }
         let event = self.event(f, p, e, &name.into())?;
         if let EventBindingTarget::Handler { handler } = event.target
-            && (self.plan.interface.reviewed_writers.contains(&handler)
+            && (self.reviewable(handler)
                 || self.plan.interface.trusted_actions.contains_key(&handler))
         {
             return Err(f.fail("a guest cannot perform a trusted action"));

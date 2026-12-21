@@ -1529,6 +1529,18 @@ impl LookupPool {
     }
 }
 
+/// Returns whether a client can mount this template as a top-level presentation.
+pub(crate) fn presentation(plan: &ExecutablePlan, view: ViewId) -> bool {
+    plan.interface.presentations.contains_key(&view) || root_view(plan) == Some(view)
+}
+
+/// Selects the implicit web mount. Explicit addresses still select their own roots.
+pub(crate) fn web_view(plan: &ExecutablePlan) -> Option<ViewId> {
+    plan.interface
+        .web_presentation()
+        .or_else(|| root_view(plan))
+}
+
 /// A list mounts its item view inside the entry UI. Region arms can
 /// contain lists at any depth and inherit the containing view.
 pub(crate) fn root_view(plan: &ExecutablePlan) -> Option<ViewId> {
@@ -1562,7 +1574,12 @@ pub(crate) fn root_view(plan: &ExecutablePlan) -> Option<ViewId> {
         }
     }
     let mut roots = plan.views.iter().filter_map(|(&id, view)| {
-        (!nested.contains(&id) && !children.contains(&view.template?)).then_some(id)
+        (!plan.interface.presentations.contains_key(&id)
+            && plan.interface.delegate_mount != Some(id)
+            && plan.web_member_template(id).is_none()
+            && !nested.contains(&id)
+            && !children.contains(&view.template?))
+        .then_some(id)
     });
     let root = roots.next()?;
     roots.next().is_none().then_some(root)

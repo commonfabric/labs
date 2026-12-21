@@ -357,6 +357,7 @@ describe("Compiled space inspection", () => {
         field: 0,
         payload: { writable: false },
       });
+      expect(inspection.writerUpdates).toEqual([]);
       expect(inspection.succession[0]).toMatchObject({
         position: 0,
         plan: plans[0].hash,
@@ -467,6 +468,26 @@ describe("Compiled space inspection", () => {
           true,
         ),
       ).toBe(formatInspection(inspection, true));
+      using damaged = backup();
+      const damagedRelease = new Deno.Command(fixture, {
+        args: [damaged.file, "--damaged-release"],
+      }).outputSync();
+      if (!damagedRelease.success) {
+        throw new Error(new TextDecoder().decode(damagedRelease.stderr));
+      }
+      const damagedBefore = hashes(damaged.dir);
+      const partial = inspectCompiledRowSpace(damaged.file, undefined, decoder);
+      expect(partial.plans[0].hash).toBe(plans[0].hash);
+      expect(partial.writerUpdates).toHaveLength(1);
+      expect(partial.writerUpdates[0]).toMatchObject({
+        revision: 2,
+        batch: 2,
+        plan: plans[0].hash,
+        admittedBy: "follow",
+        owner: expect.stringMatching(/^did:/),
+        error: "Missing or invalid retained executable",
+      });
+      expect(hashes(damaged.dir)).toEqual(damagedBefore);
       using bare = backup();
       const created = new Deno.Command(fixture, {
         args: [bare.file, "--no-source"],

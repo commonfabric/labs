@@ -45,6 +45,31 @@ function roundTrip(hex: string) {
 }
 
 describe("describe", () => {
+  it("keeps provider identifiers distinct from equal local identifiers", () => {
+    const packet = decodeDescription(
+      Uint8Array.fromHex(vectors.reads.delivery.interface),
+    );
+    if (packet.kind !== "described") throw new TypeError("Expected interface");
+    const origin = {
+      instance: "01".repeat(32),
+      lineage: "02".repeat(32),
+      planHash: "03".repeat(32),
+    };
+    const local = packet.exports[0]!;
+    const inherited = { ...local, name: "inherited", origin };
+    const message = {
+      ...packet,
+      delegated: true as const,
+      exports: [local, inherited],
+    };
+    expect(decodeDescription(encodeDescription(message))).toEqual(message);
+    expect(() =>
+      encodeDescription({ ...message, exports: [local, { ...local, origin }] })
+    ).toThrow();
+    const shadowed = { ...message, exports: [local] };
+    expect(decodeDescription(encodeDescription(shadowed))).toEqual(shadowed);
+  });
+
   it("round trips an instance contract inside an optional", () => {
     const packet = decodeDescription(
       Uint8Array.fromHex(vectors.reads.delivery.interface),
@@ -188,6 +213,22 @@ describe("row deliveries from the signed socket", () => {
       const rows = decodeRows(packet, 1, description);
       expect(rows.planHash).toEqual(description.planHash);
       expect(rows.view).toBe(0);
+      const wrap = (instance: string, planHash: string) => ({
+        ...description,
+        planHash: "00".repeat(32),
+        delegated: true as const,
+        exports: description.exports.map((e) => ({
+          ...e,
+          origin: { instance, planHash, lineage: description.lineage },
+        })),
+      });
+      expect(decodeRows(packet, 1, wrap(rows.instance, rows.planHash))).toEqual(
+        rows,
+      );
+      expect(() => decodeRows(packet, 1, wrap("ff".repeat(32), rows.planHash)))
+        .toThrow();
+      expect(() => decodeRows(packet, 1, wrap(rows.instance, "ff".repeat(32))))
+        .toThrow();
       const values = rows.edits.flatMap((edit) =>
         edit.kind === "update" ? [edit.fields.get(0)?.value] : []
       );

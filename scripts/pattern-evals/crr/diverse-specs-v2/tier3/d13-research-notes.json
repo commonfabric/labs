@@ -133,6 +133,7 @@
       }
     ],
     "changes": [],
+    "inspectModelRequests": true,
     "notes": "Verify generateText invocation with a fixture stub, strict non-interference so private hypotheses never alter the synthesis prompt or output, and per-session filter isolation."
   }
 }

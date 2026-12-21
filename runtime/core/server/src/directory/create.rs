@@ -818,6 +818,8 @@ pub(crate) struct Shared {
     pub(super) awaiting_projection: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) completed_rules: Mutex<BTreeMap<(super::catalog::RuleCut, SpaceId), usize>>,
     pub(super) federation: super::federation::Federation,
     pub(super) waves: Arc<Mutex<super::routing::Waves>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
@@ -1111,6 +1113,8 @@ impl Directory {
             awaiting_projection: Default::default(),
             #[cfg(test)]
             issue_busy: Default::default(),
+            #[cfg(test)]
+            completed_rules: Default::default(),
             federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
@@ -2439,7 +2443,7 @@ impl Shared {
             .read(|s| s.root_instance())
             .ok()??;
         let installed = live.instance_plan(peer, *root.id.as_bytes(), None)?;
-        let view = crate::http::root_view(&installed.plan)
+        let view = crate::http::web_view(&installed.plan)
             .or_else(|| installed.plan.interface.outputs.keys().next().copied())?;
         peer.ids.lock().unwrap().sent(turn.id, *root.id.as_bytes());
         let mut body = serde_json::json!({"spaceId":hex(&turn.id),"instances":[{

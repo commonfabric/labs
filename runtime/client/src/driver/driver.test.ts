@@ -193,30 +193,33 @@ describe("EngineSession", () => {
 
   const lineage = "04".repeat(32);
   const plan = "05".repeat(32);
-  const description = encodeDescription({
-    kind: "described",
-    requestId: 2,
-    seq: 2n,
-    lineage,
-    planHash: plan,
-    exports: [{
-      kind: "view",
-      name: "[UI]",
-      id: sub.view,
-      parameters: [],
-      effects: [],
-      requirements: [],
-      rows: { kind: "record", fields: [] },
-      work: {
-        rowsReturned: true,
-        changesSinceRead: false,
-        relationsScanned: [],
-        referenceHops: 0,
-        otherSpaces: 0,
-        firstResultRoundTrips: 1,
-      },
-    }],
-  });
+  const description = (owner?: string) =>
+    encodeDescription({
+      kind: "described",
+      requestId: 2,
+      seq: 2n,
+      lineage,
+      planHash: plan,
+      exports: [{
+        kind: "view",
+        name: "[UI]",
+        ...(owner &&
+          { origin: { instance: owner, lineage, planHash: "06".repeat(32) } }),
+        id: sub.view,
+        parameters: [],
+        effects: [],
+        requirements: [],
+        rows: { kind: "record", fields: [] },
+        work: {
+          rowsReturned: true,
+          changesSinceRead: false,
+          relationsScanned: [],
+          referenceHops: 0,
+          otherSpaces: 0,
+          firstResultRoundTrips: 1,
+        },
+      }],
+    });
 
   it("releases the pending screen when an export shares the UI number only", async () => {
     const { target, targetKey, engine, sent, deliver } = directoryPair(true);
@@ -236,7 +239,7 @@ describe("EngineSession", () => {
         target: { kind: "export", what: "verb", export: sub.view },
       },
     }));
-    deliver(description.slice());
+    deliver(description());
     await target.resolve(address);
     await target.describe(sub.instance);
     await expect(pending).rejects.toThrow("No opening view");
@@ -244,53 +247,68 @@ describe("EngineSession", () => {
     await target.close();
   });
 
-  it("adopts opening replies that arrive before the panel is ready", async () => {
-    const { target, targetKey, engine, sent, deliver } = directoryPair(true);
-    const space = parseDid(targetKey.did)!.toHex();
-    const address = `cf://home.test/${targetKey.did}/~root`;
-    engine!.prepareFirstView(address);
-    deliver(encodeResolution({
-      kind: "resolved",
-      requestId: 1,
-      seq: 1n,
-      result: {
-        kind: "found",
-        entity: sub.instance,
-        space,
-        canonical: address,
-        target: { kind: "instance", lineage, plan },
+  for (const inherited of [false, true]) {
+    it(
+      inherited
+        ? "adopts an inherited opening view only on its declaring instance"
+        : "adopts opening replies that arrive before the panel is ready",
+      async () => {
+        const { target, targetKey, engine, sent, deliver } = directoryPair(
+          true,
+        );
+        const space = parseDid(targetKey.did)!.toHex();
+        const address = `cf://home.test/${targetKey.did}/~root`;
+        engine!.prepareFirstView(address);
+        deliver(encodeResolution({
+          kind: "resolved",
+          requestId: 1,
+          seq: 1n,
+          result: {
+            kind: "found",
+            entity: sub.instance,
+            space,
+            canonical: address,
+            target: { kind: "instance", lineage, plan },
+          },
+        }));
+        const owner = inherited ? "08".repeat(32) : sub.instance;
+        deliver(description(inherited ? owner : undefined));
+        deliver(encodeMessage({
+          kind: "first",
+          requestId: 3,
+          seq: 3n,
+          subId: 65536,
+          positions: { space: 1n, generation: 1n },
+          rows: empty,
+          plans: empty,
+          identifiers: empty,
+          supportRows: empty,
+          labels: empty,
+        }));
+        expect((await target.resolve(address)).kind).toBe("found");
+        expect((await target.describe(sub.instance)).planHash).toBe(plan);
+        const ui = {
+          ...sub,
+          instance: owner,
+          space,
+          subId: 1,
+          window: { cursor: empty, count: 65536 },
+        };
+        if (inherited) {
+          expect(engine!.takeFirst({ ...ui, instance: sub.instance }, () => {}))
+            .toBeUndefined();
+        }
+        expect(engine!.takeFirst({ ...ui, view: 2 }, () => {})).toBeUndefined();
+        const first = engine!.takeFirst(ui, () => {})!;
+        expect((await first.screen).requestId).toBe(first.view.nextRequest());
+        expect(sent).toHaveLength(0);
+        expect(engine!.nextRequest()).toBe(4);
+        expect(engine!.takeFirst(ui, () => {})).toBeUndefined();
+        first.view.close();
+        await target.close();
       },
-    }));
-    deliver(description.slice());
-    deliver(encodeMessage({
-      kind: "first",
-      requestId: 3,
-      seq: 3n,
-      subId: 65536,
-      positions: { space: 1n, generation: 1n },
-      rows: empty,
-      plans: empty,
-      identifiers: empty,
-      supportRows: empty,
-      labels: empty,
-    }));
-    expect((await target.resolve(address)).kind).toBe("found");
-    expect((await target.describe(sub.instance)).planHash).toBe(plan);
-    const ui = {
-      ...sub,
-      space,
-      subId: 1,
-      window: { cursor: empty, count: 65536 },
-    };
-    expect(engine!.takeFirst({ ...ui, view: 2 }, () => {})).toBeUndefined();
-    const first = engine!.takeFirst(ui, () => {})!;
-    expect((await first.screen).requestId).toBe(first.view.nextRequest());
-    expect(sent).toHaveLength(0);
-    expect(engine!.nextRequest()).toBe(4);
-    expect(engine!.takeFirst(ui, () => {})).toBeUndefined();
-    first.view.close();
-    await target.close();
-  });
+    );
+  }
 
   it("lets a later resolve retry a missing opening address", async () => {
     const { home, engine, sent, deliver } = directoryPair(true);

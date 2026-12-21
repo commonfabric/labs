@@ -135,7 +135,7 @@ impl SpaceInstance {
         } else {
             Material::None
         };
-        self.settle(call, |tx| match append(tx, material, &prior) {
+        self.settle(call, |tx, _| match append(tx, material, &prior) {
             Ok(()) => Ok(Value::Unit),
             Err(Error::Format(_)) => Err(Failure::Refused(ReasonClass::Guard)),
             Err(error) => Err(error.into()),

@@ -231,8 +231,10 @@ fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<
     let root_view = crate::http::root_view(plan);
     if let Some(root) = lock.views.active.iter().find_map(|(path, n)| {
         let id = ViewId(*n);
-        (plan.interface.outputs.contains_key(&id) || root_view == Some(id))
-            .then(|| root_prefix(path))?
+        (plan.interface.outputs.contains_key(&id)
+            || plan.interface.presentations.contains_key(&id)
+            || root_view == Some(id))
+        .then(|| root_prefix(path))?
     }) {
         return Some(root);
     }
@@ -318,6 +320,17 @@ impl Program {
             world,
             session,
         )?;
+        self.input_arguments(input, id, interface, world)
+    }
+
+    fn input_arguments(
+        &self,
+        input: &str,
+        id: Id,
+        interface: InterfaceId,
+        world: &mut World,
+    ) -> HostResult<BTreeMap<InputId, commonfabric_core_exec::Datum>> {
+        let reader = self.declaration();
         let mut arguments = BTreeMap::new();
         for (&export, required) in &reader.plan.interface.requires[&interface].outputs {
             let name = String::from_utf16(&required.name.current.to_utf16())?;
@@ -497,6 +510,7 @@ impl Live {
                 *label = labels.observe(label, &audience).ok()?;
 
                 let site = crate::exec_core::composition::ReferenceSite {
+                    selected: None,
                     handle,
                     interface,
                     label: label.clone(),
@@ -633,6 +647,7 @@ impl Live {
         let mut nested = projection?;
         let frame = nested.frame(target.hash)?;
         let site = crate::exec_core::composition::ReferenceSite {
+            selected: None,
             handle,
             interface,
             label: label.clone(),
@@ -783,6 +798,7 @@ impl Live {
         let identity = live.application.identity.clone();
         let prepared = external.is_some() && nested.provider_rows.is_none();
         let site = || crate::exec_core::composition::ReferenceSite {
+            selected: None,
             handle,
             interface,
             label: label.clone(),
@@ -1145,12 +1161,134 @@ impl Live {
             current.provider_expiry.include(nested.provider_expiry);
             current.dependencies.extend(nested.dependencies);
             for (row, field, interface, mark) in edges {
+                let contract = d.plan.interface.requires.get(&interface)?;
+                let input = host.world.inputs.iter().find_map(|(i, (k, f))| {
+                    (*k == row && *f == field)
+                        .then(|| program.input_name(*i))
+                        .flatten()
+                });
+                if target.plan.interface.delegate.is_some() {
+                    // Every occurrence keeps its original identity. Group fields
+                    // by owner before evaluating any of their queries.
+                    let mut groups = BTreeMap::new();
+                    for (&export, required) in &contract.outputs {
+                        let Some((owner, installed)) = self
+                            .member_owner(peer, *id.as_bytes(), &required.name)
+                            .ok()?
+                        else {
+                            let slot = (id, interface, Some(export));
+                            host.world.member_values.remove(&slot);
+                            host.world.member_unavailable.insert(
+                                slot,
+                                commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
+                            );
+                            continue;
+                        };
+                        groups
+                            .entry(owner)
+                            .or_insert_with(|| (installed, std::collections::BTreeSet::new()))
+                            .1
+                            .insert(export);
+                    }
+                    let view = ExportName {
+                        current: "[UI]".into(),
+                        former: Default::default(),
+                    };
+                    let available = self.member_owner(peer, *id.as_bytes(), &view).ok()?.map(
+                        |(owner, installed)| {
+                            current.dependencies.insert(owner);
+                            crate::http::web_view(&installed.plan).is_some()
+                        },
+                    );
+                    Frame::project_view(&mut host.world, id, interface, &mark, available);
+                    for (owner, (installed, fields)) in groups {
+                        current.dependencies.insert(owner);
+                        let selected = Program::load(self, &installed)?;
+                        let declaration = selected.declaration();
+                        let extra;
+                        let owner_frame = if owner == *id.as_bytes() {
+                            &frame
+                        } else {
+                            let mut projection = execution.composed(
+                                peer,
+                                owner,
+                                &installed,
+                                true,
+                                current.labels,
+                                depth + 1,
+                            )?;
+                            extra = projection.frame(installed.hash)?;
+                            current.labels = projection.labels;
+                            current.provider_expiry.include(projection.provider_expiry);
+                            current.dependencies.extend(projection.dependencies);
+                            &extra
+                        };
+                        if input.is_none() && skip && !d.plan.interface.listing_reads.is_empty() {
+                            for &export in &fields {
+                                let name = &contract.outputs[&export].name;
+                                let Some(output) = declaration
+                                    .plan
+                                    .interface
+                                    .outputs
+                                    .values()
+                                    .find(|o| o.name.accepts(name))
+                                else {
+                                    continue;
+                                };
+                                let key =
+                                    String::from_utf16(&output.name.current.to_utf16()).ok()?;
+                                if let Ok(mut value) = owner_frame.export(
+                                    &declaration,
+                                    &self.application.identity,
+                                    &mut current.labels,
+                                    &key,
+                                    &mut counters,
+                                ) {
+                                    value.occurrence = id;
+                                    exports.insert((id, interface, export), value);
+                                }
+                            }
+                        }
+                        owner_frame
+                            .project_reference(
+                                &d.plan,
+                                crate::exec_core::composition::ReferenceSite {
+                                    selected: Some(fields),
+                                    handle: id,
+                                    interface,
+                                    label: mark.clone(),
+                                    audience: current.labels.public(),
+                                    role: peer.access(self)?,
+                                },
+                                &declaration,
+                                &self.application.identity,
+                                &mut current.labels,
+                                None,
+                                &mut host.world,
+                                &host.session,
+                            )
+                            .ok()?;
+                        providers.insert(Id::from_bytes(owner), selected);
+                    }
+                    if let Some(input) = input {
+                        current.home_inputs.extend(
+                            program
+                                .input_arguments(input, id, interface, &mut host.world)
+                                .ok()?,
+                        );
+                    }
+                    if current.historical.is_some() && installed.plan.reads_membership() {
+                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role?;
+                    }
+                    continue;
+                }
                 // Nested occurrences have no column of their own to bind.
                 if !matches!(
                     *host.world.rows[&row].fields[&field].value,
                     Value::Reference(Reference::Handle(_))
                 ) {
                     let site = crate::exec_core::composition::ReferenceSite {
+                        selected: None,
                         handle: id,
                         interface,
                         label: mark,
@@ -1176,17 +1314,13 @@ impl Live {
                     }
                     continue;
                 }
-                let contract = d.plan.interface.requires.get(&interface)?;
-                if let Some(input) = host.world.inputs.iter().find_map(|(i, (k, f))| {
-                    (*k == row && *f == field)
-                        .then(|| program.input_name(*i))
-                        .flatten()
-                }) {
+                if let Some(input) = input {
                     current.home_inputs.extend(
                         program
                             .project_input(
                                 input,
                                 crate::exec_core::composition::ReferenceSite {
+                                    selected: None,
                                     handle: id,
                                     interface,
                                     label: mark,
@@ -1205,7 +1339,7 @@ impl Live {
                     );
                     continue;
                 }
-                let has_view = crate::http::root_view(&target.plan).is_some();
+                let has_view = crate::http::web_view(&target.plan).is_some();
                 let flag = |b| commonfabric_core_exec::Datum::new(Value::Bool(b), mark.clone());
                 host.world
                     .member_unavailable
@@ -1286,11 +1420,14 @@ impl Live {
                 audit: &mut audit,
             };
             host.listing(&d, query, via, &mut current.labels, &mut options, |id| {
+                let value = exports
+                    .get(&(id, interface, field))
+                    .ok_or("Missing listing export")?;
                 Ok((
-                    declarations.get(&id).ok_or("Unknown provider")?,
-                    exports
-                        .get(&(id, interface, field))
-                        .ok_or("Missing listing export")?,
+                    declarations
+                        .get(&value.instance)
+                        .ok_or("Unknown provider")?,
+                    value,
                 ))
             })
             .ok()?;

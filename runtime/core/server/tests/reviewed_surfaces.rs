@@ -61,14 +61,14 @@ const SOURCE: &str = r#"
 import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
 type State = {
   title: Default<string, "Room">;
-  saved: TrustedActionWrite<Default<string, "">, typeof save>;
+  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
 };
 const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
   s.saved = detail.value;
 });
 export default pattern((s: PatternState<State>) => ({
   save: save(s), saved: s.saved,
-  [UI]: <div>{s.title}<cf-input discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
+  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
 }));
 "#;
 
@@ -398,6 +398,19 @@ async fn t_client_12_self_declared_actions_still_require_a_fresh_signed_gesture(
 }
 
 #[tokio::test]
+async fn a_mounted_control_can_satisfy_a_named_field_contract() {
+    let source = SOURCE
+        .replace("TrustedActionWrite", "TrustedActionUiContract")
+        .replace("typeof save,", "");
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, mut browser, action) =
+        mount_source(dir.path(), false, endorse_plan, &source).await;
+    refused(&invoke(&mut browser, action.message(4, None)).await);
+    action.assert_commit(&mut browser, &server).await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_client_12_strict_mode_refuses_unlisted_plans() {
     for settings in [
         json!({"require_plan_endorsement":true}),
@@ -662,11 +675,21 @@ async fn newly_saved_template_requires_one_matching_signed_gesture_per_write() {
         (7, "action_node", "1".to_owned()),
         (8, "disclosed_digest", hex::encode(content_hash(b"[]"))),
         (9, "plan_hash", hex::encode([7; 32])),
+        (14, "owning_row", hex::encode([9; 32])),
     ] {
         let mut wrong = payload.clone();
         wrong[field] = json!(value);
         refused(&invoke(&mut browser, action.message(n, Some(sign(&wrong, 1)))).await);
     }
+    let mut other_owner = action.message(15, Some(sign(&payload, 1)));
+    other_owner.owning_row = Some(vec![9; 32]);
+    // An undelivered outer row is refused before checking its signed payload.
+    let reply = invoke(&mut browser, other_owner).await;
+    assert!(
+        matches!(&reply.outcomes[0].kind, Outcome::Refused {reason}
+        if reason.class() == ReasonClass::NotFound),
+        "{reply:?}"
+    );
     let mut wrong_input = payload.clone();
     wrong_input["user_inputs"]["detail"] = json!("other");
     refused(
@@ -684,7 +707,7 @@ async fn newly_saved_template_requires_one_matching_signed_gesture_per_write() {
 async fn confidential_owner_review_is_bound_to_the_signers_partition() {
     use commonfabric_core_exec::{cfc::ReviewTarget, client::session_key};
     let source = r#"
-import {pattern, handler, type Default, type PatternState, type PerUser, type TrustedActionUiContract, type Confidential, type CurrentPrincipal, type RequiresOwner} from "@commonfabric/pattern-language";
+import {pattern, handler, type Default, type PatternState, type PerUser, type TrustedActionUiContract, UI, type Confidential, type CurrentPrincipal, type RequiresOwner} from "@commonfabric/pattern-language";
 type Private<T> = Confidential<T, readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}]>;
 type State = {
   request: PerUser<TrustedActionUiContract<Private<{title: string} | undefined>, "RenameEvent", "CalendarEdit">>;
@@ -694,7 +717,10 @@ const rename = handler<RequiresOwner<void>, State>((_, s) => {
   s.request = {title:"renamed"};
   s.receipts.push({title:"accepted"});
 });
-export default pattern((s: PatternState<State>) => ({rename: rename(s), request: s.request, receipts: s.receipts}));
+export default pattern((s: PatternState<State>) => ({
+  rename: rename(s), request: s.request, receipts: s.receipts,
+  [UI]: <button data-ui-pattern="CalendarEdit" data-ui-event-integrity="CalendarEdit" data-ui-action="RenameEvent" onClick={rename(s)}>Rename</button>
+}));
 "#;
     let entry = "main.tsx".to_owned();
     let modules = std::collections::BTreeMap::from([(entry.clone(), source.to_owned())]);

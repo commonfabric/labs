@@ -43,6 +43,35 @@ def fresh_principal(cf_bin):
         return json.loads(run_cli([cf_bin, "keygen", Path(tmp) / "role.key"]))["did"]
 
 
+def state_fields(source, start):
+    """Read top-level properties after the opening brace of a state type."""
+    token = re.compile(
+        r"""(?P<quoted>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"""
+        r"""|(?P<comment>//[^\n]*|/\*.*?\*/)"""
+        r"""|[{};]|,(?=\s*\w+\??\s*:)""",
+        re.S,
+    )
+    fields = []
+    depth = 0
+    for match in token.finditer(source, start):
+        if depth == 0:
+            fields.append(source[start:match.start()])
+        start = match.end()
+        if match[0] == "{":
+            # Nested records can contain fields that look like required
+            # principals. Only the surrounding state supplies bindings.
+            if depth == 0:
+                fields.append("{}")
+            depth += 1
+        elif match[0] == "}":
+            if depth == 0:
+                return "".join(fields)
+            depth -= 1
+        elif depth == 0:
+            fields.append(match["quoted"] or (" " if match["comment"] else "\n"))
+    return ""
+
+
 def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF, principal_shapes=None):
     """Inspect pattern state/input interface across pattern sources to supply defaults for required inputs."""
     main_tsx = pattern_dir / "main.tsx"
@@ -73,7 +102,7 @@ def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF, pr
         # Match `interface Name [extends Base] { ... }` or `type Name = [Base &] { ... }`
         pat = re.compile(
             rf"(?:export\s+)?(?:interface\s+{re.escape(name)}(?:\s+extends\s+([\w,\s]+))?\s*\{{|"
-            rf"type\s+{re.escape(name)}\s*=\s*(?:(\w+)\s*&\s*)?\{{)([^}}]*)\}}",
+            rf"type\s+{re.escape(name)}\s*=\s*(?:(\w+)\s*&\s*)?\{{)",
             flags=re.S,
         )
         for src in all_ts:
@@ -81,17 +110,17 @@ def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF, pr
             if m:
                 bases = [b.strip() for b in (m.group(1) or m.group(2) or "").split(",") if b.strip()]
                 inherited = "\n".join(find_body(b) for b in bases)
-                return inherited + "\n" + m.group(3)
+                return inherited + "\n" + state_fields(src, m.end())
         return ""
 
     body = find_body(type_name) if type_name else ""
     if not body.strip():
         m = re.search(
-            r"(?:interface\s+\w*(?:Input|State)\w*\s*\{|type\s+\w*(?:Input|State)\w*\s*=\s*\{|pattern\s*<\s*\{)([^}]*)\}",
+            r"(?:interface\s+\w*(?:Input|State)\w*\s*\{|type\s+\w*(?:Input|State)\w*\s*=\s*\{|pattern\s*<\s*\{)",
             main_text, flags=re.S,
         )
         if m:
-            body = m.group(1)
+            body = state_fields(main_text, m.end())
     if not body:
         return {}
     # An empty roster cannot satisfy a UserRole clause. Supply the owner
@@ -101,15 +130,6 @@ def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF, pr
         for match in re.finditer(r"""//[^\n]*|/\*.*?\*/|\bUserRole\s*<\s*["'](\w+)["']\s*>""", src, re.S)
         if match[1]
     }
-    # Split adjacent properties outside quotes and comments. find_body
-    # ends at the first closing brace, so skip any nested record it starts.
-    token = re.compile(
-        r"""(?P<quoted>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
-        r"""|(?P<skip>//[^\n]*|/\*.*?\*/|\{.*)"""
-        r"""|;|,(?=\s*\w+\??\s*:)""",
-        re.S,
-    )
-    body = token.sub(lambda m: m["quoted"] or (" " if m["skip"] else "\n"), body)
     bindings = {}
     principals = set()
     for line in body.splitlines():
@@ -189,7 +209,7 @@ def validated_probe(report):
                 and isinstance(value.get("guest", False), bool))
 
     malformed = {"probeError": "invalid_probe"}
-    if not isinstance(probe, dict) or set(probe) != {"goal", "steps", "expect"}:
+    if not isinstance(probe, dict) or set(probe) - {"guestAfterClick"} != {"goal", "steps", "expect"}:
         return malformed
     steps = probe["steps"]
     expect = probe["expect"]
@@ -208,6 +228,12 @@ def validated_probe(report):
             return malformed
     if not any(fields(expect, {key}) and label(expect[key]) for key in ("button", "text")):
         return malformed
+    if "guestAfterClick" in probe:
+        mode = probe["guestAfterClick"]
+        if (mode not in ("visible", "transient") or steps[-1]["action"] != "click"
+                or any(step.get("guest") for step in steps)
+                or bool(expect.get("guest")) != (mode == "visible")):
+            return malformed
     return {"probe": probe}
 
 
@@ -252,7 +278,9 @@ def discover_items(run_dir, curriculum_dir=None):
         expect_guest = False
         guests = report.get("guests") or []
         if guests:
-            expect_guest = guests[-1].get("actual") == "native-with-guest"
+            # The browser opens pattern/, even after source changes in evolved/.
+            initial = next((g for g in guests if g.get("phase") == "compiler"), guests[0])
+            expect_guest = initial.get("actual") == "native-with-guest"
         elif (pattern_dir / "guest.js").is_file() or (pattern_dir / "index.html").is_file():
             expect_guest = True
 

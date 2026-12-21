@@ -78,7 +78,13 @@ export const TrustedProvenanceReviewSurface = pattern((
           {TRUSTED_PROVENANCE_RENDERED_EVIDENCE}
         </span>
         <span>{s.provenanceText}</span>
-        <cf-button onClick={reviewTrustedProvenance(s)}>
+        <cf-button
+          data-ui-pattern="TrustedProvenanceReviewSurface"
+          data-ui-event-integrity="TrustedProvenanceReviewSurface TrustedProvenanceRenderedEvidence"
+          data-ui-action="TrustedReviewProvenance"
+          discloses={[s.provenanceText]}
+          onClick={reviewTrustedProvenance(s)}
+        >
           Accept provenance
         </cf-button>
         <cf-card>

@@ -7,7 +7,7 @@ use crate::resolve::SessionIds;
 use commonfabric_core_abi::describe::{
     Callable, Describe, Described, Export, ExportKind, Field, Type,
 };
-use commonfabric_core_exec::roles::{Role, role};
+use commonfabric_core_exec::roles::Role;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::events::PrincipalId;
 pub(crate) use delivery::Delivery;
@@ -233,6 +233,56 @@ fn effects(summary: &EffectSummary) -> Vec<String> {
     result
 }
 
+/// Merges the public declarations of authenticated providers. Mask names from
+/// the plan before filtering by role so a withheld verb still shadows its peer.
+pub(crate) fn describe_path(
+    store: &commonfabric_core_store::binding::Store,
+    request: &Describe,
+    mut describe: impl FnMut(&Describe) -> Option<(std::sync::Arc<ExecutablePlan>, Described)>,
+) -> Option<Described> {
+    use commonfabric_core_abi::describe::ExportOrigin;
+    let mut current = request.clone();
+    let (mut plan, mut result) = describe(&current)?;
+    if plan.interface.delegate.is_none() {
+        return Some(result);
+    }
+    let mut path = crate::resolve::ExportPath::default();
+    let mut origins = std::collections::BTreeMap::new();
+    let mut reserved = std::collections::BTreeSet::new();
+    let mut hash = result.plan_hash;
+    loop {
+        let Some(instance) = path.next(store, current.instance, hash, &plan).ok()? else {
+            break;
+        };
+        let reservations = crate::resolve::lock::retained(store, hash, plan.header.lineage).ok()?;
+        crate::resolve::lock::names(&plan, &reservations, |name, _, _, _| {
+            reserved.insert(name.to_owned());
+            Ok(())
+        })
+        .ok()?;
+        current.instance = instance;
+        let Some((provider, description)) = describe(&current) else {
+            break;
+        };
+        hash = description.plan_hash;
+        let origin = ExportOrigin {
+            instance,
+            lineage: description.lineage,
+            plan_hash: hash,
+        };
+        for export in description.exports {
+            if reserved.contains(&export.name) {
+                continue;
+            }
+            origins.insert(export.name.clone(), origin);
+            result.exports.push(export);
+        }
+        plan = provider;
+    }
+    result.origins = Some(origins);
+    Some(result)
+}
+
 /// Public outputs and the entry view can be mounted directly. An internal
 /// template slot has no independent read capability.
 pub(crate) fn view(plan: &ExecutablePlan, id: u32) -> Option<ViewId> {
@@ -244,7 +294,7 @@ pub(crate) fn view(plan: &ExecutablePlan, id: u32) -> Option<ViewId> {
             .map(|(&id, _)| id);
     }
     let view = ViewId(id);
-    (plan.interface.outputs.contains_key(&view) || crate::http::root_view(plan) == Some(view))
+    (plan.interface.outputs.contains_key(&view) || crate::http::presentation(plan, view))
         .then_some(view)
 }
 
@@ -301,14 +351,22 @@ pub(crate) fn describe_plan(
                 work: work(plan, q)?,
             });
         }
-        if let Some(id) = crate::http::root_view(plan)
-            && !interface.outputs.contains_key(&id)
-            && !interface.queries.contains_key(&ExportQueryId(id.0))
-        {
+        let default_view = crate::http::root_view(plan)
+            .filter(|id| {
+                !interface.outputs.contains_key(id)
+                    && !interface.queries.contains_key(&ExportQueryId(id.0))
+            })
+            .map(|id| (id, "[UI]"));
+        for (id, key) in default_view.into_iter().chain(
+            interface
+                .presentations
+                .iter()
+                .map(|(&id, target)| (id, target.name())),
+        ) {
             let v = plan.views.get(&id)?;
             exports.push(Export {
                 id: id.0,
-                name: "[UI]".into(),
+                name: key.into(),
                 kind: ExportKind::View,
                 description: None,
                 parameters: vec![],
@@ -341,22 +399,6 @@ pub(crate) fn describe_plan(
         }
     }
 
-    let reviewed = plan
-        .policies
-        .values()
-        .any(|p| p.condition(atom_kind::UI_ACTION).is_some());
-    let mut policy = commonfabric_core_exec::client::BrowserPolicy::default();
-    if reviewed {
-        policy.instance = request.instance;
-        crate::directory::application::bind_inputs(
-            plan,
-            lock,
-            &mut policy,
-            &Default::default(),
-            &mut Vec::new(),
-            &commonfabric_core_kernel::LabelDictionary::new().public(),
-        )?;
-    }
     for (&id, v) in &interface.verbs {
         let handler = plan.handlers.get(&v.handler)?;
         if handler.exported_verb != Some(id) {
@@ -410,13 +452,7 @@ pub(crate) fn describe_plan(
                 || interface.trusted_actions.contains_key(&v.handler)
                 || v.caller_requirements
                     .is_some_and(|id| plan.policies[&id].condition(atom_kind::UI_ACTION).is_some())
-                || reviewed
-                    && !matches!(
-                        commonfabric_core_exec::cfc::ReviewTarget::resolve(plan, v.handler, |i| {
-                            policy.inputs.get(&i).cloned()
-                        }),
-                        Ok(None)
-                    ),
+                || plan.field_actions(v.handler).next().is_some(),
             callable: Some(callable),
             effects: effects(&v.effects),
             requirements,
@@ -437,6 +473,7 @@ pub(crate) fn describe_plan(
                 }
             }
             if export.kind == ExportKind::View
+                && !interface.presentations.contains_key(&ViewId(export.id))
                 && let Some((key, _)) = lock.views.active.iter().find(|(_, id)| **id == export.id)
             {
                 export.name = key.rsplit('.').next()?.to_owned();
@@ -530,6 +567,7 @@ pub(crate) fn describe_plan(
         });
     }
     Some(Described {
+        origins: None,
         indexes,
         existence: None,
         seq: 1,

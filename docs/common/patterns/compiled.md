@@ -132,6 +132,23 @@ shows one entry per session, including separate tabs of the same principal.
 In `cf test`, publishing renews the session's one-hour presence lease.
 Use `wait({ hours: 1 })` to expire idle entries.
 
+**Browser limitation for live joins.**
+[LANG-132](../../specs/compiled-row-runtime/02-pattern-language.md#declarations-by-type)
+calls for the browser to join live entries with stored rows.
+[CLIENT-97](../../specs/compiled-row-runtime/09-client-and-rendering.md#presence)
+requires stored rows and writes to survive a presence relay failure. A
+different problem arises when the browser receives a valid live entry
+but only a checked projection of the stored data. The projection for an
+empty room cannot tell the browser how to combine that entry with the
+missing inputs. The browser currently refuses a session-local pointer
+update in this case. A remote pointer or one published alongside a
+stored write can make the view unavailable until the pointer clears.
+
+Keep the live list independent of the stored data to avoid this limitation.
+For example, render pins in one list and map `present(s.pointer)` to a
+separate overlay of coordinates. Test with a second tab while a pointer
+is visible and again after it leaves.
+
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
 outside `Confidential` and `Default` innermost. For a private note use
@@ -172,6 +189,19 @@ a `reader` to filter, search, or select an item to inspect, wrap the event in
 `AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
 `PerSpace` writes for `writer` or `owner`.
 
+For a reader's button to work in the browser, keep the selection handler
+local to the tab. For example, pass the recipe name from a dinner button
+and store it in a `PerSession` field. Look up the selected recipe in the
+view among the recipes the reader can see. Show no details if the recipe
+is no longer available.
+
+Reading a shared collection inside the handler can send the bound action
+to the server, even if the handler writes only a selection. The server
+requires at least `writer` for that action. If an exported verb must reject
+unknown recipes, keep its validation and use a separate handler for the
+button. Test the button in a browser as a reader and check that a second
+tab keeps its own selection.
+
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
 `@commonfabric/pattern-language` and read the viewer's role in the current space
@@ -179,11 +209,48 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
-For a write requiring review, wrap the protected field in
-`TrustedActionWrite<T, typeof commit>`, bind the named
-handler to the reviewed control and configure the deployment's
-[reviewed action](../../development/cf.md#reviewed-pattern-actions).
-A direct call lacks the required gesture evidence.
+For a write requiring a person's gesture, pair the write policy with its
+control. A field declared as
+`TrustedActionWrite<T, typeof commit, "Reserve", "Bakery">` requires
+`commit` and the named gesture. Declare `data-ui-pattern="Bakery"`
+and `data-ui-event-integrity="Bakery"` on the control or a parent in the
+same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
+on the button. Use `discloses={[state.order]}` when the order shown is
+part of the decision. Show each disclosed value in the same template.
+
+For a conditional event binding, put the three attributes on the control
+itself and show the disclosed values inside it. Each branch has its own
+template. Bind reviewed clicks to the control itself. A click on a `<label>`
+can also activate its associated control, so the verifier rejects reviewed
+clicks on labels.
+
+Patterns choose their own names. By default, a trusted click or keyboard
+activation signs the matching control directly. A control without
+`data-ui-action` supplies no gesture proof, even when it forwards a key
+press. A deployment can require independent
+[endorsement](../../development/cf.md#reviewed-pattern-actions).
+
+## Show a pending action
+
+A browser may have enough information to show a proposed value even when a
+handler reads rows outside the window. Give a button or a submitting
+`cf-textarea` a nonempty `data-pending-group` and a `data-pending-text` string
+computed in the view. Give one `span` the same group as its
+`data-pending-output`. Use an empty element or a single text value. Keep the
+output and controls in ordinary layout elements in the same pattern instance.
+A component, link, control, or trusted surface cannot contain the output.
+
+For a choice among buttons with `aria-pressed`, each button can also supply
+`data-pending-pressed` for a click on itself and `data-pending-rest` for a
+click on another control in the group. Both values are strings, `"true"` or
+`"false"`. Omit an attribute to keep that state unchanged.
+
+After any required confirmation, the browser temporarily shows the supplied
+plain text and marks the output `aria-busy`. The handler still decides the
+write. The browser removes the preview when the action settles or the
+session disconnects. If gestures overlap on one output, it shows confirmed
+values until the outstanding actions settle. Use a stable group name unique
+to the item, and keep any display that requires a confirmed result separate.
 
 ## Show a destination
 

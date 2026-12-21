@@ -87,10 +87,7 @@ impl Schema<'_> {
                         require(
                             clause.alternatives.iter().any(|a| {
                                 !matches!(a.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER)
-                                    || a.parameters
-                                        == [AtomParameter::Int {
-                                            value: i64::from(id.0),
-                                        }]
+                                    || self.writer_id(a) == Some(id)
                             }),
                             InvalidPolicy,
                         )?;

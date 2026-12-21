@@ -294,6 +294,13 @@ function fixture(
     if (definition.root.kind !== "Fragment") throw new Error();
     const button = definition.root.children[0]!;
     if (button.kind !== "Element") throw new Error();
+    Object.assign(button, {
+      attributes: new Map([
+        ["data-ui-pattern", { kind: "Constant", value: 0 }],
+        ["data-ui-event-integrity", { kind: "Constant", value: 0 }],
+        ["data-ui-action", { kind: "Constant", value: 1 }],
+      ]),
+    });
     Object.assign(button.events.get("click")!, {
       target: {
         kind: "Reviewed",
@@ -303,7 +310,11 @@ function fixture(
         discloses: [0],
       },
     });
-    templates[0] = { ...templates[0]!, definition };
+    templates[0] = {
+      ...templates[0]!,
+      definition,
+      constants: new Map([[0, "Orders"], [1, "PlaceOrder"]]),
+    };
   }
   let heldPlanHashes = [oldHash];
   let releases = 0;

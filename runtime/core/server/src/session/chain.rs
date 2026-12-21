@@ -233,17 +233,37 @@ pub(super) fn verify_session(
     let signer = open.signing_key.parse().map_err(|_| invalid)?;
     let public_key = verify_principal_signature(&open.signing_key, challenge, &open.signature)
         .map_err(|_| invalid)?;
-    let stated = open
-        .scope
-        .as_deref()
-        .map(Scope::decode)
-        .transpose()
-        .map_err(|_| invalid)?;
-    if open.chain.len() > commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN {
+    verify_delegated(
+        signer,
+        public_key,
+        &open.chain,
+        open.scope.as_deref(),
+        reads_for,
+        home,
+        policy,
+        time,
+        redaction,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_delegated(
+    signer: MlDsa65Did,
+    public_key: commonfabric_core_identity::PublicKey,
+    chain: &[Vec<u8>],
+    scope: Option<&[u8]>,
+    reads_for: Option<&[u8]>,
+    home: Option<&Genesis>,
+    policy: Option<&Policy>,
+    time: u64,
+    redaction: [u8; 32],
+) -> Result<Verified, Refused> {
+    let invalid = Refused::Authentication;
+    let stated = scope.map(Scope::decode).transpose().map_err(|_| invalid)?;
+    if chain.len() > commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN {
         return Err(invalid);
     }
-    let links = open
-        .chain
+    let links = chain
         .iter()
         .map(|bytes| {
             let link = Delegation::decode(bytes).map_err(|_| invalid)?;

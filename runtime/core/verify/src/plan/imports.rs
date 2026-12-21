@@ -440,9 +440,57 @@ impl VerifiedPlan<'_> {
         let Some(contract) = self.interface.requires.get(&interface) else {
             return false;
         };
+        self.accepts_minimum(contract, provider)
+    }
+
+    /// A member mount may rely on the verified minimum of the wrapper's
+    /// instance input. A local declaration still has to satisfy the slot.
+    pub fn accepts_mount(&self, interface: InterfaceId, provider: &VerifiedPlan<'_>) -> bool {
+        let Some(input) = provider.interface.delegate else {
+            return self.accepts_slot(interface, provider);
+        };
+        let TypeDef::Reference {
+            kind: RefKind::Instance {
+                interface: inherited,
+            },
+        } = provider.types[provider.inputs[&input].ty.0 as usize]
+        else {
+            return false;
+        };
+        let Some(required) = self.interface.requires.get(&interface) else {
+            return false;
+        };
+        let minimum = &provider.interface.requires[&inherited];
+        self.slot_members(required, provider, Some(minimum))
+    }
+
+    /// Check the portion of a slot supplied by a single declaring plan.
+    pub fn accepts_minimum(
+        &self,
+        contract: &MinimumInterface,
+        provider: &VerifiedPlan<'_>,
+    ) -> bool {
+        self.slot_members(contract, provider, None)
+    }
+
+    fn slot_members(
+        &self,
+        contract: &MinimumInterface,
+        provider: &VerifiedPlan<'_>,
+        inherited: Option<&MinimumInterface>,
+    ) -> bool {
+        let forwarded =
+            |name: &ExportName| inherited.filter(|_| !provider.interface.declares_member(name));
         contract.outputs.values().all(|f| {
             f.ty.optional
                 || matches!(self.types[f.ty.ty.0 as usize], TypeDef::Optional { .. })
+                || forwarded(&f.name).is_some_and(|m| {
+                    m.outputs.values().any(|p| {
+                        p.name.accepts(&f.name)
+                            && !p.ty.optional
+                            && self.accepts_export(f.ty.ty, provider, p.ty.ty)
+                    })
+                })
                 || provider.interface.outputs.values().any(|out| {
                     out.name.accepts(&f.name)
                         && out.fields.values().any(|field| {
@@ -451,16 +499,17 @@ impl VerifiedPlan<'_> {
                         })
                 })
         }) && contract.verbs.values().all(|v| {
-            provider
-                .interface
-                .verbs
-                .values()
-                .any(|p| p.name.accepts(&v.name))
+            forwarded(&v.name).is_some_and(|m| m.verbs.values().any(|p| p.name.accepts(&v.name)))
+                || provider
+                    .interface
+                    .verbs
+                    .values()
+                    .any(|p| p.name.accepts(&v.name))
         })
     }
 
-    /// Resolves the reader's declared view by name. A provider without
-    /// that view uses the reader's minimum (CLIENT-41).
+    /// Resolves a member mount, preferring the provider's web presentation.
+    /// A provider without a view uses the reader's minimum (CLIENT-41).
     pub fn member_view(
         &self,
         interface: InterfaceId,
@@ -491,20 +540,34 @@ impl VerifiedPlan<'_> {
             else {
                 return Ok(None);
             };
-            let Some((&id, output)) = named(
-                provider
-                    .interface
-                    .outputs
-                    .iter()
-                    .filter(|(_, o)| o.name.accepts(&query.name)),
-            )?
-            else {
-                return Ok(None);
+            let id = if expected.name.current.index_key() == b"[UI]"
+                && provider.interface.web_presentation().is_some()
+            {
+                let member = ViewId(interface.0);
+                require(
+                    provider.web_member_template(member).is_some(),
+                    InvalidBinding,
+                )?;
+                member
+            } else {
+                let Some((&id, output)) = named(
+                    provider
+                        .interface
+                        .outputs
+                        .iter()
+                        .filter(|(_, o)| o.name.accepts(&query.name)),
+                )?
+                else {
+                    return Ok(None);
+                };
+                require(query.row_type == output.row_type, InvalidBinding)?;
+                id
             };
+            let selected = provider.views.get(&id).ok_or(UnknownView(id))?;
             require(
-                query.parameters.is_empty()
-                    && expected.parameters.is_empty()
-                    && query.row_type == output.row_type,
+                selected.row_type == query.row_type
+                    && query.parameters.is_empty()
+                    && expected.parameters.is_empty(),
                 InvalidBinding,
             )?;
             require(
@@ -513,11 +576,11 @@ impl VerifiedPlan<'_> {
                     self.plan,
                     expected.row_type,
                     provider,
-                    output.row_type,
+                    query.row_type,
                 )?,
                 InvalidBinding,
             )?;
-            Ok(provider.views[&id].template.map(|_| id))
+            Ok(selected.template.map(|_| id))
         };
         check().map_err(|failure| budget.rejection(failure))
     }
