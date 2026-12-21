@@ -116,7 +116,7 @@ pub(super) fn order(patterns: &Map<String, Pattern>, selected: &str) -> Result<V
 
 pub(super) fn declarations<'a>(
     graph: &mut Graph<'a, '_>,
-    owners: PatternHandlers,
+    mut owners: PatternHandlers,
     decl: &mut Declarations,
 ) -> Result<Map<String, Pattern<'a>>> {
     let req = graph.request;
@@ -124,6 +124,22 @@ pub(super) fn declarations<'a>(
     let error = |rule: &str, msg: String| Error::error(file, rule, msg);
     let mut patterns = Map::new();
     let mut application_sites = Set::new();
+    // A single-pattern plan reserves IDs and emits bodies for all reachable
+    // declarations. This inventory includes actions without a lexical binding.
+    if owners.len() == 1
+        && let Some(handlers) = owners.values_mut().next()
+    {
+        let reachable = lock::reachable(graph.analysis, file);
+        for (site, (_, op, _)) in &graph.facts.calls {
+            if matches!(op,Ty::Author(n) if n=="handler")
+                && reachable.contains(site.0.as_str())
+                && !handlers.contains(site)
+            {
+                graph.budget.charge(file, 64 + site.0.len())?;
+                handlers.insert(site.clone());
+            }
+        }
+    }
     // Each pattern inspects enclosing map calls.
     graph.budget.charge(
         file,

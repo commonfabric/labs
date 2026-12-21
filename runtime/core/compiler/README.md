@@ -332,18 +332,23 @@ produce no executable, plan hash, updated lock, or flow report.
 
 ## Explaining handler writes
 
-`check_types` and compilation both check declared handler flows. Each binding
-uses the owning pattern's fields and write policies. A handler with no owner
-uses its declared state. The checker analyzes each body before lowering, so a
-lowering error in one handler can appear alongside a flow diagnostic in another.
-For a supported write the kernel's answer on the paths reaching it determines
-the diagnostic (PLAN-80).
+`check_types` and compilation both check declared handler flows. The checker
+follows references from each pattern through captured handlers. Each binding
+uses the owning pattern's fields and write policies. An unbound declaration uses
+its own state for this check, even in a bundle with only one pattern.
+
+A single-pattern plan reserves IDs and emits bodies for all reachable handler
+declarations, including unbound actions. Lowering checks those bodies against
+the plan's actual fields and can still reject a policy conflict or a refused
+flow. A lowering error in one handler can appear alongside a flow diagnostic in
+another. For a supported write the kernel's answer on the paths reaching it
+determines the diagnostic (PLAN-80).
 
 - If every reaching path is refused, D18 stops the check or build.
 - If some paths are refused and others allowed, a D18 notice names one refused
   path. Successful checks return notices in
-  `CompileResponse::Analyzed.diagnostics`. Each compiled plan also carries its
-  notices in its debug frame.
+  `CompileResponse::Analyzed.diagnostics`. Each compiled plan also carries
+  notices for its bound handlers in its debug frame.
 - A live or unresolved path leaves the source result open. Lowering still checks
   the emitted policies, including any influences from linked inputs.
 

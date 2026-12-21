@@ -200,8 +200,7 @@ impl<'a> Graph<'a, '_> {
         None
     }
 
-    /// A sole pattern owns every reachable handler. With several patterns,
-    /// follow the pattern's lexical references and transitive handler captures.
+    /// Follows each pattern's lexical references and transitive handler captures.
     /// Full call keys preserve declaration order for plan allocation.
     pub(crate) fn pattern_handlers(&mut self) -> Result<PatternHandlers> {
         let entry = &self.request.entry;
@@ -213,17 +212,6 @@ impl<'a> Graph<'a, '_> {
                 self.budget.charge(entry, 64 + site.0.len())?;
                 patterns.insert(site.clone(), BTreeSet::new());
             }
-        }
-        if patterns.len() == 1 {
-            let handlers = patterns.values_mut().next().unwrap();
-            for (site, (_, op, _)) in &self.facts.calls {
-                if reachable.contains(site.0.as_str()) && matches!(op,Ty::Author(n) if n=="handler")
-                {
-                    self.budget.charge(entry, 64 + site.0.len())?;
-                    handlers.insert(site.clone());
-                }
-            }
-            return Ok(patterns);
         }
         for (site, handlers) in &mut patterns {
             let call = self.facts.calls[site].0;

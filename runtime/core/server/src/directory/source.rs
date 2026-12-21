@@ -147,10 +147,16 @@ impl Reply<'_> {
             result,
             outcome: outcome.map(Box::new),
         };
-        // Never lose an installation receipt to oversized notices. The
-        // socket can still append a tag, a length and a session number.
+        // The socket can still append a tag, a length and a session number.
+        let encode = |frame: &SourceMessage, options: &Options| {
+            frame
+                .encode_with(options)
+                .filter(|b| b.len() + 9 <= commonfabric_core_protocol::MAX_FRAME_BYTES)
+        };
+        if let Some(bytes) = encode(&frame, &self.options) {
+            return Some(bytes);
+        }
         for summarize in [true, false] {
-            let bytes = frame.encode_with(&self.options);
             let notices = match &mut frame {
                 SourceMessage::SavePatternResult {
                     result: SaveResult::Accepted { diagnostics, .. },
@@ -158,12 +164,8 @@ impl Reply<'_> {
                 } => diagnostics,
                 _ => &mut self.options.check_notices,
             };
-            if notices.is_empty()
-                || bytes
-                    .as_ref()
-                    .is_some_and(|b| b.len() + 9 <= commonfabric_core_protocol::MAX_FRAME_BYTES)
-            {
-                return bytes;
+            if notices.is_empty() {
+                break;
             }
             notices.clear();
             if summarize {
@@ -176,8 +178,31 @@ impl Reply<'_> {
                     message: "Compiler notices exceed the reply limits".into(),
                 });
             }
+            if let Some(bytes) = encode(&frame, &self.options) {
+                return Some(bytes);
+            }
         }
-        frame.encode_with(&self.options)
+        // A committed receipt takes priority over an optional change report
+        // and the echoed IDs. Keep the revision and the complete install.
+        if let SourceMessage::SavePatternResult {
+            result: SaveResult::Accepted { .. },
+            ..
+        } = frame
+        {
+            if self.options.report.take().is_some()
+                && let Some(bytes) = encode(&frame, &self.options)
+            {
+                return Some(bytes);
+            }
+            if self.options.client_event_id.is_some() || self.options.bundle_id.is_some() {
+                let minimal = Options {
+                    revision: self.options.revision,
+                    ..Default::default()
+                };
+                return encode(&frame, &minimal);
+            }
+        }
+        None
     }
 
     fn failure(&mut self, class: ReasonClass, result: SaveResult) -> Option<Vec<u8>> {
@@ -280,9 +305,9 @@ impl Reply<'_> {
     }
 }
 
-#[test]
-fn oversized_notices_cannot_hide_a_committed_receipt() {
-    let mut reply = Reply {
+#[cfg(test)]
+fn receipt_reply() -> (Reply<'static>, Saved) {
+    let reply = Reply {
         entry: "main.tsx",
         id: 9,
         generation: 1,
@@ -295,6 +320,12 @@ fn oversized_notices_cannot_hide_a_committed_receipt() {
         bundle_id: Some([4; 32]),
         position: 5,
     };
+    (reply, saved)
+}
+
+#[test]
+fn oversized_notices_cannot_hide_a_committed_receipt() {
+    let (mut reply, saved) = receipt_reply();
     let notice = wire::Diagnostic {
         file: "main.tsx".into(),
         line: 1,
@@ -327,6 +358,69 @@ fn oversized_notices_cannot_hide_a_committed_receipt() {
     assert_eq!(outcome.request, Some(9));
     assert_eq!(diagnostics[0].rule, "D16");
     assert_eq!(diagnostics[0].severity, wire::Severity::Notice);
+}
+
+#[test]
+fn a_near_limit_receipt_always_leaves_room_for_the_session() {
+    use commonfabric_core_protocol::{MAX_FRAME_BYTES, session::Routing};
+
+    let route = Routing {
+        session: 7,
+        ..Default::default()
+    };
+    for with_notice in [false, true] {
+        let (mut reply, saved) = receipt_reply();
+        if !with_notice {
+            reply.options.report = Some(Report {
+                plan_hash: Some(saved.plan_hash.0),
+                changes: vec!["Field added".into()],
+                refusal: None,
+            });
+        }
+        let overhead = reply.accepted(saved, vec![], vec![], vec![]).unwrap().len();
+        // The receipt without notices fits the unaddressed frame by eight
+        // bytes. Attaching a session requires nine.
+        let lock_len = MAX_FRAME_BYTES - overhead - 8;
+        let notices = if with_notice {
+            vec![wire::Diagnostic {
+                file: "main.tsx".into(),
+                line: 1,
+                column: 1,
+                rule: "D18".into(),
+                severity: wire::Severity::Notice,
+                message: "Some paths are refused".into(),
+            }]
+        } else {
+            vec![]
+        };
+        let bytes = reply
+            .accepted(saved, vec![1; lock_len], vec![], notices)
+            .unwrap();
+        let bytes = route.attach(bytes).unwrap();
+        let (
+            SourceMessage::SavePatternResult {
+                result:
+                    SaveResult::Accepted {
+                        plan_hash, lock, ..
+                    },
+                outcome: Some(outcome),
+                ..
+            },
+            options,
+        ) = SourceMessage::decode_with(&bytes).unwrap()
+        else {
+            panic!("expected an installation receipt");
+        };
+        assert_eq!(plan_hash, saved.plan_hash.0);
+        assert_eq!(lock.len(), lock_len);
+        assert_eq!(options.revision, Some(saved.revision));
+        assert_eq!(outcome.request, Some(9));
+        assert!(options.report.is_none());
+        assert_eq!(
+            options.bundle_id,
+            if with_notice { None } else { saved.bundle_id }
+        );
+    }
 }
 
 pub(crate) type Compilation = Result<(CompileRequest, CompileResponse), CompileError>;

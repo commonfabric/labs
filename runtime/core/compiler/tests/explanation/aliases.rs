@@ -212,6 +212,68 @@ fn handler_captures_reach_the_owning_pattern_but_unused_declarations_keep_their_
 }
 
 #[test]
+fn one_pattern_cannot_add_or_remove_a_refusal_from_an_unused_handler() {
+    for (declared, actual, expected) in [
+        ("Public", "Restricted", Outcome::Allowed),
+        ("Restricted", "Public", Outcome::Refused),
+        ("Restricted", "Shared", Outcome::Refused),
+    ] {
+        let req = binding_request(
+            declared,
+            &format!(
+                "const save=handler<void,Public>((_,s)=>{{s.out=1;}});
+                 export const App=pattern((s:PatternState<{actual}>)=>({{save:save(s)}}));"
+            ),
+        );
+        let handlers = explain_flows(&req).unwrap();
+        let [copy, save] = handlers.as_slice() else {
+            panic!("{handlers:?}");
+        };
+        assert!(copy.pattern.is_none());
+        assert!(save.pattern.is_some());
+        assert_eq!(copy.body.as_ref().unwrap().writes[0].outcome, expected);
+        assert!(save.diagnostics.is_empty());
+        match check_types(&req) {
+            CompileResponse::Analyzed { diagnostics, .. } => {
+                assert_eq!(expected, Outcome::Allowed);
+                assert!(diagnostics.is_empty());
+            }
+            CompileResponse::Rejected(diagnostics) => {
+                assert_eq!(expected, Outcome::Refused);
+                assert_eq!(diagnostics, copy.diagnostics);
+                assert_eq!(diagnostics[0].rule, "D18");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_single_pattern_keeps_unbound_actions_in_the_locked_plan() {
+    let mut req = binding_request(
+        "Public",
+        "export const App=pattern((s:PatternState<Public>)=>({out:s.out}));",
+    );
+    let emit = |req: &CompileRequest| match compile_in_process(req) {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => plan,
+        response => panic!("{response:?}"),
+    };
+    let plan = emit(&req);
+    assert!(plan.updated_lock.handlers.active.contains_key("entry#copy"));
+    assert!(plan.flows.iter().any(|v| v.sink == "write to out"));
+    req.lock = Some(plan.updated_lock.clone());
+    req.lock_mode = LockMode::Check;
+    let source = req.modules.get_mut("main.tsx").unwrap();
+    *source = source.replace("const copy=", "export const copy=");
+    assert!(explain_flows(&req).unwrap()[0].pattern.is_none());
+    let replay = emit(&req);
+    assert_eq!(replay.updated_lock, plan.updated_lock);
+    assert_eq!(replay.plan_bytes, plan.plan_bytes);
+}
+
+#[test]
 fn write_authorization_on_a_direct_export_keeps_the_destination_live() {
     let req = binding_request(
         "Public",
@@ -258,7 +320,7 @@ fn a_reexported_handler_uses_the_calling_patterns_state() {
 fn an_absent_input_cannot_borrow_a_handlers_declared_floor() {
     let req = binding_request(
         "Restricted",
-        "export const App=pattern((s:PatternState<{out:number}>)=>({out:s.out}));",
+        "export const App=pattern((s:PatternState<{out:number}>)=>({copy:copy({secret:1,out:s.out})}));",
     );
     let h = explain_flows(&req).unwrap().remove(0);
     assert!(h.pattern.is_some());

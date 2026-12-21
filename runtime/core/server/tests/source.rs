@@ -723,6 +723,50 @@ async fn a_paused_recompile_leaves_the_writer_free_and_cannot_replace_a_newer_sa
 }
 
 #[tokio::test]
+async fn only_the_owner_gets_source_notices_on_save_and_recompile() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let space = start(dir.path());
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let request = compiler::request(
+        r#"import {handler,pattern,type PatternState,type Confidential} from "@commonfabric/pattern-language";
+type Team=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"alice"}];
+type State={gate:boolean; secret:Confidential<number,Team>; visible:number};
+const run=handler<void,State>((_,s)=>{
+    if(s.gate){if(s.secret>0)return;}
+    s.visible=1;
+});
+export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#,
+    );
+    let frame = request.encode().unwrap();
+    assert!(matches!(
+        service.save(principal(2), &frame).await,
+        Err(SaveError::Refused)
+    ));
+    let saved = service.save(principal(1), &frame).await.unwrap();
+    let [notice] = saved.diagnostics.as_slice() else {
+        panic!("expected one notice");
+    };
+    assert_eq!(notice.rule, "D18");
+    assert_eq!(
+        notice.severity,
+        commonfabric_core_compiler::Severity::Notice
+    );
+    assert_eq!(notice.file, request.entry);
+    assert_eq!(notice.line, 6);
+    assert!(notice.message.contains("secret"));
+    let hash = saved.source.plan_hash;
+    assert!(matches!(
+        service.recompile_plan(principal(2), hash).await,
+        Err(SaveError::Refused)
+    ));
+    let again = service.recompile_plan(principal(1), hash).await.unwrap();
+    assert_eq!(again.diagnostics, saved.diagnostics);
+    assert_eq!(again.source, saved.source);
+    space.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn save_and_recompile_a_real_pattern_with_a_compiler_generated_lock() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::Isolated);

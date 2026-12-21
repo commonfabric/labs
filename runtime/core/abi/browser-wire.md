@@ -195,7 +195,10 @@ Optional field 17 carries a nonempty list of diagnostics in the same format, all
 with severity 1. A reader that skips this field still sees a preview. An
 installing save includes its notices in the accepted result. A receipt recovered
 without compiling can omit the notices. If the notices exceed the reply limits,
-the server substitutes a short notice when it fits.
+the server substitutes a short notice when it fits. The server reserves nine
+bytes for session routing. To fit a committed receipt without notices, it can
+omit the change report and then the bundle ID and echoed client event ID. The
+receipt retains its revision, lock and plan hashes.
 
 `RowClientHost.fetchSource(planHash, space?)` and
 `RowClientHost.savePattern({ entry, modules, lock?, lockMode?, expectedPlanHash?, space? })`
