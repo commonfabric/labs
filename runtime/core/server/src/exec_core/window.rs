@@ -540,8 +540,8 @@ impl DeliveryKind {
         // A provider can export its entry template as a member output.
         // An engine connection mounting that template needs the browser
         // contract, including child plans and subsequent provider changes.
-        if plan.interface.outputs.contains_key(&view) && crate::http::root_view(plan) != Some(view)
-        {
+        let root = crate::http::root_view(plan) == Some(view);
+        if plan.interface.outputs.contains_key(&view) && !root {
             return Self::Rows;
         }
         // An editor stream needs its owning queue subscription. The queue
@@ -557,7 +557,16 @@ impl DeliveryKind {
                 Self::Session
             };
         }
-        if plan.relations.len() == 1
+        // An entry template can bind several independent lists to the
+        // viewer's controls. Keep session and provider state on its usual
+        // route, and require an index window for every collection it reads.
+        let single = plan.relations.len() == 1;
+        if (single
+            || root
+                && plan.rules.is_empty()
+                && plan.interface.text_editors.is_empty()
+                && plan.interface.reviewed_writers.is_empty()
+                && cursor::session_independent(plan))
             && plan
                 .templates
                 .values()
@@ -572,6 +581,7 @@ impl DeliveryKind {
                 projected,
             )
             && named.window_relations().next().is_some()
+            && (single || named.independent_windows())
         {
             return Self::Indexed;
         }

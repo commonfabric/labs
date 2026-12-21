@@ -268,6 +268,26 @@ fn window() -> SortedWindow {
 }
 
 #[test]
+fn a_mixed_template_needs_a_bounded_order_for_each_collection() {
+    let other = RelationId(REL.0 + 1);
+    let mut named = Named {
+        posting_query: None,
+        seeks: Default::default(),
+        relations: [REL, other].into(),
+        windows: [(REL, window())].into(),
+        search: None,
+        appends: Default::default(),
+    };
+    assert!(!named.independent_windows());
+    let mut page = window();
+    page.relation = other;
+    named.windows.insert(other, page);
+    assert!(named.independent_windows());
+    named.windows.get_mut(&other).unwrap().rows = None;
+    assert!(!named.independent_windows());
+}
+
+#[test]
 fn a_second_use_of_a_window_relation_requires_all_rows() {
     let plan = fixture();
     let names = Named {

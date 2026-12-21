@@ -49,6 +49,17 @@ impl Named {
         self.windows.keys().copied()
     }
 
+    /// Each collection needs its own bounded order. A second use of a
+    /// collection removes its window in `view`. Scalar bindings are loaded
+    /// separately, before the viewer's equality keys are resolved.
+    pub(crate) fn independent_windows(&self) -> bool {
+        self.relations.iter().all(|r| {
+            self.windows.get(r).is_some_and(|window| {
+                window.sorted && window.rows.is_some() && window.first.is_none()
+            })
+        })
+    }
+
     pub(crate) fn demand(
         &mut self,
         demand: &commonfabric_core_exec::eval::indexed::groups::Demand,

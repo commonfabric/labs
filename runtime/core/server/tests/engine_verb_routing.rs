@@ -26,7 +26,7 @@ use commonfabric_core_exec::{
     space_instance::{Session, SpaceInstance},
 };
 use commonfabric_core_ir::plan::{
-    FieldId, HandlerId, PlanHash, RelationId, VerbId, ViewId, decode_hashed_executable,
+    FieldId, HandlerId, Number, PlanHash, RelationId, VerbId, ViewId, decode_hashed_executable,
 };
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_protocol::{
@@ -38,7 +38,7 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, ServerMessage,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage,
         SubscribeMessage, ViewWindow,
     },
 };
@@ -128,12 +128,13 @@ async fn expect_subscription_update(
         .iter()
         .find(|d| d.sub_id == subscriptions[0])
         .unwrap();
-    let expected: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    assert!(
-        written.delta.windows(expected.len()).any(|w| w == expected),
-        "{frame:?}"
-    );
+    assert!(contains(&written.delta, text), "{frame:?}");
     frame
+}
+
+fn contains(bytes: &[u8], text: &str) -> bool {
+    let encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes.windows(encoded.len()).any(|w| w == encoded)
 }
 
 fn compile_board(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
@@ -518,10 +519,6 @@ export const Topics = pattern((s:PatternState<Settings>)=>({
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let view = lock.views.active["entry#Topics.[UI]"];
     let (mut tab, first) = socket::connect_view(addr, 7, hash, 1, true, view).await;
-    let contains = |bytes: &[u8], text: &str| {
-        let encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        bytes.windows(encoded.len()).any(|w| w == encoded)
-    };
     assert!(contains(&first.rows, "Initial"));
     assert!(!contains(&first.rows, "Unrelated"));
     let mut update = socket::browser_event(&tab, 7, hash, &[1; 32]);
@@ -686,6 +683,10 @@ export const Inbox = pattern((s: PatternState<Board>) => ({
   [UI]: <span>{s.topic ?? s.title}</span>
 }));
 "#;
+    install_inbox_source(dir, source)
+}
+
+fn install_inbox_source(dir: &std::path::Path, source: &str) -> (PlanHash, PlanLock, [u8; 32]) {
     let compiled = compile_board(source);
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let lock = compiled.updated_lock;
@@ -729,13 +730,141 @@ export const Inbox = pattern((s: PatternState<Board>) => ({
     (hash, lock, *other.as_bytes())
 }
 
-async fn subscribe_view(
-    browser: &mut socket::Socket,
-    other: [u8; 32],
-    view: u32,
-    sub_id: u32,
-    count: u32,
-) -> FirstMessage {
+#[test]
+fn a_browser_seeks_both_private_windows() {
+    if std::env::var_os("CF_INBOX_CHILD").is_some() {
+        open_private_windows();
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    let log = data.path().join("work.jsonl");
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .env("CF_INBOX_CHILD", "1")
+            .env("CF_WORK_LOG", &log)
+            .args([
+                "--exact",
+                "a_browser_seeks_both_private_windows",
+                "--nocapture"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let work = fs::read_to_string(log).unwrap();
+    let mut requests = work
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+    let first = requests.find(|r| r["request"] == "subscribe").unwrap();
+    let select = requests.next().unwrap();
+    assert_eq!(select["request"], "event");
+    // The independent load oracle also reads the full snapshot.
+    if std::env::var_os("CF_CHECK_LOADS").is_none() {
+        for record in [first, select] {
+            let rows = record["rows_decoded"].as_u64().unwrap()
+                + record["writer"]["rows_decoded"].as_u64().unwrap();
+            assert!(rows <= 5, "{work}");
+        }
+    }
+}
+
+#[tokio::main]
+async fn open_private_windows() {
+    let source = r#"
+import {handler, pattern, UI, type Default, type PatternState, type Confidential,
+  type CurrentPrincipal, type PerSpace, type PerUser, type RequiresOwner} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{
+  type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal
+}]>;
+interface Row { group:string; rank:number; title:string }
+interface State {
+  heads: PerSpace<Private<Default<Row[], []>>>;
+  messages: PerSpace<Private<Default<Row[], []>>>;
+  filter: PerUser<Private<Default<string, "all">>>;
+  selected: PerUser<Private<Default<string, "">>>;
+}
+const publish = handler<RequiresOwner<{ranks:number[]}>, Pick<State,"heads" | "messages">>(({ranks},s)=>{
+  for (const i of ranks) {
+    if (s.heads.find(h => h.rank === i) === undefined) {
+      s.heads.push({group:i === 64 ? "other" : "all",rank:i,title:"Head " + String(i)});
+      s.messages.push({group:"t",rank:i,title:"Message " + String(i)});
+    }
+  }
+});
+const select = handler<void, Pick<State,"selected">>((_,s)=>{s.selected="t";});
+export const Inbox = pattern((s:PatternState<State>)=>{
+  const {heads,messages,filter,selected} = s;
+  return {
+    publish:publish(s),
+    [UI]:<div>
+      <button onClick={select(s)}>Open</button>
+      {heads.filter(r=>r.group===filter).toSorted((a,b)=>b.rank-a.rank).slice(0,3).map(r=><p>{r.title}</p>)}
+      {messages.filter(r=>r.group===selected).toSorted((a,b)=>a.rank-b.rank).slice(0,2).map(r=><article>{r.title}</article>)}
+    </div>
+  };
+});
+"#;
+    let (dir, ..) = seed_board();
+    let (hash, lock, instance) = install_inbox_source(dir.path(), source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let mut writer = socket::authenticate(addr, 7, 1).await;
+    writer.instance = instance;
+    let mut publish = socket::browser_event(&writer, 7, hash, &[8; 32]);
+    let datum = |v| Datum::new(v, LabelDictionary::new().public());
+    let ranks = (0..65)
+        .map(|n| datum(Value::Number(Number::new(f64::from(n)))))
+        .collect();
+    publish.arguments.insert(0, datum(Value::Array(ranks)));
+    publish.handler = HandlerId(lock.exports.active["verb:entry#Inbox.publish"]);
+    send(&mut writer, &publish).await;
+    let outcome = receipt(&mut writer, &publish).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    drop(writer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Inbox.[UI]"];
+    let reader = socket::authenticate(addr, 7, 1).await;
+    let (mut tab, first) = socket::subscription(
+        reader,
+        installed::id(7).to_vec(),
+        instance.to_vec(),
+        false,
+        view,
+    )
+    .await;
+    assert!(contains(&first.rows, "Head 63"));
+    assert!(contains(&first.rows, "Head 61"));
+    assert!(!contains(&first.rows, "Head 60"));
+    assert!(!contains(&first.rows, "Head 64"));
+    assert!(!contains(&first.rows, "Message 0"));
+    let mut select = socket::browser_event(&tab, 7, hash, &[9; 32]);
+    select.handler = HandlerId(lock.handlers.active["entry#select"]);
+    select.arguments.clear();
+    send(&mut tab, &select).await;
+    let frame = expect_subscription_update(&mut tab, &[1], Some(9), "Message 0").await;
+    assert!(contains(&frame.deltas[0].delta, "Message 1"));
+    assert!(!contains(&frame.deltas[0].delta, "Message 2"));
+    deliver(first, frame);
+    // The other writer's space membership does not release these rows.
+    let mut other = socket::authenticate(addr, 7, 2).await;
+    other
+        .send(subscription(instance, view, 1, 10))
+        .await
+        .unwrap();
+    let reply = socket::receive(&mut other).await;
+    let ServerMessage::Refusal(refusal) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(refusal.request_id, 42);
+    assert_eq!(refusal.reason, Refusal::NotFound);
+    drop((tab, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+fn subscription(other: [u8; 32], view: u32, sub_id: u32, count: u32) -> Message {
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id,
         request_id: 41 + sub_id,
@@ -751,8 +880,18 @@ async fn subscribe_view(
         positions: None,
         include_changes: false,
     });
+    Message::Binary(request.encode().unwrap().into())
+}
+
+async fn subscribe_view(
+    browser: &mut socket::Socket,
+    other: [u8; 32],
+    view: u32,
+    sub_id: u32,
+    count: u32,
+) -> FirstMessage {
     browser
-        .send(Message::Binary(request.encode().unwrap().into()))
+        .send(subscription(other, view, sub_id, count))
         .await
         .unwrap();
     let first = socket::receive(browser).await;
