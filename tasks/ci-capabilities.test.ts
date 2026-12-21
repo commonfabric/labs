@@ -74,15 +74,36 @@ describe("ci capabilities", () => {
   };
 
   describe("cargo", () => {
-    it("fetches the runtime's dependencies and points every build at one target directory", async () => {
-      const { context, ran, where } = machine(false);
-      const opened = await CAPABILITIES.get("cargo")!.open(context);
-      expect(ran.at(-1)).toEqual(["cargo", "fetch", "--locked"]);
-      expect(where.at(-1)).toBe(`${Deno.cwd()}/runtime/core`);
+    it("fetches the runtime's dependencies and points every build at one target directory and toolchain", async () => {
+      const ran: [string, string | undefined][] = [];
+      const exec = (
+        command: string,
+        args: readonly string[],
+        options?: { cwd?: string },
+      ) => {
+        ran.push([[command, ...args].join(" "), options?.cwd]);
+        return Promise.resolve(
+          args[0] === "show"
+            ? "1.93.0-x86_64-unknown-linux-gnu (overridden by rust-toolchain.toml)\n"
+            : "",
+        );
+      };
+      const opened = await CAPABILITIES.get("cargo")!.open({
+        root: Deno.cwd(),
+        dryRun: false,
+        workDir: "/none",
+        exec,
+      });
+      const core = `${Deno.cwd()}/runtime/core`;
+      expect(ran.slice(-2)).toEqual([
+        ["cargo fetch --locked", core],
+        ["rustup show active-toolchain", core],
+      ]);
       expect(opened.env).toEqual(expect.objectContaining({
-        CARGO_TARGET_DIR: `${Deno.cwd()}/runtime/core/target`,
+        CARGO_TARGET_DIR: `${core}/target`,
         CARGO_PROFILE_DEV_DEBUG: "0",
         CARGO_INCREMENTAL: "0",
+        RUSTUP_TOOLCHAIN: "1.93.0-x86_64-unknown-linux-gnu",
       }));
     });
 

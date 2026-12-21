@@ -124,9 +124,9 @@ function scripted(machine: Machine, signal?: (stop: () => void) => void) {
       }
       if (command === "rustc") {
         const printed = args[1] === "sysroot"
-          ? `${machine.work}/sysroot\n`
+          ? `${machine.work}/toolchains/stable-h\n`
           : args[1] === "target-libdir"
-          ? `${machine.work}/sysroot/lib/rustlib/h/lib\n`
+          ? `${machine.work}/toolchains/stable-h/lib/rustlib/h/lib\n`
           : "host: h\n";
         return ended(0, printed);
       }
@@ -300,7 +300,7 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
 
 /** Gives the scripted machine's toolchain its coverage tools. */
 async function withCoverageTools(machine: Machine): Promise<void> {
-  const bin = path.join(machine.work, "sysroot/lib/rustlib/h/bin");
+  const bin = path.join(machine.work, "toolchains/stable-h/lib/rustlib/h/bin");
   await Deno.mkdir(bin, { recursive: true });
   await Deno.writeTextFile(path.join(bin, "llvm-profdata"), "");
   await Deno.writeTextFile(path.join(bin, "llvm-cov"), "");
@@ -374,9 +374,14 @@ describe("run", () => {
   ): Promise<Machine> {
     const work = await Deno.makeTempDir();
     made.push(work);
-    await Deno.mkdir(path.join(work, "sysroot/bin"), { recursive: true });
+    await Deno.mkdir(path.join(work, "toolchains/stable-h/bin"), {
+      recursive: true,
+    });
     if (!machine.noCargo) {
-      await Deno.writeTextFile(path.join(work, "sysroot/bin/cargo"), "");
+      await Deno.writeTextFile(
+        path.join(work, "toolchains/stable-h/bin/cargo"),
+        "",
+      );
     }
     return { root: `${work}/repository`, work, ...machine };
   }
@@ -783,10 +788,13 @@ describe("run", () => {
       // target directory and not the system one, and the toolchain's.
       const ours = () =>
         `/target/debug/deps:/target/debug:${work}/target/debug/build/sums/out:` +
-        `${work}/sysroot/lib/rustlib/h/lib`;
+        `${work}/toolchains/stable-h/lib/rustlib/h/lib`;
       const linux = await search("linux", { LD_LIBRARY_PATH: "/usr/lib/x" });
       expect(linux.LD_LIBRARY_PATH).toBe(`${ours()}:/usr/lib/x`);
-      expect(linux.CARGO).toBe(`${work}/sysroot/bin/cargo`);
+      expect(linux.CARGO).toBe(`${work}/toolchains/stable-h/bin/cargo`);
+      // As rustup does for what `cargo test` starts, so that a test starting
+      // Cargo builds with the same toolchain wherever it runs.
+      expect(linux.RUSTUP_TOOLCHAIN).toBe("stable-h");
       const planned = await search("linux", { LD_LIBRARY_PATH: "/usr/lib/x" }, {
         LD_LIBRARY_PATH: "/suite/lib",
       });

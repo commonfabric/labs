@@ -568,6 +568,7 @@ class Batch {
     }
     const build = builtFrom(this.#plan.targets, messages, exited, {
       CARGO: cargo,
+      ...rustupToolchain(toolchain.sysroot),
       ...this.#searchPath(
         { ...messages, linked: [...linked, ...messages.linked] },
         toolchain,
@@ -786,6 +787,19 @@ async function readOrNothing(at: string): Promise<string | undefined> {
   return await exists(at, { isFile: true })
     ? await Deno.readTextFile(at)
     : undefined;
+}
+
+/**
+ * What rustup gives everything `cargo test` starts: the name of the
+ * toolchain it chose, so that a test starting Cargo itself builds with that
+ * toolchain wherever it runs, rather than with the one its directory would
+ * choose. Rustup keeps each toolchain in a directory of that name under its
+ * `toolchains` directory; a toolchain it does not manage gives nothing.
+ */
+function rustupToolchain(sysroot: string): Record<string, string> {
+  return path.basename(path.dirname(sysroot)) === "toolchains"
+    ? { RUSTUP_TOOLCHAIN: path.basename(sysroot) }
+    : {};
 }
 
 /**

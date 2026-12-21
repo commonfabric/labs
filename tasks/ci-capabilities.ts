@@ -169,8 +169,11 @@ const toolchain = cargoCapability([".", "runtime/core"]);
  * without
  * debug information, which makes the binaries several times the size and
  * slower to link for nothing a run reads, and without incremental
- * compilation, whose files a run never reuses. Some of the runtime's tests
- * build with `--offline`, so it fetches every dependency the lockfile names.
+ * compilation, whose files a run never reuses. Builds sharing one target
+ * directory share one toolchain too, the one the runtime's workspace pins,
+ * wherever they run from: two releases of Cargo writing into one directory
+ * at once corrupt each other's work. Some of the runtime's tests build with
+ * `--offline`, so it fetches every dependency the lockfile names.
  */
 const cargo: LabsCapability = {
   ...toolchain,
@@ -179,8 +182,14 @@ const cargo: LabsCapability = {
   async open(context) {
     const opened = await toolchain.open(context);
     const core = path.join(context.root, "runtime/core");
+    let active: string | undefined;
     if (!context.dryRun) {
-      await execOf(context)("cargo", ["fetch", "--locked"], { cwd: core });
+      const exec = execOf(context);
+      await exec("cargo", ["fetch", "--locked"], { cwd: core });
+      // Rustup prints the toolchain's name, then why it chose it.
+      active = (await exec("rustup", ["show", "active-toolchain"], {
+        cwd: core,
+      })).trim().split(/\s+/)[0] || undefined;
     }
     return {
       ...opened,
@@ -189,6 +198,7 @@ const cargo: LabsCapability = {
         CARGO_TARGET_DIR: path.join(core, "target"),
         CARGO_PROFILE_DEV_DEBUG: "0",
         CARGO_INCREMENTAL: "0",
+        ...active === undefined ? {} : { RUSTUP_TOOLCHAIN: active },
       },
     };
   },
