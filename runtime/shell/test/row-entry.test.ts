@@ -61,6 +61,53 @@ async function install(dir: string) {
 }
 
 describe("Shipped row shell", () => {
+  for (const preview of [true, false]) {
+    it(
+      preview
+        ? "previews and joins without an instance in the invitation link"
+        : "joins directly without an instance in the invitation link",
+      async () => {
+        const owner = new SigningKey();
+        const seed = crypto.getRandomValues(new Uint8Array(32));
+        const guest = new SigningKey(seed);
+        await withDirectory(owner, guest.did, async (server, _, dir) => {
+          const link = await invite(server, owner);
+          link.searchParams.delete("instance");
+          const address = link.searchParams.get("address")!.replace(
+            /~space$/,
+            "~root",
+          );
+          const path = dirname(dir) + "/guest.key";
+          await Deno.writeFile(path, seed, { mode: 0o600 });
+          await chrome(async (page) => {
+            await page.goto(link.href);
+            const join = page.getByRole("button", {
+              name: "Join",
+              exact: true,
+            });
+            const start = preview
+              ? page.getByRole("button", { name: "Preview invitation" })
+              : join;
+            await start.click();
+            expect(page.url()).toBe(server.url + "/join");
+            await page.getByLabel("Identity key file").setInputFiles(path);
+            if (preview) {
+              await page.getByText(/Join as writer|Invitation unavailable/)
+                .waitFor();
+              expect(await page.locator("pre").innerText()).toContain(
+                "Role writer",
+              );
+              await join.click();
+            }
+            await page.waitForURL(
+              rowLocation(link, { address, embed: false }).href,
+            );
+          });
+        }, install);
+      },
+    );
+  }
+
   it("opens the owner's member, source and history panels on a signed space", async () => {
     const seed = crypto.getRandomValues(new Uint8Array(32));
     const owner = new SigningKey(seed);

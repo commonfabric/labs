@@ -792,7 +792,8 @@ export async function startRowShell(
   installTheme();
   const login = deviceLogin(initialDeviceLink, report);
   let joining: ReturnType<typeof browserRuntime> | undefined;
-  async function invitation(address: string, route?: string) {
+  let previewedInstance: string | undefined;
+  async function invitation(address: string) {
     const did = localSpace(address);
 
     joining ??= deployment().then((server) => browserRuntime(server, login))
@@ -804,12 +805,7 @@ export async function startRowShell(
       );
     const app = await joining;
     const remote = await app.connect(did);
-    return {
-      ...app,
-      did,
-      instance: route ?? await remote.driver.spaceInstance(),
-      remote,
-    };
+    return { ...app, did, remote };
   }
   try {
     if (history.state?.cfUpdate && !location.pathname.startsWith("/join")) {
@@ -842,16 +838,24 @@ export async function startRowShell(
       async preview(
         { address, instance: route, arguments: { secret, invitationId } },
       ) {
-        const { remote, instance } = await invitation(address, route);
-        return previewInvitation(remote, instance, invitationId, secret);
+        const { remote } = await invitation(address);
+        const terms = await previewInvitation(
+          remote,
+          route,
+          invitationId,
+          secret,
+        );
+        previewedInstance = terms.instance;
+        return terms;
       },
       async join(
         { address, instance: route, arguments: { secret, invitationId } },
       ) {
-        const { connect, principal, did, instance, remote } = await invitation(
-          address,
-          route,
-        );
+        const { connect, principal, did, remote } = await invitation(address);
+        // A direct join without a route needs the same authenticated preview.
+        const instance = route ?? previewedInstance ??
+          (await previewInvitation(remote, route, invitationId, secret))
+            .instance;
         const personal = await directoryFor(connect, principal);
         const target = membershipTarget(
           remote.driver,
