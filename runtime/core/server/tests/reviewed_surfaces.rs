@@ -411,6 +411,77 @@ async fn a_mounted_control_can_satisfy_a_named_field_contract() {
 }
 
 #[tokio::test]
+async fn a_review_of_a_signed_draft_survives_restart() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type RequiresIntegrity,
+  type TrustedActionUiContract, UI,
+} from "@commonfabric/pattern-language";
+type Field = Default<string, "">;
+type State = {
+  title: Default<string, "Room">;
+  draft: TrustedActionUiContract<Field, "Save", "Room">;
+  reviewed: TrustedActionUiContract<
+    RequiresIntegrity<Field, ["Room"]>, "Review", "Reviewer"
+  >;
+};
+const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  s.draft = detail.value;
+});
+const review = handler<{}, State>((_, s) => {
+  s.reviewed = s.draft;
+});
+export default pattern((s: PatternState<State>) => ({
+  save: save(s),
+  saved: s.reviewed,
+  [UI]: <div>
+    {s.title}
+    <cf-input data-ui-pattern="Room" data-ui-event-integrity="Room"
+      data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />
+    {s.draft}
+    <cf-button data-ui-pattern="Reviewer" data-ui-event-integrity="Reviewer"
+      data-ui-action="Review" discloses={[s.draft]} onClick={review(s)}>
+      Review
+    </cf-button>
+  </div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, mut browser, mut action) =
+        mount_source(dir.path(), false, endorse_plan, source).await;
+    let proof = sign(&action.payload(&mut browser).await, 1);
+    let draft = invoke(&mut browser, action.message(10, Some(proof))).await;
+    assert!(
+        matches!(draft.outcomes[0].kind, Outcome::Committed { .. }),
+        "{draft:?}"
+    );
+
+    action.review.verb_id = action.lock.handlers.active["entry#review"];
+    action.binding.action_node = 1;
+    action.binding.positions = draft.deltas[0].positions;
+    let mut message = action.message(11, None);
+    message.arguments = arguments(&Default::default()).unwrap();
+    refused(&invoke(&mut browser, message.clone()).await);
+    let mut payload = action.payload(&mut browser).await;
+    payload["action_node"] = json!("1");
+    payload["user_inputs"] = json!({});
+    payload["disclosed_digest"] = json!(hex::encode(content_hash(br#"[["1","committed"]]"#)));
+    message.client_event_id = vec![12; 32];
+    message.evidence = Some(sign(&payload, 1));
+    let review = invoke(&mut browser, message).await;
+    assert!(
+        matches!(review.outcomes[0].kind, Outcome::Committed { .. }),
+        "{review:?}"
+    );
+    drop((browser, owner));
+    server.stop().await;
+
+    let server = Server::start(dir.path(), 99).await;
+    action.assert_saved(&server, "committed").await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_client_12_strict_mode_refuses_unlisted_plans() {
     for settings in [
         json!({"require_plan_endorsement":true}),
