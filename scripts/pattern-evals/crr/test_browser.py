@@ -177,6 +177,17 @@ class BrowserChecks(unittest.TestCase):
             with self.subTest(plan=invalid):
                 self.assertEqual(browser.validated_probe(report(invalid)), {"probeError": "invalid_probe"})
 
+    def test_initial_browser_check_uses_the_initial_guest_contract(self):
+        pattern = self.item / "pattern"
+        pattern.mkdir()
+        (pattern / "main.tsx").write_text("export default {}")
+        for initial, later in (("native", "native-with-guest"), ("native-with-guest", "native")):
+            data = dict(report(probe()), guests=[dict(phase="compiler", actual=initial),
+                                                dict(phase="step3_compiler", actual=later)])
+            (self.item / "report.json").write_text(json.dumps(data))
+            item, = browser.discover_items(self.root)
+            self.assertEqual(item["expect_guest"], initial == "native-with-guest")
+
     def test_counts_missing_builds_and_does_not_use_stale_screenshots_on_infra(self):
         for path in (self.item / "pattern", self.item / "work/builder/pattern"):
             path.mkdir(parents=True)

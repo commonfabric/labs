@@ -13,7 +13,8 @@ sys.path.pop(0)
 
 DEFAULT_LABS = HERE.parents[2]
 CURRICULUM = Path("docs/plans/pattern-creation-eval/curriculum")
-CURRICULUM_ONLY = {"evaluation", "mustNotSee", "succeedsWhen", "liveUpgrade", "inspectModelRequests"}
+CURRICULUM_ONLY = {"evaluation", "mustNotSee", "succeedsWhen", "liveUpgrade",
+                   "inspectModelRequests", "recipeRequests", "mapInventoryVerbs"}
 PRIVATE = CURRICULUM_ONLY | {"changes", "primitives", "goals", "expect", "keeps", "notes",
                              "tries", "what", "surface"}
 

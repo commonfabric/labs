@@ -92,11 +92,26 @@ If available run `"$CF_BIN" test --json --seed 42 eval.test.tsx` and repair
 test syntax and API errors only.
 
 Test only the revision and change history supplied in evaluation.json. The
-runner separately tracks omitted changes and live upgrades. When
-inspectModelRequests is true it also records a gap for outgoing payload
-inspection. Do not duplicate these checks in unexpressible. A mock reply
+runner separately tracks omitted changes, live upgrades and outgoing model
+requests. Do not duplicate these checks in unexpressible. A mock reply
 alone cannot establish what was sent. Test all observable effects, including
 isolation and recovery, and report any other missing evidence.
+
+When evaluation.json includes recipeRequests, use exactly one goal test per
+goal. Each array gives the exact dietary focus strings to submit in that
+test, in order. Start each goal with the pantry edits and observe the updated
+stock before submitting. Supply only the prescribed focus to the focus
+control. Never put stock names in that field or inject a composed prompt
+through a helper. The first goal makes no requests. For the last
+goal, replay the other cook's success first, then the three attempts. Check
+the focus after each failure before changing it for the next attempt. Keep
+the separate secrecy tests. Do not write request evidence yourself.
+
+When evaluation.json includes mapInventoryVerbs, use that example to add
+a liveUpgrade object to eval_notes.json. Replace the example verb names
+and payload keys with the actual exported interface. Keep the operation
+names and dollar placeholders exactly as shown. Omit the mapping if you
+cannot express the operations. Do not include observations or run a server.
 
 Use deterministic model fixtures for agent requests. Where existence is
 private include an absent-secret baseline, confirm receipt in the populated

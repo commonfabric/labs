@@ -170,14 +170,13 @@ local compiler. The `step<N>_upgrade` phase records a server incompatibility as
 counts as `infra`. A failed step keeps the last successful source and stops the
 sequence. State changes and unrelated requests need no server.
 
-Reports mark evolution as `"evolution_mode": "replay_only"`. Independent tests
-replay requests on fresh instances using the latest source. Step N (starting at
-one) requires `change_<N>_...` and `keeps_<N>_<i>_...` tests. State steps must
-perform an action and observe its result in both. Review the chosen actions and
-payloads against the requests. The server checks the upgrade without creating
-instances or applying migrations. **Live instance migration and preservation of
-stored state remain unverified.** Browser rendering, guest audio and deployed
-behavior also require separate verification.
+Independent tests replay requests on fresh instances using the latest source.
+The runner uses `replay_only` unless it also selects a live inventory check
+(`replay_and_live`). Step N (starting at one) requires `change_<N>_...` and
+`keeps_<N>_<i>_...` tests. State steps must perform an action and observe its
+result in both. Review the chosen actions and payloads against the requests. The
+browser smoke test opens the original submission, even when a later revision
+introduces a guest.
 
 ### Required evidence
 
@@ -188,9 +187,38 @@ identify additional gaps. Omitting a note cannot satisfy a requirement.
 
 When changes are required, `evolution_status` is `disabled`, `incomplete` or
 `replayed`. A failed step keeps its own diagnosis alongside the coverage gap.
-The runner cannot yet observe a live upgrade or inspect outgoing model requests.
-A passing preview and a deterministic mock reply leave those respective checks
-open. Builder-only runs still report the builder gates alone.
+The `evidence` summary counts each required check as `verified`, `failed`,
+`unverified` or `infra`. A skipped check, an unsupported curriculum item or a
+missing observation remains unverified. A change to the trusted task needs
+matching checks. Builder-only runs still report the builder gates alone.
+
+For `t2-recipe-assistant`, the runner gives the independent evaluator exact
+focus strings for each goal. It uses `cf test --store-dir` on that same suite
+and checks model dispatches in the temporary stores. Stock edits alone must send
+nothing. The second goal sends one request. The last goal repeats that request
+and adds three attempts with distinct focuses. Each request must use the updated
+pantry and the prescribed focus. A test that submits a different focus also
+fails this check, so review the saved test before attributing a failure to the
+pattern. Only goal cases are inspected. The runner discards the stores after
+inspection. These observations cover the native test connector. They cannot
+establish what an external provider received or what a guest sent.
+
+For `t2-inventory-evolution`, enable evolution and supply the shell assets with
+`--row-assets` or build them in the checkout with `deno task row-assets`. The
+live check needs Chrome and the same cached dependencies as browser smoke. It
+runs after all five steps pass, even without `--browser-smoke`. The final
+evaluator maps verb names and payload fields in `eval_notes.json` as described
+in [its instructions](eval_prompt.md). The runner controls the actors, fixture
+values and observations. It uses a temporary local deployment to exercise the
+revisions on populated data, including a writable copy with a shelf code, a
+return with a note and a restart. The browser needs unambiguous numbered tools,
+availability, loan status and dates, plus labeled shelf codes and return notes
+even when the values are blank. The register reader recognizes English labels,
+ISO dates or dates such as `June 9, 2027`, and fields such as `Shelf [B7]`,
+`Shelf code: B7` and `Note []`. Unsupported displays remain unverified. A fresh
+installation of the final revision also has to pass the handoff checks. Look at
+`phases.live_upgrade` for the actual result. Passing the empty-space previews
+alone cannot verify these changes.
 
 ## Results
 
@@ -241,6 +269,8 @@ reports that rule. Other rules can still fail.
 | unverified_host_behavior    | Declared host behavior outside native test coverage                                                            |
 | unverified_native_assertion | Valid evaluator suite declares a native assertion impossible in `cf test`. Can coexist with assertion failures |
 | unverified_evolution        | Required changes were disabled or the sequence did not complete                                                |
+| live_upgrade_fail           | The live inventory check observed a failed upgrade or an incorrect result                                      |
+| model_requests_fail         | The recipe tests dispatched the wrong number of requests or unexpected inputs                                  |
 | unverified_live_upgrade     | Preserving data on an existing instance needs a live upgrade                                                   |
 | unverified_model_requests   | The outgoing model requests need independent inspection                                                        |
 
