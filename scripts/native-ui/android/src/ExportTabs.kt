@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -98,8 +99,8 @@ private fun comment(topic: Topic, text: String): JSONObject {
 }
 
 @Composable
-private fun heading(text: String) {
-    BasicText(text, style = TextStyle(ink, 24.sp, FontWeight.Bold))
+internal fun heading(text: String) {
+    BasicText(text, Modifier.semantics { heading() }, style = TextStyle(ink, 24.sp, FontWeight.Bold))
 }
 
 @Composable
@@ -111,6 +112,27 @@ internal fun button(title: String, enabled: Boolean = true, press: () -> Unit) {
             .clickable(enabled = enabled, role = Role.Button, onClick = press)
             .padding(16.dp),
         style = TextStyle(if (enabled) accent else Color.Gray, 16.sp, FontWeight.SemiBold)
+    )
+}
+
+@Composable
+internal fun authorInput(
+    prompt: String,
+    input: String,
+    enabled: Boolean,
+    singleLine: Boolean = false,
+    onChange: (String) -> Unit,
+) {
+    BasicText(prompt, style = TextStyle(ink, 16.sp))
+    BasicTextField(
+        value = input,
+        onValueChange = onChange,
+        enabled = enabled,
+        singleLine = singleLine,
+        textStyle = TextStyle(ink, 17.sp),
+        modifier = Modifier.fillMaxWidth()
+            .semantics { contentDescription = prompt }
+            .background(Color(0xFFF3F4F6), RoundedCornerShape(8.dp)).padding(16.dp)
     )
 }
 
@@ -127,16 +149,7 @@ private fun composer(
     var waiting by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var pending by remember { mutableStateOf<String?>(null) }
-    BasicText(prompt, style = TextStyle(ink, 16.sp))
-    BasicTextField(
-        value = input,
-        onValueChange = { input = it },
-        enabled = !waiting && pending == null,
-        textStyle = TextStyle(ink, 17.sp),
-        modifier = Modifier.fillMaxWidth()
-            .semantics { contentDescription = prompt }
-            .background(Color(0xFFF3F4F6), RoundedCornerShape(8.dp)).padding(16.dp)
-    )
+    authorInput(prompt, input, !waiting && pending == null) { input = it }
     val event = pending
     val title = when {
         waiting -> "Working…"

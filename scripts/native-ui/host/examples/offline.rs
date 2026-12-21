@@ -131,6 +131,7 @@ fn main() {
     assert_eq!(waiting["status"], "waiting");
     let queued = single(&offline, json!({"op":"queued"}));
     assert_eq!(queued["calls"][0]["event"], waiting["event"]);
+    assert_eq!(queued["calls"][0]["status"], "waiting");
     assert_eq!(notice.receive(), Some(queued));
     drop(offline);
     let live = open(&online);
@@ -159,7 +160,7 @@ fn main() {
         assert_eq!(snapshot["calls"][0]["event"], waiting["event"]);
         assert_eq!(snapshot["calls"][0]["status"], "uncertain");
     }
-    println!("Disconnected queue observer saw peer enqueue and settlement");
+    println!("Disconnected observer saw the waiting event and the list return to empty");
     let result = single(
         &live,
         json!({"op":"outcome","address":add,"args":{"event":waiting["event"]}}),

@@ -208,6 +208,7 @@ private struct OfflineRequests: View {
     let session: FabricSession
     let directory: URL
     @Environment(\.dismiss) private var close
+    @State private var loading = true
     @State private var calls: [QueuedCall]?
     @State private var title = ""
     @State private var message = ""
@@ -276,6 +277,8 @@ private struct OfflineRequests: View {
                                 }
                             }
                         }
+                    } else if loading {
+                        ProgressView("Loading offline requests…")
                     } else { Text("Offline requests unavailable") }
                 }
             }
@@ -284,7 +287,9 @@ private struct OfflineRequests: View {
         .frame(minWidth: 420, minHeight: 440)
         #endif
         .task {
+            loading = true
             defer {
+                loading = false
                 operation?.cancel()
                 title = ""
                 message = ""
@@ -293,6 +298,7 @@ private struct OfflineRequests: View {
             do {
                 for try await items in try session.queuedCalls() {
                     guard !Task.isCancelled else { return }
+                    loading = false
                     calls = items
                 }
             } catch {

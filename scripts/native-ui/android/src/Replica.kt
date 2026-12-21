@@ -12,10 +12,10 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -297,10 +297,10 @@ internal object Replica {
         val context = activity.applicationContext
         val enabled = sealed(context, slot).baseFile.exists()
         Column(
-            modifier = Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
+            modifier = Modifier.imePadding().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            BasicText("Private storage on this device")
+            heading("Private storage on this device")
             BasicText(
                 if (enabled) "Remove the local key and any replica the app can open."
                 else "Allow the app to retain eligible data here when the deployment permits it."
@@ -328,7 +328,7 @@ internal object Replica {
                     "Session closed."
                 }
             }
-            BasicText(state.status)
+            if (state.status.isNotEmpty()) BasicText(state.status)
             if (session.attached && enabled && !state.closing && !state.busy) {
                 key(session) { OfflineRequests(activity.filesDir, session) }
             }
@@ -336,26 +336,31 @@ internal object Replica {
     }
 }
 
+// No snapshot yet means loading. A snapshot with no list means withdrawal.
+private data class QueueSnapshot(val items: List<QueuedCall>?)
+
 @Composable
 private fun OfflineRequests(files: File, session: Session) {
     val data = remember { FabricData(session) }
     val owner = LocalLifecycleOwner.current
-    val calls by produceState<List<QueuedCall>?>(null, data, owner) {
+    val snapshot by produceState<QueueSnapshot?>(null, data, owner) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            value = null
             try {
-                data.queuedCalls().collect { value = it }
-            } finally {
+                data.queuedCalls().collect { value = QueueSnapshot(it) }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 value = null
+                throw cancelled
             }
         }
     }
-    BasicText("Offline requests")
-    val items = calls
-    if (items == null) {
-        BasicText("Offline requests unavailable")
-    } else {
+    heading("Offline requests")
+    val items = snapshot?.items
+    when {
+        snapshot == null -> BasicText("Loading offline requests…")
+        items == null -> BasicText("Offline requests unavailable")
         // The draft and the action scope expire with the reader's list.
-        RequestForm(files, data, items)
+        else -> RequestForm(files, data, items)
     }
 }
 
@@ -392,8 +397,7 @@ private fun RequestForm(files: File, data: FabricData, items: List<QueuedCall>) 
             else "Connect to prepare offline additions."
         }
     }
-    BasicText("Book title")
-    BasicTextField(value = title, onValueChange = { title = it }, enabled = ready, singleLine = true)
+    authorInput("Book title", title, ready, singleLine = true) { title = it }
     button("Queue title", ready && title.isNotBlank()) {
         val text = title
         perform {

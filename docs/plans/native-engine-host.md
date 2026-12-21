@@ -201,6 +201,12 @@ globals among the names checked. The checks leave other script memory unexamined
   callbacks. Verify a changed and withdrawn fixture in the iPhone
   simulator. Repeat the Android check with the live fictional board.
 
+On an Android 36 emulator the reader prepared a reading list addition
+online. With the server route removed, the app restarted, queued one book
+and restarted again. The list showed the same waiting event. After the
+route returned, the book appeared once. The Swift loopback fixture queued
+an empty title, observed the corresponding refusal and dismissed it.
+
 The implemented output path uses a bounded worker, encrypted SQLite images
 and an independent queue of explicitly prepared scalar calls. The store
 partitions by deployment and delegated reader. A matching complete first

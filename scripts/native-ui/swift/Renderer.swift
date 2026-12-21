@@ -472,7 +472,11 @@ private struct DesktopReader: View {
                            to: folder.appendingPathComponent("session.json"))
         let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
         let session = try FabricSession(folder.path, replica: key)
-        defer { _ = ui_session_forget_replica(session.handle) }
+        var erased = false
+        defer {
+            // Retry cleanup on any failed check in the disposable fixture.
+            if !erased { _ = ui_session_forget_replica(session.handle) }
+        }
         let address = try ReadingRoute.load(root)
         var updates = try session.queuedCalls().makeAsyncIterator()
         guard try await updates.next()?.isEmpty == true else { throw FabricError.invalidInterface }
@@ -491,7 +495,9 @@ private struct DesktopReader: View {
             guard item.status == "refused" else { throw FabricError.invalidInterface }
             try await session.dismissQueued(item)
             guard try await updates.next()?.isEmpty == true else { throw FabricError.invalidInterface }
-            print("Swift observed and dismissed a failed queued request")
+            erased = ui_session_forget_replica(session.handle)
+            guard erased else { throw FabricError.unavailable }
+            print("Swift observed and dismissed a refused request and erased the local replica")
             return
         }
         throw FabricError.withdrawn
