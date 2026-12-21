@@ -37,6 +37,7 @@ import {
   readLocation,
   rowLocation,
   showUnconfirmed,
+  startSession,
 } from "../src/row/mod.ts";
 import { registrationStatus } from "../src/row/panels.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
@@ -130,7 +131,7 @@ function browser(href = "https://shell.invalid/") {
       defaultView: view,
     },
     history: {
-      replaceState(state: unknown, _title: string, url: string) {
+      replaceState(state: unknown, _title: string, url = location.href) {
         writes.push(state, url);
         location.href = url;
         entries[0] = location.href;
@@ -356,6 +357,43 @@ describe("registrationStatus()", () => {
       ready: true,
     });
   });
+});
+
+describe("startSession()", () => {
+  for (const failure of ["registration", "subscription", undefined]) {
+    const title = failure === "registration"
+      ? "releases enrollment on failed invitation startup before pagehide"
+      : failure
+      ? "preserves the connected runtime for recovery during subscription"
+      : "releases a connected runtime on pagehide";
+    it(title, async () => {
+      const { device } = await linked();
+      using page = browser(link);
+      let stops = 0;
+      const stage = (name: string) =>
+        name === failure ? Promise.reject(new Error(name)) : Promise.resolve();
+      const boot = startSession({
+        device,
+        deployment: { base: page.location, identity: space },
+        listen: () => () => {
+          stops++;
+        },
+        peer: {
+          connect: () => stage("registration"),
+          subscribeFresh: () => stage("subscription"),
+          discard() {},
+          replace() {},
+          send: () => false,
+        },
+        display() {},
+      });
+      if (failure) await expect(boot).rejects.toThrow(failure);
+      else await boot;
+      expect(stops).toBe(failure === "registration" ? 1 : 0);
+      globalThis.dispatchEvent(new Event("pagehide"));
+      expect(stops).toBe(1);
+    });
+  }
 });
 
 describe("identityConnections()", () => {
