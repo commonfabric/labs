@@ -124,45 +124,55 @@ once, and every page that reads it reads it the same way.
   | Part | Form |
   | --- | --- |
   | Path | `/join`, with nothing after it |
-  | `address` | The canonical address of the space's `~space` instance, which the strict reader accepts ([ADDR-20](18-addresses.md)), with no token after it |
+  | `address` | The canonical address of the space's `~space` instance, which the strict reader accepts ([ADDR-12](18-addresses.md)), with no token after it |
   | `invite` | The invitation's identifier (SHARE-3), as 32 lowercase hexadecimal digits |
   | `instance` | Optional. The identifier of the space instance the issuer saw, as 64 lowercase hexadecimal digits |
   | Fragment | The secret (SHARE-6) in unpadded base64url, at least 16 bytes long, and the text that encoding the decoded bytes again produces |
 
-  The query holds these parameters and no others, each once. `address`
-  alone names the deployment that holds the space
+  The query holds these parameters and no others, each once, and a
+  _redeemer_ (the page that previews and redeems the link: the shell, CFS,
+  or a web client) refuses a link with any other parameter or with one
+  repeated. `address` alone names the deployment that holds the space
   ([ADDR-3](18-addresses.md#the-authority)); the origin the link is
   written on names nothing. A page that is not the top-level page of its
   tab reads no join link.
-- **SHARE-27.** A page that reads a join link replaces the URL in the
-  address bar and in history with `/join` before it checks the link, so a
-  link it refuses leaves nothing behind either. It refuses the whole link
-  when any part fails SHARE-26. Every page that reads a join link, which
-  is the shell, Weaver, CFS, and a link domain, checks exactly what
-  SHARE-26 says of the parts it reads, no more and no fewer, so that a
-  link one of them accepts the others accept. The shell redeems a link
-  only for an address whose authority is its own host and port. A _web
-  client_, such as Web Weaver, is a client on a fixed origin that serves
-  `/join` for addresses on other hosts. It checks the same grammar, and
-  redeems a link only for an authority it supports: for any other it says
-  so and offers no way to continue (SHARE-28). Until the
-  person joins, dismisses the invitation, or the copy's window ends, the
-  shell keeps the link, with its secret, in the tab's session storage, so
-  that a reload or the screens that make an identity do not lose it. The
-  window is an hour, or the invitation's expiry once a preview has shown
-  it, whichever ends first. The shell reads that copy only on a `/join`
-  page that has no query and no fragment, and any other start of the
-  shell in the tab removes it.
-- **SHARE-28.** A _carrier_ is a page or server on another origin, such
-  as a link domain, that brings a person from a join link to where it is
-  redeemed. It sends the link on with `address`, `invite`, and `instance`,
-  when present, written again in that order and every other parameter
-  dropped, so a messaging app that adds its own parameters to a link does
-  not break it. It sends the secret to one destination, fixed in its own
-  configuration and never taken from the link: `/join` on a web client
-  it names (SHARE-27), or `/join` at the origin of the address's
-  authority. It may also hand the link to Weaver as `fbrc://join` with
-  the same query and fragment. A carrier takes one of two shapes:
+- **SHARE-27.** A page that reads a join link removes its query and
+  fragment from the address bar and from history before it checks the
+  link, so a link it refuses leaves nothing behind either; the shell
+  leaves `/join`. A redeemer refuses the whole link when any part fails
+  SHARE-26, and every redeemer checks exactly what SHARE-26 says, no more
+  and no fewer, so that a link one of them accepts the others accept. A
+  _receiver_ passes a link on rather than redeeming it: a link-domain
+  carrier (SHARE-28), or Weaver, to which iOS hands a universal link
+  straight from a chat app with that app's own parameters, such as
+  `fbclid`, added. A receiver drops every parameter SHARE-26 does not
+  name, refuses a link with a parameter repeated, checks the rest as
+  SHARE-26 says, and writes the query again with `address`, `invite`, and
+  `instance`, when present, in that order. The shell and CFS redeem a link
+  only for an address whose authority is their own server's host and port.
+  A _web client_, such as Web Weaver, is a client on a fixed origin that
+  serves `/join` for addresses on other hosts. It checks the same grammar,
+  and redeems a link only for an authority it supports: for any other it
+  says so and offers no way to continue (SHARE-28). Until the person
+  joins, dismisses the invitation, or the copy's window ends, the shell
+  keeps the link, with its secret, in the tab's session storage, so that a
+  reload or the screens that make an identity do not lose it. The window
+  is an hour, or the invitation's expiry once a preview has shown it,
+  whichever ends first. The shell reads that copy only on a `/join` page
+  that has no query and no fragment, and any other start of the shell in
+  the tab removes it.
+- **SHARE-28.** A _carrier_ is a page or server on another origin, such as
+  a link domain, that brings a person from a join link to where it is
+  redeemed. It is a receiver (SHARE-27), so a messaging app that adds its
+  own parameters to a link does not break it. It sends the secret to one
+  destination, fixed in its own configuration and never taken from the
+  link: `/join` on a web client it names (SHARE-27), or `/join` at the
+  origin of the address's authority. It may also hand the link to Weaver
+  as `fbrc://join` with the same query and fragment. A carrier may serve
+  the link on paths of its own beside `/join`, such as
+  `https://fbrc.social/open`, by which the person has already asked for
+  Weaver; each such path reads the same query and fragment. A carrier
+  takes one of two shapes:
 
   - A _redirect carrier_ checks the query as SHARE-26 says and answers
     with an HTTP redirect to its destination. It serves no page that runs
@@ -170,14 +180,19 @@ once, and every page that reads it reads it the same way.
     fragment, and keeps it across a redirect whose target has none.
   - A _page carrier_ reads the fragment in its page, which a static site
     such as `https://fbrc.social` needs because it cannot redirect on a
-    query. The page makes no network connection, which its content
-    security policy enforces, and runs only script that policy names by
-    its hash. It removes the query and the fragment from the address bar
-    before it checks them, as SHARE-27 says. It sends the secret nowhere
-    but to its destination or to Weaver. It may ask the person before it
-    continues, and does when continuing in the browser might spend a
-    single-use invitation on an identity the person will not keep, such
-    as one made in a browser beside an installed Weaver.
+    query. The page sends nothing that carries the link: it makes no
+    fetch, XMLHttpRequest, or beacon, and sends no referrer. Its content
+    security policy blocks connections that script opens, and lets run
+    only script that it names by its hash. It removes the query and the
+    fragment from the address bar before it checks them, as SHARE-27 says,
+    with one exception: in an in-app browser it cannot hand the link off
+    from any other way, it may leave the link in the address bar so that
+    the app's own "Open in browser" carries it out. It then says so, and
+    offers to copy the link. It sends the secret nowhere but to its
+    destination or to Weaver. It may ask the person before it continues,
+    and does when continuing in the browser might spend a single-use
+    invitation on an identity the person will not keep, such as one made
+    in a browser beside an installed Weaver.
 
   Whatever connects to the address's host checks that host against a
   fixed list, and for a host not on it says the link is not one it
@@ -194,11 +209,12 @@ once, and every page that reads it reads it the same way.
   the canonical address as one percent-encoded component
   ([ADDR-21](18-addresses.md)), and its query holds at most `panel`, one
   of `members`, `history`, and `inspector`. It has no fragment. A page
-  that reads it accepts only a URL that writing the same address and
-  panel produces again, and a carrier writes it again the same way. It
-  opens the space only for a principal that has a role there. A web
-  client's counterpart is `/space?address=<address>`, whose one parameter
-  is the canonical address, and which it reads by the same rule.
+  that reads it accepts only a URL that writing the same address and panel
+  produces again, compared after percent-decoding, so `~` and `%7E` are
+  the same, and a carrier writes it again the same way. It opens the space
+  only for a principal that has a role there. A web client's counterpart
+  is `/space?address=<address>`, whose one parameter is the canonical
+  address, and which it reads by the same rule.
 
 ### Redemption
 

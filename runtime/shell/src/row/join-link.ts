@@ -146,6 +146,34 @@ function restore(storage: Pending, now: number) {
   storage.removeItem(pendingKey);
 }
 
+/** Checks every part of a join link as SHARE-26 says. */
+function readJoinLink(url: URL, topLevel: boolean) {
+  const fragment = url.hash.slice(1);
+  const address = url.searchParams.get("address");
+  const id = url.searchParams.get("invite");
+  const instance = url.searchParams.get("instance");
+  if (
+    url.pathname !== "/join" || !topLevel || !address || !id ||
+    !/^[0-9a-f]{32}$/.test(id) ||
+    (instance !== null && !/^[0-9a-f]{64}$/.test(instance)) ||
+    url.searchParams.size !== (instance ? 3 : 2) ||
+    !/^[A-Za-z0-9_-]+$/.test(fragment)
+  ) throw new Error("Invalid invitation");
+  const target = parseAddressStrict(address);
+  if (target.entity?.kind !== "spaceInstance" || target.tokens.length) {
+    throw new Error("Invalid invitation target");
+  }
+  const secret = Uint8Array.fromBase64(fragment, { alphabet: "base64url" });
+  if (
+    secret.length < 16 ||
+    secret.toBase64({ alphabet: "base64url", omitPadding: true }) !== fragment
+  ) {
+    secret.fill(0);
+    throw new Error("Invalid invitation");
+  }
+  return { address, id, instance, secret };
+}
+
 /**
  * Consumes a row join URL synchronously before boot. The query contains only
  * the address of `~space`, its optional public route and the invitation ID. The fragment is the
@@ -177,29 +205,15 @@ export function consumeRowJoin(
     : undefined;
   if (!saved) storage.removeItem(pendingKey);
   const url = saved ? new URL(saved.link, opened) : opened;
-  const fragment = url.hash.slice(1);
-  const address = url.searchParams.get("address");
-  const id = url.searchParams.get("invite");
-  const instance = url.searchParams.get("instance");
-  if (
-    url.pathname !== "/join" || page.top !== page.self || !address || !id ||
-    !/^[0-9a-f]{32}$/.test(id) ||
-    (instance !== null && !/^[0-9a-f]{64}$/.test(instance)) ||
-    url.searchParams.size !== (instance ? 3 : 2) ||
-    !/^[A-Za-z0-9_-]+$/.test(fragment)
-  ) throw new Error("Invalid invitation");
-  const target = parseAddressStrict(address);
-  if (target.entity?.kind !== "spaceInstance" || target.tokens.length) {
-    throw new Error("Invalid invitation target");
+  let parts;
+  try {
+    parts = readJoinLink(url, page.top === page.self);
+  } catch (error) {
+    // A copy that fails again would refuse every reload until its window ends.
+    storage.removeItem(pendingKey);
+    throw error;
   }
-  const secret = Uint8Array.fromBase64(fragment, { alphabet: "base64url" });
-  if (
-    secret.length < 16 ||
-    secret.toBase64({ alphabet: "base64url", omitPadding: true }) !== fragment
-  ) {
-    secret.fill(0);
-    throw new Error("Invalid invitation");
-  }
+  const { address, id, instance, secret } = parts;
   const link = url.pathname + url.search + url.hash;
   let until = saved?.until ?? now + pendingWindowMs;
   function keep(expires: number) {

@@ -26,7 +26,11 @@ export function rowLocation(base: URL, state: RowLocation) {
   return url;
 }
 
-/** Reads only a location the canonical writer could produce. */
+/**
+ * Reads only a location the canonical writer could produce, compared after
+ * percent-decoding, since a chat app or a carrier may escape a character such
+ * as `~` that the writer leaves bare (SHARE-29).
+ */
 export function readLocation(url: URL): RowLocation {
   const embed = url.pathname.startsWith("/.embed/");
   const address = decodeURIComponent(url.pathname.split("/").at(-1)!);
@@ -36,7 +40,10 @@ export function readLocation(url: URL): RowLocation {
     panel !== "inspector"
   ) throw new Error("Unknown panel");
   const state: RowLocation = { address, embed, ...(panel ? { panel } : {}) };
-  if (rowLocation(url, state).href !== url.href) {
+  if (
+    decodeURIComponent(rowLocation(url, state).href) !==
+      decodeURIComponent(url.href)
+  ) {
     throw new Error("Invalid row location");
   }
   return state;

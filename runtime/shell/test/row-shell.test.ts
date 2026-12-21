@@ -1156,6 +1156,30 @@ describe("Row shell browser", () => {
     expect(page.session.size).toBe(0);
   });
 
+  it("removes a saved copy that fails its checks on the first reload", () => {
+    const session = new Map([[
+      "cf-row-join",
+      JSON.stringify({ link: "/join?invite=" + invitationId, until: 10 }),
+    ]]);
+    using _page = browser("https://shell.invalid/join", session);
+    const { client } = invitations();
+    expect(() => consumeRowJoin(client, globalThis, undefined, 0)).toThrow(
+      "Invalid invitation",
+    );
+    expect(session.size).toBe(0);
+  });
+
+  it("reads a space link whose address escapes a character the writer leaves bare (SHARE-29)", () => {
+    const root = address.replace(/~space$/, "~root");
+    const written = rowLocation(new URL("https://shell.invalid/"), {
+      address: root,
+      embed: false,
+    });
+    expect(written.pathname).toContain("~root");
+    const escaped = new URL(written.href.replace("~root", "%7Eroot"));
+    expect(readLocation(escaped)).toEqual({ address: root, embed: false });
+  });
+
   it("round-trips one canonical address beside panel and embedding state (ADDR-21)", () => {
     const state = {
       address: address + "/a%2Fb",
