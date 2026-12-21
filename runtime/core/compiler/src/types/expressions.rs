@@ -892,9 +892,10 @@ impl Ty {
     }
 }
 
-fn is_const(t: &TSType) -> bool {
+pub(crate) fn is_const(t: &TSType) -> bool {
     let TSType::TSTypeReference(r) = t else {
         return false;
     };
-    matches!(&r.type_name,TSTypeName::IdentifierReference(i) if i.name=="const")
+    r.type_arguments.is_none()
+        && matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const")
 }

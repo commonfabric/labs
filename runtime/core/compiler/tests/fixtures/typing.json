@@ -113,6 +113,10 @@
     [
       "Unresolved type",
       "const x=Number(1) as const"
+    ],
+    [
+      "Unresolved type",
+      "const x=1 as const<string>"
     ]
   ],
   "storage": [
