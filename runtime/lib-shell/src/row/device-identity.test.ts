@@ -3,9 +3,17 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { binaryRecords } from "@commonfabric/client/host";
-import type { Bytes } from "@commonfabric/client/protocol";
+import {
+  type Bytes,
+  coseSign1,
+  encodeControl,
+} from "@commonfabric/client/protocol";
 
 import { RowDriver } from "../../../client/src/driver/mod.ts";
+import {
+  rememberServerKey,
+  SessionSockets,
+} from "../../../client/src/host/session-sockets.ts";
 import {
   decodeDelegation,
   detachDelegation,
@@ -105,6 +113,123 @@ describe("DeviceIdentity", () => {
     await expect(device.reviewBatch([], "Review", "")).rejects.toThrow(
       "Missing review details",
     );
+  });
+
+  /**
+   * Opens a login and then a device on one connection, as the shell shares
+   * it, and returns the device's handshake with the `welcome` the server
+   * sent it. With `keep`, the login keeps the deployment's key when its own
+   * `welcome` arrives, as a session does once it has verified it.
+   */
+  async function deviceOnSharedConnection(keep: boolean) {
+    const root = new SigningKey();
+    const server = new SigningKey();
+    const start = BigInt(Date.now());
+    const expires = start + 86_400_000n;
+    const device = await DeviceIdentity.link(
+      { getItem: () => null, removeItem: () => {} },
+      () => Promise.resolve(root),
+      expires,
+      () => Promise.resolve(),
+      () => start,
+    );
+    const wire = Object.assign(new EventTarget(), {
+      url: "wss://example.org/ws",
+      readyState: Number(WebSocket.OPEN),
+      bufferedAmount: 0,
+      binaryType: "arraybuffer",
+      send() {},
+      close() {},
+    });
+    const deliver = (control: Parameters<typeof encodeControl>[0]) =>
+      wire.dispatchEvent(
+        new MessageEvent("message", { data: encodeControl(control).buffer }),
+      );
+    const challenge = {
+      kind: "challenge" as const,
+      nonce: new Uint8Array(16),
+      identity: server.did,
+      time: start,
+      offers: ["base", "release-session"],
+      requires: ["base"],
+    };
+    const welcome = {
+      kind: "welcome" as const,
+      offers: ["base", "release-session"],
+      maxSessions: 3,
+      principal: root.did,
+      expires,
+      renewalNonce: new Uint8Array(16),
+      retryWindowMs: 1n,
+      limits: { message: 1, window: 1, eventsPerSecond: 1 },
+      token: new Uint8Array(32),
+    };
+    const pool = new SessionSockets(() => wire as unknown as WebSocket);
+    const url = new URL(wire.url);
+    const login = pool.open(url, true);
+    deliver(challenge);
+    login.send(encodeControl({
+      kind: "open",
+      clientKind: "row",
+      understands: ["base", "release-session"],
+      requires: ["base"],
+      clientNonce: new Uint8Array(16),
+      signingKey: root.publicKey,
+      signature: coseSign1(new Uint8Array(3309)),
+      chain: [],
+    }));
+    // The server sends its key in the first welcome of a connection alone.
+    const first = {
+      ...welcome,
+      session: 0,
+      serverKey: server.publicKey,
+      serverSignature: new Uint8Array(3309),
+    };
+    deliver(first);
+    if (keep) rememberServerKey(login, first);
+    // The device waits for the login's release, and then takes its
+    // connection.
+    login.close();
+    deliver({ kind: "closing", reason: "restart", session: 0 });
+    const channel = pool.open(url);
+    deliver(challenge);
+    const handshake = device.open(
+      new URL("https://example.org"),
+      server.did,
+      challenge,
+    );
+    channel.send(encodeControl(handshake.message));
+    const later = {
+      ...welcome,
+      session: 1,
+      serverSignature: server.sign(
+        welcomeStatement(handshake.message.clientNonce, root.did),
+      ),
+    };
+    deliver(later);
+    return { handshake, later, channel, pool };
+  }
+
+  it("verifies a welcome with no key on a connection whose first session kept the key", async () => {
+    const { handshake, later, channel, pool } = await deviceOnSharedConnection(
+      true,
+    );
+
+    // The welcome passes the signature check and reaches the next one,
+    // which wants a feature this welcome does not offer.
+    expect(() => handshake.accept(later, channel)).toThrow("d52-compact");
+    pool.close();
+  });
+
+  it("refuses a welcome with no key on a connection whose first session kept none", async () => {
+    const { handshake, later, channel, pool } = await deviceOnSharedConnection(
+      false,
+    );
+
+    expect(() => handshake.accept(later, channel)).toThrow(
+      "Invalid device session",
+    );
+    pool.close();
   });
 
   describe("statements a host signs elsewhere", () => {

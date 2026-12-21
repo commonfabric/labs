@@ -229,6 +229,10 @@ reads them only after it has sent `welcome`.
   The signature is a field of its own, with no key ahead of it. A
   connection's first `welcome` carries the deployment's public key in
   another field, and a later `welcome` on that connection does not. A
+  client keeps that key for the connection, and not for one session of
+  it: a later session on the connection verifies its `welcome` with the
+  key the first session verified, whichever part of the client opened
+  each. A
   client that holds the deployment's identity checks that the key is the
   one the identity is derived from, verifies the signature with it, and
   ends the connection where either fails.

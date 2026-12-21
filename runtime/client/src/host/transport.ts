@@ -24,6 +24,7 @@ import {
   signInvocation,
   signSave,
 } from "../trusted/interaction.ts";
+import { rememberServerKey, welcomeServerKey } from "./session-sockets.ts";
 import { baselineMode } from "../protocol/binary.ts";
 import {
   type Bytes,
@@ -641,12 +642,13 @@ export function authenticateSocket(
             identity,
             nonce,
             message.principal,
-            message.serverKey,
+            welcomeServerKey(socket, message),
             message.serverSignature,
           )
         ) {
           throw new Error("Invalid deployment signature");
         }
+        rememberServerKey(socket, message);
         const binding = checkedWelcome(bytes, 0, anchor, message.offers);
         schedule(message.expires, message.renewalNonce);
         bindSigningSocket(socket, message, binding, key, options.spaceKeys);

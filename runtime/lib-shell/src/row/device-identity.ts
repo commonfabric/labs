@@ -14,6 +14,10 @@ import {
   type Welcome,
 } from "@commonfabric/client/protocol";
 
+import {
+  rememberServerKey,
+  welcomeServerKey,
+} from "../../../client/src/host/session-sockets.ts";
 import { bindSigningSocket } from "../../../client/src/host/transport.ts";
 import {
   checkedWelcome,
@@ -94,8 +98,6 @@ const actions = {
 } as const;
 const utf8 = new TextEncoder();
 
-/** The deployment's key that each socket's first `welcome` carried. */
-const serverKeys = new WeakMap<WebSocket, Welcome["serverSignature"]>();
 type StoragePort = Pick<Storage, "getItem" | "removeItem">;
 
 /** Authenticator prompt scoped to a single issuance or revocation. */
@@ -469,15 +471,13 @@ export class DeviceIdentity {
             identity,
             clientNonce,
             expectedPrincipal,
-            welcome.serverKey ?? (socket && serverKeys.get(socket)),
+            welcomeServerKey(socket, welcome),
             welcome.serverSignature,
           )
         ) {
           throw new Error("Invalid device session");
         }
-        if (socket && welcome.serverKey) {
-          serverKeys.set(socket, welcome.serverKey);
-        }
+        rememberServerKey(socket, welcome);
         const anchor = sessionAnchor(
           identity,
           challenge.nonce,

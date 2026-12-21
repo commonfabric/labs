@@ -4,7 +4,11 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { SessionSockets } from "../../src/host/session-sockets.ts";
+import {
+  rememberServerKey,
+  SessionSockets,
+  welcomeServerKey,
+} from "../../src/host/session-sockets.ts";
 import {
   type Bytes,
   coseSign1,
@@ -105,6 +109,83 @@ function fixture() {
   }
   return { open, peers, pool };
 }
+
+/** The key a server sends in the first `welcome` of a connection. */
+const serverKey = new Uint8Array(1952).fill(7);
+
+/**
+ * Opens a login and then a device on one connection, as the shell does. With
+ * `keep`, the login keeps the key of its `welcome` while it is in session, as
+ * a session does once it has verified that `welcome`.
+ */
+function loginThenDevice(keep = false) {
+  const { open, peers } = fixture();
+  const login = open(true);
+  const [remote] = peers;
+  remote.authenticate(0, { serverKey });
+  const first = decodeControl(login.received[0]);
+  if (first.kind !== "welcome") throw new Error("Expected a welcome");
+  if (keep) rememberServerKey(login.channel, first);
+  login.channel.close();
+  remote.acknowledge(0);
+  const device = open();
+  remote.authenticate(1);
+  const later = decodeControl(device.received[0]);
+  if (later.kind !== "welcome") throw new Error("Expected a welcome");
+  return { login: login.channel, device: device.channel, first, later, open };
+}
+
+describe("welcomeServerKey()", () => {
+  it("returns the key that a welcome carries", () => {
+    const { login, first } = loginThenDevice();
+
+    expect(welcomeServerKey(login, first)).toEqual(serverKey);
+  });
+
+  it("returns undefined for a later welcome where no session kept the key", () => {
+    const { device, later } = loginThenDevice();
+
+    expect(later.serverKey).toBeUndefined();
+    expect(welcomeServerKey(device, later)).toBeUndefined();
+  });
+
+  it("returns the key that the connection's first session kept, for a later session", () => {
+    const { device, later } = loginThenDevice(true);
+
+    expect(welcomeServerKey(device, later)).toEqual(serverKey);
+  });
+
+  it("returns undefined for a session on another connection", () => {
+    const { later, open } = loginThenDevice(true);
+    const other = open(true).channel;
+
+    expect(welcomeServerKey(other, later)).toBeUndefined();
+  });
+
+  it("returns the key kept for a socket that carries one session", () => {
+    const socket = new EventTarget() as WebSocket;
+    const { first, later } = loginThenDevice();
+    rememberServerKey(socket, first);
+
+    expect(welcomeServerKey(socket, later)).toEqual(serverKey);
+  });
+
+  it("returns undefined for a welcome with no key and no socket", () => {
+    const { later } = loginThenDevice();
+
+    expect(welcomeServerKey(undefined, later)).toBeUndefined();
+  });
+});
+
+describe("rememberServerKey()", () => {
+  it("keeps no key from a welcome that carries none", () => {
+    const { device, later, open } = loginThenDevice();
+    rememberServerKey(device, later);
+    const third = open().channel;
+
+    expect(welcomeServerKey(third, later)).toBeUndefined();
+  });
+});
 
 describe("SessionSockets", () => {
   describe("instance members", () => {

@@ -6,8 +6,48 @@ import {
   decodeControl,
   encodeControl,
   encodeRelease,
+  type Welcome,
 } from "../protocol/session.ts";
 import { decodeFailure, encodeFailure } from "../trusted/interaction.ts";
+
+/**
+ * The deployment's key that a connection's first `welcome` carried, once a
+ * session has verified that `welcome`. A session socket is filed under the
+ * connection that carries it, and any other socket under itself.
+ */
+const serverKeys = new WeakMap<object, Bytes>();
+
+/** Returns what stands for the connection that carries `socket`. */
+function connectionOf(socket: WebSocket): object {
+  return socket instanceof Channel ? socket.connection ?? socket : socket;
+}
+
+/**
+ * Returns the deployment's key for a `welcome` that `socket` received. A
+ * server sends its key in the first `welcome` of a connection and in no
+ * later one (CONN-9), so the sessions that share a connection share the key
+ * that the first of them verified.
+ */
+export function welcomeServerKey(
+  socket: WebSocket | undefined,
+  welcome: Welcome,
+): Bytes | undefined {
+  return welcome.serverKey ??
+    (socket && serverKeys.get(connectionOf(socket)));
+}
+
+/**
+ * Keeps the key of a verified `welcome` for the later sessions of the
+ * connection that carries `socket`.
+ */
+export function rememberServerKey(
+  socket: WebSocket | undefined,
+  welcome: Welcome,
+) {
+  if (socket && welcome.serverKey) {
+    serverKeys.set(connectionOf(socket), welcome.serverKey);
+  }
+}
 
 /** Shares a deployment's ordered connections between independently proved
  * sessions (CONN-24). Each caller receives a binary socket with its own
@@ -117,6 +157,14 @@ class Channel extends EventTarget implements WebSocket {
   /** The queued byte count across all sessions on this connection. */
   get bufferedAmount() {
     return this.#wire?.bufferedAmount ?? 0;
+  }
+
+  /**
+   * What stands for the connection that carries this session, which other
+   * sessions on it share. A session that has ended has none.
+   */
+  get connection(): object | undefined {
+    return this.#wire;
   }
 
   /** @inheritDoc */
