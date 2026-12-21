@@ -43,6 +43,57 @@ fn source_locations_and_save_boundary() {
 #[test]
 fn rejected_before_execution() {
     for (from, to, line, message) in [
+        ("countedOnce =", "countedOnce: number =", 4, "omit"),
+        ("(t) =>", "(t: string) =>", 4, "test parameter"),
+        ("(t) =>", "(t): string =>", 4, "test function"),
+        ("ada =", "ada: number =", 5, "omit"),
+        ("tasting =", "tasting: number =", 7, "omit"),
+        ("({ read }) =>", "({ read }: number) =>", 13, "unannotated"),
+        ("({ read }) =>", "({ read }): number =>", 13, "Number"),
+        (
+            "[{ name: \"plum\", votes: 1 }]",
+            "(rows: string) => true",
+            17,
+            "unannotated",
+        ),
+        (
+            "[{ name: \"plum\", votes: 1 }]",
+            "rows => rows.every((row: number) => true)",
+            17,
+            "unannotated",
+        ),
+        (
+            "[{ name: \"plum\", votes: 1 }]",
+            "rows => rows.every((row): string => true)",
+            17,
+            "String",
+        ),
+        ("votes: 1", "votes: (1 as string)", 17, "pure"),
+        (
+            "[{ name: \"plum\", votes: 1 }]",
+            "rows => 1 === 2",
+            17,
+            "no overlap",
+        ),
+        (
+            "[{ name: \"plum\", votes: 1 }]",
+            "rows => true !== false",
+            17,
+            "no overlap",
+        ),
+        (
+            "[{ name: \"plum\", votes: 1 }]",
+            "rows => 'one' === 'two'",
+            17,
+            "no overlap",
+        ),
+        (
+            "tasting.tally, [{ name: \"plum\", votes: 1 }]",
+            "button('Add flavor').authorshipState, 'verfied'",
+            17,
+            "verified",
+        ),
+        ("hours: 25", "hours: 25, hours: 1", 18, "duplicate"),
         (".vote,", ".vtoe,", 13, "vtoe"),
         ("flavor: \"fig\"", "flavor: 42", 16, "String"),
         ("flavor: \"fig\"", "taste: \"fig\"", 16, "taste"),

@@ -43,6 +43,12 @@ test. Inside the callback, declare
 principals and applied patterns with `const`, bind the pattern's inputs,
 and return the steps in order.
 
+Leave the test constant, test callback, principals, applied patterns and
+callback parameters unannotated. The compiler infers their types from the
+step and the pattern's exports. A pure callback can declare a result of
+`string`, `number` or `boolean`. Both the returned expression and the use
+of that result must match. Omit other result annotations and assertions.
+
 Save this example as `vote.test.ts` beside the tasting fixture's `main.tsx`.
 
 ```ts

@@ -11,6 +11,7 @@ import {
   checkGroup,
   collectPathsByScope,
   excludedByManifest,
+  localImporters,
   main,
   MODULE_EXTENSIONS,
   runTypecheck,
@@ -20,8 +21,13 @@ import {
   UNCHECKED_TREES,
   type UncheckedTree,
 } from "./typecheck.ts";
-import { collectPatternFiles, isPatternSource } from "./pattern-files.ts";
+import {
+  collectPatternFiles,
+  collectRowFiles,
+  isPatternSource,
+} from "./pattern-files.ts";
 import { repositoryFiles } from "./repository-files.ts";
+import { compiledRowTest } from "./test-topology/compiled-row.ts";
 import { readWorkspaceMembers } from "./workspace-tests.ts";
 
 const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
@@ -100,6 +106,8 @@ describe("typecheck", () => {
 
       const checked = [...(await collectPathsByScope(REPO_ROOT)).values()]
         .flat();
+      const { sources, tests } = await collectRowFiles(REPO_ROOT);
+      const native = new Set([...sources, ...tests]);
       const declared = await readWorkspaceMembers(
         join(REPO_ROOT, "deno.jsonc"),
       );
@@ -112,15 +120,42 @@ describe("typecheck", () => {
       const uncovered = (await repositoryFiles(REPO_ROOT)).filter((file) =>
         MODULE_EXTENSIONS.includes(extname(file)) &&
         !dropped.some((pattern) => pattern.test(file)) &&
+        !native.has(file) &&
         !checked.some((checkPath) => covers(checkPath, file)) &&
         !excuses(file)
       );
       expect(uncovered).toEqual([]);
     });
 
-    it("checks compiled sources together and leaves the archive out", async () => {
+    it("checks browser modules and shared contracts and leaves the archive out", async () => {
       const scopes = await collectPathsByScope(REPO_ROOT);
-      expect(scopes.get("patterns")).toEqual(["patterns"]);
+      const paths = scopes.get("patterns")!;
+      const { sources, tests } = await collectRowFiles(REPO_ROOT);
+      expect(tests.length).toBeGreaterThan(0);
+      expect(tests.filter((file) => !compiledRowTest(file))).toEqual([]);
+      expect(paths).toContain("patterns/examples/guest-counter/guest.ts");
+      expect(paths).toContain(
+        "patterns/showcase/iframe-impossible-machine/guest.tsx",
+      );
+      expect(paths).toContain("patterns/showcase/iframe-guests.test.mts");
+      expect(paths).toContain("patterns/showcase/guest-actions.mts");
+      expect(paths).toContain(
+        "patterns/showcase/iframe-impossible-machine/flow.cjs",
+      );
+      expect(paths).toContain("patterns/examples/guest-counter/guest.js");
+      expect(paths).toContain("patterns/examples/guest-counter/contract.ts");
+      const checked = new Set([
+        ...paths,
+        ...localImporters(REPO_ROOT, paths).keys(),
+      ]);
+      expect(checked.has("patterns")).toBe(false);
+      expect(tests.filter((file) => checked.has(file))).toEqual([]);
+      expect(sources.filter((file) => checked.has(file))).toEqual(
+        sources.filter((file) =>
+          file.endsWith("/contract.ts") &&
+          paths.includes(join(dirname(file), "guest.js"))
+        ),
+      );
       expect(scopes.has("patterns-legacy")).toBe(false);
       for (const tree of ["patterns", "patterns-legacy"]) {
         expect(await collectPatternFiles(join(REPO_ROOT, tree))).toEqual([]);

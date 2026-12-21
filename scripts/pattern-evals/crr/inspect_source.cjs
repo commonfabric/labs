@@ -63,7 +63,7 @@ function inspect(file) {
     ts.ScriptTarget.Latest,
     true,
   );
-  const info = { dependencies: [], guest: false };
+  const info = { dependencies: [], imports: [], runtime: [], guest: false };
   graph.set(file, info);
   const names = bindings(source, [language]);
   function error(at, message) {
@@ -82,7 +82,10 @@ function inspect(file) {
         "Disallowed import: " + (spec ?? "nonliteral specifier"),
       );
     }
-    if (/\.[cm]?[jt]sx?$/i.test(local)) info.dependencies.push(local);
+    if (/\.[cm]?[jt]sx?$/i.test(local)) {
+      info.dependencies.push(local);
+      return local;
+    }
   }
   for (const d of source.parseDiagnostics) {
     error(d.start, ts.flattenDiagnosticMessageText(d.messageText, " "));
@@ -129,10 +132,24 @@ function inspect(file) {
       if (imported(node.expression, names) === "guest") info.guest = true;
     }
     if (spec) {
-      check(
+      const local = check(
         node.getStart(source),
         ts.isStringLiteralLike(spec) ? spec.text : undefined,
       );
+      if (
+        local && (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+      ) {
+        info.imports.push(local);
+        const clause = node.importClause;
+        const items = (clause?.namedBindings ?? node.exportClause)?.elements;
+        const onlyTypes = clause?.isTypeOnly || node.isTypeOnly ||
+          (!clause?.name && items?.length && items.every((n) => n.isTypeOnly));
+        if (!onlyTypes) info.runtime.push(local);
+      } else if (local && ts.isCallExpression(node)) {
+        // Report guests reached by import() even when native compilation
+        // rejects the expression. Keep these modules in the browser check.
+        info.runtime.push(local);
+      }
     }
     ts.forEachChild(node, visit);
   }
@@ -232,18 +249,47 @@ function inspectTests(source) {
   if (!tests.length) errors.push("No exported evaluator tests");
 }
 
-for (const file of files) if (/\.tsx?$/.test(file)) inspect(file);
-const seen = new Set();
-function usesGuest(file) {
-  if (seen.has(file) || !graph.has(file)) return false;
-  seen.add(file);
-  const info = graph.get(file);
-  return info.guest || info.dependencies.some(usesGuest);
+function reachable(roots, edges = "imports") {
+  const seen = new Set(roots);
+  for (const file of seen) {
+    for (const dep of graph.get(file)[edges]) seen.add(dep);
+  }
+  return seen;
+}
+
+const modules = files.filter((file) => /\.(?:[cm]?[jt]s|[jt]sx)$/.test(file));
+for (const file of modules) inspect(file);
+const entry = graph.has("main.tsx") ? "main.tsx" : "main.ts";
+const roots = graph.has(entry) ? [entry] : [];
+const native = reachable([
+  ...roots,
+  ...modules.filter((file) => /\.test\.tsx?$/.test(file)),
+]);
+// A submission has one pattern entry. Keep auxiliary modules that neither
+// the pattern nor its tests load under the offline workspace check.
+function shared(file) {
+  return path.basename(file) === "contract.ts" &&
+    available.has(path.join(path.dirname(file), "guest.js"));
+}
+// Evaluation removes the builder's tests. Their private helpers no longer
+// have an importer, and there is no browser check in the evaluator phase.
+const browser = evaluate
+  ? []
+  : modules.filter((file) => !native.has(file) || shared(file));
+for (const file of reachable(browser, "dependencies")) {
+  if (native.has(file) && !shared(file)) {
+    errors.push(
+      `Browser code imports native module ${file}. Share contract.ts instead.`,
+    );
+  }
 }
 console.log(
   JSON.stringify({
     errors,
-    guest: usesGuest(graph.has("main.tsx") ? "main.tsx" : "main.ts"),
+    guest: [...reachable(roots, "runtime")].some((file) =>
+      graph.get(file).guest
+    ),
+    browser,
     tests,
   }),
 );

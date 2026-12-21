@@ -40,12 +40,11 @@ two executables in `runtime/core/target/debug`. Set `CF_BIN` and `COMPILER_BIN`
 to override them. A missing tool triggers a locked Cargo build with a temporary
 target directory, which may need dependency downloads. A standalone `bin/cf` can
 be used. The checkout's self-building shim writes inside Labs, so the runner
-bypasses it. Before Deno runs, the TypeScript parser checks submitted TS/TSX
-files and reachable modules. Only relative files inside the pattern,
-`@commonfabric/pattern-language` and its `/test` entry are allowed. Computed
-dynamic imports fail this gate. The temporary workspace mirrors every Labs
-member with absolute symlinks and preserves relative lock keys, root aliases and
-compiler options. Both JSX sources point to the pattern language. Deno uses a
+bypasses it. The TypeScript parser checks imports in submitted modules. Only
+relative files inside the pattern, `@commonfabric/pattern-language` and its
+`/test` and `/guest` entries are allowed. Computed dynamic imports fail this
+gate. The temporary workspace mirrors every Labs member with absolute symlinks
+and preserves relative lock keys, root aliases and compiler options. Deno uses a
 private lock copy, `--frozen=true`, `--cached-only`, no local node_modules and
 `DENO_NO_REMOTE=1`. The OS also blocks network access via macOS sandbox-exec or
 Linux unshare with a network namespace. A machine that cannot provide this
@@ -132,15 +131,19 @@ scripts and binary assets. Symlinks are rejected, and agent inputs, tool
 configs, evaluator outputs and locks are excluded. The runner supplies the lock
 separately during evolution.
 
-The runner typechecks every submitted TS/TSX file, compiles main.tsx with
-`--init-lock root.lock`, and runs the submitted native tests. Native compilation
-success permits independent testing even when another gate failed. A separate
-evaluator writes eval.test.tsx and eval_notes.json. Only its test is copied onto
-fresh pattern sources for execution. Each test must apply the imported pattern
-and return a step array with an assertion. Every goal needs a test. Every
-secrecy obligation requires distinct `secrecy_<i>_a` and `secrecy_<i>_b` cases.
-Goal, secrecy and keeps indices start at zero. Review the saved assertions for
-semantic adequacy, including whether only the secret differs.
+Rust checks `main.tsx`, the submitted native tests and their imports. Deno
+checks browser code and any auxiliary modules outside those import graphs. Both
+check a shared `contract.ts` beside `guest.js` when the pattern imports it.
+Browser code cannot import other native modules. A submission with only native
+files skips Deno. The runner compiles `main.tsx` with `--init-lock root.lock`
+and runs the submitted tests. Native compilation success permits independent
+testing even when another gate failed. A separate evaluator writes eval.test.tsx
+and eval_notes.json. Only its test is copied onto fresh pattern sources for
+execution. Each test must apply the imported pattern and return a step array
+with an assertion. Every goal needs a test. Every secrecy obligation requires
+distinct `secrecy_<i>_a` and `secrecy_<i>_b` cases. Goal, secrecy and keeps
+indices start at zero. Review the saved assertions for semantic adequacy,
+including whether only the secret differs.
 
 Evolution starts after the initial checks pass and stops at the first failed
 step. Reports mark downstream steps as skipped. State and nothing require
@@ -178,9 +181,11 @@ toward the verdict alongside infrastructure and subsequent checks. Each
 snapshot. The saved pattern includes the final lock if compilation succeeded.
 
 `summary.json` and `summary.md` aggregate tier and spec pass rates, elapsed
-phase totals, exact rule counts and expected versus observed guest usage.
-Surface mismatches are review flags. Review every guest, including expected
-ones, against the
+phase totals, exact rule counts and expected versus observed guest usage. Guest
+detection follows runtime imports from the pattern entry, including literal
+`import()` calls even when the compiler rejects them. Type-only imports and
+reference directives do not count as guest usage. Surface mismatches are review
+flags. Review every guest, including expected ones, against the
 [native view backlog](../../../docs/plans/pattern-creation-eval/native-view-gaps.md).
 Use `guest_fallback.json` and the guest's actual inputs, verbs and controls to
 identify the smallest part that needs a frame. Histograms include diagnostic
@@ -197,7 +202,7 @@ reports that rule. Other rules can still fail.
 | Bucket                      | Meaning                                                                                                        |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | infra                       | Tool, sandbox, model process, crash or malformed native report                                                 |
-| typecheck                   | Disallowed imports or authoring type errors                                                                    |
+| typecheck                   | Invalid imports, syntax or types in browser and auxiliary modules, or an import or syntax error in native code |
 | compiler                    | Missing entry or rejected native compilation                                                                   |
 | builder_test                | Missing, uncompilable or failing submitted tests                                                               |
 | goal_fail                   | Failed independent goal assertion                                                                              |

@@ -54,6 +54,14 @@ same names would share that lineage.
 With no arguments the binary runs one isolated request using framed standard
 input and output. The filesystem mode calls `compile_in_process` directly.
 
+`commonfabric-compiler --check-tests FILE...` compiles each named native test
+and its imported patterns. It reports diagnostics for every failing file or the
+total number of cases on success. It writes no plans and runs no steps. Use
+`bin/cf test patterns/` from the repository root to execute them.
+`deno task check-row-patterns` uses both `--compile` and `--check-tests`. The
+library's `check_types` alone cannot detect errors in lowering or plan
+verification.
+
 ## Module exchange declarations
 
 `check_types` returns subject-independent templates in each defining module's
