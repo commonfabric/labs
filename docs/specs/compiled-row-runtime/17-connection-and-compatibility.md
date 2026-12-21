@@ -221,9 +221,11 @@ reads them only after it has sent `welcome`.
   1. Resolve the address with signing coordinates (request 1).
   2. Describe the resolved entity, using the owning instance for an
      owned row (request 2).
-  3. Subscribe to the described `[UI]` view (request 3) only for an
-     instance, an owned row or an export matching both the ID and kind
-     of that view. The subscription starts with an empty cursor, a
+  3. Subscribe to the selected presentation (request 3). An instance
+     or an owned row selects `[UI]`. An explicit export selects `[UI]` or
+     a named presentation such as `[UI.terminal]` only when both its ID
+     and kind match the described export. Without a matching presentation
+     the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
      positions.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
