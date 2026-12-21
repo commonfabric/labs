@@ -1139,6 +1139,23 @@ describe("Row shell browser", () => {
     expect(session.size).toBe(0);
   });
 
+  it("leaves no copy when a dismissal lands during a preview", async () => {
+    using page = browser(link + "#" + fragment);
+    const { client, terms } = invitations();
+    const answer = Promise.withResolvers<typeof terms>();
+    const join = consumeRowJoin(
+      { ...client, preview: () => answer.promise },
+      globalThis,
+      undefined,
+      0,
+    )!;
+    const preview = join.preview();
+    join.cancel();
+    answer.resolve({ ...terms, expires: 500n });
+    await preview;
+    expect(page.session.size).toBe(0);
+  });
+
   it("round-trips one canonical address beside panel and embedding state (ADDR-21)", () => {
     const state = {
       address: address + "/a%2Fb",

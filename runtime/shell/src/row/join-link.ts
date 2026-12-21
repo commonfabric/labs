@@ -109,7 +109,7 @@ function invitation(
       const request = begin();
       try {
         const terms = await client.preview({ view: "invitation", ...request });
-        keep(Number(terms.expires));
+        if (active) keep(Number(terms.expires));
         return terms;
       } catch {
         throw new Error("Invitation unavailable");
