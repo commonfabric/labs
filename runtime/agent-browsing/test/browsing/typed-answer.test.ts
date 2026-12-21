@@ -66,6 +66,13 @@ describe("typed-answer", () => {
           maxItems: 51,
         }).error,
       ).toContain("maxItems");
+      expect(
+        parseTypedAnswerSchema({
+          type: "list",
+          items: { type: "boolean" },
+          maxItem: 1,
+        }).error,
+      ).toContain("maxItems");
       expect(parseTypedAnswerSchema({ type: "enum", values: [] }).error)
         .toContain("enum");
     });

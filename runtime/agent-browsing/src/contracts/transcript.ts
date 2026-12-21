@@ -75,10 +75,6 @@ export interface HarnessTranscriptPairing {
  * A provider rejects history whose tool calls and tool results do not pair, so
  * this is the invariant a durable session transcript must hold before it is
  * advertised as reusable or sent to a model.
- *
- * `nativeModelToolResults` are excluded: they are provider-side results already
- * embedded in the assistant message, and the Responses projection does not turn
- * them into a call that needs a partner.
  */
 export const inspectHarnessTranscriptPairing = (
   transcript: readonly HarnessTranscriptMessage[],

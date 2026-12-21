@@ -372,6 +372,11 @@ export class BrowsingSessions {
       text: this.#holdCards(grant.text, `want:${grant.want}`),
     }));
     // The number that only the grant's words hold is discarded with it.
+    options.consentEnds?.addEventListener(
+      "abort",
+      () => this.#discardCards(),
+      { once: true },
+    );
     options.standingGrantEnds?.addEventListener(
       "abort",
       () => this.#discardCards(),
@@ -472,6 +477,9 @@ export class BrowsingSessions {
       [...names].map(async (name) => {
         const result = await this.#host.perform({
           session: name,
+          ...(this.#holdsAccountData(name)
+            ? { holdsAccount: true as const }
+            : {}),
           operation: { action: "session-close" },
         });
         if (result.status === "ok" || result.status === "session-ended") {
@@ -1009,7 +1017,7 @@ export class BrowsingSessions {
 
   /** Gives back the count of a need whose search came to no outcome. */
   releaseTaskNeed(): void {
-    this.#taskNeeds -= 1;
+    if (this.#taskNeeds > 0) this.#taskNeeds--;
   }
 
   /**

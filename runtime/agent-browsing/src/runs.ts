@@ -60,6 +60,9 @@ export type Call = (
   responsePosition?: number,
 ) => Promise<Observation>;
 
+/** A confirmed model failure is distinct from losing the trusted host. */
+export class ModelFailure extends Error {}
+
 /** Only a main agent can finish with prose. */
 export interface RunHost {
   run(
@@ -114,8 +117,8 @@ export class Runs {
     if (!role.admitted) throw new Error("The prompt exceeds the role ceiling");
     const calls = new Set<Promise<Observation>>();
     const invoke: Call = async (name, input, position) => {
-      const result = await role.call(name, input, position);
-      if (history) {
+      const record = (view: unknown) => {
+        if (!history) return;
         const call = id();
         history.push({
           role: "assistant",
@@ -129,10 +132,22 @@ export class Runs {
           role: "tool",
           toolName: name,
           toolCallId: call,
-          content: JSON.stringify(result.view),
+          content: JSON.stringify(view),
         });
+      };
+      try {
+        const result = await role.call(name, input, position);
+        record(result.view);
+        return result;
+      } catch (error) {
+        if (signal.aborted && error === signal.reason) {
+          record({
+            status: "interrupted",
+            message: "The effect is unknown. Do not repeat this action.",
+          });
+        }
+        throw error;
       }
-      return result;
     };
     try {
       signal.throwIfAborted();
@@ -317,12 +332,17 @@ export class Runs {
       const system = [READING_RUN_SYSTEM_PROMPT, READING_RUN_GUIDANCE].join(
         "\n",
       );
-      await this.#run({ role: "main", sessions, reading: slot }, site, held, {
-        run,
-        system,
-        task,
-        role: "reading",
-      }, signal);
+      try {
+        await this.#run({ role: "main", sessions, reading: slot }, site, held, {
+          run,
+          system,
+          task,
+          role: "reading",
+        }, signal);
+      } catch (error) {
+        if (signal.aborted || !(error instanceof ModelFailure)) throw error;
+        return outcome;
+      }
       outcome = slot.given
         ? { id: run, status: "found", ...slot.given, observed }
         : { id: run, status: "none", observed };

@@ -14,11 +14,11 @@ different host protocol.
 
 Exchange UTF-8 JSON lines, at most 32 MiB each. A request in either direction
 has `id` (unique nonempty string), `method` and object `params`. Return
-`{"id":"…","result":…}` or `{"id":"…","error":"failed"}`. A notification
-`{"withdraw":"…"}` cancels that callback, including a pending request to the
-person. Route replies by ID. Keep pumping both pipes during every callback,
-including multiple concurrent model runs. Treat a refused frame, lost pipe or
-uncertain action as a failure. Never retry an effect on a new process.
+`{"id":"…","result":…}` or `{"id":"…","error":"refused"}`. A notification
+`{"withdraw":"…"}` cancels that request in either direction, including a pending
+request to the person. Route replies by ID. Keep pumping both pipes during every
+callback, including multiple concurrent model runs. Treat a refused frame, lost
+pipe or uncertain action as a failure. Never retry an effect on a new process.
 
 The runner opens the job with authenticated inputs. For example, a direct
 command for a person whose Weaver supports minted reading scopes opens with
@@ -137,10 +137,13 @@ or named session access in this mode.
   its starting context. Positions must increase between responses. Omit the
   field when the event cannot be verified. Each such call then observes all
   earlier results. Verify the session and complete label before dispatch. A
-  completed run returns `{status:"completed",labelAssumed:false,answer?}`. Apply
-  the lower of the job budget and `maxModelTurns` when present. Only the main
-  run returns prose. Finish subagents when a validated answer returns
-  `done:true`. Discard all other subagent prose.
+  completed run returns `{status:"completed",labelAssumed:false,answer?}`. For a
+  confirmed model failure return `{status:"failed",labelAssumed:false}`. A
+  failed reading model records an unsuccessful need. A broken transport or
+  unverified label ends the job. Apply the lower of the job budget and
+  `maxModelTurns` when present. Only the main run returns prose. Finish
+  subagents when a validated answer returns `done:true`. Discard all other
+  subagent prose.
 
 Both `start` and `tool` return `{outcome,label,labelAssumed:false,done}`. Only
 `outcome` goes back over TOOL-40. Its owner-private envelope confines it to the

@@ -4,6 +4,7 @@ import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { serve } from "../main.ts";
 import { Channel } from "../src/channel.ts";
 
 function object(value: unknown) {
@@ -34,6 +35,54 @@ const verified = { labelAssumed: false, label: { confidentiality: [] } };
 const page = { url: "https://bakery.example/shop", title: "Today" };
 
 describe("Browsing on private pipes", () => {
+  it("bounds an asynchronous reply and cancels a blocked read", async () => {
+    let canceled = false;
+    const input = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            JSON.stringify({
+              id: "one",
+              method: "openConsole",
+              params: { person },
+            }) + "\n",
+          ),
+        );
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    let wrote = false;
+    await expect(serve(input, (bytes) => {
+      wrote = true;
+      return bytes.length;
+    }, 256)).rejects.toThrow();
+    expect(wrote).toBe(false);
+    expect(canceled).toBe(true);
+  });
+
+  it("decodes a split multibyte frame and handles short writes", async () => {
+    const id = "🍞";
+    const data = new TextEncoder().encode(
+      JSON.stringify({ id, method: "openConsole", params: { person } }) + "\n",
+    );
+    const input = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of data) controller.enqueue(new Uint8Array([byte]));
+        controller.close();
+      },
+    });
+    const output: number[] = [];
+    await serve(input, (bytes) => {
+      const slice = bytes.subarray(0, 11);
+      for (const byte of slice) output.push(byte);
+      return slice.length;
+    });
+    expect(JSON.parse(new TextDecoder().decode(new Uint8Array(output))).id)
+      .toBe(id);
+  });
+
   it("withdraws a pending model and rejects its subsequent calls", async () => {
     const { channel, next } = pipes();
     channel.receive({
@@ -92,6 +141,49 @@ describe("Browsing on private pipes", () => {
     channel.close();
   });
 
+  it("withdraws the specified start without closing the channel", async () => {
+    const { channel, next } = pipes();
+    channel.receive({
+      id: "open",
+      method: "open",
+      params: {
+        person,
+        job: "j",
+        taskRole: "direct-command",
+        task: "Check hours",
+        browsingScope: "shop",
+        browserHost: { sessions: true },
+        givenMore: false,
+        authorizedBy: "intent-1",
+      },
+    });
+    await next();
+    channel.receive({
+      id: "begin",
+      method: "start",
+      params: {
+        ...verified,
+        call: "first",
+        observedOutput: false,
+        input: { request: true },
+      },
+    });
+    const receipt = await next();
+    channel.receive({ id: receipt.id, result: true });
+    const model = await next();
+    expect(model.method).toBe("run");
+    channel.receive({ withdraw: "unrelated" });
+    channel.receive({ withdraw: "begin" });
+    expect(await next()).toEqual({ withdraw: model.id });
+    channel.receive({
+      id: "again",
+      method: "message",
+      params: { words: "Stop", authorizedBy: "intent-2" },
+    });
+    expect(await next()).toEqual({ id: "again", result: "Stop" });
+    channel.close();
+  });
+
   it("allows only public handles on an unnamed page and stops reading at handoff", async () => {
     const { channel, next } = pipes();
     channel.receive({ id: "one", method: "openConsole", params: { person } });
@@ -105,7 +197,7 @@ describe("Browsing on private pipes", () => {
       }],
     });
     const handle = "held:address";
-    const input = { action: "open", urlHandle: handle };
+    const input = { action: "open", urlHandle: " " + handle + " " };
     const referent = { ...verified, handle, text: page.url };
     channel.receive({
       id: "private",

@@ -77,7 +77,6 @@ import {
 } from "../cfc-browsing.ts";
 import type {
   BrowsingNeedReason,
-  BrowsingNeedReceipt,
   BrowsingSourceLeftOut,
 } from "../contracts/browsing-receipt.ts";
 import {
@@ -299,25 +298,25 @@ export const stateNeedTool: HarnessToolDefinition<
     // had read. A receipt carries the label of what the tool tells the agent,
     // since it records the same outcome.
     const record = (
-      outcome: BrowsingNeedReceipt["outcome"],
       confidentiality: readonly CfcConfClause[],
-      detail: {
-        evidence?: unknown[];
-        reason?: BrowsingNeedReason;
-        leftOut?: SourceLeftOut[];
-      } = {},
+      result:
+        | {
+          outcome: "released" | "none";
+          evidence?: unknown[];
+          leftOut?: SourceLeftOut[];
+        }
+        | { outcome: "refused" | "failed"; reason: BrowsingNeedReason },
     ) =>
       sessions.receipt({
         type: "need",
         at: new Date().toISOString(),
         run: context.runId,
         need,
-        outcome,
-        ...detail,
+        ...result,
         label: { confidentiality: [...confidentiality] },
       });
     const uncounted = async (): Promise<StateNeedToolOutput> => {
-      await record("refused", [], { reason: "count" });
+      await record([], { outcome: "refused", reason: "count" });
       return fail(
         "refused",
         `this run has counted ${MAX_TASK_RELEASES} needs to its task, and counts no more`,
@@ -331,7 +330,7 @@ export const stateNeedTool: HarnessToolDefinition<
     let answering: NeedAnswering;
     if ("read" in source) {
       if (!sessions.readsInScopes) {
-        await record("refused", [], { reason: "reading-unavailable" });
+        await record([], { outcome: "refused", reason: "reading-unavailable" });
         return fail(
           "refused",
           "this run's browser host cannot read a value at a site",
@@ -344,7 +343,7 @@ export const stateNeedTool: HarnessToolDefinition<
         releasedToSiteAtom(person, source.site),
       ) ?? (pc.every(caveatsAlone) ? [...pc] : undefined);
       if (taskLabel === undefined) {
-        await record("refused", [], { reason: "label" });
+        await record([], { outcome: "refused", reason: "label" });
         return fail(
           "not_allowed",
           "you hold what is not the person's alone to release to that site, so nothing you ask for goes there",
@@ -378,7 +377,8 @@ export const stateNeedTool: HarnessToolDefinition<
           (id) => sessions.holdsConsent(id),
         );
         if (verdict === undefined) {
-          await record("refused", outcome.confidentiality, {
+          await record(outcome.confidentiality, {
+            outcome: "refused",
             reason: "no-basis",
           });
           return fail(
@@ -438,7 +438,7 @@ export const stateNeedTool: HarnessToolDefinition<
           : basis === undefined
           ? []
           : needReleased(need, task, intentId, basis, NONE_DIGEST);
-        await record("none", confidentiality, { ...named, evidence });
+        await record(confidentiality, { outcome: "none", ...named, evidence });
         const { integrity = [], ...observed } = browsingInertLabel(
           confidentiality,
         );
@@ -472,7 +472,7 @@ export const stateNeedTool: HarnessToolDefinition<
         if (observed.length > 0) {
           joinClauses(confidentiality, outcomeLabel(observed));
         }
-        await record(code, confidentiality, { reason });
+        await record(confidentiality, { outcome: code, reason });
         return fail(code, message, confidentiality);
       };
       // A refusal once the search read the person's sources depends on what
@@ -487,7 +487,7 @@ export const stateNeedTool: HarnessToolDefinition<
           { anyOf: [cfcAtom.user(person), alternative] },
           ...read,
         ];
-        await record("refused", confidentiality, { reason });
+        await record(confidentiality, { outcome: "refused", reason });
         return fail("refused", message, confidentiality);
       };
       // Each outcome rests on the standing grant the run may hold, so none
@@ -513,7 +513,10 @@ export const stateNeedTool: HarnessToolDefinition<
         const referenced = [...released.confidentiality];
         joinClauses(referenced, pc);
         reached = true;
-        await record("released", whole, { evidence: [...released.integrity] });
+        await record(whole, {
+          outcome: "released",
+          evidence: [...released.integrity],
+        });
         const held = heldNeedValue(
           schema,
           released.value,
@@ -665,7 +668,7 @@ export const stateNeedTool: HarnessToolDefinition<
         if (grant?.aborted === true) return consentEnded(searched);
         reached = true;
         const confidentiality = outcomeLabel(searched);
-        await record("failed", confidentiality, { reason });
+        await record(confidentiality, { outcome: "failed", reason });
         return fail("failed", message, confidentiality);
       };
       if (hits.length === 0) {

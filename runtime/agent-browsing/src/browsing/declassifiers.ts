@@ -33,14 +33,11 @@
  * value read in a signed-in session.
  */
 
-import { encodeHex } from "@std/encoding/hex";
-
 import {
   CFC_ATOM_TYPE,
   CFC_CONCEPT_KIND,
   cfcAtom,
 } from "@commonfabric/api/cfc";
-import { sha256 } from "@commonfabric/content-hash";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
@@ -63,6 +60,7 @@ import {
   NEGATIONS,
   SHARED_PLATFORM_DOMAINS,
 } from "./declassifier-lists.ts";
+import { digestOfValue } from "./digest.ts";
 
 /** The kinds of detail a hit may hold, as CFS's facts name them. */
 export const DETAIL_KINDS = [
@@ -338,7 +336,7 @@ export const decided = (
   type: RELEASE_DECIDED,
   declassifier,
   site,
-  valueDigest: digestOf(sortedKeys(value)),
+  valueDigest: digestOfValue(value),
   intentId,
 });
 
@@ -368,7 +366,7 @@ export const answerReleased = (
   person,
   site: release.site,
   intentId: release.consents[0].reference,
-  structureDigest: digestOf(structure),
+  structureDigest: digestOfValue(structure),
 });
 
 /**
@@ -787,17 +785,3 @@ const caveatsOf = (
 
 const UNSCREENED: string = CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened;
 const INFLUENCE: string = CFC_CONCEPT_KIND.PromptInfluence;
-
-/** SHA-256, as hex, of `value` as JSON. */
-const digestOf = (value: unknown): string =>
-  encodeHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
-
-/** `value` with its keys in order, as the digest reads it. */
-const sortedKeys = (
-  value: Readonly<Record<string, string | undefined>>,
-): Record<string, string> =>
-  Object.fromEntries(
-    Object.entries(value).filter((entry): entry is [string, string] =>
-      entry[1] !== undefined
-    ).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
-  );

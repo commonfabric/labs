@@ -177,8 +177,17 @@ export const SHARED_PLATFORM_DOMAINS: ReadonlySet<string> = new Set([
 
 /** The words that negate a clause asking for something. */
 export const NEGATIONS: ReadonlySet<string> = new Set([
+  "arent",
   "avoid",
   "cannot",
+  "couldnt",
+  "hadnt",
+  "hasnt",
+  "havent",
+  "isnt",
+  "wasnt",
+  "werent",
+  "wouldnt",
   "cant",
   "didnt",
   "doesnt",

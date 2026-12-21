@@ -362,9 +362,10 @@ const parseValue = (
       : { error: "valueRef must be a string" };
   }
   if (typeof value === "number") {
-    return Number.isFinite(value)
+    return Number.isFinite(value) &&
+        (!Number.isInteger(value) || Number.isSafeInteger(value))
       ? { value: { kind: "typed", text: String(value) } }
-      : { error: "a number value is finite" };
+      : { error: "a number must be finite and an integer must be safe" };
   }
   if (typeof value !== "string" || value === "") {
     return { error: "the action needs a value or a valueRef" };

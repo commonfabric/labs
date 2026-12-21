@@ -428,7 +428,7 @@ export const performBlindAction = (
       const tier = browsingActionTier({
         action: request.action === "open" ? undefined : request.action,
         element: described.element,
-        composed: "value" in request && request.value.kind === "composed",
+        valueKind: "value" in request ? request.value.kind : undefined,
         sent,
       });
       receipt.tier = tier;
@@ -1082,7 +1082,8 @@ const cardRefusal = (
       "consent",
       "the consent the consent checker named does not hold this payment card number in its words",
     )
-    : !/(^|\s)cc-number(\s|$)/i.test(element.autocomplete ?? "")
+    : element.tag !== "input" ||
+        !/(^|\s)cc-number(\s|$)/i.test(element.autocomplete ?? "")
     ? refused(
       "describe",
       "a payment card number goes only into a card-number field",

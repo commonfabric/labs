@@ -93,9 +93,8 @@ export class ConsoleBrowser {
       ((call.action === "fill" || call.action === "type" ||
         call.action === "select") && "handle" in call.value)
     ) {
-      const handle = call.action === "open"
-        ? input.urlHandle
-        : input.valueHandle;
+      const argument = call.action === "open" ? call.url : call.value;
+      const handle = "handle" in argument ? argument.handle : undefined;
       if (
         typeof handle !== "string" || !/^held:.+/.test(handle) ||
         !isObjectNotArray(referent) || referent.handle !== handle ||
@@ -122,12 +121,12 @@ export class ConsoleBrowser {
       operation = plan.operation;
     }
     this.#busy = true;
-    if (operation.action === "handoff") this.#handedOff = true;
     try {
       const result = await this.#host.perform({ operation }, this.#stop.signal);
       if (result.status !== "ok") {
         return failure("Browser operation refused (" + result.status + ")");
       }
+      if (operation.action === "handoff") this.#handedOff = true;
       const origin = httpOriginOf(result.page.url);
       joinClauses(
         this.#held,

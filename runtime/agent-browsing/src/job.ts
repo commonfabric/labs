@@ -52,7 +52,11 @@ function history(value: unknown): HarnessTranscriptMessage[] {
     const content = m.content;
     switch (m.role) {
       case "user":
-        return { role: "user", content };
+        return {
+          role: "user",
+          content,
+          ...(m.turnLocal === true ? { turnLocal: true as const } : {}),
+        };
       case "assistant": {
         if (m.toolCalls === undefined) return { role: "assistant", content };
         if (!Array.isArray(m.toolCalls)) throw new Error("Missing tool calls");
@@ -263,10 +267,15 @@ export class BrowsingJob {
     if (endScope) this.#scope.abort();
   }
 
+  /** Stop the active request without changing the person's consent. */
+  interrupt() {
+    this.#active?.abort();
+  }
+
   /** Stop a running child before delivering the person's next words. */
   message(words: string, authorizedBy?: string) {
     if (this.#closed) throw new Error("Closed job");
-    this.#active?.abort();
+    this.interrupt();
     return this.#starter.noteMessage(
       text(words),
       authorizedBy === undefined ? undefined : text(authorizedBy),

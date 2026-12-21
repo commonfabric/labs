@@ -26,7 +26,7 @@ describe("checkers", () => {
           browsingActionTier({
             action,
             element: FIELD,
-            composed: false,
+            valueKind: "typed",
             sent: [],
           }),
         )
@@ -36,10 +36,21 @@ describe("checkers", () => {
         browsingActionTier({
           action: "fill",
           element: { ...FIELD, tag: "textarea", inputType: undefined },
-          composed: false,
+          valueKind: "typed",
           sent: [],
         }),
       ).toBe("ordinary");
+    });
+
+    it("checks a reference even when its label names only the task", () => {
+      expect(
+        browsingActionTier({
+          action: "fill",
+          element: FIELD,
+          valueKind: "ref",
+          sent: [],
+        }),
+      ).toBe("elevated");
     });
 
     it("returns elevated for text the main agent composed", () => {
@@ -47,7 +58,7 @@ describe("checkers", () => {
         browsingActionTier({
           action: "fill",
           element: FIELD,
-          composed: true,
+          valueKind: "composed",
           sent: [],
         }),
       ).toBe("elevated");
@@ -59,21 +70,21 @@ describe("checkers", () => {
           browsingActionTier({
             action,
             element: FIELD,
-            composed: false,
+            valueKind: "typed",
             sent: [],
           }),
         ).toBe(
           "elevated",
         );
       }
-      expect(browsingActionTier({ composed: false, sent: [] })).toBe(
+      expect(browsingActionTier({ valueKind: "typed", sent: [] })).toBe(
         "elevated",
       );
       expect(
         browsingActionTier({
           action: "fill",
           element: FIELD,
-          composed: false,
+          valueKind: "typed",
           sent: [{
             anyOf: [
               "did:key:zPerson",
@@ -109,7 +120,7 @@ describe("checkers", () => {
           browsingActionTier({
             action: "fill",
             element,
-            composed: false,
+            valueKind: "typed",
             sent: [],
           }),
         )

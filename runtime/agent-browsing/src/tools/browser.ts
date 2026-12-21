@@ -8,7 +8,6 @@ import {
   type BrowserHostScrollDirection,
 } from "../contracts/browser-host.ts";
 
-const MAX_WAIT_MS = 30_000;
 export const BROWSER_TOOL_ACTIONS = [
   "open",
   "back",
@@ -46,10 +45,8 @@ export interface BrowserToolInput {
   y?: number;
   direction?: string;
   reason?: string;
-  ms?: number;
   loadState?: string;
   urlPattern?: string;
-  timeoutMs?: number;
 }
 /**
  * The fields each action reads. A set field outside its action's row is
@@ -67,7 +64,7 @@ const ACTION_FIELDS: Record<BrowserToolAction, readonly string[]> = {
   console: [],
   errors: [],
   screenshot: [],
-  wait: ["ms", "ref", "loadState", "urlPattern"],
+  wait: ["ref", "loadState", "urlPattern"],
   click: ["ref", "x", "y"],
   check: ["ref"],
   fill: ["ref", "value", "valueHandle"],
@@ -76,25 +73,6 @@ const ACTION_FIELDS: Record<BrowserToolAction, readonly string[]> = {
   press: ["key"],
   handoff: ["reason"],
 };
-
-const INPUT_FIELDS = [
-  "url",
-  "interactive",
-  "kind",
-  "target",
-  "ref",
-  "value",
-  "valueHandle",
-  "urlHandle",
-  "key",
-  "x",
-  "y",
-  "direction",
-  "reason",
-  "ms",
-  "loadState",
-  "urlPattern",
-] as const;
 
 /** The fields that carry a handle rather than the value it stands for. */
 const HANDLE_FIELDS = ["valueHandle", "urlHandle"] as const;
@@ -121,7 +99,6 @@ export type BrowserCall =
   | { action: "snapshot"; interactive: boolean }
   | { action: "get"; kind: "title" | "url" }
   | { action: "get"; kind: "text"; target: string }
-  | { action: "wait"; ms: number }
   | { action: "wait"; ref: string }
   | { action: "wait"; loadState: BrowserHostLoadState }
   | { action: "wait"; urlPattern: string }
@@ -187,8 +164,8 @@ export const parseBrowserCall = (input: BrowserToolInput): BrowserCallParse => {
     };
   }
   const allowedFields = ACTION_FIELDS[action];
-  for (const field of INPUT_FIELDS) {
-    if (input[field] !== undefined && !allowedFields.includes(field)) {
+  for (const field of Object.keys(input)) {
+    if (field !== "action" && !allowedFields.includes(field)) {
       return { error: `${field} does not apply to the ${action} action` };
     }
   }
@@ -277,21 +254,12 @@ export const parseBrowserCall = (input: BrowserToolInput): BrowserCallParse => {
       return { error: "get requires kind title, url, or text" };
     }
     case "wait": {
-      const forms = [input.ms, input.ref, input.loadState, input.urlPattern]
+      const forms = [input.ref, input.loadState, input.urlPattern]
         .filter((form) => form !== undefined);
       if (forms.length !== 1) {
         return {
-          error:
-            "wait requires exactly one of ms, ref, loadState, or urlPattern",
+          error: "wait requires exactly one of ref, loadState, or urlPattern",
         };
-      }
-      if (input.ms !== undefined) {
-        return Number.isInteger(input.ms) && input.ms >= 0 &&
-            input.ms <= MAX_WAIT_MS
-          ? done({ action, ms: input.ms })
-          : {
-            error: `wait ms must be an integer between 0 and ${MAX_WAIT_MS}`,
-          };
       }
       if (input.ref !== undefined) {
         return isRef(input.ref)

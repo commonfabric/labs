@@ -665,7 +665,7 @@ export const startBrowsingTool: HarnessToolDefinition<
           )
         ) {
           released.push({ ...what, value: shown });
-          joinClauses(label, decided.confidentiality);
+          joinClauses(label, withObserved(decided.confidentiality));
         } else {
           sessions.holdForSite(site, {
             ...what,

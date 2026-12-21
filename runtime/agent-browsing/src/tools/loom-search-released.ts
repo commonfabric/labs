@@ -103,8 +103,7 @@ export type LoomSearchReleasedToolOutput =
     missing: LoomMissingSource[];
 
     /**
-     * Whether the search said it stopped short, so that hits beyond those it
-     * gave may exist and may release.
+     * Whether the search stopped short or this result omits released hits.
      */
     truncated: boolean;
     cfc: { observedLabel: IFCLabel };
@@ -304,12 +303,13 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
         searchedLabel,
       );
     }
-    const released = (await releasedHits(
+    const candidates = await releasedHits(
       release,
       hits,
       person,
       (hosts) => access.sessions.siteOf(hosts, context.signal),
-    )).slice(0, limit ?? MAX_RELEASED_HITS);
+    );
+    const released = candidates.slice(0, limit ?? MAX_RELEASED_HITS);
     context.signal?.throwIfAborted();
     if (grant?.aborted === true) {
       return searched("refused", BROWSING_GRANT_ENDED, searchedLabel);
@@ -325,7 +325,8 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
     );
     // Everything the answer says is from a set the harness fixes, and the
     // values stay behind references.
-    const truncated = outputs.truncated === true;
+    const truncated = outputs.truncated === true ||
+      candidates.length > released.length;
     const reported: LoomReleasedHit[] = released.map((hit) => {
       const { ifc, release: { by }, ...value } = hit;
       return {

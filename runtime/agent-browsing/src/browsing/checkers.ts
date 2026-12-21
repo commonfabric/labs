@@ -41,8 +41,8 @@ export interface BrowsingTierFacts {
   /** What `describe` reported about the target. */
   element?: BrowserHostElement;
 
-  /** Whether the action enters text the main agent composed. */
-  composed: boolean;
+  /** Only a literal number or calendar date qualifies for the ordinary tier. */
+  valueKind?: "typed" | "composed" | "ref";
 
   /** The label of everything the action sends the site. */
   sent: readonly CfcConfClause[];
@@ -59,9 +59,9 @@ export interface BrowsingTierFacts {
 export const browsingActionTier = (
   facts: BrowsingTierFacts,
 ): BrowsingActionTier => {
-  const { action, element, composed, sent } = facts;
+  const { action, element, valueKind, sent } = facts;
   if (
-    (action !== "fill" && action !== "type") || composed ||
+    (action !== "fill" && action !== "type") || valueKind !== "typed" ||
     browsingHoldsReleasedValue(sent) || element === undefined
   ) {
     return "elevated";

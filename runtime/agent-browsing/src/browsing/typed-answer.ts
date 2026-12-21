@@ -102,7 +102,16 @@ export const parseTypedAnswerSchema = (
     return { error: "an answer schema is an object with a type" };
   }
   if (input.type === "list") {
-    const maxItems = input.maxItems ?? MAX_TYPED_LIST_ENTRIES;
+    if (
+      Object.keys(input).some((key) =>
+        !["type", "items", "maxItems"].includes(key)
+      )
+    ) {
+      return { error: "a list takes only items and maxItems" };
+    }
+    const maxItems = input.maxItems === undefined
+      ? MAX_TYPED_LIST_ENTRIES
+      : input.maxItems;
     if (
       typeof maxItems !== "number" || !Number.isInteger(maxItems) ||
       maxItems < 1 || maxItems > MAX_TYPED_LIST_ENTRIES

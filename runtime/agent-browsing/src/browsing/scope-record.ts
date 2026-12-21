@@ -55,6 +55,7 @@ export class MemoryScopeRecord implements BrowsingScopeRecord {
 
   closed(name: string): void {
     this.#sessions.delete(name);
+    this.#labels.delete(name);
   }
 
   labelOf(session: string | undefined): readonly CfcConfClause[] {

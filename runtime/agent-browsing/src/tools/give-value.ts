@@ -142,6 +142,9 @@ const resolvePassages = (
   if (typeof value === "string") {
     const passage = sessions.passageRef(value);
     if (passage !== undefined) {
+      if (passage.labelAssumed) {
+        return { error: "the passage has an assumed label" };
+      }
       if (passage.site !== site) {
         return { error: "the passage is from another site" };
       }

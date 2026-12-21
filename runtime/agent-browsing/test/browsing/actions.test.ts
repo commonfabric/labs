@@ -2285,6 +2285,8 @@ describe("actions", () => {
       host.setElement(shop, "@e7", { ...CARD_FIELD, autocomplete: "cc-exp" });
       const notCard = await enterCard(token, shop, "@e4");
       const expiry = await enterCard(token, shop, "@e7");
+      host.setElement(shop, "@e8", { ...CARD_FIELD, tag: "textarea" });
+      const textarea = await enterCard(token, shop, "@e8");
       host.setTls(shop, false);
       await sessions.perform(shop, { action: "get", kind: "title" });
       const unverified = await enterCard(token);
@@ -2295,7 +2297,7 @@ describe("actions", () => {
       await sessions.perform(shop, { action: "get", kind: "title" });
       const unknown = await enterCard("card-nothing");
 
-      for (const outcome of [notCard, expiry]) {
+      for (const outcome of [notCard, expiry, textarea]) {
         expect(outcome).toMatchObject({
           outcome: "refused",
           step: "describe",

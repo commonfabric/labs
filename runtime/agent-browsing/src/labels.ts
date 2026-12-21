@@ -1,6 +1,7 @@
 /** Confidentiality on the private browsing wire. Disjunctions compare as sets. */
 import {
   CFC_ATOM_TYPE,
+  CFC_SYSTEM_STRING_ATOMS,
   type CfcAtom,
   type CfcJsonValue,
 } from "@commonfabric/api/cfc";
@@ -219,11 +220,14 @@ const isAtomTypeUri = (value: string): boolean => {
   }
 };
 
-/** Validates and detaches an object atom at `path`. */
+const systemAtoms: ReadonlySet<string> = new Set(CFC_SYSTEM_STRING_ATOMS);
+
+/** Validates and detaches an atom at `path`. */
 const parseAtom = (
   value: unknown,
   path: readonly string[],
 ): CfcAtom => {
+  if (typeof value === "string" && systemAtoms.has(value)) return value;
   const properties = objectProperties(value, path);
   if (properties.some(([key]) => key === "anyOf")) {
     return invalid(path, "nested or malformed `anyOf` clause");
@@ -246,6 +250,7 @@ const parseConfidentialityClause = (
   value: unknown,
   path: readonly string[],
 ): CfcConfClause => {
+  if (typeof value === "string") return parseAtom(value, path);
   const properties = objectProperties(value, path);
   const anyOf = properties.find(([key]) => key === "anyOf");
   if (anyOf === undefined) return parseAtom(value, path);
@@ -282,10 +287,6 @@ export const parseIfcLabel = (value: unknown): IFCLabel => {
     } else {
       label.integrity = items.map((item, index) => {
         const path = [key, String(index)];
-        const properties = objectProperties(item, path);
-        if (properties.some(([memberKey]) => memberKey === "anyOf")) {
-          return invalid(path, "`anyOf` clauses are not allowed in integrity");
-        }
         return parseAtom(item, path);
       });
     }

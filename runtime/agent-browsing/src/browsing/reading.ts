@@ -206,7 +206,7 @@ export const readingTaskText = (
   what: string | undefined,
 ): string =>
   [
-    `Read one value of the person's at ${need.at.site}, in the locked-down session ${session}, which the harness opened there for you. It is the only session you may use.`,
+    `Read one value from the person's account at ${need.at.site}, in the locked-down session ${session}, which the harness opened there for you. It is the only session you may use.`,
     ...(what === undefined
       ? [
         `The value: ${JSON.stringify(need.what)}`,
@@ -217,7 +217,7 @@ export const readingTaskText = (
           FORMS[schema.type]
         } that the value reference ${what} describes, with its form, which you do not read: give the reference to each logged-in agent you ask, in ask_agent's values.`,
       ]),
-    "Sign the session in with browser_sessions if the site needs the person signed in, and move through the site with browser_act. Ask logged-in agents about the session with ask_agent: for a string, ask for it as a passage; for a boolean, a number, a date or one of a set, ask for that. Then call give_value with found true, the outputId of the answer that holds the value, and the field of that answer where it is a record; or with found false if the site does not show it. Then finish.",
+    "Sign the session in with browser_sessions if the site needs the person signed in, and move through the site with browser_act. Ask logged-in agents about the session with ask_agent: for a string, ask for it as a passage; for a boolean, a number, a date or one of a set, ask for that. For an object ask for a record with the requested fields. For an array ask for a list of values or records. Then call give_value with found true, the outputId of the answer that holds the value, and the field of that answer where it is a record; or with found false if the site does not show it. Then finish.",
   ].join("\n\n");
 
 /** The kind of a value of each form, in words code fixes. */

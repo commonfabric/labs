@@ -6,6 +6,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import type { BrowsingReceipt } from "../src/contracts/browsing-receipt.ts";
 import { BrowsingJob, type JobHost } from "../src/job.ts";
+import { ModelFailure } from "../src/runs.ts";
 import { FakeBrowserHost } from "./browsing/fake-browser-host.ts";
 
 const open = {
@@ -253,6 +254,60 @@ describe("Weaver browsing jobs", () => {
     expect(job.checkpoint()).toBeNull();
     expect((await pending).checkpoint).toBeNull();
     expect(job.checkpoint()).toBeNull();
+  });
+
+  it("pairs an interrupted browser action with an unknown outcome in continuation history", async () => {
+    const dispatched = Promise.withResolvers<void>();
+    const { host } = fixture(async (_spec, call) => {
+      await call("browser_sessions", research);
+    });
+    const job = new BrowsingJob(open, {
+      ...host,
+      browser: {
+        perform: (_request, signal) =>
+          new Promise<never>((_, reject) => {
+            signal?.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            });
+            dispatched.resolve();
+          }),
+      },
+    });
+    const pending = job.start(start);
+    await dispatched.promise;
+    job.interrupt();
+    const result = await pending;
+    expect(result.view.status).toBe("interrupted");
+    const last = result.checkpoint?.history?.at(-1);
+    expect(last?.role).toBe("tool");
+    expect(last?.content).toContain("Do not repeat");
+  });
+
+  it("records a failed reading model as a failed need and closes its temporary scope", async () => {
+    const { job, browser, receipts } = fixture((spec) => {
+      if (spec.role === "reading") throw new ModelFailure();
+      return Promise.resolve("done");
+    });
+    const result = await job.start({
+      ...start,
+      input: {
+        request: true,
+        needs: [{
+          what: "loaves",
+          level: "exact",
+          schema: { type: "boolean" },
+          why: "Check stock",
+          to: "task",
+          at: site,
+        }],
+      },
+    });
+    expect(result.view.status).toBe("answered");
+    expect(receipts.find((r) => r.type === "need")).toMatchObject({
+      outcome: "failed",
+      reason: "search-failed",
+    });
+    expect(browser.requests.at(-1)?.operation.action).toBe("session-close");
   });
 
   it("closes a reading scope even when the reader fails", async () => {

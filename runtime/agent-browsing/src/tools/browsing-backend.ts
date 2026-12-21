@@ -249,12 +249,6 @@ export const planSessionOperation = (
         : { error };
     }
     case "wait": {
-      if ("ms" in call) {
-        return {
-          error:
-            "the browser waits for something to happen rather than for a time: wait for a ref, a loadState, or a urlPattern",
-        };
-      }
       const named = "urlPattern" in call
         ? patternHost(call.urlPattern)
         : undefined;

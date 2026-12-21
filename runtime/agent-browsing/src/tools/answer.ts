@@ -165,7 +165,7 @@ const finderAnswer = (
 /**
  * Helper for {@link answerTool}, which settles the references an answer
  * names against what the subagent saw. A node reference is settled only in
- * a logged-in agent's or reader's answer, and only for an element of its own
+ * a logged-in agent's answer (including its restricted reader role), and only for an element of its own
  * session's current page, which the browser host confirms by describing it,
  * and only by an agent that may observe the session; what the description
  * tells goes into `observed`. A URL reference is a token the agent's own

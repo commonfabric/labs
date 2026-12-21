@@ -8,7 +8,7 @@ import {
 } from "./contracts/browser-host.ts";
 import { catalog, endpointResult } from "./endpoint.ts";
 import { BrowsingJob, type JobHost } from "./job.ts";
-import type { Call } from "./runs.ts";
+import { type Call, ModelFailure } from "./runs.ts";
 
 function name(value: unknown) {
   if (typeof value !== "string" || !value.trim()) {
@@ -23,6 +23,7 @@ export class Channel {
   readonly #calls = new Map<string, Call>();
   readonly #waiting = new Map<string, PromiseWithResolvers<unknown>>();
   readonly #seen = new Set<string>();
+  readonly #active = new Map<string, string>();
   #job?: BrowsingJob;
   #console?: ConsoleBrowser;
   #closed = false;
@@ -90,6 +91,12 @@ export class Channel {
             ...spec,
             tools: catalog(spec.tools),
           }, signal);
+          if (
+            isObjectNotArray(result) && result.labelAssumed === false &&
+            result.status === "failed"
+          ) {
+            throw new ModelFailure("The model run failed");
+          }
           if (
             !isObjectNotArray(result) || result.labelAssumed !== false ||
             result.status !== "completed"
@@ -183,6 +190,17 @@ export class Channel {
   /** Read the next frame without blocking a nested tool or withdrawal. */
   receive(frame: unknown): void {
     if (!isObjectNotArray(frame)) throw new Error("Invalid frame");
+    if (Object.hasOwn(frame, "withdraw")) {
+      if (Object.keys(frame).length !== 1) {
+        throw new Error("Invalid withdrawal");
+      }
+      const id = name(frame.withdraw);
+      const method = this.#active.get(id);
+      if (!this.#active.delete(id)) return;
+      if (method === "start" || method === "tool") this.#job?.interrupt();
+      if (method === "browser") this.#console?.close();
+      return;
+    }
     const id = name(frame.id);
     if (!Object.hasOwn(frame, "method")) {
       const pending = this.#waiting.get(id);
@@ -198,9 +216,13 @@ export class Channel {
     const method = name(frame.method);
     const params = frame.params ?? {};
     if (!isObjectNotArray(params)) throw new Error("Invalid parameters");
+    this.#active.set(id, method);
+    const reply = (frame: unknown) => {
+      if (this.#active.delete(id)) this.#send(frame);
+    };
     this.#handle(method, params).then(
-      (result) => this.#send({ id, result }),
-      () => this.#send({ id, error: "refused" }),
+      (result) => reply({ id, result }),
+      () => reply({ id, error: "refused" }),
     );
   }
 

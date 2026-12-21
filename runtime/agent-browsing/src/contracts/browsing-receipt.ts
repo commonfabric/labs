@@ -184,40 +184,35 @@ export type BrowsingNeedReason =
  * what precision, to where, and for what stated reason, and whether a value
  * was released for it.
  */
-export interface BrowsingNeedReceipt extends BrowsingReceiptBase {
-  type: "need";
+export type BrowsingNeedReceipt =
+  & BrowsingReceiptBase
+  & (
+    | { outcome: "released" | "none"; reason?: never }
+    | { outcome: "refused" | "failed"; reason: BrowsingNeedReason }
+  )
+  & {
+    type: "need";
 
-  /**
-   * The need as code checked it: the agent's words, and its schema with only
-   * what code validates.
-   */
-  need: unknown;
+    /**
+     * The need as code checked it: the agent's words, and its schema with only
+     * what code validates.
+     */
+    need: unknown;
 
-  /**
-   * `released` and `none` are the outcomes of a need whose search answered
-   * with the person's own data. `refused` is a need that code or the command
-   * host refused, and `failed` one whose search did not complete; `reason`
-   * says which.
-   */
-  outcome: "released" | "none" | "refused" | "failed";
+    /**
+     * For `none`, the sources of the person's that the search did not ask,
+     * because the person switched them off or never connected them. Absent
+     * where there are none.
+     */
+    leftOut?: BrowsingSourceLeftOut[];
 
-  /** Why a need was refused or failed. */
-  reason?: BrowsingNeedReason;
-
-  /**
-   * For `none`, the sources of the person's that the search did not ask,
-   * because the person switched them off or never connected them. Absent
-   * where there are none.
-   */
-  leftOut?: BrowsingSourceLeftOut[];
-
-  /**
-   * For a release, its evidence: `NeedReleased` or `ReleaseDecided`, with
-   * `Generalized`, and `NeedConsented` where the consent checker assessed the
-   * need. Each is bound to the value by its digest and holds no value.
-   */
-  evidence?: unknown[];
-}
+    /**
+     * For a release, its evidence: `NeedReleased` or `ReleaseDecided`, with
+     * `Generalized`, and `NeedConsented` where the consent checker assessed the
+     * need. Each is bound to the value by its digest and holds no value.
+     */
+    evidence?: unknown[];
+  };
 
 /**
  * A browsing run a job's agent started, or asked to start and was refused

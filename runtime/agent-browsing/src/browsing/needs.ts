@@ -25,11 +25,8 @@
  * models; `state_need` puts those judgments around the rules here.
  */
 
-import { encodeHex } from "@std/encoding/hex";
-
 import type { JSONSchema } from "@commonfabric/api";
 import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
-import { sha256 } from "@commonfabric/content-hash";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 import {
@@ -47,8 +44,11 @@ import {
   RELEASE_DECIDED,
   type ReleaseDecided,
 } from "./declassifiers.ts";
+import { digestOfValue } from "./digest.ts";
 import { type NeedPattern, parseNeedPattern } from "./need-pattern.ts";
 import { isTypedDate } from "./typed-answer.ts";
+
+export { digestOfValue };
 
 /** Where a need's value goes: every site the task visits, or one site. */
 export type NeedDestination = "task" | { site: string };
@@ -953,8 +953,8 @@ export interface SiteRelease {
 /**
  * R-declassify for a stated need (CFC §13.13.19.13): the release of a need's
  * value to the one `https` site the need names, or `undefined` when it is not
- * released, as a value whose label holds account data of any site but the one
- * the need is read at is not ({@link readOnlyAt}). The label gains that
+ * released. BD36 permits a distinct source and destination. Only the named
+ * source may contribute account data ({@link readOnlyAt}). The label gains the destination
  * site's `released-to-site`, as a hit that the `called-for` declassifier
  * releases does, and the value then reaches the site only in an assessed
  * action on a locked-down session bound to it.
@@ -1017,27 +1017,6 @@ const holdsCaveat = (confidentiality: readonly CfcConfClause[]): boolean =>
 /** Whether `atom` is a caveat, of whatever kind. */
 const isCaveat = (atom: unknown): boolean =>
   isObjectNotArray(atom) && atom.type === CFC_ATOM_TYPE.Caveat;
-
-/**
- * SHA-256, as hex, of `value` as canonical JSON: keys in order, and nothing
- * for a property that holds `undefined`.
- */
-export const digestOfValue = (value: unknown): string =>
-  encodeHex(sha256(new TextEncoder().encode(JSON.stringify(canonical(value)))));
-
-/** Helper for {@link digestOfValue}, which orders the keys of every object. */
-const canonical = (value: unknown): unknown =>
-  Array.isArray(value)
-    ? value.map(canonical)
-    : isObjectNotArray(value)
-    ? Object.fromEntries(
-      Object.keys(value).filter((key) => value[key] !== undefined).sort().map((
-        key,
-      ) => [key, canonical(value[key])]),
-    )
-    : value instanceof RegExp
-    ? value.source
-    : value;
 
 /**
  * The digest that evidence of the outcome none is bound to: that of `null`,

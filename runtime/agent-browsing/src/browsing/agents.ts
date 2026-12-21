@@ -125,7 +125,9 @@ export type RunBrowsingAgent = (
  * it.
  */
 export const receiptQuestionOf = (spec: BrowsingAgentSpec): string =>
-  spec.role === "finder"
+  spec.role === "consent-checker"
+    ? "The consent check quotes private instructions omitted from this receipt."
+    : spec.role === "finder"
     ? "It quotes what a search of the person's data returned, which this record does not hold."
     : browsingHoldsReleasedValue(spec.shown ?? [])
     ? "It quotes values released to a site, which this record does not hold."

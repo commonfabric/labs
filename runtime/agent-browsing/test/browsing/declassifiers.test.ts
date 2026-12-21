@@ -364,6 +364,8 @@ describe("declassifiers", () => {
         "mail it to me",
         "Don't ship it to me, I'll collect it",
         "never ship it to me",
+        "I wouldnt want you to ship it to me",
+        "I couldnt ask you to ship it to me",
         "I cannot have it ship to my home",
         "Avoid shipping it to my house",
         "Refuse to ship it to me",
