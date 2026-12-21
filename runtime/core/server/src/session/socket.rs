@@ -2028,7 +2028,7 @@ pub(super) async fn routed(
         lease,
         ClientKind::Row,
         routing,
-        mailbox,
+        first_view::Inbox::new(mailbox, None),
         outgoing,
     ));
     let served = {
