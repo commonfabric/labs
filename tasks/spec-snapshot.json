@@ -1,5 +1,5 @@
 {
-  "specsCommit": "59fcaf839367f3051762ef2a195452a9782759a3",
+  "specsCommit": "c6e98554374769780f0848a62459acdeeb68b205",
   "sections": [
     "1",
     "1.1",
@@ -746,20 +746,20 @@
     {
       "file": "04-label-representation.md",
       "section": "4.3.4",
-      "name": "matchRuleWithBindings",
-      "sha256": "d015b959d7f330ea04bbea6d70b01a2f4a588ced64ac96749650927b81e377d2"
+      "name": "match_rule_with_bindings",
+      "sha256": "cdb2b106f651165d4c4cfea41c817ec2bcde806914c7081537ee3a5e9ca8fa61"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.3.4",
-      "name": "applyRuleWithAllBindings",
-      "sha256": "d015b959d7f330ea04bbea6d70b01a2f4a588ced64ac96749650927b81e377d2"
+      "name": "apply_rule_with_all_bindings",
+      "sha256": "cdb2b106f651165d4c4cfea41c817ec2bcde806914c7081537ee3a5e9ca8fa61"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.3.4",
-      "name": "firingBindings",
-      "sha256": "3f8ca7c4157a905c2bc3d7c6d57a7e2514638be7456b0cc07cba4aea68c001a8"
+      "name": "firing_bindings",
+      "sha256": "b70010cda249b0677dfe5672d9cf681cdb219c2b5bf1803bab07f29970cf8cb5"
     },
     {
       "file": "04-label-representation.md",
@@ -770,14 +770,14 @@
     {
       "file": "04-label-representation.md",
       "section": "4.4.5",
-      "name": "substituteVars",
-      "sha256": "a6c390a3af974c18b4410e120da96f3810946e0052ed5bcfa079bff4c4bb3178"
+      "name": "substitute_vars",
+      "sha256": "844d7116ee2b3106cee6f232f9d733a19b2c9e08a97bce00b78191029eaf9ad9"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.4.5",
       "name": "instantiate",
-      "sha256": "a6c390a3af974c18b4410e120da96f3810946e0052ed5bcfa079bff4c4bb3178"
+      "sha256": "844d7116ee2b3106cee6f232f9d733a19b2c9e08a97bce00b78191029eaf9ad9"
     },
     {
       "file": "04-label-representation.md",
@@ -794,62 +794,68 @@
     {
       "file": "04-label-representation.md",
       "section": "4.4.5",
-      "name": "canAccess",
-      "sha256": "7c7b6c047a3769dc9e45df7c530361163aef5fd2c645958409f90da2790253a4"
+      "name": "can_access",
+      "sha256": "67e96e8a528562654f2fb7f07bd64d40e7fc7ce8434bf33f8b59c7f7e4d219f5"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.4.5",
-      "name": "makePrincipal",
-      "sha256": "57d8b0439c7fbb2a55002f8ef9bbf1b93082c9c911f0bdd842710081194b5c2a"
+      "name": "make_principal",
+      "sha256": "cf7dc30d52f0a17632661de9f8d1a0cb6b49a5c36d0d8b3f3a93ac1a0d0e91b0"
+    },
+    {
+      "file": "04-label-representation.md",
+      "section": "4.4.5",
+      "name": "satisfies",
+      "sha256": "cf7dc30d52f0a17632661de9f8d1a0cb6b49a5c36d0d8b3f3a93ac1a0d0e91b0"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.6.1",
-      "name": "propagateLabels",
-      "sha256": "1c101aa886c6b3783411a1197872ace5de5f16edbfc0146b4e301c634c4b4a72"
+      "name": "propagate_labels",
+      "sha256": "72efe52e9d1acf90b9d52f1fe717ae8de8e196253323dc133753b33f9b6111e7"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.6.2",
-      "name": "endorseHandlerOutput",
-      "sha256": "8c2cbeb139c5df9e11fbe10e1794094e1f5287330ab201aaed59d86728f7c5b7"
+      "name": "endorse_handler_output",
+      "sha256": "68f57f8fdf9be602415bb1bd3c2077e0f438d98c96051098c10df5134c61345c"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.6.4.1",
-      "name": "inspectConfLabel",
-      "sha256": "a48e180fe0bc3bc83705051a748b630ad4a0207529fb783353db5af436cf39e1"
+      "name": "inspect_conf_label",
+      "sha256": "1a321acd28efb89c761349b6e19031062ea7bef91c00f894e2ca23606ca4cc8b"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.7.1",
-      "name": "classificationToAtoms",
-      "sha256": "48e133ce8502d3eccdf1c090d3bc12385eb51cc7929b90147571bc2c50c6d7d3"
+      "name": "classification_to_atoms",
+      "sha256": "86399d2171621322882cc4d8340eb3a379e8adc1d3766accb8fbd17fb58b3daa"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.8.9",
-      "name": "trustedEdgesForUser",
-      "sha256": "85e0df2b1ba5a0a862fed7719820ab0711709cf5c229e29c2a93dbdf4027e369"
+      "name": "trusted_edges_for_user",
+      "sha256": "89b0c86ffe5c07a1dc942472b6ef7d49152574abead31d41857bb9380b219fe4"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.8.9",
-      "name": "conceptSatisfiedByAvailableIntegrity",
-      "sha256": "85e0df2b1ba5a0a862fed7719820ab0711709cf5c229e29c2a93dbdf4027e369"
+      "name": "concept_satisfied_by_available_integrity",
+      "sha256": "89b0c86ffe5c07a1dc942472b6ef7d49152574abead31d41857bb9380b219fe4"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.9.3",
-      "name": "resolveCapability",
-      "sha256": "dd015057c4865d626a16e9155317afa7e3e988ac0730882925ba43a353361f95"
+      "name": "resolve_capability",
+      "sha256": "52808240ae57605445a1d41a3197657780f37f9be229d999996eb0d8fed003e5"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.9.3",
-      "name": "generateRoleFacts",
-      "sha256": "dd015057c4865d626a16e9155317afa7e3e988ac0730882925ba43a353361f95"
+      "name": "generate_role_facts",
+      "sha256": "52808240ae57605445a1d41a3197657780f37f9be229d999996eb0d8fed003e5"
     },
     {
       "file": "05-policy-architecture.md",

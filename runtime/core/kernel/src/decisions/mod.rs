@@ -49,13 +49,13 @@ pub fn join_labels(a: &Label, b: &Label) -> Label {
 }
 
 /// Forms one access context from authenticated facts and current time.
-/// @spec 04-label-representation.md §4.4.5 makePrincipal sha256:57d8b0439c7fbb2a55002f8ef9bbf1b93082c9c911f0bdd842710081194b5c2a
+/// @spec 04-label-representation.md §4.4.5 make_principal sha256:cf7dc30d52f0a17632661de9f8d1a0cb6b49a5c36d0d8b3f3a93ac1a0d0e91b0
 pub fn make_principal(now: u64, facts: &[Atom]) -> Principal<'_> {
     Principal { now, facts }
 }
 
 /// Tests whether the context satisfies at least one alternative per clause.
-/// @spec 04-label-representation.md §4.4.5 canAccess sha256:7c7b6c047a3769dc9e45df7c530361163aef5fd2c645958409f90da2790253a4
+/// @spec 04-label-representation.md §4.4.5 can_access sha256:67e96e8a528562654f2fb7f07bd64d40e7fc7ce8434bf33f8b59c7f7e4d219f5
 pub fn can_access(principal: &Principal<'_>, label: &Label) -> bool {
     label.confidentiality.iter().all(|clause| {
         if clause.len() != 1 && clause.iter().any(|a| matches!(a, Atom::Expires(_))) {

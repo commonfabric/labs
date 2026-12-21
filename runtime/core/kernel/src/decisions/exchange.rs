@@ -61,7 +61,7 @@ pub fn derive_transformed_label(inputs: &[Label], identity: &super::super::Opera
 }
 
 /// Each binding is one postcondition for the exact policy alternative being examined.
-/// @spec 04-label-representation.md §4.3.4 matchRuleWithBindings sha256:d015b959d7f330ea04bbea6d70b01a2f4a588ced64ac96749650927b81e377d2
+/// @spec 04-label-representation.md §4.3.4 match_rule_with_bindings sha256:cdb2b106f651165d4c4cfea41c817ec2bcde806914c7081537ee3a5e9ca8fa61
 fn match_rule_with_bindings(
     rule: &super::super::ExchangeRule,
     reference: &super::super::PolicyRef,
