@@ -591,6 +591,49 @@ class GateTests(Temporary):
         browser.write_text("export const count = 0;")
         self.assertEqual(gates.inspect_source(self.root)["browser"], ["display.mts"])
 
+    def test_only_a_declared_guest_script_shares_its_sibling_contract(self):
+        (self.root / "main.tsx").write_text('import "./ui/panel.ts";')
+        ui = self.root / "ui"
+        ui.mkdir()
+        panel = ui / "panel.ts"
+        source = ('import {guest as make} from "@commonfabric/pattern-language"; '
+                  'import type {Contract} from "./contract.ts"; '
+                  'export const Pad = make<Contract>({document:"./index.html", script:"./pad.js"});')
+        (ui / "contract.ts").write_text("export interface Contract {}")
+        (ui / "pad.ts").write_text('import type {Contract} from "./contract.ts";')
+        (ui / "pad.js").write_text("// bundle")
+        (ui / "index.html").write_text("<main></main>")
+        panel.write_text(source)
+        inspection = gates.inspect_source(self.root)
+        self.assertEqual(inspection["errors"], [])
+        self.assertEqual(inspection["browser"], ["ui/contract.ts", "ui/pad.js", "ui/pad.ts"])
+
+        (ui / "pad.bundle").write_text("// classic script")
+        panel.write_text(source.replace("./pad.js", "./pad.bundle"))
+        self.assertEqual(gates.inspect_source(self.root)["errors"], [])
+
+        (self.root / "pad.js").write_text("// different directory")
+        (ui / "missing.js.ts").write_text("// module lookup would find this")
+        for declaration in (
+            source.replace("make<", "other<"),
+            source.replace('"./pad.js"', "filename"),
+            source.replace('"./pad.js"', '"./pad.js", script:"../pad.js"'),
+            source.replace('"./pad.js"', '"./pad.js", ...files'),
+            source.replace("./pad.js", "./missing.js"),
+            source.replace("./pad.js", "./pad.ts"),
+            source.replace("./pad.js", "../pad.js"),
+        ):
+            with self.subTest(declaration=declaration):
+                panel.write_text(declaration)
+                error = gates.run_typecheck(self.root)["error"]
+                self.assertIn("imports native module ui/contract.ts", error)
+                self.assertIn("beside the declared guest script", error)
+
+        panel.write_text(source)
+        (self.root / "main.tsx").write_text('import type {Contract} from "./ui/contract.ts"; '
+                                           'const load = () => import("./ui/panel.ts");')
+        self.assertIn("imports native module ui/contract.ts", gates.run_typecheck(self.root)["error"])
+
     def test_reference_directives_do_not_remove_workspace_coverage(self):
         (self.root / "main.tsx").write_text('/// <reference path="./details.ts"/>\n')
         (self.root / "details.ts").write_text('const count: number = "wrong";')
@@ -959,6 +1002,20 @@ class RealToolTests(Temporary):
                 self.assertIn("--frozen=true", result["command"])
                 self.assertIn("--cached-only", result["command"])
         self.assertEqual((LABS / "deno.lock").read_bytes(), (workspace / "deno.lock").read_bytes())
+
+    def test_renamed_guest_bundle_keeps_its_contract_in_the_offline_check(self):
+        root = self.root / "pattern"
+        shutil.copytree(LABS / "patterns/examples/guest-counter", root)
+        for ext in ("js", "ts"):
+            (root / f"guest.{ext}").rename(root / f"pad.{ext}")
+        main = root / "main.tsx"
+        main.write_text(main.read_text().replace("./guest.js", "./pad.js"))
+        result = gates.run_typecheck(root)
+        self.assertTrue(result["passed"], result)
+        self.assertEqual([Path(arg).name for arg in result["command"] if arg.startswith(str(root))],
+                         ["contract.ts", "pad.js", "pad.ts"])
+        (root / "pad.ts").write_text('import "./main.tsx";')
+        self.assertIn("imports native module main.tsx", gates.run_typecheck(root)["error"])
 
     def test_nested_builder_tests(self):
         root = self.root / "counter"

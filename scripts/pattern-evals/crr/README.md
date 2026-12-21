@@ -134,12 +134,17 @@ separately during evolution.
 
 Rust checks `main.tsx`, the submitted native tests and their imports. Deno
 checks browser code and any auxiliary modules outside those import graphs. Both
-check a shared `contract.ts` beside `guest.js` when the pattern imports it.
-Browser code cannot import other native modules. A submission with only native
-files skips Deno. The runner compiles `main.tsx` with `--init-lock root.lock`
-and runs the submitted tests. Native compilation success permits independent
-testing even when another gate failed. A separate evaluator writes eval.test.tsx
-and eval_notes.json. Only its test is copied onto fresh pattern sources for
+check a shared `contract.ts` when the pattern imports it and it sits beside
+`guest.js` or the script named by a top-level `guest()` declaration. The runner
+follows static runtime imports from the pattern entry and resolves each literal
+script path relative to its declaring module. The file must exist in the
+submission. Browser code cannot import other native modules. A submission with
+only native files skips Deno.
+
+The runner compiles `main.tsx` with `--init-lock root.lock` and runs the
+submitted tests. Native compilation success permits independent testing even
+when another gate failed. A separate evaluator writes eval.test.tsx and
+eval_notes.json. Only its test is copied onto fresh pattern sources for
 execution. Each test must apply the imported pattern and return a step array
 with an assertion. Every goal needs a test. Every secrecy obligation requires
 distinct `secrecy_<i>_a` and `secrecy_<i>_b` cases. Goal, secrecy and keeps
