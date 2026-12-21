@@ -4914,6 +4914,108 @@ fn t_lang_25_and_t_client_25_principal_labels_and_controls() {
 }
 
 #[test]
+fn conditional_events_pair_each_present_handler_with_its_own_disclosures() {
+    use commonfabric_core_ir::plan::*;
+    let source = r#"import {pattern, handler, UI, type PatternState, type TrustedActionWrite} from "@commonfabric/pattern-language";
+    type State = { ready:boolean; title:string; saved:TrustedActionWrite<string, typeof save, "Save", "Review"> };
+    const save=handler<{text:string},State>(({text},s)=>{s.saved=text;});
+    export default pattern((s:PatternState<State>)=>{
+        const commit=save(s);
+        return {[UI]:<button data-ui-action="Save" data-ui-pattern="Review" data-ui-event-integrity="Review"
+            discloses={[s.title]} onClick={s.ready ? ()=>commit({text:s.title}) : undefined}>{s.title}</button>};
+    });"#;
+    for (other, count) in [("undefined", 1), (r#"()=>commit({text:""})"#, 2)] {
+        let (_, plan) = accepted(&request(&source.replace("undefined", other)));
+        let events = plan
+            .templates
+            .values()
+            .filter_map(|t| t.reviewed(0))
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), count);
+        for event in events {
+            let EventBindingTarget::Reviewed { discloses, .. } = &event.target else {
+                panic!("expected a reviewed conditional event")
+            };
+            assert_eq!(discloses.len(), 1);
+            assert_eq!(event.prediction, Prediction::ConfirmedOnly);
+        }
+    }
+    let fixed = source
+        .replace("discloses={[s.title]}", "")
+        .replace("text:s.title", r#"text:"saved""#);
+    let (_, plan) = accepted(&request(&fixed));
+    assert!(plan.templates.values().any(|t| t.has_reviewed_event()));
+
+    let twice = source.replace(
+        "onClick=",
+        "onInput={s.ready ? ()=>commit({text:s.title}) : undefined} onClick=",
+    );
+    assert!(
+        refused(&request(&twice), "PLAN-61")
+            .message
+            .contains("one reviewed event")
+    );
+    for bad in [
+        source.replace("{s.title}</button>", "Save</button>"),
+        source.replace(r#"data-ui-action="Save""#, r#"data-ui-action="Other""#),
+        source.replace("undefined", "()=>commit({text:s.title})"),
+    ] {
+        assert!(matches!(
+            parity(&request(&bad)),
+            CompileResponse::Rejected(_)
+        ));
+    }
+
+    let (_, mut plan) = accepted(&request(source));
+    let template = plan
+        .templates
+        .values_mut()
+        .find(|t| t.has_reviewed_event())
+        .unwrap();
+    let TemplateNode::Element { tag, .. } = &mut template.root else {
+        panic!()
+    };
+    *tag = "label".into();
+    assert!(matches!(
+        verify_plan(&plan),
+        Err(commonfabric_core_verify::PlanRejection::InvalidEventBinding)
+    ));
+    assert!(matches!(
+        parity(&request(&source.replace("button", "label"))),
+        CompileResponse::Rejected(_)
+    ));
+}
+
+#[test]
+fn conditional_parent_keeps_editor_and_reviewed_child_in_both_templates() {
+    use commonfabric_core_ir::plan::EventBindingTarget;
+    let source = r#"import {pattern, handler, UI, type Text, type PatternState, type TrustedActionWrite} from "@commonfabric/pattern-language";
+    type State = { body:Text; ready:boolean; title:string; saved:TrustedActionWrite<string, typeof save, "Save", "Review"> };
+    const save=handler<{text:string},State>(({text},s)=>{s.saved=text;});
+    const enable=handler<{},State>((_,s)=>{s.ready=true;});
+    export default pattern((s:PatternState<State>)=>{
+        const commit=save(s);
+        return {[UI]:<div onClick={s.ready ? undefined : enable(s)}>
+            <cf-code-editor $value={s.body}/>
+            <button data-ui-action="Save" data-ui-pattern="Review" data-ui-event-integrity="Review"
+                discloses={[s.title]} onClick={()=>commit({text:s.title})}>{s.title}</button>
+        </div>};
+    });"#;
+    let (_, plan) = accepted(&request(source));
+    assert_eq!(plan.interface.region_editors.len(), 2);
+    assert_eq!(
+        plan.templates
+            .values()
+            .filter(|t| matches!(
+                t.reviewed(0).map(|b| &b.target),
+                Some(EventBindingTarget::Reviewed { discloses, .. }) if discloses.len() == 1
+            ))
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn t_label_38_t_client_24_reviewed_writers_and_disclosed_holes() {
     use commonfabric_core_ir::plan::*;
     let source = r#"import {pattern,handler,UI,type PatternState,type TrustedActionWrite,type Default} from "@commonfabric/pattern-language";
@@ -5904,6 +6006,20 @@ fn t_lang_122_reviewed_constants_and_disclosures_after_a_fold() {
             <button type="button" discloses={[r.name]} data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" onClick={()=>commit({confirm:true})}>Confirm</button></div>)}</div>};
     });"#;
     accepted(&request(source));
+    let conditional = source.replace(
+        "onClick={()=>commit({confirm:true})}>Confirm",
+        r#"onClick={r.name !== "" ? ()=>commit({confirm:true}) : undefined}>{r.name}"#,
+    );
+    accepted(&request(&conditional));
+    let captured = conditional
+        .replace("confirm:boolean", "confirm:string")
+        .replace("TrustedActionWrite<boolean", "TrustedActionWrite<string")
+        .replace("confirm:true", "confirm:r.name");
+    accepted(&request(&captured));
+    let other = captured
+        .replace("name:string", "name:string; other:string")
+        .replace("discloses={[r.name]}", "discloses={[r.other]}");
+    refused(&request(&other), "LANG-122");
 }
 
 #[test]

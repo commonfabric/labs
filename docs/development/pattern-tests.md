@@ -118,6 +118,16 @@ It uses the core's admission, handler, commit, and labeled read paths.
   record can combine `ms`, `seconds`, `minutes`, `hours`, and `days`.
   Only a wait step advances time.
 
+For the four-argument `reviews(button(...), ...)` assertion, import
+`controlTest` from `@commonfabric/pattern-language/test` and use it to
+declare the test. Reference
+[rendered-controls.d.ts](../../runtime/core/compiler/rendered-controls.d.ts)
+relative to your test file as in the
+[Authorized Save test](../../patterns/examples/cfc-authorized-save/main.test.tsx).
+This assertion selects a button on the singleton row. Use `presses` for
+buttons in mapped rows. With `test`, `reviews` takes a verb and event
+before the three contract arguments.
+
 Set `aria-label` directly on `<input>`, `<textarea>`, `<cf-input>`,
 `<cf-textarea>`, `<cf-principal-input>`, or `<cf-message-input>` for
 `field(name)` and on `<select>` for `control("combobox", name)`. Without it,

@@ -6,7 +6,7 @@ mod installed;
 
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_identity::SigningKey;
-use commonfabric_core_ir::plan::{decode_executable, template_hash};
+use commonfabric_core_ir::plan::{ViewId, decode_executable, template_hash};
 use commonfabric_core_server::{
     auth::{Auth, hex},
     http::serve_directory,
@@ -27,8 +27,9 @@ export default pattern((s:PatternState<Room>)=>{
     <input aria-label="Native input" />
     <button type="submit" data-ui-action="AddNote" onClick={()=>submit({text:"Water herbs"})}>Water herbs</button>
   </form>
-  <div data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" onClick={()=>submit({text:"Pick mint"})}>
-    <span>Pick mint</span>
+  <div data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" discloses={[s.title]}
+    onClick={s.title !== "" ? ()=>submit({text:"Pick mint"}) : undefined}>
+    <small>{s.title}</small><span>Pick mint</span>
     <cf-message-input />
   </div>
   {s.notes.map(note=><p>{note.text}</p>)}
@@ -54,11 +55,8 @@ fn main() {
         panic!("Room did not compile")
     };
     let plan = decode_executable(&output.plan_bytes).unwrap();
-    let template = plan
-        .templates
-        .values()
-        .find(|t| t.reviewed(0).is_some())
-        .unwrap();
+    let view = ViewId(output.updated_lock.root_view_id().unwrap());
+    let template = &plan.templates[&plan.views[&view].template.unwrap()];
     installed::synthetic(&dir, 7, &plan);
     let mut store = Store::open(installed::path(&dir, 7)).unwrap();
     let files = SourceFiles {

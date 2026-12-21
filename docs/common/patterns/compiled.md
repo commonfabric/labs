@@ -188,6 +188,12 @@ same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.order]}` when the order shown is
 part of the decision. Show each disclosed value in the same template.
 
+For a conditional event binding, put the three attributes on the control
+itself and show the disclosed values inside it. Each branch has its own
+template. Bind reviewed clicks to the control itself. A click on a `<label>`
+can also activate its associated control, so the verifier rejects reviewed
+clicks on labels.
+
 Patterns choose their own names. By default, a trusted click or keyboard
 activation signs the matching control directly. A control without
 `data-ui-action` supplies no gesture proof, even when it forwards a key

@@ -1435,6 +1435,17 @@ impl Schema<'_> {
                                     && !(candidate && reviewed)),
                             InvalidEventBinding,
                         )?;
+                        // A label click can also activate its associated control.
+                        // Require the gesture binding on the control itself.
+                        if !self.predecessor
+                            && candidate
+                            && tag.index_key().eq_ignore_ascii_case(b"label")
+                        {
+                            require(
+                                !name.index_key().eq_ignore_ascii_case(b"click"),
+                                InvalidEventBinding,
+                            )?;
+                        }
                         reviewed |= candidate;
                     }
                     let file_event = name.index_key() == b"cf-files";
