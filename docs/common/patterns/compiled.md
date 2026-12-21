@@ -202,6 +202,28 @@ handler to the reviewed control and configure the deployment's
 [reviewed action](../../development/cf.md#reviewed-pattern-actions).
 A direct call lacks the required gesture evidence.
 
+## Show a pending action
+
+A browser may have enough information to show a proposed value even when a
+handler reads rows outside the window. Give a button or a submitting
+`cf-textarea` a nonempty `data-pending-group` and a `data-pending-text` string
+computed in the view. Give one `span` the same group as its
+`data-pending-output`. Use an empty element or a single text value. Keep the
+output and controls in ordinary layout elements in the same pattern instance.
+A component, link, control, or trusted surface cannot contain the output.
+
+For a choice among buttons with `aria-pressed`, each button can also supply
+`data-pending-pressed` for a click on itself and `data-pending-rest` for a
+click on another control in the group. Both values are strings, `"true"` or
+`"false"`. Omit an attribute to keep that state unchanged.
+
+After any required confirmation, the browser temporarily shows the supplied
+plain text and marks the output `aria-busy`. The handler still decides the
+write. The browser removes the preview when the action settles or the
+session disconnects. If gestures overlap on one output, it shows confirmed
+values until the outstanding actions settle. Use a stable group name unique
+to the item, and keep any display that requires a confirmed result separate.
+
 ## Show a destination
 
 - An `a` with `href={row}` or an instance reference asks the host to show
