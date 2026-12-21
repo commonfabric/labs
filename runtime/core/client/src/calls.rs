@@ -10,7 +10,9 @@ use commonfabric_core_protocol::space::{
 
 use crate::{
     Address, Client, Entity, Failure, Id, Json, LabeledOutcome, Result, Surface, at, json, now,
-    read::Target, space, usage, values,
+    read::Target,
+    retry::{BusyKind, Outage},
+    space, usage, values,
 };
 
 /// Called with the exact terms the person is asked to authorize.
@@ -153,7 +155,9 @@ impl Client {
     }
 
     /// Submits only against the described plan, without a gesture or automatic
-    /// redelivery. The caller can query the journal before deciding to replay.
+    /// replay on uncertain outcomes. A `busy` reply (not admitted) is still
+    /// retried within the outage budget; for any other incomplete outcome the
+    /// caller can query the journal before deciding to replay.
     pub async fn call_pinned(
         &mut self,
         address: &Address,
@@ -163,7 +167,8 @@ impl Client {
     ) -> Result<LabeledOutcome> {
         let mut lease = self.clone();
         lease.auto_reconnect = false;
-        let target = lease.target(address, true).await?;
+        let mut outage = lease.outage(BusyKind::Write);
+        let target = outage.retrying(|| lease.target(address, true)).await?;
         if address.entity() == Some(&Entity::SpaceInstance)
             && target.description.lineage.0 != *b"commonfabric-space-instance-v001"
         {
@@ -175,9 +180,7 @@ impl Client {
         if target.export.needs_person {
             return Err(usage("This verb requires a person").into());
         }
-        lease
-            .submit_target(target, args, id, None, &mut |_| Ok(false))
-            .await
+        Box::pin(lease.submit_target(&mut outage, target, args, id, None, &mut |_| Ok(false))).await
     }
 
     pub(crate) async fn call_inner(
@@ -188,18 +191,23 @@ impl Client {
         required_surface: Option<Surface>,
         confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
     ) -> Result<LabeledOutcome> {
-        let t = self.target(address, true).await?;
+        // One budget for the whole call: resolving its target, then
+        // resending it while busy.
+        let mut outage = self.outage(BusyKind::Write);
+        let t = outage.retrying(|| self.target(address, true)).await?;
         if address.entity() == Some(&Entity::SpaceInstance)
             && t.description.lineage.0 != *b"commonfabric-space-instance-v001"
         {
             return Err("Unexpected space interface".into());
         }
-        self.submit_target(t, args, id, required_surface, confirm)
-            .await
+        Box::pin(self.submit_target(&mut outage, t, args, id, required_surface, confirm)).await
     }
 
+    /// Confirms (if reviewed), journals and sends the call once, then
+    /// waits out `busy` replies within `outage`.
     async fn submit_target(
         &mut self,
+        outage: &mut Outage,
         t: Target,
         args: Json,
         id: Id,
@@ -216,10 +224,13 @@ impl Client {
             let arguments = values::reserved(&t.export, &args)?;
             let evidence = if let Some(verb) = reviewed {
                 let surface = required_surface.unwrap_or(Surface::Terminal);
-                Some(
-                    self.review(&t, verb, &arguments, surface, id, confirm)
-                        .await?,
-                )
+                let evidence = self
+                    .review(&t, verb, &arguments, surface, id, confirm)
+                    .await?;
+                // Interactive confirmation time should not consume the retry
+                // budget for any subsequent `busy` replies.
+                *outage = self.outage(BusyKind::Write);
+                Some(evidence)
             } else {
                 None
             };
@@ -264,15 +275,16 @@ impl Client {
             .await?
         };
         let bytes = ClientMessage::Event(event).encode_scoped(self.branch)?;
-        self.submit_labeled(
+        let first = Box::pin(self.submit_once(
             id,
             &t.address,
             &t.export.name,
             (args, instances),
             bytes,
             reserved,
-        )
-        .await
+        ))
+        .await;
+        Box::pin(self.settle_busy(outage, id, first)).await
     }
 
     /// A recipient may have no membership until this event commits.

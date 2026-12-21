@@ -910,7 +910,9 @@ impl HttpState {
                         Some(&active),
                     ) {
                         Ok(next) => *active = Arc::new(next),
-                        Err(error) => eprintln!("Browser build reload failed: {error}"),
+                        Err(error) => {
+                            crate::auth::log_error("Browser build reload failed", error);
+                        }
                     }
                 }
                 active.clone()
@@ -1133,9 +1135,11 @@ pub async fn serve_directory(
     if data.starts_with(&public) || public.starts_with(&data) {
         return Err("Space files must be private".into());
     }
-    let directory =
-        tokio::task::spawn_blocking(move || crate::directory::Directory::open(&data, policy))
-            .await??;
+    let gate = auth.interconnect.as_ref().map(|i| i.gate.clone());
+    let directory = tokio::task::spawn_blocking(move || {
+        crate::directory::Directory::gated(&data, policy, gate)
+    })
+    .await??;
     serve(listener, public, auth, directory, compile, shutdown).await
 }
 
@@ -1161,6 +1165,13 @@ pub async fn serve(
     let builds = Builds::load(&static_dir, &auth.deployment.config, None)?;
     if !auth.dev_reload {
         auth.deployment.config.builds.clone_from(&builds.listed);
+    }
+    let interconnect = auth.interconnect.take();
+    if let Some(interconnect) = &interconnect {
+        if !directory.shared.answers_to(&interconnect.gate) {
+            return Err("The directory must answer to the interconnect's gate".into());
+        }
+        interconnect.spaces.attach(&directory.shared);
     }
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
@@ -1222,6 +1233,13 @@ pub async fn serve(
         .layer(middleware::from_fn_with_state(state.clone(), cross_origin))
         .with_state(state.clone());
     eprintln!("Compiled-row server listening on {}", state.address);
+    if let Some(interconnect) = interconnect {
+        eprintln!(
+            "Accepting routers on {}",
+            interconnect.endpoint.local_addr()?
+        );
+        connections.spawn(accept_routers(state.clone(), interconnect));
+    }
     let mut shutdown = pin!(shutdown);
     let mut http = JoinSet::new();
     loop {
@@ -1271,6 +1289,80 @@ async fn accepted_streams_disable_nagle() {
         .unwrap();
     let (stream, _) = accept_stream(&mut listener).await;
     assert!(stream.nodelay().unwrap());
+}
+
+/// Bound on reading a routed stream's opening header so an authenticated
+/// router cannot park tasks indefinitely on silent streams.
+const ROUTED_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Accepts routers on the interconnect until shutdown, which closes every
+/// connection and so ends their streams.
+async fn accept_routers(state: Arc<HttpState>, interconnect: crate::interconnect::Interconnect) {
+    let crate::interconnect::Interconnect {
+        endpoint,
+        gate,
+        require_session_binding,
+        ..
+    } = interconnect;
+    loop {
+        let incoming = tokio::select! {
+            _ = state.stopping.cancelled() => break,
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => incoming,
+                None => break,
+            },
+        };
+        let connection = router_connection(
+            state.clone(),
+            gate.clone(),
+            require_session_binding,
+            incoming,
+        );
+        state.connections.spawn(connection);
+    }
+    endpoint.close(quinn::VarInt::from_u32(0), b"shutdown");
+}
+
+/// Serves each stream a router opens as a session of its own.
+async fn router_connection(
+    state: Arc<HttpState>,
+    gate: Arc<dyn crate::interconnect::InterconnectGate>,
+    require_session_binding: bool,
+    incoming: quinn::Incoming,
+) {
+    let Ok(connection) = incoming.await else {
+        return;
+    };
+    let router_id = crate::interconnect::router_identity(&connection);
+    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+        let (state, gate, router_id) = (state.clone(), gate.clone(), router_id.clone());
+        state.clone().connections.spawn(async move {
+            let header = tokio::time::timeout(
+                ROUTED_HEADER_TIMEOUT,
+                crate::interconnect::StreamOpenHeader::read(&mut recv),
+            )
+            .await;
+            match header {
+                Ok(Ok(header)) => {
+                    socket::routed(
+                        state,
+                        gate,
+                        require_session_binding,
+                        router_id,
+                        header,
+                        send,
+                        recv,
+                    )
+                    .await
+                }
+                Ok(Err(_)) | Err(_) => {
+                    let refused = quinn::VarInt::from_u32(crate::interconnect::REFUSED);
+                    let _ = send.reset(refused);
+                    let _ = recv.stop(refused);
+                }
+            }
+        });
+    }
 }
 
 /// Serves one HTTP connection with graceful shutdown until its task is aborted.
@@ -1688,15 +1780,18 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
     let Ok(bytes) = axum::body::to_bytes(request.into_body(), limit).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let turn = directory.turn(space).await;
+    let Ok(turn) = directory.turn(space).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     match state
         .lookup(move || directory.upload(turn, &peer, media, &bytes))
         .await
     {
-        Ok(Some(Ok(result))) => {
+        Ok(Ok(Some(Ok(result)))) => {
             ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
         }
-        Ok(Some(Err(()))) => StatusCode::TOO_MANY_REQUESTS.into_response(),
+        Ok(Ok(Some(Err(())))) => StatusCode::TOO_MANY_REQUESTS.into_response(),
+        Ok(Err(_refusal)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         _ => StatusCode::FORBIDDEN.into_response(),
     }
 }
@@ -1747,7 +1842,18 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
         path: request.path,
     };
     let directory = state.directory.shared.clone();
-    let turn = directory.turn(decode(&request.space)?).await;
+    let Ok(turn) = directory.turn(decode(&request.space)?).await else {
+        return Some(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [
+                    (header::RETRY_AFTER, "1"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+            )
+                .into_response(),
+        );
+    };
     let (media, bytes) = state
         .lookup(move || directory.fetch(turn, &peer, at))
         .await
@@ -1815,7 +1921,9 @@ async fn bootstrap(
         return StatusCode::NOT_FOUND.into_response();
     };
     let directory = state.directory.shared.clone();
-    let turn = directory.turn(id).await;
+    let Ok(turn) = directory.turn(id).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     match state.lookup(move || directory.bootstrap(turn, &peer)).await {
         Ok(Some(body)) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),

@@ -53,7 +53,7 @@ fn publish_patterns(
         return Err("Cannot open the deployment publication space".into());
     }
     let dir = &directory.shared;
-    let mut turn = dir.available(id).ok_or("Publication space busy")?;
+    let mut turn = dir.available(id).map_err(|_| "Publication space busy")?;
     turn.slot.wake(dir, id)?;
     let live = turn.slot.live.as_mut().ok_or("Missing publication space")?;
     for pattern in patterns {
@@ -134,7 +134,7 @@ fn publish_patterns(
             return Err(format!("System publication failed: {:?}", receipt.disposition).into());
         }
     }
-    checkpoint(&dir.root, id, live.core.store())?;
+    checkpoint(&dir.space_root(id), id, live.core.store())?;
     drop(turn);
     directory.park_idle(std::time::Duration::ZERO)?;
     Ok(())

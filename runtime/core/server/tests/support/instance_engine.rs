@@ -322,7 +322,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         sockets.push(tab);
     }
     let plan = {
-        let turn = shared.turn(space).await;
+        let turn = shared.turn(space).await.unwrap();
         let live = turn.slot.live.as_ref().unwrap();
         assert!(live.subscribers.is_empty());
         assert_eq!(live.engine.as_ref().unwrap().active(), 2);
@@ -410,6 +410,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         shared
             .turn(space)
             .await
+            .unwrap()
             .slot
             .live
             .as_ref()
@@ -473,7 +474,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         };
         assert!(contains(&first.rows, "first-title"));
         assert!(!contains(&first.rows, "changed"));
-        let turn = shared.turn(space).await;
+        let turn = shared.turn(space).await.unwrap();
         let live = turn.slot.live.as_ref().unwrap();
         let rows = live.core.store().read(|s| {
             let mut rows = vec![];
