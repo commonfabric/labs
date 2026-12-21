@@ -271,9 +271,8 @@ export const CAPABILITIES: ReadonlyMap<string, LabsCapability> = new Map(
   [
     ...COMMON_CAPABILITIES,
     platform(LINUX, "a Linux runner", "every-push"),
-    // The runtime builds with the toolchain its workspace pins, and the CI
-    // library's tests of its Rust support with the one a machine uses where
-    // nothing pins one.
+    // Every Rust build of a lane, the CI library's tests of its Rust support
+    // included, uses the toolchain the runtime's workspace pins.
     cargo,
     binaryen,
     fuse,
