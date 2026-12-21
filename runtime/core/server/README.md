@@ -234,10 +234,10 @@ origin and a development origin.
 To allow pages on every machine in one tailnet, set
 `CF_HOST_ORIGINS='["https://*.example.ts.net"]'` with the tailnet's DNS name.
 This admits `https://laptop.example.ts.net` and `https://vm-2.example.ts.net` on
-standard HTTPS. The star covers exactly one machine label. Other ports, nested
-names and the bare tailnet name do not match. Sessions still require identity
-proofs and space access. Use this setting only when every machine in that
-tailnet may host pages.
+standard HTTPS. Only one tailnet may be configured by wildcard. The star covers
+exactly one machine label. Other ports, nested names and the bare tailnet name
+do not match. Sessions still require identity proofs and space access. Use this
+setting only when every machine in that tailnet may host pages.
 
 ## Local harness requests
 

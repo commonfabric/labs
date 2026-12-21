@@ -395,14 +395,54 @@ fn a_tailnet_requires_an_explicit_rule_and_cannot_overlap_a_development_origin()
             .status,
         403
     );
-    let auth = commonfabric_core_server::auth::Auth::new(
-        SigningKey::from_seed(&[99; 32]),
-        Default::default(),
-    )
-    .unwrap()
-    .with_host_origins(vec!["https://*.private-net.ts.net".into()])
-    .unwrap();
-    assert!(auth.with_dev_origins(vec![machine.into()]).is_err());
+    for origin in [
+        machine,
+        "https://MAC.private-net.ts.net",
+        "https://mac.private-net.ts.net:0443",
+    ] {
+        let dev = vec![origin.to_owned()];
+        let hosts = vec!["https://*.private-net.ts.net".to_owned()];
+        assert!(
+            test_auth()
+                .with_host_origins(hosts.clone())
+                .unwrap()
+                .with_dev_origins(dev.clone())
+                .is_err(),
+            "{origin}"
+        );
+        assert!(
+            test_auth()
+                .with_dev_origins(dev)
+                .unwrap()
+                .with_host_origins(hosts)
+                .is_err(),
+            "{origin}"
+        );
+    }
+    test_auth()
+        .with_host_origins(vec!["https://*.private-net.ts.net".into()])
+        .unwrap()
+        .with_dev_origins(vec!["https://mac.private-net.ts.net:9900".into()])
+        .unwrap();
+}
+
+fn test_auth() -> commonfabric_core_server::auth::Auth {
+    commonfabric_core_server::auth::Auth::new(SigningKey::from_seed(&[99; 32]), Default::default())
+        .unwrap()
+}
+
+#[test]
+fn a_second_tailnet_is_refused_even_when_configured_separately() {
+    let hosts = vec!["https://*.private-net.ts.net".to_owned()];
+    let auth = test_auth()
+        .with_host_origins(hosts.clone())
+        .unwrap()
+        .with_host_origins(hosts)
+        .unwrap();
+    assert!(
+        auth.with_host_origins(vec!["https://*.other.ts.net".into()])
+            .is_err()
+    );
 }
 
 #[test]
