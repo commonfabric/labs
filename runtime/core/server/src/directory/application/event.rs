@@ -21,7 +21,7 @@ use commonfabric_core_exec::{
     runtime::{Change, Destination, WritePolicy, apply_rows, setter_field},
     space_instance::{PrincipalId, Role, SpaceInstance},
 };
-use commonfabric_core_ir::plan::*;
+use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::{Admission, EventTarget, pending_internal},
@@ -2824,7 +2824,7 @@ impl Execution<'_> {
         let origin = (instance, installed);
         let mut forwarded = None;
         let (instance, installed, required, policy) = if let [entry] = run.changes.as_slice()
-            && let Change::SendMember(target, ..) = &entry.change
+            && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
             let (Some(live), Some(peer)) = (self.live, peer) else {
                 return Err(ReasonClass::Policy);
@@ -2840,10 +2840,26 @@ impl Execution<'_> {
             else {
                 return Err(ReasonClass::Invalid);
             };
-            let id = *id.as_bytes();
-            let forwarded = forwarded.insert(
-                live.instance_plan(peer, id, None)
-                    .ok_or(ReasonClass::NotFound)?,
+            let contract_verb = installed
+                .plan
+                .interface
+                .requires
+                .get(interface)
+                .and_then(|contract| contract.verbs.get(verb))
+                .ok_or(ReasonClass::Invalid)?;
+            let (id, owner) = live
+                .member_owner(peer, *id.as_bytes(), &contract_verb.name)
+                .ok_or(ReasonClass::NotFound)?;
+            let forwarded = forwarded.insert(owner);
+            let mut routed = entry.clone();
+            let Change::SendMember(member, ..) = &mut routed.change else {
+                return Err(ReasonClass::Invalid);
+            };
+            *member = commonfabric_core_exec::Datum::new(
+                Value::Reference(commonfabric_core_exec::Reference::Handle(Id::from_bytes(
+                    id,
+                ))),
+                target.label.clone(),
             );
             if forwarded.hash == crate::directory::system::PROPOSALS.hash()
                 || forwarded.hash == crate::directory::system::REQUESTS.hash()
@@ -2869,7 +2885,7 @@ impl Execution<'_> {
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
             let (handler, argument) = frame
-                .receive(&origin.declaration(), &destination, entry, &mut labels)
+                .receive(&origin.declaration(), &destination, &routed, &mut labels)
                 .map_err(|_| ReasonClass::Policy)?;
             let verb = forwarded.plan.handlers[&handler]
                 .exported_verb

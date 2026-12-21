@@ -322,7 +322,8 @@ export function interfaceView(
   const designation = result.target;
   const ui = description.exports.find((e) => {
     if (designation.kind === "export") {
-      return designation.export === e.id && designation.what === e.kind &&
+      return !e.origin && designation.export === e.id &&
+        designation.what === e.kind &&
         (e.name === "[UI]" && e.kind !== "verb" ||
           e.kind === "view" && e.name.startsWith("[UI."));
     }
@@ -337,7 +338,8 @@ export function interfaceView(
   if (!ui) return;
   return {
     space: result.space,
-    instance: designation.kind === "row" ? designation.instance : result.entity,
+    instance: ui.origin?.instance ??
+      (designation.kind === "row" ? designation.instance : result.entity),
     view: ui.id,
     subId: 1,
     parameters: new Uint8Array(),

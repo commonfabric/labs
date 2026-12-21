@@ -7,7 +7,7 @@ use crate::resolve::SessionIds;
 use commonfabric_core_abi::describe::{
     Callable, Describe, Described, Export, ExportKind, Field, Type,
 };
-use commonfabric_core_exec::roles::{Role, role};
+use commonfabric_core_exec::roles::Role;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::events::PrincipalId;
 pub(crate) use delivery::Delivery;
@@ -231,6 +231,56 @@ fn effects(summary: &EffectSummary) -> Vec<String> {
     }
     result.extend(summary.effects.iter().map(|e| format!("effect({})", e.0)));
     result
+}
+
+/// Merges the public declarations of authenticated providers. Mask names from
+/// the plan before filtering by role so a withheld verb still shadows its peer.
+pub(crate) fn describe_path(
+    store: &commonfabric_core_store::binding::Store,
+    request: &Describe,
+    mut describe: impl FnMut(&Describe) -> Option<(std::sync::Arc<ExecutablePlan>, Described)>,
+) -> Option<Described> {
+    use commonfabric_core_abi::describe::ExportOrigin;
+    let mut current = request.clone();
+    let (mut plan, mut result) = describe(&current)?;
+    if plan.interface.delegate.is_none() {
+        return Some(result);
+    }
+    let mut path = crate::resolve::ExportPath::default();
+    let mut origins = std::collections::BTreeMap::new();
+    let mut reserved = std::collections::BTreeSet::new();
+    let mut hash = result.plan_hash;
+    loop {
+        let Ok(Some(instance)) = path.next(store, current.instance, hash, &plan) else {
+            break;
+        };
+        let reservations = crate::resolve::lock::retained(store, hash, plan.header.lineage).ok()?;
+        crate::resolve::lock::names(&plan, &reservations, |name, _, _, _| {
+            reserved.insert(name.to_owned());
+            Ok(())
+        })
+        .ok()?;
+        current.instance = instance;
+        let Some((provider, description)) = describe(&current) else {
+            break;
+        };
+        hash = description.plan_hash;
+        let origin = ExportOrigin {
+            instance,
+            lineage: description.lineage,
+            plan_hash: hash,
+        };
+        for export in description.exports {
+            if reserved.contains(&export.name) {
+                continue;
+            }
+            origins.insert(export.name.clone(), origin);
+            result.exports.push(export);
+        }
+        plan = provider;
+    }
+    result.origins = Some(origins);
+    Some(result)
 }
 
 /// Public outputs and the entry view can be mounted directly. An internal
@@ -539,6 +589,7 @@ pub(crate) fn describe_plan(
         });
     }
     Some(Described {
+        origins: None,
         indexes,
         existence: None,
         seq: 1,

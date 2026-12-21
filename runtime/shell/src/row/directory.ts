@@ -35,7 +35,7 @@ export interface DirectoryPort {
   description: Described;
 
   /** Reads one complete projected list. */
-  read(view: number, field: number): Promise<RowDelivery>;
+  read(view: number, field: number, provider?: string): Promise<RowDelivery>;
 
   /** Invokes a named verb on the same executable. */
   invoke(name: string, args: Bytes, eventId?: string): Promise<EventOutcome>;
@@ -111,7 +111,7 @@ export function personalDirectory(port: DirectoryPort) {
       view.rows.fields.length !== 1
     ) throw new Error("Missing directory view " + name);
     const key = view.rows.fields[0].id;
-    const rows = await port.read(view.id, key);
+    const rows = await port.read(view.id, key, view.origin?.instance);
     const placed = rows.edits.filter((e) => e.kind === "place");
     const updates = rows.edits.filter((e) => e.kind === "update");
     const value = updates[0]?.fields.get(key)?.value;

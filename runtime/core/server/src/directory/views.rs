@@ -362,6 +362,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         }
     }
     Described {
+        origins: None,
         existence: None,
         seq: 1,
         request_id,
@@ -686,8 +687,23 @@ impl Live {
                     Entity::Row(id) => *id,
                     _ => return None,
                 };
-                let p = self.instance_plan(peer, entity, branch)?;
-                let kind = crate::resolve::instance_kind(&p.plan, p.hash, address.tokens())?.0;
+                let mut p = self.instance_plan(peer, entity, branch)?;
+                let kind = if let [name] = address.tokens() {
+                    let mut path = crate::resolve::ExportPath::default();
+                    loop {
+                        if let Some((kind, _)) =
+                            crate::resolve::lock::export(&p.plan, &[], name).ok()?
+                        {
+                            break kind;
+                        }
+                        entity = path
+                            .next(self.core.store(), entity, p.hash, &p.plan)
+                            .ok()??;
+                        p = self.instance_plan(peer, entity, branch)?;
+                    }
+                } else {
+                    crate::resolve::instance_kind(&p.plan, p.hash, address.tokens())?.0
+                };
                 if let Kind::Export { export, what } = kind
                     && !role.can_read()
                 {

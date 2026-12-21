@@ -9216,3 +9216,73 @@ export const Page = pattern((s:PatternState<{items:{name:string}[]}>)=>({
         next.views.active["entry#Page.[UI]/list/0"]
     );
 }
+
+#[test]
+fn instance_spread_keeps_the_static_contract() {
+    use commonfabric_core_ir::plan::{InputId, RefKind, TypeDef, UiTarget, ViewId};
+
+    let src = r#"
+import {pattern, type PatternState, type InstanceRef, UI as Display} from '@commonfabric/pattern-language';
+type Input = {page: InstanceRef<{ count: number }>};
+export const Wrapper = pattern(({page}: PatternState<Input>) => {
+  const terminalView = <span>{page.count}</span>;
+  const swiftView = <section>{page.count}</section>;
+  return { ...page, [Display.terminal]: terminalView, [Display.swiftUI]: swiftView };
+});
+"#;
+    let (compiled, plan) = accepted(&request(src));
+    let lock = &compiled.updated_lock;
+    let input = InputId(lock.exports.active["input:entry#Wrapper.page"]);
+    assert_eq!(plan.interface.delegate, Some(input));
+    let TypeDef::Reference {
+        kind: RefKind::Instance { interface },
+    } = plan.types[plan.inputs[&input].ty.0 as usize]
+    else {
+        panic!()
+    };
+    assert_eq!(plan.interface.requires[&interface].outputs.len(), 1);
+    assert!(plan.interface.outputs.is_empty());
+    assert_eq!(lock.root_view_id(), None);
+    for target in [
+        UiTarget::member("terminal").unwrap(),
+        UiTarget::member("swiftUI").unwrap(),
+    ] {
+        let view = ViewId(lock.views.active[&format!("entry#Wrapper.{}", target.name())]);
+        assert_eq!(plan.interface.presentations[&view], target);
+        assert!(plan.views[&view].template.is_some());
+    }
+    let mut invalid = plan.clone();
+    invalid.interface.delegate = Some(InputId(u32::MAX));
+    assert!(verify_plan(&invalid).is_err());
+    let (_, curated) = accepted(&request(&src.replace("...page,", "count: page.count,")));
+    assert_eq!(curated.interface.delegate, None);
+    assert_eq!(curated.interface.outputs.len(), 1);
+    refused(
+        &request(&src.replace("...page,", "...page, ...page,")),
+        "PLAN-61",
+    );
+    refused(
+        &request(&src.replace("page.count", "page.notDeclared")),
+        "Type error",
+    );
+    refused(
+        &request(&src.replace("...page,", "...{ count: page.count },")),
+        "PLAN-61",
+    );
+    let alias = src.replace(
+        "return { ...page,",
+        "const bound = page; return { ...bound,",
+    );
+    assert!(accepted(&request(&alias)).1.interface.delegate.is_some());
+    let destructured = src.replace(
+        "({page}: PatternState<Input>) => {",
+        "(state: PatternState<Input>) => { const {page} = state;",
+    );
+    assert!(
+        accepted(&request(&destructured))
+            .1
+            .interface
+            .delegate
+            .is_some()
+    );
+}

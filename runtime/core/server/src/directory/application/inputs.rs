@@ -749,6 +749,41 @@ pub(crate) fn attach(
     Some(())
 }
 
+impl Live {
+    /// Find the first declaring instance before checking the requested kind or
+    /// permission. A missing or ambiguous binding ends this member lookup.
+    pub(super) fn member_owner(
+        &self,
+        peer: &Peer,
+        mut id: [u8; 32],
+        name: &ExportName,
+    ) -> Option<([u8; 32], InstancePlan)> {
+        let token = String::from_utf16(&name.current.to_utf16()).ok()?;
+        let mut path = crate::resolve::ExportPath::default();
+        loop {
+            let owner = self.instance_plan(peer, id, None)?;
+            if owner.plan.interface.delegate.is_none() {
+                return Some((id, owner));
+            }
+            let locks = crate::resolve::lock::retained(
+                self.core.store(),
+                owner.hash,
+                owner.plan.header.lineage,
+            )
+            .ok()?;
+            if crate::resolve::lock::export(&owner.plan, &locks, &token)
+                .ok()?
+                .is_some()
+            {
+                return Some((id, owner));
+            }
+            id = path
+                .next(self.core.store(), id, owner.hash, &owner.plan)
+                .ok()??;
+        }
+    }
+}
+
 /// Recheck every incoming handle against the active instance and the
 /// independently verified provider, including references inside event records.
 pub(super) fn validate_handle(
@@ -779,6 +814,49 @@ pub(super) fn validate_handle(
     let assets =
         crate::http::PlanAssets::from_store(live.core.store(), hash).map_err(|_| invalid())?;
     let reader = assets.root(hash).ok_or_else(invalid)?.installed.verified();
+    if target.plan.interface.delegate.is_some() {
+        // A minimum can span several plans. Verify each field against the
+        // declaration that will produce the value for this reader.
+        for field in expected.outputs.values() {
+            if field.ty.optional
+                || matches!(
+                    reader.types[field.ty.ty.0 as usize],
+                    TypeDef::Optional { .. }
+                )
+            {
+                continue;
+            }
+            let (_, owner) = live
+                .member_owner(peer, instance, &field.name)
+                .ok_or_else(invalid)?;
+            let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
+            let provider = program.declaration().plan;
+            if !provider.interface.outputs.values().any(|out| {
+                out.name.accepts(&field.name)
+                    && out.fields.values().any(|column| {
+                        column.name.accepts(&field.name)
+                            && reader.accepts_export(field.ty.ty, &provider, column.ty.ty)
+                    })
+            }) {
+                return Err(invalid());
+            }
+        }
+        for verb in expected.verbs.values() {
+            let (_, owner) = live
+                .member_owner(peer, instance, &verb.name)
+                .ok_or_else(invalid)?;
+            if !owner
+                .plan
+                .interface
+                .verbs
+                .values()
+                .any(|v| v.name.accepts(&verb.name))
+            {
+                return Err(invalid());
+            }
+        }
+        return Ok(target.hash);
+    }
     let providers = crate::http::PlanAssets::from_store(live.core.store(), target.hash)
         .map_err(|_| invalid())?;
     let provider = providers

@@ -14,6 +14,13 @@ object. Names start with an ASCII letter and contain up to 64 ASCII letters,
 digits, or underscores. Clients discover these as separate views in the instance
 description. A data field named `terminal` remains an ordinary output.
 
+To add presentations to an existing page, bind it as an `InstanceRef` input and
+return `{ ...page, [UI.terminal]: terminalView, [UI.swiftUI]: swiftView }`.
+Ordinary callers keep using the page's web view. The input type guarantees what
+the wrapper can read. Clients can also discover provider exports added later.
+List individual fields instead of spreading the instance to expose a fixed set
+of names.
+
 The [reference tests](test/README.md) cover plain evaluation, agreement with
 strict TypeScript and binary plan compatibility.
 

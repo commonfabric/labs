@@ -386,7 +386,13 @@ impl<'a> Checker<'a, '_> {
                         .fields()
                         .ok_or_else(|| self.error(sp.span, "spread requires a record"))?;
                     self.budget.charge(&self.file, items.len())?;
-                    fs.extend(items.clone());
+                    if matches!(t, T::Instance(_)) {
+                        for (name, field) in items {
+                            fs.entry(name.clone()).or_insert_with(|| field.clone());
+                        }
+                    } else {
+                        fs.extend(items.clone());
+                    }
                 }
                 ObjectPropertyKind::ObjectProperty(p) => {
                     if p.method || p.kind != PropertyKind::Init {

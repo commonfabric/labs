@@ -15,6 +15,8 @@ pub struct Projection {
 /// The occurrence label guards availability even when an export is absent.
 pub struct ReferenceSite {
     pub handle: Id,
+    /// One field from its declaring plan, or the whole local interface.
+    pub selected: Option<ExportFieldId>,
     pub interface: InterfaceId,
     pub role: commonfabric_core_exec::roles::Role,
     pub audience: TimedLabel,
@@ -82,13 +84,14 @@ impl Frame {
         mut lookup: impl FnMut(&str, &FieldType, &mut LabelDictionary) -> Option<Datum>,
     ) -> HostResult<()> {
         let ReferenceSite {
+            selected,
             handle,
             interface,
             role,
             audience,
             label,
         } = site;
-        if !reader.accepts_slot(interface, &provider.plan) {
+        if selected.is_none() && !reader.accepts_slot(interface, &provider.plan) {
             return Err("Mismatched instance".into());
         }
         if !role.can_read() {
@@ -96,6 +99,9 @@ impl Frame {
         }
         let mut projected = Vec::new();
         for (&field, required) in &reader.interface.requires[&interface].outputs {
+            if selected.is_some_and(|id| id != field) {
+                continue;
+            }
             let slot = (handle, interface, Some(field));
             let optional_inner = match reader.types[required.ty.ty.0 as usize] {
                 TypeDef::Optional { value } => Some(value),
@@ -155,8 +161,10 @@ impl Frame {
                 } else {
                     return Err("Mismatched export".into());
                 }
-            } else {
+            } else if is_optional {
                 Some(Datum::new(Value::Undefined, label.clone()))
+            } else {
+                return Err("Missing required export".into());
             };
             projected.push((slot, value));
         }

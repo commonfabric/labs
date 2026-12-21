@@ -320,6 +320,17 @@ impl Program {
             world,
             session,
         )?;
+        self.input_arguments(input, id, interface, world)
+    }
+
+    fn input_arguments(
+        &self,
+        input: &str,
+        id: Id,
+        interface: InterfaceId,
+        world: &mut World,
+    ) -> HostResult<BTreeMap<InputId, commonfabric_core_exec::Datum>> {
+        let reader = self.declaration();
         let mut arguments = BTreeMap::new();
         for (&export, required) in &reader.plan.interface.requires[&interface].outputs {
             let name = String::from_utf16(&required.name.current.to_utf16())?;
@@ -489,6 +500,7 @@ impl Live {
                 *label = labels.observe(label, &audience).ok()?;
 
                 let site = crate::exec_core::composition::ReferenceSite {
+                    selected: None,
                     handle,
                     interface,
                     label: label.clone(),
@@ -625,6 +637,7 @@ impl Live {
         let mut nested = projection?;
         let frame = nested.frame(target.hash)?;
         let site = crate::exec_core::composition::ReferenceSite {
+            selected: None,
             handle,
             interface,
             label: label.clone(),
@@ -775,6 +788,7 @@ impl Live {
         let identity = live.application.identity.clone();
         let prepared = external.is_some() && nested.provider_rows.is_none();
         let site = || crate::exec_core::composition::ReferenceSite {
+            selected: None,
             handle,
             interface,
             label: label.clone(),
@@ -1143,6 +1157,7 @@ impl Live {
                     Value::Reference(Reference::Handle(_))
                 ) {
                     let site = crate::exec_core::composition::ReferenceSite {
+                        selected: None,
                         handle: id,
                         interface,
                         label: mark,
@@ -1174,11 +1189,60 @@ impl Live {
                         .then(|| program.input_name(*i))
                         .flatten()
                 }) {
+                    if target.plan.interface.delegate.is_some() {
+                        // Bind values under the original handle. Each owner uses
+                        // its own frame, dictionary and declaration numbers.
+                        for (&field, required) in &contract.outputs {
+                            let (owner, installed) =
+                                self.member_owner(peer, *id.as_bytes(), &required.name)?;
+                            current.dependencies.insert(owner);
+                            let selected = Program::load(self, &installed)?;
+                            let declaration = selected.declaration();
+                            let mut projection = execution.composed(
+                                peer,
+                                owner,
+                                &installed,
+                                true,
+                                current.labels,
+                                depth + 1,
+                            )?;
+                            let owner_frame = projection.frame(installed.hash)?;
+                            current.labels = projection.labels;
+                            current.provider_expiry.include(projection.provider_expiry);
+                            current.dependencies.extend(projection.dependencies);
+                            owner_frame
+                                .project_reference(
+                                    &d.plan,
+                                    crate::exec_core::composition::ReferenceSite {
+                                        selected: Some(field),
+                                        handle: id,
+                                        interface,
+                                        label: mark.clone(),
+                                        audience: current.labels.public(),
+                                        role: current.policy.viewer_role?,
+                                    },
+                                    &declaration,
+                                    &self.application.identity,
+                                    &mut current.labels,
+                                    None,
+                                    &mut host.world,
+                                    &host.session,
+                                )
+                                .ok()?;
+                        }
+                        current.home_inputs.extend(
+                            program
+                                .input_arguments(input, id, interface, &mut host.world)
+                                .ok()?,
+                        );
+                        continue;
+                    }
                     current.home_inputs.extend(
                         program
                             .project_input(
                                 input,
                                 crate::exec_core::composition::ReferenceSite {
+                                    selected: None,
                                     handle: id,
                                     interface,
                                     label: mark,

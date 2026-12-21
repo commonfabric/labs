@@ -774,6 +774,8 @@ impl Wire for UiTarget {
 /// Portable exports and work by relation, handler input, and expression site.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InterfaceDef {
+    /// Installed instance input supplying exports absent from this plan.
+    pub delegate: Option<InputId>,
     /// Public template roots selected independently of the web view.
     pub presentations: PlanMap<ViewId, UiTarget>,
     /// Each query ID names the complete expression, including its filter,
@@ -923,6 +925,10 @@ impl Wire for InterfaceDef {
             writer.tag(0xf4)?;
             self.presentations.write(writer)?;
         }
+        if let Some(input) = self.delegate {
+            writer.tag(0xf3)?;
+            input.write(writer)?;
+        }
         Ok(())
     }
 
@@ -1050,6 +1056,10 @@ impl Wire for InterfaceDef {
             if interface.presentations.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
+        }
+        if reader.peek_tag() == Some(0xf3) {
+            reader.tag()?;
+            interface.delegate = Some(Wire::read(reader)?);
         }
         Ok(interface)
     }

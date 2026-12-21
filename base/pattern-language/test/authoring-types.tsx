@@ -826,3 +826,9 @@ pattern<object>(() => ({ [UI.kiosk]: true }));
 pattern(() => ({ [UI.kiosk]: "invalid" }));
 // @ts-expect-error A symbol index cannot hide nullable data.
 pattern<{ data: Record<symbol, string | null> }>(() => ({}));
+
+pattern(({ page }: PatternState<{ page: InstanceRef<{ title: string }> }>) => {
+  const terminalView = <span>{page.title}</span>;
+  const swiftView = <section>{page.title}</section>;
+  return { ...page, [UI.terminal]: terminalView, [UI.swiftUI]: swiftView };
+});

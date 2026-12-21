@@ -362,6 +362,18 @@ describe("Compiled-row shell", () => {
       ],
     };
     expect(interfaceView(page, api)?.view).toBe(5);
+    const wrapped: Described = {
+      ...api,
+      delegated: true,
+      exports: [view, {
+        ...view,
+        name: "[UI]",
+        kind: "query",
+        origin: { instance: "provider", lineage: "line", planHash: "owner" },
+      }],
+    };
+    expect(interfaceView(page, wrapped)?.instance).toBe("provider");
+    expect(interfaceView(page, wrapped, "terminal")?.instance).toBe("page");
     expect(interfaceView(page, api, "terminal")?.view).toBe(2);
     expect(interfaceView(page, api, "swiftUI")?.view).toBe(3);
     expect(interfaceView(page, api, "unknown")).toBeUndefined();

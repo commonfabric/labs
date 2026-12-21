@@ -1617,6 +1617,7 @@ impl<'a> Lower<'a, '_> {
         root: &str,
         outputs: Map<String, &'a Expression<'a>>,
         declared: &Fields,
+        delegate: Option<&'a Expression<'a>>,
     ) -> Result<()> {
         let mut f = self.frame(file, true);
         let mut parameters = vec![];
@@ -1863,6 +1864,29 @@ impl<'a> Lower<'a, '_> {
                 .any(|(_, t, _)| matches!(t,Ty::Author(name) if name=="members" || name=="present"))
         {
             self.projection = Some(ProjectionSnapshot::new(&f, &parameters, self.graph.budget)?);
+        }
+        if let Some(source) = delegate {
+            let Some(Binding::Field(name)) = self.binding(&f, source) else {
+                return Err(self.graph.error(
+                    file,
+                    source.span(),
+                    "PLAN-61",
+                    "spread a bound InstanceRef input",
+                ));
+            };
+            let input = self.state[&name].input;
+            let def = &self.plan.inputs[&input];
+            if def.wish.is_some()
+                || !matches!(
+                    self.plan.types[def.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Instance { .. }
+                    }
+                )
+            {
+                return Err(f.fail("spread a bound InstanceRef input"));
+            }
+            self.plan.interface.delegate = Some(input);
         }
         let base = f;
         let mut first = true;

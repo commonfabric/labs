@@ -596,23 +596,34 @@ fn handle_fits(
         contract.verbs.insert(key);
     }
     for query in minimum.queries.values() {
+        // Instance contracts include a mount point with no required columns.
+        // Only the provider knows how its web view binds state inputs.
+        let mount = query.name.current.index_key() == b"[UI]"
+            && query.parameters.is_empty()
+            && matches!(&reader.types[query.row_type.0 as usize], TypeDef::Row { fields } if fields.is_empty());
         let Some((&key, _)) = bound
             .interface
             .queries
             .iter()
             .find(|(_, q)| q.name.accepts(&query.name))
         else {
+            if mount {
+                continue;
+            }
             return false;
         };
         let Some(q) = provider.interface.queries.get(&key) else {
             return false;
         };
-        if !same_parameters(
-            reader,
-            &query.parameters,
-            provider,
-            &provider.queries[&q.query].parameters,
-        ) {
+        let parameters = &provider.queries[&q.query].parameters;
+        if mount {
+            if parameters
+                .iter()
+                .any(|p| p.source == ParameterSource::Caller)
+            {
+                return false;
+            }
+        } else if !same_parameters(reader, &query.parameters, provider, parameters) {
             return false;
         }
         let (TypeDef::Row { fields }, TypeDef::Row { fields: actual }) = (

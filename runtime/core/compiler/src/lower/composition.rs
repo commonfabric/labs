@@ -26,6 +26,7 @@ pub(super) struct Pattern<'a> {
     pub lists: Map<(String, u32), String>,
     pub regions: Map<(String, u32), Vec<[String; 2]>>,
     pub applications: Map<(String, u32), Application>,
+    pub delegate: Option<&'a Expression<'a>>,
     pub output: Fields,
     pub outputs: Map<String, &'a Expression<'a>>,
 }
@@ -166,11 +167,34 @@ pub(super) fn declarations<'a>(
             ));
         };
         let mut outputs = Map::new();
+        let mut delegate = None;
         let mut regions = Map::new();
         let mut lists = Map::new();
         for prop in &record.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                return Err(graph.error(&body_file, prop.span(), "PLAN-61", "name each output"));
+            let p = match prop {
+                ObjectPropertyKind::ObjectProperty(p) => p,
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    if !matches!(
+                        graph.checked(&body_file, spread.argument.span())?,
+                        Ty::Instance(_)
+                    ) {
+                        return Err(graph.error(
+                            &body_file,
+                            spread.span,
+                            "PLAN-61",
+                            "name each data output",
+                        ));
+                    }
+                    if delegate.replace(&spread.argument).is_some() {
+                        return Err(graph.error(
+                            &body_file,
+                            spread.span,
+                            "PLAN-61",
+                            "spread one instance per pattern result",
+                        ));
+                    }
+                    continue;
+                }
             };
             let target = graph
                 .facts
@@ -346,6 +370,21 @@ pub(super) fn declarations<'a>(
                     .attributes
                     .retain(|(role, _)| !schema::write_attribute(role));
                 schema::declare_policies(&path, &output, decl)?;
+            }
+        }
+        if let Some(source) = delegate {
+            let minimum = graph.checked(&body_file, source.span())?;
+            if output
+                .iter()
+                .chain(minimum.fields().into_iter().flatten())
+                .any(|(name, field)| !outputs.contains_key(name) && !field.attributes.is_empty())
+            {
+                return Err(graph.error(
+                    &body_file,
+                    source.span(),
+                    "PLAN-50",
+                    "export a local projection to apply a policy to an inherited field",
+                ));
             }
         }
         let mut applications = Map::new();
@@ -791,6 +830,7 @@ pub(super) fn declarations<'a>(
             lists,
             regions,
             applications,
+            delegate,
             output,
             outputs,
         };
