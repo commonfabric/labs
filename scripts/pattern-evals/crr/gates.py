@@ -5,11 +5,11 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
 
+import runner_process
 from staging import DEFAULT_LABS, HERE, files, load, read, write
 
 
@@ -21,8 +21,7 @@ def execute(argv, cwd, *, env=None, prompt=None, dry=False):
         return dict(result, planned=True)
     start = time.monotonic()
     try:
-        proc = subprocess.run(argv, cwd=cwd, env=env, input=prompt,
-                              text=True, errors="replace", capture_output=True)
+        proc = runner_process.run(argv, cwd=cwd, env=env, input=prompt)
         result.update(exit_code=proc.returncode, passed=proc.returncode == 0,
                       stdout=proc.stdout, stderr=proc.stderr,
                       infra=proc.returncode not in (0, 1, 2))

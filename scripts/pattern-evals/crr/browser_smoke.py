@@ -7,13 +7,12 @@ import os
 from pathlib import Path
 import re
 import socket
-import subprocess
 import sys
 import tempfile
-import threading
 import urllib.parse
 
 import first_open
+import runner_process
 import visual_judge
 from staging import DEFAULT_LABS, public_spec
 
@@ -31,30 +30,13 @@ def free_port():
 
 
 def run_cli(argv, *, cwd=None):
-    proc = subprocess.run(list(map(str, argv)), cwd=cwd, text=True,
-                          errors="replace", capture_output=True)
+    proc = runner_process.run(list(map(str, argv)), cwd=cwd)
     if proc.returncode != 0:
         raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(map(str, argv))}\n{proc.stderr[-1500:]}\n{proc.stdout[-500:]}")
     return proc.stdout.strip()
 
 
-def wait_for_server(server, port):
-    listening = f"Compiled-row server listening on 127.0.0.1:{port}"
-
-    def drain():
-        # The server can fill its stderr pipe while a batch is running.
-        for _ in server.stderr:
-            pass
-
-    for line in server.stderr:
-        if line.strip() == listening:
-            reader = threading.Thread(target=drain)
-            reader.start()
-            return reader
-    raise RuntimeError(f"cf serve did not report {listening}")
-
-
-def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF):
+def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF, collections=()):
     """Inspect pattern state/input interface across pattern sources to supply defaults for required inputs."""
     main_tsx = pattern_dir / "main.tsx"
     if not main_tsx.is_file():
@@ -135,6 +117,14 @@ def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF):
                 "Default<Principal[],[]>", "Default<Array<Principal>,[]>"):
             bindings[field] = [owner_did]
             continue
+        if not opt and field in collections and field not in role_inputs:
+            # A fixture may initialize an explicitly empty record list. Leave
+            # nonempty defaults and session fields to the pattern.
+            empty = r"Default<(?:\w+\[\]|Array<\w+>),\[\]>"
+            if re.fullmatch(rf"{empty}|(?:Confidential|Private|Secret|WriteOnly)<{empty},\w+>",
+                            re.sub(r"\s+", "", typ)):
+                bindings[field] = []
+                continue
         if opt == "?" or "Default<" in typ or "PerSession<" in typ or "PerUser<" in typ or "Presence<" in typ or "| undefined" in typ:
             continue
         t = typ.strip()
@@ -437,7 +427,9 @@ def deploy(cf_bin, ws_origin, owner_key, journal_dir, owner_did, item):
 
     space = cli("create")["address"]
     saved = cli("save", "--first", space, item["pattern_dir"] / "main.tsx")
-    bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"], cf_bin=cf_bin)
+    collections = (item.get("opening") or {}).get("collections", {})
+    bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"],
+                                    cf_bin=cf_bin, collections=collections)
     if item.get("opening"):
         first_open.supply(item["opening"], bindings, saved)
     inst = cli("instantiate", "--bindings", json.dumps(bindings), space, saved["lineage"])
@@ -477,14 +469,10 @@ def browser_batch(items, cf_bin, assets_dir, results):
             cf_bin, "init", deploy_dir, "--creator-key", owner_key,
             "--creator-limit", str(max(64, len(items) * 2)), "--listen", f"127.0.0.1:{port}",
         ])
-        server = subprocess.Popen(
-            [str(cf_bin), "serve", str(deploy_dir), "--assets", str(assets_dir),
-             "--compile-mode", "in-process"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
-        )
-        reader = None
-        try:
-            reader = wait_for_server(server, port)
+        serve = [str(cf_bin), "serve", str(deploy_dir), "--assets", str(assets_dir),
+                 "--compile-mode", "in-process"]
+        listening = f"Compiled-row server listening on 127.0.0.1:{port}"
+        with runner_process.service(serve, listening):
             manifest_items = []
             for item in items:
                 key = item["key"]
@@ -503,12 +491,6 @@ def browser_batch(items, cf_bin, assets_dir, results):
 
             if manifest_items:
                 run_chrome(tmp_path, origin, owner_key, manifest_items, results)
-        finally:
-            server.terminate()
-            server.wait()
-            if reader is not None:
-                reader.join()
-            server.stderr.close()
 
 
 def summarize_item(entry, do_visual_judge):

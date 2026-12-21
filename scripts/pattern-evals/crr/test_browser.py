@@ -2,17 +2,17 @@
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from io import StringIO
-from types import SimpleNamespace
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 from unittest.mock import patch
 
 import browser_smoke as browser
+import runner_process
 import visual_judge as judge
 
 
@@ -34,14 +34,38 @@ class BrowserChecks(unittest.TestCase):
         self.item = self.root / "trays" / "1"
         self.item.mkdir(parents=True)
 
-    def test_server_reads_the_bound_address_and_drains_until_exit(self):
+    def test_server_requires_the_advertised_address_and_drains_until_exit(self):
         address = "Compiled-row server listening on 127.0.0.1:3001"
-        server = SimpleNamespace(stderr=StringIO(f"starting\n{address}\nmore diagnostics\n"))
-        browser.wait_for_server(server, 3001).join()
-        self.assertEqual(server.stderr.read(), "")
-        server.stderr.seek(0)
+        command = [sys.executable, "-c",
+                   f"import sys; print({address!r}, file=sys.stderr); sys.stderr.write('log\\n' * 100000)"]
+        with runner_process.service(command, address):
+            pass
         with self.assertRaisesRegex(RuntimeError, "127.0.0.1:3002"):
-            browser.wait_for_server(server, 3002)
+            with runner_process.service(command, address.replace("3001", "3002")):
+                self.fail("Unexpected listening address")
+
+    def test_stuck_service_is_not_ready(self):
+        # A zero runner budget exercises cancellation without a real delay.
+        command = [sys.executable, "-c", "import signal; signal.pause()"]
+        with patch.object(runner_process, "RUNNER_SECONDS", 0), self.assertRaises(TimeoutError):
+            with runner_process.service(command, "ready"):
+                self.fail("Missing readiness notification")
+
+    def test_stuck_driver_preserves_completed_items(self):
+        for item in (self.item, self.root / "other" / "1"):
+            (item / "pattern").mkdir(parents=True)
+            (item / "pattern/main.tsx").write_text("export default {}")
+            (item / "report.json").write_text(json.dumps(report(probe())))
+
+        def stuck(*args):
+            record = dict(status="verified", interaction=dict(status="verified", reason="new_visible_outcome"))
+            (self.item / "browser_smoke.json").write_text(json.dumps(record))
+            raise TimeoutError("stuck driver")
+
+        with patch.object(browser, "browser_batch", side_effect=stuck):
+            summary, _ = browser.run_browser_smoke(self.root)
+        self.assertEqual({item["id"]: item["status"] for item in summary["items"]},
+                         {"trays": "verified", "other": "infra"})
 
     def test_runtime_defaults_follow_the_selected_checkout(self):
         (self.item / "pattern").mkdir()
@@ -216,12 +240,17 @@ class BrowserChecks(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="tokens used\n1,234\n")
 
         with patch("run_crr.probe_access", return_value={"passed": False}), \
-                patch.object(subprocess, "run") as run:
+                patch.object(runner_process, "run") as run:
             result = judge.judge_item(self.item, spec=spec, smoke=smoke)
             self.assertTrue(result["infra"])
             run.assert_not_called()
         with patch("run_crr.probe_access", return_value={"passed": True}), \
-                patch.object(subprocess, "run", side_effect=inspect) as run:
+                patch.object(runner_process, "run", side_effect=TimeoutError("stuck judge")):
+            result = judge.judge_item(self.item, spec=spec, smoke=smoke)
+            self.assertTrue(result["infra"])
+            self.assertEqual(json.loads((self.item / "visual_judge.json").read_text())["error"], "stuck judge")
+        with patch("run_crr.probe_access", return_value={"passed": True}), \
+                patch.object(runner_process, "run", side_effect=inspect) as run:
             result = judge.judge_item(self.item, spec=spec, smoke=smoke)
             self.assertTrue(result["passed"])
             self.assertEqual(result["tokens_used"], 1234)

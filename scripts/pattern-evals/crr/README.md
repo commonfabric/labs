@@ -98,6 +98,14 @@ supporting named filesystem permissions and `codex sandbox`. A failed agent
 command, including a sign-in failure, ends the attempt with an infrastructure
 error. Check the recorded diagnostic before starting another run.
 
+The [process supervisor](runner_process.py) sets one 30-minute safety limit per
+external command, including the entire Chrome batch through shutdown. The
+temporary server has this limit on startup only. Its listening announcement
+signals readiness. A stuck command stops its process group and reports an
+infrastructure error. The browser runner recovers completed per-item records and
+leaves unfinished items unscored. This limit cannot prove a pattern defect. A
+machine suspension can also trip it.
+
 The default `--builder-sandbox workspace-write` uses a custom profile with
 minimal system reads, read access to the binaries and write access to the active
 workspace. The read-only option is for diagnostics. Only allowlisted environment
@@ -247,11 +255,11 @@ specific borrower is linked to the correct tool.
 
 The optional `collections` object names creation inputs. Each holds a list of
 flat records with matching scalar fields. The runner supplies records for
-inferred empty collection inputs and resolves their field IDs in the entry
-relation of the installed lock. It leaves pattern defaults and other inputs
-alone. A fixture that cannot bind to a declared collection is an infrastructure
-error. Use the same curriculum for deferred checks. The builder receives only
-the public spec.
+required record lists and recognized empty defaults such as
+`Default<Tool[], []>`. It resolves field IDs in the entry relation of the
+installed lock. It leaves nonempty defaults and other inputs alone. A fixture
+that cannot bind to a declared collection is an infrastructure error. Use the
+same curriculum for deferred checks. The builder receives only the public spec.
 
 The browser summary records `first_open_status` separately from rendering and
 interaction. Missing text at either width fails the first-open check and the

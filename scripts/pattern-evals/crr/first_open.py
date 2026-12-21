@@ -46,6 +46,14 @@ def supply(config, bindings, saved):
         bindings[name] = [{str(fields[k]): v for k, v in row.items()} for row in rows]
 
 
+def recorded(item):
+    """Missing evidence for a requested check cannot pass a saved comparison."""
+    status = item.get("first_open_status")
+    if status is None and item.get("first_open_config") is None:
+        return None
+    return status if status in ("verified", "failed", "unverified") else "infra"
+
+
 def verdict(smoke):
     """A render error or missing viewport cannot prove that starting values are absent."""
     if smoke["status"] != "verified":

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 
+import first_open
 from run_crr import include_browser
 from staging import load
 
@@ -50,7 +51,7 @@ def results(directory):
                    rules=sorted({rule for t in turns for rule in t["compiler_rules"]}))
         for check in ("render", "interaction", "visual"):
             row[check] = item.get(check + "_status", "infra") if row["compiled"] else "skipped"
-        row["first_open"] = item.get("first_open_status")
+        row["first_open"] = first_open.recorded(item) if row["compiled"] else None
         row["first_open_config"] = item.get("first_open_config")
         rows.append(row)
     models = {r["model"] for r in reports}

@@ -60,6 +60,16 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "first-open"):
                 compare([a, other])
 
+    def test_compiler_rejection_skips_first_open_and_retains_the_fixture(self):
+        config = dict(visible=["Bread"])
+        a = self.run_dir("a", opening=config, phases=dict(compiler=dict(passed=False)),
+                         passed=False, failures=["compiler"])
+        b = self.run_dir("b", opening=config)
+        row = compare([a, b])["models"]["a"][0]
+        self.assertEqual(row["first_open_config"], config)
+        self.assertIsNone(row["first_open"])
+        self.assertEqual(row["failures"], ["compiler"])
+
     def test_rejects_unmatched_attempts_and_conditions(self):
         a = self.run_dir("a")
         for other in (a, self.run_dir("b", seed=5), self.run_dir("c", name="other"),
