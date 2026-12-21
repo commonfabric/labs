@@ -158,6 +158,42 @@ describe("cfc-spec-snapshot", () => {
       expect(found[2].sha256).not.toBe(hash);
     });
 
+    it("selects declarations by fence language and shares the Rust block hash", () => {
+      const rust = [
+        "pub fn first_value(x: u64) -> u64 { x }",
+        "fn second(",
+        "    x: u64,",
+        ") -> u64 { first_value(x) }",
+        "// fn commented() {}",
+        "function wrongLanguage() {}",
+      ];
+      const found = functionsOf(
+        "03.md",
+        [
+          "## 3.4 Values",
+          "~~~rust",
+          ...rust,
+          "~~~",
+          "```typescript",
+          "fn wrong_language() {}",
+          "function other() {}",
+          "```",
+          "```rustdoc",
+          "fn ignored() {}",
+          "```",
+        ].join("\n"),
+      );
+      expect(found.map(({ name }) => name)).toEqual([
+        "first_value",
+        "second",
+        "other",
+      ]);
+      for (const entry of found.slice(0, 2)) {
+        expect(entry.section).toBe("3.4");
+        expect(entry.sha256).toBe(sha256Hex(normalizeBlock(rust)));
+      }
+    });
+
     it("gives a block the same hash at any indentation, as inside a list", () => {
       const [flat] = functionsOf(
         "x.md",
