@@ -143,11 +143,14 @@ export async function mountPattern(
     const alert = document.createElement("p");
     alert.setAttribute("role", "alert");
     const refused = (reason: Reason) => {
-      alert.textContent = reason.class === "handler" && reason.detail
-        ? reason.detail
-        : reason.class === "policy"
-        ? "This action is not allowed by the space’s policy."
-        : "The action could not be completed (" + reason.class + ").";
+      const changed = reason.class === "guard" &&
+        reason.detail === "The action changed. Review it and try again.";
+      alert.textContent =
+        (reason.class === "handler" || changed) && reason.detail
+          ? reason.detail
+          : reason.class === "policy"
+          ? "This action is not allowed by the space’s policy."
+          : "The action could not be completed (" + reason.class + ").";
       root.prepend(alert);
     };
     const guests = guestSession(

@@ -24,6 +24,7 @@ const wasm = await WebAssembly.instantiateStreaming(fetch("/review.wasm"), {});
 const transport = new WebSocketRowTransport(socket);
 const root = document.querySelector("main")!;
 let events = 0;
+let refusals = 0;
 const host = new RowClientHost({
   document,
   root,
@@ -51,7 +52,11 @@ const host = new RowClientHost({
   },
   renderer: {
     components: componentBindings,
-    onRefused: (m) => console.error("Refusal", JSON.stringify(m)),
+    onRefused: (m) => {
+      if (m.reason.class === "guard") {
+        root.dataset.refusals = String(++refusals);
+      } else console.error("Refusal", JSON.stringify(m));
+    },
   },
   confirmReview: (review) => confirmAction(review, key),
   entryCounter: { count() {} },

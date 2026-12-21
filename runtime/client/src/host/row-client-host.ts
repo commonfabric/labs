@@ -5,6 +5,7 @@ import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import {
   ReviewLabels,
   saveOutcomeQuery,
+  snapshotDigest,
   templateEvidence,
 } from "../trusted/interaction.ts";
 import type { SubmitGuest } from "../guest/compiled.ts";
@@ -105,7 +106,10 @@ export interface RowClientHostOptions {
   readonly entryCounter: EntryCounter;
   readonly clock?: Clock;
   readonly scheduler?: FrameScheduler;
-  readonly renderer?: Omit<RendererOptions, "onEvent" | "onReview" | "onGuest">;
+  readonly renderer?: Omit<
+    RendererOptions,
+    "onEvent" | "onReview" | "onReviewPress" | "onGuest"
+  >;
   readonly confirmReview?: (review: Review) => Promise<SignedGesture>;
   /** Reports the number of changes applied at the end of a frame. */
   readonly onTick?: (changes: number) => void;
@@ -333,6 +337,7 @@ export class RowClientHost {
     this.#renderer = new Renderer(options.document, options.root, {
       bindEditor: (...args) => this.#bindEditor(...args),
       ...options.renderer,
+      onReviewPress: (target) => this.#reviewPress(target),
       onReview: (target) => this.#review(target),
       onEvent: (event) => this.submit(event),
       onGuest: (event, signal) =>
@@ -499,6 +504,36 @@ export class RowClientHost {
         this.#syncWindow(sub);
       }
     });
+  }
+
+  // A delivery can change the labels or provenance behind unchanged
+  // text. Only the reviewed bindings participate in this comparison.
+  #reviewPress(
+    target: Parameters<NonNullable<RendererOptions["onReview"]>>[0],
+  ) {
+    if (!this.#connected || this.#recoveringSubs.size) return () => false;
+    if (!this.#options.transport.welcome?.interaction) return;
+    const sub = this.#subscriptions.values().next().value;
+    if (
+      !sub?.render || this.#subscriptions.size !== 1 || !sub.confirmedWindow ||
+      sub.request?.kind === "subscribe"
+    ) {
+      return () => false;
+    }
+    const epoch = this.#recoveryEpoch;
+    const labels = sub.render.labels;
+    const fields = { ...target, template: target.windowId };
+    const digest = () => {
+      const bindings = labels.bindings(fields);
+      return bindings && snapshotDigest(bindings).toHex();
+    };
+    const initial = digest();
+    return () =>
+      initial !== undefined && this.#connected && !this.#recoveringSubs.size &&
+      this.#recoveryEpoch === epoch &&
+      this.#subscriptions.get(sub.view.subId) === sub &&
+      !!sub.confirmedWindow && sub.request?.kind !== "subscribe" &&
+      sub.render?.labels === labels && initial === digest();
   }
 
   /** Pins the delivery at activation, or at focus for a server-issued challenge. */
@@ -1752,6 +1787,7 @@ export class RowClientHost {
         if (sub) {
           sub.policyEpoch = epoch;
           sub.render = render(message.rows);
+          this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
           sub.includeChanges = false;
           if (
@@ -1777,6 +1813,7 @@ export class RowClientHost {
             }
           }
           sub.render = render(delta.delta, sub.render?.labels);
+          this.#renderer.validateReviewPresses();
           sub.positions = delta.positions;
           if (
             delta.requestId !== undefined &&
