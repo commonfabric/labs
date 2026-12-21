@@ -95,6 +95,7 @@ export declare namespace JSX {
       | "cf-separator"
       | "cf-submit-input"
       | "cf-text"
+      | "cf-vscroll"
       | "img"
       | "audio"
       | "video"
@@ -271,6 +272,22 @@ export declare namespace JSX {
         open?: boolean;
         disabled?: boolean;
         "oncf-toggle"?: ControlEvent<{ open: boolean }>;
+      };
+    "cf-vscroll":
+      & Omit<
+        NativeIntrinsic["cf-vscroll"],
+        "flex" | "showScrollbar" | "fadeEdges" | "snapToBottom" | "oncf-scroll"
+      >
+      & {
+        flex?: boolean;
+        showScrollbar?: boolean;
+        fadeEdges?: boolean;
+        snapToBottom?: boolean;
+        "oncf-scroll"?: ControlEvent<{
+          scrollTop: number;
+          scrollHeight: number;
+          clientHeight: number;
+        }>;
       };
     "cf-resizable-panel-group":
       & Omit<
