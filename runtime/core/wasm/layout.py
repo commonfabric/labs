@@ -4,8 +4,8 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-# Use the full deflate history window as the target for a group of bodies.
-CLUSTER_BYTES = 32 * 1024
+# Leave room in the deflate window for changes in call index widths.
+CLUSTER_BYTES = 31 * 1024
 HEADER = b"\0asm\1\0\0\0"
 
 
@@ -374,7 +374,7 @@ def neighbors(bodies):
 def layout(refs, bodies):
     """Greedily joins the closest groups that fit in one compression window."""
     groups = [[i] for i in range(len(bodies))]
-    sizes = list(map(len, bodies))
+    sizes = [len(leb(len(body))) + len(body) for body in bodies]
     for _, i, j in neighbors(bodies):
         left, right = groups[i], groups[j]
         size = sizes[i] + sizes[j]
