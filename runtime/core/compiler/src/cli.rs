@@ -8,7 +8,7 @@ use std::{
 };
 
 use commonfabric_core_compiler::{
-    CompileRequest, CompileResponse, Diagnostic, LockMode, MAX_MODULE_BYTES, PlanLock,
+    CompileRequest, CompileResponse, Diagnostic, LockMode, MAX_MODULE_BYTES, PlanLock, Severity,
     collect_modules, compile_in_process, compile_test_file,
 };
 use serde_json::{Value, json};
@@ -26,8 +26,13 @@ With no lock flag, initialize root.lock in the output directory.";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn diagnostic(d: &Diagnostic) -> String {
+    let prefix = if d.severity == Severity::Notice {
+        "notice: "
+    } else {
+        ""
+    };
     format!(
-        "{}:{}:{} [{}] {}",
+        "{prefix}{}:{}:{} [{}] {}",
         d.file, d.line, d.column, d.rule, d.message
     )
 }
@@ -202,13 +207,14 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         lock_mode,
         limits: Default::default(),
     };
-    let (plan, bundle_hash, lineage) = match compile_in_process(&request) {
+    let (plan, bundle_hash, lineage, notices) = match compile_in_process(&request) {
         CompileResponse::Analyzed {
             executable: Some(plan),
             bundle_hash,
             lineage,
+            diagnostics,
             ..
-        } => (plan, bundle_hash, lineage),
+        } => (plan, bundle_hash, lineage, diagnostics),
         CompileResponse::Analyzed { .. } => return Err("entry has no executable pattern".into()),
         CompileResponse::Rejected(errors) => {
             return Err(errors
@@ -249,7 +255,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         &plan.debug_frame,
         plan.flows.len(),
     )?;
-    let manifest = json!({
+    let mut manifest = json!({
         "entry": name,
         "lineage": lineage,
         "bundleHash": hex(&bundle_hash),
@@ -258,6 +264,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         "links": links,
         "lock": "root.lock",
     });
+    if !notices.is_empty() {
+        manifest["flowNotices"] = json!(notices.len());
+        for notice in notices {
+            eprintln!("{}", diagnostic(&notice));
+        }
+    }
     publish(
         &out.join("manifest.json"),
         (serde_json::to_string_pretty(&manifest)? + "\n").as_bytes(),

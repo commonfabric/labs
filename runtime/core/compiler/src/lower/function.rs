@@ -1093,6 +1093,7 @@ impl<'a> Lower<'a, '_> {
         .collect();
         Sink {
             write: true,
+            direct: None,
             destination: Trace::new(),
             site,
             at: self.graph.error(&f.file, span, "D18", "unknown policy"),
@@ -1173,7 +1174,8 @@ impl<'a> Lower<'a, '_> {
         let policies = rel.policies.clone();
         let ty = self.read_type(&def.ty);
         let value = self.cast_value(f, value, ty, span)?;
-        self.sink(f, span, name, value.trace, &policies, Some(&def));
+        self.sink(f, span, name, value.trace, &policies, Some(&def))
+            .direct = Some((span, name.into()));
         f.effect(Operation::FieldSet {
             reference,
             value: value.id,

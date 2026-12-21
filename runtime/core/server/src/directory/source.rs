@@ -18,7 +18,7 @@ use commonfabric_core_abi::{
     source::{self as wire, SaveResult, SourceMessage},
 };
 use commonfabric_core_compiler::{
-    CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock,
+    CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock, Severity,
 };
 use commonfabric_core_exec::space_instance::{
     self as core, AdminError, CompiledSave, SaveCondition, SaveRefusal, SaveRequest, Saved,
@@ -134,20 +134,50 @@ impl Live {
                 ..Default::default()
             },
         }
-        .accepted(saved, lock, imports)
+        .accepted(saved, lock, imports, vec![])
         .ok_or_else(|| "Invalid installation receipt".into())
     }
 }
 
 impl Reply<'_> {
-    fn encode(&self, result: SaveResult, outcome: Option<call::Outcome>) -> Option<Vec<u8>> {
-        SourceMessage::SavePatternResult {
+    fn encode(&mut self, result: SaveResult, outcome: Option<call::Outcome>) -> Option<Vec<u8>> {
+        let mut frame = SourceMessage::SavePatternResult {
             seq: 1,
             request_id: self.id,
             result,
             outcome: outcome.map(Box::new),
+        };
+        // Never lose an installation receipt to oversized notices. The
+        // socket can still append a tag, a length and a session number.
+        for summarize in [true, false] {
+            let bytes = frame.encode_with(&self.options);
+            let notices = match &mut frame {
+                SourceMessage::SavePatternResult {
+                    result: SaveResult::Accepted { diagnostics, .. },
+                    ..
+                } => diagnostics,
+                _ => &mut self.options.check_notices,
+            };
+            if notices.is_empty()
+                || bytes
+                    .as_ref()
+                    .is_some_and(|b| b.len() + 9 <= commonfabric_core_protocol::MAX_FRAME_BYTES)
+            {
+                return bytes;
+            }
+            notices.clear();
+            if summarize {
+                notices.push(wire::Diagnostic {
+                    file: self.entry.into(),
+                    line: 1,
+                    column: 1,
+                    rule: "D16".into(),
+                    severity: wire::Severity::Notice,
+                    message: "Compiler notices exceed the reply limits".into(),
+                });
+            }
         }
-        .encode_with(&self.options)
+        frame.encode_with(&self.options)
     }
 
     fn failure(&mut self, class: ReasonClass, result: SaveResult) -> Option<Vec<u8>> {
@@ -220,6 +250,7 @@ impl Reply<'_> {
         saved: Saved,
         lock: Vec<u8>,
         sub_plan_hashes: Vec<[u8; 32]>,
+        diagnostics: Vec<wire::Diagnostic>,
     ) -> Option<Vec<u8>> {
         self.options.revision = Some(saved.revision);
         self.options.bundle_id = saved.bundle_id;
@@ -242,11 +273,60 @@ impl Reply<'_> {
                 plan_hash: saved.plan_hash.0,
                 lock,
                 sub_plan_hashes,
-                diagnostics: vec![],
+                diagnostics,
             },
             Some(outcome),
         )
     }
+}
+
+#[test]
+fn oversized_notices_cannot_hide_a_committed_receipt() {
+    let mut reply = Reply {
+        entry: "main.tsx",
+        id: 9,
+        generation: 1,
+        options: Options::default(),
+    };
+    let saved = Saved {
+        lineage: LineageId([1; 32]),
+        plan_hash: PlanHash([2; 32]),
+        revision: 3,
+        bundle_id: Some([4; 32]),
+        position: 5,
+    };
+    let notice = wire::Diagnostic {
+        file: "main.tsx".into(),
+        line: 1,
+        column: 1,
+        rule: "D18".into(),
+        severity: wire::Severity::Notice,
+        message: "x".repeat(commonfabric_core_protocol::MAX_STRING_UNITS + 1),
+    };
+    let bytes = reply
+        .accepted(saved, vec![1], vec![], vec![notice])
+        .unwrap();
+    let (
+        SourceMessage::SavePatternResult {
+            result:
+                SaveResult::Accepted {
+                    plan_hash,
+                    diagnostics,
+                    ..
+                },
+            outcome: Some(outcome),
+            ..
+        },
+        options,
+    ) = SourceMessage::decode_with(&bytes).unwrap()
+    else {
+        panic!("expected an installation receipt");
+    };
+    assert_eq!(plan_hash, saved.plan_hash.0);
+    assert_eq!(options.revision, Some(saved.revision));
+    assert_eq!(outcome.request, Some(9));
+    assert_eq!(diagnostics[0].rule, "D16");
+    assert_eq!(diagnostics[0].severity, wire::Severity::Notice);
 }
 
 pub(crate) type Compilation = Result<(CompileRequest, CompileResponse), CompileError>;
@@ -341,24 +421,25 @@ pub(super) fn compile(
     })
 }
 
-fn rejected(entry: &str, errors: Vec<commonfabric_core_compiler::Diagnostic>) -> SaveResult {
-    SaveResult::Rejected {
-        diagnostics: errors
-            .into_iter()
-            .map(|d| wire::Diagnostic {
-                file: if d.file.is_empty() {
-                    entry.into()
-                } else {
-                    d.file
-                },
-                line: (d.line as u32).max(1),
-                column: (d.column as u32).max(1),
-                rule: d.rule,
-                message: d.message,
-                severity: wire::Severity::Error,
-            })
-            .collect(),
-    }
+fn diagnostics(entry: &str, items: Vec<Diagnostic>) -> Vec<wire::Diagnostic> {
+    items
+        .into_iter()
+        .map(|d| wire::Diagnostic {
+            file: if d.file.is_empty() {
+                entry.into()
+            } else {
+                d.file
+            },
+            line: (d.line as u32).max(1),
+            column: (d.column as u32).max(1),
+            rule: d.rule,
+            message: d.message,
+            severity: match d.severity {
+                Severity::Error => wire::Severity::Error,
+                Severity::Notice => wire::Severity::Notice,
+            },
+        })
+        .collect()
 }
 
 impl Live {
@@ -455,7 +536,7 @@ impl Live {
                     imports,
                 }) = self.branch_install(peer, id, event)?
             {
-                return Ok((reply.accepted(saved, lock, imports), false));
+                return Ok((reply.accepted(saved, lock, imports, vec![]), false));
             }
             let receipt = if o.branch.is_none() {
                 match self.core.saved_receipt(actor, event) {
@@ -474,7 +555,7 @@ impl Live {
                     .core
                     .save_files(actor, saved)
                     .map_err(|_| "Missing saved reply")?;
-                return Ok((reply.accepted(saved, lock, imports), false));
+                return Ok((reply.accepted(saved, lock, imports, vec![]), false));
             }
         }
         let (request, response) = match compiled.unwrap_or(Err(CompileError::Forbidden)) {
@@ -517,20 +598,25 @@ impl Live {
                 bundle_hash,
                 analysis,
                 executable,
+                diagnostics,
             } => {
                 if request.bundle_hash().ok() != Some(bundle_hash) {
                     return Err("Compiler returned another bundle".into());
                 }
-                NativeEmitter.emit(&request, &lineage, &analysis, executable)
+                NativeEmitter
+                    .emit(&request, &lineage, &analysis, executable)
+                    .map(|plan| (plan, diagnostics))
             }
         };
-        let compiled = match compiled {
-            Ok(c) => c,
-            Err(errors) => {
-                return Ok((
-                    reply.failure(ReasonClass::Invalid, rejected(&bundle.entry, errors)),
-                    false,
-                ));
+        let (compiled, notices) = match compiled {
+            Ok((plan, notices)) if notices.iter().all(|d| d.severity == Severity::Notice) => {
+                (plan, diagnostics(&bundle.entry, notices))
+            }
+            Ok((_, errors)) | Err(errors) => {
+                let failed = SaveResult::Rejected {
+                    diagnostics: diagnostics(&bundle.entry, errors),
+                };
+                return Ok((reply.failure(ReasonClass::Invalid, failed), false));
             }
         };
         let mut prepared = match Prepared::new(&request, compiled) {
@@ -684,6 +770,7 @@ impl Live {
                     reply.refusal(r)
                 } else {
                     reply.options.guests = guest_inventory(&plans);
+                    reply.options.check_notices = notices;
                     reply.encode(SaveResult::Refused, None).or_else(|| {
                         reply.options.guests.clear();
                         reply.diagnostic("PLAN-104", "The guest report exceeds the reply limits")
@@ -726,7 +813,7 @@ impl Live {
             .map(|d| d.3)
             .collect();
         let bytes = reply
-            .accepted(saved, files.lock, links)
+            .accepted(saved, files.lock, links, notices)
             .ok_or("Invalid save receipt")?;
         if o.branch.is_none() {
             // Retiring the engine closes the sockets awaiting this receipt.
@@ -927,6 +1014,7 @@ pub(super) fn replay(
         analysis,
         executable,
         bundle_hash,
+        ..
     } = response
     else {
         return Err(AdminError::Save(SaveRefusal::Compile));

@@ -22,8 +22,10 @@ The compiler follows static relative imports and re-exports within that
 directory, including extensionless paths and directory indexes. It writes
 `root.plan`, `root.debug`, `root.lock` and a plan and debug frame for each link.
 `manifest.json` lists the files, plan hashes, flow counts and links in
-installation order. Append a plan's debug frame to its executable to decode it
-with `decode_plan`.
+installation order. When the checker finds a mixed flow it also includes the
+bundle's `flowNotices` count. The command prints notices to standard error and
+the manifest path to standard output. Append a plan's debug frame to its
+executable to decode it with `decode_plan`.
 
 Before parsing, the compiler checks each source module for excessive nesting,
 long operator chains and a total of more than 2,048 syntax markers such as
@@ -330,18 +332,44 @@ produce no executable, plan hash, updated lock, or flow report.
 
 ## Explaining handler writes
 
-Call `explain_flows(&request)` to analyze checked handler bodies without
-lowering. It runs the same bundle, lock, resolution, type and guest checks as
-`check_types`. It returns an error for an invalid bundle. For a checked handler
-it returns either an explanation or a source range and a reason the analysis
-stopped. One unsupported body does not hide the other handlers.
+`check_types` and compilation both check declared handler flows. Each binding
+uses the owning pattern's fields and write policies. A handler with no owner
+uses its declared state. The checker analyzes each body before lowering, so a
+lowering error in one handler can appear alongside a flow diagnostic in another.
+For a supported write the kernel's answer on the paths reaching it determines
+the diagnostic (PLAN-80).
+
+- If every reaching path is refused, D18 stops the check or build.
+- If some paths are refused and others allowed, a D18 notice names one refused
+  path. Successful checks return notices in
+  `CompileResponse::Analyzed.diagnostics`. Each compiled plan also carries its
+  notices in its debug frame.
+- A live or unresolved path leaves the source result open. Lowering still checks
+  the emitted policies, including any influences from linked inputs.
 
 For example, suppose a public condition guards a confidential test. If the test
 succeeds the handler returns. Otherwise it continues to a write of a constant to
 a public field. There are two ways to reach the write. One skips the test and
-one observes it. The report marks the write `Mixed`. The early return is a third
-completion with no write. The explanation is separate from the compiler's D18
-diagnostic.
+one observes it. The checker reports a mixed flow. The early return is a third
+completion with no write. If the handler always returns after the confidential
+test, only the path that skips the test reaches the write.
+
+For a direct field assignment, a joined trace can include reads skipped on an
+allowed path. The compiler matches the handler, assignment, field and read
+locations, retains any ambiguous influences and asks the kernel to check the
+remaining emitted policies against the actual ceiling. For linked inputs the
+compiler checks the child first, then includes the parent's contributions for
+each retained read and checks again. If those checks succeed, the joined site is
+decided at run time. The plan keeps the full trace. This refinement excludes
+guest writes and indirect destinations.
+
+The checker first looks for a fixed confidentiality clause in the effective read
+floors. When there is none, the source check has no declared restriction to
+report and skips building path histories. Lowering and live checks still run.
+Call `explain_flows(&request)` for the witnesses behind the diagnostics,
+including definite refusals. A handler outside the supported subset reports a
+source range and the reason analysis stopped. A type error or a hard limit
+rejects the request.
 
 - Each write path names the reads of the value, destination and control.
   `observed` also includes earlier reads, even when their result is discarded.
@@ -367,8 +395,8 @@ separates an empty collection from a visit to a symbolic element. Other
 callbacks, unresolved iteration bounds, recursion and unsupported syntax can
 leave a residual for the entire handler. A path is a possible explanation. The
 analysis does not solve arbitrary predicates. The `work` field counts additional
-work per handler. Exhausting the request budget rejects the whole analysis with
-D16.
+work per handler binding. Checking and lowering share the request budget.
+Exhausting it rejects the whole request with D16.
 
 ## Inspecting emitted observations
 

@@ -185,6 +185,9 @@ pub enum CompileResponse {
         bundle_hash: [u8; 32],
         analysis: Analysis,
         executable: Option<Box<CompiledPlan>>,
+        /// Source notices for the whole bundle, including type-only checks.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        diagnostics: Vec<Diagnostic>,
     },
     Rejected(Vec<Diagnostic>),
 }
@@ -194,12 +197,12 @@ pub fn compile_in_process(request: &CompileRequest) -> CompileResponse {
     compile(request, Stage::Emit)
 }
 
-/// Runs the language checker independently of executable support.
+/// Checks types and declared handler flows without lowering.
 pub fn check_types(request: &CompileRequest) -> CompileResponse {
     compile(request, Stage::Types)
 }
 
-/// Explains handler writes in a checked bundle before lowering.
+/// Returns the witnesses behind the checker's handler diagnostics.
 /// A handler outside the supported subset has a local residual. Type errors
 /// and hard limits reject the request. No report authorizes a write.
 pub fn explain_flows(
@@ -220,15 +223,25 @@ struct Output {
     analysis: Analysis,
     executable: Option<Box<CompiledPlan>>,
     handlers: Vec<explanation::Handler>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 fn compile(request: &CompileRequest, stage: Stage) -> CompileResponse {
     match analyze(request, stage) {
+        Ok((_, output))
+            if output
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error) =>
+        {
+            CompileResponse::Rejected(output.diagnostics)
+        }
         Ok((
             bundle_hash,
             Output {
                 analysis,
                 executable,
+                diagnostics,
                 ..
             },
         )) => CompileResponse::Analyzed {
@@ -236,6 +249,7 @@ fn compile(request: &CompileRequest, stage: Stage) -> CompileResponse {
             executable,
             bundle_hash,
             analysis,
+            diagnostics,
         },
         Err(errors) => CompileResponse::Rejected(errors),
     }

@@ -110,6 +110,7 @@ impl Walk<'_> {
         span: Span,
         base: &Value,
         place: Place,
+        collection_target: bool,
     ) -> checked::Result<Value> {
         self.budget.charge(file, base.work())?;
         let mut result = Value {
@@ -143,7 +144,13 @@ impl Walk<'_> {
                     self.budget.charge(file, 8 * roots.ids.len())?;
                     result.roots = roots.clone();
                 }
-                Some(Input::State(name.into()))
+                // A row mutation selects the relation without scanning it.
+                // A Writable can be aliased and only `get` reads its value.
+                if collection_target || matches!(field.ty, Ty::Writable(_)) {
+                    None
+                } else {
+                    Some(Input::State(name.into()))
+                }
             }
             Kind::Event(_) => {
                 result.roots = path.heap.external(file, self.budget)?;
@@ -366,7 +373,15 @@ impl Walk<'_> {
     ) -> checked::Result<()> {
         let span = step.span;
         let mut v = Value::default();
+        let collection_target = matches!(
+            next,
+            Some(Step {
+                op: Op::CollectionTarget,
+                ..
+            })
+        );
         match &step.op {
+            Op::CollectionTarget => return Ok(()),
             Op::State => v.kind = Kind::State,
             Op::StateField(name) => {
                 if self
@@ -378,7 +393,8 @@ impl Walk<'_> {
                         kind: Kind::State,
                         ..Default::default()
                     };
-                    v = self.project(path, file, span, &state, Place::Field(name.clone()))?;
+                    v =
+                        self.project(path, file, span, &state, Place::Field(name.clone()), false)?;
                 } else {
                     v.kind = Kind::StateField(name.clone());
                 }
@@ -451,7 +467,14 @@ impl Walk<'_> {
                         kind: Kind::State,
                         ..Default::default()
                     };
-                    v = self.project(path, file, span, &state, Place::Field(name.clone()))?;
+                    v = self.project(
+                        path,
+                        file,
+                        span,
+                        &state,
+                        Place::Field(name.clone()),
+                        collection_target,
+                    )?;
                 }
                 if let Kind::Event(name) | Kind::Context(name) = &v.kind
                     && (name.is_some() || !matches!(next, Some(Step { op: Op::Get(_), .. })))
@@ -490,13 +513,13 @@ impl Walk<'_> {
             }
             Op::Get(at) => {
                 let obj = path.pop(file, span)?;
-                v = self.project(path, file, span, &obj, at.clone())?;
+                v = self.project(path, file, span, &obj, at.clone(), collection_target)?;
             }
             Op::Index(at) => {
                 let index = path.pop(file, span)?;
                 self.budget.charge(file, index.work())?;
                 let obj = path.pop(file, span)?;
-                v = self.project(path, file, span, &obj, at.clone())?;
+                v = self.project(path, file, span, &obj, at.clone(), collection_target)?;
                 v.reads.extend(index.reads);
             }
             Op::Aggregate(keys) => {
@@ -534,9 +557,25 @@ impl Walk<'_> {
                     self.budget.charge(file, 8 * inputs.len())?;
                     v.reads.extend(inputs);
                 }
-                let obj = path.pop(file, span)?;
+                let mut obj = path.pop(file, span)?;
                 if matches!(name.as_ref(), "at" | "get") {
-                    let mut member = self.project(path, file, span, &obj, Place::Element)?;
+                    if name.as_ref() == "get"
+                        && *count == 0
+                        && let Some(field) = &obj.field
+                        && self
+                            .fields
+                            .get(field.as_ref())
+                            .is_some_and(|f| matches!(f.ty, Ty::Writable(_)))
+                    {
+                        self.budget.charge(file, field.len())?;
+                        obj.reads.insert(self.observe(
+                            path,
+                            file,
+                            span,
+                            Input::State(field.to_string()),
+                        )?);
+                    }
+                    let mut member = self.project(path, file, span, &obj, Place::Element, false)?;
                     self.budget.charge(file, v.work())?;
                     member.reads.extend(v.reads);
                     v = member;

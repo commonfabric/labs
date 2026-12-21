@@ -173,15 +173,7 @@ impl Client {
                 reply["retry_after_ms"] = json!(retry_after_ms);
                 ("busy", vec![])
             }
-            SaveResult::Refused
-                if check
-                    && options.check
-                    && options
-                        .report
-                        .is_some_and(|r| r.refusal.is_none() && r.plan_hash.is_some()) =>
-            {
-                ("checked", vec![])
-            }
+            SaveResult::Refused if check && options.checked() => ("checked", options.check_notices),
             SaveResult::Refused => {
                 // A session can hide an inaccessible target before directory dispatch.
                 if reply["class"].is_null() {

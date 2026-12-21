@@ -2,7 +2,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::{
-    CompileRequest, CompileResponse, LockMode, check_types, compile_in_process, explain_flows,
+    CompileRequest, CompileResponse, LockMode, Severity, SubprocessCompiler, check_types,
+    compile_in_process, explain_flows,
     explanation::{Exit, Input, Outcome, Report, SourceRange},
     flow::Decision,
 };
@@ -44,7 +45,8 @@ fn report(body: &str) -> Report {
 #[test]
 fn the_guarded_read_has_two_reaching_paths_and_an_early_return() {
     let req = request("/* 🍩 */ if(s.gate){if(read(s)>0){return;}} s.visible=1;");
-    let before = compile_in_process(&req);
+    let checked = check_types(&req);
+    let compiled = compile_in_process(&req);
     let handlers = explain_flows(&req).unwrap();
     let r = handlers[0].body.as_ref().unwrap();
     let w = &r.writes[0];
@@ -76,8 +78,149 @@ fn the_guarded_read_has_two_reaching_paths_and_an_early_return() {
             .any(|end| matches!(end.exit, Exit::Return(_)) && end.staged.is_empty())
     );
     assert_eq!(handlers, explain_flows(&req).unwrap());
-    assert_eq!(before, compile_in_process(&req));
-    assert!(matches!(before,CompileResponse::Rejected(errors) if errors[0].rule=="D18"));
+    let notices = &handlers[0].diagnostics;
+    assert_eq!(notices.len(), 1);
+    let d = &notices[0];
+    assert_eq!(d.severity, Severity::Notice);
+    assert_eq!(d.rule, "D18");
+    let prefix = req.modules["main.tsx"]
+        .lines()
+        .nth(6)
+        .unwrap()
+        .split_once("s.visible")
+        .unwrap()
+        .0;
+    assert_eq!(
+        (d.file.as_str(), d.line, d.column),
+        ("main.tsx", 7, prefix.encode_utf16().count() + 1)
+    );
+    for part in [
+        "some paths",
+        "true",
+        "false",
+        "secret",
+        "alice",
+        "main.tsx:4:",
+        "via main.tsx:7:",
+        "main.tsx:5:",
+        "same readers",
+    ] {
+        assert!(d.message.contains(part), "{d:?}");
+    }
+    assert!(
+        matches!(&checked, CompileResponse::Analyzed { diagnostics, executable: None, .. } if diagnostics == notices)
+    );
+    let CompileResponse::Analyzed {
+        diagnostics,
+        executable: Some(plan),
+        ..
+    } = &compiled
+    else {
+        panic!("expected a verified plan, got {compiled:?}");
+    };
+    assert_eq!(diagnostics, notices);
+    assert_eq!(&plan.diagnostics, notices);
+    assert_eq!(plan.flows[0].decision, Decision::DecidedAtRunTime);
+    assert!(plan.flows[0].branch.iter().any(|i| i.read == "secret"));
+    let debug = commonfabric_core_ir::plan::decode_plan(&plan.with_debug())
+        .unwrap()
+        .debug
+        .unwrap();
+    assert!(debug.diagnostics[0].message.contains(&d.message));
+    let worker = SubprocessCompiler::new(env!("CARGO_BIN_EXE_commonfabric-compiler"));
+    let timeout = std::time::Duration::from_secs(10);
+    assert_eq!(
+        worker.check_types(&req, timeout, 256 << 20).unwrap(),
+        checked
+    );
+    assert_eq!(
+        worker.compile_isolated(&req, timeout, 256 << 20).unwrap(),
+        compiled
+    );
+}
+
+#[test]
+fn a_linked_write_keeps_the_parents_influences_on_the_reaching_path() {
+    let mut req = request("");
+    let source = r#"import {UI,pattern,handler,type PatternState,type Default,type Confidential} from '@commonfabric/pattern-language';
+type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+type State={secret:Confidential<number,Team>;visible:Default<number,0>;gate:boolean};
+const copy=handler<void,State>((_,s)=>{if(s.gate){if(s.secret>0)return;}s.visible=1;});
+export const Button=pattern((s:PatternState<State>)=>({[UI]:<button onClick={copy(s)}>Save</button>}));
+export const App=pattern((s:PatternState<State>)=>({[UI]:<Button gate={s.gate} visible={s.visible} secret={s.secret}/>}));"#;
+    req.modules.insert(req.entry.clone(), source.into());
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        diagnostics,
+        ..
+    } = compile_in_process(&req)
+    else {
+        panic!("the child can write when the public guard is false");
+    };
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].severity, Severity::Notice);
+    assert!(plan.diagnostics.is_empty());
+    assert!(plan.links[0].diagnostics.contains(&diagnostics[0]));
+    assert_eq!(plan.links[0].flows[0].decision, Decision::DecidedAtRunTime);
+
+    let private = source.replace("export const App=pattern((s:PatternState<State>",
+        "type Parent={secret:Confidential<number,Team>;visible:Default<number,0>;gate:Confidential<boolean,Team>};
+         export const App=pattern((s:PatternState<Parent>");
+    req.modules.insert(req.entry.clone(), private);
+    let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+        panic!("the parent supplied a confidential guard");
+    };
+    assert_eq!(errors[0].rule, "D18");
+    assert_eq!(errors[0].severity, Severity::Error);
+    assert!(errors[0].message.contains("gate"), "{errors:?}");
+}
+
+#[test]
+fn a_returning_arm_cannot_taint_the_only_path_that_reaches_the_write() {
+    let req = request("if(s.gate){const n=read(s);return;} s.visible=1;");
+    for response in [check_types(&req), compile_in_process(&req)] {
+        let CompileResponse::Analyzed {
+            diagnostics,
+            executable,
+            ..
+        } = response
+        else {
+            panic!("{response:?}");
+        };
+        assert!(diagnostics.is_empty());
+        if let Some(plan) = executable {
+            assert_ne!(plan.flows[0].decision, Decision::Refused);
+        }
+    }
+}
+
+#[test]
+fn type_checking_reports_each_definite_refusal_in_source_order() {
+    let req = request("if(s.gate){s.visible=read(s); s.visible=1;}");
+    for response in [check_types(&req), compile_in_process(&req)] {
+        let CompileResponse::Rejected(errors) = response else {
+            panic!("missing D18")
+        };
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].column < errors[1].column);
+        for error in errors {
+            assert_eq!(error.severity, Severity::Error);
+            assert_eq!(error.rule, "D18");
+            assert!(error.message.contains("secret"), "{error:?}");
+        }
+    }
+}
+
+#[test]
+fn an_expression_with_two_known_outcomes_gets_a_notice() {
+    let req = request("s.visible=s.gate ? s.secret : 1;");
+    for response in [check_types(&req), compile_in_process(&req)] {
+        assert!(
+            matches!(&response, CompileResponse::Analyzed { diagnostics, .. }
+            if diagnostics.len() == 1 && diagnostics[0].severity == Severity::Notice),
+            "{response:?}"
+        );
+    }
 }
 
 #[test]
@@ -201,10 +344,10 @@ fn an_unsupported_sibling_can_leave_a_checked_body_to_explain() {
         .replace("copy:copy(s)","copy:copy(s),save:save(s)");
     assert!(matches!(
         check_types(&req),
-        CompileResponse::Analyzed { .. }
+        CompileResponse::Analyzed { diagnostics, .. } if diagnostics.len() == 1 && diagnostics[0].severity == Severity::Notice
     ));
     assert!(
-        matches!(compile_in_process(&req),CompileResponse::Rejected(errors) if errors[0].rule=="PLAN-61")
+        matches!(compile_in_process(&req),CompileResponse::Rejected(errors) if errors.len() == 2 && errors[0].rule=="PLAN-61" && errors[1].severity == Severity::Notice)
     );
     let handlers = explain_flows(&req).unwrap();
     assert!(handlers[0].body.is_err());
@@ -213,6 +356,14 @@ fn an_unsupported_sibling_can_leave_a_checked_body_to_explain() {
         Outcome::Mixed
     );
     assert!(explain_flows(&request("s.visible='wrong';")).is_err());
+    let source = req.modules.get_mut("main.tsx").unwrap();
+    *source = source.replace("s.gate?s.secret:1", "read(s)");
+    assert!(
+        matches!(check_types(&req), CompileResponse::Rejected(errors) if errors[0].rule=="D18")
+    );
+    assert!(
+        matches!(compile_in_process(&req), CompileResponse::Rejected(errors) if errors.len() == 2 && errors[0].rule=="PLAN-61" && errors[1].rule=="D18")
+    );
 }
 
 #[test]
@@ -238,7 +389,14 @@ fn a_precision_limit_discards_partial_reports_and_a_hard_limit_rejects() {
         check_types(&req),
         CompileResponse::Analyzed { .. }
     ));
-    assert_eq!(explain_flows(&req).unwrap_err()[0].rule, "D16");
+    assert!(explain_flows(&req).unwrap()[0].body.is_err());
+    req.limits.work_budget = low;
+    let errors = explain_flows(&req).unwrap_err();
+    assert_eq!(errors[0].rule, "D16");
+    assert_eq!(check_types(&req), CompileResponse::Rejected(errors));
+    assert!(
+        matches!(compile_in_process(&req), CompileResponse::Rejected(errors) if errors.len() == 1 && errors[0].rule=="D16")
+    );
 }
 
 #[test]

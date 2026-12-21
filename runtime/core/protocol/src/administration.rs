@@ -6,7 +6,7 @@ use crate::{
     describe::DESCRIBE,
     payload::{
         count, list, optional,
-        source::{string, write_string},
+        source::{Diagnostic, diagnostic, string, write_diagnostics, write_string},
     },
     resolve::RESOLVE,
     wire::{Reader, Writer},
@@ -15,6 +15,7 @@ use crate::{
 pub const BRANCH: u8 = 6;
 const LOCK_EDITS: u8 = 14;
 const GUESTS: u8 = 15;
+const CHECK_NOTICES: u8 = 17;
 
 /// A missing destination retires the name and reserves its ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,6 +43,9 @@ pub struct Options {
     pub bundle_id: Option<[u8; 32]>,
     pub report: Option<Report>,
     pub guests: Vec<String>,
+    /// Only a successful preview uses this field. An install carries
+    /// diagnostics in its accepted result.
+    pub check_notices: Vec<Diagnostic>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -52,6 +56,15 @@ pub struct Report {
 }
 
 impl Options {
+    /// A refusal with these fields describes a successful check with no install.
+    pub fn checked(&self) -> bool {
+        self.check
+            && self
+                .report
+                .as_ref()
+                .is_some_and(|r| r.refusal.is_none() && r.plan_hash.is_some())
+    }
+
     pub(crate) fn write(&self, kind: u8, mut w: Writer) -> Option<Vec<u8>> {
         let mut fields = Vec::new();
         if let Some(branch) = self.branch {
@@ -121,6 +134,11 @@ impl Options {
             }
             fields.push((GUESTS, v.finish()));
         }
+        if !self.check_notices.is_empty() {
+            let mut v = Writer::payload();
+            write_diagnostics(&mut v, &self.check_notices).ok()?;
+            fields.push((CHECK_NOTICES, v.finish()));
+        }
         w.len(fields.len()).ok()?;
         for (tag, bytes) in fields {
             if !valid(kind, tag)
@@ -137,7 +155,7 @@ impl Options {
 
     pub(crate) fn read(kind: u8, mut r: Reader<'_>) -> Option<Self> {
         let mut out = Self::default();
-        let mut seen = 0u16;
+        let mut seen = 0u32;
         for _ in 0..r.count(65536, 5).ok()? {
             let tag = r.byte().ok()?;
             let size = r.u32().ok()? as usize;
@@ -177,6 +195,14 @@ impl Options {
                     let mut v = Reader::payload(b);
                     out.guests = list(&mut v, string).ok()?;
                     if out.guests.is_empty() {
+                        return None;
+                    }
+                    v.finish().ok()?;
+                }
+                CHECK_NOTICES => {
+                    let mut v = Reader::payload(b);
+                    out.check_notices = list(&mut v, diagnostic).ok()?;
+                    if out.check_notices.is_empty() {
                         return None;
                     }
                     v.finish().ok()?;
@@ -229,7 +255,10 @@ impl Options {
 fn valid(kind: u8, tag: u8) -> bool {
     matches!(
         (kind, tag),
-        (DESCRIBE | RESOLVE, BRANCH) | (8, 6..=9 | LOCK_EDITS) | (10, 8..=12 | GUESTS) | (11, 10)
+        (DESCRIBE | RESOLVE, BRANCH)
+            | (8, 6..=9 | LOCK_EDITS)
+            | (10, 8..=12 | GUESTS | CHECK_NOTICES)
+            | (11, 10)
     )
 }
 
@@ -305,6 +334,18 @@ mod tests {
                     rename_to: None
                 },
             ]
+        );
+        assert!(options[6].checked());
+        assert_eq!(
+            options[6].check_notices,
+            [Diagnostic {
+                file: "a.ts".into(),
+                line: 12,
+                column: 4,
+                rule: "D18".into(),
+                severity: crate::source::Severity::Notice,
+                message: "Mixed π".into(),
+            }]
         );
         for vector in v["invalid"].as_array().unwrap() {
             assert!(SourceMessage::decode_with(&bytes(vector)).is_none());

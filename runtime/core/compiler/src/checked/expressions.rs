@@ -248,7 +248,18 @@ impl<'a> Builder<'_, 'a, '_> {
                     count,
                     effect,
                 });
+                let target = effect
+                    && matches!(
+                        receiver.as_ref(),
+                        Ty::Array(_, crate::types::Mode::Collection)
+                    );
                 self.expr(file, member.object(), out)?;
+                if target {
+                    out.push(Step {
+                        span: member.object().span(),
+                        op: Op::CollectionTarget,
+                    });
+                }
             }
             Ty::Verb(_) => {
                 method = Some(Op::Method {

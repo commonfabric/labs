@@ -448,6 +448,59 @@ fn invalid_source(s: &Server, space: &str) {
 }
 
 #[test]
+fn a_mixed_flow_reaches_the_owner_as_a_notice_on_check_and_save() {
+    let s = Server::with_mode(9, json!({}), "isolated");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let source = r#"import {handler,pattern,type PatternState,type Confidential} from '@commonfabric/pattern-language';
+type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+type State={gate:boolean; secret:Confidential<number,Team>; visible:number};
+const run=handler<void,State>((_,s)=>{
+    if(s.gate){if(s.secret>0)return;}
+    s.visible=1;
+});
+export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#;
+    fs::write(s.dir.path().join("mixed.tsx"), source).unwrap();
+    for command in ["check", "save"] {
+        let denied = s.run(2, &[command, space, "mixed.tsx", "--first"], 21);
+        assert_eq!(denied["class"], "not-found");
+        assert_eq!(denied["diagnostics"], json!([]));
+    }
+    let saved = s.ok(&["save", space, "mixed.tsx", "--first"]);
+    assert_eq!(saved["status"], "committed");
+    assert_eq!(saved["revision"], 1);
+    assert!(saved["receipt"]["position"].is_number());
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    let checked = s.ok(&[
+        "check",
+        space,
+        "mixed.tsx",
+        "--lock",
+        "lock",
+        "--revision",
+        "1",
+    ]);
+    assert_eq!(checked["status"], "checked");
+    assert!(checked["receipt"].is_null());
+    assert_eq!(checked["plan_hash"], saved["plan_hash"]);
+    assert_eq!(checked["diagnostics"], saved["diagnostics"]);
+    let notices = checked["diagnostics"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{checked}");
+    let notice = &notices[0];
+    assert_eq!(notice["rule"], "D18");
+    assert_eq!(notice["severity"], "Notice");
+    assert_eq!(notice["file"], "mixed.tsx");
+    assert_eq!(notice["line"], 6);
+    assert!(notice["message"].as_str().unwrap().contains("secret"));
+
+    let replay = s.ok(&["replay", saved["client_event_id"].as_str().unwrap()]);
+    assert_eq!(replay["revision"], 1);
+    assert_eq!(replay["plan_hash"], saved["plan_hash"]);
+    assert_eq!(replay["receipt"]["position"], saved["receipt"]["position"]);
+    assert_eq!(replay["diagnostics"], json!([]));
+}
+
+#[test]
 fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
     let s = Server::start();
     let (space, first) = release_fixture(&s);

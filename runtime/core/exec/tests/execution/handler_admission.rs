@@ -33,7 +33,7 @@ const READ_AND_RETURN: Observation = Observation::State {
 
 impl Handler {
     fn new(declaration: &str) -> Self {
-        let source = r#"import { handler, pattern, type PatternState, type MaxConfidentiality }
+        let source = r#"import { handler, pattern, type PatternState, type MaxConfidentiality, type Confidential }
   from "@commonfabric/pattern-language";
 type Team = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }];
 DECLARATION
@@ -52,12 +52,16 @@ export const App = pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
     }
 
     fn guarded(body: &str) -> Self {
+        Self::guarded_by("MaxConfidentiality", body)
+    }
+
+    fn guarded_by(policy: &str, body: &str) -> Self {
         let declaration = r#"
-type State = { secret: MaxConfidentiality<number, Team>; visible: number; gate: boolean };
+type State = { secret: POLICY<number, Team>; visible: number; gate: boolean };
 function lookup(s: State): number { return s.secret; }
 function read(s: State): number { return lookup(s); }
 const run = handler<void, State>((_, s) => { BODY });"#;
-        Self::new(&declaration.replace("BODY", body))
+        Self::new(&declaration.replace("POLICY", policy).replace("BODY", body))
     }
 
     fn check(&self, input: Observation, private: bool, expected: Result<usize, Refusal>) {
@@ -166,6 +170,22 @@ const run = handler<void, State>((_, s) => { BODY });"#;
             }
         }
     }
+}
+
+#[test]
+fn a_mixed_notice_preserves_live_admission_on_all_three_paths() {
+    let handler = Handler::guarded_by(
+        "Confidential",
+        "if (s.gate) { if (read(s) > 0) return; } s.visible = 1;",
+    );
+    assert_eq!(handler.compiled.diagnostics[0].rule, "D18");
+    assert_eq!(
+        handler.compiled.flows[0].decision,
+        Decision::DecidedAtRunTime
+    );
+    handler.check(SKIP_READ, true, Ok(1));
+    handler.check(READ_AND_CONTINUE, true, Err(Refusal::Refused));
+    handler.check(READ_AND_RETURN, true, Ok(0));
 }
 
 #[test]

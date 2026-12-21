@@ -189,6 +189,14 @@ compiled hash and compiler version text. Tags 4 (refused) and 5 (fault) end the
 required payload. Diagnostics are a list of file text, one-based u32 line and
 UTF-16 column, rule text, severity byte (0 error, 1 notice) and message text.
 
+A successful `check` uses result tag 4 with the check flag and a report
+containing a plan hash and no refusal. The reply has no install receipt.
+Optional field 17 carries a nonempty list of diagnostics in the same format, all
+with severity 1. A reader that skips this field still sees a preview. An
+installing save includes its notices in the accepted result. A receipt recovered
+without compiling can omit the notices. If the notices exceed the reply limits,
+the server substitutes a short notice when it fits.
+
 `RowClientHost.fetchSource(planHash, space?)` and
 `RowClientHost.savePattern({ entry, modules, lock?, lockMode?, expectedPlanHash?, space? })`
 infer a single subscribed space. Otherwise the caller supplies the space.

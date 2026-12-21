@@ -56,6 +56,8 @@ pub(crate) fn location(d: &Error) -> String {
 #[derive(Clone)]
 pub(crate) struct Sink {
     pub write: bool,
+    /// Only a direct assignment to the current handler's state.
+    pub direct: Option<(crate::spans::Span, String)>,
     pub site: InstructionSite,
     pub name: String,
     pub at: Error,
@@ -154,7 +156,7 @@ fn lower_bound(policy: &PolicyDef, public_guest_write: bool) -> Option<kernel::L
     })
 }
 
-fn readers<'a>(labels: impl Iterator<Item = &'a kernel::Label>) -> String {
+pub(crate) fn readers<'a>(labels: impl Iterator<Item = &'a kernel::Label>) -> String {
     let clauses = labels
         .flat_map(|l| &l.confidentiality)
         .map(|clause| {
@@ -204,10 +206,12 @@ pub(crate) fn check(
     sinks: Vec<Sink>,
     guest: bool,
     bindings: &BTreeMap<InputId, Trace>,
+    sources: &BTreeMap<FunctionId, &crate::explanation::Report>,
     budget: &mut crate::limits::Budget,
 ) -> Result<Vec<Verdict>, Error> {
     let mut out = vec![];
     for mut sink in sinks {
+        let source = sources.get(&sink.site.function).copied();
         let linked = sink
             .value
             .iter()
@@ -217,14 +221,24 @@ pub(crate) fn check(
                 read.input
                     .is_some_and(|id| bindings.contains_key(&InputId(id)))
             });
-        if linked {
+        let local = if linked {
             // A dynamic argument must never mask a forbidden local flow.
-            verdict(definitions, sink.clone(), guest, budget)?;
+            let local = verdict(definitions, sink.clone(), guest, source, None, budget)?;
             for trace in [&mut sink.value, &mut sink.branch, &mut sink.destination] {
                 expand(trace, bindings, budget)?;
             }
-        }
-        out.push(verdict(definitions, sink, guest, budget)?);
+            source.map(|_| local)
+        } else {
+            None
+        };
+        out.push(verdict(
+            definitions,
+            sink,
+            guest,
+            source,
+            local.as_ref().map(|v| (v, bindings)),
+            budget,
+        )?);
     }
     Ok(out)
 }
@@ -233,6 +247,8 @@ fn verdict(
     definitions: &PlanTable<PolicyId, PolicyDef>,
     sink: Sink,
     guest: bool,
+    report: Option<&crate::explanation::Report>,
+    linked: Option<(&Verdict, &BTreeMap<InputId, Trace>)>,
     budget: &mut crate::limits::Budget,
 ) -> Result<Verdict, Error> {
     let mut at = sink.at;
@@ -251,11 +267,13 @@ fn verdict(
     }
     budget.charge(&at.file, work)?;
     let dynamic = sink.dynamic || inputs.clone().any(|i| i.dynamic);
-    let labels = inputs
+    let ids = inputs
         .clone()
         .filter_map(|i| i.policy.map(PolicyId))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .collect::<BTreeSet<_>>();
+    let labels = ids
+        .iter()
+        .copied()
         .chain(sink.ceiling.iter().copied())
         .map(|id| label(&definitions[&id]))
         .collect::<Vec<_>>();
@@ -304,12 +322,76 @@ fn verdict(
                     .fold(kernel::Label::default(), |a, b| kernel::join_labels(&a, b));
                 !kernel::can_write(&lower, &ceiling)
             });
-    let decision = match answer[0] {
+    let mut decision = match answer[0] {
         _ if known_refusal => Decision::Refused,
         kernel::FlowVerdict::Allowed => Decision::Allowed,
         kernel::FlowVerdict::NotStatic => Decision::DecidedAtRunTime,
         kernel::FlowVerdict::Refused => Decision::Refused,
     };
+    // A join can include a read from an arm that never reaches the
+    // assignment. Ask the kernel again with the emitted policies on a
+    // reaching path. The full traces and executable claims stay intact.
+    if decision == Decision::Refused
+        && let (Some(report), Some((span, field))) = (report, sink.direct)
+        && !guest
+        && !sink.dynamic
+        && sink.destination.is_empty()
+        && let Some(skipped) = report.skipped_reads(&at.file, span, &field, budget)?
+    {
+        // Select in the child's source coordinates before expanding the
+        // bindings. Two reads may inherit the same origin from a parent.
+        let keep = |read: &Influence| {
+            read.input.is_none()
+                || !skipped.contains(&(
+                    read.file.as_str(),
+                    read.start,
+                    read.length,
+                    read.read.as_str(),
+                ))
+        };
+        let mut retained = BTreeSet::new();
+        if let Some((local, bindings)) = linked {
+            for read in local.value.iter().chain(&local.branch).filter(|i| keep(i)) {
+                retained.extend(read.policy.map(PolicyId));
+                if let Some(origins) = read.input.and_then(|id| bindings.get(&InputId(id))) {
+                    budget.charge(&at.file, 16 * origins.len())?;
+                    retained.extend(origins.iter().filter_map(|i| i.policy.map(PolicyId)));
+                }
+            }
+        } else {
+            retained.extend(
+                inputs
+                    .clone()
+                    .filter(|i| keep(i))
+                    .filter_map(|i| i.policy.map(PolicyId)),
+            );
+        }
+        if retained.len() < ids.len() && retained.is_subset(&ids) {
+            let terms = ids
+                .iter()
+                .enumerate()
+                .filter_map(|(index, id)| {
+                    retained
+                        .contains(id)
+                        .then_some(kernel::LabelExpr::Declared(index as u32))
+                })
+                .collect::<Vec<_>>();
+            if matches!(
+                kernel::check_flows(
+                    &policies,
+                    &[(
+                        &kernel::LabelExpr::Join(&terms),
+                        &kernel::LabelExpr::Join(dst)
+                    )]
+                )
+                .map_err(|_| at.clone())?
+                .as_slice(),
+                [kernel::FlowVerdict::Allowed]
+            ) {
+                decision = Decision::DecidedAtRunTime;
+            }
+        }
+    }
     if decision == Decision::Refused {
         let mut message = format!(
             "{} at {} refused by the kernel (destination readers {})",

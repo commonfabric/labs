@@ -251,6 +251,10 @@ export interface SavePatternResult extends Session {
   readonly clientEventId?: string;
   readonly report?: SaveReport;
   readonly guests?: readonly string[];
+
+  /** Notices from a successful preview. An install carries its own diagnostics. */
+  readonly checkNotices?: readonly SourceDiagnostic[];
+
   readonly kind: "saved";
   readonly seq: bigint;
   readonly requestId: number;

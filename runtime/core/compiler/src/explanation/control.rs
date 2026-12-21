@@ -171,7 +171,7 @@ impl Walk<'_> {
                             continue;
                         }
                         let element =
-                            self.project(&mut path, file, span, &receiver, Place::Element)?;
+                            self.project(&mut path, file, span, &receiver, Place::Element, false)?;
                         path.env.insert(key.clone(), element);
                         path.stack.push(receiver);
                         enter.push(path);

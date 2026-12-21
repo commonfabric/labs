@@ -7,7 +7,7 @@ use crate::{
     emit,
     flow::{self, Influence, Sink, Trace},
     lock::{self, Declarations},
-    resolve::{Body, Graph, Result},
+    resolve::{Body, Graph, PatternHandlers, Result},
     spans::{GetSpan, Span},
     types::{Field, Fields, Key, Ty},
 };
@@ -140,11 +140,15 @@ fn work(scans: PlanKeys<RelationId>) -> WorkCounts {
 pub(crate) fn compile(
     graph: Graph<'_, '_>,
     types: Option<&mut crate::pattern_test::Interface>,
+    owners: PatternHandlers,
+    checked: &[crate::explanation::Handler],
 ) -> Result<Option<CompiledPlan>> {
     let file = graph.request.entry.clone();
     build(
         graph,
         types,
+        owners,
+        checked,
         #[cfg(test)]
         |_, _| {},
     )
@@ -159,6 +163,8 @@ pub(crate) fn compile(
 pub(crate) fn build(
     mut graph: Graph<'_, '_>,
     types: Option<&mut crate::pattern_test::Interface>,
+    owners: PatternHandlers,
+    checked: &[crate::explanation::Handler],
     #[cfg(test)] mut inspect: impl FnMut(&ExecutablePlan, &[flow::Verdict]),
 ) -> Result<Option<CompiledPlan>> {
     let req = graph.request;
@@ -180,7 +186,7 @@ pub(crate) fn build(
         ));
     }
     let mut decl = Declarations::default();
-    let mut patterns = declarations(&mut graph, &reachable, &mut decl)?;
+    let mut patterns = declarations(&mut graph, owners, &mut decl)?;
     if graph.facts.public_boundary {
         decl.policies.push("render:public".into());
     }
@@ -296,6 +302,15 @@ pub(crate) fn build(
             }
         }
     }
+    let mut reports = Map::new();
+    for h in checked {
+        if let Some(pattern) = &h.pattern {
+            reports
+                .entry(pattern)
+                .or_insert_with(Map::new)
+                .insert((h.at.file.as_str(), h.at.start), h);
+        }
+    }
     let mut lowered = vec![];
     let mut inputs = Map::<InputId, Trace>::new();
     let mut policies = Map::new();
@@ -380,10 +395,25 @@ pub(crate) fn build(
             }
         }
         l.member_inputs(&root)?;
+        let mut sources = Map::new();
         for (key, name, callback, ts) in handlers {
             l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
             let id = HandlerId(l.lock.handlers.active[&name]);
             l.handler(&key.0, id, callback, &ts)?;
+            if let Some(h) = reports
+                .get(&origin)
+                .and_then(|handlers| handlers.get(&(key.0.as_str(), key.1)))
+            {
+                l.notices.extend(
+                    h.diagnostics
+                        .iter()
+                        .filter(|d| d.severity == Severity::Notice)
+                        .cloned(),
+                );
+                if let Ok(report) = &h.body {
+                    sources.insert(l.plan.handlers[&id].function, report);
+                }
+            }
             for (&symbol, names) in &l.graph.sources[key.0.as_str()].value_exports {
                 if let [export] = names.as_slice()
                     && l.graph
@@ -483,8 +513,15 @@ pub(crate) fn build(
         policies.extend(l.plan.policies.clone());
         // A field setter has no instruction of its own in the view's SSA.
         // Check its flow separately from the debug entries keyed by instruction.
-        flow::check(&policies, l.guest_writes, true, &inputs, l.graph.budget)?;
-        let flows = flow::check(&policies, l.sinks, false, &inputs, l.graph.budget)?;
+        flow::check(
+            &policies,
+            l.guest_writes,
+            true,
+            &inputs,
+            &Map::new(),
+            l.graph.budget,
+        )?;
+        let flows = flow::check(&policies, l.sinks, false, &inputs, &sources, l.graph.budget)?;
         #[cfg(test)]
         inspect(&l.plan, &flows);
         for (id, mut trace) in l.arguments {

@@ -205,10 +205,15 @@ cf read "$app/count"
   bundled module changes. For example, run
   `cf save "$space" main.tsx --lock pattern.lock --watch`.
 - `check` compiles once without installing or writing the lock. Omit
-  `--watch`. Inspect `diagnostics` for each compile error and `changes`
+  `--watch`. Inspect `diagnostics` for errors and notices and `changes`
   for the proposed changes. For example,
   `cf check "$space" main.tsx --expect-revision 1 --lock pattern.lock`.
   Repeat the same revision on `save` to guard against intervening edits.
+- A successful `check` or `save` can include a `D18` notice in
+  `diagnostics`. It identifies a path on which a handler write can be
+  refused. Another path can reach the same write without that refusal.
+  The runtime checks the actual execution. A replay can return the
+  recorded installation without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An upgrade
   that fails compatibility checks or requires a migration returns class

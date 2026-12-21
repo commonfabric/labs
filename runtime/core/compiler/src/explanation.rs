@@ -7,6 +7,7 @@ use std::{
 };
 
 mod control;
+mod diagnostics;
 mod values;
 
 use values::Value;
@@ -28,9 +29,12 @@ use crate::{
     types::{Fields, Key, Ty},
 };
 
-/// A handler call in source order. A residual applies to this handler alone.
+/// A handler in source order, once for each pattern that binds it.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Handler {
+    /// Module and byte offset of the pattern call, if there is an owner.
+    pub pattern: Option<(String, u32)>,
+    pub diagnostics: Vec<Diagnostic>,
     pub at: SourceRange,
     /// Additional work after the bundle has passed the type checker.
     pub work: usize,
@@ -119,7 +123,7 @@ fn scalar(ty: &Ty) -> bool {
     )
 }
 
-fn outcome(paths: &[Witness]) -> Outcome {
+fn outcome<'a>(paths: impl IntoIterator<Item = &'a Witness>) -> Outcome {
     let mut allowed = false;
     let mut refused = false;
     let mut live = false;
@@ -139,47 +143,92 @@ fn outcome(paths: &[Witness]) -> Outcome {
     }
 }
 
-pub(crate) fn handlers(mut graph: Graph) -> Result<Vec<Handler>, Diagnostic> {
+/// Only a fixed state floor can supply a nonempty confidentiality clause
+/// to the source check. Events and unresolved inputs stay live. Without
+/// any such clause only the detailed report needs the paths.
+fn has_floor(fields: &Fields, budget: &mut Budget, entry: &str) -> Result<bool, Diagnostic> {
+    for field in fields.values() {
+        let label = field.declared_label(false, budget, entry)?;
+        if label.fixed.is_some_and(|l| !l.confidentiality.is_empty()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn handlers(
+    graph: &mut Graph,
+    bindings: &crate::resolve::PatternHandlers,
+    detailed: bool,
+) -> Result<Vec<Handler>, Diagnostic> {
     let entry = &graph.request.entry;
+    let mut states = graph.handler_states(bindings)?;
     let mut pending = vec![];
     graph.budget.charge(entry, graph.facts.calls.len())?;
-    for ((module, _, _), (call, op, types)) in &graph.facts.calls {
+    for ((module, start, _), (call, op, args)) in &graph.facts.calls {
         if matches!(op,Ty::Author(n) if n=="handler") {
             graph.budget.charge(entry, 128 + module.len())?;
-            let state = types.get(1).and_then(|t| match t {
-                Ty::Record(fields) | Ty::Row(_, fields) => Some(fields.clone()),
-                _ => None,
-            });
-            pending.push((SourceRange::new(module, call.span), *call, state));
+            if let Some(owners) = states.remove(&(module.clone(), *start)) {
+                pending.push((
+                    module.clone(),
+                    *call,
+                    owners,
+                    args.get(1).and_then(Ty::fields).is_some(),
+                ));
+            }
         }
     }
     let mut handlers = vec![];
-    for (at, call, state) in pending {
-        let start = graph.budget.0;
-        let result = (|| {
-            let residual = |reason| {
-                Failure::Residual(Residual {
-                    at: at.clone(),
-                    reason,
-                })
+    let mut floors = Map::new();
+    for (module, call, owners, has_state) in pending {
+        for owner in owners {
+            let restricted = if let Some(key) = &owner.pattern {
+                if let Some(&known) = floors.get(key) {
+                    known
+                } else {
+                    graph.budget.charge(entry, 64 + key.0.len())?;
+                    let restricted = has_floor(&owner.fields, graph.budget, entry)?;
+                    floors.insert(key.clone(), restricted);
+                    restricted
+                }
+            } else {
+                has_floor(&owner.fields, graph.budget, entry)?
             };
-            let fields = state.as_deref().ok_or_else(|| residual("handler state"))?;
-            let (file, body) = graph
-                .resolved_callback(&at.file, call)
-                .map_err(|_| residual("callback"))?;
-            let operations = checked::operations(&mut graph, &file, body)?;
-            explain(&file, &operations, fields, graph.budget, entry)
-        })();
-        let body = match result {
-            Ok(report) => Ok(report),
-            Err(Failure::Limit(error)) => return Err(error),
-            Err(Failure::Residual(reason)) => Err(reason),
-        };
-        handlers.push(Handler {
-            at,
-            work: start - graph.budget.0,
-            body,
-        });
+            if !restricted && !detailed {
+                continue;
+            }
+            let start = graph.budget.0;
+            graph.budget.charge(entry, 128 + module.len())?;
+            let at = SourceRange::new(&module, call.span);
+            let result = (|| {
+                if !has_state {
+                    return Err(unsupported(&module, call.span, "handler state"));
+                }
+                let (file, body) = graph
+                    .resolved_callback(&module, call)
+                    .map_err(|_| unsupported(&module, call.span, "callback"))?;
+                let operations = checked::operations(graph, &file, body)?;
+                explain(
+                    &file,
+                    &operations,
+                    &owner.fields,
+                    graph.budget,
+                    graph.request,
+                )
+            })();
+            let (body, diagnostics) = match result {
+                Ok((report, diagnostics)) => (Ok(report), diagnostics),
+                Err(Failure::Limit(error)) => return Err(error),
+                Err(Failure::Residual(reason)) => (Err(reason), vec![]),
+            };
+            handlers.push(Handler {
+                pattern: owner.pattern,
+                at,
+                diagnostics,
+                work: start - graph.budget.0,
+                body,
+            });
+        }
     }
     Ok(handlers)
 }
@@ -200,10 +249,10 @@ fn explain(
     steps: &Block,
     fields: &Fields,
     budget: &mut Budget,
-    entry: &str,
-) -> checked::Result<Report> {
+    request: &crate::CompileRequest,
+) -> checked::Result<(Report, Vec<Diagnostic>)> {
     let mut walk = Walk {
-        entry,
+        entry: &request.entry,
         budget,
         fields,
         report: Report::default(),
@@ -218,7 +267,8 @@ fn explain(
     for write in &mut walk.report.writes {
         write.outcome = outcome(&write.paths)
     }
-    Ok(walk.report)
+    let diagnostics = walk.diagnostics(request)?;
+    Ok((walk.report, diagnostics))
 }
 
 #[derive(Default)]

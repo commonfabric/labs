@@ -142,6 +142,7 @@ impl Lower<'_, '_> {
         let function = self.finish(local, result.ty, false)?;
         self.sinks.push(Sink {
             write: false,
+            direct: None,
             destination: Trace::new(),
             site: InstructionSite {
                 instruction: site.instruction - 1,

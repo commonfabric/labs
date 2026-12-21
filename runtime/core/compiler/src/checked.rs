@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Half-open byte range in the original module, before helper expansion.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct SourceRange {
     pub file: String,
     pub start: u32,
@@ -129,6 +129,8 @@ pub(crate) enum Op {
     Copy,
     Get(Place),
     Index(Place),
+    /// The preceding operand selects a relation for a row mutation.
+    CollectionTarget,
     Aggregate(Vec<Place>),
     Combine(&'static str),
     Scalar(usize),
