@@ -28,6 +28,44 @@ const list: ListRef = { instance: 1, list: 0 };
 
 describe("Renderer", () => {
   describe("template mounts", () => {
+    it("reviews each row in its core-assigned window and the root in slot zero", () => {
+      const reviews: [string | undefined, number][] = [];
+      const { root, renderer } = fixture({
+        onReview({ owningRow, windowId }) {
+          reviews.push([owningRow, windowId]);
+          return undefined;
+        },
+      });
+      const button = element("button", [], [], [["click", {
+        ...binding(),
+        target: {
+          kind: "Reviewed",
+          handler: 1,
+          node: 3,
+          templateHash: "review",
+          discloses: [],
+        },
+      }]]);
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Fragment",
+          children: [button, listNode, { ...listNode, windowId: 2 }, listNode],
+        }),
+      );
+      renderer.registerTemplate(key(2), template(button));
+      expect(renderer.apply([
+        mount(1, 1),
+        ...insert(list, 2, "a"),
+        ...insert({ instance: 1, list: 1 }, 3, "b"),
+        ...insert({ instance: 1, list: 2 }, 4, "c"),
+      ])).toEqual([]);
+      for (const element of root.elements("button")) {
+        element.dispatch(new Event("focusin"));
+      }
+      expect(reviews).toEqual([[undefined, 0], ["a", 7], ["b", 2], ["c", 7]]);
+    });
+
     it("allows @ in a query or fragment and rejects userinfo and backslashes", () => {
       const { root, renderer } = fixture();
       renderer.registerTemplate(

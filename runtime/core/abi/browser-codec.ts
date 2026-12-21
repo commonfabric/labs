@@ -455,14 +455,13 @@ function node(read: FrameReader, depth = 0): TemplateNode {
         ...(fallback === undefined ? {} : { default: fallback }),
       };
     }
-    case 4:
-      return {
-        kind: "List",
-        view: read.u32(),
-        item: read.u32(),
-        window: undefined,
-        key: undefined,
-      };
+    case 10: {
+      const view = read.u32();
+      const item = read.u32();
+      const windowId = read.u32();
+      if (!windowId) throw new RangeError("Invalid list window");
+      return { kind: "List", view, item, windowId, key: undefined };
+    }
     case 5:
       return { kind: "Application", sub_plan: read.u32(), bindings: new Map() };
     case 6:

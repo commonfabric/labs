@@ -4,10 +4,10 @@ import { dirname, join, resolve } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
 import {
-  decodeExecutablePlan,
+  decodeExecutablePlanForTestingOnly as decodeExecutablePlan,
   type ExecutablePlan,
-  parsePlanLock,
-} from "@commonfabric/pattern-compiler/plan";
+  parsePlanLockForTestingOnly as parsePlanLock,
+} from "@commonfabric/pattern-language/for-testing-only";
 
 import { openSession } from "../demo/session.ts";
 import { root, run } from "../integration/browser.ts";
@@ -32,9 +32,9 @@ import {
   directorySizes,
   rssBytes,
   type ServerMemory,
-} from "./bench-resources.ts";
-import { buildFixture } from "./native-fixture.ts";
-import { spaceDatabase } from "./space-path.ts";
+} from "../scripts/bench-resources.ts";
+import { buildFixture } from "../scripts/native-fixture.ts";
+import { spaceDatabase } from "../scripts/space-path.ts";
 
 const client = resolve(import.meta.dirname!, "..");
 const wasm = "commonfabric_core_wasm.wasm";

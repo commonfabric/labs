@@ -18,7 +18,7 @@ fn compiled_topics_activity_at_browser_budget() {
             "run",
             "--allow-read",
             "--allow-env=CARGO_TARGET_DIR,TSC_*,NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV",
-            "base/pattern-compiler/test/harness/topics-scale.ts",
+            "base/pattern-language/test/harness/topics-scale.ts",
         ])
         .output()
         .unwrap();

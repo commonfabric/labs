@@ -15,7 +15,7 @@ import {
 } from "../src/protocol/mod.ts";
 import { projectionEdits } from "../src/protocol/rows.ts";
 import type { Demo } from "./bench-fixtures.ts";
-import type { SeedRow } from "./bench-install.ts";
+import type { SeedRow } from "../bench/bench-install.ts";
 
 // The runtime caps materialized arrays at 4,096 elements. Keep the
 // timeline and submit handler on the latest 1,000 messages. The room count

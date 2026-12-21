@@ -11,9 +11,9 @@ import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
 
 import {
-  createPlanLock,
-  serializePlanLock,
-} from "@commonfabric/pattern-compiler/plan";
+  createPlanLockForTestingOnly as createPlanLock,
+  serializePlanLockForTestingOnly as serializePlanLock,
+} from "@commonfabric/pattern-language/for-testing-only";
 import {
   type Bytes,
   type Control,

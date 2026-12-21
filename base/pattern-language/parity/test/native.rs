@@ -4,14 +4,17 @@
 #![forbid(unsafe_code)]
 
 #[allow(dead_code)]
+#[path = "../../../../runtime/core/server/tests/support/bundle.rs"]
+mod bundle;
+#[allow(dead_code)]
 #[path = "../../../../runtime/core/tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
 #[path = "../../../../runtime/core/server/tests/support/gesture.rs"]
 mod gesture;
 #[allow(dead_code)]
-#[path = "../../../../runtime/core/server/tests/support/bundle.rs"]
-mod installation;
+#[path = "../../../../runtime/core/server/tests/support/installed.rs"]
+mod installed;
 #[allow(dead_code)]
 #[path = "../../../../runtime/core/server/tests/support/socket.rs"]
 mod socket;
@@ -32,7 +35,6 @@ struct Trace {
     modules: BTreeMap<String, String>,
     #[serde(default)]
     seeds: Vec<Value>,
-    profile: Option<String>,
     signers: Vec<u8>,
     steps: Vec<Step>,
 }
@@ -53,110 +55,133 @@ struct Step {
 mod rows {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/rows.rs"));
 
-    pub(super) fn seed(root: &std::path::Path, config: &mut Json) -> HostResult<()> {
-        let source = root.join(format!(
-            "{}.plan",
-            config["spaces"][0]["plan_hash"].as_str().unwrap()
-        ));
-        let db: PathBuf = serde_json::from_value(config["bootstrap"]["database"].take())?;
-        config["bootstrap"]
-            .as_object_mut()
-            .unwrap()
-            .remove("database");
-        config["spaces"][0]["sqlite_path"] = serde_json::json!(db);
-        let mut seeds = config["bootstrap"]["rows"].take();
+    pub(super) fn policy(
+        plan: &ExecutablePlan,
+    ) -> commonfabric_core_server::directory::CreationPolicy {
+        serde_json::from_value(
+            serde_json::json!({"reviewed_actions": reviews::reviewed_actions(plan)}),
+        )
+        .unwrap()
+    }
+
+    pub(super) fn seed(
+        dir: &std::path::Path,
+        compiled: &super::CompiledPlan,
+        signers: &[u8],
+        mut config: Json,
+    ) -> HostResult<PathBuf> {
+        let source = dir.join("instance.plan");
+        std::fs::write(&source, &compiled.plan_bytes)?;
+        let root = decode_executable(&compiled.plan_bytes)?;
+        let mut required = std::collections::BTreeSet::new();
+        let mut libraries = vec![source.clone()];
+        let discover = |plan: &ExecutablePlan| {
+            plan.sub_plans
+                .values()
+                .filter_map(|sub| match sub.target {
+                    SubPlanTarget::Plan { hash } => Some(hash.0),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        required.extend(discover(&root));
+        for link in compiled.links.iter().rev() {
+            let plan = decode_executable(&link.plan_bytes)?;
+            if plan.header.lineage == root.header.lineage && !required.contains(&link.plan_hash) {
+                continue;
+            }
+            required.extend(discover(&plan));
+            let path = dir.join(format!("{}.plan", super::socket::hex(&link.plan_hash)));
+            std::fs::write(&path, &link.plan_bytes)?;
+            libraries.push(path);
+        }
         let mut ordered = vec![];
-        let mut args = vec![];
-        let mut libraries = vec![];
-        for row in seeds.as_array_mut().unwrap() {
+        let seeds = config["rows"].as_array_mut().unwrap();
+        for row in &mut *seeds {
             if row["singleton"] != false {
                 continue;
             }
-            if let Some(hash) = row["provider"].as_str() {
-                args.extend([
-                    format!("{hash}.plan"),
-                    row["title"].as_str().unwrap().to_owned(),
-                    row["relation"].to_string(),
-                    ordered.len().to_string(),
-                ]);
-                libraries.push(hash.to_owned());
-            }
             ordered.push(row.take());
         }
-        seeds.as_array_mut().unwrap().retain(|r| !r.is_null());
-        config["bootstrap"]["rows"] = seeds;
-        config["spaces"][0]["libraries"] = serde_json::json!(libraries);
+        seeds.retain(|r| !r.is_null());
+        super::installed::create(dir, 7, &super::socket::key(signers[0]), &root);
+        let db = super::installed::path(dir, 7);
+        if ordered.iter().any(|row| row["provider"].is_string()) {
+            use commonfabric_core_store::instances::{InterfaceCell, InterfaceRow, Labeled};
+            use commonfabric_core_store::schema::key::Kind;
+            let mut store = Store::open(&db)?;
+            store.prepare_instances()?;
+            let (&interface, contract) = root.interface.requires.first_key_value().unwrap();
+            let title = contract
+                .outputs
+                .iter()
+                .find(|(_, col)| col.name.current.index_key() == b"title")
+                .unwrap()
+                .0
+                .0;
+            let identity = store.space_identity()?;
+            let owner = store.configured_instance(root.header.lineage)?;
+            for (ordinal, row) in ordered.iter_mut().enumerate() {
+                let Some(hash) = row["provider"].as_str() else {
+                    continue;
+                };
+                let provider =
+                    decode_executable(&std::fs::read(dir.join(format!("{hash}.plan")))?)?;
+                assert!(provider.interface.provides.contains_key(&interface));
+                let key = RelationKey {
+                    lineage: root.header.lineage,
+                    relation: RelationId(row["relation"].as_u64().unwrap().try_into()?),
+                };
+                let occurrence = fixture_row_id(&identity, owner, key, Some(ordinal as u64));
+                let entry = InterfaceRow {
+                    instance: *store
+                        .configured_instance(provider.header.lineage)?
+                        .as_bytes(),
+                    plan: executable_hash(&provider)?.0,
+                    existence: 0,
+                    allow_skip: false,
+                    fields: [(
+                        title,
+                        InterfaceCell::Value(Labeled {
+                            label: 0,
+                            value: Value::text(&Text::from(row["title"].as_str().unwrap())),
+                        }),
+                    )]
+                    .into(),
+                };
+                for field in row["fields"].as_object_mut().unwrap().values_mut() {
+                    if field["ref"].is_string() {
+                        *field = serde_json::json!({"instance":entry.instance});
+                    }
+                }
+                store.write(|w| {
+                    w.put_interface(
+                        Id::from_bytes([8; 32]),
+                        occurrence,
+                        &entry,
+                        &[(FieldId(title), Kind::Text)].into(),
+                        &[],
+                    )
+                })?;
+            }
+        }
+        super::installed::seed(
+            dir,
+            7,
+            &decode_executable(&compiled.plan_bytes)?,
+            PlanAssets::load(&libraries)?,
+            signers,
+            serde_json::from_value(config)?,
+        );
         if !ordered.is_empty() {
             install(
                 &db,
                 &source,
                 &ordered,
-                &super::socket::key(1).did().to_string(),
+                &super::socket::key(signers[0]).did().to_string(),
             )?;
         }
-        if !args.is_empty() {
-            let dir = db.parent().unwrap();
-            std::fs::copy(&source, dir.join("instance.plan"))?;
-            for arg in args.chunks_exact(4) {
-                std::fs::copy(root.join(&arg[0]), dir.join(&arg[0]))?;
-            }
-            let status =
-                std::process::Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/members"))
-                    .current_dir(dir)
-                    .args(args)
-                    .stdout(std::process::Stdio::null())
-                    .status()?;
-            assert!(status.success());
-        }
-        Ok(())
-    }
-}
-
-mod bundle {
-    pub use super::installation::serve_linked;
-    use super::*;
-    use commonfabric_core_compiler::PlanLock;
-    use commonfabric_core_server::{HostResult, auth::Auth};
-    use std::{net::SocketAddr, path::Path};
-    use tokio::{sync::oneshot, task::JoinHandle};
-
-    tokio::task_local! {pub static BOOTSTRAP: Value;}
-    pub static ADDRESS: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
-
-    pub fn singleton_inputs(lock: &PlanLock) -> Vec<[u32; 3]> {
-        let mut bindings = vec![];
-        for (name, &relation) in &lock.relations.active {
-            let Some((pattern, scope)) = name.split_once('/') else {
-                continue;
-            };
-            if !matches!(scope, "PerSession" | "PerUser" | "PerSpace") {
-                continue;
-            }
-            for (field, &id) in &lock.fields[&relation].active {
-                for kind in ["input", "state"] {
-                    if let Some(&key) = lock
-                        .exports
-                        .active
-                        .get(&format!("{kind}:{pattern}.{field}"))
-                    {
-                        bindings.push([key, relation, id]);
-                    }
-                }
-            }
-        }
-        bindings
-    }
-
-    pub async fn serve(
-        root: &Path,
-        mut config: Value,
-        auth: Auth,
-    ) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<HostResult<()>>) {
-        config["bootstrap"] = BOOTSTRAP.with(Clone::clone);
-        rows::seed(root, &mut config).unwrap();
-        let service = installation::serve(root, config, auth).await;
-        ADDRESS.set(service.0).unwrap();
-        service
+        Ok(db)
     }
 }
 
@@ -255,7 +280,8 @@ fn snapshot(app: &Harness, n: usize) -> Value {
     ] {
         let values: Vec<_> = view
             .all(tag)
-            .map(|e| json!({"text":e.text,"value":e.value,"pressed":e.attributes.get("aria-pressed")}))
+            .filter(|e| e.attributes.get("id").is_none_or(|id| id != "test-profile"))
+            .map(|e| json!({"text":if tag == "cf-markdown" {e.attributes.get("content").unwrap_or(&e.text)} else {&e.text},"value":e.value,"pressed":e.attributes.get("aria-pressed")}))
             .collect();
         result.insert(tag, values);
     }
@@ -272,10 +298,86 @@ fn compile(request: &CompileRequest) -> CompiledPlan {
     }
 }
 
+/// Confirm the mounted action on its test session at the displayed positions.
+async fn confirm(
+    ws: &mut socket::Socket,
+    signer: u8,
+    event: &mut commonfabric_core_server::protocol::EventMessage,
+    positions: commonfabric_core_server::protocol::Positions,
+    target: Value,
+) {
+    use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
+    use futures_util::{SinkExt, StreamExt};
+    use socket::hex;
+    use tokio_tungstenite::tungstenite::Message;
+    let instance: [u8; 32] = event.instance.as_slice().try_into().unwrap();
+    let owner = event
+        .owning_row
+        .as_deref()
+        .unwrap_or(&instance)
+        .try_into()
+        .unwrap();
+    let template = target["templateHash"].as_str().unwrap();
+    let action = TemplateReview {
+        owning_row: owner,
+        template_hash: hex::decode(template).unwrap().try_into().unwrap(),
+        action_node: target["node"].as_u64().unwrap() as u32,
+        positions,
+    };
+    let request = Review {
+        request_id: 5,
+        space_id: event.space.as_slice().try_into().unwrap(),
+        verb_id: event.handler,
+    }
+    .encode_template(instance, action)
+    .unwrap();
+    ws.send(Message::Binary(request.into())).await.unwrap();
+    let response = tokio::time::timeout(socket::LIMIT, ws.next())
+        .await
+        .expect("Missing review nonce")
+        .unwrap()
+        .unwrap()
+        .into_data();
+    let response = Nonce::decode(&response).unwrap();
+    assert_eq!(response.request_id, 5);
+    let nonce = response.nonce;
+    let mut positions_json = json!({"space":positions.space});
+    if let Some(user) = positions.user {
+        positions_json["user"] = json!(user);
+    }
+    use commonfabric_core_kernel::trusted::{SessionCrypto, Values};
+    use commonfabric_core_server::plans::ReviewCrypto;
+    let disclosed: Values = serde_json::from_value(target["disclosed"].clone()).unwrap();
+    let digest = ReviewCrypto.disclosure_digest(&disclosed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let payload = json!({
+        "plan_hash":hex(&event.plan.unwrap()),
+        "template_hash":template,
+        "action_node":action.action_node.to_string(),
+        "instance":hex(&instance),
+        "owning_row":hex(&owner),
+        "positions":positions_json,
+        "disclosed_digest":digest,
+        "user_inputs":target["inputs"],
+        "nonce":hex(&nonce),
+        "gesture_time":now.as_millis() as u64
+    })
+    .to_string();
+    let signature = socket::key(signer)
+        .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+        .unwrap()
+        .to_vec();
+    event.evidence = Some(
+        commonfabric_core_kernel::trusted::SignedGesture { payload, signature }.encode_evidence(),
+    );
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() {
     let mut trace: Trace = serde_json::from_reader(std::io::stdin()).unwrap();
-    let mut request = CompileRequest {
+    let request = CompileRequest {
         entry: trace.entry,
         modules: trace.modules,
         lock: None,
@@ -284,30 +386,33 @@ async fn main() {
         limits: Default::default(),
     };
     let mut compiled = compile(&request);
-    // A bound provider needs its own durable lineage with the consumer's
-    // interface IDs. Compile the authored exports under that reserved lock.
-    let mut bindings = vec![];
+    // Give each provider its own durable lineage while keeping the interface
+    // IDs assigned by the consumer's lock.
     let mut pins = BTreeMap::new();
+    let mut bindings = vec![];
     for (i, row) in trace.seeds.iter_mut().enumerate() {
         let Some(name) = row["provider"].as_str() else {
             continue;
         };
-        let mut lock = compiled.updated_lock.clone();
-        lock.lineage = socket::hex(&[u8::try_from(i + 1).unwrap(); 32]);
+        let lock = &compiled.updated_lock;
         let relation = lock.relations.active[&format!("{name}/PerSpace")];
-        bindings.extend(
-            bundle::singleton_inputs(&lock)
-                .into_iter()
-                .filter(|b| b[1] == relation),
-        );
-        request.lock = Some(lock);
-        request.lock_mode = LockMode::Check;
-        let provider = compile(&request)
+        for (field, id) in &lock.fields[&relation].active {
+            for kind in ["input", "state"] {
+                if let Some(key) = lock.exports.active.get(&format!("{kind}:{name}.{field}")) {
+                    bindings.push(serde_json::json!([key, relation, id]));
+                }
+            }
+        }
+        let mut provider = compiled
             .links
-            .into_iter()
-            .find(|link| link.root == name)
-            .unwrap();
-        let plan = decode_executable(&provider.plan_bytes).unwrap();
+            .iter()
+            .find(|p| p.root == name)
+            .unwrap()
+            .clone();
+        let mut plan = decode_executable(&provider.plan_bytes).unwrap();
+        plan.header.lineage = LineageId([i as u8 + 10; 32]);
+        provider.plan_hash = executable_hash(&plan).unwrap().0;
+        provider.plan_bytes = encode_executable(&plan).unwrap();
         pins.insert(
             name.to_owned(),
             (
@@ -323,35 +428,28 @@ async fn main() {
         compiled.links.push(provider);
     }
     let mut config = bootstrap(&compiled, trace.seeds);
-    config["inputs"]
-        .as_array_mut()
-        .unwrap()
-        .extend(bindings.into_iter().map(|b| json!(b)));
+    config["inputs"].as_array_mut().unwrap().extend(bindings);
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("space.db");
-    config["database"] = json!(db);
-    let home = trace.profile.as_deref().map(gesture::compile);
+    let db = rows::seed(dir.path(), &compiled, &trace.signers, config).unwrap();
     let hash = PlanHash(compiled.plan_hash);
     let root = compiled.updated_lock.views.active[&format!("{}.[UI]", compiled.root)];
-    let mut app = bundle::BOOTSTRAP
-        .scope(
-            config,
-            Harness::with_home(compiled, &trace.signers, home.as_ref(), false),
+    let policy = rows::policy(&decode_executable(&compiled.plan_bytes).unwrap());
+    let mut app = Harness::start_with_policy(dir, compiled, &trace.signers, Some(policy)).await;
+    // Authentication opens a directory socket. A nonmember must still
+    // be denied the installed space and its initial view.
+    {
+        assert!(!trace.signers.contains(&98));
+        let (_outsider, token) = socket::open_engine(format!("ws://{}/ws", app.addr), 98).await;
+        let (status, _) = socket::get_with_bearer(
+            app.addr,
+            &format!("{}/api/bootstrap", installed::prefix(7)),
+            Some(&socket::hex(&token)),
         )
         .await;
-    // Each workload admits its configured signers. Someone outside that
-    // set must get neither an initial view nor an opportunity to dispatch.
-    {
-        use futures_util::StreamExt;
-        use tokio_tungstenite::tungstenite::Message;
-        assert!(!trace.signers.contains(&98));
-        let mut outsider = socket::authenticate(*bundle::ADDRESS.get().unwrap(), 7, 98).await;
-        assert!(matches!(
-            tokio::time::timeout(socket::LIMIT, outsider.next())
-                .await
-                .unwrap(),
-            Some(Ok(Message::Close(_)))
-        ));
+        assert!(
+            matches!(status, 403 | 404),
+            "Unexpected outsider status {status}"
+        );
     }
     let views = |app: &Harness| {
         (0..trace.signers.len())
@@ -359,22 +457,16 @@ async fn main() {
             .collect::<Vec<_>>()
     };
 
-    if let Some(home) = &home {
-        let i = app.open_home(trace.signers[0], home).await;
-        app.fire(i, on("cf-input", "cf-input", json!({"value":"Ada"})))
-            .await;
-        app.change_home(i, 0, gesture::click("Save name")).await;
-    }
     println!("{}", json!({"views":views(&app)}));
     for step in trace.steps {
         if step.event == "profile" {
-            let i = app
-                .open_home(trace.signers[step.actor], home.as_ref().unwrap())
+            let delivery = app
+                .fire(
+                    step.actor,
+                    on(&step.tag, "cf-submit", json!({"value":step.text})).nth(0),
+                )
                 .await;
-            app.fire(i, on("cf-input", "cf-input", json!({"value":step.text})))
-                .await;
-            app.change_home(i, step.actor, gesture::click("Save name"))
-                .await;
+            assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
             println!("{}", json!({"views":views(&app)}));
             continue;
         }
@@ -390,22 +482,20 @@ async fn main() {
         if let Some(n) = step.index {
             g = g.nth(n);
         }
-        let submission = app.submit(step.actor, g);
-        // LIFE-41. Submit the real listener's arguments as a different test
-        // principal before committing the authorized gesture.
+        let mut submission = app.submit(step.actor, g);
+        if let Some(event) = submission.event.as_mut()
+            && let Some((target, positions, ws)) = app.review(step.actor)
+        {
+            confirm(ws, trace.signers[step.actor], event, positions, target).await;
+        }
+        // A reviewed event carries session-bound evidence. Its rejection here
+        // checks replay protection. The plain trace checks the handler itself.
         if let Some(other) = step.refuse_as {
             use commonfabric_core_server::protocol::ClientMessage;
             use futures_util::SinkExt;
             use tokio_tungstenite::tungstenite::Message;
-            let (mut peer, _) = socket::connect_view(
-                *bundle::ADDRESS.get().unwrap(),
-                7,
-                hash,
-                trace.signers[other],
-                false,
-                root,
-            )
-            .await;
+            let (mut peer, _) =
+                socket::connect_view(app.addr, 7, hash, trace.signers[other], false, root).await;
             let event = submission.event.clone().unwrap_or_else(|| {
                 panic!(
                     "Expected a durable event for {} {:?}, refused={}",
@@ -444,7 +534,8 @@ async fn main() {
         };
         println!("{}", json!({"outcome":outcome,"views":views(&app)}));
     }
-    app.shutdown().await;
+
+    let _dir = app.stop().await;
     // SendMember must commit the provider's state as well as the counter
     // in the chat. Read the provider lineage after the server parks it.
     if !pins.is_empty() {

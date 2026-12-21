@@ -13,7 +13,7 @@ import {
   seed,
   type SnapshotTopic,
   topicsEntry,
-} from "./bench-topics-snapshot.ts";
+} from "../bench/bench-topics-snapshot.ts";
 import { build } from "./build-browser.ts";
 import { spaceDatabase } from "./space-path.ts";
 

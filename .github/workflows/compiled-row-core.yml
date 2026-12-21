@@ -86,7 +86,7 @@ jobs:
             tasks/check-iframe-bundles.ts tasks/iframe-guest-bundles.ts tasks/pattern-files.ts \
             tasks/check-row-patterns.ts tasks/test-topology/compiled-row.ts .github/row-binaryen \
             base/api/cfc-authoring.ts 'runtime/ui/src/v2/row-components*.ts' \
-            base/pattern-language base/pattern-compiler docs/specs/compiled-row-runtime \
+            base/pattern-language docs/specs/compiled-row-runtime \
             docs/specs/agent-harness \
             docs/history/plans/compiled-row-runtime .github/workflows/compiled-row-core.yml; then
             echo "unchanged=true" >> "$GITHUB_OUTPUT"
@@ -126,7 +126,7 @@ jobs:
       - name: 🏗️ Compile Topics scale fixtures
         if: *build
         working-directory: .
-        run: deno run -A --frozen base/pattern-compiler/test/harness/topics-scale.ts --prepare
+        run: deno run -A --frozen base/pattern-language/test/harness/topics-scale.ts --prepare
 
       - name: 🧪 Run native tests
         if: *build
@@ -136,6 +136,11 @@ jobs:
           cargo test --locked --workspace \
             --exclude commonfabric-core-workloads --exclude commonfabric-core-server \
             --features commonfabric-core-server/measure,commonfabric-core-store/test-support
+
+      - name: 🧪 Check native compiler agreement with TypeScript
+        if: *build
+        working-directory: .
+        run: deno run -A --frozen base/pattern-language/test/harness/agreement.ts
 
       - name: 🧪 Check native pattern language table parity
         if: *build
@@ -166,6 +171,11 @@ jobs:
           # The server's signed worker fixture launches the sibling binary.
           cargo build --locked -p harness-binary --bin cf-harness
           cargo test --locked -p commonfabric-core-server
+
+      - name: 🧪 Check installed pattern rewrites
+        if: *build
+        working-directory: .
+        run: deno test -A --frozen base/pattern-language/parity/parity.test.ts --shuffle=$(deno task -q test-seed)
 
   rust-workloads:
     timeout-minutes: 60
@@ -477,7 +487,7 @@ jobs:
         run: |
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
             runtime/fuse/row-mount/ \
-            runtime/core/workloads/tests/ base/pattern-compiler/test/
+            runtime/core/workloads/tests/ base/pattern-language/test/harness/
 
       - name: 🧪 Run native client integration tests
         if: steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'client-integration'

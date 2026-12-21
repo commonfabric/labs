@@ -60,6 +60,7 @@ export const decisions: ParityMap = [
       "integration/topic-board-child-contract.test.ts#gives each mentioned topic its own inbound edge, and is not symmetric",
     status: "covered",
     counterpart: "directed",
+    patternTest: "Topics rejects a self-mention without adding an edge",
   },
   {
     originalTest:
@@ -76,8 +77,9 @@ export const decisions: ParityMap = [
   {
     originalTest:
       "integration/topic-board-child-contract.test.ts#records a self-mention without earning the topic an inbound edge",
-    status: "covered",
-    counterpart: "self",
+    status: "dropped",
+    reason:
+      "The picker excludes the selected topic. Both mention handlers refuse a self-mention before recording an edge.",
   },
   {
     originalTest:

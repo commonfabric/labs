@@ -1614,6 +1614,16 @@ impl BrowserCore {
             ..Default::default()
         };
         self.refresh(&mut subscriptions, &mut trees, &mut batch, now, only)?;
+        // Only new registrations need the host's list-to-projection mapping.
+        for template in &mut batch.roots.templates {
+            let plan = self
+                .plans
+                .get(&template.plan)
+                .ok_or(Refusal::Missing)?
+                .verified();
+            template.list_windows =
+                views::list_windows(plan.executable(), &template.definition.root)?;
+        }
         Ok((subscriptions, trees, batch))
     }
 

@@ -63,7 +63,10 @@ export type TemplateNode =
   | {
     readonly kind: "List";
     readonly view: number;
-    readonly window: unknown;
+
+    /** Positive projection slot assigned by the core. */
+    readonly windowId: number;
+
     readonly item: number;
     readonly key: unknown;
   }
