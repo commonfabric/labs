@@ -398,27 +398,28 @@ export function deviceLogin(
             }
             connection = opened;
             if (!renewing) {
-              // On a monolithic server, `Open` with `home` establishes Home
-              // synchronously. On a distributed router, `Open` terminates at
-              // the router without creating Home on storage; check whether Home
-              // exists and fall back to `registerHome` if absent or refused.
-              let homeMissing = false;
+              // On a monolithic server, the enrollment handshake establishes
+              // the personal space synchronously. On a distributed router,
+              // Open terminates at the router without creating storage; check
+              // whether the personal space exists and fall back to
+              // registerHome if absent or refused.
+              let personalSpaceMissing = false;
               try {
                 const resolved = await opened.driver.resolve(
                   `cf://${server.base.host}/${candidate.principal}/~space`,
                 );
-                homeMissing = resolved.kind === "notFound";
+                personalSpaceMissing = resolved.kind === "notFound";
               } catch (error) {
                 if (
                   error instanceof RowUnavailable ||
                   error instanceof RowDisconnected
                 ) {
-                  homeMissing = true;
+                  personalSpaceMissing = true;
                 } else {
                   throw error;
                 }
               }
-              if (homeMissing) {
+              if (personalSpaceMissing) {
                 await establishAndReconnect();
               }
             }
