@@ -229,9 +229,13 @@ alone cannot verify these changes.
 Each `<id>/<repeat>/report.json` contains timed phases, command arguments,
 diagnostics, test results, evaluator notes, guest observations and change
 decisions. The directory retains the submitted pattern, lock, evaluator tests
-and last successful evolved pattern when available. `--keep-workspaces` also
-retains intermediate directories under `work/`. Treat results as private because
-tests and reports may reveal held-out criteria.
+and last successful evolved pattern when available. A live upgrade trial keeps
+each intermediate source revision with its lock, even if installation fails. For
+inventory, replay the three revisions in order from `pattern/`, `revision_2/`
+and `evolved/`. The revision number counts source installations, so the shelf
+change at step three creates revision two. `--keep-workspaces` also retains
+intermediate directories under `work/`. Treat results as private because tests
+and reports may reveal held-out criteria.
 
 `builder_iterations` records gate outcomes, unique compiler rules and builder
 time per turn. Earlier phase names start with `iter1_`, `iter2_`, etc. The final
@@ -316,6 +320,10 @@ python3 browser_smoke.py "$root/astra" --assets "$root/assets" \
 ```
 
 ### Distinct actors at creation
+
+The browser and live upgrade checks read required inputs from top-level state
+fields. They skip fields inside nested records and continue after record
+defaults when looking for principal inputs.
 
 A curriculum item can assign actors in `evaluation.principalInputs`. A single
 name identifies a required `Principal` input and an ordered list identifies a
