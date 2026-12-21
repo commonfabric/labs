@@ -167,6 +167,19 @@ export function identityConnections<
   return { connect, retire };
 }
 
+/** Only a direct pattern route can run ahead of Home on this identity. */
+export function openingAddress(
+  route: ReturnType<typeof readLocation> | "personal" | undefined,
+  principal: string,
+) {
+  if (!route || route === "personal" || route.panel) return;
+  const did = localSpace(route.address);
+  if (did === principal) return;
+  return parseAddressStrict(route.address).entity
+    ? route.address
+    : `cf://${location.host}/${did}/~root`;
+}
+
 /** Handles terminal messages from every socket through the tab's one journal. */
 async function browserRuntime(
   server: Deployment,
@@ -218,16 +231,9 @@ async function browserRuntime(
   }
   const personaKey = "cf.row.persona." + server.identity;
   const requestedPersona = sessionStorage.getItem(personaKey);
-  // Resolve the direct navigation on the identity that will render it.
-  // A separate root session can still be needed to select a persona.
-  function firstView(active: { principal: string }) {
-    if (!route || route === "personal" || route.panel) return;
-    const did = localSpace(route.address);
-    if (did === active.principal) return;
-    return parseAddressStrict(route.address).entity
-      ? route.address
-      : `cf://${location.host}/${did}/~root`;
-  }
+  // The root session can be needed to select a separate persona.
+  const firstView = (active: { principal: string }) =>
+    openingAddress(route, active.principal);
   const { device: rootDevice, connection: enrolled } = await login.authenticate(
     server,
     async (_verb, bytes) => {
@@ -512,11 +518,12 @@ async function browserRuntime(
       async subscribeFresh() {
         if (!current) return;
         release();
-        let registration: ReturnType<typeof registrationStatus> | undefined;
-        const recording = () => registration ??= registerPending();
+        // Let Home and personas start at the first screen, independently
+        // of how long the worker takes to render it.
         const screen = primary.engine.firstScreen;
-        if (screen) screen.then(recording, recording);
-        else recording();
+        const recording = screen
+          ? screen.then(registerPending, registerPending)
+          : registerPending();
         const whenAllSettled = async () => {
           await pattern?.whenSettled();
           await Promise.all(
@@ -609,7 +616,7 @@ async function browserRuntime(
           },
           current.embed || self !== top ? undefined : {
             async listPersonas() {
-              if (!(await recording()).ready) return [];
+              if (!(await recording).ready) return [];
               const conn = rootDevice === device
                 ? await connect(rootDevice.principal)
                 : await connectRoot(rootDevice.principal);

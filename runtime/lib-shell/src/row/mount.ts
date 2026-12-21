@@ -21,10 +21,11 @@ import {
   formatAddress,
   parseAddressStrict,
 } from "@commonfabric/client/address";
-import type {
-  Described,
-  EventOutcome,
-  ResolvedMessage,
+import {
+  type Described,
+  type EventOutcome,
+  interfaceExport,
+  type ResolvedMessage,
 } from "@commonfabric/client/protocol";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
@@ -325,13 +326,7 @@ export function interfaceView(
   description: Described,
 ): ViewSubscription | undefined {
   const designation = result.target;
-  const ui = description.exports.find((e) =>
-    e.name === "[UI]" && e.kind !== "verb" &&
-    (designation.kind === "instance" ||
-      designation.kind === "row" && !!designation.instance ||
-      designation.kind === "export" && designation.what === e.kind &&
-        designation.export === e.id)
-  );
+  const ui = interfaceExport(designation, description);
   if (!ui) return;
   return {
     space: result.space,

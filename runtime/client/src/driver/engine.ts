@@ -8,10 +8,12 @@ import {
 import {
   type Bytes,
   type Described,
+  type Designation,
   encodeMessage,
   type EventOutcome,
   type FirstMessage,
   type FrameMessage,
+  interfaceExport,
   type SubscribeMessage,
 } from "../protocol/mod.ts";
 import type { Delivery } from "./connection.ts";
@@ -40,7 +42,7 @@ function rejection(
 
 interface OpeningView {
   address?: string;
-  target?: { space: string; instance: string };
+  target?: { space: string; instance: string; designation: Designation };
   describing?: boolean;
   ui?: number;
   view: EngineView;
@@ -98,7 +100,7 @@ export class EngineSession {
   }
 
   /** A missing address has no pending description or subscription. */
-  resolvedFirst(target?: { space: string; instance: string }) {
+  resolvedFirst(target?: OpeningView["target"]) {
     if (!this.#opening) return;
     if (target) this.#opening.target = target;
     else this.abandonFirst();
@@ -119,10 +121,8 @@ export class EngineSession {
   /** Limit adoption to the UI advertised by this description. */
   describedFirst(reply: Described) {
     const opening = this.#opening;
-    if (!opening) return;
-    opening.ui = reply.exports.find((e) =>
-      e.kind !== "verb" && e.name === "[UI]"
-    )?.id;
+    if (!opening?.target) return;
+    opening.ui = interfaceExport(opening.target.designation, reply)?.id;
     if (opening.ui === undefined) this.abandonFirst();
   }
 

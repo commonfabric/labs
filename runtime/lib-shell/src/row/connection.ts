@@ -88,7 +88,12 @@ export async function connectDevice(
           "presence",
           ...(firstView ? ["first-view"] : []),
         ], homeRoot);
-        socket.send(encodeControl({ ...proof.message, firstView }));
+        const { message: open } = proof;
+        socket.send(
+          encodeControl(
+            open.clientKind === "engine" ? { ...open, firstView } : open,
+          ),
+        );
         return;
       }
       if (message.kind === "welcome" && proof && !active) {

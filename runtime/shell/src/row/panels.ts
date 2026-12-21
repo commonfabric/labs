@@ -315,7 +315,7 @@ export async function displayPanels(
   mount?: Mount,
   identitiesControl?: IdentityControls,
   mountInline?: MountInline,
-  recording?: () => ReturnType<typeof registrationStatus>,
+  recording?: ReturnType<typeof registrationStatus>,
 ) {
   const principal = device.principal;
   const did = localSpace(state.address);
@@ -329,13 +329,10 @@ export async function displayPanels(
   const notify = (message: string) => {
     if (notices.isConnected) notices.append(element("output", message));
   };
-  let loadPersonas: (() => void) | undefined;
   async function registrationReady() {
-    const status = await recording?.();
+    const status = await recording;
     if (status?.notice) notify(status.notice);
-    if (!notices.isConnected || status?.ready === false) return false;
-    loadPersonas?.();
-    return true;
+    return notices.isConnected && status?.ready !== false;
   }
   const page = element("div");
   page.className = "row-shell";
@@ -376,27 +373,26 @@ export async function displayPanels(
       "New persona profile",
       () => identitiesControl.createPersona(),
     );
-    loadPersonas = () =>
-      identitiesControl.listPersonas().then((personas) => {
-        if (!personaList.isConnected) return;
-        for (const persona of personas) {
-          const tag = (persona.label || "Persona") +
-            (persona.principal === principal ? " (active)" : "");
-          action(
-            personaList,
-            tag,
-            () => identitiesControl.switchIdentity(persona.principal),
-          );
-        }
-      }).catch((error) => {
-        if (!notices.isConnected) return;
-        notices.append(
-          element(
-            "p",
-            error instanceof Error ? error.message : "Could not load personas.",
-          ),
+    identitiesControl.listPersonas().then((personas) => {
+      if (!personaList.isConnected) return;
+      for (const persona of personas) {
+        const tag = (persona.label || "Persona") +
+          (persona.principal === principal ? " (active)" : "");
+        action(
+          personaList,
+          tag,
+          () => identitiesControl.switchIdentity(persona.principal),
         );
-      });
+      }
+    }).catch((error) => {
+      if (!notices.isConnected) return;
+      notices.append(
+        element(
+          "p",
+          error instanceof Error ? error.message : "Could not load personas.",
+        ),
+      );
+    });
   }
   page.append(element("style", shellStyles), nav, menu);
   // Late invitations and pending actions must leave the pattern in place.
@@ -606,7 +602,6 @@ export async function displayPanels(
     }
     const designation = result.target;
     const ui = interfaceView(result, description);
-    if (!ui) connection.engine.abandonFirst();
     const history = state.panel === "history";
     if ((!state.panel || history) && ui && mount) {
       app.classList.remove("row-panel");

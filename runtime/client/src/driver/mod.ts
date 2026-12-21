@@ -355,6 +355,7 @@ export class RowDriver {
         result.kind === "found"
           ? {
             space: result.space,
+            designation: result.target,
             instance: result.target.kind === "row" && result.target.instance ||
               result.entity,
           }

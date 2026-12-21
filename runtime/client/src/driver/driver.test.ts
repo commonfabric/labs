@@ -191,12 +191,63 @@ describe("EngineSession", () => {
     window: { cursor: empty, count: 10 },
   };
 
+  const lineage = "04".repeat(32);
+  const plan = "05".repeat(32);
+  const description = encodeDescription({
+    kind: "described",
+    requestId: 2,
+    seq: 2n,
+    lineage,
+    planHash: plan,
+    exports: [{
+      kind: "view",
+      name: "[UI]",
+      id: sub.view,
+      parameters: [],
+      effects: [],
+      requirements: [],
+      rows: { kind: "record", fields: [] },
+      work: {
+        rowsReturned: true,
+        changesSinceRead: false,
+        relationsScanned: [],
+        referenceHops: 0,
+        otherSpaces: 0,
+        firstResultRoundTrips: 1,
+      },
+    }],
+  });
+
+  it("releases the pending screen when an export shares the UI number only", async () => {
+    const { target, targetKey, engine, sent, deliver } = directoryPair(true);
+    const space = parseDid(targetKey.did)!.toHex();
+    const address = `cf://home.test/${targetKey.did}/~root/action`;
+    engine!.prepareFirstView(address);
+    const pending = engine!.firstScreen;
+    deliver(encodeResolution({
+      kind: "resolved",
+      requestId: 1,
+      seq: 1n,
+      result: {
+        kind: "found",
+        entity: sub.instance,
+        space,
+        canonical: address,
+        target: { kind: "export", what: "verb", export: sub.view },
+      },
+    }));
+    deliver(description.slice());
+    await target.resolve(address);
+    await target.describe(sub.instance);
+    await expect(pending).rejects.toThrow("No opening view");
+    expect(sent).toHaveLength(0);
+    await target.close();
+  });
+
   it("adopts opening replies that arrive before the panel is ready", async () => {
     const { target, targetKey, engine, sent, deliver } = directoryPair(true);
     const space = parseDid(targetKey.did)!.toHex();
     const address = `cf://home.test/${targetKey.did}/~root`;
-    const lineage = "04".repeat(32);
-    const plan = "05".repeat(32);
     engine!.prepareFirstView(address);
     deliver(encodeResolution({
       kind: "resolved",
@@ -210,30 +261,7 @@ describe("EngineSession", () => {
         target: { kind: "instance", lineage, plan },
       },
     }));
-    deliver(encodeDescription({
-      kind: "described",
-      requestId: 2,
-      seq: 2n,
-      lineage,
-      planHash: plan,
-      exports: [{
-        kind: "view",
-        name: "[UI]",
-        id: sub.view,
-        parameters: [],
-        effects: [],
-        requirements: [],
-        rows: { kind: "record", fields: [] },
-        work: {
-          rowsReturned: true,
-          changesSinceRead: false,
-          relationsScanned: [],
-          referenceHops: 0,
-          otherSpaces: 0,
-          firstResultRoundTrips: 1,
-        },
-      }],
-    }));
+    deliver(description.slice());
     deliver(encodeMessage({
       kind: "first",
       requestId: 3,

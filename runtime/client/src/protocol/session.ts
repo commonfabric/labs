@@ -26,25 +26,30 @@ export interface Challenge extends Session {
 }
 
 /** A principal proof and the capabilities of the connecting client. */
-export type Open = Session & {
-  kind: "open";
-  understands: readonly string[];
-  requires: readonly string[];
-  clientNonce: Bytes;
-  signingKey: string;
-  signature: Bytes;
-  chain: readonly Bytes[];
-  scope?: Bytes;
-  readsFor?: Bytes;
+export type Open =
+  & Session
+  & {
+    kind: "open";
+    understands: readonly string[];
+    requires: readonly string[];
+    clientNonce: Bytes;
+    signingKey: string;
+    signature: Bytes;
+    chain: readonly Bytes[];
+    scope?: Bytes;
+    readsFor?: Bytes;
 
-  /** A signed personal-space creation request for this device's issuer. */
-  home?: Bytes;
+    /** A signed personal-space creation request for this device's issuer. */
+    home?: Bytes;
 
-  /** Canonical UI address requested with an engine proof. */
-  firstView?: string;
-
-  client?: { name: string; build: string };
-} & ({ clientKind: "row" } | { clientKind: "engine"; core: CoreSupport });
+    client?: { name: string; build: string };
+  }
+  & ({ clientKind: "row"; firstView?: never } | {
+    clientKind: "engine";
+    core: CoreSupport;
+    /** Canonical UI address requested with an engine proof. */
+    firstView?: string;
+  });
 
 /** The authenticated session and its out-of-band request credential. */
 export interface Welcome extends Session {
@@ -347,9 +352,9 @@ export function decodeControl(bytes: Bytes): Control {
         ...(fields.has(8) ? { scope: field(8) } : {}),
         ...(fields.has(11) && { readsFor: field(11) }),
         ...(fields.has(12) && { home: field(12) }),
-        ...(address && { firstView: decoder.decode(address) }),
         ...(type === 0 ? { clientKind: "row" as const } : {
           clientKind: "engine" as const,
+          ...(address && { firstView: decoder.decode(address) }),
           core: read(
             9,
             (r) => ({
