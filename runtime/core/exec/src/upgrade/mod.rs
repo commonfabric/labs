@@ -8,6 +8,8 @@ mod cutover;
 pub mod follow;
 mod function;
 mod labels;
+mod writer_audit;
+pub use writer_audit::{immediate_writer_changes, record_writer_changes};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod succession;
 

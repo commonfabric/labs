@@ -84,7 +84,7 @@ fn main() -> Result<()> {
         .transpose()?;
     let mut changes = Vec::new();
     let mut versions = Vec::new();
-    let mut writer_updates = Vec::new();
+    let writer_updates;
     let mut creators = BTreeMap::new();
     let mut active = None;
     let store = if store.space_genesis()?.is_some() {
@@ -123,6 +123,7 @@ fn main() -> Result<()> {
         active = space.branches(actor).ok();
         space.into_store()?
     } else {
+        writer_updates = following::worker_updates(&store)?;
         store
     };
     let mut store = store;

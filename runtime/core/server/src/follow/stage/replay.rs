@@ -152,6 +152,11 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
         .into_iter()
         .map(|l| l.record)
         .collect::<BTreeSet<_>>();
+    let log = live.core.store().follow_history()?;
+    let admissions = log
+        .admissions()
+        .map(|a| (a.record, a))
+        .collect::<std::collections::BTreeMap<_, _>>();
     let mut prefix = f;
     prefix.installed_number = 0;
     prefix.installed_digest = None;
@@ -261,9 +266,12 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
             ingress: proof.ingress(),
             input: input.clone(),
             restored_position: Some(u.position),
+            restored_admission: admissions.get(&digest).copied(),
             now_ms: at.now_ms as i64,
         };
-        let out = live.core.cutover_release(cutover, None, |_| Ok(digest))?;
+        let out = live
+            .core
+            .cutover_release(cutover, None, |_, _| Ok(digest))?;
         if !matches!(out.disposition, Disposition::Committed { .. }) {
             return Err("Restored release refused".into());
         }

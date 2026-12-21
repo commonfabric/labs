@@ -234,7 +234,13 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
             {
                 return Err(Error::Unauthorized);
             }
-            history::prepare(space, self.ingress, self.source, self.admitted_by)?;
+            history::prepare(
+                space,
+                self.ingress,
+                self.source,
+                self.admitted_by,
+                self.engine.changes(),
+            )?;
         }
         self.engine.cutover()
     }

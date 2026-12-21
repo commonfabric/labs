@@ -5135,7 +5135,7 @@ impl Peer {
         Some(PrincipalId(delegate.digest()))
     }
 
-    pub(super) fn provenance(&self) -> Option<commonfabric_core_store::space::Provenance> {
+    pub(crate) fn provenance(&self) -> Option<commonfabric_core_store::space::Provenance> {
         self.verified
             .provenance()
             .map(|p| commonfabric_core_store::space::Provenance {

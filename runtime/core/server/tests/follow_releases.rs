@@ -109,6 +109,7 @@ fn retain_rejected(path: &Path) -> Retained {
             batch,
             owner,
             AdminChange::Install {
+                writer_changes: None,
                 lineage: root.lineage.0,
                 plan: hash.0,
                 bundle: Some(source.bundle_hash),
@@ -608,6 +609,10 @@ fn merge_release(delegated: bool) {
         actor.0,
         SigningKey::from_seed(&[approver; 32]).did().digest()
     );
+    let admission = history.admissions().next().unwrap();
+    assert_eq!(admission.record, link.record);
+    assert_eq!(admission.actor, actor);
+    assert!(admission.owner_applied);
     drop(store);
     Directory::restore_backup(&root.join("spaces"), space_id, &backup, false).unwrap();
     assert_eq!(
@@ -621,7 +626,16 @@ fn merge_release(delegated: bool) {
     assert!(s.call(1, &["lineages", &space]).to_string().contains(plan));
     drop(s);
     let restored = Store::open(&path).unwrap();
-    assert_eq!(release_links(&restored).unwrap()[0].owner_applied, None);
+    let restored_link = &release_links(&restored).unwrap()[0];
+    assert_eq!(restored_link.owner_applied, Some(true));
+    assert_eq!(restored_link.record, admission.record);
+    let (_, restored_actor, _) = restored
+        .admin_changes(0)
+        .unwrap()
+        .into_iter()
+        .find(|(batch, _, _)| *batch == restored_link.batch)
+        .unwrap();
+    assert_eq!(restored_actor, actor);
 }
 
 /// A publishes, B follows in two spaces and C opens the apps. A release
@@ -629,6 +643,7 @@ fn merge_release(delegated: bool) {
 #[test]
 fn writer_changes_follow_the_installers_auto_or_review_decision() {
     use commonfabric_core_exec::space_instance::{SpaceInstance, following::release_links};
+    use commonfabric_core_server::directory::Directory;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cli = setup(root);
@@ -685,7 +700,15 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
         s.call(2, &["grant", &space, &did(3), "reader", "--confirm-stdin"]);
         (space, app)
     });
-    drop(s);
+    stop_for_restore(s);
+    for (space, _) in [&auto, &review] {
+        let path = database(root, space);
+        let backup = path.with_extension("before-second-release");
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
+            .unwrap();
+    }
     // Neither following space is resident when A publishes the successor.
     let s = Server::start(root, &cli);
     let source = s.address(source);
@@ -719,9 +742,19 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
     assert_eq!(open(&review.1), first["plan_hash"]);
     s.call(2, &apply);
     assert_eq!(open(&review.1), next["plan_hash"]);
-    drop(s);
+    stop_for_restore(s);
     let issuer = PrincipalId(SigningKey::from_seed(&[2; 32]).did().digest());
-    for ((space, _), manual) in [(auto, false), (review, true)] {
+    let author = PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest());
+    let saved_changes = {
+        let core =
+            SpaceInstance::open(Store::open(database(root, &source)).unwrap(), true).unwrap();
+        let saved = core.installations(author).unwrap()[0].1;
+        let approval = core.save_approval(author, saved).unwrap().unwrap();
+        assert_eq!(approval.revision, 2);
+        assert_eq!(hex::encode(approval.prior.unwrap()), first["plan_hash"]);
+        approval.changes
+    };
+    for ((space, _), manual) in [(&auto, false), (&review, true)] {
         let core = SpaceInstance::open(Store::open(database(root, &space)).unwrap(), true).unwrap();
         let updates = core.installations(issuer).unwrap();
         let [(prior, saved)] = updates.as_slice() else {
@@ -743,5 +776,48 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
         let links = release_links(core.store()).unwrap();
         assert_eq!(links.len(), 2);
         assert!(links.iter().all(|link| link.owner_applied == Some(manual)));
+        assert_eq!(
+            saved_changes,
+            commonfabric_core_exec::upgrade::record_writer_changes(&changes)
+        );
+        let history = core.store().follow_history().unwrap();
+        let admission = history
+            .admissions()
+            .find(|item| item.revision == 2)
+            .unwrap();
+        assert_eq!(admission.actor, issuer);
+        assert_eq!(admission.owner_applied, manual);
+        assert_eq!(admission.changes, saved_changes);
+        assert!(
+            links
+                .iter()
+                .any(|link| link.record == admission.record && link.batch == saved.position)
+        );
+        let id = core.space_id();
+        drop(core);
+        let backup = database(root, space).with_extension("before-second-release");
+        Directory::restore_backup(&root.join("spaces"), id, &backup, false).unwrap();
+    }
+    let s = Server::start(root, &cli);
+    for (space, _) in [&auto, &review] {
+        s.call(2, &["lineages", &s.address(space)]);
+    }
+    s.call(1, &["wake-followers", &s.address(&source), lineage]);
+    stop_for_restore(s);
+    for ((space, _), manual) in [(auto, false), (review, true)] {
+        let store = Store::open(database(root, &space)).unwrap();
+        let history = store.follow_history().unwrap();
+        let admission = history
+            .admissions()
+            .find(|item| item.revision == 2)
+            .unwrap();
+        assert_eq!(admission.changes, saved_changes);
+        assert_eq!(admission.actor, issuer);
+        let links = release_links(&store).unwrap();
+        assert!(
+            links
+                .iter()
+                .any(|link| link.record == admission.record && link.owner_applied == Some(manual))
+        );
     }
 }

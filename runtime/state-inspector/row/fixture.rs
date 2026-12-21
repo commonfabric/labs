@@ -236,8 +236,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     drop(seq);
-    if std::env::args().nth(2).as_deref() == Some("--damaged-release") {
-        damaged_release(&mut store, owner, lineage.0, hash.0)?;
+    if let Some(mode @ ("--damaged-release" | "--recorded-apply")) =
+        std::env::args().nth(2).as_deref()
+    {
+        damaged_release(
+            &mut store,
+            owner,
+            lineage.0,
+            hash.0,
+            mode == "--recorded-apply",
+        )?;
     }
     drop(store);
     let db = rusqlite::Connection::open(file)?;
@@ -314,9 +322,11 @@ fn damaged_release(
     owner: PrincipalId,
     lineage: [u8; 32],
     current: [u8; 32],
+    recorded: bool,
 ) -> commonfabric_core_store::binding::Result<()> {
     use commonfabric_core_exec::space_instance::SPACE_LINEAGE;
     use commonfabric_core_ir::{identity::Id, plan::RelationId};
+    use commonfabric_core_store::space::writer_audit::{WriterChange, WriterChanges, WriterGrant};
     use commonfabric_core_store::{
         kept::{Definition, Element},
         space::AdminChange,
@@ -328,6 +338,19 @@ fn damaged_release(
                 batch,
                 owner,
                 AdminChange::Install {
+                    writer_changes: (recorded && batch == 2).then(|| {
+                        WriterChanges::V1(vec![WriterChange {
+                            relation: 7,
+                            field: None,
+                            before: vec![WriterGrant::Reviewed(3)],
+                            after: vec![WriterGrant::Paired {
+                                handler: 3,
+                                action: "Post".into(),
+                                surface: "Room".into(),
+                                integrity: vec!["Room".into()],
+                            }],
+                        }])
+                    }),
                     lineage,
                     plan,
                     bundle: None,
@@ -356,6 +379,9 @@ fn damaged_release(
             )
         };
         publish(7, prior, 1, [(1, Value::Bytes(vec![0]))].into())?;
+        if recorded {
+            return Ok(());
+        }
         publish(
             8,
             [42; 32],

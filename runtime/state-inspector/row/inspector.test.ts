@@ -104,6 +104,8 @@ describe("Compiled space inspection", () => {
     expect(report.followHistoryValid).toBe(true);
     const owner = report.succession[0].owner;
     expect(report.succession[0].admittedBy).toBe("owner");
+    expect(report.succession[0].writerChanges).toEqual([]);
+    expect(report.succession[1].writerChanges).toEqual([]);
     expect(report.succession[1]).toMatchObject({
       admittedBy: "follow",
       valid: true,
@@ -468,6 +470,31 @@ describe("Compiled space inspection", () => {
           true,
         ),
       ).toBe(formatInspection(inspection, true));
+      using approved = backup();
+      const applied = new Deno.Command(fixture, {
+        args: [approved.file, "--recorded-apply"],
+      }).outputSync();
+      if (!applied.success) {
+        throw new Error(new TextDecoder().decode(applied.stderr));
+      }
+      const saved = inspectCompiledRowSpace(approved.file, undefined, decoder);
+      expect(saved.writerUpdates[0]).toMatchObject({
+        revision: 2,
+        recorded: true,
+        admittedBy: "owner",
+        changes: [{
+          relation: 7,
+          field: null,
+          before: [{ handler: 3, gesture: true }],
+          after: [{
+            handler: 3,
+            gesture: true,
+            action: "Post",
+            surface: "Room",
+            eventIntegrity: ["Room"],
+          }],
+        }],
+      });
       using damaged = backup();
       const damagedRelease = new Deno.Command(fixture, {
         args: [damaged.file, "--damaged-release"],
@@ -485,6 +512,7 @@ describe("Compiled space inspection", () => {
         plan: plans[0].hash,
         admittedBy: "follow",
         owner: expect.stringMatching(/^did:/),
+        recorded: false,
         error: "Missing or invalid retained executable",
       });
       expect(hashes(damaged.dir)).toEqual(damagedBefore);

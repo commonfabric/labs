@@ -16,6 +16,7 @@ use commonfabric_core_ir::{
     },
 };
 use commonfabric_core_kernel::{Clearance, trusted::SessionCrypto};
+use commonfabric_core_store::space::writer_audit::SaveApproval;
 use commonfabric_core_store::{
     binding::{
         self, Error, Row, SourceFiles, SourceInstall, SourcePlan, Store, StoredSourceBundle, Writer,
@@ -293,7 +294,7 @@ impl Administration {
         versions[..visible].last()?.1
     }
 
-    fn next_revision(&self, lineage: LineageId) -> binding::Result<u64> {
+    pub(super) fn next_revision(&self, lineage: LineageId) -> binding::Result<u64> {
         self.versions
             .get(&lineage)
             .and_then(|versions| versions.iter().rev().find_map(|v| v.1))
@@ -405,6 +406,43 @@ impl Administration {
     }
 }
 
+struct SaveIdentity {
+    actor: PrincipalId,
+    lineage: LineageId,
+    key: [u8; 32],
+    hash: PlanHash,
+    bundle: [u8; 32],
+    ingress: u64,
+}
+
+impl SaveIdentity {
+    fn read(row: &commonfabric_core_store::kept::Element) -> binding::Result<Self> {
+        let Some(Value::Bytes(data)) = row.fields.get(&1) else {
+            return Err(INVALID);
+        };
+        let mut data = data.as_slice();
+        let mut take = || {
+            let (v, rest) = data.split_first_chunk::<32>().ok_or(INVALID)?;
+            data = rest;
+            Ok::<_, Error>(*v)
+        };
+        let actor = PrincipalId(take()?);
+        let lineage = LineageId(take()?);
+        let key = take()?;
+        let hash = PlanHash(take()?);
+        let bundle = take()?;
+        let ingress = u64::from_le_bytes(data.try_into().map_err(|_| INVALID)?);
+        Ok(Self {
+            actor,
+            lineage,
+            key,
+            hash,
+            bundle,
+            ingress,
+        })
+    }
+}
+
 fn principal(value: &Value) -> binding::Result<PrincipalId> {
     match value {
         Value::Bytes(bytes) => Ok(PrincipalId(
@@ -472,6 +510,7 @@ impl SpaceInstance {
                     lineage,
                     plan,
                     bundle,
+                    ..
                 } => Change::Install(LineageId(lineage), PlanHash(plan), bundle, None, None),
             };
             changes.push(Pending {
@@ -489,21 +528,14 @@ impl SpaceInstance {
                 self.adopt_prefix(LineageId(*lineage), row.fields.get(&4).ok_or(INVALID)?)?;
                 continue;
             }
-            let Some(Value::Bytes(data)) = row.fields.get(&1) else {
-                return Err(INVALID);
-            };
-            let mut data = data.as_slice();
-            let mut take = || {
-                let (v, rest) = data.split_first_chunk::<32>().ok_or(INVALID)?;
-                data = rest;
-                Ok::<_, Error>(*v)
-            };
-            let actor = PrincipalId(take()?);
-            let lineage = LineageId(take()?);
-            let key = take()?;
-            let hash = PlanHash(take()?);
-            let bundle = take()?;
-            let ingress = u64::from_le_bytes(data.try_into().map_err(|_| INVALID)?);
+            let SaveIdentity {
+                actor,
+                lineage,
+                key,
+                hash,
+                bundle,
+                ingress,
+            } = SaveIdentity::read(&row)?;
             if batch > head.batch {
                 continue;
             }
@@ -696,10 +728,11 @@ impl SpaceInstance {
     }
 
     fn save_entry(
-        &self,
+        admin: Option<&Administration>,
         p: Pending,
         lock: &[u8],
         imports: &[SourcePlan],
+        approval: Option<SaveApproval>,
     ) -> binding::Result<commonfabric_core_store::kept::SaveReceipt> {
         let (lineage, hash, bundle, key) = match p.change {
             Change::Install(l, h, Some(b), Some(k), _) => (l, h.0, b, k),
@@ -717,7 +750,9 @@ impl SpaceInstance {
         }
         row.fields.insert(3, Value::Bytes(hashes));
         if let Change::Install(.., merger) = p.change {
-            if let Some(prefix) = self.admin.configured_prefix(lineage) {
+            row.fields
+                .insert(7, Value::Bytes(approval.ok_or(INVALID)?.encode()?));
+            if let Some(prefix) = admin.and_then(|a| a.configured_prefix(lineage)) {
                 row.fields.insert(4, prefix);
             }
             if let Some(owner) = merger {
@@ -730,6 +765,84 @@ impl SpaceInstance {
                 .insert(6, Value::Bytes(revision.to_le_bytes().to_vec()));
         }
         commonfabric_core_store::kept::SaveReceipt::new(&row)
+    }
+
+    /// A standalone source worker uses the same private projection and
+    /// replay format. Its eight-byte ingress is outside the 16-byte
+    /// minimum for a client retry key.
+    pub fn worker_save_receipt(
+        store: &Store,
+        admission: &AdmittedEvent,
+        plans: &[SourcePlan],
+        files: &SourceFiles,
+        source: &commonfabric_core_store::binding::SourceBundleRecord,
+        approval: SaveApproval,
+    ) -> binding::Result<commonfabric_core_store::kept::SaveReceipt> {
+        let (root, imports) = plans.split_last().ok_or(INVALID)?;
+        let p = Pending {
+            actor: admission.principal(),
+            batch: store.read(|s| s.image_positions()?.batch.checked_add(1).ok_or(INVALID))?,
+            ingress: admission.ingress(),
+            change: Change::Install(
+                root.plan.header.lineage,
+                executable_hash(root.plan)?,
+                Some(source.bundle_hash),
+                Some(content_hash(&admission.ingress().to_le_bytes())),
+                None,
+            ),
+        };
+        Self::save_entry(None, p, &files.lock, imports, Some(approval))
+    }
+
+    /// Read worker approvals from a trusted local image without a directory session.
+    pub fn worker_approvals(store: &Store) -> binding::Result<Vec<(Saved, SaveApproval)>> {
+        let mut result = vec![];
+        for row in projection::load(store, projection::SAVES)?.into_values() {
+            let bytes = match row.fields.get(&7) {
+                None => continue,
+                Some(Value::Bytes(bytes)) => bytes,
+                _ => return Err(INVALID),
+            };
+            let approval = SaveApproval::decode(bytes)?;
+            let identity = SaveIdentity::read(&row)?;
+            let saved = Saved {
+                actor: identity.actor,
+                lineage: identity.lineage,
+                plan_hash: identity.hash,
+                bundle_id: Some(identity.bundle),
+                revision: approval.revision,
+                position: row.position,
+            };
+            result.push((saved, approval));
+        }
+        result.sort_by_key(|(saved, _)| saved.position);
+        Ok(result)
+    }
+
+    /// An absent field identifies a save from before writer records.
+    pub fn save_approval(&self, actor: PrincipalId, saved: Saved) -> Result<Option<SaveApproval>> {
+        self.owner(actor)?;
+        let Some(row) = projection::get(
+            &self.store,
+            projection::SAVES,
+            content_hash(&saved.position.to_le_bytes()),
+        )?
+        else {
+            return Ok(None);
+        };
+        let identity = SaveIdentity::read(&row)?;
+        if identity.lineage != saved.lineage
+            || identity.hash != saved.plan_hash
+            || Some(identity.bundle) != saved.bundle_id
+            || row.position != saved.position
+        {
+            return Err(INVALID.into());
+        }
+        match row.fields.get(&7) {
+            None => Ok(None),
+            Some(Value::Bytes(bytes)) => Ok(Some(SaveApproval::decode(bytes)?)),
+            _ => Err(INVALID.into()),
+        }
     }
 
     /// A later edit can reuse the executable hash with different source.
@@ -926,6 +1039,7 @@ impl SpaceInstance {
 // The verified session can expire while the host checks a large plan.
 // Recheck it under the writer after comparison, before reserving ingress.
 struct SaveAuthority<F> {
+    merger_provenance: Option<Provenance>,
     merger: Option<PrincipalId>,
     current: F,
 }
@@ -969,6 +1083,7 @@ impl SpaceInstance {
             None,
             None,
             SaveAuthority {
+                merger_provenance: None,
                 merger: None,
                 current: || true,
             },
@@ -1008,6 +1123,7 @@ impl SpaceInstance {
             signer.map(Box::new),
             provenance,
             SaveAuthority {
+                merger_provenance: None,
                 merger: None,
                 current,
             },
@@ -1298,7 +1414,7 @@ impl SpaceInstance {
                         previous.filter(|v| v.position == 0).map(|v| v.revision),
                     ),
                 };
-                let receipt = self.save_entry(p, &[], &[])?;
+                let receipt = Self::save_entry(Some(&self.admin), p, &[], &[], None)?;
                 Sequencer::open(&mut self.store, Default::default())?.submit_space(
                     &call.event(None),
                     EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
@@ -1383,7 +1499,23 @@ impl SpaceInstance {
                 merger,
             ),
         };
-        let receipt = self.save_entry(pending, &compiled.files.lock, imports)?;
+        let approval = SaveApproval {
+            prior: previous.map(|saved| saved.plan_hash.0),
+            revision,
+            provenance: if merger.is_some() {
+                authority.merger_provenance
+            } else {
+                provenance.clone()
+            },
+            changes: crate::upgrade::record_writer_changes(&changes),
+        };
+        let receipt = Self::save_entry(
+            Some(&self.admin),
+            pending,
+            &compiled.files.lock,
+            imports,
+            Some(approval),
+        )?;
         {
             let mut sequencer = Sequencer::open(&mut self.store, BatchLimits::default())?;
             let time = request.now_ms.max(sequencer.coarse_time_ms());
@@ -2443,7 +2575,14 @@ impl SpaceInstance {
                         Err(ReasonClass::Policy.into())
                     }
                 } else {
-                    self.replay_input(session, id, event, now_ms, &mut execute)
+                    self.replay_input(
+                        session,
+                        id,
+                        event,
+                        now_ms,
+                        outer.as_ref().and_then(|c| c.provenance.clone()),
+                        &mut execute,
+                    )
                 };
                 self.call = outer;
                 self.signer = outer_signer;
@@ -2476,6 +2615,7 @@ impl SpaceInstance {
         branch: u64,
         event: &BranchEvent,
         now_ms: i64,
+        merger_provenance: Option<Provenance>,
         execute: &mut impl FnMut(Replay<'_>) -> Result<EventOutcome>,
     ) -> Result<EventOutcome> {
         let sender = PrincipalId(event.principal);
@@ -2529,6 +2669,7 @@ impl SpaceInstance {
                 space: self,
                 actor: sender,
                 merger: session.principal,
+                merger_provenance,
                 request,
                 bundle: SourceBundle::decode(&bundle.value).map_err(Error::from)?,
             }))
@@ -2778,6 +2919,7 @@ pub struct ReplaySave<'a> {
     space: &'a mut SpaceInstance,
     actor: PrincipalId,
     merger: PrincipalId,
+    merger_provenance: Option<Provenance>,
     request: SaveRequest<'a>,
     bundle: SourceBundle,
 }
@@ -2800,6 +2942,7 @@ impl ReplaySave<'_> {
             self.provenance,
             SaveAuthority {
                 merger: Some(self.merger),
+                merger_provenance: self.merger_provenance,
                 current,
             },
             || {
