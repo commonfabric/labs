@@ -227,7 +227,7 @@ const rejections = new Map([
   ["test/authoring-controls.tsx", {
     rule: "Type error",
     message: "String is not assignable to Optional",
-    line: 56,
+    line: 58,
     column: 16,
   }],
   ["mixed-board", {
