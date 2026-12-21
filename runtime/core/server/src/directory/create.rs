@@ -782,6 +782,24 @@ impl Registries {
     }
 }
 
+/// Exclusive ownership of the directory through the last writer or restore.
+pub(super) struct WriterLock(File);
+
+impl WriterLock {
+    /// Refuses a second writer without waiting.
+    pub(super) fn acquire(file: File) -> Result<Self, fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // A child forked during the write can hold a duplicate until exec.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
     weak: std::sync::Weak<Self>,
@@ -836,7 +854,7 @@ pub(crate) struct Shared {
     registry: Arc<Mutex<Registry>>,
     pub(super) catalog: Arc<Catalog>,
     pub(crate) following: super::follow::Service,
-    _lock: File,
+    _lock: WriterLock,
 }
 
 pub(super) fn replace(path: &Path, bytes: &[u8]) -> HostResult<()> {
@@ -874,6 +892,31 @@ fn persist(path: &Path, bytes: &[u8]) -> HostResult<File> {
     super::measurement::record(super::measurement::Observation::Checkpoint(bytes.len()));
     file.persist(path).map_err(|e| e.error)?;
     Ok(directory)
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_lock_ends_with_the_last_writer_despite_a_duplicate_descriptor() -> HostResult<()> {
+    let root = tempfile::tempdir()?;
+    let open = || Directory::open(root.path(), CreationPolicy::default());
+    let directory = open()?;
+    let writer = directory.shared.clone();
+    let inherited = writer._lock.0.try_clone()?;
+    drop(directory);
+
+    let blocked =
+        Directory::restore_backup(root.path(), [0; 32], &root.path().join("backup"), false)
+            .unwrap_err();
+    assert!(matches!(
+        blocked.downcast_ref::<fs::TryLockError>(),
+        Some(fs::TryLockError::WouldBlock)
+    ));
+    drop(writer);
+
+    let reopened = open()?;
+    drop(inherited);
+    drop(reopened);
+    Ok(())
 }
 
 #[test]
@@ -1030,12 +1073,12 @@ impl Directory {
         }
         fs::create_dir_all(path)?;
         let root = path.canonicalize()?;
-        let lock = File::options()
+        let file = File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(root.join("writer.lock"))?;
-        lock.try_lock()?;
+        let lock = WriterLock::acquire(file)?;
         let import = root.join("records").try_exists()?;
         if root.join("data").try_exists()? && !root.join("records").try_exists()? {
             return Err("Missing directory records".into());
