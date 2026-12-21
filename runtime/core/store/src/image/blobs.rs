@@ -98,6 +98,34 @@ impl Cache {
         self.bytes += len;
     }
 
+    /// Charges one verified value, shared by all fields with that address.
+    fn admit(&mut self, arena: &MemoryAccounting, hash: Hash, bytes: Vec<u8>) {
+        if let Some(&idx) = self.index.get(&hash) {
+            self.touch(idx);
+            return;
+        }
+        let len = bytes.len();
+        let limit = arena.budget_bytes();
+        let capacity = if limit <= 4 * 1024 * 1024 {
+            limit / 4
+        } else {
+            MAX_BYTES.min(limit / 2)
+        };
+        if len <= capacity {
+            let target = MemoryAccounting::usable(limit) - len;
+            while !self.index.is_empty()
+                && (self.index.len() >= MAX_ENTRIES
+                    || self.bytes + len > capacity
+                    || arena.total_bytes() > target)
+            {
+                self.evict();
+            }
+            if let Ok(charge) = arena.try_charge(len) {
+                self.insert_front(hash, bytes.into_boxed_slice(), charge);
+            }
+        }
+    }
+
     fn evict(&mut self) {
         let idx = self.tail.expect("Resident value");
         self.unlink(idx);
@@ -135,11 +163,25 @@ impl Blobs {
         self.cache.lock().expect("Blob cache").bytes
     }
 
-    pub(super) fn trim(&self, arena: &MemoryAccounting, target: usize) {
+    pub(super) fn trim_and_retry(
+        &self,
+        arena: &MemoryAccounting,
+        target: usize,
+        retry: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let mut cache = self.cache.lock().expect("Blob cache");
         while arena.total_bytes() > target && !cache.index.is_empty() {
             cache.evict();
         }
+        retry()
+    }
+
+    /// Offers the verified scan payload to the same cache as a field read.
+    pub(super) fn remember(&self, arena: &MemoryAccounting, hash: Hash, bytes: Vec<u8>) {
+        self.cache
+            .lock()
+            .expect("Blob cache")
+            .admit(arena, hash, bytes);
     }
 
     /// Verifies the digest before decoding, including on uncached reads.
@@ -169,26 +211,7 @@ impl Blobs {
             .filter(|v| v.len() > binding::BLOB_THRESHOLD)
             .ok_or(Error::Format("Invalid external image value"))?;
         let value = kind.load(&bytes)?;
-        let len = bytes.len();
-        let limit = arena.budget_bytes();
-        let capacity = if limit <= 4 * 1024 * 1024 {
-            limit / 4
-        } else {
-            MAX_BYTES.min(limit / 2)
-        };
-        if len <= capacity {
-            let target = MemoryAccounting::usable(limit) - len;
-            while !cache.index.is_empty()
-                && (cache.index.len() >= MAX_ENTRIES
-                    || cache.bytes + len > capacity
-                    || arena.total_bytes() > target)
-            {
-                cache.evict();
-            }
-            if let Ok(charge) = arena.try_charge(len) {
-                cache.insert_front(hash, bytes.into_boxed_slice(), charge);
-            }
-        }
+        cache.admit(arena, hash, bytes);
         Ok(value)
     }
 }

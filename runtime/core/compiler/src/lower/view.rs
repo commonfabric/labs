@@ -36,6 +36,11 @@ impl ProjectionSnapshot {
     }
 }
 
+pub(super) struct ExtraArms {
+    candidates: std::ops::RangeInclusive<u32>,
+    reserved: Set<u32>,
+}
+
 struct Projection {
     item: bool,
     view: ViewId,
@@ -984,12 +989,36 @@ impl<'a> Lower<'a, '_> {
         })?;
         if branches[0].is_none()
             && p.values.len() == start + 1
-            && let TemplateNode::Region { selector, .. } = &region
-            && let Some(list) = self.presence_region(f, p, test, ids, *selector)?
+            && let TemplateNode::Region { selector, arms, .. } = &region
+            && let Some(list) = self.presence_region(f, p, test, [arms[&0], arms[&1]], *selector)?
         {
             return Ok(list);
         }
         Ok(region)
+    }
+
+    // Unrolling a tuple expands the same source branch several times.
+    // Each copy binds different columns. Keep the declared ID for the
+    // first copy and give later copies plan-local IDs outside the lock.
+    fn arm_template(&mut self, f: &Frame, id: TemplateId) -> Result<TemplateId> {
+        if !self.plan.templates.contains_key(&id) {
+            return Ok(id);
+        }
+        let extra = match &mut self.extra_arms {
+            Some(extra) => extra,
+            slot @ None => slot.insert(ExtraArms {
+                candidates: 1..=u32::MAX,
+                reserved: self
+                    .lock
+                    .normalize()
+                    .map_err(|_| f.fail("invalid plan lock"))?,
+            }),
+        };
+        extra
+            .candidates
+            .rfind(|n| !extra.reserved.contains(n))
+            .map(TemplateId)
+            .ok_or_else(|| f.fail("no template IDs available"))
     }
 
     fn branch_template(
@@ -997,14 +1026,15 @@ impl<'a> Lower<'a, '_> {
         f: &mut Frame,
         p: &mut Projection,
         test: &'a Expression<'a>,
-        ids: [TemplateId; 2],
+        mut ids: [TemplateId; 2],
         mut build: impl FnMut(&mut Self, &mut Frame, &mut Projection, usize) -> Result<TemplateNode>,
     ) -> Result<TemplateNode> {
         let condition = self.expr(f, test)?;
         let condition = self.truthy(f, condition)?;
         p.nodes += 1;
         let selector = p.hole(condition.clone(), SinkClass::Text);
-        for (index, id) in ids.into_iter().enumerate() {
+        for (index, id) in ids.iter_mut().enumerate() {
+            *id = self.arm_template(f, *id)?;
             let mut arm = Projection::new(p.view);
             arm.item = p.item;
             let start = p.values.len();
@@ -1014,7 +1044,7 @@ impl<'a> Lower<'a, '_> {
             self.narrow_wish(&mut inner, test, index == 1)?;
             let root = build(self, &mut inner, &mut arm, index)?;
             f.merge_bindings(&inner, self.graph.budget)?;
-            self.install_template(Some(&inner), id, root, &mut arm)?;
+            self.install_template(Some(&inner), *id, root, &mut arm)?;
             // The renderer refreshes the active arm through its selector,
             // including when only a value inside that arm changes.
             for input in arm.affected.into_keys() {

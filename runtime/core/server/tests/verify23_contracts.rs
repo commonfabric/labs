@@ -209,7 +209,13 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
     assert_eq!(identity, did(&id(99)));
     assert_eq!(
         offers,
-        ["base", "acts-for-write-bound", "lock-edits", "d52-compact"]
+        [
+            "base",
+            "acts-for-write-bound",
+            "lock-edits",
+            "d52-compact",
+            "first-view"
+        ]
     );
     assert_eq!(requires, ["base"]);
     Open {
@@ -254,7 +260,13 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
     assert_eq!(body["identity"], did(&id(99)));
     assert_eq!(
         body["offers"],
-        json!(["base", "acts-for-write-bound", "lock-edits", "d52-compact"])
+        json!([
+            "base",
+            "acts-for-write-bound",
+            "lock-edits",
+            "d52-compact",
+            "first-view"
+        ])
     );
     assert_eq!(body["requires"], json!(["base"]));
     verify_principal_signature(

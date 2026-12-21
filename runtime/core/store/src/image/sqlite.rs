@@ -116,7 +116,7 @@ impl Scan {
         snapshot: &Snapshot<'_>,
         key: RelationKey,
         spec: &RelationColumnSpec,
-        observed: bool,
+        observed: Option<&dyn Fn(&Row) -> bool>,
     ) -> binding::Result<Loaded> {
         arena.check_room(self.estimate).map_err(convert)?;
         let positions = snapshot.image_positions()?;
@@ -133,6 +133,7 @@ impl Scan {
                 .map_err(convert)?;
         }
         arena.check_room(0).map_err(convert)?;
+        let blobs = loaded.blobs.clone();
         let mut ids = Vec::new();
         let mut append = |row, hashes: Vec<(u32, [u8; 32])>| -> binding::Result<()> {
             loaded.append_sorted(&mut ids, &[row]).map_err(convert)?;
@@ -145,20 +146,29 @@ impl Scan {
                 .map_err(convert)
         };
 
-        if observed || detached {
+        if observed.is_some() || detached {
             let schema = &self.schema;
             snapshot.scan_batches(key, |batch| {
                 for row in batch {
                     let mut row = Row::from(row);
                     let mut hashes = Vec::new();
                     if !detached {
+                        let cache = blobs
+                            .as_ref()
+                            .filter(|_| observed.is_some_and(|reuse| reuse(&row)));
                         for (&id, value) in &row.fields {
                             let def = &schema.fields[&id];
-                            if (!def.column || def.kind.external_column())
-                                && def.kind.fixed_width().is_none()
-                                && let Some(hash) = binding::external_hash(&def.kind.store(value)?)
+                            if (def.column && !def.kind.external_column())
+                                || def.kind.fixed_width().is_some()
                             {
+                                continue;
+                            }
+                            let bytes = def.kind.store(value)?;
+                            if let Some(hash) = binding::external_hash(&bytes) {
                                 hashes.push((id, hash));
+                                if let Some(cache) = cache {
+                                    cache.remember(arena, hash, bytes);
+                                }
                             }
                         }
                         for (id, _) in &hashes {
@@ -304,7 +314,7 @@ impl SpaceArena {
         key: RelationKey,
         spec: &RelationColumnSpec,
     ) -> binding::Result<Loaded> {
-        Scan::plan(snapshot, key, spec)?.load(self, snapshot, key, spec, false)
+        Scan::plan(snapshot, key, spec)?.load(self, snapshot, key, spec, None)
     }
 
     /// Returns a meter that can outlive this image.
@@ -320,8 +330,9 @@ impl MemoryAccounting {
         snapshot: &Snapshot<'_>,
         key: RelationKey,
         spec: &RelationColumnSpec,
+        cache_blobs: &dyn Fn(&Row) -> bool,
     ) -> binding::Result<Loaded> {
-        Scan::plan(snapshot, key, spec)?.load(self, snapshot, key, spec, true)
+        Scan::plan(snapshot, key, spec)?.load(self, snapshot, key, spec, Some(cache_blobs))
     }
 }
 
@@ -344,7 +355,7 @@ impl MemoryImage {
             self.drop_unused_relations(tick, 1).map_err(convert)?;
         }
         let load = |image: &mut Self| {
-            let loaded = scan.load(&image.arena, snapshot, key, spec, false)?;
+            let loaded = scan.load(&image.arena, snapshot, key, spec, None)?;
             image.install_loaded_relation(loaded, &[]).map_err(convert)
         };
         match load(self) {

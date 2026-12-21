@@ -1,5 +1,8 @@
 //! One deployment socket multiplexes space workers in a single delivery order.
 
+#[path = "first_view.rs"]
+mod first_view;
+
 use super::*;
 use crate::directory::{DeliveryQueue, Peer};
 use crate::lifecycle::chain::Verified;
@@ -117,7 +120,12 @@ pub(super) fn upgrade(state: Arc<HttpState>, headers: HeaderMap, upgrade: RawUpg
         })
 }
 
-type Opened = (Lease, (SpaceSession, Verified, ClientKind), Control);
+type Opened = (
+    Lease,
+    (SpaceSession, Verified, ClientKind),
+    Control,
+    Option<Bytes>,
+);
 
 pub(super) async fn send(socket: &mut WebSocket, m: Control) -> Option<()> {
     socket.send(Message::Binary(m.encode()?.into())).await.ok()
@@ -177,7 +185,22 @@ fn authenticate(
     }
     let (_, fields) =
         commonfabric_core_protocol::wire::Reader::message(bytes).map_err(|_| invalid())?;
-    let fields = fields.optional_fields::<14>().map_err(|_| invalid())?;
+    let fields = fields.optional_fields::<15>().map_err(|_| invalid())?;
+    let mut first_view = match fields[14] {
+        Some(address)
+            if matches!(kind, ClientKind::Engine(_))
+                && open
+                    .understands
+                    .iter()
+                    .any(|name| name == session::FIRST_VIEW) =>
+        {
+            Some(Bytes::from(
+                Resolve::first_view(address).ok_or_else(invalid)?,
+            ))
+        }
+        Some(_) => return Err(invalid()),
+        None => None,
+    };
     let home = fields[11]
         .map(|bytes| Create::decode(bytes).ok_or_else(invalid))
         .transpose()?;
@@ -202,6 +225,12 @@ fn authenticate(
         }
     }
     if let Control::Welcome { offers, .. } = &mut welcome {
+        // The deployment may have withdrawn the offer since the challenge.
+        // Only the session socket can acknowledge and serve the request.
+        if !offers.iter().any(|name| name == session::FIRST_VIEW) {
+            first_view = None;
+        }
+        offers.retain(|name| name != session::FIRST_VIEW);
         for (enabled, name) in [
             (lease.signed, "d52"),
             (lease.live_edits, "live-edits"),
@@ -226,7 +255,7 @@ fn authenticate(
         session_signing_key: verified.signer().digest(),
         acts_for,
     };
-    Ok((lease, (session, verified, kind), welcome))
+    Ok((lease, (session, verified, kind), welcome, first_view))
 }
 
 pub(crate) enum Request {
@@ -1169,7 +1198,7 @@ async fn run(
     mut lease: Lease,
     kind: ClientKind,
     mut routing: Routing,
-    mut incoming: mpsc::Receiver<Bytes>,
+    mut incoming: first_view::Inbox,
     outgoing: mpsc::Sender<Packet>,
 ) -> Option<()> {
     let mut seq = 0u64;
@@ -1211,22 +1240,27 @@ async fn run(
                     if let Some(failure) = sequences.delivered(&bytes,number) {
                         bytes=failure.encode().map_err(|_|End::Protocol)?;
                     }
-                    if bytes[5]==DESCRIBED && let Some(reply)=Described::decode(&bytes)
-                        && let Some(space)=descriptions.remove(&reply.request_id)
-                        && let Some(key)=state.directory.public_key(space).map_err(|_|Closing::Restart)?{
-                        append_field(&mut bytes,16,&key);
-                    }else if bytes[5]==RESOLVED && let Some(reply)=ResolvedMessage::decode(&bytes)
-                        && let Some((space,instance))=resolutions.remove(&reply.request_id) {
-                        // An invitee already knows the opaque reserved instance. Release
-                        // only the signing coordinates, without granting interface access.
-                        let plan = state.directory.reserved_plan();
-                        if (matches!(reply.result, Resolved::Found{space:found,..} if found==space)
-                            || instance.is_some_and(|id|state.directory.invite_target(&routing.peer,space,id)))
-                            && let Some(key)=state.directory.public_key(space).map_err(|_|Closing::Restart)? {
+                    if bytes[5]==DESCRIBED && let Some(reply)=Described::decode(&bytes) {
+                        incoming.described(&reply)?;
+                        if let Some(space)=descriptions.remove(&reply.request_id)
+                            && let Some(key)=state.directory.public_key(space).map_err(|_|Closing::Restart)?{
                             append_field(&mut bytes,16,&key);
-                            append_field(&mut bytes,17,&plan);
+                        }
+                    }else if bytes[5]==RESOLVED && let Some(reply)=ResolvedMessage::decode(&bytes) {
+                        incoming.resolved(&reply)?;
+                        if let Some((space,instance))=resolutions.remove(&reply.request_id) {
+                            // An invitee already knows the opaque reserved instance. Release
+                            // only the signing coordinates, without granting interface access.
+                            let plan = state.directory.reserved_plan();
+                            if (matches!(reply.result, Resolved::Found{space:found,..} if found==space)
+                                || instance.is_some_and(|id|state.directory.invite_target(&routing.peer,space,id)))
+                                && let Some(key)=state.directory.public_key(space).map_err(|_|Closing::Restart)? {
+                                append_field(&mut bytes,16,&key);
+                                append_field(&mut bytes,17,&plan);
+                            }
                         }
                     }else if bytes[5]==6 && let Ok(ServerMessage::Refusal(m))=ServerMessage::decode(&bytes){
+                        incoming.refused();
                         descriptions.remove(&m.request_id);
                         resolutions.remove(&m.request_id);
                     }
@@ -1462,9 +1496,9 @@ async fn run(
     if matches!(reason, End::Session(Closing::Authority)) {
         // Refuse events still waiting for a writer without releasing any
         // queued view from the former authority.
-        incoming.close();
+        incoming.mailbox.close();
         let mut ids = waiting.into_iter().collect::<Vec<_>>();
-        while let Ok(bytes) = incoming.try_recv() {
+        while let Ok(bytes) = incoming.mailbox.try_recv() {
             if let Ok((ClientMessage::Event(event), _, _)) = ClientMessage::decode_scoped(&bytes) {
                 ids.push(event.client_event_id);
             }
@@ -1578,17 +1612,21 @@ async fn multiplex(
     let mut idle_until = None;
     let result = async {
         loop {
-            if let Some((mut lease,(session,verified,kind),welcome)) = opened.take() {
+            if let Some((mut lease,(session,verified,kind),mut welcome,first)) = opened.take() {
                 idle_until = None;
                 let number = next;
                 next = next.checked_add(1)?;
                 lease.interaction.session_slot = number.try_into().ok()?;
                 let routing = register(state,&lease,session,verified)?;
+                if first.is_some() && let Control::Welcome {offers,..} = &mut welcome {
+                    offers.push(session::FIRST_VIEW.into());
+                }
                 let bytes = welcome.encode_with_presence(lease.presence)?;
                 let bytes = if lease.signed {lease.interaction.attach(&bytes).ok()?} else {bytes};
                 write(socket, number, Some(limit), bytes).await?;
                 let (tx, rx) = mpsc::channel(32);
-                let worker = workers.spawn(run(state.clone(), number, lease, kind, routing, rx, outgoing.clone()));
+                let inbox = first_view::Inbox::new(rx, first);
+                let worker = workers.spawn(run(state.clone(), number, lease, kind, routing, inbox, outgoing.clone()));
                 sessions.insert(number, (tx, worker));
             }
             let deadline = pending.as_ref().map(|p| p.expires).or(idle_until);

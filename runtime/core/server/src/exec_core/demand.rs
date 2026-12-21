@@ -12,6 +12,8 @@ pub(super) struct Demand {
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
     pub mounted: BTreeSet<ViewId>,
+    // Only a selected arm in the renderer's checked walk needs these collections.
+    pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
     pub children: BTreeSet<PlanHash>,
     pub project_children: bool,
     pub captures: BTreeSet<RelationId>,
@@ -501,6 +503,7 @@ impl Demand {
             member_interfaces,
             slots,
             mounted,
+            deferred: BTreeMap::new(),
             targets,
             projected_editors,
             display_views,
