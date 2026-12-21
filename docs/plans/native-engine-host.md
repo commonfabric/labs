@@ -158,6 +158,10 @@ globals among the names checked. The checks leave other script memory unexamined
   stable IDs, unsent and uncertain states, prerequisites and retry times.
   Exercise sender ownership, restart, expiry, receipt loss, refusal and
   dependent rollback. Keep reviewed gestures online.
+- [x] Observe pending calls and failures across sessions on one device.
+  Show the list in SwiftUI and Compose. Prepare and queue an ordinary
+  reading list addition, dismiss failures and clear the screen on withdrawal.
+  This covers the local queue list within REPLICA-56.
 - [ ] Extend protocol and server for weak holds, negotiated extents,
   welcome limits and separately authorized input holds. Keep input
   evaluation off by default pending the module 30 ruling.

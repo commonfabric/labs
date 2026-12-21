@@ -32,6 +32,10 @@ if "--vote" in sys.argv:
     providers["poll"] = poll
 catalog = {
     "sources": providers,
+    "readingAdd": next(
+        export["address"] for export in call("describe", providers["reading"])["exports"]
+        if export["name"] == "add"
+    ),
     "external": {
         target["board"]: {
             "android": [adapters["presentation"]],

@@ -28,7 +28,8 @@ void ui_stop(const UiHost *host);
 // Call once after the reader and any concurrent event sends have returned.
 void ui_surface_close(UiHost *host);
 
-// Application-only export access. Request bytes are borrowed during open.
+// Application-only access. Request bytes are borrowed during open.
+// follow-queued samples local status on receive. It never opens an export.
 // A single reader releases each reply with ui_release. Cancel from another
 // thread to wake it, then close once all calls on the handle have returned.
 typedef struct UiFeed UiFeed;

@@ -37,6 +37,11 @@ struct Report {
 
 impl Report {
     fn from_call(call: &Call) -> Result<Self> {
+        let mut next = u64::MAX;
+        Self::pending(call, now(), &mut next)
+    }
+
+    fn pending(call: &Call, time: u64, next: &mut u64) -> Result<Self> {
         if call.uncertain {
             let entry = Entry::decode(&call.bytes).map_err(|_| "Malformed queued call")?;
             let (ClientMessage::Event(event), _, None) =
@@ -53,9 +58,13 @@ impl Report {
             });
         }
         let waiting: Waiting = serde_json::from_slice(&call.bytes)?;
-        let status = if now() < call.created || now() >= waiting.prepared.expires {
+        let status = if time < call.created {
+            *next = (*next).min(call.created);
+            "expired"
+        } else if time >= waiting.prepared.expires {
             "expired"
         } else {
+            *next = (*next).min(waiting.prepared.expires);
             "waiting"
         };
         Ok(Self {
@@ -193,6 +202,46 @@ fn allowed(t: &Target) -> bool {
         && matches!(&t.export.event, Some(Type::Record(fields)) if fields.iter().all(|f| scalar(&f.ty)))
 }
 
+/// A local reader of pending calls and undismissed failures. Each
+/// observation is a complete list. Successful receipts remain separate.
+pub struct QueueWatch {
+    replica: Replica,
+    version: Option<i64>,
+    checked: u64,
+    deadline: u64,
+    previous: Option<Vec<Json>>,
+}
+
+impl QueueWatch {
+    /// Check on a blocking worker at the host's notice interval. A clock
+    /// rollback or a deadline can change status without a SQLite write.
+    pub fn poll(&mut self) -> Result<Option<Vec<Json>>> {
+        self.poll_with(now)
+    }
+
+    fn poll_with(&mut self, mut clock: impl FnMut() -> u64) -> Result<Option<Vec<Json>>> {
+        if self.replica.locally_retired() {
+            return Err("Replica retired".into());
+        }
+        // Read the counter first. If settlement races the read transaction,
+        // its commit will cause another lookup on the next poll.
+        let version = self.replica.login_revision()?.ok_or("Login ended")?;
+        let time = clock();
+        if self.version == Some(version) && time >= self.checked && time < self.deadline {
+            return Ok(None);
+        }
+        let (calls, deadline, time) = self.replica.queue_snapshot(clock)?;
+        self.checked = time;
+        self.deadline = deadline;
+        self.version = Some(version);
+        if self.previous.as_ref() == Some(&calls) {
+            return Ok(None);
+        }
+        self.previous = Some(calls.clone());
+        Ok(Some(calls))
+    }
+}
+
 impl Replica {
     /// Syncs a waiting call before reporting it. The host reserves a fresh
     /// identifier and records this only on an explicit offline action.
@@ -274,15 +323,35 @@ impl Replica {
     /// Show pending calls and undismissed failures without releasing
     /// arguments, results or refusal details.
     pub fn queued_calls(&self) -> Result<Vec<Json>> {
-        let queue = self.database()?.queue(None, now())?;
+        self.queue_snapshot(now).map(|(items, _, _)| items)
+    }
+
+    pub fn watch_calls(&self) -> QueueWatch {
+        QueueWatch {
+            replica: self.clone(),
+            version: None,
+            checked: 0,
+            deadline: 0,
+            previous: None,
+        }
+    }
+
+    fn queue_snapshot(&self, mut clock: impl FnMut() -> u64) -> Result<(Vec<Json>, u64, u64)> {
+        let queue = self.database()?.queue(None, clock())?;
+        // A concurrent enqueue may have committed while we waited for the snapshot.
+        let time = clock();
+        let mut deadline = u64::MAX;
         let mut items = Vec::new();
         for call in queue.pending {
-            items.push(Report::from_call(&call)?.summary(call.event));
+            items.push(Report::pending(&call, time, &mut deadline)?.summary(call.event));
         }
         for (event, bytes) in queue.reports {
             items.push(serde_json::from_slice::<Report>(&bytes)?.summary(event));
         }
-        Ok(items)
+        if self.locally_retired() {
+            return Err("Replica retired".into());
+        }
+        Ok((items, deadline, time))
     }
 
     /// A dismissal acknowledges only a terminal failure.
@@ -743,6 +812,76 @@ mod tests {
             })?,
         })?;
         Ok(address)
+    }
+
+    #[test]
+    fn independent_queue_watchers_see_peer_changes_and_deadlines_without_receipts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let reader = open_queue(&dir)?;
+        let writer = open_queue(&dir)?;
+        let other = tempfile::tempdir()?;
+        let mut unrelated = open_queue(&other)?.watch_calls();
+        let mut first = reader.watch_calls();
+        let mut second = reader.watch_calls();
+        for watch in [&mut first, &mut second, &mut unrelated] {
+            assert_eq!(watch.poll()?, Some(vec![]));
+        }
+        let address = prepare(&writer, 9)?;
+        assert!(first.poll()?.is_none());
+        let event = [1; 32];
+        writer.enqueue_call(&address, &json!({"title":"local draft"}), event)?;
+        let expected =
+            json!({"status":"waiting","event":hex::encode(event),"address":address.to_string()});
+        let mut times = [0, 0, now()].into_iter();
+        assert_eq!(
+            first.poll_with(|| times.next().unwrap())?,
+            Some(vec![expected.clone()])
+        );
+        assert!(reader.login_present()?);
+        assert_eq!(second.poll()?, Some(vec![expected.clone()]));
+        assert!(first.poll()?.is_none());
+        assert!(unrelated.poll()?.is_none());
+
+        let deadline = first.deadline;
+        assert_ne!(deadline, u64::MAX);
+        assert!(first.poll_with(|| deadline - 1)?.is_none());
+        assert_eq!(
+            first.poll_with(|| deadline)?.unwrap()[0]["status"],
+            "expired"
+        );
+        assert_eq!(first.poll()?, Some(vec![expected]));
+
+        let dependent = [2; 32];
+        writer.enqueue_call_after(&address, &json!({}), dependent, &[event])?;
+        let mut db = writer.database()?;
+        let call = db.calls()?.remove(0);
+        settle(
+            &mut db,
+            &call,
+            &json!({"status":"refused","detail":"private reason"}),
+            deadline,
+            false,
+        )?;
+        drop(db);
+        let failures = first.poll()?.unwrap();
+        assert_eq!(failures.len(), 2);
+        assert_eq!(
+            failures[0],
+            json!({"status":"refused","address":address.to_string(),"event":hex::encode(event)})
+        );
+        assert_eq!(
+            failures[1],
+            json!({"status":"dependency-refused","address":address.to_string(),
+            "event":hex::encode(dependent),"dependency":hex::encode(event)})
+        );
+        writer.dismiss_call(event)?;
+        writer.dismiss_call(dependent)?;
+        assert_eq!(first.poll()?, Some(vec![]));
+        assert_eq!(second.poll()?, Some(vec![]));
+        writer.withdraw()?;
+        assert!(reader.login_present()?);
+        assert!(first.poll().is_err());
+        Ok(())
     }
 
     #[test]

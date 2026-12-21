@@ -456,6 +456,47 @@ private struct DesktopReader: View {
 }
 
 @main struct Renderer {
+    // The loopback fixture rejects an empty title. Keep the failed request
+    // visible until the application explicitly acknowledges it.
+    private static func verifyQueue() async throws {
+        struct Reply: Decodable {
+            let status: String
+            let event: String?
+        }
+        let root = URL(fileURLWithPath: "..", isDirectory: true)
+        let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let files = FileManager.default
+        try files.createDirectory(at: folder, withIntermediateDirectories: false,
+                                  attributes: [.posixPermissions: 0o700])
+        try files.copyItem(at: root.appendingPathComponent("session.json"),
+                           to: folder.appendingPathComponent("session.json"))
+        let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+        let session = try FabricSession(folder.path, replica: key)
+        defer { _ = ui_session_forget_replica(session.handle) }
+        let address = try ReadingRoute.load(root)
+        var updates = try session.queuedCalls().makeAsyncIterator()
+        guard try await updates.next()?.isEmpty == true else { throw FabricError.invalidInterface }
+        let prepared = try await session.request("prepare", address)
+        let decoder = JSONDecoder()
+        guard try decoder.decode(Reply.self, from: prepared).status == "prepared"
+        else { throw FabricError.unavailable }
+        let reply = try await session.request("queue", address, arguments: ["title": ""])
+        let queued = try decoder.decode(Reply.self, from: reply)
+        guard queued.status == "waiting", let id = queued.event else { throw FabricError.refused }
+        while let calls = try await updates.next() {
+            guard calls.count == 1, let item = calls.first, item.address == address,
+                  item.event == id, !item.status.isEmpty else { throw FabricError.invalidInterface }
+            if !item.dismissible { continue }
+            print("Swift empty-title outcome", item.status)
+            guard item.status == "refused" else { throw FabricError.invalidInterface }
+            try await session.dismissQueued(item)
+            guard try await updates.next()?.isEmpty == true else { throw FabricError.invalidInterface }
+            print("Swift observed and dismissed a failed queued request")
+            return
+        }
+        throw FabricError.withdrawn
+    }
+
     @MainActor static func main() async throws {
         let args = CommandLine.arguments
         guard args.count >= 2 else { throw CocoaError(.fileReadInvalidFileName) }
@@ -478,6 +519,7 @@ private struct DesktopReader: View {
                   update.value.first?.replies == item.replies + 1
             else { throw FabricError.refused }
             print("Swift observed both changes after a signed reply")
+            try await verifyQueue()
             return
         }
         guard args.count >= (args[2] == "--press" ? 5 : 4) else {

@@ -427,10 +427,14 @@ impl Replica {
     /// Check the identity of this login even if the deployment declined
     /// output retention. Poll on a worker while a native session is open.
     pub fn login_present(&self) -> Result<bool> {
+        Ok(self.login_revision()?.is_some())
+    }
+
+    pub(crate) fn login_revision(&self) -> Result<Option<i64>> {
         self.login
             .lock()
             .map_err(|_| "Login observer unavailable")?
-            .present()
+            .revision()
     }
 
     /// Reports local retirement without touching SQLite. A false result

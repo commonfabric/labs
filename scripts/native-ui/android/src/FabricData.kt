@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.singleOrNull
+import kotlinx.coroutines.flow.takeWhile
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -49,6 +50,15 @@ internal class Observation<T>(
     val packet: JSONObject? = null,
 )
 
+internal data class QueuedCall(
+    val event: String,
+    val address: String,
+    val status: String,
+    val dependency: String?,
+) {
+    val dismissible get() = status != "waiting" && status != "uncertain"
+}
+
 /** A trusted application can describe, follow and invoke named exports. */
 internal class FabricData(private val exchange: (String) -> Flow<String>) {
     constructor(session: Session) : this({ request ->
@@ -72,6 +82,40 @@ internal class FabricData(private val exchange: (String) -> Flow<String>) {
         once(JSONObject().put("op", "outcome").put("address", address)
             .put("args", JSONObject().put("event", event)))
             ?: JSONObject().put("status", "uncertain").put("event", event)
+
+    suspend fun prepare(address: String): Boolean =
+        once(JSONObject().put("op", "prepare").put("address", address))
+            ?.optString("status") == "prepared"
+
+    suspend fun queue(address: String, args: JSONObject): String? =
+        once(JSONObject().put("op", "queue").put("address", address).put("args", args))
+            ?.takeIf { it.optString("status") == "waiting" }?.getString("event")
+
+    suspend fun dismissQueued(item: QueuedCall): Boolean =
+        item.dismissible && once(JSONObject().put("op", "dismiss").put("event", item.event))
+            ?.optString("status") == "dismissed"
+
+    /** Null withdraws the list. A missing item does not establish an outcome. */
+    fun queuedCalls(): Flow<List<QueuedCall>?> = flow<List<QueuedCall>?> {
+        exchange(JSONObject().put("op", "follow-queued").toString())
+            .map { JSONObject(it) }
+            .takeWhile { it.getString("status") == "current" }
+            .collect { frame ->
+                val calls = frame.getJSONArray("calls")
+                emit(List(calls.length()) { index ->
+                    val item = calls.getJSONObject(index)
+                    QueuedCall(
+                        item.getString("event"), item.getString("address"),
+                        item.getString("status"),
+                        if (item.isNull("dependency")) null else item.getString("dependency")
+                    )
+                })
+            }
+        emit(null)
+    }.catch { failure ->
+        if (failure !is JSONException) throw failure
+        emit(null)
+    }.flowOn(Dispatchers.IO).buffer(0)
 
     private fun <T> query(
         operation: String,

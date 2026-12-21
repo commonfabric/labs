@@ -87,8 +87,15 @@ The native host implements the removal notice of REPLICA-56 through the
 SQLite change counter. A session that uses the replica watches the original
 login across reconnects. Sign-out ends the session even if another client
 immediately creates a new login with the same key. Retiring an output epoch
-leaves the login intact. Durable instance identities and notices about
-individual holds and events remain design work.
+leaves the login intact.
+
+The application can also observe pending calls and undismissed failures for
+this login. Each observer samples the change counter independently and
+rereads the list on a change, an expiry or a clock rollback. An update
+replaces the list and exposes only event IDs, addresses, statuses and
+prerequisite IDs. A successful receipt can arrive between samples. The
+list cannot establish the outcome of a missing event. Durable instance
+identities and individual hold and event notices remain design work.
 
 The native web host can save an encrypted archive under a mounted root's
 plan hash, including its static imports. The root comes from a live

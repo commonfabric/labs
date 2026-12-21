@@ -393,6 +393,21 @@ survive restart. A restore that changes the generation leaves prerequisites
 unconfirmed. Refusal also stops dependent calls. A failed call remains visible
 until dismissed. See the [offline example](host/examples/offline.rs).
 
+Enable local storage, then open **Offline requests** from the SwiftUI reader
+menu or the Android storage screen. Choose **Prepare offline additions** while
+connected. A host can then queue a reading list title even while disconnected.
+The list shows the pending and unsuccessful requests for the reader on this
+installation. Closing the list discards the draft. Sign-out also clears the
+list. Dismissal acknowledges a failed request without resending it.
+
+In Swift, iterate over `try session.queuedCalls()` with `for try await`. In
+Kotlin, collect `data.queuedCalls()` and clear the screen on a null list. Both
+open `follow-queued` on a replica session. Each update replaces the list. It
+includes the event ID, address, status and an optional prerequisite ID.
+Arguments, results and refusal details stay out of the feed. Intermediate states
+can pass between samples. Use the event ID to check an outcome when it matters.
+Removal from the list alone does not confirm a commit.
+
 The native web host can reuse a verified executable across launches. Pass the
 receiving core to `Client::mount_with_core` and call `Client::remember_plan`
 after the first paint. A Rust client can opt in with either registration above.

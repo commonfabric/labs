@@ -1,10 +1,10 @@
 //! In-process access to exported values and ordinary verbs on the reader's
-//! lease. Each feed owns a bounded ordered queue and an independent lifetime.
+//! lease. Export feeds buffer ordered changes. Local feeds sample on demand.
 
 use super::*;
 use commonfabric_core_client::{OutputWindow, StoredLease};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
 
 // A slow consumer can resume after several reconnects. Only a follow
 // belongs to a lease. One-shot replies can outlive their producer.
@@ -45,16 +45,37 @@ pub(super) struct Request {
 /// A single consumer can block on the next change while another thread cancels.
 pub struct Feed {
     _session: Session,
+    source: Source,
+    cancelled: AtomicBool,
+}
+
+enum Source {
+    Export(ExportFeed),
+    Queue {
+        input: Mutex<QueueInput>,
+        wake: mpsc::SyncSender<()>,
+    },
+}
+
+struct QueueInput {
+    watch: Option<Box<commonfabric_core_client::QueueWatch>>,
+    closed: mpsc::Receiver<()>,
+}
+
+struct ExportFeed {
     input: Mutex<channel::Receiver<Packet>>,
     invalid: Arc<AtomicBool>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
     wake: channel::WeakSender<Packet>,
-    cancelled: AtomicBool,
 }
 
 impl Feed {
     pub fn receive(&self) -> Option<J> {
-        let mut input = self.input.lock().ok()?;
+        let export = match &self.source {
+            Source::Queue { input, .. } => return self.receive_queue(&mut *input.lock().ok()?),
+            Source::Export(export) => export,
+        };
+        let mut input = export.input.lock().ok()?;
         if self.cancelled.load(Ordering::Acquire) {
             return None;
         }
@@ -94,7 +115,7 @@ impl Feed {
         if self.cancelled.load(Ordering::Acquire) {
             return None;
         }
-        if self.invalid.swap(false, Ordering::AcqRel) {
+        if export.invalid.swap(false, Ordering::AcqRel) {
             input.close();
             while input.try_recv().is_ok() {}
             return Some(json!({"status":"withdrawn"}));
@@ -102,13 +123,50 @@ impl Feed {
         value
     }
 
+    // Run on the application's blocking receive thread. Read on demand
+    // so a suspended consumer never replays a backlog of old summaries.
+    fn receive_queue(&self, input: &mut QueueInput) -> Option<J> {
+        while !self.cancelled.load(Ordering::Acquire) {
+            let snapshot = input.watch.as_mut()?.poll();
+            if self.cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            if self._session.ensure_open().is_err()
+                || self._session.data.is_closed()
+                || snapshot.is_err()
+            {
+                input.watch.take();
+                return Some(json!({"status":"withdrawn"}));
+            }
+            if let Ok(Some(calls)) = snapshot {
+                return Some(json!({"status":"current","calls":calls}));
+            }
+            if !matches!(
+                input
+                    .closed
+                    .recv_timeout(std::time::Duration::from_millis(250)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                return None;
+            }
+        }
+        None
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        if let Some(queue) = self.wake.upgrade() {
-            let _ = queue.try_send((None, J::Null, None));
-        }
-        if let Ok(mut stop) = self.stop.lock() {
-            stop.take();
+        match &self.source {
+            Source::Queue { wake, .. } => {
+                let _ = wake.try_send(());
+            }
+            Source::Export(export) => {
+                if let Some(queue) = export.wake.upgrade() {
+                    let _ = queue.try_send((None, J::Null, None));
+                }
+                if let Ok(mut stop) = export.stop.lock() {
+                    stop.take();
+                }
+            }
         }
     }
 }
@@ -118,6 +176,22 @@ impl Session {
     /// exported value or verb. Only the trusted application has this API.
     pub fn request(&self, input: J) -> io::Result<Feed> {
         self.ensure_open()?;
+        if input["op"] == "follow-queued" {
+            let replica = self
+                .replica
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Replica not enabled"))?;
+            let (wake, closed) = mpsc::sync_channel(1);
+            let input = Mutex::new(QueueInput {
+                watch: Some(Box::new(replica.store.watch_calls())),
+                closed,
+            });
+            return Ok(Feed {
+                _session: self.clone(),
+                source: Source::Queue { input, wake },
+                cancelled: AtomicBool::new(false),
+            });
+        }
         let (output, rx) = channel::channel(8);
         let (stop, closed) = oneshot::channel();
         let invalid = Arc::new(AtomicBool::new(false));
@@ -137,11 +211,13 @@ impl Session {
             .map_err(|_| io::Error::other("Session unavailable"))?;
         Ok(Feed {
             _session: self.clone(),
-            input: Mutex::new(rx),
-            wake,
+            source: Source::Export(ExportFeed {
+                input: Mutex::new(rx),
+                wake,
+                invalid,
+                stop: Mutex::new(Some(stop)),
+            }),
             cancelled: AtomicBool::new(false),
-            invalid,
-            stop: Mutex::new(Some(stop)),
         })
     }
 }
@@ -294,7 +370,7 @@ async fn serve(
     out: &Publisher,
 ) -> Result<()> {
     let offline = ready.borrow().is_none();
-    if req["op"] == "call"
+    if matches!(req["op"].as_str(), Some("call" | "prepare"))
         && offline
         && tokio::time::timeout(std::time::Duration::from_secs(3), connected(ready))
             .await
@@ -666,7 +742,10 @@ mod tests {
             runtime
                 .block_on(serve(&mut ready, Some(&store), &input, &request.output))
                 .unwrap_err();
-            assert_eq!(feed.input.lock().unwrap().len(), 1);
+            let Source::Export(export) = &feed.source else {
+                panic!("Expected an export")
+            };
+            assert_eq!(export.input.lock().unwrap().len(), 1);
             let clear = json!({"status":"reconnecting"});
             request.output.try_send(clear.clone())?;
             let (tx, frames) = frames::channel();
@@ -678,6 +757,57 @@ mod tests {
             assert_eq!(feed.receive().unwrap()["status"], expected);
             assert_eq!(frames.try_recv()?["status"], expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn local_queue_never_dispatches_and_cancel_wakes_the_reader() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let credentials = Credentials {
+            signer: SigningKey::from_seed(&[1; 32]),
+            chain: vec![],
+            scope: None,
+            deployment: Some(SigningKey::from_seed(&[2; 32]).did().clone()),
+        };
+        let (data, mut wire) = channel::channel(1);
+        let mut session = Session {
+            base: PathBuf::new(),
+            open: channel::channel(1).0,
+            web: channel::channel(1).0,
+            data,
+            replica: None,
+        };
+        let observe = json!({"op":"follow-queued"});
+        assert!(session.request(observe.clone()).is_err());
+        let open = || Replica::open(dir.path(), &credentials, None, [3; 32], 65536);
+        session.replica = Some(Retention {
+            store: open()?,
+            end: tokio::sync::watch::Sender::new(None),
+        });
+        let feed = session.request(observe.clone())?;
+        assert_eq!(feed.receive(), Some(json!({"status":"current","calls":[]})));
+        let Source::Queue { input, .. } = &feed.source else {
+            unreachable!()
+        };
+        let input = input.lock().unwrap();
+        assert!(matches!(
+            input.closed.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        feed.cancel();
+        assert_eq!(input.closed.try_recv(), Ok(()));
+        drop(input);
+        assert!(feed.receive().is_none());
+        let stale = session.request(observe)?;
+        open()?.erase()?;
+        let replacement = open()?;
+        assert_eq!(stale.receive(), Some(json!({"status":"withdrawn"})));
+        assert!(stale.receive().is_none());
+        assert!(replacement.login_present()?);
+        assert!(matches!(
+            wire.try_recv(),
+            Err(channel::error::TryRecvError::Empty)
+        ));
         Ok(())
     }
 

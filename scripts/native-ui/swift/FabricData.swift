@@ -154,3 +154,40 @@ extension FabricSession {
         }
     }
 }
+
+/// Local status only. A removed entry does not establish a server outcome.
+struct QueuedCall: Decodable, Identifiable, Sendable {
+    let event: String
+    let address: String
+    let status: String
+    let dependency: String?
+    var id: String { event }
+    var dismissible: Bool { status != "waiting" && status != "uncertain" }
+}
+
+extension FabricSession {
+    func queuedCalls() throws -> AsyncThrowingStream<[QueuedCall], Error> {
+        struct Snapshot: Decodable {
+            let status: String
+            let calls: [QueuedCall]?
+        }
+        let request = try JSONSerialization.data(withJSONObject: ["op": "follow-queued"])
+        let feed = try NativeFeed(self, request: request)
+        return AsyncThrowingStream(unfolding: {
+            guard let bytes = try await feed.receive() else { return nil }
+            let snapshot = try JSONDecoder().decode(Snapshot.self, from: bytes)
+            guard snapshot.status == "current", let calls = snapshot.calls
+            else { throw FabricError.withdrawn }
+            return calls
+        })
+    }
+
+    func dismissQueued(_ item: QueuedCall) async throws {
+        guard item.dismissible else { throw FabricError.refused }
+        let request = try JSONSerialization.data(withJSONObject: ["op": "dismiss", "event": item.event])
+        let feed = try NativeFeed(self, request: request)
+        guard let bytes = try await feed.receive(),
+              try JSONDecoder().decode(Header.self, from: bytes).status == "dismissed"
+        else { throw FabricError.unavailable }
+    }
+}

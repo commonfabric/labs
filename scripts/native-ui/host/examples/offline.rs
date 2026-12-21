@@ -120,6 +120,10 @@ fn main() {
         single(&offline, json!({"op":"queue","address":lock,"args":{}}))["status"],
         "withdrawn"
     );
+    let listener = open(&disconnected);
+    let notice = listener.request(json!({"op":"follow-queued"})).unwrap();
+    let empty = json!({"status":"current","calls":[]});
+    assert_eq!(notice.receive(), Some(empty.clone()));
     let waiting = single(
         &offline,
         json!({"op":"queue","address":add,"args":{"title":"A queued book"}}),
@@ -127,6 +131,7 @@ fn main() {
     assert_eq!(waiting["status"], "waiting");
     let queued = single(&offline, json!({"op":"queued"}));
     assert_eq!(queued["calls"][0]["event"], waiting["event"]);
+    assert_eq!(notice.receive(), Some(queued));
     drop(offline);
     let live = open(&online);
     let changes = live.request(follow).unwrap();
@@ -146,6 +151,15 @@ fn main() {
         }
     }
     changes.cancel();
+    loop {
+        let snapshot = notice.receive().unwrap();
+        if snapshot == empty {
+            break;
+        }
+        assert_eq!(snapshot["calls"][0]["event"], waiting["event"]);
+        assert_eq!(snapshot["calls"][0]["status"], "uncertain");
+    }
+    println!("Disconnected queue observer saw peer enqueue and settlement");
     let result = single(
         &live,
         json!({"op":"outcome","address":add,"args":{"event":waiting["event"]}}),
@@ -171,6 +185,10 @@ fn main() {
     )
     .unwrap();
     Session::erase_local(&private, key).unwrap();
+    assert_eq!(notice.receive(), Some(json!({"status":"withdrawn"})));
+    assert!(notice.receive().is_none());
+    drop(notice);
+    drop(listener);
     let next = open(&disconnected);
     assert_eq!(single(&next, json!({"op":"queued"}))["calls"], json!([]));
     assert_eq!(

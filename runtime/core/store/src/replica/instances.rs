@@ -128,11 +128,17 @@ impl LoginObserver {
     /// An epoch can retire while the login remains live. Only compare the
     /// login, including after another process removes and recreates meta.
     pub fn present(&mut self) -> Result<bool> {
+        Ok(self.revision()?.is_some())
+    }
+
+    /// Compare only tokens from this observer. Every consumer keeps its
+    /// own last token so that one read cannot consume another's notice.
+    pub fn revision(&mut self) -> Result<Option<i64>> {
         // All writes happen on other connections. Read the counter first
         // so a commit racing the lookup triggers a second check next time.
         let version: i64 = self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         if self.version == Some(version) {
-            return Ok(true);
+            return Ok(Some(version));
         }
         let present = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM meta WHERE format=1 AND login=?)",
@@ -142,6 +148,6 @@ impl LoginObserver {
         if present {
             self.version = Some(version);
         }
-        Ok(present)
+        Ok(present.then_some(version))
     }
 }

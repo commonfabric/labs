@@ -13,16 +13,26 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import java.io.File
 import java.security.KeyStore
@@ -287,7 +297,7 @@ internal object Replica {
         val context = activity.applicationContext
         val enabled = sealed(context, slot).baseFile.exists()
         Column(
-            modifier = Modifier.padding(20.dp),
+            modifier = Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             BasicText("Private storage on this device")
@@ -319,6 +329,95 @@ internal object Replica {
                 }
             }
             BasicText(state.status)
+            if (session.attached && enabled && !state.closing && !state.busy) {
+                key(session) { OfflineRequests(activity.filesDir, session) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfflineRequests(files: File, session: Session) {
+    val data = remember { FabricData(session) }
+    val owner = LocalLifecycleOwner.current
+    val calls by produceState<List<QueuedCall>?>(null, data, owner) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            try {
+                data.queuedCalls().collect { value = it }
+            } finally {
+                value = null
+            }
+        }
+    }
+    BasicText("Offline requests")
+    val items = calls
+    if (items == null) {
+        BasicText("Offline requests unavailable")
+    } else {
+        // The draft and the action scope expire with the reader's list.
+        RequestForm(files, data, items)
+    }
+}
+
+@Composable
+private fun RequestForm(files: File, data: FabricData, items: List<QueuedCall>) {
+    val scope = rememberCoroutineScope()
+    var title by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val ready = !busy
+    suspend fun address() = withContext(Dispatchers.IO) {
+        JSONObject(File(files, "catalog.json").readText()).getString("readingAdd")
+    }
+    fun perform(action: suspend () -> String) {
+        if (busy) return
+        busy = true
+        message = "Working…"
+        scope.launch {
+            try {
+                message = action()
+            } catch (error: Exception) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                message = "Request unavailable. Check the list before retrying."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    BasicText("Prepare while connected. Queued titles send automatically when online.")
+    button("Prepare offline additions", ready) {
+        perform {
+            if (data.prepare(address())) "Ready for offline additions."
+            else "Connect to prepare offline additions."
+        }
+    }
+    BasicText("Book title")
+    BasicTextField(value = title, onValueChange = { title = it }, enabled = ready, singleLine = true)
+    button("Queue title", ready && title.isNotBlank()) {
+        val text = title
+        perform {
+            if (data.queue(address(), JSONObject().put("title", text)) != null) {
+                title = ""
+                "Title queued."
+            } else "Could not queue title. Check storage and prepare again."
+        }
+    }
+    if (message.isNotEmpty()) BasicText(message)
+    BasicText("Pending and unsuccessful")
+    when {
+        items.isEmpty() -> BasicText("No outstanding requests")
+        else -> items.forEach { item ->
+            key(item.event) {
+                BasicText("${item.address.substringAfterLast('/')} · ${item.event.take(8)} · ${item.status}")
+                item.dependency?.let { BasicText("Depends on ${it.take(8)}") }
+                if (item.dismissible) button("Dismiss", ready) {
+                    perform {
+                        if (data.dismissQueued(item)) "Request dismissed."
+                        else "Could not dismiss request."
+                    }
+                }
+            }
         }
     }
 }

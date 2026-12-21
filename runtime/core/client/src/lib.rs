@@ -70,6 +70,8 @@ pub use commonfabric_core_protocol::payload::{Edit, Field};
 pub use commonfabric_core_protocol::source::SourceBundle;
 pub use error::{ClientError, ClientResult};
 pub use handle::ClientHandle;
+#[cfg(feature = "replica")]
+pub use journal::QueueWatch;
 pub use journal::{Journal, LabeledOutcome};
 pub use output::OutputWindow;
 pub use read::{Delivery, FollowHandle, Read};

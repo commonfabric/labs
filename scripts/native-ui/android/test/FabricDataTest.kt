@@ -13,6 +13,39 @@ import org.junit.Test
 
 class FabricDataTest {
     @Test
+    fun localRequestsWithdrawAndDismissOnlyTheSelectedFailure() = runBlocking {
+        val id = "ab".repeat(32)
+        val first = """{"event":"$id","status":"waiting","address":"reading/add"}"""
+        val last = """{"event":"$id","status":"refused","address":"reading/add","dependency":"parent"}"""
+        val snapshot = """{"status":"current","calls":[$last]}"""
+        val data = FabricData { request ->
+            val input = JSONObject(request)
+            when (input.getString("op")) {
+                "follow-queued" -> flowOf(
+                    """{"status":"current","calls":[$first]}""", snapshot,
+                    """{"status":"withdrawn"}""", snapshot
+                )
+                "dismiss" -> {
+                    assertEquals(id, input.getString("event"))
+                    assertEquals(2, input.length())
+                    flowOf("""{"status":"dismissed"}""")
+                }
+                else -> error("Unexpected request")
+            }
+        }
+        val changes = data.queuedCalls().toList()
+        assertEquals(3, changes.size)
+        assertTrue(!data.dismissQueued(changes[0]!!.single()))
+        val failure = changes[1]!!.single()
+        assertEquals("parent", failure.dependency)
+        assertTrue(data.dismissQueued(failure))
+        assertTrue(changes.last() == null)
+        for (end in listOf(emptyFlow<String>(), flowOf("{"), flowOf(snapshot))) {
+            assertTrue(FabricData { end }.queuedCalls().toList().last() == null)
+        }
+    }
+
+    @Test
     fun onlyPermanentKeyLossCanSkipLocalErasure() {
         val bytes = byteArrayOf(1)
         assertTrue(Replica.recover { bytes } === bytes)

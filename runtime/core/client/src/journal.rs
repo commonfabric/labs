@@ -68,6 +68,8 @@ pub struct Journal(pub PathBuf);
 
 #[cfg(feature = "replica")]
 mod queued;
+#[cfg(feature = "replica")]
+pub use queued::QueueWatch;
 
 // Allow one full request frame and as much space for arguments and metadata.
 const MAX_JOURNAL_BYTES: usize = 2 * MAX_FRAME_BYTES;
