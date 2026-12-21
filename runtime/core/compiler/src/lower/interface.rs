@@ -123,6 +123,13 @@ pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
         declare(input, d)?;
     }
     for (name, field) in output.fields().into_iter().flatten() {
+        if UiTarget::from_export(name).is_some() {
+            return Err(Error::error(
+                "",
+                "PLAN-50",
+                "declare named presentations on a pattern result, outside the instance contract",
+            ));
+        }
         schema::declare_policies(&format!("{path}.{name}"), field, d)?;
         if let Ty::Verb(event) = &field.ty {
             check_contract_field(field, false)?;

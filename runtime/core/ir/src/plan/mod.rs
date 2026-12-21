@@ -734,9 +734,48 @@ record! {
     }
 }
 
+/// A named presentation has a canonical identity independent of its view ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiTarget(String);
+
+impl UiTarget {
+    /// Resolves a static member of the authoring module's `UI` binding.
+    pub fn member(member: &str) -> Option<Self> {
+        (member.len() <= 64
+            && member.starts_with(|c: char| c.is_ascii_alphabetic())
+            && member
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then(|| Self(format!("[UI.{member}]")))
+    }
+
+    /// Canonical export name in locks, addresses and descriptions.
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+
+    /// Parses a complete named presentation key.
+    pub fn from_export(name: &str) -> Option<Self> {
+        Self::member(name.strip_prefix("[UI.")?.strip_suffix(']')?)
+    }
+}
+
+impl Wire for UiTarget {
+    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+        self.0.write(writer)
+    }
+
+    fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
+        Self::from_export(&String::read(reader)?)
+            .ok_or_else(|| reader.fail(CodecError::InvalidText))
+    }
+}
+
 /// Portable exports and work by relation, handler input, and expression site.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InterfaceDef {
+    /// Public template roots selected independently of the web view.
+    pub presentations: PlanMap<ViewId, UiTarget>,
     /// Each query ID names the complete expression, including its filter,
     /// comparator and bounds. Several expressions may use one index.
     pub index_reads: PlanMap<QueryId, IndexRead>,
@@ -880,6 +919,10 @@ impl Wire for InterfaceDef {
             writer.tag(0xf5)?;
             self.collection_defaults.write(writer)?;
         }
+        if !self.presentations.is_empty() {
+            writer.tag(0xf4)?;
+            self.presentations.write(writer)?;
+        }
         Ok(())
     }
 
@@ -998,6 +1041,13 @@ impl Wire for InterfaceDef {
             reader.tag()?;
             interface.collection_defaults = Wire::read(reader)?;
             if interface.collection_defaults.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf4) {
+            reader.tag()?;
+            interface.presentations = Wire::read(reader)?;
+            if interface.presentations.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

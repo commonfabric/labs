@@ -231,8 +231,10 @@ fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<
     let root_view = crate::http::root_view(plan);
     if let Some(root) = lock.views.active.iter().find_map(|(path, n)| {
         let id = ViewId(*n);
-        (plan.interface.outputs.contains_key(&id) || root_view == Some(id))
-            .then(|| root_prefix(path))?
+        (plan.interface.outputs.contains_key(&id)
+            || plan.interface.presentations.contains_key(&id)
+            || root_view == Some(id))
+        .then(|| root_prefix(path))?
     }) {
         return Some(root);
     }

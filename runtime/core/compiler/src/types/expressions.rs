@@ -404,7 +404,13 @@ impl<'a> Checker<'a, '_> {
                             };
                         field
                     } else {
-                        if fields.is_some() && !matches!(k.as_str(), "[UI]" | "[TITLE]") {
+                        if fields.is_some()
+                            && !matches!(k.as_str(), "[UI]" | "[TITLE]")
+                            && !self
+                                .facts
+                                .presentations
+                                .contains_key(&(self.file.clone(), p.key.span().start))
+                        {
                             return Err(self.error(p.span, &format!("unexpected field {k}")));
                         }
                         let context = match (&*k, p.value.get_inner_expression()) {

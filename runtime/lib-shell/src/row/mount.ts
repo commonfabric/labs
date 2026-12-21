@@ -311,19 +311,29 @@ export type ResolvedTarget = Extract<
 
 /**
  * Returns the subscription that draws the interface of a resolved target, or
- * nothing when its plan exports no interface there.
+ * nothing when its plan exports no interface there. An instance defaults
+ * to the web view. An explicit export address selects its own presentation.
  */
 export function interfaceView(
   result: ResolvedTarget,
   description: Described,
+  target?: string,
 ): ViewSubscription | undefined {
   const designation = result.target;
-  const ui = description.exports.find((e) =>
-    e.name === "[UI]" && e.kind !== "verb" &&
-    (designation.kind === "instance" ||
-      designation.kind === "row" && !!designation.instance ||
-      designation.kind === "export" && designation.export === e.id)
-  );
+  const ui = description.exports.find((e) => {
+    if (designation.kind === "export") {
+      return designation.export === e.id && designation.what === e.kind &&
+        (e.name === "[UI]" && e.kind !== "verb" ||
+          e.kind === "view" && e.name.startsWith("[UI."));
+    }
+    if (
+      designation.kind !== "instance" &&
+      !(designation.kind === "row" && designation.instance)
+    ) return false;
+    return target === undefined
+      ? e.name === "[UI]" && e.kind !== "verb"
+      : e.name === `[UI.${target}]` && e.kind === "view";
+  });
   if (!ui) return;
   return {
     space: result.space,

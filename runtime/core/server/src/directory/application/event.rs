@@ -1695,7 +1695,7 @@ impl Live {
         {
             return None;
         }
-        self.mounted_controls(peer, branch.unwrap_or(0), instance, installed.hash)?;
+        self.mounted_controls(peer, branch.unwrap_or(0), instance, installed.hash, None)?;
         installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
         let handler = HandlerId(message.handler);
         if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
@@ -1905,7 +1905,7 @@ impl ExecSpaceCore {
                 // the browser can choose a handler in the current plan.
                 if message.plan.is_some_and(|hash| hash != installed.hash.0)
                     && live
-                        .mounted_controls(peer, 0, instance, installed.hash)
+                        .mounted_controls(peer, 0, instance, installed.hash, None)
                         .is_some()
                 {
                     return Ok((live, Some(Outcome::PlanChanged), None));
@@ -4693,10 +4693,16 @@ impl Live {
                     .controllers(sub, instance, installed)
             })
             .flatten();
+        let web = plan
+            .interface
+            .presentations
+            .is_empty()
+            .then(|| crate::http::root_view(plan))
+            .flatten();
         let fields = client::views::session_fields(
             plan,
             &projection.policy,
-            std::iter::once(crate::http::root_view(plan)?).chain(controllers),
+            web.into_iter().chain(controllers),
         );
         let values = commonfabric_core_abi::Core::session_inputs(
             &message.session_values,

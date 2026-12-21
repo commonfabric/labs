@@ -448,6 +448,7 @@ type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 
 #[derive(Default)]
 pub(crate) struct Facts<'a> {
+    pub presentations: Map<(String, u32), commonfabric_core_ir::plan::UiTarget>,
     pub declarations: Map<(String, u32), Rc<crate::frontend::GuestDeclaration>>,
     pub guests: Map<(String, u32), (Rc<crate::frontend::GuestDeclaration>, Rc<Ty>)>,
     pub expressions: Map<(String, u32, u32), Ty>,

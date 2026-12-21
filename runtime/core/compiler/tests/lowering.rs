@@ -9101,3 +9101,91 @@ fn collection_defaults_reject_linked_children() {
             .contains("starting rows require an entry pattern")
     );
 }
+
+#[test]
+fn presentation_keys_bind_to_imports_and_keep_separate_template_roots() {
+    use commonfabric_core_ir::plan::{UiTarget, ViewId};
+
+    let src = r#"
+import {pattern, type PatternState, UI as Display} from '@commonfabric/pattern-language';
+export const Page = pattern((s: PatternState<{ count: number }>) => {
+  const terminalView = <span>{s.count}</span>;
+  const swiftView = <section>{s.count}</section>;
+  return { terminal: s.count, [Display]: <div>{s.count}</div>,
+    [Display.terminal]: terminalView, [Display.swiftUI]: swiftView,
+    [Display.kiosk]: <p>{s.count}</p> };
+});
+"#;
+    let (compiled, plan) = accepted(&request(src));
+    let lock = &compiled.updated_lock;
+    assert_eq!(
+        lock.root_view_id(),
+        Some(lock.views.active["entry#Page.[UI]"])
+    );
+    assert_eq!(plan.interface.outputs.len(), 1);
+    assert_eq!(plan.interface.presentations.len(), 3);
+    for key in ["terminal", "swiftUI", "kiosk"] {
+        let target = UiTarget::member(key).unwrap();
+        let view = ViewId(lock.views.active[&format!("entry#Page.{}", target.name())]);
+        assert_eq!(plan.interface.presentations[&view], target);
+        assert!(plan.views[&view].template.is_some());
+    }
+    let mut invalid = plan.clone();
+    let mut views = plan.interface.presentations.keys();
+    let other = *views.next().unwrap();
+    invalid.interface.presentations.insert(
+        other,
+        plan.interface.presentations[views.next().unwrap()].clone(),
+    );
+    assert!(verify_plan(&invalid).is_err());
+    for key in [r#"Display["terminal"]"#, "s.terminal", "Display._private"] {
+        refused(
+            &request(&src.replace("Display.terminal", key)),
+            "Unresolved type",
+        );
+    }
+    refused(
+        &request(&src.replace("[Display.terminal]", r#""[UI.terminal]""#)),
+        "PLAN-4",
+    );
+    refused(
+        &request(&src.replace("Display.terminal", r#""[UI.terminal]""#)),
+        "PLAN-4",
+    );
+    refused(
+        &request(&src.replace("[Display.terminal]", "[Display.swiftUI]")),
+        "PLAN-61",
+    );
+    refused(
+        &request(&src.replace(
+            "const terminalView",
+            "const Display = { terminal: 'x', swiftUI: 'y' }; const terminalView",
+        )),
+        "Unresolved type",
+    );
+}
+
+#[test]
+fn presentation_lists_keep_their_own_lock_paths() {
+    let src = r#"
+import {pattern, UI, type PatternState} from '@commonfabric/pattern-language';
+export const Page = pattern((s:PatternState<{items:{name:string}[]}>)=>({
+    [UI]: <ul>{s.items.map(i=><li>{i.name}</li>)}</ul>
+}));
+"#;
+    let lock = accepted(&request(src)).0.updated_lock;
+    let mut updated = request(&src.replace(
+        "[UI]:",
+        "[UI.terminal]: <div>{s.items.map(i=><p>{i.name}</p>)}</div>, [UI]:",
+    ));
+    updated.lock = Some(lock.clone());
+    updated.lock_mode = LockMode::Update;
+    let next = accepted(&updated).0.updated_lock;
+    for (path, id) in &lock.views.active {
+        assert_eq!(next.views.active.get(path), Some(id));
+    }
+    assert_ne!(
+        next.views.active["entry#Page.[UI.terminal]/list/0"],
+        next.views.active["entry#Page.[UI]/list/0"]
+    );
+}

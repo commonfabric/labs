@@ -259,7 +259,12 @@ impl Schema<'_> {
                         check(selector)?;
                         // Region arms read the enclosing row without a new projection.
                         for &arm in arms.values().chain(default) {
-                            require(self.template(arm)?.view == view, InvalidTemplate)?;
+                            require(
+                                self.template(arm)?.view == view
+                                    && !(self.plan.interface.presentations.contains_key(&view)
+                                        && self.view(view)?.template == Some(arm)),
+                                InvalidTemplate,
+                            )?;
                         }
                         continue;
                     }
@@ -274,7 +279,11 @@ impl Schema<'_> {
                         view, window, item, ..
                     } => {
                         let item = self.template(*item)?;
-                        require(item.view == *view, InvalidTemplate)?;
+                        require(
+                            item.view == *view
+                                && !self.plan.interface.presentations.contains_key(view),
+                            InvalidTemplate,
+                        )?;
                         for key in &window.order {
                             if let OrderColumn::Field { field } = key.column {
                                 ordinary(*view, field)?;
@@ -508,6 +517,36 @@ impl Schema<'_> {
 
     fn exports(&self) -> Check {
         let interface = &self.plan.interface;
+        let mut targets = std::collections::BTreeSet::new();
+        for (&id, target) in &interface.presentations {
+            let view = self.view(id)?;
+            require(
+                targets.insert(target.name())
+                    && view.template.is_some()
+                    && !interface.outputs.contains_key(&id)
+                    && !interface.queries.contains_key(&ExportQueryId(id.0))
+                    && !self
+                        .query(view.query)?
+                        .parameters
+                        .iter()
+                        .any(|p| p.source == ParameterSource::Caller),
+                InvalidTemplate,
+            )?;
+        }
+        for name in interface
+            .outputs
+            .values()
+            .map(|e| &e.name)
+            .chain(interface.queries.values().map(|e| &e.name))
+            .chain(interface.verbs.values().map(|e| &e.name))
+        {
+            require(
+                !std::iter::once(&name.current)
+                    .chain(&name.former)
+                    .any(|n| n.index_key().starts_with(b"[UI.")),
+                InvalidBinding,
+            )?;
+        }
         for (&view, &input) in &interface.text_exports {
             self.text_binding(input)?;
             let output = interface.outputs.get(&view).ok_or(InvalidBinding)?;

@@ -315,9 +315,12 @@ impl Engine {
         peer: &Peer,
         instance: SpaceId,
         hash: commonfabric_core_ir::plan::PlanHash,
+        requested: Option<commonfabric_core_ir::plan::ViewId>,
     ) -> Option<super::application::Controls> {
         let session = self.clients.get(&peer.id)?.session.acting.id;
-        self.core.borrow().mounted_controls(session, instance, hash)
+        self.core
+            .borrow()
+            .mounted_controls(session, instance, hash, requested)
     }
 
     pub(super) fn commit_controls(

@@ -1050,3 +1050,73 @@ export const Page = pattern((s:PatternState<{name:string}>):{title:Confidential<
     ));
     server.stop().await;
 }
+
+async fn describe_app(owner: &mut Socket, app: Space) -> Described {
+    let request = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    Described::decode(&exchange(owner, request).await).unwrap()
+}
+
+#[tokio::test]
+async fn named_presentations_have_independent_views_and_leave_web_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let src = r#"
+import {pattern, type PatternState, UI as View} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{name:string}>) => ({
+    terminal: s.name,
+    [View]: <div>{"web " + s.name}</div>,
+    [View.terminal]: <p>{"terminal " + s.name}</p>,
+    [View.swiftUI]: <section>{"swift " + s.name}</section>,
+    [View.kiosk]: <span>{"kiosk " + s.name}</span>
+}));
+"#;
+    let lock = pattern(&mut owner, space, src, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[("name", text("page"))]).await;
+    let description = describe_app(&mut owner, app).await;
+    for (key, expected) in [
+        ("[UI]", "web page"),
+        ("[UI.terminal]", "terminal page"),
+        ("[UI.swiftUI]", "swift page"),
+        ("[UI.kiosk]", "kiosk page"),
+        ("terminal", "page"),
+    ] {
+        let export = description.exports.iter().find(|e| e.name == key).unwrap();
+        assert_eq!(export.id, lock.views.active[&format!("entry#Page.{key}")]);
+        if key.starts_with("[UI.") {
+            assert_eq!(
+                export.kind,
+                commonfabric_core_abi::describe::ExportKind::View
+            );
+        }
+        assert_value(
+            &rows(&mut owner, app, export.id, None).await,
+            text(expected),
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn presentation_can_mount_without_becoming_the_web_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let src = CARD.replace("[UI]", "[UI.terminal]");
+    let lock = pattern(&mut owner, space, &src, 1).await;
+    assert_eq!(lock.root_view_id(), None);
+    let app = instance(&mut owner, space, &lock, 2, &[("title", text("only"))]).await;
+    let description = describe_app(&mut owner, app).await;
+    assert!(!description.exports.iter().any(|e| e.name == "[UI]"));
+    let view = lock.views.active["entry#Page.[UI.terminal]"];
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let bytes = exchange(&mut tab, subscription(app.0, app.1, view)).await;
+    shows(ServerMessage::decode(&bytes).unwrap(), "only");
+    server.stop().await;
+}

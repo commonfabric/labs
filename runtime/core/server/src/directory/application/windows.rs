@@ -360,17 +360,25 @@ impl Live {
             .assets(self.core.store(), installed.hash)
             .ok()?;
         let verified = assets.root(installed.hash)?.installed.verified();
+        let (view, selected, controls) = root_view(plan)
+            .into_iter()
+            .chain(plan.interface.presentations.keys().copied())
+            .find_map(|view| {
+                let (_, selected) = review_path(plan, view, id)?;
+                let controls =
+                    self.mounted_controls(peer, 0, instance, installed.hash, Some(view))?;
+                Some((view, selected, controls))
+            })?;
         let request = BrowserSubscription {
             id: 1,
             space: self.core.space_id().to_vec(),
             instance: instance.to_vec(),
             plan: installed.hash,
-            view: root_view(plan)?,
+            view,
             params: vec![],
             window: Default::default(),
         };
         let labels = &mut projection.labels;
-        let controls = self.mounted_controls(peer, 0, instance, installed.hash)?;
         let saved = bindings::apply_controls(
             &controls,
             plan,
@@ -392,7 +400,6 @@ impl Live {
             &bindings,
             &authority,
         );
-        let (_, selected) = review_path(plan, request.view, id)?;
         let members = bindings::collection(
             &projection.classes,
             &selected,

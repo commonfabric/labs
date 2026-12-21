@@ -558,7 +558,23 @@ impl<'a> Checker<'a, '_> {
         if let Some(n) = k.static_name() {
             return Ok(n.into_owned());
         }
+        if let PropertyKey::StaticMemberExpression(member) = k
+            && !member.optional
+            && let Expression::Identifier(id) = member.object.get_inner_expression()
+            && matches!(self.origin(id), Some(Origin::Author(n)) if n == "UI")
+            && matches!(self.identifier(id)?, T::Author(_))
+        {
+            let target =
+                commonfabric_core_ir::plan::UiTarget::member(member.property.name.as_str())
+                    .ok_or_else(|| self.bad(k.span(), "unknown UI target"))?;
+            let name = target.name().to_owned();
+            self.facts
+                .presentations
+                .insert((self.file.clone(), k.span().start), target);
+            return Ok(name);
+        }
         if let PropertyKey::Identifier(id) = k
+            && matches!(self.origin(id), Some(Origin::Author(_)))
             && let T::Author(n) = self.identifier(id)?
             && matches!(n.as_str(), "UI" | "TITLE")
         {

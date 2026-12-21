@@ -35,6 +35,7 @@ import {
   type Pattern,
   pattern,
   type PatternRef,
+  type PatternState,
   type PerRowRef,
   type PerSession,
   type PerSpace,
@@ -796,3 +797,25 @@ export function connectorTypes(active: boolean) {
   });
   dialog.clear({});
 }
+
+pattern((s: PatternState<{ count: number }>) => ({
+  [UI]: <div>{s.count}</div>,
+  [UI.terminal]: <span>{s.count}</span>,
+  [UI.swiftUI]: <section>{s.count}</section>,
+  [UI.kiosk]: <p>{s.count}</p>,
+}));
+
+pattern<object, { [UI]: JSX.Element }>(() => ({
+  [UI]: <div />,
+  [TITLE]: "Web",
+  [UI.terminal]: <span />,
+}));
+/** Optional web views do not constrain the instance or title symbols. */
+export function optionalView(page: InstanceRef<{ name: string }>) {
+  const item: InstanceRef<{ name: string; [UI]?: JSX.Element }> = page;
+  const web: JSX.Element | undefined = item[UI];
+  return { web, title: item[TITLE] };
+}
+
+// @ts-expect-error Named presentations take views.
+pattern<object>(() => ({ [UI.terminal]: 42 }));

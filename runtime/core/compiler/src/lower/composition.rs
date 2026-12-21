@@ -171,18 +171,46 @@ pub(super) fn declarations<'a>(
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
                 return Err(graph.error(&body_file, prop.span(), "PLAN-61", "name each output"));
             };
-            let name = if p.computed && graph.author(&body_file, p.key.span(), "UI") {
+            let target = graph
+                .facts
+                .presentations
+                .get(&(body_file.clone(), p.key.span().start));
+            let name = if let Some(target) = target {
+                target.name().into()
+            } else if p.computed && graph.author(&body_file, p.key.span(), "UI") {
                 "[UI]".into()
             } else if p.computed && graph.author(&body_file, p.key.span(), "TITLE") {
                 "[TITLE]".into()
             } else if !p.computed
                 && let Some(name) = p.key.static_name()
             {
+                if name == "[UI]" || name.starts_with("[UI.") || name == "[TITLE]" {
+                    return Err(graph.error(
+                        &body_file,
+                        p.span,
+                        "PLAN-4",
+                        "use the imported presentation or title key",
+                    ));
+                }
                 name.into_owned()
             } else {
                 return Err(graph.error(&body_file, p.span, "PLAN-4", "unresolved output key"));
             };
-            if outputs.insert(name.clone(), &p.value).is_some() {
+            let presentation = target.is_some() || name == "[UI]";
+            let mut value = &p.value;
+            if presentation {
+                // A named view owns the slots in its JSX initializer.
+                while let Expression::Identifier(id) = value.get_inner_expression()
+                    && let Some(init) = graph
+                        .symbol(&body_file, id)
+                        .and_then(|k| graph.initializer(&k))
+                    && matches!(graph.checked(&body_file, init.span()), Ok(Ty::View))
+                {
+                    graph.budget.charge(&body_file, 1)?;
+                    value = init;
+                }
+            }
+            if outputs.insert(name.clone(), value).is_some() {
                 return Err(graph.error(&body_file, p.span, "PLAN-61", "duplicate output"));
             }
             let path = format!("{root}.{name}");
@@ -203,9 +231,10 @@ pub(super) fn declarations<'a>(
                 continue;
             }
             decl.views.push(path.clone());
-            if name == "[UI]" {
+            if presentation {
                 decl.templates.push(path.clone());
-                let span = p.value.span();
+                let span = value.span();
+                let mut list_index = 0;
                 for ((module, start, end), (call, method, _)) in graph
                     .facts
                     .calls
@@ -214,7 +243,8 @@ pub(super) fn declarations<'a>(
                     if matches!(method,Ty::Method(_,name) if name=="map")
                         && matches!(graph.facts.expressions.get(&(module.clone(),*start,*end)),Some(Ty::Array(t,_)) if matches!(&**t,Ty::View|Ty::Instance(_)))
                     {
-                        let list = format!("{path}/list/{}", lists.len());
+                        let list = format!("{path}/list/{list_index}");
+                        list_index += 1;
                         decl.views.push(list.clone());
                         decl.templates.push(list.clone());
                         if let Some(member) = call.callee.as_member_expression() {
@@ -252,7 +282,17 @@ pub(super) fn declarations<'a>(
                                 }
                             }
                         }
-                        lists.insert((module.clone(), call.span.start), list);
+                        if lists
+                            .insert((module.clone(), call.span.start), list)
+                            .is_some()
+                        {
+                            return Err(graph.error(
+                                &body_file,
+                                span,
+                                "PLAN-61",
+                                "give each presentation its own list",
+                            ));
+                        }
                     }
                 }
                 let children = graph
@@ -270,7 +310,14 @@ pub(super) fn declarations<'a>(
                         decl.templates.extend(arms.iter().cloned());
                         nodes.push(arms);
                     }
-                    regions.insert(key.clone(), nodes);
+                    if regions.insert(key.clone(), nodes).is_some() {
+                        return Err(graph.error(
+                            &body_file,
+                            span,
+                            "PLAN-61",
+                            "give each presentation its own conditional",
+                        ));
+                    }
                 }
             }
             decl.derived_sites.push(format!("{path}/apply"));

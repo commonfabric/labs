@@ -7484,7 +7484,12 @@ export const Form = pattern((s: PatternState<State>) => ({
         let engine = live.engine.as_mut().expect("Engine mount");
         assert!(
             engine
-                .mounted_controls(&peer, instance, commonfabric_core_ir::plan::PlanHash(hash))
+                .mounted_controls(
+                    &peer,
+                    instance,
+                    commonfabric_core_ir::plan::PlanHash(hash),
+                    None
+                )
                 .is_some()
         );
         let (sent, committed) = std::sync::mpsc::channel();
