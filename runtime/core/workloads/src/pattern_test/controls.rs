@@ -754,20 +754,26 @@ impl Runner<'_> {
             else {
                 return Ok(None);
             };
-            (binding, None)
+            (binding, &[][..])
         } else if send {
-            (&events[&Text::from("cf-send")], Some("message"))
+            (&events[&Text::from("cf-send")], &["message"][..])
         } else if let Some(binding) = events
             .get(&Text::from("click"))
             .or_else(|| events.get(&Text::from("submit")))
         {
-            (binding, (tag == "cf-submit-input").then_some("text"))
+            // The browser maps detail.value to the same staged text as text and value.
+            let fields: &[&str] = if tag == "cf-submit-input" {
+                &["text", "value", "detail"]
+            } else {
+                &[]
+            };
+            (binding, fields)
         } else {
             (
                 events
                     .get(&Text::from("cf-submit"))
                     .ok_or("no activation binding")?,
-                Some("value"),
+                &["value"][..],
             )
         };
         let (handler, review) = match &binding.target {
@@ -818,11 +824,11 @@ impl Runner<'_> {
                 EventArgument::Payload { name } => {
                     let v = match (&value, payload) {
                         (Some(v), _) => Some(v),
-                        (_, Some(field)) if name.index_key() == field.as_bytes() => {
+                        (_, []) => self.staged.get(&(actor, index, Draft::Field(text(name)))),
+                        (_, fields) if fields.iter().any(|f| name.index_key() == f.as_bytes()) => {
                             self.staged.get(&key)
                         }
-                        (_, Some(_)) => None,
-                        _ => self.staged.get(&(actor, index, Draft::Field(text(name)))),
+                        _ => None,
                     }
                     .ok_or_else(|| format!("missing field {}", text(name)))?;
                     value::datum(&plan, fields[&id].ty, v, &tree.public)?

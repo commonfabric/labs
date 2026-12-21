@@ -517,9 +517,9 @@ and states the ordered `data-ui-event-integrity`. The shell signs a person's
 activation of the matching control directly. A separate shell decision,
 such as granting space access, still requires its own confirmation.
 
-By default, any pattern can declare these controls in its own verified
-templates. This policy applies even if `endorsed_plans` has
-entries. It grants no space permissions or authority to release private data.
+The [temporary default](EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
+allows any pattern to declare these controls in its own verified templates,
+even if `endorsed_plans` has entries. It grants no space permissions or authority to release private data.
 
 For independent approval, set `require_plan_endorsement` to `true` in
 `creation.json` and restart the server. List each approved plan's lowercase

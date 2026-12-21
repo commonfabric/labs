@@ -11888,6 +11888,25 @@ export const Form = pattern((s: PatternState<State>) => ({
             .unwrap()
             .instance_id
             .as_bytes();
+        // Only save needs a field binding. Its unavailable lock cannot
+        // prevent a separate deployment review of reset.
+        let mut installed = live.instance_plan(&peer, instance, None).unwrap();
+        installed.lock = None;
+        let reset_handler =
+            plan.interface.verbs[&commonfabric_core_ir::plan::VerbId(reset)].handler;
+        assert!(matches!(
+            live.named_review_target(&peer, instance, &installed, reset_handler),
+            Some(None)
+        ));
+        assert!(
+            live.named_review_target(
+                &peer,
+                instance,
+                &installed,
+                commonfabric_core_ir::plan::HandlerId(save)
+            )
+            .is_none()
+        );
         subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 1)?;
         subscribe_preview(
             shared,

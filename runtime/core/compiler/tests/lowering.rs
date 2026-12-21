@@ -3392,7 +3392,17 @@ fn trusted_aliases_preserve_action_surface_writer_and_every_required_claim() {
     let (_, short_plan) = accepted(&request(&shorthand));
     let (_, long_plan) = accepted(&request(src));
     assert_eq!(short_plan.policies, long_plan.policies);
-    for valid in [src, &explicit, &shorthand] {
+    let inherited = src
+        .replace("type Cfc,", "type Cfc,type TrustedActionUiContract,")
+        .replace(
+            "Cfc<WriteAuthorizedBy<string,typeof save>,{",
+            "Cfc<string,{writeAuthorizedBy:typeof save;",
+        )
+        .replace(
+            r#"TrustedActionWriteWithIntegrity<string,typeof save,"Save","Surface",["Surface"]>"#,
+            r#"WriteAuthorizedBy<TrustedActionUiContract<string,"Save","Surface">,typeof save>"#,
+        );
+    for valid in [src, &explicit, &shorthand, &inherited] {
         let response = check_types(&request(valid));
         assert!(
             matches!(response, CompileResponse::Analyzed { .. }),
@@ -5128,6 +5138,34 @@ fn t_label_38_t_client_24_reviewed_writers_and_disclosed_holes() {
     ));
     let either=second.replace("type TrustedActionWrite,","type TrustedActionWrite,type WritePolicyAnyOf,")
         .replace("TrustedActionWrite<Note[], typeof addNote,\"AddNote\",\"Room\">", "WritePolicyAnyOf<Note[],[TrustedActionWrite<unknown, typeof addNote,\"AddNote\",\"Room\">,TrustedActionWrite<unknown,typeof other,\"Other\",\"Room\">]>");
+    let (_, paired) = accepted(&request(&either));
+    let writer = "writeAuthorizedBy:typeof addNote";
+    let ui = r#"uiContract:{helper:"UiAction";action:"AddNote";trustedPattern:"Room";requiredEventIntegrity:["Room"]}"#;
+    let explicit = |fields: &str| {
+        either
+            .replace("type WritePolicyAnyOf,", "type Cfc,type WritePolicyAnyOf,")
+            .replace(
+                r#"TrustedActionWrite<unknown, typeof addNote,"AddNote","Room">"#,
+                &format!("Cfc<unknown,{{{fields}}}>"),
+            )
+    };
+    for fields in [format!("{writer};{ui}"), format!("{ui};{writer}")] {
+        let (_, written) = accepted(&request(&explicit(&fields)));
+        assert_eq!(written.policies, paired.policies);
+    }
+    let nested = either
+        .replace("type WritePolicyAnyOf,", "type TrustedActionUiContract,type WriteAuthorizedBy,type WritePolicyAnyOf,")
+        .replace(
+            r#"TrustedActionWrite<unknown, typeof addNote,"AddNote","Room">"#,
+            r#"WriteAuthorizedBy<TrustedActionUiContract<unknown,"AddNote","Room">,typeof addNote>"#,
+        );
+    let (_, written) = accepted(&request(&nested));
+    assert_eq!(written.policies, paired.policies);
+    let extra = explicit(&format!(r#"{ui};{writer};ownerPrincipal:"alice""#));
+    assert!(matches!(
+        parity(&request(&extra)),
+        CompileResponse::Rejected(_)
+    ));
     // Neither the handler nor a second valid pair can stand in for the first pair.
     assert!(matches!(
         parity(&request(&either.replace(

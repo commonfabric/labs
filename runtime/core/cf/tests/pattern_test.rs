@@ -947,8 +947,28 @@ fn a_press_submits_the_paired_input_and_its_current_text() {
         const a=t.owner("Alice");const p=App({});
         return [a.fills(field("Title"),"First"),a.sees(p.title,""),a.presses(field("Title")),a.sees(p.title,"First")];
     });"#;
-    let dir = scenario(app, test);
-    run(dir.path(), &["main.test.ts"], 0);
+    for (input, expected) in [
+        (app.to_owned(), "First"),
+        (app.replace("text", "value"), "First"),
+        (
+            app.replace("{text:string}", "{detail:{value:string}}")
+                .replace("({text},s)", "({detail},s)")
+                .replace("s.title=text", "s.title=detail.value"),
+            "First",
+        ),
+        (
+            app.replace("{text:string}", "{text:string;value:string}")
+                .replace("({text},s)", "({text,value},s)")
+                .replace("s.title=text", "s.title=text+value"),
+            "FirstFirst",
+        ),
+    ] {
+        let dir = scenario(
+            &input,
+            &test.replace(r#"p.title,"First""#, &format!(r#"p.title,"{expected}""#)),
+        );
+        run(dir.path(), &["main.test.ts"], 0);
+    }
 }
 
 #[test]

@@ -299,6 +299,9 @@ impl Live {
         if plan.interface.trusted_actions.contains_key(&handler) {
             return None;
         }
+        if plan.field_actions(handler).next().is_none() {
+            return Some(None);
+        }
         let actor = peer.session.principal;
         let ui = Ui::load(self.core.store(), plan, instance)?;
         let mut policy = BrowserPolicy {

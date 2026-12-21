@@ -2124,12 +2124,16 @@ impl Execution<'_> {
         };
         // An exact view and its writer see the same rows in this turn. Run
         // the display admission checks even when the writer can share them.
-        // Only the admitted mount has a UI. A nonce cannot select the
-        // namespace of a colliding exported verb.
-        let reviewed = matches!(input, Input::Verb(..))
-            && installed.ui.is_some()
-            && plan.interface.reviewed_writers.contains(&handler);
-        let share = reviewed
+        let reviewed =
+            matches!(input, Input::Verb(..)) && plan.interface.reviewed_writers.contains(&handler);
+        // A template writer needs an admitted mount. A scalar contract
+        // can also have a separately approved named export. The admission
+        // route chooses the namespace even when the numeric IDs collide.
+        if reviewed && installed.ui.is_none() && plan.template_actions(handler).next().is_some() {
+            return Err(ReasonClass::Evidence);
+        }
+        let mounted_review = reviewed && installed.ui.is_some();
+        let share = mounted_review
             && self.request.is_none()
             && installed.branch.is_none()
             && plan.interface.listing_reads.is_empty()
@@ -2206,7 +2210,7 @@ impl Execution<'_> {
             )?;
         }
         let mut template = None;
-        if reviewed && let Input::Verb(peer, message, ..) = input {
+        if mounted_review && let Input::Verb(peer, message, ..) = input {
             let (action, view) = crate::directory::gesture::challenge(peer, message)
                 .ok_or_else(|| review_failure(peer, message))?;
             let live = self.live.ok_or(ReasonClass::Evidence)?;
@@ -2287,10 +2291,8 @@ impl Execution<'_> {
             } else {
                 caller.clear_session_key();
             }
-            let target = if plan
-                .policies
-                .values()
-                .any(|p| p.condition(atom_kind::UI_ACTION).is_some())
+            let target = if plan.interface.trusted_actions.contains_key(&handler)
+                || plan.field_actions(handler).next().is_some()
             {
                 ReviewTarget::resolve_row(plan, handler, &world)
                     .map_err(|_| ReasonClass::Evidence)?

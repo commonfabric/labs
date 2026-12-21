@@ -5,7 +5,7 @@ use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
 use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
-use commonfabric_core_ir::plan::{HandlerId, PlanHash, VerbId, ViewId, atom_kind};
+use commonfabric_core_ir::plan::{HandlerId, PlanHash, VerbId, ViewId};
 use commonfabric_core_kernel::trusted::{
     self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
 };
@@ -319,11 +319,6 @@ impl Live {
             surface = settings.surface(installed.hash, m.verb_id, None)?.0;
         }
         if action.is_none()
-            && installed
-                .plan
-                .policies
-                .values()
-                .any(|p| p.condition(atom_kind::UI_ACTION).is_some())
             && let Some((row, contract)) =
                 self.named_review_target(peer, instance, &installed, handler)?
         {

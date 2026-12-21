@@ -40,6 +40,17 @@ fn wrapper(name: &str) -> Option<Wrapper> {
     })
 }
 
+// Cfc fields arrive in key order and nested wrappers in declaration
+// order. Compare each adjacent writer and UI contract in the same order
+// as TrustedActionWrite after expanding all aliases.
+fn order_writer_contract(attributes: &mut [(String, Option<Ty>)]) {
+    for i in 1..attributes.len() {
+        if attributes[i - 1].0 == "uiContract" && attributes[i].0 == "WriteAuthorizedBy" {
+            attributes.swap(i - 1, i);
+        }
+    }
+}
+
 impl Ty {
     pub(crate) fn policy_fields(&self) -> Option<&Fields> {
         let (T::Record(fields) | T::Row(_, fields)) = self else {
@@ -241,6 +252,7 @@ impl<'a> Checker<'a, '_> {
                                     item.as_ts_type()
                                         .ok_or_else(|| c.bad(s, "expected a write policy"))?,
                                 )?;
+                                order_writer_contract(&mut c.attributes[start..]);
                                 let invalid =
                                     || c.error(s, "expected a single writer policy over unknown");
                                 if ty != T::Opaque {
@@ -507,6 +519,7 @@ impl<'a> Checker<'a, '_> {
             let mut attributes = std::mem::replace(&mut self.attributes, outer);
             self.check_wrapper_order(written, &attributes)?;
             attributes.retain(|(n, _)| n != "Writable");
+            order_writer_contract(&mut attributes);
             let default = attributes.iter().any(|(n, _)| n == "Default");
             if attributes.iter().any(|(n, _)| n == "Presence") {
                 let mut pending = vec![&ty];

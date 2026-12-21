@@ -653,7 +653,10 @@ const addNote: (state: DraftRoom) => Verb<{ text: string }> = handler<
   },
 );
 
-export function composerTypeChecks(room: DraftRoom) {
+export function composerTypeChecks(
+  room: DraftRoom,
+  submit: Verb<{ value: string; detail: { value: string } }>,
+) {
   const editor = room.editor({ text: room.draft });
   return (
     <div>
@@ -667,6 +670,7 @@ export function composerTypeChecks(room: DraftRoom) {
         data-ui-action="AddNote"
         onSubmit={addNote(room)}
       />
+      <cf-submit-input onSubmit={submit} />
     </div>
   );
 }
