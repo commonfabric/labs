@@ -548,12 +548,32 @@ impl<'a> Checker<'a, '_> {
         let ty = self.step(|c| c.expression(e, expected))?;
         let inner = e.get_inner_expression();
         let span = inner.span();
-        if ty == T::View
-            && matches!(
-                inner,
-                Expression::ConditionalExpression(_) | Expression::LogicalExpression(_)
-            )
-        {
+        let region = match inner {
+            Expression::ConditionalExpression(branch) if ty.nullable_view() => {
+                // Keep the inferred nullable type. Only literal null and
+                // view branches have a template representation.
+                let renderable = |arm: &Expression| {
+                    let span = arm.get_inner_expression().span();
+                    matches!(arm.without_parentheses(), Expression::NullLiteral(_))
+                        || matches!(
+                            self.facts
+                                .expressions
+                                .get(&(self.file.clone(), span.start, span.end)),
+                            Some(T::View)
+                        )
+                        || self
+                            .facts
+                            .regions
+                            .contains_key(&(self.file.clone(), span.start))
+                };
+                renderable(&branch.consequent) && renderable(&branch.alternate)
+            }
+            Expression::ConditionalExpression(_) | Expression::LogicalExpression(_) => {
+                ty == T::View
+            }
+            _ => false,
+        };
+        if region {
             self.facts
                 .regions
                 .insert((self.file.clone(), span.start), 1);
