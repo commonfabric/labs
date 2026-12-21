@@ -111,7 +111,9 @@ impl Store {
                 |r| r.get::<_, Vec<u8>>(0),
             )?
             .iter()
-            .map(|b| Delegation::decode(b).map_err(|_| Error::Format("Invalid stored delegation")))
+            .map(|b| {
+                Delegation::decode_stored(b).map_err(|_| Error::Format("Invalid stored delegation"))
+            })
             .collect()
     }
 
@@ -124,7 +126,9 @@ impl Store {
                 |r| r.get::<_, Vec<u8>>(0),
             )?
             .iter()
-            .map(|b| Revocation::decode(b).map_err(|_| Error::Format("Invalid stored revocation")))
+            .map(|b| {
+                Revocation::decode_stored(b).map_err(|_| Error::Format("Invalid stored revocation"))
+            })
             .collect()
     }
 

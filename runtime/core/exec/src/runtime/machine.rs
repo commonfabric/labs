@@ -1,7 +1,7 @@
 //! Structured execution, fuel charging, and monotonic run labels.
 
 use crate::try_map;
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
@@ -167,7 +167,8 @@ impl Slot {
 }
 
 type Locals = Rc<RefCell<Vec<Option<Slot>>>>;
-type FreezeMemo = BTreeMap<(*const Value, bool), (Rc<Value>, u64)>;
+// Only identity lookups matter. Iteration order never affects evaluation or fuel.
+type FreezeMemo = HashMap<(*const Value, bool), (Rc<Value>, u64)>;
 
 struct Frame<'a> {
     function: FunctionId,
@@ -737,7 +738,7 @@ impl<'p> Machine<'p, '_, '_> {
     /// Resolves aliases and deferred selections together before data leaves
     /// the run. The depth limit also bounds cycles through local collections.
     fn freeze(&mut self, value: Datum, depth: usize) -> Step<Datum> {
-        self.freeze_inner(value, depth, &mut BTreeMap::new())
+        self.freeze_inner(value, depth, &mut FreezeMemo::new())
     }
 
     fn freeze_inner(

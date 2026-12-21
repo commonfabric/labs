@@ -9,6 +9,7 @@ default = ["tooling"]
 tooling = ["commonfabric-core-store/client", "dep:serde", "dep:serde_json", "dep:commonfabric-core-verify"]
 
 [dependencies]
+commonfabric-core-cose = { path = "../cose" }
 commonfabric-core-ir = { path = "../ir", default-features = false }
 commonfabric-core-kernel = { path = "../kernel", default-features = false }
 commonfabric-core-store = { path = "../store", default-features = false }

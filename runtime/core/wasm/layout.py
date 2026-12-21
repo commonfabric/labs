@@ -4,8 +4,8 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-# Leave room for matches across adjacent clusters and for length prefixes.
-CLUSTER_BYTES = 29 * 1024
+# Leave room in the deflate window for changes in call index widths.
+CLUSTER_BYTES = 31 * 1024
 HEADER = b"\0asm\1\0\0\0"
 
 
@@ -344,8 +344,8 @@ def reorder(module, choose_order):
 
 
 def features(body):
-    """Returns distinct seven-byte strings, long enough to span several opcodes."""
-    return {body[i : i + 7] for i in range(len(body) - 6)}
+    """Include short instruction sequences shared by small wrappers."""
+    return {body[i : i + 6] for i in range(len(body) - 5)}
 
 
 def neighbors(bodies):
@@ -374,7 +374,7 @@ def neighbors(bodies):
 def layout(refs, bodies):
     """Greedily joins the closest groups that fit in one compression window."""
     groups = [[i] for i in range(len(bodies))]
-    sizes = list(map(len, bodies))
+    sizes = [len(leb(len(body))) + len(body) for body in bodies]
     for _, i, j in neighbors(bodies):
         left, right = groups[i], groups[j]
         size = sizes[i] + sizes[j]

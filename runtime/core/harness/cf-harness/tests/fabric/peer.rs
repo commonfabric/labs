@@ -11,7 +11,7 @@ use commonfabric_core_ir::plan::{LineageId, PlanHash, WorkCounts};
 use commonfabric_core_protocol::{
     describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
     interaction::{Action, Authority as EventAuthority, Signed},
-    lifecycle::{D52_COMPACT, PROTOCOL, WRITE_BOUND, description_bytes, welcome_bytes},
+    lifecycle::{D52_COMPACT, PROTOCOL, WRITE_BOUND, sign_description, welcome_bytes},
     outcome::{self, Disposition, ObservationLabel, Shown, Value as Data},
     outcome_query::{OutcomeQuery, Settled, SettledState, installation_target},
     payload::{evidence, server},
@@ -115,14 +115,10 @@ impl Peer {
     }
 
     fn discover(&self, offers: &[&str]) {
-        let mut body = json!({"identity":self.server.did().as_str(),"socket":"/ws","offers":offers,
+        let mut body = json!({"identity":self.server.did().as_str(),"socket":"/ws","offers":offers,"requires":["base"],
             "system_patterns":{"proposals":hex::encode(INBOX)}});
         let host = self.listener.local_addr().unwrap().to_string();
-        body["signature"] = json!(hex::encode(
-            self.server
-                .try_sign(&description_bytes(&host, &body))
-                .unwrap()
-        ));
+        sign_description(&self.server, &host, &mut body).unwrap();
         let (mut stream, _) = self.listener.accept().unwrap();
         for line in BufReader::new(&stream).lines() {
             if line.unwrap().is_empty() {
@@ -164,7 +160,7 @@ impl Peer {
         let Some(Control::Open(open)) = Control::decode(&ws.read().unwrap().into_data()) else {
             panic!("Expected open")
         };
-        assert_eq!(open.signing_key, self.agent.did().as_str());
+        assert_eq!(open.signing_key, self.agent.public_key());
         assert_eq!(open.chain.len(), 1);
         for feature in peer_session::OFFERS {
             assert!(open.requires.iter().any(|s| s == feature));
@@ -197,7 +193,7 @@ impl Peer {
         let principal = self.agent.did().to_string();
         let signature = self
             .server
-            .try_sign(&welcome_bytes(&open.client_nonce, &principal))
+            .try_sign1(&welcome_bytes(&open.client_nonce, &principal))
             .unwrap();
         let welcome = Control::Welcome {
             offers,
@@ -217,6 +213,7 @@ impl Peer {
                 events_per_second: 10,
             },
             token: [1; 32],
+            server_key: Some(self.server.public_key().to_vec()),
             server_signature: signature.to_vec(),
         }
         .encode()
@@ -278,6 +275,7 @@ impl Peer {
                 .unwrap()
             } else if let Some(d) = Describe::decode(&bytes) {
                 let description = Described {
+                    origins: None,
                     seq,
                     request_id: d.request_id,
                     lineage: lineage(d.instance),

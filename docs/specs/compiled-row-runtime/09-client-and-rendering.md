@@ -262,8 +262,12 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   confirmed writes in one step, so no row is counted twice and none is
   missing between the two.
 - **CLIENT-17.** The client event identifier is the retry key of
-  [Store and commit](06-store-and-commit.md#events). On the same session, a
-  client resends an unacknowledged message as signed (CLIENT-24). Across a
+  [Store and commit](06-store-and-commit.md#events). Independent cores on
+  one session use distinct subscription identifiers in their event
+  identifiers, so the same gesture ordinal in two mounts cannot produce
+  the same retry key. The host does not reuse a subscription identifier
+  for another mount during that session. On the same session, a client
+  resends an unacknowledged message as signed (CLIENT-24). Across a
   reconnection (CONN-15, CONN-16), once the client has verified no
   unjournaled restore gap could cover the retained `sent_generation` (from
   the space's `first` on this session, or by querying `outcome` under
@@ -465,7 +469,10 @@ instance of the sub-pattern's template per item.
   in the same response as the rows, whether that is a `first` or a `frame`
   that adds a member of a plan the client does not hold. An item whose
   plan does not export the view the reader asks for is drawn from the
-  reader's minimum interface of DATA-45.
+  reader's minimum interface of DATA-45. A linked web member selects
+  `[UI.web]` when present. Its private adapter supplies the row declared
+  by the member contract and mounts the presentation with its own fields.
+  The adapter is not a public `[UI]` export.
 
 ### Pending events
 
@@ -532,6 +539,19 @@ the only source of confirmed state.
   predicted and which holes of the template the prediction covers.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
   only.
+
+### Pending display values
+
+An ordinary template can supply [pending display values](../../common/patterns/compiled.md#show-a-pending-action)
+for a submission that needs the server. The host selects only the strings
+already supplied by the template and its checked holes. The scope is the
+mounted pattern, excluding nested pattern slots. A preview can replace
+ordinary text and the declared pressed states. It cannot affect a trusted
+surface, event arguments, editor contents, or the state used to run a
+subsequent handler. It starts on submission after any required confirmation.
+A busy reply keeps the submission pending. Settlement, unmount, or session
+interruption removes the preview. Ordinary handler prediction and dependency
+tracking still follow CLIENT-42 through CLIENT-51.
 
 ### A shared editor
 
@@ -676,6 +696,33 @@ server's durable store (DATA-24).
 - **CLIENT-56.** A rule cannot read session-scope rows, and a plan in which
   one does is rejected.
 
+### Proposed lifetime of a model control in one tab
+
+In the [one-tab proposal](../../plans/session-model-requests.md), the
+browser core owns a slot for the mounted occurrence of the control. Its
+identity includes the authenticated session, principal, space, instance,
+plan revision, view mount, call site and repeated row occurrence. Reordering
+the rows preserves the occurrence. Removing and reinserting a row creates a
+new mount. Neither a tab identifier nor a digest of the prompt identifies
+a request.
+
+| Event | Effect on the slot |
+| --- | --- |
+| Open preview | Capture the exact text, model and current authority for confirmation. Start no work. |
+| Confirm | Check the preview again. A mismatch requires a new preview. A successful confirmation consumes that preview once and starts one pending generation. |
+| Edit after confirmation | Change the next preview's inputs. Leave the pending snapshot intact. |
+| Stop | Retire the generation before requesting cancellation. Clear its display and keep the draft. |
+| Receive a result or failure | Accept the first terminal event only for the current pending generation with current authority and display access. Show plain text or a local error. |
+| Ask again | Start a fresh preview. A confirmation replaces the prior generation, even for identical text. |
+| Lose access, disconnect, change plans or unmount | Retire the slot, clear its display and cancel outstanding work. Reconnection and remount start empty. |
+
+A pending control always offers Stop. The client neither infers failure
+from elapsed time nor resubmits on an interval. A provider can report a
+terminal failure, including exhaustion of its work budget. The core uses a
+fresh generation for each confirmation and invalidates the previous one
+before dispatch. A completion racing cancellation cannot restore a retired
+display.
+
 ### The first screen
 
 A first screen is one request and one response, as
@@ -784,8 +831,15 @@ Every client interaction is cryptographically attributable to the session's
 signing key ([IDENT-4](22-identity-and-delegation.md#principals), D52), with
 no pre-flight nonce round trip and no repeated 1,952-byte ML-DSA-65 public
 key on the wire. A reviewed surface is a template hash and an action node
-within it, admitted under CLIENT-70. The template
-declares the action's _disclosure set_, which is the bindings a person must
+within it, admitted under CLIENT-70. Browser and native renderers read
+the same constants from the verified template. The control names its
+action with `data-ui-action`. The nearest surface in that template
+declares `data-ui-pattern` and the ordered `data-ui-event-integrity`.
+The plan hash binds the constants, and the template hash and action node
+select the binding. A client never infers either name from the handler or
+reads it back from a mutable widget.
+
+The template declares the action's _disclosure set_, which is the bindings a person must
 have seen for the action to mean what the surface says, and which handler
 arguments are bound to which holes. At commit the core verifies a gesture by
 recomputing the disclosure set over the space's memory image, as the owner
@@ -805,18 +859,25 @@ collaboration were compared against the real-time targets:
   `save`, LIFE-66) carries an inline 3,309-byte ML-DSA-65 signature by the
   session's signing key, referencing `session_slot` (`CONN-26`,
   [IDENT-1](22-identity-and-delegation.md#principals)) so the 1,952-byte
-  public key is never repeated per message. An ordinary event signs
+  public key is never repeated per message. The signature covers the
+  `Sig_structure` that IDENT-1 gives a key-indexed session signature, and
+  the statement below is its payload. An ordinary event signs
   `"cf-event-v2\0"` (an event from a guest frame signs
   `"cf-guest-event-v2\0"` with the frame's cumulative taint label,
   LABEL-107) over `session_anchor` (CONN-26), the 32-byte `space_digest`
   ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)) and optional
-  branch identifier, the canonical `abi`-encoded `target` (`instance`,
-  `handler`, and `owning_row`), the 32-byte `plan_hash`, `client_event_id`,
+  branch identifier, the canonical `abi`-encoded `target` (instance, operation
+  number and target tag), the 32-byte `plan_hash`, `client_event_id`,
   `be64(event_seq)`, `be64(created_at_ms)`, the optional `abi`-encoded
   `after_burst_id` ordering predecessor and `sealed_burst` descriptor
   (CLIENT-115, CLIENT-116), and the SHA-256 digest of the canonical
-  `abi`-encoded `(arguments, dependencies, session_scope_values)`;
-  an installing `save` signs `"cf-save-v2\0"` over `session_anchor`,
+  `abi`-encoded `(arguments, dependencies, session_scope_values)`.
+  Within the signed target a handler has tag 0 without an owning row or
+  tag 1 followed by its owning row. An explicit call to an exported verb
+  has tag 2. The wire event carries that choice as authority tag 4 with
+  no owning row or burst. The server looks up the verb by its export ID
+  even when the caller has mounted a handler with the same number.
+  An installing `save` signs `"cf-save-v2\0"` over `session_anchor`,
   `space_digest` (and optional branch), `client_event_id`,
   `be64(event_seq)`, `be64(created_at_ms)`, `SHA256(abi(bundle,
   compile_options))`, and `abi(expected_plan_hash, condition)`. On arrival
@@ -840,8 +901,15 @@ collaboration were compared against the real-time targets:
   restore gap, and prompting for a fresh gesture only when `NotRecorded`
   proves it never ran) and never re-signs gesture
   evidence without a fresh gesture by the person.
-- **CLIENT-65.** Evidence of a gesture on a reviewed action is produced by
-  the shell's own surface, outside every pattern's elements, and is signed
+- **CLIENT-65.** The shell produces evidence on activation of a control
+  drawn from a verified template or on a separate confirmation (CLIENT-90).
+  The browser cancels a direct pointer or Space press when the mounted
+  control, owning row or disclosed slice (values, labels and provenance)
+  changes between press and activation, even if the original value
+  returns. Unrelated deliveries leave the press valid. On reconnect,
+  the browser refuses direct activations until the subscription has
+  a confirmed view on the new connection.
+  The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
   together with the template hash, the action node and its target path, the
@@ -1670,12 +1738,16 @@ run in a native application in place of a browser.
   later state. A subscription from a running worker receives no filled
   change list.
 - **T-CLIENT-24. A reviewed action of a template.** The compiler marks
-  the binding of a handler that a trusted-action policy names. A
-  `discloses` value that fills no hole, and an argument that reads a view
+  the matching declared control. A shortcut bound to the same handler
+  without an action gets no mark. A `discloses` value that fills no hole, and an argument that reads a view
   value outside the disclosure set, fail to compile, and a plan with the
-  mark removed is rejected by the verifier. Focusing and activating the
-  control sends one `event` and zero pre-flight messages. When the
-  disclosed title changes before the gesture commits, the action is
+  mark removed is rejected by the verifier. A trusted click or submit
+  key signs the displayed binding directly. It sends one `event` and
+  zero pre-flight messages. A scripted activation supplies no proof.
+  Changing the disclosed title while the pointer or Space key is down
+  cancels the press without signing or clearing the draft. A new press
+  succeeds. When the disclosed title changes after signing and before
+  the gesture commits, the action is
   refused and the client is given the new title; when the title is changed
   and changed back to the disclosed value, or when a non-disclosed field
   on the same row changes, the action commits. An event whose payload
@@ -1949,11 +2021,12 @@ run in a native application in place of a browser.
 This module depends on these rows of [Rulings
 needed](08-labels-and-policy.md#rulings-needed), each of which the owner has
 ruled: verifying a trusted action by recomputing its disclosure set, release
-on a frame tick to cleared viewers, delivering a person's gestures without a
-cap per pattern, guest frames as opaque functions, what a guest frame's label
-starts from, the label of a presence entry, a label check performed by the
-kernel in the browser on a value computed from session-scope rows, and gesture
-evidence signed with the session's signing key by the shell. The last is
+on a frame tick except for committed gesture updates to UI viewers,
+delivering a person's gestures without a cap per pattern, guest frames as opaque
+functions, what a guest frame's label starts from, the label of a presence
+entry, a label check performed by the kernel in the browser on a value
+computed from session-scope rows, and gesture evidence signed with the
+session's signing key by the shell. The last is
 evidence at the assurance of the client shell and the session's key, and the
 server never mints it.
 

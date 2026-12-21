@@ -139,7 +139,17 @@ enum PacketKind {
     Terminal,
 }
 
+/// Carried with a single checked batch, never inferred from the viewer.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DeliveryOrigin {
+    #[default]
+    Other,
+    Gesture,
+}
+
 pub(crate) struct Packet {
+    /// Local scheduling metadata for a contiguous delta from a UI commit.
+    pub(crate) origin: DeliveryOrigin,
     pub bytes: Vec<u8>,
 
     /// Checked head for a subscribe reply encoded as a catch-up frame.
@@ -333,6 +343,7 @@ impl Session {
         output.replies_due -= 1;
         output.subscriptions.get_mut(&sub).unwrap().needs_resync = true;
         output.hand_off(Packet {
+            origin: DeliveryOrigin::Other,
             bytes,
             kind: PacketKind::Reply,
             positions: positions(&message),
@@ -384,6 +395,13 @@ impl Session {
         kind
     }
 
+    /// Check the writer state as well as the receiver. A single wake can
+    /// stand for several queued packets or a response still being prepared.
+    pub(crate) fn output_drained(&self) -> bool {
+        let output = self.output.lock().expect("session output lock");
+        output.replies_due == 0 && output.pending.is_empty() && output.handoff.is_none()
+    }
+
     /// Counts subscription slots held until the writer takes a terminal frame.
     pub fn clearing(&self) -> usize {
         self.output.lock().expect("session output lock").clearing
@@ -396,9 +414,19 @@ impl Session {
     /// Keeps the checked removals for subscriptions the core has retired.
     pub fn enqueue(
         &self,
+        message: ServerMessage,
+        replacements: &[&FirstMessage],
+        baseline: Option<Box<crate::resolve::MountIdentity>>,
+    ) {
+        self.enqueue_with_origin(message, replacements, baseline, DeliveryOrigin::Other);
+    }
+
+    pub(crate) fn enqueue_with_origin(
+        &self,
         mut message: ServerMessage,
         replacements: &[&FirstMessage],
         baseline: Option<Box<crate::resolve::MountIdentity>>,
+        origin: DeliveryOrigin,
     ) {
         let mut output = self.output.lock().expect("session output lock");
         let replies = match &message {
@@ -448,6 +476,7 @@ impl Session {
                     && output.fits(bytes.len())
                 {
                     output.push(Packet {
+                        origin,
                         bytes,
                         kind,
                         positions: positions(&message),
@@ -529,6 +558,7 @@ impl Session {
             return;
         };
         let packet = Packet {
+            origin: DeliveryOrigin::Other,
             bytes,
             kind,
             positions,
@@ -698,8 +728,14 @@ mod tests {
         );
         assert_ne!(session.acting.principal, session.signing_key);
         let payload = b"cf-gesture\nreview";
-        assert!(session.verify(payload, &device.try_sign(payload).unwrap()));
-        assert!(!session.verify(payload, &person.try_sign(payload).unwrap()));
+        let evidence = |key: &SigningKey| {
+            commonfabric_core_identity::cose::evidence(
+                &key.try_sign_cose(payload).unwrap(),
+                key.public_key(),
+            )
+        };
+        assert!(session.verify(payload, &evidence(&device)));
+        assert!(!session.verify(payload, &evidence(&person)));
         let vectors: serde_json::Value = serde_json::from_str(include_str!(
             "../../identity/tests/vectors/hybrid-identity.json"
         ))

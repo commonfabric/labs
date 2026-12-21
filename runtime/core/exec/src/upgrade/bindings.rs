@@ -152,6 +152,7 @@ fn check_bindings<'a>(
     version: impl Fn(Instance) -> (PlanHash, Option<PrivatePlan<'a>>),
 ) -> binding::Result<Option<UpgradeRejection>> {
     let mut plans = BTreeMap::new();
+    let mut delegates = BTreeMap::new();
     let mut consumer = old.header.lineage;
     let fits = store.read(|home| {
         let accepts = |edge: RetainedBinding| {
@@ -241,9 +242,44 @@ fn check_bindings<'a>(
             let provider = if edge.provider_moves { new } else { other };
             if handle {
                 let bound: &PlanSchema<'_> = if edge.provider_moves { old } else { provider };
-                return Ok(edge.binding.fields.is_empty()
-                    && !edge.binding.allow_skip
-                    && handle_fits(reader, provider, bound, &edge));
+                if !edge.binding.fields.is_empty() || edge.binding.allow_skip {
+                    return Ok(false);
+                }
+                let mut chain = Vec::new();
+                if matches!(edge.binding.source, Source::Instance(_)) {
+                    // Read the authenticated links from the same snapshot as
+                    // the binding. IDs on either side of a link are local.
+                    let mut seen = BTreeSet::new();
+                    let mut owner = edge.provider;
+                    let mut delegate = provider.interface.delegate;
+                    while let Some(input) = delegate {
+                        if seen.len() >= 16 || !seen.insert(owner) {
+                            return Ok(false);
+                        }
+                        let Some(next) = view.find(home, |s| {
+                            let Some(child) = s.instance(owner)? else { return Ok(None) };
+                            let bindings = s.authenticated_bindings(child)?;
+                            let Some(Source::Instance(link)) = bindings.get(&input).map(|b| &b.source)
+                            else { return Ok(None) };
+                            Ok((link.label == 0).then_some(Id::from_bytes(link.instance)))
+                        })? else {return Ok(false)};
+                        if seen.contains(&next) || matches!(view, View::Branch { removed, .. } if removed.contains(next.as_bytes())) {
+                            return Ok(false);
+                        }
+                        let Some((installed, linked)) = view.find(home, |s| s.binding_endpoint(next))? else {
+                            return Ok(false);
+                        };
+                        let (hash, private) = if linked { (installed.plan, None) } else { version(installed) };
+                        if !load_plan(store, home, &view, hash, private, &mut delegates)? {
+                            return Ok(false);
+                        }
+                        chain.push(hash);
+                        delegate = delegates[&hash].verified().interface.delegate;
+                        owner = next;
+                    }
+                }
+                let inherited = chain.iter().map(|h| delegates[h].verified()).collect::<Vec<_>>();
+                return Ok(handle_fits(reader, provider, bound, &edge, &inherited));
             }
             if edge.consumer_moves
                 && let Source::Reference(link) = &edge.binding.source
@@ -494,6 +530,7 @@ fn handle_fits(
     provider: &VerifiedPlan<'_>,
     bound: &PlanSchema<'_>,
     edge: &RetainedBinding,
+    inherited: &[VerifiedPlan<'_>],
 ) -> bool {
     let Some(slot) = reader.inputs.get(&edge.input) else {
         return false;
@@ -550,10 +587,50 @@ fn handle_fits(
         }
         _ => return false,
     };
-    if !reader.accepts_slot(*id, provider) {
+    let Some(minimum) = reader.interface.requires.get(id) else {
+        return false;
+    };
+    if inherited.is_empty() {
+        return minimum_fits(reader, provider, bound, minimum);
+    }
+    // A local declaration reserves its name across kinds. Compare stable
+    // column, handler and query numbers only within the declaring plan.
+    let mut remaining = minimum.clone();
+    let mut current = provider;
+    let mut prior = bound;
+    for next in inherited {
+        let owns = |name: &ExportName| {
+            prior.interface.declares_member(name) || current.interface.declares_member(name)
+        };
+        let mut local = remaining.clone();
+        local.outputs.retain(|_, f| owns(&f.name));
+        local.verbs.retain(|_, v| owns(&v.name));
+        local.queries.retain(|_, q| owns(&q.name));
+        if !minimum_fits(reader, current, prior, &local) {
+            return false;
+        }
+        remaining
+            .outputs
+            .retain(|k, _| !local.outputs.contains_key(k));
+        remaining.verbs.retain(|k, _| !local.verbs.contains_key(k));
+        remaining
+            .queries
+            .retain(|k, _| !local.queries.contains_key(k));
+        prior = next;
+        current = next;
+    }
+    minimum_fits(reader, current, prior, &remaining)
+}
+
+fn minimum_fits(
+    reader: &VerifiedPlan<'_>,
+    provider: &VerifiedPlan<'_>,
+    bound: &PlanSchema<'_>,
+    minimum: &MinimumInterface,
+) -> bool {
+    if !reader.accepts_minimum(minimum, provider) {
         return false;
     }
-    let minimum = &reader.interface.requires[id];
     let mut contract = ConsumerContract {
         consumer: reader.header.lineage,
         bound,
@@ -596,23 +673,34 @@ fn handle_fits(
         contract.verbs.insert(key);
     }
     for query in minimum.queries.values() {
+        // Instance contracts include a mount point with no required columns.
+        // Only the provider knows how its web view binds state inputs.
+        let mount = query.name.current.index_key() == b"[UI]"
+            && query.parameters.is_empty()
+            && matches!(&reader.types[query.row_type.0 as usize], TypeDef::Row { fields } if fields.is_empty());
         let Some((&key, _)) = bound
             .interface
             .queries
             .iter()
             .find(|(_, q)| q.name.accepts(&query.name))
         else {
+            if mount {
+                continue;
+            }
             return false;
         };
         let Some(q) = provider.interface.queries.get(&key) else {
             return false;
         };
-        if !same_parameters(
-            reader,
-            &query.parameters,
-            provider,
-            &provider.queries[&q.query].parameters,
-        ) {
+        let parameters = &provider.queries[&q.query].parameters;
+        if mount {
+            if parameters
+                .iter()
+                .any(|p| p.source == ParameterSource::Caller)
+            {
+                return false;
+            }
+        } else if !same_parameters(reader, &query.parameters, provider, parameters) {
             return false;
         }
         let (TypeDef::Row { fields }, TypeDef::Row { fields: actual }) = (

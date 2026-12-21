@@ -5,7 +5,8 @@ use super::*;
 use crate::space_instance::Saved;
 use commonfabric_core_ir::{
     bundle::SourceBundle,
-    plan::{PlanHash, encode_executable},
+    identity::Id,
+    plan::{ExecutablePlan, PlanHash, decode_executable, encode_executable},
 };
 use commonfabric_core_store::{
     binding::{SourceFiles, Store, StoredSourceBundle},
@@ -33,6 +34,7 @@ pub struct Cutover<'a> {
     pub replacement: Option<Vec<u8>>,
     pub input: Vec<u8>,
     pub restored_position: Option<u64>,
+    pub restored_admission: Option<&'a commonfabric_core_store::space::follow::ReleaseAdmission>,
     pub now_ms: i64,
 }
 
@@ -54,6 +56,24 @@ pub fn release_bytes(store: &Store, hash: PlanHash) -> binding::Result<Option<Ve
     }
 }
 
+/// A configured or released child can live only in the generation
+/// projection. Fetch just the dependencies of the actual destination.
+pub(super) fn installed_declaration(
+    writer: &binding::Writer<'_>,
+    hash: PlanHash,
+) -> binding::Result<ExecutablePlan> {
+    if let Some(plan) = writer.retained_plan(hash)? {
+        return Ok(plan);
+    }
+    let row = writer
+        .kept_get(&projection::definition(GENERATIONS), Id::from_bytes(hash.0))?
+        .ok_or(INVALID)?;
+    match row.fields.get(&1) {
+        Some(Value::Bytes(bytes)) if content_hash(bytes) == hash.0 => Ok(decode_executable(bytes)?),
+        _ => Err(INVALID),
+    }
+}
+
 /// Returns the retained lock for an installed release, including releases
 /// whose followers declined the source bundle.
 pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
@@ -68,6 +88,9 @@ pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec
 
 /// The admin install and its audit digest are committed in the same batch.
 pub struct ReleaseLink {
+    /// Explicit apply and automatic admission can have the same principal.
+    /// A retained link without this field leaves the mode unknown.
+    pub owner_applied: Option<bool>,
     pub batch: u64,
     pub position: u64,
     pub plan: Hash,
@@ -92,6 +115,11 @@ pub fn release_links(store: &Store) -> binding::Result<Vec<ReleaseLink>> {
                 return Err(INVALID);
             };
             Ok(ReleaseLink {
+                owner_applied: match row.fields.get(&4) {
+                    None => None,
+                    Some(Value::Bool(applied)) => Some(*applied),
+                    _ => return Err(INVALID),
+                },
                 batch: row.position,
                 plan: field(1)?,
                 prior: field(2)?,
@@ -274,19 +302,22 @@ impl SpaceInstance {
     pub fn cutover_release(
         &mut self,
         offer: Cutover<'_>,
-        owner: Option<(Event<'_>, Apply)>,
-        advance: impl FnOnce(&SpaceTransaction<'_, '_>) -> Result<Hash, Failure>,
+        owner: Option<(Event<'_>, PrincipalId)>,
+        advance: impl FnOnce(&SpaceTransaction<'_, '_>, u64) -> Result<Hash, Failure>,
     ) -> binding::Result<Outcome> {
         let f = offer.follow;
         if self.active_follow(LineageId(f.target.lineage))? != Some(f) {
             return Err(INVALID);
         }
-        let (actor, call) = if let Some((event, _)) = owner {
+        let (actor, call) = if let Some((event, approver)) = owner {
+            if self.role(approver) != Some(super::super::Role::Owner) {
+                return Err(INVALID);
+            }
             let call = match self.start(event, Verb::Apply, offer.ingress)? {
                 Start::Settled(out) => return Ok(out),
                 Start::Fresh(call) => *call,
             };
-            (event.session.principal, call)
+            (approver, call)
         } else {
             let target = EventTarget {
                 instance: content_hash(SPACE_INSTANCE.as_bytes()),
@@ -357,8 +388,19 @@ impl SpaceInstance {
             }
             _ => return self.refuse_follow(&call, ReasonClass::Guard),
         };
+        let revision = self.admin.next_revision(lineage)?;
+        // A restore uses the internal invocation above. The historical
+        // approver is attribution only and receives no role or authority.
+        let (actor, owner_applied) = match (offer.restored_position, offer.restored_admission) {
+            (None, None) => (actor, Some(owner.is_some())),
+            (Some(_), None) => (actor, None),
+            // A backup can predate intervening local saves of the same
+            // executable. The signed transition pins the artifact pair.
+            (Some(_), Some(record)) => (record.actor, Some(record.owner_applied)),
+            _ => return Err(INVALID),
+        };
         let mut batch = None;
-        let result = self.settle(call, |tx| {
+        let result = self.settle(call, |tx, admin| {
             if let (Some(mut rows), Some(bytes)) = (maps.take(), offer.replacement) {
                 rows.insert(
                     lineage.0,
@@ -366,8 +408,12 @@ impl SpaceInstance {
                 );
                 projection::publish(tx.writer, MAPS, rows)?;
             }
-            let digest = advance(tx)?;
-            if links.contains_key(&digest) {
+            let digest = advance(tx, revision)?;
+            if links.contains_key(&digest)
+                || offer
+                    .restored_admission
+                    .is_some_and(|record| record.record != digest)
+            {
                 return Err(Failure::Store(INVALID));
             }
             tx.install_release(
@@ -400,6 +446,10 @@ impl SpaceInstance {
                         .to_vec(),
                 ),
             );
+            if let Some(applied) = owner_applied {
+                link.fields.insert(4, Value::Bool(applied));
+            }
+            admin.retain_configured(tx.writer, lineage)?;
             links.insert(digest, link);
             projection::publish(tx.writer, RELEASE_LINKS, links)?;
             row.position = tx.positions.batch;
@@ -413,11 +463,18 @@ impl SpaceInstance {
                     owner: None,
                 })?;
             }
-            tx.record_admin(AdminChange::Install {
-                lineage: lineage.0,
-                plan: hash.0,
-                bundle,
-            })?;
+            // The event retains the rehearsal signer and retry identity.
+            // The installation names the owner who authorized the merge.
+            tx.writer.record_admin(
+                tx.positions.batch,
+                actor,
+                AdminChange::Install {
+                    lineage: lineage.0,
+                    plan: hash.0,
+                    bundle,
+                    writer_changes: None,
+                },
+            )?;
             batch = Some(tx.positions.batch);
             Ok(if owner.is_none() {
                 Value::Bytes(offer.input)

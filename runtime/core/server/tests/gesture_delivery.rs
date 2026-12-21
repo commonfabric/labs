@@ -92,6 +92,45 @@ async fn ui_only_shared_click_reaches_server() {
 }
 
 #[tokio::test]
+async fn an_empty_room_keeps_the_checked_scalar_and_list_count_after_a_commit() {
+    let source = r#"
+import {handler, pattern, present, type Default, type PatternState, type Presence, TITLE, UI} from "@commonfabric/pattern-language";
+type Pin = { label: string };
+interface State {
+  pointer: Presence<number>;
+  stored: Default<number, 2>;
+  pins: Default<Pin[], []>;
+}
+const add = handler<void, State>((_, s) => {
+  s.stored++;
+  s.pins.push({ label: "New pin" });
+});
+export const Board = pattern((s: PatternState<State>) => ({
+  [TITLE]: "Board",
+  [UI]: <main>
+    <b>{present(s.pointer).length}</b><span>{s.stored}</span><strong>{s.pins.length}</strong>
+    <button onClick={add(s)}>Add</button>
+  </main>
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let check = |app: &Harness, stored: &str, pins: &str| {
+        for viewer in [0, 1] {
+            let view = app.view(viewer);
+            assert_eq!(view.one("b").text, "0");
+            assert_eq!(view.one("span").text, stored);
+            assert_eq!(view.one("strong").text, pins);
+        }
+    };
+    check(&app, "2", "0");
+    let result = app.fire(0, click("Add")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    check(&app, "3", "1");
+    app.reload(1).await;
+    check(&app, "3", "1");
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn shared_prediction_updates_the_active_conditional_arm() {
     let source = COUNTER
         .replace("return { bump,", "return {")
@@ -546,6 +585,83 @@ async fn confirmed_submission_captures_session_inputs_while_host_claim_is_pendin
     ));
     assert_eq!(app.view(0).one("cf-input").value, "");
     assert_eq!(app.view(0).one("span").text, "Noodles");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn guarded_edit_submits_the_visible_draft_as_an_explicit_argument() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession,
+  type Principal, type RequiresOwner, UI,
+} from "@commonfabric/pattern-language";
+interface State {
+  baker?: Principal;
+  draft: PerSession<string | undefined>;
+  notice: Default<string, "">;
+}
+const claim = handler<RequiresOwner<void>, State>((_, s, { issuer }) => {
+  if (s.baker === undefined) s.baker = issuer;
+});
+type Edit = RequiresOwner<{ detail: { value: string } }>;
+const edit = handler<Edit, State>(({ detail }, s, { issuer }) => {
+  if (s.baker !== issuer) throw new Error("Only the baker can edit");
+  s.draft = detail.value;
+});
+type Post = RequiresOwner<{ text: string }>;
+const post = handler<Post, State>(({ text }, s, { issuer }) => {
+  if (s.baker !== issuer) throw new Error("Only the baker can post");
+  const notice = text.trim();
+  if (notice === "") throw new Error("Enter a notice");
+  s.notice = notice;
+  s.draft = undefined;
+});
+export const Bakery = pattern((s: PatternState<State>) => {
+  const text = s.draft ?? "";
+  const send = post(s);
+  return { [UI]: <div>
+    <button onClick={claim(s)}>Claim</button>
+    <cf-input value={text} oncf-input={edit(s)} />
+    <button onClick={() => send({ text })}>Post</button>
+    <p>{s.notice}</p>
+  </div> };
+});
+"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let early = app.fire(0, edit("Too early")).await;
+    assert!(matches!(early.outcome, Some(Outcome::Refused { .. })));
+    app.fire(0, click("Claim")).await;
+    for gesture in [edit("Another baker"), click("Post")] {
+        let other = app.fire(1, gesture).await;
+        assert_eq!(
+            other.outcome,
+            Some(Outcome::Refused {
+                reason: Reason::new(ReasonClass::Policy)
+            })
+        );
+    }
+
+    app.fire(0, edit("  ")).await;
+    let blank = app.fire(0, click("Post")).await;
+    assert!(matches!(blank.outcome, Some(Outcome::Refused { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "  ");
+    assert_eq!(blank.broadcasts, 0);
+
+    let edited = app.fire(0, edit("  Fresh bread  ")).await;
+    assert!(matches!(edited.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "  Fresh bread  ");
+    assert_eq!(app.view(1).one("cf-input").value, "");
+    let posted = app.fire(0, click("Post")).await;
+    let event = posted.submission.event.unwrap();
+    assert!(event.session_values.is_empty());
+    let args = event_arguments(&event.arguments, &LabelDictionary::new().public()).unwrap();
+    let Value::Record(fields) = &*args.value else {
+        panic!("Expected event arguments")
+    };
+    assert_eq!(*fields[&0].value, Value::Text("  Fresh bread  ".into()));
+    assert!(matches!(posted.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "");
+    assert_eq!(app.view(1).one("p").text, "Fresh bread");
     app.shutdown().await;
 }
 
@@ -1011,6 +1127,11 @@ async fn reviewed_owner_write_consumes_one_durable_claim() {
 }
 
 #[tokio::test]
+async fn reviewed_session_write_uses_the_browser_partition() {
+    reviewed_commit(Reception::Session).await;
+}
+
+#[tokio::test]
 async fn t_label_38_t_client_24_template_review_commits_once_over_the_socket() {
     reviewed_commit(Reception::Template).await;
 }
@@ -1027,13 +1148,15 @@ async fn t_client_67_template_checks_the_exact_signed_component_record() {
 
 enum Reception {
     Export,
+    Session,
     Template,
     Rename,
     Input,
 }
 
 async fn reviewed_commit(case: Reception) {
-    let reviewed = !matches!(case, Reception::Export);
+    let reviewed = !matches!(case, Reception::Export | Reception::Session);
+    let session = matches!(case, Reception::Session);
     let rename = matches!(case, Reception::Rename);
     let component = matches!(case, Reception::Input);
     fn now() -> u64 {
@@ -1067,9 +1190,19 @@ async fn reviewed_commit(case: Reception) {
     export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved}));"#;
     let source = if reviewed {
         r#"import {pattern,handler,UI,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWrite} from "@commonfabric/pattern-language";
-        type State={title:Default<string,"Room">; notes:TrustedActionWrite<{text:string}[],typeof save>;saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save>,{ownerPrincipal:CurrentPrincipal}>};
+        type State={title:Default<string,"Room">; notes:TrustedActionWrite<{text:string}[],typeof save,"Save","Room">;saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","Room">,{ownerPrincipal:CurrentPrincipal}>};
         const save=handler<{},State>((_,s)=>{s.saved="saved";s.notes.push({text:"one"});});
-        export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#
+        export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#
+    } else {
+        source
+    };
+    let scoped;
+    let source = if session {
+        scoped = source
+            .replace("type Cfc,", "type Cfc,type PerSession,")
+            .replace("saved:Cfc<", "saved:PerSession<Cfc<")
+            .replace("CurrentPrincipal}>", "CurrentPrincipal}>>");
+        scoped.as_str()
     } else {
         source
     };
@@ -1084,8 +1217,8 @@ async fn reviewed_commit(case: Reception) {
                     s.saved=detail.value;"#,
             )
             .replace(
-                "<button discloses={[s.title]} onClick={save(s)}>Save</button>",
-                "<cf-input discloses={[s.title]} oncf-submit={save(s)} />",
+                "<button data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Save\" discloses={[s.title]} onClick={save(s)}>Save</button>",
+                "<cf-input data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"Save\" discloses={[s.title]} oncf-submit={save(s)} />",
             );
         component_source.as_str()
     } else {
@@ -1133,10 +1266,33 @@ async fn reviewed_commit(case: Reception) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
-    installed::synthetic(root, 7, &plan);
-    installed::writer(root, 7, 2);
+    if session {
+        use commonfabric_core_ir::plan::Scope;
+        use commonfabric_core_server::{exec_core::Bootstrap, http::PlanAssets};
+
+        assert_eq!(plan.relations[&relation].scope, Scope::PerSession);
+        let path = root.join(format!("{}.plan", hex(&compiled.plan_hash)));
+        std::fs::write(&path, &compiled.plan_bytes).unwrap();
+        installed::seed(
+            root,
+            7,
+            &plan,
+            PlanAssets::load(&[path]).unwrap(),
+            &[1, 2],
+            Bootstrap {
+                inputs: bundle::singleton_inputs(&compiled.updated_lock),
+                ..Default::default()
+            },
+        );
+    } else {
+        installed::synthetic(root, 7, &plan);
+        installed::writer(root, 7, 2);
+    }
     let db = installed::path(root, 7);
     let mut store = Store::open(&db).unwrap();
+    if session {
+        assert!(store.installation(plan.header.lineage).unwrap().is_some());
+    }
     let instance = *store
         .configured_instance(plan.header.lineage)
         .unwrap()
@@ -1164,7 +1320,6 @@ async fn reviewed_commit(case: Reception) {
         .read(|s| Ok(s.image_positions()?.space_position))
         .unwrap();
     store.park().unwrap();
-    let row = session_key(instance, relation, 0);
     let space = installed::id(7);
     let hash = hex(&compiled.plan_hash);
     let mut replay = None;
@@ -1295,7 +1450,12 @@ async fn reviewed_commit(case: Reception) {
             let owner = if reviewed {
                 hex(&instance)
             } else {
-                hex(row.id.as_bytes())
+                let partition = if session {
+                    u32::from_le_bytes(installed::id(signer)[..4].try_into().unwrap()).max(1)
+                } else {
+                    0
+                };
+                hex(session_key(instance, relation, partition).id.as_bytes())
             };
             let digest = if reviewed {
                 hex(&content_hash(br#"[["0","Room"]]"#))
@@ -1324,11 +1484,17 @@ async fn reviewed_commit(case: Reception) {
                 })
                 .to_string();
                 let signature = key(signer)
-                    .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+                    .try_sign(
+                        &commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload),
+                    )
                     .unwrap()
                     .to_vec();
-                commonfabric_core_kernel::trusted::SignedGesture { payload, signature }
-                    .encode_evidence()
+                commonfabric_core_kernel::trusted::SignedGesture {
+                    payload,
+                    key: key(signer).public_key().to_vec(),
+                    signature,
+                }
+                .encode_evidence()
             };
             let sign = |a: &str, t: &str| sign_for(a, t, nonce, instance);
             let proof = sign(action, &template);
@@ -1452,32 +1618,103 @@ async fn reviewed_commit(case: Reception) {
 mod connectors;
 
 #[tokio::test]
-async fn compiled_fetch_subscribes_to_the_author_output() {
+async fn llm_example_mounts_with_an_empty_draft_and_no_pending_answer() {
+    let source = include_str!("../../../../patterns/examples/llm/main.tsx");
+    let app = Harness::install(compile(source), &[1]).await;
+    let view = app.view(0);
+    assert_eq!(view.one("h2").text, "LLM Test");
+    assert_eq!(view.one("input").value, "");
+    assert_eq!(view.all("progress").count(), 0);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn mounted_generation_joins_the_response_for_the_current_question() {
+    let source = r#"
+import {generateText, handler, pattern, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+type Chat = {question: Default<string, "">};
+const ask = handler<{detail: {value: string}}, Chat>(({detail}, s) => {
+  s.question = detail.value;
+});
+export default pattern((s: PatternState<Chat>) => {
+  const reply = generateText({prompt: s.question});
+  return {[UI]: <div>
+    <cf-input oncf-submit={ask(s)} />
+    <p>{reply.pending ? "waiting" : reply.error ?? reply.result ?? "idle"}</p>
+  </div>};
+});
+"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    assert_eq!(app.view(0).one("p").text, "idle");
+    for (question, status) in [("Hello", "MissingPayer"), ("", "idle")] {
+        let delivery = app.fire(0, publish(question)).await;
+        assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(0).one("p").text, status);
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mounted_response_and_an_array_field_refresh_together() {
+    let source = r#"
+import {generateText,handler,pattern,UI,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type Chat = {question: Default<string, "">; history: PerUser<Default<string[], []>>};
+const ask = handler<{detail: {value: string}}, Chat>(({detail}, s) => {
+  s.question = detail.value;
+  s.history = s.history.concat([detail.value]);
+});
+export default pattern((s: PatternState<Chat>) => {
+  const reply = generateText({prompt: s.question});
+  return {[UI]: <div>
+    <cf-input oncf-submit={ask(s)} />
+    <p>{reply.error ?? reply.result ?? "idle"}</p>
+    {s.history.map(item => <span>{item}</span>)}
+  </div>};
+});
+"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    assert_eq!(app.view(0).one("p").text, "idle");
+    assert_eq!(app.view(0).all("span").count(), 0);
+    for question in ["Hello", "Again"] {
+        let delivery = app.fire(0, publish(question)).await;
+        assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(0).one("p").text, "MissingPayer");
+    }
+    assert_eq!(app.view(1).one("p").text, "MissingPayer");
+    assert_eq!(app.view(1).all("span").count(), 0);
+    let view = app.view(0);
+    let history: Vec<_> = view.all("span").map(|item| item.text.as_str()).collect();
+    assert_eq!(history, ["Hello", "Again"]);
+    app.shutdown().await;
+}
+
+struct DemandServer {
+    ready: commonfabric_core_server::launch::Ready,
+    task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+    service: tokio::net::TcpListener,
+    instance: [u8; 32],
+    site: commonfabric_core_exec::outbox::derived::Site,
+}
+
+async fn serve_demand(
+    root: &std::path::Path,
+    source: &str,
+    compiled: &CompiledPlan,
+    name: &str,
+    connector: serde_json::Value,
+) -> DemandServer {
     use commonfabric_core_exec::outbox::derived::Site;
     use commonfabric_core_kernel::Atom;
-    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use commonfabric_core_server::launch;
     use commonfabric_core_store::{
         binding::Store,
         labels::{Grant, LabelStore},
     };
     use socket::{hex, key};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-        time::{Duration, timeout},
-    };
+    use tokio::net::TcpListener;
 
-    let source = r#"import {pattern,fetchText,type PatternState,type Default} from "@commonfabric/pattern-language";
-export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
- const page=fetchText({url:s.path,maxRequests:1});
- return {answer:page.result ?? "waiting"};
-});"#;
-    let compiled = compile(source);
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let (&rule, _) = plan.rules.first_key_value().unwrap();
-    let view = plan.interface.outputs.first_key_value().unwrap().0;
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
     installed::synthetic(root, 7, &plan);
     use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
@@ -1504,7 +1741,7 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         )
         .unwrap();
     let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
-    let site = Site::from_plan(&verified, instance, rule, "http").unwrap();
+    let site = Site::from_plan(&verified, instance, rule, name).unwrap();
     let sink = [7; 32];
     let grant = [8; 32];
     LabelStore::open(&store)
@@ -1526,9 +1763,9 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
     let config = json!([{
         "space":key(7).did().as_str(), "credential_file":"http.json",
         "url":format!("http://{}/",service.local_addr().unwrap()), "sink_id":hex(&sink),
-        "connector":{"http":{"methods":["GET"]}}, "timeout_ms":5000, "max_response_bytes":4096,
+        "connector":connector, "timeout_ms":5000, "max_response_bytes":4096,
         "idempotent":true, "repeatable":true,
-        "bindings":[{"plan_hash":hex(&compiled.plan_hash),"effect":rule.0,"name":"http",
+        "bindings":[{"plan_hash":hex(&compiled.plan_hash),"effect":rule.0,"name":name,
             "site":hex(&site.call_site.0),"grant":hex(&grant),"lifetime_ms":60000,
             "demand_installer":key(1).did().to_string()}]
     }]);
@@ -1536,7 +1773,7 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         root,
         "http.json",
         &format!("http://{}", service.local_addr().unwrap()),
-        "fetch-token",
+        "test-token",
     );
     let options = connectors::deployment(root, config);
     let (ready, started) = tokio::sync::oneshot::channel();
@@ -1545,12 +1782,298 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         options,
         Some(ready),
     ));
+
+    DemandServer {
+        ready: started.await.unwrap(),
+        task,
+        service,
+        instance,
+        site,
+    }
+}
+
+fn has_text(rows: &[u8], text: &str) -> bool {
+    let encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    rows.windows(encoded.len()).any(|w| w == encoded)
+}
+
+const GENERATION: &str = r#"
+import {generateText,handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Chat = {question: Default<string, "">};
+const ask = handler<void, Chat>((_, s) => {
+  s.question = s.question === "" ? "hello" : "later";
+});
+export default pattern((s: PatternState<Chat>) => {
+  const reply = generateText({prompt: s.question});
+  return {
+    ask: ask(s),
+    [UI]: <div>
+      <button onClick={ask(s)}>Ask</button>
+      <p>{reply.pending ? "pending" : reply.error ?? reply.result ?? "idle"}</p>
+    </div>
+  };
+});
+"#;
+
+#[tokio::test]
+async fn generation_follows_a_changed_question_only_while_subscribed() {
+    exercise_generation(GENERATION).await;
+}
+
+#[tokio::test]
+async fn editor_generation_follows_a_changed_question_only_while_subscribed() {
+    let source = GENERATION
+        .replace("type Default", "type Text,type Default")
+        .replace(
+            "type Chat = {",
+            r#"type Chat = {body: Default<Text, "abc">;"#,
+        )
+        .replace("<button", "<cf-code-editor $value={s.body}/><button");
+    exercise_generation(&source).await;
+}
+
+// The nonempty initial prompt has no reader until the list is visible.
+// The first request must use the prompt that mounts the list.
+const NESTED_GENERATION: &str = r#"
+import {generateText,handler,pattern,UI,type Text,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Chat = {
+  question: Default<string, "idle">;
+  body: Default<Text, "abc">;
+  history: Default<{item:string}[], []>;
+};
+const ask = handler<void, Chat>((_, s) => {
+  s.question = s.question === "idle" ? "hello" : "later";
+  s.history.push({item: "posted"});
+});
+export default pattern((s: PatternState<Chat>) => {
+  const reply = generateText({prompt: s.question});
+  return {
+    ask: ask(s),
+    [UI]: <div>
+      <cf-code-editor $value={s.body}/>
+      <button onClick={ask(s)}>Ask</button>
+      {s.question === "idle" ? <span>{s.question}</span> : (
+        <section>{s.history.map((h) =>
+          <p>{h.item}: {reply.pending ? "pending" : reply.error ?? reply.result ?? "idle"}</p>
+        )}</section>
+      )}
+    </div>
+  };
+});
+"#;
+
+#[tokio::test]
+async fn nested_generation_follows_only_the_visible_list_in_an_editor() {
+    exercise_generation(NESTED_GENERATION).await;
+}
+
+#[tokio::test]
+async fn nested_generation_follows_only_the_visible_list_in_a_directory() {
+    let source = NESTED_GENERATION
+        .replace("type Text,", "")
+        .replace(r#"body: Default<Text, "abc">;"#, "")
+        .replace("<cf-code-editor $value={s.body}/>", "");
+    exercise_generation(&source).await;
+}
+
+async fn exercise_generation(source: &str) {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::protocol::{
+        ClientMessage, SubscribeMessage, UnsubscribeMessage, ViewWindow,
+    };
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use futures_util::SinkExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        site,
+        ..
+    } = serve_demand(
+        dir.path(),
+        source,
+        &compiled,
+        "model",
+        json!({"model":{"default":"small","allowed":["small"]}}),
+    )
+    .await;
     let launch::Ready {
         address: addr,
         stop,
         ..
-    } = started.await.unwrap();
-    timeout(Duration::from_secs(10), async {
+    } = ready;
+    let hash = PlanHash(compiled.plan_hash);
+    let lock = &compiled.updated_lock;
+    let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let click = |browser: &socket::Socket, id, handler| {
+        let mut event = socket::browser_event(browser, 7, hash, &[id; 32]);
+        event.handler = HandlerId(handler);
+        event.arguments.clear();
+        Message::Binary(Core::encode_event(&event).unwrap().into())
+    };
+    {
+        let (mut browser, first) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+        assert!(has_text(&first.rows, "idle"));
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        if !plan.interface.text_editors.is_empty() {
+            use commonfabric_core_abi::collaborative::{Action, Delivery, Editor, Request, Update};
+            use futures_util::StreamExt;
+
+            let (&view, holes) = plan.interface.text_editors.iter().next().unwrap();
+            let request = Request {
+                editor: Editor {
+                    sub_id: first.sub_id,
+                    view: view.0,
+                    hole: holes.keys().next().unwrap().0,
+                },
+                action: Action::Snapshot,
+            };
+            browser
+                .send(Message::Binary(request.encode().unwrap().into()))
+                .await
+                .unwrap();
+            let bytes = browser.next().await.unwrap().unwrap().into_data();
+            assert_eq!(
+                Delivery::decode(&bytes).unwrap().update,
+                Update::Snapshot {
+                    version: 0,
+                    value: "abc".encode_utf16().collect(),
+                }
+            );
+        }
+        // The same question is visible in two mounted views.
+        let second = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 2,
+            request_id: 43,
+            space: installed::id(7).to_vec(),
+            instance: browser.instance.to_vec(),
+            view: ui,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        });
+        browser
+            .send(Message::Binary(second.encode().unwrap().into()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(socket::receive(&mut browser).await, ServerMessage::First(m) if m.sub_id == 2)
+        );
+        let ask = click(&browser, 1, lock.handlers.active["entry#ask"]);
+        browser.send(ask).await.unwrap();
+        let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+            panic!("Expected a question update")
+        };
+        assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+        assert_eq!(frame.deltas.len(), 2);
+        assert!(frame.deltas.iter().all(|d| has_text(&d.delta, "pending")));
+
+        let (mut stream, _) = service.accept().await.unwrap();
+        let mut request = vec![];
+        while !request.ends_with(b"}") {
+            assert!(request.len() < 4096);
+            assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+        }
+        assert!(request.starts_with(b"POST / HTTP/1.1"));
+        assert!(request.ends_with(br#"{"model":"small","prompt":"hello"}"#));
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\
+              Connection: close\r\n\r\n{\"text\":\"done\"}",
+            )
+            .await
+            .unwrap();
+        drop(stream);
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+                panic!("Expected a generation update")
+            };
+            if frame.deltas.iter().any(|d| has_text(&d.delta, "done")) {
+                assert_eq!(frame.deltas.len(), 2);
+                assert!(frame.deltas.iter().all(|d| has_text(&d.delta, "done")));
+                break;
+            }
+        }
+
+        // The same socket can still invoke the exported verb after unmount.
+        for sub_id in [1, 2] {
+            let end = ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id });
+            browser
+                .send(Message::Binary(end.encode().unwrap().into()))
+                .await
+                .unwrap();
+        }
+        let verb = lock.exports.active[&format!("verb:{}.ask", compiled.root)];
+        let ask = click(&browser, 2, verb);
+        browser.send(ask).await.unwrap();
+        let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+            panic!("Expected an unmounted verb receipt")
+        };
+        assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+        assert!(frame.deltas.is_empty());
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let store =
+        commonfabric_core_store::binding::Store::open(installed::path(dir.path(), 7)).unwrap();
+    let responses = store
+        .reader()
+        .unwrap()
+        .read(|s| s.scan_relation(site.relation))
+        .unwrap();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        service.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn compiled_fetch_subscribes_to_the_author_output() {
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let source = r#"import {pattern,fetchText,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
+ const page=fetchText({url:s.path,maxRequests:1});
+ return {answer:page.result ?? "waiting", [UI]:<p>{page.pending ? "pending" : page.result ?? "idle"}</p>};
+});"#;
+    let compiled = compile(source);
+    let views = &compiled.updated_lock.views.active;
+    let answer = views[&format!("{}.answer", compiled.root)];
+    let ui = views[&format!("{}.[UI]", compiled.root)];
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        instance,
+        ..
+    } = serve_demand(
+        dir.path(),
+        source,
+        &compiled,
+        "http",
+        json!({"http":{"methods":["GET"]}}),
+    )
+    .await;
+    let launch::Ready {
+        address: addr,
+        stop,
+        ..
+    } = ready;
+    {
         use commonfabric_core_server::protocol::{ClientMessage, SubscribeMessage, ViewWindow};
         use futures_util::SinkExt;
         let mut ws = signed_socket(addr, 1).await;
@@ -1559,7 +2082,7 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
             request_id: 42,
             space: installed::id(7).to_vec(),
             instance: instance.to_vec(),
-            view: view.0,
+            view: answer,
             parameters: vec![],
             window: ViewWindow {
                 cursor: vec![],
@@ -1578,10 +2101,6 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         let ServerMessage::First(first) = response else {
             panic!("{response:?}")
         };
-        let has_text = |rows: &[u8], text: &str| {
-            let encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            rows.windows(encoded.len()).any(|w| w == encoded)
-        };
         assert!(has_text(&first.rows, "waiting"));
         let (mut stream, _) = service.accept().await.unwrap();
         let mut request = vec![];
@@ -1590,6 +2109,9 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
             assert!(stream.read_buf(&mut request).await.unwrap() > 0);
         }
         assert!(request.starts_with(b"GET /read HTTP/1.1"));
+        let hash = commonfabric_core_ir::plan::PlanHash(compiled.plan_hash);
+        let (mut browser, mounted) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+        assert!(has_text(&mounted.rows, "pending"));
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
             .await
@@ -1609,6 +2131,10 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
             }
         }
         assert_eq!(position, first.positions.space + 2);
+        let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+            panic!("expected the browser's response")
+        };
+        assert!(has_text(&frame.deltas[0].delta, "hello"));
 
         // A new subscriber reads the settled value even if this interval
         // has no request budget left.
@@ -1624,16 +2150,17 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         };
         assert_eq!(cached.positions.space, position);
         assert!(has_text(&cached.rows, "hello"));
-    })
-    .await
-    .unwrap();
+        let (_browser, remounted) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+        assert_eq!(remounted.positions.space, position);
+        assert!(has_text(&remounted.rows, "hello"));
+    }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
 
 async fn signed_socket(addr: std::net::SocketAddr, signer: u8) -> socket::Socket {
     use commonfabric_core_abi::session::{ClientKind, Control, Open};
-    use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_bytes};
+    use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_proof};
     use futures_util::{SinkExt, StreamExt};
     use socket::{Socket, key};
     use tokio_tungstenite::tungstenite::Message;
@@ -1661,11 +2188,9 @@ async fn signed_socket(addr: std::net::SocketAddr, signer: u8) -> socket::Socket
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [8; 16],
-        signing_key: key(signer).did().to_string(),
-        signature: key(signer)
-            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()
-            .to_vec(),
+        keys: vec![],
+        signing_key: key(signer).public_key().to_vec(),
+        signature: open_proof(&key(signer), &nonce, &identity, &addr.to_string()).unwrap(),
         chain: vec![],
         scope: None,
         client: None,

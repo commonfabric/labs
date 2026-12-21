@@ -1,4 +1,4 @@
-//! Deployment signing key, challenge budget, and the exact browser origins a
+//! Deployment signing key, challenge budget, and the browser origins a
 //! deployment admits besides its own.
 
 use std::{
@@ -20,9 +20,12 @@ pub use commonfabric_core_protocol::lifecycle::PROTOCOL;
 pub struct Auth {
     pub(crate) dev_origins: BTreeMap<String, Authority>,
     /// Pages on these origins reach the server directly from another origin.
-    pub(crate) host_origins: BTreeSet<String>,
+    host_origins: BTreeSet<String>,
+    host_tailnet: Option<String>,
     pub(crate) deployment: Deployment,
     pub(crate) dev_reload: bool,
+    /// Routers reach the deployment here, besides the session socket.
+    pub(crate) interconnect: Option<crate::interconnect::Interconnect>,
     pending: Semaphore,
     lifetime: Duration,
 }
@@ -32,8 +35,10 @@ impl Auth {
         Ok(Self {
             dev_origins: BTreeMap::new(),
             host_origins: BTreeSet::new(),
+            host_tailnet: None,
             deployment: Deployment::new(key, config)?,
             dev_reload: false,
+            interconnect: None,
             pending: Semaphore::new(1024),
             lifetime: Duration::from_secs(30),
         })
@@ -42,6 +47,13 @@ impl Auth {
     /// Advertises the signed identities of the deployment's published system patterns.
     pub fn with_system_patterns(mut self) -> Self {
         self.deployment.system_patterns = true;
+        self
+    }
+
+    /// Accepts routers on `interconnect` while the server runs, serving
+    /// each stream as a session its router authenticated.
+    pub fn with_interconnect(mut self, interconnect: crate::interconnect::Interconnect) -> Self {
+        self.interconnect = Some(interconnect);
         self
     }
 
@@ -86,7 +98,7 @@ impl Auth {
                     index + 1
                 )
             })?;
-            if self.host_origins.contains(&origin) {
+            if self.overlaps_host_origin(&origin, &authority) {
                 return Err(
                     format!("Development origin #{} is also a host origin", index + 1).into(),
                 );
@@ -96,32 +108,60 @@ impl Auth {
         Ok(self)
     }
 
-    /// Adds the exact origins of pages that serve their own document and open
-    /// sessions with this server from there, on a listener of any address.
-    /// An origin is compared as a browser sends it, so an entry a browser
-    /// never sends, such as one in uppercase or with the scheme's default
-    /// port, is refused here rather than matching nothing.
+    /// Host pages use the same origin policy for HTTP and the session socket.
+    pub(crate) fn admits_host_origin(&self, origin: &str) -> bool {
+        self.host_origins.contains(origin)
+            || tailnet_machine(origin)
+                .is_some_and(|tailnet| self.host_tailnet.as_deref() == Some(tailnet))
+    }
+
+    // Compare configuration as browsers send it, in either registration order.
+    fn overlaps_host_origin(&self, origin: &str, authority: &Authority) -> bool {
+        browser_origin(origin, authority).is_some_and(|name| self.admits_host_origin(&name))
+    }
+
+    /// Adds exact browser origins or all HTTPS machine names in a single named tailnet.
     pub fn with_host_origins(mut self, origins: Vec<String>) -> crate::HostResult<Self> {
         for (index, origin) in origins.into_iter().enumerate() {
             let number = index + 1;
-            if !dev_authority(&origin).is_some_and(|a| as_browsers_send(&origin, &a)) {
+            if let Some(tailnet) = origin
+                .strip_prefix("https://*.")
+                .and_then(|name| name.strip_suffix(".ts.net"))
+                .filter(|name| canonical_label(name))
+            {
+                if self
+                    .host_tailnet
+                    .as_deref()
+                    .is_some_and(|name| name != tailnet)
+                {
+                    return Err(format!("Invalid host origin #{number} in host_origins. Only one tailnet wildcard is allowed").into());
+                }
+                self.host_tailnet = Some(tailnet.to_owned());
+            } else if dev_authority(&origin)
+                .and_then(|a| browser_origin(&origin, &a))
+                .as_deref()
+                == Some(origin.as_str())
+            {
+                self.host_origins.insert(origin);
+            } else {
                 return Err(format!(
-                    "Invalid host origin #{number} in host_origins. Expected http://host \
-                     or https://host as a browser sends it: in lowercase, with a port only \
-                     when it is not the scheme's default, and with no wildcard, \
-                     credentials, path, query or fragment"
+                    "Invalid host origin #{number} in host_origins. Expected an exact browser \
+                     origin with scheme http or https, or https://*.<tailnet>.ts.net"
                 )
                 .into());
             }
-            if self.dev_origins.contains_key(&origin) {
-                return Err(format!(
-                    "Host origin #{number} is also a development origin. A development \
-                     origin is a proxy for this server, and a host origin is another \
-                     server's page, so one origin cannot be both"
-                )
-                .into());
-            }
-            self.host_origins.insert(origin);
+        }
+        if self
+            .dev_origins
+            .iter()
+            .any(|(origin, authority)| self.overlaps_host_origin(origin, authority))
+        {
+            return Err(
+                "A host origin is also a development origin. A development origin is a proxy \
+                        for this server, and a host origin is another server's page, so one origin \
+                        cannot be both"
+                    .into(),
+            );
         }
         Ok(self)
     }
@@ -136,6 +176,28 @@ impl Auth {
             _permit: permit,
         })
     }
+}
+
+/// Returns the tailnet of a single machine served over standard HTTPS.
+fn tailnet_machine(origin: &str) -> Option<&str> {
+    let (machine, tailnet) = origin
+        .strip_prefix("https://")?
+        .strip_suffix(".ts.net")?
+        .split_once('.')?;
+    (canonical_label(machine) && canonical_label(tailnet)).then_some(tailnet)
+}
+
+fn canonical_label(label: &str) -> bool {
+    dns_label(label) && !label.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Parses the authority alone so a trailing slash cannot become an implicit path.
@@ -162,54 +224,43 @@ fn dev_authority(origin: &str) -> Option<Authority> {
         let name = host.strip_suffix('.').unwrap_or(host);
         if name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             name.parse::<Ipv4Addr>().ok()?;
-        } else if name.len() > 253
-            || !name.split('.').all(|label| {
-                (1..=63).contains(&label.len())
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-        {
+        } else if name.len() > 253 || !name.split('.').all(dns_label) {
             return None;
         }
     }
     Some(authority)
 }
 
-/// Whether a page can have this origin, written as the URL standard
-/// serializes it: a lowercase scheme and host, a port in decimal without
-/// leading zeros that is neither zero nor the scheme's default, an IPv6
-/// address in the standard's hexadecimal form, and a name that ends in a
-/// number only as a dotted IPv4 address.
-fn as_browsers_send(origin: &str, authority: &Authority) -> bool {
-    let default = if origin.starts_with("https://") {
-        443
+/// A browser sends a lower-case host and omits the scheme's default port.
+fn browser_origin(origin: &str, authority: &Authority) -> Option<String> {
+    let (scheme, default) = if origin.starts_with("https://") {
+        ("https", 443)
     } else {
-        80
+        ("http", 80)
     };
     let host = authority.host();
-    let canonical = if let Some(ip) = host.strip_prefix('[') {
-        ip.strip_suffix(']')
-            .and_then(|ip| ip.parse::<Ipv6Addr>().ok())
-            .is_some_and(|a| format!("[{}]", ipv6_text(a)) == host)
+    let name = if let Some(ip) = host.strip_prefix('[') {
+        format!("[{}]", ipv6_text(ip.strip_suffix(']')?.parse().ok()?))
     } else {
-        let name = host.strip_suffix('.').unwrap_or(host);
-        let last = name.rsplit('.').next().unwrap_or(name);
+        // A name ending in a number must be a dotted IPv4 address.
+        let last = host.trim_end_matches('.').rsplit('.').next()?;
         let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
-        let numeric = last.bytes().all(|b| b.is_ascii_digit())
-            || hex.is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
-        !numeric
-            || host
+        if last.bytes().all(|b| b.is_ascii_digit())
+            || hex.is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            host.trim_end_matches('.')
                 .parse::<Ipv4Addr>()
-                .is_ok_and(|a| a.to_string() == host)
+                .ok()?
+                .to_string()
+        } else {
+            host.to_ascii_lowercase()
+        }
     };
-    canonical
-        && !origin.bytes().any(|b| b.is_ascii_uppercase())
-        && authority.port().is_none_or(|p| {
-            ![0, default].contains(&p.as_u16()) && p.as_str() == p.as_u16().to_string()
-        })
+    match authority.port_u16() {
+        Some(0) => None,
+        Some(port) if port != default => Some(format!("{scheme}://{name}:{port}")),
+        _ => Some(format!("{scheme}://{name}")),
+    }
 }
 
 /// Writes an IPv6 address as the URL standard serializes one: lowercase hex
@@ -318,5 +369,92 @@ fn digit(byte: u8) -> Option<u8> {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
+    }
+}
+
+/// Process-local pseudonym for a space identifier in diagnostic stderr logs,
+/// so raw space DIDs and 32-byte digests never leak to host logs.
+pub(crate) fn redacted_space(id: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let salt = SALT.get_or_init(|| {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("getrandom failed for log redaction salt");
+        bytes
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(b"cf-log-space-v1:");
+    hasher.update(salt);
+    hasher.update(id);
+    let digest = hasher.finalize();
+    format!("space#{}", hex(&digest[..6]))
+}
+
+/// Redacts any raw `did:` or percent-encoded `did%3A` identifiers in free-form
+/// error text before writing to stderr.
+pub(crate) fn scrub_log_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = text[i..]
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("did:"))
+            || text[i..]
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("did%3a"));
+        if matched {
+            out.push_str("<redacted-did>");
+            i += 4;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(bytes[i], b':' | b'-' | b'_' | b'.' | b'%'))
+            {
+                i += 1;
+            }
+        } else {
+            let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Logs an operational error to stderr with raw DIDs redacted.
+pub(crate) fn log_error(context: &str, error: impl std::fmt::Display) {
+    eprintln!("{context}: {}", scrub_log_text(&error.to_string()));
+}
+
+#[cfg(test)]
+mod log_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn redacted_space_never_exposes_raw_did_or_hex() {
+        let id = [0x42u8; 32];
+        let raw_did = did(&id);
+        let raw_hex = hex(&id);
+        let tag = redacted_space(&id);
+        assert!(tag.starts_with("space#"));
+        assert_eq!(tag.len(), "space#".len() + 12);
+        assert!(!tag.contains(&raw_did));
+        assert!(!tag.contains(&raw_hex));
+        assert_eq!(tag, redacted_space(&id));
+        assert_ne!(tag, redacted_space(&[0x43u8; 32]));
+    }
+
+    #[test]
+    fn scrub_log_text_redacts_plain_and_encoded_dids() {
+        let raw = did(&[0x7au8; 32]);
+        let line = format!(
+            "failed on {raw}, uppercase DID:key:z6MkUpper99 and url=did%3Akey%3Az6MkTest123/path"
+        );
+        let scrubbed = scrub_log_text(&line);
+        assert!(!scrubbed.contains(&raw), "{scrubbed}");
+        assert!(!scrubbed.contains("did:key"), "{scrubbed}");
+        assert!(!scrubbed.contains("DID:key"), "{scrubbed}");
+        assert!(!scrubbed.contains("did%3Akey"), "{scrubbed}");
+        assert!(scrubbed.contains("<redacted-did>"), "{scrubbed}");
     }
 }

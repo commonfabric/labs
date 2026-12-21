@@ -2,14 +2,13 @@
 
 import { expect } from "@std/expect";
 
-import { createPatternProgram } from "../../../pattern-compiler/src/plain-eval/program.ts";
-import {
-  fixtureView,
-  runPlainProbe,
-} from "../../../pattern-compiler/test/harness/plain-module.ts";
+import type { Principal } from "../../src/authoring.ts";
 import { cards, implementations, rows } from "../../fabrichat/conversation.ts";
+import { fixtureView, runPlainProbe } from "../../test/harness/plain-module.ts";
+import { createPatternProgram } from "../../test/plain-eval/program.ts";
 import type { Counterpart } from "../harness.ts";
 import { run } from "./native.ts";
+import { callbackTests } from "./patterns.ts";
 
 type State = Record<string, unknown>;
 type Step = {
@@ -40,7 +39,7 @@ type Scenario = {
   signers: number[];
   seeds?: unknown[];
   profile?: string;
-  observeRoomKeys?: boolean;
+  modules?: Record<string, string>;
   shared: State;
   personal: (actor: number) => State;
   steps: Step[];
@@ -123,7 +122,18 @@ function plain(s: Scenario, modules: Record<string, string>) {
   let frames: Frame[] = [];
   runPlainProbe(program, entry, {
     name: s.name,
-    inputs: () => ({ args: [], eventContext: context }),
+    inputs: () => ({
+      args: [],
+      eventContext: context,
+      integrityGuard: Object.assign(() => false, {
+        role: () => context.viewer === 1 ? "owner" as const : "writer" as const,
+        principals: (value: unknown, kind: string) =>
+          kind === "represents-principal" &&
+            s.signers.some((user) => user === value)
+            ? [value as Principal]
+            : [],
+      }),
+    }),
     observe(exports) {
       const pattern = exports[s.name];
       if (typeof pattern !== "function") {
@@ -146,8 +156,7 @@ function plain(s: Scenario, modules: Record<string, string>) {
         const actor = step.actor;
         if (step.event === "profile") {
           states[actor].profile = {
-            principal: s.signers[actor],
-            name: step.text,
+            profile: { principal: s.signers[actor], displayName: step.text },
           };
           frames.push(frame());
           continue;
@@ -187,8 +196,9 @@ function plain(s: Scenario, modules: Record<string, string>) {
           context.issuer = context.viewer = s.signers[actor];
         }
         const action = () => fire({ detail: step.detail });
-        if (step.refusal) expect(action).toThrow(step.refusal);
-        else action();
+        if (step.refusal) {
+          expect(action, JSON.stringify(step)).toThrow(step.refusal);
+        } else action();
         frames.push(frame());
       }
       if (refresh) frames[frames.length - 1].pinned = refresh.pins();
@@ -308,7 +318,7 @@ function poll(): Scenario {
     name: "LunchPoll",
     files: ["main.tsx"],
     signers: [1, 2],
-    profile: source("base/pattern-language/profile/main.tsx"),
+    profile: "Ada",
     seeds: [],
     shared: {
       people: collection(),
@@ -319,7 +329,9 @@ function poll(): Scenario {
       host: undefined,
     },
     preferences: (principal) => ({
-      profile: principal === 1 ? { principal, name: "Ada" } : undefined,
+      profile: principal === 1
+        ? { profile: { principal, displayName: "Ada" } }
+        : undefined,
       editing: undefined,
     }),
     personal: () => ({ optionDraft: "", confirmReset: false }),
@@ -415,6 +427,7 @@ function poll(): Scenario {
 /** Exercises the owner's private panels while a visitor stays connected. */
 function home(): Scenario {
   const { steps, after } = script();
+  const tab = (text: string) => ({ ...click(text), tag: "cf-tab" });
   const spaces = [
     { did: "workspace", name: "Office", membershipId: "", role: "" },
     { did: "second", name: "School", membershipId: "", role: "" },
@@ -447,34 +460,15 @@ function home(): Scenario {
     refuse_as: 1,
   });
   const journal = after(
-    click("Self"),
+    tab("Self"),
     enter("Quiet morning"),
     owner("Add entry"),
   );
   const blank = after(enter(""), click("Add entry"));
-  const first = after(
-    click("Profile"),
-    enter(" Ada "),
-    owner("Create profile"),
-  );
-  const second = after(enter("Bea"), click("Create profile"));
-  const returned = after(reload(), click("Profile"));
-  const changed = after(owner("Set default"));
-  const third = after(enter("Cam"), click("Create profile"));
-  const fresh = after(reload(), click("Profile"));
-  const keyboard = after(enter("Dee"), submit("Dee"));
-  const edited = after(enter("Dara"), owner("Rename Dee"));
-  const invalid = after(
-    enter(" "),
-    click("Create profile"),
-    enter("Bea"),
-    click("Create profile"),
-  );
-  const retired = after(click("Retire", 0, 0));
-  const restored = after(click("Restore"));
-  const runs = after(click("Agent runs"));
+  const returned = after(reload(), tab("Profile"));
+  const runs = after(tab("Agent runs"));
   const added = after(
-    click("Spaces"),
+    tab("Spaces"),
     enter(" Local "),
     submit(" Local "),
     submit(" Local "),
@@ -497,7 +491,7 @@ function home(): Scenario {
     click("Close"),
     click("School"),
   );
-  const favorites = after(click("Favorites"));
+  const favorites = after(tab("Favorites"));
   const pinned = after(
     enter(" Work "),
     click("Set tag", 0, 1),
@@ -506,23 +500,21 @@ function home(): Scenario {
   const unfavorited = after(owner("Remove", 0));
   const settings = after(reload());
   const cleared = after(enter("", 1), reload());
-  const chats = after(click("Chats"));
-  const catalog = after(click("Social spaces"));
+  const chats = after(tab("Chats"));
+  const catalog = after(tab("Social spaces"));
   const looms = after(click("Looms"));
   const find = after(click("All types"), enter("  noRTh "));
   const missing = after(enter("absent"));
   const archived = after(enter(""), owner("Archive", 0));
   const hidden = after(click("Chats", 0, 0));
-  const persisted = after(reload(), click("Social spaces"), click("Archived"));
+  const persisted = after(reload(), tab("Social spaces"), click("Archived"));
   const back = after(owner("Restore"), click("Saved"));
   const deleted = after(click("Deleted"));
   const future = after(click("Other states"));
   const labels = (frame: Frame) => texts(frame, "strong").slice(1);
-  const isDefault = (frame: Frame, name: string) =>
-    texts(frame, "div").some((t) => t.endsWith(name + "Default"));
   return {
     name: "Home",
-    files: ["main.tsx", "model.ts", "cards.tsx"],
+    files: ["main.tsx", "model.ts", "cards.tsx", "inbox.ts"],
     signers: [1, 2],
     seeds: [
       {
@@ -546,6 +538,12 @@ function home(): Scenario {
       owner: 1,
       directory: [{ label: "Private" }],
       profiles: [],
+      blocked: [],
+      personas: [],
+      agentNotices: [],
+      spaceActs: [],
+      receipts: [],
+      profileRoot: "",
       journal: [],
       runs: [],
       protocolRuns: [],
@@ -557,7 +555,7 @@ function home(): Scenario {
       pieces: [],
       favorites: collection(),
     },
-    preferences: () => ({ defaultProfile: "", defaultAppUrl: "" }),
+    preferences: () => ({ defaultProfile: undefined, defaultAppUrl: "" }),
     personal: () => ({
       query: "",
       thought: "",
@@ -619,56 +617,6 @@ function home(): Scenario {
           expect(texts(f[i], "aside")[0]).toContain("First noticed Monday");
           expect(texts(f[i], "code")[0]).toBe("inbox-access-refused");
         }
-      },
-      create(f) {
-        expect(labels(f[first])).toEqual(["Ada"]);
-        expect(isDefault(f[first], "Ada")).toBe(true);
-        expect(buttons(f[first])).not.toContain("Retire");
-      },
-      append(f) {
-        expect(labels(f[second]).toSorted()).toEqual(["Ada", "Bea"]);
-        expect(buttons(f[second]).filter((t) => t === "Set default"))
-          .toHaveLength(1);
-      },
-      durable(f) {
-        expect(labels(f[returned])).toContain("Ada");
-        expect(isDefault(f[returned], "Ada")).toBe(true);
-        expect(values(f[returned])).toEqual([""]);
-      },
-      rapid(f) {
-        expect(labels(f[returned])).toContain("Bea");
-        expect(labels(f[returned]).toSorted()).toEqual(
-          labels(f[second]).toSorted(),
-        );
-      },
-      choose(f) {
-        expect(isDefault(f[changed], "Bea")).toBe(true);
-        expect(isDefault(f[changed], "Ada")).toBe(false);
-        expect(isDefault(f[fresh], "Bea")).toBe(true);
-      },
-      postReload(f) {
-        expect(labels(f[third])).toContain("Cam");
-        expect(labels(f[fresh]).toSorted()).toEqual(["Ada", "Bea", "Cam"]);
-      },
-      keyboard(f) {
-        expect(labels(f[keyboard]).toSorted()).toEqual([
-          "Ada",
-          "Bea",
-          "Cam",
-          "Dee",
-        ]);
-      },
-      edit(f) {
-        expect(labels(f[edited]).toSorted()).toEqual([
-          "Ada",
-          "Bea",
-          "Cam",
-          "Dara",
-        ]);
-        expect(isDefault(f[edited], "Bea")).toBe(true);
-        expect(labels(f[invalid])).toEqual(labels(f[edited]));
-        expect(buttons(f[retired])).toContain("Restore");
-        expect(buttons(f[restored])).not.toContain("Restore");
       },
       list(f) {
         expect(labels(f[chats])).toEqual(["Studio", "Team"]);
@@ -749,7 +697,7 @@ function conversation(
   checks: Scenario["checks"],
 ): Scenario {
   const history = prior.map((text, sent) => ({
-    room: "garden",
+    room: "studio",
     sent,
     stamp: "Earlier",
     edited: false,
@@ -759,11 +707,19 @@ function conversation(
   }));
   return {
     name: "FabriChat",
-    files: ["main.tsx", "rows.tsx", "pieces.tsx"],
+    files: [
+      "main.tsx",
+      "rows.tsx",
+      "pieces.tsx",
+      "logic.ts",
+      "membership.ts",
+      "profile-view.ts",
+      "../fabrifile/main.tsx",
+    ],
     signers: [1, 2],
-    profile: source("base/pattern-language/profile/main.tsx"),
+    profile: "Ada",
     seeds: [
-      ...rows.filter((r) => r.relation === "rooms" || r.relation === "cards")
+      ...rows.filter((r) => r.relation === "cards")
         .map((row) => ({
           ...row,
           singleton: false,
@@ -787,6 +743,13 @@ function conversation(
     ],
     shared: {
       members: [],
+      uploads: [],
+      files: [],
+      title: "Design studio",
+      direct: "group",
+      invitations: [],
+      departed: false,
+      deleted: false,
       messages: [...history],
       cards: cards.map(([kind, title, value]) => ({
         kind,
@@ -796,25 +759,13 @@ function conversation(
         pinChanges: 0,
       })),
       attachments: [],
-      rooms: [
-        {
-          key: "studio",
-          place: { kind: "group", title: "Design studio" },
-          owner: 1,
-        },
-        { key: "dm", place: { kind: "direct", peer: "Amara" }, owner: 1 },
-        {
-          key: "garden",
-          place: { kind: "shared", container: "Greenhouse" },
-          owner: 1,
-        },
-      ],
-      offers: collection(),
       bodies: collection(history.map((m) => m.body)),
       reactions: collection(),
     },
     preferences: (actor) => ({
-      profile: actor === 1 ? { principal: 1, name: "Ada" } : undefined,
+      profile: actor === 1
+        ? { profile: { principal: 1, displayName: "Ada" } }
+        : undefined,
       current: "studio",
       strip: false,
       pending: undefined,
@@ -838,6 +789,12 @@ function attachmentComposer(): Scenario {
   const sent = after(click("Field notes"), click("Send"));
   const pin = after(click("Toggle pin · Field notes"));
   return conversation(steps, [], {
+    emptyWindow(f) {
+      for (const actor of [0, 1]) {
+        expect(texts(f[0], "article", actor)).toEqual([]);
+        expect(buttons(f[0], actor)).not.toContain("Show earlier messages");
+      }
+    },
     attachment(f) {
       expect(buttons(f[picked])).toContain("Field notes ×");
       expect(buttons(f[detached])).not.toContain("Field notes ×");
@@ -857,46 +814,33 @@ function attachmentComposer(): Scenario {
   });
 }
 
-/** The group and the existing shared placement have the same heading. */
-function roomIdentity(): Scenario {
+/** Session paging over a full window and a newly committed message. */
+function timeline(): Scenario {
   const { steps, after } = script();
-  const one = after(submit(" One "));
-  const room = after(click("# One"));
-  const created = after(submit("Greenhouse"));
-  const selected = after(click("# Greenhouse"), click("↗ Greenhouse", 1));
-  const switched = after(click("↗ Greenhouse"), click("# Greenhouse", 1));
-  const reopened = after(reload(), reload(1));
-  return {
-    ...conversation(steps, [], {
-      created(f) {
-        expect(buttons(f[one])).toContain("# One");
-        expect(buttons(f[room])).toContain("› # One");
-        expect(texts(f[room], "h2").at(-1)).toBe("One");
-        const original = ["studio", "dm", "garden"];
-        const catalog = [...original, "One", "Greenhouse"];
-        for (const actor of [0, 1]) {
-          expect(texts(f[one], "code", actor).slice(1)).toEqual([
-            ...original,
-            "One",
-          ]);
-          expect(texts(f[created], "code", actor).slice(1)).toEqual(catalog);
-        }
-        expect(texts(f[room], "code")[0]).toBe("One");
-        const checkpoints = [
-          [selected, ["Greenhouse", "garden"]],
-          [switched, ["garden", "Greenhouse"]],
-          [reopened, ["garden", "Greenhouse"]],
-        ] as const;
-        for (const [index, keys] of checkpoints) {
-          for (const [actor, key] of keys.entries()) {
-            expect(texts(f[index], "h2", actor).at(-1)).toBe("Greenhouse");
-            expect(texts(f[index], "code", actor)).toEqual([key, ...catalog]);
-          }
-        }
-      },
-    }),
-    observeRoomKeys: true,
-  };
+  const run = Array.from({ length: 31 }, (_, i) => "Message " + (i + 1));
+  const recent = after(enter("Message 31", 0, 0, "cf-textarea"), click("Send"));
+  const earlier = after(click("Show earlier messages"));
+  const reset = after(reload());
+  const bodies = (f: Frame, actor = 0) => texts(f, "cf-markdown", actor);
+  return conversation(steps, run.slice(0, 30), {
+    newest(f) {
+      expect(bodies(f[0])).toEqual(run.slice(0, 30));
+      expect(bodies(f[recent])).toEqual(run.slice(1));
+      expect(buttons(f[recent])).toContain("Show earlier messages");
+    },
+    whole(f) {
+      expect(bodies(f[earlier])).toEqual(run);
+      expect(buttons(f[earlier])).not.toContain("Show earlier messages");
+    },
+    windowSessions(f) {
+      expect(bodies(f[earlier], 1)).toEqual(run.slice(1));
+      expect(buttons(f[earlier], 1)).toContain("Show earlier messages");
+    },
+    windows(f) {
+      expect(bodies(f[reset])).toEqual(run.slice(1));
+      expect(buttons(f[reset])).toContain("Show earlier messages");
+    },
+  });
 }
 
 /** Traces two independent readers of a catalog with three live providers. */
@@ -910,7 +854,9 @@ function chat(): Scenario {
   const drafts = (frame: Frame, actor = 0) =>
     values(frame, "cf-textarea", actor);
   const roster = (frame: Frame, actor = 0) =>
-    texts(frame, "p", actor).filter((t) => t.startsWith("● "));
+    texts(frame, "p", actor).filter((t) => t.startsWith("● ")).map((t) =>
+      t.replace(/ did:peer:\S+$/, "").trim()
+    );
   const reply = (value: string, actor = 0) =>
     enter(value, 1, actor, "cf-textarea");
   const pinControl = (title: string, actor = 0) =>
@@ -923,7 +869,7 @@ function chat(): Scenario {
     ...click("Send"),
     refusal: "Empty message",
   });
-  const hello = after(message("Hello"), send());
+  const hello = after(click("Join participants"), message("Hello"), send());
   const edit = after({ ...click("Edit"), refuse_as: 1 });
   const badEdit = after(message(" "), {
     ...click("Save"),
@@ -934,14 +880,14 @@ function chat(): Scenario {
   const off = after(click("👍 1 ✓"));
   const cleared = after(click("Clear", 1));
   const ready = after({ event: "profile", actor: 1, tag: "", text: "Bea" });
-  const watched = after(click("👍 0", 1));
+  const watched = after(click("Join participants", 1), click("👍 0", 1));
   const firstReply = after(
     message("main draft", 1),
     click("0 replies", 1),
     reply("From Bea", 1),
     send(1, 1),
   );
-  const together = after(click("👍 1"), click("❤️ 0", 1));
+  const together = after(click("👍 1"), click("❤️ 0", 1, 0));
   const remaining = after(click("👍 2 ✓", 1));
   const again = after(click("👍 1", 1), click("👍 2 ✓"));
   const own = after(
@@ -953,7 +899,7 @@ function chat(): Scenario {
     reply("Discard", 1),
     click("Reply in thread", 1),
     click("Delete reply", 1, 1),
-    { ...click("Confirm removal", 1), refuse_as: 0 },
+    { ...click("Delete message and keep author name", 1), refuse_as: 0 },
   );
   const main = after(
     click("Close thread", 1),
@@ -967,10 +913,7 @@ function chat(): Scenario {
   const other = after(reply("Different", 1), click("Reply in thread", 1));
   const closed = after(click("Close thread"), click("Close thread", 1));
   const quoting = after(click("Quote", 0, 1));
-  const wrong = after(click("3 replies"), reply("Wrong thread"), {
-    ...send(1),
-    refusal: "Invalid quote",
-  });
+  const wrong = after(click("3 replies"), reply("In thread"), send(1));
   const quoted = after(click("Close thread"), message("Answer"), click("Send"));
   const stale = after(
     click("Quote", 0, 1),
@@ -978,7 +921,7 @@ function chat(): Scenario {
     click("Keep message", 1),
   );
   const deleted = after(click("Delete", 1), {
-    ...click("Confirm removal", 1),
+    ...click("Delete message and keep author name", 1),
     refuse_as: 0,
   });
   const invalid = after(message("Preserved"), {
@@ -987,10 +930,8 @@ function chat(): Scenario {
   });
   const recovered = after(click("Cancel quote"), send());
   const tombstone = after(click("1 reply"), reply("After deletion"), send(1));
-  const stripped = after(click("Close thread"), click("Obliterate", 0, 1), {
-    ...click("Confirm removal"),
-    refuse_as: 1,
-  });
+  const moderation = after(click("Close thread"), click("Obliterate", 0, 1));
+  const kept = after(click("Keep message"));
   const swapped = after(click("Edit", 0, 0), click("Edit", 0, 1));
   const canceled = after(click("Cancel edit"));
   const note = after(click("Field notes"), click("Send"));
@@ -1002,51 +943,8 @@ function chat(): Scenario {
     click("Send"),
     pinControl("Best day?"),
   );
-  const direct = after(
-    click("Quote", 0, 0),
-    message("not sent"),
-    click("3 replies"),
-    click("● Amara"),
-  );
-  const directSent = after(message("Personal"), send(), click("● Amara", 1));
-  const directBoth = after(message("Private reply", 1), click("Send", 1));
-  const gone = after(click("Obliterate", 1), {
-    ...click("Confirm removal", 1),
-    refuse_as: 0,
-  });
-  const group = after(click("↗ Greenhouse"));
-  const back = after(click("● Amara"), click("# Design studio"));
-  const denied = after({ ...submit("  "), refusal: "Enter a new group name" });
-  const existing = after({
-    ...submit(" Design studio "),
-    refusal: "Enter a new group name",
-  });
-  const one = after(submit(" One "));
-  const two = after(submit("Two"));
-  const three = after(submit("Three"));
-  const duplicate = after({
-    ...submit("One"),
-    refusal: "Enter a new group name",
-  });
-  const room = after(click("# One"));
-  const offered = after(
-    { ...click("Invite Bea", 0, 0), refuse_as: 1 },
-    click("Invite Bea", 0, 0),
-  );
-  const visitor = after(click("# One", 1));
-  const accepted = after({ ...click("Accept invitation", 1), refuse_as: 0 });
-  const invited = after(message("I joined", 1), send(0, 1));
   const persisted = after(reload());
-  const next = after(click("# Two"), click("# Two", 1));
-  const run = Array.from({ length: 31 }, (_, i) => "Message " + (i + 1));
-  const before = after(click("↗ Greenhouse"), click("↗ Greenhouse", 1));
-  const recent = after(message("Message 31"), send());
-  const earlier = after(click("Show earlier messages"));
-  const third = after(click("# Three"));
-  const reset = after(click("↗ Greenhouse"));
-  const groups = (frame: Frame, actor = 0) =>
-    buttons(frame, actor).filter((t) => /^(› )?# /.test(t));
-  return conversation(steps, run.slice(0, 30), {
+  return conversation(steps, [], {
     retry(f) {
       expect(drafts(f[retry])).toEqual(["main draft", "  "]);
       expect(drafts(f[replied])).toEqual(["main draft", ""]);
@@ -1060,7 +958,7 @@ function chat(): Scenario {
       expect(buttons(f[watched], 1)).toContain("👍 1 ✓");
       expect(bodies(f[main])).toEqual(["Updated", "Second author"]);
     },
-    joinOnWrite(f) {
+    participation(f) {
       expect(roster(f[empty])).toEqual([]);
       expect(roster(f[hello], 1)).toEqual(["● Ada"]);
       expect(roster(f[ready])).toEqual(["● Ada"]);
@@ -1095,6 +993,12 @@ function chat(): Scenario {
       expect(buttons(f[remaining], 1)).toContain("👍 1");
       expect(buttons(f[again])).toContain("👍 1");
       expect(buttons(f[again], 1)).toContain("👍 1 ✓");
+      expect(texts(f[saved], "article", 1)[0]).toContain("(edited)");
+      expect(bodies(f[saved], 1)).toEqual(["Updated"]);
+      expect(bodies(f[stale])).toContain("Second author");
+      expect(bodies(f[deleted])).not.toContain("Second author");
+      expect(texts(f[deleted], "blockquote")).toEqual(["Message deleted"]);
+      expect(texts(f[kept], "article")[1]).toContain("Message deleted");
     },
     toggles(f) {
       expect(buttons(f[liked], 1)).toContain("👍 1");
@@ -1128,108 +1032,23 @@ function chat(): Scenario {
       expect(buttons(f[hello], 1)).not.toContain("Edit");
       expect(buttons(f[hello], 1)).not.toContain("Delete");
     },
-    sender(f) {
-      for (const control of ["Edit", "Delete", "Obliterate"]) {
-        expect(buttons(f[directSent])).toContain(control);
-        expect(buttons(f[directSent], 1)).not.toContain(control);
-        expect(buttons(f[directBoth], 1)).toContain(control);
-      }
-    },
-    direct(f) {
-      for (const actor of [0, 1]) {
-        expect(
-          buttons(f[directBoth], actor).filter((t) => t === "Obliterate"),
-        ).toHaveLength(1);
-        expect(bodies(f[gone], actor)).toEqual(["Personal"]);
-        expect(texts(f[gone], "article", actor)[1]).toContain(
-          "Message deleted",
-        );
-      }
-      expect(buttons(f[gone], 1)).not.toContain("Obliterate");
-    },
-    members(f) {
+    groupAccess(f) {
+      expect(texts(f[watched], "p")).toContain("Manage access in Members.");
+      expect(texts(f[watched], "p", 1)).not.toContain(
+        "Manage access in Members.",
+      );
       expect(buttons(f[main]).filter((t) => t === "Obliterate")).toHaveLength(
         2,
       );
       expect(buttons(f[main], 1)).not.toContain("Obliterate");
       expect(texts(f[deleted], "article")[1]).toContain("Bea");
-      expect(texts(f[stripped], "article")[1]).not.toContain("Bea");
-      expect(texts(f[stripped], "article", 1)[1]).not.toContain("You");
-    },
-    invite(f) {
-      expect(buttons(f[room])).toContain("Invite Bea");
-      expect(buttons(f[visitor], 1).some((t) => t.startsWith("Invite ")))
-        .toBe(false);
-      expect(buttons(f[directBoth]).some((t) => t.startsWith("Invite ")))
-        .toBe(false);
-      expect(buttons(f[offered])).not.toContain("Accept invitation");
-      expect(buttons(f[visitor], 1)).toContain("Accept invitation");
-    },
-    join(f) {
-      expect(roster(f[visitor], 1)).toEqual(["● Ada"]);
-      expect(buttons(f[accepted], 1)).not.toContain("Accept invitation");
-      expect(bodies(f[accepted])).toEqual([]);
-      for (const i of [accepted, invited]) {
-        expect(roster(f[i])).toEqual(["● Ada", "● Bea"]);
-      }
-    },
-    invitedSend(f) {
-      expect(bodies(f[invited])).toEqual(["I joined"]);
-      expect(texts(f[invited], "article")[0]).toContain("Bea");
-      expect(bodies(f[persisted])).toEqual(["I joined"]);
-    },
-    creator(f) {
-      for (const i of [room, next, third]) {
-        expect(roster(f[i])).toEqual(["● Ada"]);
-      }
-    },
-    alone(f) {
-      expect(texts(f[room], "h4")).toContain("Members · 1");
-      expect(bodies(f[room])).toEqual([]);
-      expect(buttons(f[room])).not.toContain("Accept invitation");
-    },
-    afterRefusal(f) {
-      expect(groups(f[denied])).toEqual(["› # Design studio"]);
-      expect(groups(f[one])).toEqual(["› # Design studio", "# One"]);
-      expect(groups(f[two])).toContain("# Two");
-    },
-    repeated(f) {
-      expect(groups(f[three])).toEqual([
-        "› # Design studio",
-        "# One",
-        "# Two",
-        "# Three",
-      ]);
-      expect(texts(f[next], "h2").at(-1)).toBe("Two");
-      expect(texts(f[third], "h2").at(-1)).toBe("Three");
-    },
-    consecutive(f) {
-      expect(groups(f[two], 1)).toEqual([
-        "# Design studio",
-        "# One",
-        "# Two",
-      ]);
-      expect(bodies(f[two], 1)).toEqual(["Personal"]);
-    },
-    catalog(f) {
-      expect(buttons(f[persisted]).slice(0, 6)).toEqual([
-        "# Design studio",
-        "● Amara",
-        "↗ Greenhouse",
-        "› # One",
-        "# Two",
-        "# Three",
-      ]);
-      expect(texts(f[group], "h2").at(-1)).toBe("Greenhouse");
-      expect(texts(f[direct], "h2").at(-1)).toBe("Amara");
-      expect(bodies(f[back])).toEqual(bodies(f[poll]));
-    },
-    creation(f) {
-      expect(groups(f[existing])).toEqual(["› # Design studio"]);
-      expect(groups(f[duplicate])).toEqual(groups(f[three]));
-      expect(groups(f[duplicate], 1).filter((t) => t === "# One"))
-        .toHaveLength(1);
-      expect(bodies(f[duplicate])).toEqual(bodies(f[back]));
+      expect(buttons(f[moderation])).toContain(
+        "Remove message and author details",
+      );
+      expect(buttons(f[moderation], 1)).not.toContain(
+        "Remove message and author details",
+      );
+      expect(texts(f[kept], "article")[1]).toContain("Bea");
     },
     counts(f) {
       for (const actor of [0, 1]) {
@@ -1244,23 +1063,6 @@ function chat(): Scenario {
       expect(bodies(f[closed])).toEqual(["Updated", "Second author"]);
       expect(bodies(f[closed], 1)).not.toContain("Different");
       expect(buttons(f[closed])).not.toContain("Close thread");
-    },
-    emptyWindow(f) {
-      for (const actor of [0, 1]) {
-        expect(bodies(f[next], actor)).toEqual([]);
-        expect(buttons(f[next], actor)).not.toContain(
-          "Show earlier messages",
-        );
-      }
-    },
-    newest(f) {
-      expect(bodies(f[before])).toEqual(run.slice(0, 30));
-      expect(bodies(f[recent])).toEqual(run.slice(1));
-      expect(buttons(f[recent])).toContain("Show earlier messages");
-    },
-    whole(f) {
-      expect(bodies(f[earlier])).toEqual(run);
-      expect(buttons(f[earlier])).not.toContain("Show earlier messages");
     },
     staleQuote(f) {
       expect(bodies(f[invalid])).toEqual(bodies(f[deleted]));
@@ -1282,9 +1084,9 @@ function chat(): Scenario {
     reader(f) {
       expect(buttons(f[quoting])).toContain("Cancel quote");
       expect(buttons(f[quoting], 1)).not.toContain("Cancel quote");
-      expect(buttons(f[direct])).not.toContain("Cancel quote");
-      expect(drafts(f[direct])).toEqual([""]);
-      expect(bodies(f[direct])).toEqual([]);
+      expect(buttons(f[persisted])).not.toContain("Cancel quote");
+      expect(drafts(f[persisted])).toEqual([""]);
+      expect(bodies(f[persisted])).toEqual(bodies(f[poll]));
     },
     refusals(f) {
       const prompt =
@@ -1307,18 +1109,10 @@ function chat(): Scenario {
       expect(buttons(f[replied], 1)).toContain("3 replies");
     },
     quoteRules(f) {
-      expect(bodies(f[wrong])).toEqual(bodies(f[other]));
-      expect(drafts(f[wrong])).toEqual(["main draft", "Wrong thread"]);
+      expect(bodies(f[wrong])).toEqual([...bodies(f[other]), "In thread"]);
+      expect(drafts(f[wrong])).toEqual(["main draft", ""]);
       expect(buttons(f[wrong])).toContain("Cancel quote");
-      expect(buttons(f[wrong])).toContain("3 replies");
-    },
-    room(f) {
-      expect(texts(f[saved], "article", 1)[0]).toContain("(edited)");
-      expect(bodies(f[saved], 1)).toEqual(["Updated"]);
-      expect(bodies(f[stale])).toContain("Second author");
-      expect(bodies(f[deleted])).not.toContain("Second author");
-      expect(texts(f[deleted], "blockquote")).toEqual(["Message deleted"]);
-      expect(texts(f[stripped], "article")[1]).toContain("Message deleted");
+      expect(buttons(f[wrong])).toContain("4 replies");
     },
     editor(f) {
       expect(buttons(f[swapped]).filter((t) => t === "Cancel edit"))
@@ -1327,7 +1121,7 @@ function chat(): Scenario {
         "Cancel editEditing “Answer”",
       );
       expect(buttons(f[canceled])).not.toContain("Save");
-      expect(bodies(f[canceled])).toEqual(bodies(f[stripped]));
+      expect(bodies(f[canceled])).toEqual(bodies(f[kept]));
     },
     sessions(f) {
       expect(drafts(f[separate])).toEqual(["main draft", ""]);
@@ -1352,16 +1146,6 @@ function chat(): Scenario {
         .toHaveLength(1);
       expect(buttons(f[other]).filter((t) => t === "Delete reply"))
         .toHaveLength(1);
-    },
-    windowSessions(f) {
-      expect(bodies(f[earlier], 1)).toEqual(run.slice(1));
-      expect(buttons(f[earlier], 1)).toContain("Show earlier messages");
-      expect(bodies(f[earlier], 1)).not.toEqual(bodies(f[earlier]));
-    },
-    windows(f) {
-      expect(bodies(f[third])).toEqual([]);
-      expect(bodies(f[reset])).toEqual(run.slice(1));
-      expect(buttons(f[reset])).toContain("Show earlier messages");
     },
     pin(f) {
       expect(bodies(f[poll], 1).at(-1)).toBe("Vote");
@@ -1410,7 +1194,7 @@ function topics(): Scenario {
     click("Unmention #3"),
     click(gamma),
   );
-  const self = after(click("Mention #3 Gamma"));
+
   const bad = after(click(alpha), enter("   ", 4), {
     ...post,
     refusal: "A comment needs text",
@@ -1418,8 +1202,11 @@ function topics(): Scenario {
   const comment = after(enter("  First  ", 4), post);
   const second = after(enter("Second", 4, 1), click("Post Comment", 1));
   const third = after(enter("Third", 4), post);
-  const middle = after(click("Retract comment", 0, 1));
-  const last = after(click("Retract comment", 1, 1));
+  const middle = after({
+    ...click("Retract comment", 0, 1),
+    refusal: "Only the author",
+  }, click("Retract comment", 1, 1));
+  const last = after(click("Retract comment", 0, 1));
   const invalid = after(enter("file:///local", 5), {
     ...click("Add link"),
     refusal: "Enter an HTTP or HTTPS URL",
@@ -1427,8 +1214,8 @@ function topics(): Scenario {
   const links = after(
     enter(" https://example.org/one ", 5),
     click("Add link"),
-    enter("http://example.org/two", 5),
-    click("Add link"),
+    enter("http://example.org/two", 5, 1),
+    click("Add link", 1),
   );
   const retracted = after(click("Retract link", 1, 1));
   const switched = after(enter("Pending", 4), click(beta));
@@ -1461,7 +1248,7 @@ function topics(): Scenario {
   const named = "#2 New beta · 0 comments";
   return {
     name: "Topics",
-    files: ["ui.tsx"],
+    files: ["ui.tsx", "board.ts", "audit.ts"],
     signers: [1, 2, 1],
     shared: {
       topics: [],
@@ -1517,8 +1304,8 @@ function topics(): Scenario {
       },
       shape(f) {
         expect(buttons(f[three])).toContain("Mention #1 Alpha");
-        expect(buttons(f[three])).toContain("Mention #2 Beta");
-        expect(buttons(f[edited])).toContain("Mention #2 New beta");
+        expect(buttons(f[three])).not.toContain("Mention #2 Beta");
+        expect(buttons(f[edited])).not.toContain("Mention #2 New beta");
       },
       initialBody(f) {
         expect(texts(f[opened], "p", 1)).toEqual([body]);
@@ -1572,14 +1359,13 @@ function topics(): Scenario {
         expect(buttons(f[inbound], 1)).toContain("#2 Beta");
         expect(buttons(f[two])).not.toContain("#1 Alpha");
         expect(buttons(f[two])).not.toContain("#3 Gamma");
+        expect(buttons(f[undone])).toContain("Mention #2 Beta");
+        expect(buttons(f[undone])).not.toContain("Mention #3 Gamma");
+        expect(buttons(f[undone])).not.toContain("#3 Gamma");
       },
       unmention(f) {
         expect(buttons(f[undone])).not.toContain("#2 Beta");
         expect(buttons(f[undone], 1)).toContain("#2 Beta");
-      },
-      self(f) {
-        expect(buttons(f[self])).toContain("Unmention #3");
-        expect(buttons(f[self])).not.toContain("#3 Gamma");
       },
       cold(f) {
         expect(texts(f[cold], "h2")).toEqual(["#1 Alpha"]);
@@ -1619,8 +1405,8 @@ function topics(): Scenario {
       },
       retract(f) {
         expect(texts(f[last], "small")).toEqual([
-          "Comment retracted by Ada",
           "Comment retracted by Bea",
+          "Comment retracted by Ada",
         ]);
         expect(texts(f[links], "code", 1)).toEqual([
           "https://example.org/one",
@@ -1675,10 +1461,293 @@ function topics(): Scenario {
 }
 
 /** The four installed UI entries and their observable acceptance scenarios. */
+const support = (file: string) =>
+  source("runtime/core/cf/tests/fixtures/parity/support/" + file);
+
+/** Exercise the same registrations as the native profile test, opening another Home session with only its shared rows and the owner's preferences. */
+async function profiles(cases: Map<string, Counterpart>) {
+  const s = home();
+  const modules = Object.fromEntries(
+    s.files.map((file) => [file, source("patterns/system/home/" + file)]),
+  );
+  const entry = "/main.tsx";
+  const context = { viewer: 1, issuer: 1, time: 0, utcDay: 1 };
+  const target = (displayName: string) => ({
+    profile: { principal: 1, displayName },
+  });
+  const ada = target("Ada"), bea = target("Bea");
+  const owner = { ...s.shared, ...s.preferences!(1) };
+  const report = await callbackTests();
+  runPlainProbe(createPatternProgram(modules, entry), entry, {
+    name: "Home",
+    inputs: () => ({ args: [], eventContext: context }),
+    observe(exports) {
+      const render = exports.Home;
+      if (typeof render !== "function") throw new Error("Missing Home");
+      const open = () =>
+        Object.assign(Object.create(owner), s.personal(1), { tab: "profile" });
+      let state = open();
+      const view = () => render(state, context);
+      const register = (t: ReturnType<typeof target>) => {
+        context.time++;
+        view().addProfile({
+          root: "cf://localhost/" + t.profile.displayName.toLowerCase() +
+            "/~root",
+          target: t,
+        });
+        owner.defaultProfile = state.defaultProfile;
+      };
+      const record = (name: string, check: () => void) => {
+        cases.set(name, {
+          plain: check,
+          rendered() {
+            expect(report.kind).toBe("Passed");
+            expect(report.tests.filter((t) => t.passed).map((t) => t.name))
+              .toContain("keeps registered profiles across Home sessions");
+          },
+        });
+      };
+      const empty = view().profile;
+      register(ada);
+      const first = view().profile;
+      record("create", () => {
+        expect(empty).toBeUndefined();
+        expect(first).toBe(ada);
+      });
+      state = open();
+      const restored = view().profile;
+
+      register(bea);
+      register(bea);
+      const second = view();
+      record("append", () => {
+        expect(restored).toBe(ada);
+        expect(second.profile).toBe(ada);
+        expect(second.profiles).toHaveLength(2);
+      });
+      view().chooseProfile({ profile: state.profiles[1] });
+      owner.defaultProfile = state.defaultProfile;
+      const choice = view().profile;
+
+      ada.profile.displayName = "Edited";
+      const edited = project(fixtureView(view()));
+      record(
+        "edit",
+        () => expect(edited.strong.map((e) => e.text)).toContain("Edited"),
+      );
+      register(target("Cleo"));
+      register(target("Dina"));
+      state = open();
+      const latest = view();
+      record("choose", () => {
+        expect(choice).toBe(bea);
+        expect(latest.profile).toBe(bea);
+        expect(latest.profiles.map((p: { address: string }) => p.address))
+          .toEqual(
+            ["ada", "bea", "cleo", "dina"].map((name) =>
+              "cf://localhost/" + name + "/~root"
+            ),
+          );
+      });
+    },
+  });
+}
+
+function manager(): Scenario {
+  const { steps, after } = script();
+  const complete = click("Complete");
+  const refused = after(
+    click("First tab"),
+    submit("Garden"),
+    click("Prepare"),
+    {
+      ...click("Unexpected grant"),
+      refusal: "Invitation differs from the reviewed proposal.",
+    },
+  );
+  const garden = after(complete);
+  const retry = after(complete);
+  const second = after(
+    click("Second tab", 1),
+    submit("School", 0, 1),
+    click("Prepare", 1),
+    click("Complete", 1),
+  );
+  const studio = after(submit("Studio"), click("Prepare"), complete);
+  const last = after(reload());
+  return {
+    name: "ManagerView",
+    files: ["manager.tsx"],
+    modules: {
+      "manager.tsx": support("manager.tsx"),
+      "starts.ts": source("patterns/system/fabrichat/starts.ts"),
+    },
+    signers: [1, 1],
+    seeds: [{
+      relation: "proposals",
+      singleton: false,
+      fields: { title: "", direct: false, session: 0 },
+    }],
+    shared: {
+      prepared: false,
+      proposals: [{ title: "", direct: false, session: 0 }],
+    },
+    preferences: () => ({
+      rooms: [],
+      requests: [],
+      sessions: 0,
+      recipient: undefined,
+    }),
+    personal: () => ({ name: "", selected: undefined, startSession: 0 }),
+    steps,
+    checks: {
+      unexpectedGrant(f) {
+        expect(texts(f[refused], "p")).toEqual([]);
+        expect(texts(f[refused], "code", 1)).toEqual([]);
+      },
+      startSession(f) {
+        expect(texts(f[garden], "small")).toEqual([
+          "cf://localhost/Garden/~root",
+          "None",
+        ]);
+        expect(texts(f[garden], "small", 1)).toEqual(["None", "None"]);
+        expect(texts(f[garden], "span")).toEqual(texts(f[garden], "h2"));
+        expect(texts(f[garden], "span")).not.toEqual(texts(f[garden], "h2", 1));
+      },
+      interleaved(f) {
+        expect(texts(f[studio], "small")).toEqual([
+          "cf://localhost/Studio/~root",
+          "cf://localhost/Garden/~root",
+        ]);
+        expect(texts(f[studio], "small", 1)).toEqual([
+          "cf://localhost/School/~root",
+          "None",
+        ]);
+        const first = texts(f[studio], "h2")[0],
+          second = texts(f[studio], "h2", 1)[0];
+        expect(first).not.toBe(second);
+        for (const actor of [0, 1]) {
+          expect(texts(f[studio], "span", actor)).toEqual([
+            first,
+            second,
+            first,
+          ]);
+        }
+      },
+      created(f) {
+        expect(texts(f[garden], "code")).toEqual([
+          "cf://localhost/Garden/~root",
+        ]);
+        expect(texts(f[garden], "p")).toEqual(["Group Garden"]);
+      },
+      afterRefusal(f) {
+        expect(texts(f[refused], "code")).toEqual([]);
+        expect(texts(f[refused], "p")).toEqual([]);
+        expect(texts(f[garden], "code")).toEqual([
+          "cf://localhost/Garden/~root",
+        ]);
+      },
+      alone(f) {
+        expect(texts(f[garden], "p", 1)).toEqual(["Group Garden"]);
+        expect(texts(f[garden], "h2", 1)).toEqual(["0"]);
+      },
+      creation(f) {
+        expect(texts(f[retry], "p")).toEqual(["Group Garden"]);
+        expect(texts(f[retry], "code")).toHaveLength(1);
+      },
+      consecutive(f) {
+        expect(texts(f[second], "p", 1)).toEqual([
+          "Group Garden",
+          "Group School",
+        ]);
+        expect(texts(f[second], "code")).toEqual([
+          "cf://localhost/Garden/~root",
+          "cf://localhost/School/~root",
+        ]);
+      },
+      repeated(f) {
+        expect(texts(f[last], "code")).toEqual(
+          ["Garden", "School", "Studio"].map((name) =>
+            "cf://localhost/" + name + "/~root"
+          ),
+        );
+      },
+      catalog(f) {
+        expect(texts(f[last], "p")).toEqual([
+          "Group Garden",
+          "Group School",
+          "Group Studio",
+        ]);
+      },
+    },
+  };
+}
+
+function directRoom(): Scenario {
+  const { steps, after } = script();
+  const joined = after(click("Join participants"));
+  const first = after(enter("Personal", 0, 0, "cf-textarea"), click("Send"));
+  const ready = after({ event: "profile", actor: 1, tag: "", text: "Bea" });
+  const member = after(click("Join participants", 1));
+  const answer = after(
+    enter("Private reply", 0, 1, "cf-textarea"),
+    click("Send", 1),
+    reload(),
+  );
+  const s = conversation(steps, [], {
+    creator(f) {
+      expect(texts(f[joined], "p", 1).some((t) => t.startsWith("● Ada"))).toBe(
+        true,
+      );
+    },
+    sender(f) {
+      for (const label of ["Edit", "Delete", "Obliterate"]) {
+        expect(buttons(f[first])).toContain(label);
+        expect(buttons(f[first], 1)).not.toContain(label);
+      }
+    },
+    join(f) {
+      expect(buttons(f[ready], 1)).toContain("Join participants");
+      expect(buttons(f[member], 1)).not.toContain("Join participants");
+      expect(texts(f[member], "p").some((t) => t.startsWith("● Bea"))).toBe(
+        true,
+      );
+    },
+    invitedSend(f) {
+      for (const actor of [0, 1]) {
+        expect(texts(f[answer], "cf-markdown", actor)).toEqual([
+          "Personal",
+          "Private reply",
+        ]);
+      }
+      expect(buttons(f[answer]).filter((t) => t === "Obliterate")).toHaveLength(
+        1,
+      );
+      expect(buttons(f[answer], 1)).not.toContain("Obliterate");
+      expect(buttons(f[answer], 1)).toContain("Edit");
+    },
+    invite(f) {
+      expect(texts(f[answer], "p")).not.toContain("Manage access in Members.");
+      expect(texts(f[answer], "p", 1)).not.toContain(
+        "Manage access in Members.",
+      );
+    },
+  });
+  s.shared.direct = "direct";
+  s.seeds!.push({ relation: "/PerSpace", fields: { direct: "direct" } });
+  return s;
+}
+
 const workloads = new Map([
   ["apps/lunch-poll", [poll]],
   ["apps/topics", [topics]],
-  ["system/fabrichat", [chat, attachmentComposer, roomIdentity]],
+  ["system/fabrichat", [
+    chat,
+    attachmentComposer,
+    timeline,
+    manager,
+    directRoom,
+  ]],
   ["system/home", [home]],
 ]);
 
@@ -1695,33 +1764,76 @@ export async function counterparts(path: string, bin: string) {
       cases.set(name, check);
     }
   }
+  if (path === "system/home") await profiles(cases);
   return cases;
 }
 
 async function execute(s: Scenario, path: string, bin: string) {
-  const modules = Object.fromEntries(
+  const modules = s.modules ?? Object.fromEntries(
     s.files.map((file) => [file, source("patterns/" + path + "/" + file)]),
   );
-  // The shipped catalog uses room keys as addresses within a single instance.
-  // Expose the stored keys and the independent per-user selection to both
-  // routes in the identity trace. Keep the full conversation uninstrumented.
-  if (s.observeRoomKeys) {
-    modules[s.files[0]] = modules[s.files[0]].replace(
-      "<h4>Conversations</h4>",
-      `<h4>Conversations</h4>
-       <code>{s.current}</code>
-       {s.rooms.map((room) => <code>{room.key}</code>)}`,
-    );
-  }
   const evaluated = plain(s, modules);
-  const lines = await run(bin, [], {
+  // The standalone deployment has no Home wish provider. The staged pattern
+  // stores issuer-attested records locally, so a missing profile is undefined
+  // and a present profile cannot be an unavailable external reference.
+  if (s.profile) {
+    const poll = s.name === "LunchPoll";
+    const file = poll ? "main.tsx" : "rows.tsx";
+    modules["test-profile.ts"] = support("test-profile.ts");
+    const wish = 'profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;';
+    expect(modules[file]).toContain(wish);
+    modules[file] = modules[file].replace(wish, "").replace(
+      poll ? "interface Poll {" : "interface Chat {",
+      poll
+        ? "interface Poll extends TestProfiles {"
+        : "interface Chat extends TestProfiles {",
+    );
+    for (
+      const f
+        of (poll ? ["main.tsx"] : ["main.tsx", "profile-view.ts", "rows.tsx"])
+    ) {
+      modules[f] =
+        'import {setTestProfile, type TestProfiles, type TestView} from "./test-profile.ts";\n' +
+        modules[f].replaceAll("InstanceRef<ProfileView>", "TestView").replace(
+          " || isUnavailable(profile.profile)",
+          "",
+        );
+    }
+    const tag = poll ? "<section>" : "<h4>Conversations</h4>";
+    const control = poll
+      ? '<cf-textarea id="test-profile" oncf-submit={setTestProfile(state)} />'
+      : '<cf-input id="test-profile" oncf-submit={setTestProfile(s)} />';
+    expect(modules["main.tsx"]).toContain(tag);
+    modules["main.tsx"] = modules["main.tsx"].replace(tag, tag + control);
+    if (!poll) {
+      modules["fabrifile.tsx"] = modules["../fabrifile/main.tsx"];
+      delete modules["../fabrifile/main.tsx"];
+      for (const file of ["main.tsx", "rows.tsx"]) {
+        modules[file] = modules[file].replace(
+          "../fabrifile/main.tsx",
+          "./fabrifile.tsx",
+        );
+      }
+    }
+  }
+  const profileTag = s.name === "LunchPoll" ? "cf-textarea" : "cf-input";
+  const request = {
     entry: s.files[0],
     modules,
     signers: s.signers,
-    profile: s.profile,
     seeds: s.seeds,
-    steps: s.steps,
-  });
+    steps: s.profile
+      ? [
+        { event: "profile", actor: 0, tag: profileTag, text: s.profile },
+        ...s.steps.map((step) =>
+          step.event === "profile" ? { ...step, tag: profileTag } : step
+        ),
+      ]
+      : s.steps,
+  };
+
+  const lines = await run(bin, [], request);
+  if (s.profile) lines.shift();
   const pins = s.name === "FabriChat" ? lines.pop() : undefined;
   const frames: Frame[] = lines.map((line) => JSON.parse(line));
   if (pins) frames[frames.length - 1].pinned = JSON.parse(pins);

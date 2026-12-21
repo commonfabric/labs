@@ -4,11 +4,12 @@
 use std::sync::Arc;
 
 use commonfabric_core_abi::session::{Closing, Open, Refused};
+use commonfabric_core_abi::space::Genesis;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_identity::{
-    Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, ReadAuthority,
-    ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target, verify_chain,
-    verify_principal_signature,
+    Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
+    ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
+    verify_chain, verify_cose, verify_sign1,
 };
 use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
@@ -22,6 +23,12 @@ pub trait Revocations: Send + Sync {
     /// Whether this provider needs the directory to establish local authority.
     fn local_only(&self) -> bool {
         false
+    }
+
+    /// Establishes a missing local Home with the issuer's signed genesis.
+    /// Remote revocation providers require an existing authority.
+    fn establish_home(&self, _genesis: &Genesis) -> HostResult<()> {
+        Err("Home unavailable".into())
     }
 
     fn revoked(&self, issuer: &MlDsa65Did, id: DelegationId, delegate: &MlDsa65Did)
@@ -76,9 +83,9 @@ impl Revocations for Local {
 impl Policy {
     pub(super) fn local() -> Self {
         Self {
-            represents_ms: 86_400_000,
+            represents_ms: 30 * 86_400_000,
             acts_for_ms: 3_600_000,
-            reads_for_ms: 86_400_000,
+            reads_for_ms: 30 * 86_400_000,
             revocations: Arc::new(Local::default()),
         }
     }
@@ -108,8 +115,14 @@ pub struct Provenance {
 
 /// The reviewed payload comes from the host's resolution of the action.
 pub struct Gesture<'a> {
+    /// The statement the gesture's signer signed. The signature covers the
+    /// `Sig_structure` of a `COSE_Sign1` whose payload is this statement, as
+    /// every other signature of the runtime does.
     pub payload: &'a [u8],
-    pub proof: &'a [u8],
+    /// The signer's public key. The signature does not cover it.
+    pub key: &'a [u8],
+    /// The signature alone.
+    pub signature: &'a [u8],
 }
 
 /// The resolved verb and its requirements, supplied by the host at each use.
@@ -131,7 +144,10 @@ pub struct Verified {
     pub(crate) mount_reuse: bool,
     pub(crate) validity: u64,
     pub(crate) interaction: Option<(u16, [u8; 32])>,
-    pub(crate) public_key: Arc<commonfabric_core_identity::PublicKey>,
+    /// The key the client signed its `open` with. A routed session has
+    /// one only when it carries a verified [`SessionBinding`]; an unsigned
+    /// routed session has none, so nothing it signs verifies here.
+    pub(crate) public_key: Option<Arc<commonfabric_core_identity::PublicKey>>,
     redaction: [u8; 32],
     stated_reads: bool,
     entries: Arc<std::sync::Mutex<std::collections::BTreeMap<Label, u32>>>,
@@ -140,6 +156,49 @@ pub struct Verified {
     read: Option<(ReadDelegation, ReadAuthority)>,
     links: Vec<Delegation>,
     policy: Option<Policy>,
+}
+
+/// The public keys one connection has presented (CONN-8). A later `open` on
+/// the connection names its signing key by thumbprint and does not send it
+/// again, and a delegation names its issuer by identifier. The server's own
+/// key goes the other way once, in the connection's first `welcome`
+/// (CONN-9).
+#[derive(Clone, Default)]
+pub struct Keys {
+    presented: std::collections::BTreeMap<MlDsa65Did, PublicKey>,
+    /// The identifier of each presented key, by the key's thumbprint.
+    thumbprints: std::collections::BTreeMap<[u8; 32], MlDsa65Did>,
+    welcomed: bool,
+}
+
+impl Keys {
+    /// Bounds what one connection makes the server hold.
+    const LIMIT: usize = 64;
+
+    fn present(&mut self, key: PublicKey) -> Result<(), Refused> {
+        let id = commonfabric_core_identity::did_from_public_key(&key);
+        self.thumbprints
+            .insert(commonfabric_core_identity::key_thumbprint(&key), id.clone());
+        self.presented.insert(id, key);
+        if self.presented.len() > Self::LIMIT {
+            return Err(Refused::Authentication);
+        }
+        Ok(())
+    }
+
+    fn get(&self, id: &MlDsa65Did) -> Option<PublicKey> {
+        self.presented.get(id).copied()
+    }
+
+    fn by_thumbprint(&self, thumbprint: &[u8]) -> Option<PublicKey> {
+        self.get(self.thumbprints.get(thumbprint)?)
+    }
+
+    /// Returns whether the connection has yet to receive a `welcome`, and
+    /// records that it now has one.
+    pub(super) fn first_welcome(&mut self) -> bool {
+        !std::mem::replace(&mut self.welcomed, true)
+    }
 }
 
 /// Verifies the challenge before doing any work on the presented chain.
@@ -151,49 +210,206 @@ pub fn verify_open(
     policy: Option<&Policy>,
     time: u64,
 ) -> Result<Verified, Refused> {
-    verify_session(open, None, challenge, policy, time, *host.redaction_key())
+    verify_further_open(host, open, &mut Keys::default(), challenge, policy, time)
 }
 
+/// Verifies an `open` for a router to attribute a routed session to: only
+/// an `open` with no delegation chain and no stated scope, whose signer is
+/// the principal acting as itself. `challenge` is the statement the client
+/// signed: `open_bytes` of the router's nonce, the identity its `challenge`
+/// named and the authority. Returns the principal, which the router stamps
+/// on each interconnect stream it opens for the session; the host serves
+/// the stream as [`direct`] does.
+pub fn verify_routed_open(open: &Open, challenge: &[u8]) -> Result<PrincipalId, Refused> {
+    if !open.chain.is_empty() || open.scope.is_some() {
+        return Err(Refused::Authentication);
+    }
+    // With no chain there is no policy to consult and no label to redact.
+    // A routed `open` is the first its connection presents, so it carries
+    // its key in full.
+    let verified = verify_session(
+        open,
+        None,
+        None,
+        &mut Keys::default(),
+        challenge,
+        None,
+        super::now(),
+        [0; 32],
+    )?;
+    Ok(PrincipalId(verified.principal().digest()))
+}
+
+/// The session of `principal` acting as itself, as [`verify_routed_open`]
+/// verified it: what an `open` signed by `principal` with no delegation
+/// chain, no stated scope and no read grant verifies to.
+pub(crate) fn direct(
+    principal: PrincipalId,
+    policy: Option<&Policy>,
+    time: u64,
+    redaction: [u8; 32],
+) -> Result<Verified, Refused> {
+    let signer = MlDsa65Did::from_digest(principal.0);
+    let authority =
+        verify_chain(&[], &signer, None, time, |_| false).map_err(|_| Refused::Authentication)?;
+    Ok(Verified {
+        invocation: Default::default(),
+        renders: Default::default(),
+        live_edits: false,
+        restore_gap: false,
+        mount_reuse: false,
+        validity: 0,
+        interaction: None,
+        public_key: None,
+        redaction,
+        stated_reads: false,
+        entries: Default::default(),
+        signer,
+        authority,
+        read: None,
+        links: vec![],
+        policy: policy.cloned(),
+    })
+}
+
+/// Verifies an `open` on a connection that has presented `keys`. On success
+/// `keys` also holds the keys this `open` presented.
+pub fn verify_further_open(
+    host: &commonfabric_core_identity::SigningKey,
+    open: &Open,
+    keys: &mut Keys,
+    challenge: &[u8],
+    policy: Option<&Policy>,
+    time: u64,
+) -> Result<Verified, Refused> {
+    verify_session(
+        open,
+        None,
+        None,
+        keys,
+        challenge,
+        policy,
+        time,
+        *host.redaction_key(),
+    )
+}
+
+/// On success, `keys` also holds the keys this `open` presented. A refused
+/// `open` leaves it as it was.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_session(
     open: &Open,
     reads_for: Option<&[u8]>,
+    home: Option<&Genesis>,
+    keys: &mut Keys,
     challenge: &[u8],
     policy: Option<&Policy>,
     time: u64,
     redaction: [u8; 32],
 ) -> Result<Verified, Refused> {
     let invalid = Refused::Authentication;
-    let signer = open.signing_key.parse().map_err(|_| invalid)?;
-    let public_key = verify_principal_signature(&open.signing_key, challenge, &open.signature)
-        .map_err(|_| invalid)?;
-    let stated = open
-        .scope
-        .as_deref()
-        .map(Scope::decode)
-        .transpose()
-        .map_err(|_| invalid)?;
-    if open.chain.len() > commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN {
+    let mut presented = keys.clone();
+    let public_key: PublicKey = match open.signing_key.as_slice().try_into() {
+        Ok(key) => key,
+        Err(_) => presented.by_thumbprint(&open.signing_key).ok_or(invalid)?,
+    };
+    let signer = verify_sign1(&public_key, challenge, &open.signature).map_err(|_| invalid)?;
+    presented.present(public_key)?;
+    for key in &open.keys {
+        presented.present(key.as_slice().try_into().map_err(|_| invalid)?)?;
+    }
+    let key_of = |id: &MlDsa65Did| presented.get(id);
+    let verified = verify_delegated(
+        signer,
+        public_key,
+        &open.chain,
+        open.scope.as_deref(),
+        reads_for,
+        home,
+        Some(&key_of),
+        policy,
+        time,
+        redaction,
+    )?;
+    *keys = presented;
+    Ok(verified)
+}
+
+/// Verifies a chain from `signer`, whose key is `public_key`, to the
+/// principal it acts for. With `key_of`, each delegation and the `reads_for`
+/// grant come without their issuer's key, as an `open` carries them, and
+/// `key_of` gives the key. Without it, each carries its own key, as the
+/// interconnect forwards them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_delegated(
+    signer: MlDsa65Did,
+    public_key: PublicKey,
+    chain: &[Vec<u8>],
+    scope: Option<&[u8]>,
+    reads_for: Option<&[u8]>,
+    home: Option<&Genesis>,
+    key_of: Option<KeyOf<'_>>,
+    policy: Option<&Policy>,
+    time: u64,
+    redaction: [u8; 32],
+) -> Result<Verified, Refused> {
+    let invalid = Refused::Authentication;
+    let stated = scope.map(Scope::decode).transpose().map_err(|_| invalid)?;
+    if chain.len() > commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN {
         return Err(invalid);
     }
-    let links = open
-        .chain
+    let links = chain
         .iter()
         .map(|bytes| {
-            let link = Delegation::decode(bytes).map_err(|_| invalid)?;
+            let link = match key_of {
+                Some(key_of) => Delegation::decode_detached(bytes, key_of),
+                None => Delegation::decode(bytes),
+            }
+            .map_err(|_| invalid)?;
             policy
                 .filter(|p| p.accepts(&link))
                 .map(|_| link)
                 .ok_or(invalid)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(g) = home {
+        let [link] = links.as_slice() else {
+            return Err(invalid);
+        };
+        if link.kind != Kind::Represents
+            || link.expires.is_none()
+            || link.scope != Scope::ALL
+            || stated.is_some()
+            || reads_for.is_some()
+            || g.space_id != link.issuer.digest()
+            || g.first_owner != g.space_id
+        {
+            return Err(invalid);
+        }
+    }
     let authority = verify_chain(&links, &signer, stated.as_ref(), time, |link| {
-        policy.is_none_or(|p| p.revoked(link))
+        let Some(p) = policy else { return true };
+        // The device proof and its one signed link have both passed. Only
+        // an unavailable index can need genesis. Always recheck it afterward.
+        if let Some(g) = home {
+            if let Some(revoked) = p.revocations.revoked(&link.issuer, link.id, &link.delegate) {
+                return revoked;
+            }
+            if p.revocations.establish_home(g).is_err() {
+                return true;
+            }
+        }
+        p.revoked(link)
     })
     .map_err(|_| invalid)?;
     let read = reads_for
         .map(|bytes| {
             let p = policy.ok_or(invalid)?;
-            let grant = ReadDelegation::decode(bytes).map_err(|_| invalid)?;
+            let grant = match key_of {
+                Some(key_of) => ReadDelegation::decode_detached(bytes, key_of),
+                None => ReadDelegation::decode(bytes),
+            }
+            .map_err(|_| invalid)?;
             if grant
                 .expires
                 .ok_or(invalid)?
@@ -220,7 +436,7 @@ pub(super) fn verify_session(
         mount_reuse: false,
         validity: 0,
         interaction: None,
-        public_key: Arc::new(public_key),
+        public_key: Some(Arc::new(public_key)),
         redaction,
         stated_reads: stated.is_some_and(|s| s.reads.is_some()),
         entries: Default::default(),
@@ -560,10 +776,10 @@ impl Verified {
                 .links
                 .last()
                 .map_or(self.principal(), |link| &link.delegate);
-            if self.authority.acts_for
-                || verify_principal_signature(signer.as_str(), gesture.payload, gesture.proof)
-                    .is_err()
-            {
+            let verified = gesture.key.try_into().is_ok_and(|key| {
+                verify_cose(key, gesture.payload, gesture.signature).is_ok_and(|key| key == *signer)
+            });
+            if self.authority.acts_for || !verified {
                 return Err(ReasonClass::Evidence);
             }
         } else if event.reviewed {

@@ -78,6 +78,31 @@ fn upgrade_record_and_plan_commit_together_or_neither_survives() {
     let id = follow(&mut store);
     let key = SigningKey::from_seed(&[91; 32]);
     let audit = upgrade(&key, id, 1);
+    use commonfabric_core_store::space::{
+        follow::ReleaseAdmission,
+        writer_audit::{WriterChange, WriterChanges, WriterGrant},
+    };
+    let approval = ReleaseAdmission {
+        record: audit.digest().unwrap(),
+        revision: 2,
+        actor: OWNER,
+        owner_applied: true,
+        provenance: None,
+        changes: WriterChanges::V1(vec![WriterChange {
+            relation: 1,
+            field: Some(2),
+            before: vec![WriterGrant::Reviewed(3)],
+            after: vec![WriterGrant::Paired {
+                handler: 3,
+                action: "Send".into(),
+                surface: "Room".into(),
+                integrity: vec!["Room".into()],
+            }],
+        }]),
+    };
+    let mut damaged = approval.changes.encode().unwrap();
+    damaged.push(0);
+    assert!(WriterChanges::decode(&damaged).is_err());
     let candidate = Instance {
         id: Id::from_bytes([30; 32]),
         plan: PlanHash([12; 32]),
@@ -106,7 +131,12 @@ fn upgrade_record_and_plan_commit_together_or_neither_survives() {
     assert!(
         store
             .write(|w| {
-                w.record_upgrade_record(key.did(), &audit, observation(None))?;
+                w.advance_with_admission(
+                    key.did(),
+                    &audit,
+                    observation(None),
+                    Some(approval.clone()),
+                )?;
                 w.install_root_candidate(candidate)?;
                 Err::<(), _>(Error::Format("Abort after cutover"))
             })
@@ -115,13 +145,26 @@ fn upgrade_record_and_plan_commit_together_or_neither_survives() {
     assert!(lookup(&store).is_none());
     assert!(store.list_upgrade_records(id).unwrap().is_empty());
     assert_eq!(store.list_follows().unwrap()[0].installed_number, 0);
+    assert_eq!(store.follow_history().unwrap().admissions().count(), 0);
+    let mut wrong = approval.clone();
+    wrong.record[0] ^= 1;
+    assert!(
+        store
+            .write(|w| w.advance_with_admission(key.did(), &audit, observation(None), Some(wrong)))
+            .is_err()
+    );
+    assert_eq!(store.follow_history().unwrap().admissions().count(), 0);
     store
         .write(|w| {
             w.install_root_candidate(candidate)?;
-            w.record_upgrade_record(key.did(), &audit, observation(None))
+            w.advance_with_admission(key.did(), &audit, observation(None), Some(approval.clone()))
         })
         .unwrap();
     assert_eq!(lookup(&store), Some(candidate));
+    assert_eq!(
+        store.follow_history().unwrap().admissions().next(),
+        Some(&approval)
+    );
     assert!(store.list_upgrade_records(id).unwrap() == [audit]);
     let installed = store.list_follows().unwrap()[0];
     assert_eq!(installed.installed_digest, Some([1; 32]));

@@ -1,9 +1,9 @@
-//! Permanent declaration IDs and the version 1 JSON contract in pattern-compiler.
+//! Permanent declaration IDs and the version 1 JSON lock contract.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use commonfabric_core_ir::plan::{LineageId, RelationId, SiteId};
+use commonfabric_core_ir::plan::{LineageId, RelationId, SiteId, UiTarget};
 use commonfabric_core_verify::upgrade::{LockScope, LockSnapshot};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 pub enum LockMode {
     Check,
 
-    /// Deterministic compatibility mode for the TypeScript compiler.
+    /// Deterministic lineage for reproducible fixture builds.
     Init,
 
     Update,
@@ -152,7 +152,7 @@ pub(crate) fn reachable<'a>(analysis: &'a crate::Analysis, entry: &'a str) -> BT
     seen
 }
 
-/// Matches the TypeScript compiler's default lineage over reachable pattern
+/// Derives a deterministic lineage from the names of reachable pattern
 /// bindings. Use `InitWithLineage` for independent saves.
 pub fn default_lineage(analysis: &crate::Analysis, entry: &str) -> String {
     let mut names: Vec<&String> = reachable(analysis, entry)
@@ -215,7 +215,7 @@ impl PlanLock {
         Ok(lock)
     }
 
-    /// Reads the TypeScript compiler's lock, preserving every reservation.
+    /// Reads a version 1 lock, preserving every reservation.
     pub fn parse(json: &str) -> Result<Self, LockError> {
         // Serde also accepts positional arrays for structs. JSON locks
         // require named objects even though the binary transport uses tuples.
@@ -246,6 +246,13 @@ impl PlanLock {
                 .get(key.strip_prefix("root-view:")?)
                 .copied()
         })
+    }
+
+    /// Selects the web presentation of a declaration without changing its default reservation.
+    pub fn web_view_id(&self, root: &str) -> Option<u32> {
+        [UiTarget::WEB, "[UI]"]
+            .into_iter()
+            .find_map(|key| self.views.active.get(&format!("{root}.{key}")).copied())
     }
 
     /// Writes two-space JSON and one terminal newline.

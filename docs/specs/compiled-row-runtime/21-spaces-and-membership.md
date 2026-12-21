@@ -49,7 +49,8 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   | First owner | The principal that holds the `owner` role when the space starts |
   | Root | The lineage of the pattern whose instance the space opens to, or none |
   | Created | The time the client made the statement |
-  | Signature | By the key that names the space |
+  | Space key | The public key that names the space: the space's identifier is derived from it. The signature does not cover it |
+  | Signature | A `COSE_Sign1` with a detached payload, as the proof of an `open` is ([CONN-8](17-connection-and-compatibility.md#opening-a-session)). The payload is the purpose `cf-space-genesis/v2` and the parts above the key, and that key signs it |
 
   In a home space the first owner is the person the space is named for.
   The root is fixed for the life of the space. The plan that runs for it
@@ -84,7 +85,11 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   so a second `create` finds nothing in its way.
 - **SPACE-7.** `create` is idempotent by the space's identifier. The same
   genesis sent again, on any session of the first owner, returns `created`
-  with the same content and changes nothing. A different genesis for an
+  with the same content and changes nothing. A server knows a genesis by
+  the digest of its statement. A space registered under the purpose
+  `cf-space-genesis/v1` is known by the digest of the same parts under that
+  purpose, and a genesis with those parts returns `created` for it. A
+  different genesis for an
   identifier that has a space, and any genesis from a principal that is
   not its first owner, is refused with the refusal a principal with no
   role gets. Two `create` messages with one genesis that arrive together
@@ -100,7 +105,8 @@ struct Genesis {
     first_owner: PrincipalId,
     root: Option<LineageId>,
     created_at_ms: u64,
-    signature: Signature,
+    space_key: [u8; 1952],
+    signature: [u8; 3309], // made with it, with no key ahead of it
 }
 
 enum CreateResult {

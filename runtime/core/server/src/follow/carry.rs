@@ -16,7 +16,8 @@ fn mapped(
     let bytes = core.replacement_map(lineage).ok()??;
     let (hash, statement) = bytes.split_first_chunk::<32>()?;
     let hash = PlanHash(*hash);
-    let Statement::Publication(publication) = SignedStatement::decode(statement).ok()?.statement
+    let Statement::Publication(publication) =
+        SignedStatement::decode_stored(statement).ok()?.statement
     else {
         return None;
     };

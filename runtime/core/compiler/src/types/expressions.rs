@@ -157,6 +157,7 @@ impl<'a> Checker<'a, '_> {
                 return Ok(f.ty.clone());
             }
             let owner = match &obj {
+                T::Parameter(_, Some(bound)) => return c.member((**bound).clone(), name, s),
                 T::Author(n) if n == "cfcAtom" && name == "user" => {
                     return Ok(T::Function(
                         vec![T::String].into(),
@@ -378,6 +379,9 @@ impl<'a> Checker<'a, '_> {
             }
         }
         let fields = want.as_ref().and_then(T::fields);
+        // Explicit fields can override a spread. Two explicit fields collide
+        // even when a spread separates them.
+        let mut declared = Set::new();
         for prop in &o.properties {
             match prop {
                 ObjectPropertyKind::SpreadProperty(sp) => {
@@ -386,13 +390,30 @@ impl<'a> Checker<'a, '_> {
                         .fields()
                         .ok_or_else(|| self.error(sp.span, "spread requires a record"))?;
                     self.budget.charge(&self.file, items.len())?;
-                    fs.extend(items.clone());
+                    if matches!(t, T::Instance(_)) {
+                        // An instance supplies only missing names. Explicit
+                        // fields win on either side of the delegate.
+                        for (name, field) in items {
+                            fs.entry(name.clone()).or_insert_with(|| field.clone());
+                        }
+                    } else {
+                        for key in items.keys() {
+                            if declared.contains(key) {
+                                return Err(self
+                                    .error(sp.span, &format!("spread overwrites field `{key}`")));
+                            }
+                        }
+                        fs.extend(items.clone());
+                    }
                 }
                 ObjectPropertyKind::ObjectProperty(p) => {
                     if p.method || p.kind != PropertyKind::Init {
                         return Err(self.bad(p.span, "write a data field"));
                     }
                     let k = self.property_key(&p.key)?;
+                    if !declared.insert(k.clone()) {
+                        return Err(self.error(p.span, &format!("duplicate field `{k}`")));
+                    }
                     let field = if let Some(f) = fields.and_then(|fs| fs.get(&k)) {
                         let mut field = f.clone();
                         let actual = self.checked(&p.value, &f.ty)?;
@@ -404,7 +425,13 @@ impl<'a> Checker<'a, '_> {
                             };
                         field
                     } else {
-                        if fields.is_some() && !matches!(k.as_str(), "[UI]" | "[TITLE]") {
+                        if fields.is_some()
+                            && !matches!(k.as_str(), "[UI]" | "[TITLE]")
+                            && !self
+                                .facts
+                                .presentations
+                                .contains_key(&(self.file.clone(), p.key.span().start))
+                        {
                             return Err(self.error(p.span, &format!("unexpected field {k}")));
                         }
                         let context = match (&*k, p.value.get_inner_expression()) {
@@ -425,6 +452,14 @@ impl<'a> Checker<'a, '_> {
                             actual.wide()
                         })
                     };
+                    if self
+                        .facts
+                        .presentations
+                        .contains_key(&(self.file.clone(), p.key.span().start))
+                        && !matches!(field.ty, T::View)
+                    {
+                        return Err(self.error(p.span, "expected JSX for a named presentation"));
+                    }
                     if k == "[TITLE]"
                         && (!p.computed
                             || !matches!(field.ty.present().wide(), T::String | T::Undefined))
@@ -485,8 +520,27 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(t.array())
     }
+    fn equality_overlap(&mut self, l: &Ty, r: &Ty) -> Result<bool> {
+        for (value, other) in [(l, r), (r, l)] {
+            // A literal need only fit the constraint to be a possible value
+            // of T. Distinct parameters with the same bound stay distinct.
+            let target = match value {
+                T::Literal(_) | T::Numeric(_) | T::IntLiteral(_) | T::Boolean(_) => {
+                    other.upper_bound()
+                }
+                _ => other,
+            };
+            if self.assignable(value, target)?
+                || matches!((value, target), (T::Literal(_), T::Text))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn binary(&mut self, op: &str, l: Ty, r: Ty, s: Span) -> Result<Ty> {
         let operand = |t: &Ty| {
+            let t = t.upper_bound();
             if matches!(op, "+" | "<" | ">" | "<=" | ">=") && t.string_enum() {
                 T::String
             } else {
@@ -495,9 +549,8 @@ impl<'a> Checker<'a, '_> {
         };
         let (a, b) = (operand(&l), operand(&r));
         match op {
-            "===" | "!==" if self.assignable(&l, &r)? || self.assignable(&r, &l)? || a == b => {
-                Ok(T::Bool)
-            }
+            "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
+            "===" | "!==" if a == b => Err(self.error(s, "compared literals have no overlap")),
             "<" | ">" | "<=" | ">=" if a == b && matches!(a, T::String | T::Number | T::Int) => {
                 Ok(T::Bool)
             }
@@ -516,12 +569,32 @@ impl<'a> Checker<'a, '_> {
         let ty = self.step(|c| c.expression(e, expected))?;
         let inner = e.get_inner_expression();
         let span = inner.span();
-        if ty == T::View
-            && matches!(
-                inner,
-                Expression::ConditionalExpression(_) | Expression::LogicalExpression(_)
-            )
-        {
+        let region = match inner {
+            Expression::ConditionalExpression(branch) if ty.nullable_view() => {
+                // Keep the inferred nullable type. Only literal null and
+                // view branches have a template representation.
+                let renderable = |arm: &Expression| {
+                    let span = arm.get_inner_expression().span();
+                    matches!(arm.without_parentheses(), Expression::NullLiteral(_))
+                        || matches!(
+                            self.facts
+                                .expressions
+                                .get(&(self.file.clone(), span.start, span.end)),
+                            Some(T::View)
+                        )
+                        || self
+                            .facts
+                            .regions
+                            .contains_key(&(self.file.clone(), span.start))
+                };
+                renderable(&branch.consequent) && renderable(&branch.alternate)
+            }
+            Expression::ConditionalExpression(_) | Expression::LogicalExpression(_) => {
+                ty == T::View
+            }
+            _ => false,
+        };
+        if region {
             self.facts
                 .regions
                 .insert((self.file.clone(), span.start), 1);
@@ -550,13 +623,12 @@ impl<'a> Checker<'a, '_> {
             BooleanLiteral(x) => T::Boolean(x.value),
             NumericLiteral(x) => T::Numeric(x.value.to_string()),
             StringLiteral(x) => T::Literal(literal(x)),
-            BigIntLiteral(n) => {
+            BigIntLiteral(n) => T::IntLiteral(
                 n.value
                     .as_str()
                     .parse::<i64>()
-                    .map_err(|_| c.error(s, "expected a signed 64-bit integer"))?;
-                T::Int
-            }
+                    .map_err(|_| c.error(s, "expected a signed 64-bit integer"))?,
+            ),
             NullLiteral(_) => T::Null,
             RegExpLiteral(_) => T::Regex,
             Identifier(id) => c.identifier(id)?,
@@ -601,7 +673,7 @@ impl<'a> Checker<'a, '_> {
                 let r = c.expr(&b.right, None)?;
                 let op = b.operator.as_str();
                 if matches!(op, "<" | ">" | "<=" | ">=" | "===" | "!==") {
-                    let literal = match (a.wide(), r.wide()) {
+                    let literal = match (a.upper_bound().wide(), r.upper_bound().wide()) {
                         (T::Int, T::Number) => Some(&b.right),
                         (T::Number, T::Int) => Some(&b.left),
                         _ => None,
@@ -626,13 +698,19 @@ impl<'a> Checker<'a, '_> {
                 if u.operator.as_str() == "-"
                     && matches!(u.argument.get_inner_expression(),BigIntLiteral(n) if n.value.as_str()=="9223372036854775808") =>
             {
-                T::Int
+                T::IntLiteral(i64::MIN)
             }
             UnaryExpression(u) => {
-                let t = c.expr(&u.argument, None)?.wide();
+                let argument = c.expr(&u.argument, None)?;
+                let t = argument.upper_bound().wide();
                 match u.operator.as_str() {
                     "!" => T::Bool,
-                    "-" if matches!(t, T::Number | T::Int) => t,
+                    "-" => match (u.argument.without_parentheses(), argument) {
+                        (NumericLiteral(n), _) => T::Numeric((0.0 - n.value).to_string()),
+                        (BigIntLiteral(_), T::IntLiteral(n)) => T::IntLiteral(-n),
+                        _ if matches!(t, T::Number | T::Int) => t,
+                        _ => return Err(c.error(s, "invalid unary operator")),
+                    },
                     "+" if t == T::Number => t,
                     "void" => T::Undefined,
                     _ => return Err(c.error(s, "invalid unary operator")),
@@ -712,9 +790,11 @@ impl<'a> Checker<'a, '_> {
                         .as_simple_assignment_target()
                         .ok_or_else(|| c.bad(s, "write a single assignment"))?,
                 )?;
-                let v = c.checked(&a.right, if t == T::Text { &T::String } else { &t })?;
+                let target = if t == T::Text { &T::String } else { &t };
+                let mut v = c.checked(&a.right, target)?;
                 if !matches!(a.operator.as_str(), "=" | "??=" | "||=" | "&&=") {
-                    c.binary(a.operator.as_str().trim_end_matches('='), t, v.clone(), s)?;
+                    v = c.binary(a.operator.as_str().trim_end_matches('='), t.clone(), v, s)?;
+                    c.require(&v, target, s)?;
                 }
                 if !a
                     .left
@@ -792,7 +872,10 @@ impl<'a> Checker<'a, '_> {
                     };
                     let mut f = Field::new(c.constant(&p.value)?);
                     f.readonly = true;
-                    fs.insert(c.property_key(&p.key)?, f);
+                    let key = c.property_key(&p.key)?;
+                    if fs.insert(key.clone(), f).is_some() {
+                        return Err(c.error(p.span, &format!("duplicate field `{key}`")));
+                    }
                 }
                 Ok(T::Record(fs.into()))
             }
@@ -800,6 +883,7 @@ impl<'a> Checker<'a, '_> {
             | Expression::NumericLiteral(_)
             | Expression::BooleanLiteral(_)
             | Expression::BigIntLiteral(_) => c.expr(e, None),
+            Expression::UnaryExpression(u) if negative_number_literal(u) => c.expr(e, None),
             Expression::CallExpression(_) => c.expr(e, None),
             _ => Err(c.bad(e.span(), "as const requires a literal")),
         })
@@ -830,9 +914,14 @@ impl Ty {
     }
 }
 
-fn is_const(t: &TSType) -> bool {
+pub(crate) fn negative_number_literal(u: &UnaryExpression) -> bool {
+    u.operator.as_str() == "-" && matches!(u.argument, Expression::NumericLiteral(_))
+}
+
+pub(crate) fn is_const(t: &TSType) -> bool {
     let TSType::TSTypeReference(r) = t else {
         return false;
     };
-    matches!(&r.type_name,TSTypeName::IdentifierReference(i) if i.name=="const")
+    r.type_arguments.is_none()
+        && matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const")
 }

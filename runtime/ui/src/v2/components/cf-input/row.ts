@@ -1,5 +1,6 @@
 /** Shared cf-input rendering with scalar bindings for row hosts. */
 
+import { forwardActivation } from "@commonfabric/ui-handles";
 import { css, html } from "lit";
 import { property } from "lit/decorators.js";
 import { ifDefined } from "lit/directives/if-defined.js";
@@ -782,10 +783,15 @@ export class RowCFInput extends BaseElement {
 
     // Special handling for Enter key
     if (event.key === "Enter") {
-      this.emit("cf-submit", {
-        value: this.getValue(),
-        name: this.name,
-      });
+      forwardActivation(
+        this,
+        event,
+        new CustomEvent("cf-submit", {
+          detail: { value: this.getValue(), name: this.name },
+          bubbles: true,
+          composed: true,
+        }),
+      );
     }
   }
 

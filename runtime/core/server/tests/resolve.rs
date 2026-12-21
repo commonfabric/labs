@@ -660,7 +660,7 @@ use commonfabric_core_abi::{
 use commonfabric_core_server::{
     auth::{Auth, PROTOCOL},
     http::serve_directory,
-    lifecycle::open_bytes,
+    lifecycle::open_proof,
     protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, SubscribeMessage, ViewWindow},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -699,16 +699,14 @@ async fn open(addr: SocketAddr, n: u8, instance: [u8; 32]) -> Socket {
     else {
         panic!()
     };
-    let signature = key(n)
-        .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-        .unwrap()
-        .to_vec();
+    let signature = open_proof(&key(n), &nonce, &identity, &addr.to_string()).unwrap();
     let data = Control::Open(Open {
         kind: ClientKind::Row,
         understands: requires,
         requires: vec!["base".into()],
         client_nonce: [n; 16],
-        signing_key: key(n).did().to_string(),
+        keys: vec![],
+        signing_key: key(n).public_key().to_vec(),
         signature,
         chain: vec![],
         scope: None,
@@ -1046,9 +1044,10 @@ fn bounded_owner() -> commonfabric_core_server::lifecycle::chain::Verified {
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [7; 16],
-        signing_key: signer.did().to_string(),
-        signature: signer.try_sign(b"scope").unwrap().to_vec(),
-        chain: vec![link.encode().unwrap()],
+        keys: vec![link.issuer_key.to_vec()],
+        signing_key: signer.public_key().to_vec(),
+        signature: signer.try_sign1(b"scope").unwrap(),
+        chain: vec![link.encode_detached().unwrap()],
         scope: None,
         client: None,
     };

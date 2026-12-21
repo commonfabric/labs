@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 mod routing;
 pub use routing::Routing;
 
+/// The server accepts the first view address in field 15 of an engine open.
+pub const FIRST_VIEW: &str = "first-view";
+
 /// Requests one more challenge on an authenticated connection.
 pub const FURTHER: u8 = 30;
 
@@ -59,8 +62,19 @@ pub fn bind_first_session(identifiers: &mut [u8], id: &[u8; 32]) -> Option<()> {
     Some(())
 }
 
-/// Public key and signature size in the ML-DSA-65 principal wire form.
-pub const PROOF_BYTES: usize = 1952 + 3309;
+/// Size of an ML-DSA-65 public key in FIPS 204 `pkEncode` form.
+pub const PUBLIC_KEY_BYTES: usize = crate::cose::KEY_BYTES;
+
+/// Size of an ML-DSA-65 signature in FIPS 204 `sigEncode` form.
+pub const SIGNATURE_BYTES: usize = crate::cose::SIGNATURE_BYTES;
+
+/// Most keys one `open` presents beside its signing key: one for each of
+/// the four links a chain may hold and one for a read grant.
+pub const MAX_OPEN_KEYS: usize = 5;
+
+/// Size of a key's thumbprint (RFC 9679), which names a key the connection
+/// has presented.
+pub const THUMBPRINT_BYTES: usize = 32;
 pub type Nonce = [u8; 16];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,11 +101,32 @@ pub struct Open {
     pub understands: Vec<String>,
     pub requires: Vec<String>,
     pub client_nonce: Nonce,
-    pub signing_key: String,
+    /// The signer's public key, [`PUBLIC_KEY_BYTES`] long, from which the
+    /// server derives the signer's identifier. Where the connection has
+    /// presented that key before, this is the key's thumbprint,
+    /// [`THUMBPRINT_BYTES`] long.
+    pub signing_key: Vec<u8>,
+    /// A `COSE_Sign1` that [`crate::cose::sign1`] wrote, whose signature
+    /// that key made.
     pub signature: Vec<u8>,
+    /// Delegations without their issuers' keys. Each names its issuer by
+    /// identifier, and the connection presents that issuer's key once.
     pub chain: Vec<Vec<u8>>,
+    /// The public keys of issuers that the chain and the read grant name
+    /// and that this connection has not presented before, each
+    /// [`PUBLIC_KEY_BYTES`] long and in strictly increasing order.
+    pub keys: Vec<Vec<u8>>,
     pub scope: Option<Vec<u8>>,
     pub client: Option<ClientInfo>,
+}
+
+impl Open {
+    /// Adds a public key to `keys`, which stay distinct and in order.
+    pub fn present(&mut self, key: &[u8]) {
+        if let Err(at) = self.keys.binary_search_by(|held| held.as_slice().cmp(key)) {
+            self.keys.insert(at, key.to_vec());
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -144,6 +179,12 @@ pub enum Control {
         retry_window_ms: u64,
         limits: Limits,
         token: [u8; 32],
+        /// The deployment's public key, [`PUBLIC_KEY_BYTES`] long. A
+        /// connection's first `welcome` carries it and a later one does not.
+        server_key: Option<Vec<u8>>,
+        /// A `COSE_Sign1` that [`crate::cose::sign1`] wrote, whose signature
+        /// that key made. Its payload is detached: it is the statement of
+        /// the `welcome`.
         server_signature: Vec<u8>,
     },
     Refused {
@@ -194,12 +235,35 @@ impl<'a> Fields<'a> {
     fn array<const N: usize>(&self, tag: u8) -> Result<[u8; N]> {
         self.get(tag)?.try_into().map_err(|_| Error::Encoding)
     }
-    fn proof(&self, tag: u8) -> Result<Vec<u8>> {
-        let proof = self.get(tag)?;
-        if proof.len() != PROOF_BYTES {
+    fn exact(&self, tag: u8, len: usize) -> Result<Vec<u8>> {
+        let bytes = self.get(tag)?;
+        if bytes.len() != len {
             return Err(Error::Encoding);
         }
-        Ok(proof.to_vec())
+        Ok(bytes.to_vec())
+    }
+    /// A public key, or the thumbprint of a key the connection holds.
+    fn signing_key(&self, tag: u8) -> Result<Vec<u8>> {
+        let bytes = self.get(tag)?;
+        if bytes.len() != PUBLIC_KEY_BYTES && bytes.len() != THUMBPRINT_BYTES {
+            return Err(Error::Encoding);
+        }
+        Ok(bytes.to_vec())
+    }
+    /// An absent field holds no keys. A present one holds at least one.
+    fn keys(&self, tag: u8) -> Result<Vec<Vec<u8>>> {
+        let Some(bytes) = self.0.get(&tag) else {
+            return Ok(vec![]);
+        };
+        let keys: Vec<_> = bytes.chunks(PUBLIC_KEY_BYTES).map(<[u8]>::to_vec).collect();
+        if bytes.is_empty()
+            || bytes.len() % PUBLIC_KEY_BYTES != 0
+            || keys.len() > MAX_OPEN_KEYS
+            || keys.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(Error::Encoding);
+        }
+        Ok(keys)
     }
     fn names(&self, tag: u8) -> Result<Vec<String>> {
         self.read(tag, |r| {
@@ -246,8 +310,8 @@ impl Control {
         let (kind, mut reader) = Reader::message(bytes)?;
         let last_tag = match kind {
             13 => 5,
-            14 => 10,
-            15 => 12,
+            14 => 16,
+            15 => 15,
             16 => 3,
             17 => 1,
             18 | 19 => 2,
@@ -295,8 +359,13 @@ impl Control {
                     understands: f.names(2)?,
                     requires: f.names(3)?,
                     client_nonce: f.array(4)?,
-                    signing_key: f.did(5)?,
-                    signature: f.proof(6)?,
+                    signing_key: f.signing_key(5)?,
+                    signature: {
+                        let proof = f.get(6)?;
+                        crate::cose::read_sign1(proof).ok_or(Error::Encoding)?;
+                        proof.to_vec()
+                    },
+                    keys: f.keys(16)?,
                     chain: f.read(7, |r| {
                         (0..r.count(4, 4)?)
                             .map(|_| {
@@ -340,7 +409,16 @@ impl Control {
                     })
                 })?,
                 token: f.array(6)?,
-                server_signature: f.proof(7)?,
+                server_key: f
+                    .0
+                    .contains_key(&15)
+                    .then(|| f.exact(15, PUBLIC_KEY_BYTES))
+                    .transpose()?,
+                server_signature: {
+                    let proof = f.get(7)?;
+                    crate::cose::read_sign1(proof).ok_or(Error::Encoding)?;
+                    proof.to_vec()
+                },
             },
             16 => Self::Refused {
                 reason: match f.array(1)? {
@@ -354,7 +432,7 @@ impl Control {
                 retry_after_ms: f.optional_u32(3)?,
             },
             17 => Self::Renew {
-                signature: f.proof(1)?,
+                signature: f.exact(1, SIGNATURE_BYTES)?,
             },
             18 => Self::Renewed {
                 expires: f.read(1, Reader::u64)?,
@@ -410,7 +488,7 @@ impl Control {
                 add(2, &features(&m.understands)?);
                 add(3, &features(&m.requires)?);
                 add(4, &m.client_nonce);
-                add(5, m.signing_key.as_bytes());
+                add(5, &m.signing_key);
                 add(6, &m.signature);
                 let mut w = Writer::payload();
                 w.len(m.chain.len())?;
@@ -440,6 +518,15 @@ impl Control {
                     write_text(&mut w, &client.build)?;
                     add(10, &w.finish());
                 }
+                if !m.keys.is_empty() {
+                    // The field holds the keys end to end with no lengths,
+                    // so two keys of other sizes could add up to a length
+                    // that a reader accepts.
+                    if m.keys.iter().any(|key| key.len() != PUBLIC_KEY_BYTES) {
+                        return Err(Error::Encoding);
+                    }
+                    add(16, &m.keys.concat());
+                }
                 14
             }
             Self::Welcome {
@@ -450,6 +537,7 @@ impl Control {
                 retry_window_ms,
                 limits,
                 token,
+                server_key,
                 server_signature,
             } => {
                 add(1, principal.as_bytes());
@@ -474,6 +562,9 @@ impl Control {
                 }
                 if let Some(p) = presence {
                     add(12, &p.encode()?);
+                }
+                if let Some(key) = server_key {
+                    add(15, key);
                 }
                 15
             }

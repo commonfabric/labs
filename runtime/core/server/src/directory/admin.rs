@@ -363,7 +363,7 @@ impl Live {
                         {
                             return Ok(None);
                         }
-                        crate::exec_core::install::initial_state(
+                        let mut state = crate::exec_core::install::initial_state(
                             store,
                             instance,
                             actor,
@@ -371,8 +371,9 @@ impl Live {
                             lock.as_deref().ok_or_else(invalid)?,
                             initial,
                         )
-                        .map(Some)
-                        .map_err(|_| invalid())
+                        .map_err(|_| invalid())?;
+                        resolved.add_root_collections(store, instance, &plan, actor, &mut state)?;
+                        Ok(Some(state))
                     },
                 )?;
                 return Ok(Value::Bytes(instance.instance_id.as_bytes().to_vec()));

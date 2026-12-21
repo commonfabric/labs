@@ -119,6 +119,96 @@ impl Read<'_> {
         }
     }
 
+    /// Only storage rows can survive the read. Rebuild the checked page
+    /// each time and bound the singleton state copied with it.
+    #[allow(clippy::too_many_arguments)]
+    fn page(
+        &self,
+        reader: &Evaluator,
+        view: ViewId,
+        display: &Clearance,
+        params: &[Datum],
+        labels: &mut LabelDictionary,
+        snapshot: &binding::Snapshot,
+        pages: &mut world::PageRows,
+        source: RelationId,
+        missing: &BTreeSet<RelationId>,
+        classes: &BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
+        inspected: &BTreeMap<RelationId, usize>,
+    ) -> binding::Result<Option<(commonfabric_core_exec::World, usize)>> {
+        if reader.world.rows.len() > world::PageRows::LIMIT || !missing.contains(&source) {
+            return Ok(None);
+        }
+        let plan = reader.plan();
+        let query = plan.views[&view].query;
+        let target = commonfabric_core_verify::reference_lookup(plan, query).map(|r| r.target);
+        if target.is_some_and(|r| r == source || !missing.contains(&r))
+            || missing.iter().any(|&r| r != source && Some(r) != target)
+        {
+            return Ok(None);
+        }
+        let Some(ids) = reader.instance_window_ids(view, display, params, labels, 16_777_216)
+        else {
+            return Ok(None);
+        };
+        let Some(bound) = missing
+            .iter()
+            .try_fold(reader.world.rows.len(), |bound, r| {
+                bound.checked_add(*inspected.get(r)?)
+            })
+        else {
+            return Ok(None);
+        };
+        let scope = self.host.reader(self.actor.principal, self.policy.instance);
+        let mut rows = Vec::new();
+        let mut references = BTreeMap::new();
+        let mut targets = BTreeSet::new();
+        for id in ids {
+            let Some(row) = pages.get(snapshot, key(plan, source), id.as_bytes())? else {
+                return Ok(None);
+            };
+            if target.is_some() {
+                for field in row.fields.values() {
+                    if let Stored::Ref(id) = field {
+                        targets.insert(*id);
+                    }
+                }
+            }
+            if !scope.visible(plan, source, &row) || references.insert(row.id, source).is_some() {
+                return Ok(None);
+            }
+            rows.push(confirmed_row(source, row));
+        }
+        if let Some(target) = target {
+            for id in targets {
+                let Some(row) = pages.get(snapshot, key(plan, target), &id)? else {
+                    return Ok(None);
+                };
+                if !scope.visible(plan, target, &row)
+                    || row.expiry.is_some_and(|t| t < self.policy.time as i64)
+                    || references.insert(row.id, target).is_some()
+                {
+                    return Ok(None);
+                }
+                if missing.contains(&target) {
+                    rows.push(confirmed_row(target, row));
+                }
+            }
+        }
+        let mut world = reader.world.clone();
+        Ok(client::update_rows(
+            &mut world,
+            self.policy,
+            plan,
+            rows,
+            classes,
+            &labels.public(),
+            &references,
+        )
+        .ok()
+        .map(|_| (world, bound)))
+    }
+
     fn check_existence(&self) -> HostResult<()> {
         if !crate::describe::visible(
             self.store,
@@ -196,6 +286,7 @@ impl Read<'_> {
                     .is_some(),
             )?;
             cold.controls.clone_from(&demand.controls);
+            cold.deferred.clone_from(&demand.deferred);
             let expected = self.project_at(
                 verified,
                 &mut cold,
@@ -249,8 +340,32 @@ impl Read<'_> {
                 0,
             )?;
         }
-        let (projection, worlds) = projection.split();
-        self.evaluate_at(verified, demand, projection, worlds, mode)
+        if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
+            let missing: BTreeSet<_> = demand
+                .deferred
+                .values()
+                .flatten()
+                .copied()
+                .filter(|r| !projection.loaded.contains(r) && !projection.activated.contains(r))
+                .collect();
+            if mode == ProjectionMode::Reference {
+                projection.activate(self, missing)?;
+            } else {
+                projection.inspect(self, missing)?;
+            }
+        }
+        loop {
+            let mut needed = BTreeSet::new();
+            let (current, worlds) = projection.split();
+            let output = self.evaluate_at(verified, demand, current, worlds, mode, &mut needed);
+            if needed.is_empty() {
+                return output;
+            }
+            // The short read can have put a missing-input result in this
+            // subscription's cache. Retry against complete collections.
+            demand.cache.park();
+            projection.activate(self, needed)?;
+        }
     }
 
     pub(super) fn evaluate(
@@ -262,7 +377,14 @@ impl Read<'_> {
     ) -> HostResult<world::Output> {
         self.check_existence()?;
         demand.targets_read.clear();
-        self.evaluate_at(verified, demand, projection, worlds, ProjectionMode::Live)
+        self.evaluate_at(
+            verified,
+            demand,
+            projection,
+            worlds,
+            ProjectionMode::Live,
+            &mut BTreeSet::new(),
+        )
     }
 
     fn evaluate_at(
@@ -272,6 +394,7 @@ impl Read<'_> {
         projection: &mut world::Projection,
         worlds: &mut Worlds,
         mode: ProjectionMode,
+        needed: &mut BTreeSet<RelationId>,
     ) -> HostResult<world::Output> {
         let historical = mode == ProjectionMode::Historical;
         if demand.position != self.policy.position {
@@ -301,7 +424,9 @@ impl Read<'_> {
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
-        let world = &mut projection.world;
+        // A viewer's derived response must never enter a reusable projection.
+        let mut joined = demand.join_responses.then(|| projection.world.clone());
+        let world = joined.as_mut().unwrap_or(&mut projection.world);
         let homes = self.roots.attach(self.actor, plan, world);
         homes.track(self.roots, self.actor, plan, self.policy, demand, false);
         if !plan.interface.text_contracts.is_empty() {
@@ -334,6 +459,32 @@ impl Read<'_> {
                 dictionary,
                 Some(&demand.wishes),
             )?;
+            let mut missing = Vec::new();
+            if demand.join_responses {
+                // ProviderExpiry bounds reuse in the directory provider cache.
+                // After a Budget error the next publication or window read
+                // checks the current interval, even with unchanged rows.
+                demand.cache.park();
+                let (_, requests) = crate::directory::application::Responses {
+                    identity: self.identity,
+                    effects: &self.host.effects,
+                    can_write: &|installer| {
+                        role(installer, &self.roots.roles).is_some_and(Role::can_write)
+                    },
+                }
+                .join_responses(
+                    verified,
+                    self.policy,
+                    self.labels,
+                    &session,
+                    world,
+                    dictionary,
+                )
+                .ok_or("Cannot resolve demand response")?;
+                if !historical {
+                    missing = requests;
+                }
+            }
             let before_handles = demand.targets_read.len();
             let externals = provider::resolve_external_handles(
                 verified,
@@ -360,6 +511,9 @@ impl Read<'_> {
                 .iter()
                 .map(|p| commonfabric_core_exec::eval::constant_datum(p, &dictionary.public()))
                 .collect::<Vec<_>>();
+            // The wire image includes empty slots for hidden lists. Only
+            // the template walk knows which queries actually ran.
+            let mut visited = BTreeSet::new();
             let mut result = demand.empty_views();
             let mut applied = BTreeMap::new();
             let mut view_id = request.view;
@@ -415,8 +569,14 @@ impl Read<'_> {
                 }
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
+                // The template walk returns only evaluator refusals. Carry a
+                // storage failure back to the enclosing snapshot unchanged.
+                let mut page_error = None;
                 let walk = views::walk(plan, request, |id, window| {
                     view_id = id;
+                    if !missing.is_empty() {
+                        visited.insert(id);
+                    }
                     step = "window";
                     let slot = window
                         .map(|w| views::window_id(plan, w))
@@ -424,6 +584,18 @@ impl Read<'_> {
                         .unwrap_or_default();
                     let view = &plan.views[&id];
                     let q = &plan.queries[&view.query];
+                    let missing_inputs = demand
+                        .deferred
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|r| {
+                            !historical
+                                && !projection.loaded.contains(r)
+                                && !projection.activated.contains(r)
+                        })
+                        .collect::<BTreeSet<_>>();
                     let mut evaluate = || {
                         let scoped;
                         let mut reader = &evaluator;
@@ -460,7 +632,9 @@ impl Read<'_> {
                                         // Hydration checks reference types against all
                                         // visible headers, including expired targets.
                                         // Singletons can have synthetic default rows.
-                                        (projection.loaded.contains(&r)
+                                        ((projection.loaded.contains(&r)
+                                            || projection.activated.contains(&r)
+                                            || missing_inputs.contains(&r))
                                             && !projection.expired.contains(&r)
                                             && !self
                                                 .policy
@@ -473,6 +647,41 @@ impl Read<'_> {
                             };
                             reader = &scoped;
                         }
+                        let page;
+                        let bounded;
+                        if !missing_inputs.is_empty() {
+                            let candidate = source
+                                .map(|relation| {
+                                    self.page(
+                                        reader,
+                                        id,
+                                        &display,
+                                        &params,
+                                        dictionary,
+                                        snapshot,
+                                        &mut projection.pages,
+                                        relation,
+                                        &missing_inputs,
+                                        &projection.classes,
+                                        &projection.inspected,
+                                    )
+                                })
+                                .transpose()
+                                .map_err(|error| {
+                                    page_error = Some(error);
+                                    Refusal::InvalidInput
+                                })?
+                                .flatten();
+                            let Some((rows, bound)) = candidate else {
+                                needed.extend(&missing_inputs);
+                                return Err(Refusal::Missing);
+                            };
+                            page = rows;
+                            bounded = reader
+                                .with_instance_page(&page, bound)
+                                .ok_or(Refusal::Missing)?;
+                            reader = &bounded;
+                        }
                         let source = source
                             .filter(|_| !restrict_index)
                             .map(|relation| indexed::Source::Sqlite(snapshot, key(plan, relation)));
@@ -481,7 +690,7 @@ impl Read<'_> {
                             classes: &projection.classes,
                         });
                         step = "read_view";
-                        let (output, mut packed) = super::window::project_view(
+                        let attempt = super::window::project_view(
                             reader,
                             request,
                             &display,
@@ -494,7 +703,11 @@ impl Read<'_> {
                             demand.projected_only,
                             demand.project_children,
                             Refusal::Refused,
-                        )?;
+                        );
+                        if attempt.is_err() {
+                            needed.extend(&missing_inputs);
+                        }
+                        let (output, mut packed) = attempt?;
                         if let Some(properties) = demand.text_properties.get(&id) {
                             step = "component_property";
                             redact_properties(
@@ -567,6 +780,11 @@ impl Read<'_> {
                         .ok_or(Refusal::Missing)?
                         .rows)
                 });
+                if let Some(error) = page_error {
+                    // Do not reuse the walk's placeholder refusal on retry.
+                    demand.cache.park();
+                    return Err(error);
+                }
                 if skipped.get() != 0 && !historical {
                     eprintln!(
                         "Row-set read skipped {} withheld contributors",
@@ -720,6 +938,10 @@ impl Read<'_> {
                     restore_editor(output, *column, control, default);
                 }
             }
+            if !historical {
+                window::retain_requests(plan, visited.iter().copied(), &mut missing);
+                demand.missing_requests = missing;
+            }
             Ok((result, applied, mounts))
         })();
         world.rows.extend(saved);
@@ -790,6 +1012,7 @@ fn retained_image(
 
     let store = read.store();
     let mut relations = demand.relations.clone();
+    demand.include_responses(plan, &mut relations);
     if demand.project_children {
         relations.extend(&demand.captures);
     }

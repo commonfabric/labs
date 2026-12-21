@@ -176,12 +176,6 @@ impl Schema<'_> {
                         }),
                         InvalidEventBinding,
                     )?;
-                    if let EventBindingTarget::Handler { handler } = event.target {
-                        require(
-                            !self.plan.interface.trusted_actions.contains_key(&handler),
-                            InvalidEventBinding,
-                        )?;
-                    }
                     self.event_binding(template, event, row, bound, EventSource::Guest)?;
                     if kind == b"empty" {
                         require(

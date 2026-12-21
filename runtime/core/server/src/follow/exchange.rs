@@ -3,10 +3,11 @@
 use super::*;
 use crate::{
     auth::{decode_hex, parse_did},
+    directory::create::Unavailable,
     peers::{Peer, Reply, Request},
 };
 use commonfabric_core_abi::material::{MaterialRequest, MaterialResponse};
-use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
+use commonfabric_core_identity::{PUBLIC_KEY_LEN, SIGNATURE_LEN, verify_signature};
 use serde::Deserialize;
 use std::net::{SocketAddr, TcpStream};
 
@@ -163,15 +164,17 @@ impl Config {
 
 impl Runtime {
     pub(super) fn operator(&self, body: &[u8]) -> HostResult<(SpaceId, Hash)> {
-        let (signed, sig) = body
+        // The command, then the signature alone, then the operator's key.
+        let (signed, proof) = body
             .split_at_checked(
                 body.len()
-                    .checked_sub(PRINCIPAL_SIGNATURE_LEN)
+                    .checked_sub(SIGNATURE_LEN + PUBLIC_KEY_LEN)
                     .ok_or("Missing signature")?,
             )
             .ok_or("Invalid signature")?;
+        let (sig, key) = proof.split_at(SIGNATURE_LEN);
         let data = signed
-            .strip_prefix(b"cf-row/wake-followers\0")
+            .strip_prefix(b"cf-row/wake-followers-v2\0")
             .ok_or("Invalid command")?;
         let (ids, address) = data.split_at_checked(136).ok_or("Short command")?;
         let principal = MlDsa65Did::from_digest(ids[32..64].try_into()?);
@@ -184,7 +187,9 @@ impl Runtime {
         {
             return Err("Refused operator command".into());
         }
-        verify_principal_signature(principal.as_str(), signed, sig)?;
+        if verify_signature(key.try_into()?, signed, sig)? != principal {
+            return Err("Refused operator command".into());
+        }
         Ok((source, ids[104..].try_into()?))
     }
 }
@@ -317,12 +322,13 @@ fn local_turn(
     held: Option<SpaceId>,
 ) -> Option<crate::directory::create::Turn> {
     match dir.available(source) {
-        Some(turn) => Some(turn),
-        None if held == Some(source) => None,
-        None => dir.following.runtime().handle.block_on(async {
+        Ok(turn) => Some(turn),
+        Err(Unavailable::Refused(_)) => None,
+        Err(Unavailable::Busy) if held == Some(source) => None,
+        Err(Unavailable::Busy) => dir.following.runtime().handle.block_on(async {
             tokio::select! {
                 _ = dir.stop.cancelled() => None,
-                result = tokio::time::timeout(TIMEOUT, dir.turn(source)) => result.ok(),
+                result = tokio::time::timeout(TIMEOUT, dir.turn(source)) => result.ok()?.ok(),
             }
         }),
     }
@@ -368,21 +374,25 @@ fn local(
 }
 
 fn viewer_proof(peer: &Peer, source: Hash, lineage: Hash, proof: &[u8]) -> Option<Hash> {
-    let (claim, sig) = proof.split_at_checked(40)?;
+    // The claim, then the signature alone, then the issuer's key.
+    let (claim, proof) = proof.split_at_checked(40)?;
+    let (sig, key) = proof.split_at_checked(SIGNATURE_LEN)?;
     let issuer = MlDsa65Did::from_digest(claim[..32].try_into().ok()?);
     let until = u64::from_le_bytes(claim[32..].try_into().ok()?);
     if until <= now() {
         return None;
     }
     let message = [
-        b"cf-row/releases/viewer\0".as_slice(),
+        b"cf-row/releases/viewer-v2\0".as_slice(),
         &peer.remote().digest(),
         &source,
         &lineage,
         claim,
     ]
     .concat();
-    verify_principal_signature(issuer.as_str(), &message, sig).ok()?;
+    if verify_signature(key.try_into().ok()?, &message, sig).ok()? != issuer {
+        return None;
+    }
     Some(issuer.digest())
 }
 
@@ -404,7 +414,8 @@ fn material(
     };
     let mut retired = BTreeSet::new();
     for r in records.iter().rev() {
-        let Statement::Publication(p) = SignedStatement::decode(&r.bytes).ok()?.statement else {
+        let Statement::Publication(p) = SignedStatement::decode_stored(&r.bytes).ok()?.statement
+        else {
             return None;
         };
         match p.action {
@@ -726,12 +737,10 @@ async fn local_source_waits_for_busy_source_turn_without_blocking_self() {
         first_owner: owner.did().digest(),
         created_at_ms: 1,
         root: None,
+        space_key: vec![],
         signature: vec![],
     };
-    genesis.signature = source_key
-        .try_sign(&genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    genesis.sign(&source_key).unwrap();
     assert!(matches!(
         directory
             .create(PrincipalId(owner.did().digest()), &genesis)
@@ -739,7 +748,7 @@ async fn local_source_waits_for_busy_source_turn_without_blocking_self() {
         CreateResult::Created { .. }
     ));
 
-    let turn = shared.turn(source_id).await;
+    let turn = shared.turn(source_id).await.unwrap();
 
     // Holding the source turn itself must return immediately instead of self-deadlocking.
     let self_check = shared.clone();

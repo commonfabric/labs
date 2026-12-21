@@ -18,6 +18,16 @@ specification. It reads test IDs from work packages and the execution plan's
 assignment table. For tests described only in prose,
 `floors/catalog-assignments.txt` lists the test ID and its work packages.
 
+## TLS clients
+
+Every Rust TLS client builds rustls with the aws-lc-rs provider alone, and
+offers the hybrid post-quantum group X25519MLKEM768 first, as that provider's
+default order in the locked rustls does. The ring provider has no post-quantum
+group. A test beside each client configuration checks its first group: in `cf`,
+`client`, `server`'s HTTP connectors, and the harness's `knowledge`, `model` and
+`web` crates. The `workloads` load test reuses `client`'s configuration. The
+server's interconnect chooses its own groups, as `server/README.md` describes.
+
 ## Native store recovery
 
 The native store counts both SQLite I/O and direct WAL validation reads on wake.

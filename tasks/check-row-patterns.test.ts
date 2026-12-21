@@ -12,20 +12,20 @@ import {
 import {
   collectAllPatternFiles,
   collectPatternFiles,
-  collectRowPatternFiles,
+  collectRowFiles,
   isPatternSource,
   REPO_ROOT,
 } from "./pattern-files.ts";
-import { collectPathsByScope } from "./typecheck.ts";
+import { checkGroup, collectPathsByScope } from "./typecheck.ts";
 
 describe("check-row-patterns", () => {
   const lunch = "patterns/apps/lunch-poll/main.tsx";
   const home = "patterns/system/home/main.tsx";
 
-  describe("collectRowPatternFiles()", () => {
+  describe("collectRowFiles()", () => {
     it("keeps the two compilers' source sets disjoint", async () => {
       const legacy = await collectAllPatternFiles(REPO_ROOT);
-      const rewrites = await collectRowPatternFiles(REPO_ROOT);
+      const { sources: rewrites } = await collectRowFiles(REPO_ROOT);
       expect(legacy.some((file) => file.startsWith("patterns-legacy/"))).toBe(
         false,
       );
@@ -44,7 +44,8 @@ describe("check-row-patterns", () => {
         dependencyLayerOf("patterns"),
       );
       const groups = await collectPathsByScope(REPO_ROOT);
-      expect(groups.get(ROW_PATTERNS_DIR)).toContain(ROW_PATTERNS_DIR);
+      expect(groups.has(ROW_PATTERNS_DIR)).toBe(true);
+      expect(groups.get(ROW_PATTERNS_DIR)).not.toContain(home);
     });
   });
 
@@ -54,6 +55,17 @@ describe("check-row-patterns", () => {
         rowImports(home, 'export type { X } from "../../apps/a.ts";')
       )
         .toThrow("later category");
+    });
+
+    it("checks test imports against the same category order", () => {
+      const test = "patterns/system/home/main.test.tsx";
+      const helper =
+        'import { test } from "@commonfabric/pattern-language/test";';
+      expect(rowImports(test, helper)).toEqual([]);
+      expect(() => rowImports(home, helper)).toThrow("external module");
+      expect(() => rowImports(test, 'import "../../apps/a.ts";')).toThrow(
+        "later category",
+      );
     });
 
     it("rejects unknown categories and paths outside the rewrite tree", () => {
@@ -96,7 +108,7 @@ describe("check-row-patterns", () => {
       }
     });
 
-    it("reports authoring errors before attempting native compilation", async () => {
+    it("reports the native diagnostic for a mistyped initializer", async () => {
       const root = await Deno.makeTempDir();
       try {
         const dir = join(root, ROW_PATTERNS_DIR, "dev");
@@ -105,7 +117,75 @@ describe("check-row-patterns", () => {
           join(dir, "main.ts"),
           'const count: number = "one";',
         );
-        await expect(checkRowPatterns(root)).rejects.toThrow("TS2322");
+        await expect(checkRowPatterns(root)).rejects.toThrow("[Type error]");
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    });
+
+    it("compiles scenarios even when no entry imports them", async () => {
+      const root = await Deno.makeTempDir();
+      try {
+        const dir = join(root, ROW_PATTERNS_DIR, "dev");
+        await Deno.mkdir(dir, { recursive: true });
+        await Deno.writeTextFile(
+          join(dir, "main.ts"),
+          `
+          import { pattern, type PatternState } from "@commonfabric/pattern-language";
+          export default pattern((s: PatternState<{ boxes: number }>) => ({ boxes: s.boxes }));
+        `,
+        );
+        await Deno.writeTextFile(
+          join(dir, "boxes.test.ts"),
+          `
+          import { test } from "@commonfabric/pattern-language/test";
+          import Bakery from "./main.ts";
+          export const boxes = test("reads the box count", (t) => {
+            const owner: number = t.owner("Ada");
+            const bakery = Bakery({ boxes: 2 });
+            return [owner.sees(bakery.boxes, 2)];
+          });
+        `,
+        );
+        await expect(checkRowPatterns(root)).rejects.toThrow("[LIFE-78]");
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    });
+
+    it("keeps a guest error out of native compilation", async () => {
+      const root = await Deno.makeTempDir();
+      try {
+        const dir = join(root, ROW_PATTERNS_DIR, "dev");
+        await Deno.mkdir(dir, { recursive: true });
+        await Deno.writeTextFile(join(dir, "guest.js"), "");
+        await Deno.writeTextFile(
+          join(dir, "guest.ts"),
+          `import type { PatternState } from "@commonfabric/pattern-language";
+          export type State = PatternState<{ boxes: number }>;
+          const n: number = "bad";`,
+        );
+        await Deno.writeTextFile(
+          join(dir, "main.ts"),
+          `
+          import { pattern, type PatternState } from "@commonfabric/pattern-language";
+          export default pattern((s: PatternState<{ boxes: number }>) => ({ boxes: s.boxes }));
+        `,
+        );
+        expect(await checkRowPatterns(root)).toEqual(["patterns/dev/main.ts"]);
+        const paths = (await collectPathsByScope(root)).get(ROW_PATTERNS_DIR)!;
+        const result = await checkGroup(
+          ROW_PATTERNS_DIR,
+          paths,
+          false,
+          Deno.execPath(),
+          root,
+        );
+        expect(result.success).toBe(false);
+        expect(result.output).toContain("TS2322");
+        expect(result.output).not.toContain("TS2307");
+        expect(result.output).toContain("guest.ts");
+        expect(result.output).not.toContain("main.ts");
       } finally {
         await Deno.remove(root, { recursive: true });
       }

@@ -182,6 +182,8 @@ struct Peer {
 
 /// Installed instances share verified plans and retain independent input bindings.
 pub struct BrowserBindings {
+    effects: Arc<crate::connectors::Registry>,
+    pending_requests: BTreeMap<SessionId, BTreeSet<u32>>,
     pages: Arc<cursor::Pages>,
     worker: Option<Arc<crate::directory::EngineWorlds>>,
     directory_image: Option<MemoryImage>,
@@ -222,7 +224,7 @@ fn subject(principal: PrincipalId) -> String {
     did(&principal.0)
 }
 
-fn partition(principal: PrincipalId) -> u32 {
+pub(crate) fn partition(principal: PrincipalId) -> u32 {
     u32::from_le_bytes(principal.0[..4].try_into().unwrap()).max(1)
 }
 
@@ -375,6 +377,48 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
     ]
 }
 
+/// Reserve the shapes alongside the writer's other classes. Only the
+/// executor attaches a witness after checking the writer and its evidence.
+pub(crate) fn certification_labels(
+    plan: &ExecutablePlan,
+    actor: PrincipalId,
+) -> impl Iterator<Item = Label> {
+    let private = private(&subject(actor)).confidentiality;
+    plan.policies
+        .values()
+        .filter_map(|policy| {
+            let mut names = policy
+                .condition(atom_kind::UI_ACTION)
+                .and_then(PolicyAtom::ui_contract)
+                .map(|contract| contract.required_event_integrity)
+                .unwrap_or_default();
+            if let Some(add) = policy.condition(atom_kind::ADD_INTEGRITY) {
+                names.extend(add.parameters.first()?.certifications()?);
+            }
+            names.sort();
+            names.dedup();
+            (!names.is_empty()).then(|| Label {
+                integrity: names
+                    .into_iter()
+                    .map(|policy_id| IntegrityAtom::PolicyCertified {
+                        policy_id,
+                        enforcer: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        })
+        .flat_map(move |label| {
+            [
+                Label {
+                    confidentiality: private.clone(),
+                    integrity: label.integrity.clone(),
+                },
+                label,
+            ]
+        })
+}
+
 fn claim(atom: IntegrityAtom) -> Label {
     Label {
         integrity: vec![atom],
@@ -406,7 +450,7 @@ pub(crate) fn empty(id: [u8; 32], owner: [u8; 32], partition: u32, indexes: &[In
     }
 }
 
-fn state_id(
+pub(crate) fn state_id(
     identity: &SpaceIdentity,
     lineage: LineageId,
     instance: [u8; 32],
@@ -430,6 +474,8 @@ fn state_id(
 impl BrowserBindings {
     fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
         Self {
+            effects: Default::default(),
+            pending_requests: Default::default(),
             admission: Arc::new(std::sync::RwLock::new(assets.clone())),
             assets,
             seed,
@@ -563,6 +609,9 @@ impl BrowserBindings {
         let mut initial = Vec::new();
         for (_, asset) in self.assets.installed_plans() {
             let plan = asset.installed.verified().executable();
+            for &writer in writers {
+                initial.extend(certification_labels(plan, writer));
+            }
             let rosters: BTreeSet<_> = self
                 .installations
                 .values()
@@ -1644,9 +1693,39 @@ impl BrowserBindings {
         let store = read.sequencer.store();
         let labels = &*read.labels;
         let mut required = BTreeSet::new();
+        let defer = self.installations[&policy.instance]
+            .selection
+            .directory
+            .is_some()
+            && demand.projected_only
+            && demand.prediction.is_empty()
+            && !demand.project_children
+            && demand.member_interfaces.is_empty()
+            && demand.wishes.is_empty()
+            // A demand rule can join a viewer-specific response before
+            // the template selects its visible lists.
+            && !plan.rules.values().any(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
+            && !self.has_instances(policy.instance)
+            && !collaborative::enabled(plan)
+            && plan.interface.field_scopes.is_empty();
         for &view in &demand.mounted {
             let def = &plan.views[&view];
             let mut relations = demand::collections(plan, def.inputs.iter().cloned());
+            if defer && !relations.is_empty() {
+                demand::include_targets(plan, &mut relations);
+                relations.retain(|&r| image.sequenced().relation(key(plan, r)).is_none());
+                if !relations.is_empty()
+                    && relations.iter().all(|r| {
+                        let relation = &plan.relations[r];
+                        relation.scope == Scope::PerSpace
+                            && !policy.inputs.values().any(|f| f.relation == *r)
+                            && demand::carries_instances(plan, relation) == Some(false)
+                    })
+                {
+                    demand.deferred.insert(view, relations);
+                    continue;
+                }
+            }
             if let Some(QueryNode {
                 operator: Operator::Scan { relation },
                 ..
@@ -1673,6 +1752,7 @@ impl BrowserBindings {
             }
             required.extend(relations);
         }
+        demand.include_responses(plan, &mut required);
         if demand.project_children {
             required.extend(&demand.captures);
         }
@@ -1702,10 +1782,7 @@ impl BrowserBindings {
             store,
             plan,
             required,
-            (!demand.remote.is_empty()
-                && !columns::private(plan)
-                && !self.installations[&policy.instance].selection.scoped())
-            .then_some(world::Hydration {
+            (!demand.remote.is_empty()).then_some(world::Hydration {
                 worlds: read.worlds,
                 query: &query,
                 verified: &verified,
@@ -1802,6 +1879,12 @@ impl BrowserBindings {
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )?;
         checked(peer.recipient.admit(&checked_first))?;
+        if !demand.missing_requests.is_empty() {
+            self.pending_requests
+                .entry(actor.id)
+                .or_default()
+                .insert(request.sub_id);
+        }
         self.publication
             .dependencies
             .lock()
@@ -2376,6 +2459,12 @@ impl BrowserBindings {
             }
             let mut handles = self.publication.dependencies.lock().expect("handle table");
             for (&sub, demand) in &peer.demand {
+                if !demand.missing_requests.is_empty() {
+                    self.pending_requests
+                        .entry(peer.actor.id)
+                        .or_default()
+                        .insert(sub);
+                }
                 handles.replace(
                     engine::Owner::Subscription(peer.actor.id, sub),
                     demand.targets_read.clone(),
@@ -3523,6 +3612,28 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn bind_effects(&mut self, effects: Arc<crate::connectors::Registry>) {
+        self.bindings.effects = effects;
+    }
+
+    pub(crate) fn take_pending_requests(&mut self) -> BTreeMap<SessionId, BTreeSet<u32>> {
+        std::mem::take(&mut self.bindings.pending_requests)
+    }
+
+    pub(crate) fn missing_requests(
+        &self,
+        id: SessionId,
+        sub: u32,
+    ) -> Option<(&BrowserSubscription, &[RuleId])> {
+        self.bindings
+            .peers
+            .get(&id)?
+            .demand
+            .get(&sub)
+            .filter(|d| d.withdrawn.is_none() && !d.missing_requests.is_empty())
+            .map(|d| (&d.subscription, d.missing_requests.as_slice()))
+    }
+
     pub(crate) fn projection_thread(&mut self) -> &mut Option<Arc<crate::directory::EngineWorlds>> {
         &mut self.bindings.worker
     }
@@ -3569,20 +3680,25 @@ impl ExecSpaceCore {
         id: SessionId,
         instance: [u8; 32],
         hash: PlanHash,
+        requested: ViewId,
     ) -> Option<crate::directory::application::Controls> {
         let plan = self.assets.installed_plan(hash)?.installed.verified();
-        let view = crate::http::root_view(plan.executable())?;
         let peer = self.bindings.peers.get(&id)?;
         if let Some(demand) = peer.demand.values().find(|d| {
             d.subscription.instance == instance
                 && d.subscription.plan == hash
-                && d.subscription.view == view
+                && requested == d.subscription.view
+                && crate::http::presentation(plan.executable(), d.subscription.view)
                 && d.withdrawn.is_none()
         }) {
             return Some(demand.control_values());
         }
         // A member window can bind its own template. Its parent controls
         // belong to a different field namespace.
+        let view = crate::http::web_view(plan.executable())?;
+        if requested != view {
+            return None;
+        }
         let member = Id::from_bytes(instance);
         peer.demand
             .iter()

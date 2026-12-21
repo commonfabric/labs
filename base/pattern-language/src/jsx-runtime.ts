@@ -58,6 +58,34 @@ type ControlEvent<Data> =
   | ((event: Data) => void)
   | ((event: undefined) => void);
 
+// The native declaration includes an open string alternative. Only its
+// literal names tell us whether the control sends a value or a check mark.
+type InputType = Extract<NativeIntrinsic["input"]["type"], Lowercase<string>>;
+type Checkable = "checkbox" | "radio";
+type ValueInput = Exclude<InputType, Checkable>;
+type IgnoreCase<T extends string> = T extends `${infer First}${infer Rest}`
+  ? `${First | Uppercase<First>}${IgnoreCase<Rest>}`
+  : "";
+type InputBinding =
+  | {
+    type?: ValueInput | Uppercase<ValueInput> | Capitalize<ValueInput>;
+    onInput?:
+      | ControlEvent<{ value: string; type: string }>
+      | Presence<string>
+      | Presence<{ value: string }>;
+  }
+  | {
+    type: IgnoreCase<Checkable>;
+    onInput?:
+      | ControlEvent<{ checked: boolean; type: string }>
+      | Presence<{ checked: boolean }>;
+  }
+  | {
+    onInput?:
+      | ControlEvent<{ type: string }>
+      | Presence<{ type: string; value?: never; checked?: never }>;
+  };
+
 /** A map location in degrees. */
 type MapPosition = { lat: number; lng: number };
 
@@ -109,9 +137,7 @@ export declare namespace JSX {
       | "rect"
       | "line"
     > {
-    input: Omit<NativeIntrinsic["input"], "onInput"> & {
-      onInput?: ((event: Event) => void) | Presence<string>;
-    };
+    input: Omit<NativeIntrinsic["input"], "onInput"> & InputBinding;
     div: Omit<NativeIntrinsic["div"], "onPointerMove"> & {
       onPointerMove?:
         | ((event: PointerEvent) => void)
@@ -335,7 +361,11 @@ export declare namespace JSX {
     rect: ShapeProps & Dimensions<"x" | "y" | "width" | "height" | "rx" | "ry">;
     line: ShapeProps & Dimensions<"x1" | "y1" | "x2" | "y2">;
     "cf-submit-input": NativeIntrinsic["cf-submit-input"] & {
-      onSubmit?: (event: { text: string }) => void;
+      onSubmit?: (event: {
+        text: string;
+        value: string;
+        detail: { value: string };
+      }) => void;
     };
     form: Omit<NativeIntrinsic["form"], "action"> & { onSubmit?: () => void };
     textarea: NativeIntrinsic["textarea"] & {

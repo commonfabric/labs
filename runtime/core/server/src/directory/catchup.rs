@@ -456,7 +456,9 @@ pub struct CatchupStep<'scope> {
 }
 
 impl CatchupStep<'_> {
-    /// A timeout can leave one unit in flight until the next resume.
+    /// Whether a worker slice is currently in flight. `resume` waits for each
+    /// slice to reach its checkpoint before returning, so this is `false` once
+    /// `resume` returns.
     pub fn running(&self) -> bool {
         self.running
     }
@@ -491,14 +493,14 @@ fn resume(
         permit.send(deadline)?;
         *running = true;
     }
-    match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(result) => {
-            *running = false;
-            result
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err("Catch-up worker stopped".into()),
-    }
+    // A slice runs under the turn that admitted it, and the caller's turn
+    // and pins end when this returns: wait for the slice to reach its
+    // checkpoint, however long past the deadline, so that nothing it
+    // writes or reads outlives them. The deadline bounds only whether a
+    // slice starts.
+    let result = result.recv().map_err(|_| "Catch-up worker stopped")?;
+    *running = false;
+    result
 }
 
 struct Turns {
@@ -1030,7 +1032,12 @@ mod tests {
         interrupt: bool,
         reserve: Option<std::sync::Weak<crate::directory::create::Shared>>,
         publishes: bool,
+        /// Pause the first persist, inside its transaction: say so, then
+        /// wait to be let go.
+        pause: Pause,
     }
+
+    type Pause = std::sync::Arc<std::sync::Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
 
     impl Projection {
         fn row(&self, id: u8, value: i64) -> Row {
@@ -1094,6 +1101,10 @@ mod tests {
         }
 
         fn persist(&self, _: SpaceId, w: &Writer<'_>, inputs: &[Refresh]) -> binding::Result<()> {
+            if let Some((entered, go)) = self.pause.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                go.recv().unwrap();
+            }
             for row in inputs[0].rows.values().flatten() {
                 if self.interrupt && row.id == [CHUNK as u8; 32] {
                     return Err(binding::Error::Format("Interrupted on second page"));
@@ -1137,6 +1148,7 @@ mod tests {
             interrupt: false,
             reserve: None,
             publishes: false,
+            pause: Default::default(),
         };
         let mut nodes = ids.map(|id| {
             let path = root.join(id[0].to_string());
@@ -1228,6 +1240,154 @@ mod tests {
             read.snapshot().get(engine.relation, &[0; 32])?,
             Some(engine.row(0, 1))
         );
+        Ok(())
+    }
+
+    /// A gated directory holding `SOURCE` and `HUB`, which projects it, both
+    /// admitted, swept in the budgeted background mode with `HUB` queued.
+    struct Gated {
+        directory: crate::directory::Directory,
+        gate: std::sync::Arc<crate::interconnect::GateTable>,
+        /// Says when the background worker's first persist has paused.
+        paused: mpsc::Receiver<()>,
+        /// Lets it go on.
+        go: mpsc::Sender<()>,
+    }
+
+    fn gated_projection(root: &std::path::Path) -> HostResult<Gated> {
+        let gate = std::sync::Arc::new(crate::interconnect::GateTable::default());
+        for id in [SOURCE, HUB] {
+            gate.open(&crate::auth::did(&id), 1);
+        }
+        let directory =
+            crate::directory::Directory::gated(root, Default::default(), Some(gate.clone()))?;
+        let ([source, hub], mut engine) = setup(root);
+        let path = |id| crate::directory::sharded_path(&root.join("data"), id).join("space.sqlite");
+        for node in [&source, &hub] {
+            std::fs::create_dir_all(path(node.id).parent().unwrap())?;
+            std::fs::rename(&node.path, path(node.id))?;
+        }
+        let (entered, paused) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        engine.pause = std::sync::Arc::new(std::sync::Mutex::new(Some((entered, wait))));
+        directory.bind_cold_projection(HUB, hub.inputs, engine)?;
+        let mut cold = directory.shared.cold.lock().unwrap();
+        cold.sweep.mode = BackgroundCatchup::Budgeted;
+        cold.sweep.advanced(
+            HUB,
+            &mut ExportMetrics {
+                parked: 2,
+                wakes: 1,
+                ..Default::default()
+            },
+            1,
+        );
+        drop(cold);
+        Ok(Gated {
+            directory,
+            gate,
+            paused,
+            go,
+        })
+    }
+
+    /// Sweeps the background queue on a thread of its own until it empties
+    /// or the returned flag is set; a hub the gate refuses stays queued.
+    fn sweep(
+        host: &std::sync::Arc<crate::directory::create::Shared>,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let host = host.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let sweeper = thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed)
+                && !host.cold.lock().unwrap().sweep.queue.is_empty()
+            {
+                let _ = host.cold.lock().unwrap().idle(&host);
+            }
+        });
+        (stop, sweeper)
+    }
+
+    /// A background slice can run past its budget. The projection's writes
+    /// do not drain while it does, so nothing it commits follows the drain:
+    /// once drained, the projection holds the slice's commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_background_slice_holds_its_projection_from_draining() -> HostResult<()> {
+        let root = tempfile::tempdir()?;
+        let Gated {
+            directory,
+            gate,
+            paused,
+            go,
+        } = gated_projection(root.path())?;
+        let (stop, sweeper) = sweep(&directory.shared);
+        paused.recv()?;
+        // A mover seals the projection while its slice is in a transaction.
+        let hub = crate::auth::did(&HUB);
+        gate.seal(&hub);
+        let mut drained = crate::interconnect::InterconnectGate::drained(&*gate, &hub);
+        assert!(
+            futures_util::poll!(&mut drained).is_pending(),
+            "the slice's turn holds the projection's writes open"
+        );
+        go.send(())?;
+        drained.await;
+        let path = crate::directory::sharded_path(&root.path().join("data"), HUB);
+        let read = ParkedRead::open(path.join("space.sqlite"))?;
+        let committed = read.snapshot().watermark(SOURCE, KEY)?;
+        drop(read);
+        // The sweep stops at the sealed projection; what it had committed is
+        // all there is.
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        sweeper.join().unwrap();
+        assert!(committed.is_some(), "the slice committed before the drain");
+        Ok(())
+    }
+
+    /// The open files under `dir`, as this process holds them.
+    fn open_under(dir: &std::path::Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+            .filter(|target| target.starts_with(dir))
+            .count()
+    }
+
+    /// Evicting a source a background job reads, even one paused inside a
+    /// slice of its projection, ends that job first: once eviction returns
+    /// the process holds no file of the source.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evicting_a_source_ends_the_background_jobs_that_read_it() -> HostResult<()> {
+        let root = tempfile::tempdir()?;
+        let Gated {
+            directory,
+            gate,
+            paused,
+            go,
+        } = gated_projection(root.path())?;
+        let source = crate::directory::sharded_path(&root.path().join("data"), SOURCE);
+        let (stop, sweeper) = sweep(&directory.shared);
+        paused.recv()?;
+        assert!(open_under(&source) > 0, "the job reads the source");
+        // The sweep makes no more passes once this slice ends, so only
+        // eviction can end the job, paused at its next checkpoint.
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        gate.seal(&crate::auth::did(&SOURCE));
+        let shared = directory.shared.clone();
+        let evicting = tokio::spawn(async move { shared.evict(SOURCE).await });
+        go.send(())?;
+        evicting.await??;
+        assert_eq!(
+            open_under(&source),
+            0,
+            "no file of the evicted source is open"
+        );
+        sweeper.join().unwrap();
+        assert_eq!(open_under(&source), 0);
         Ok(())
     }
 
@@ -1334,9 +1494,10 @@ mod tests {
                 first_owner: id,
                 root: None,
                 created_at_ms: 0,
+                space_key: vec![],
                 signature: vec![],
             };
-            g.signature = key.try_sign(&g.signing_bytes())?.to_vec();
+            g.sign(&key)?;
             directory.create(PrincipalId(id), &g)?;
             Ok(id)
         };
@@ -1354,6 +1515,7 @@ mod tests {
             interrupt: false,
             reserve: None,
             publishes: true,
+            pause: Default::default(),
         };
         for id in [source, hub, leaf] {
             let mut store = Store::open(path(id))?;

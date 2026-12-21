@@ -154,6 +154,18 @@ impl<'a> IngressReservations<'a> {
     }
 }
 
+/// Reserves and syncs the one identifier after the space's bound, for a
+/// host operation that holds the store with no admission open. A restore
+/// journal learns the new bound as admission next opens
+/// ([`IngressReservations::open`]), unless the host records it first.
+pub(crate) fn reserve_one(store: &mut Store) -> Result<IngressId> {
+    let next = reserved_bound(store)?
+        .checked_add(1)
+        .ok_or(Error::Format("Ingress identifiers are exhausted"))?;
+    persist_bound(store, next)?;
+    Ok(next)
+}
+
 /// Writes the reservation with the binding's durable commit protocol.
 fn persist_bound(store: &mut Store, bound: IngressId) -> Result<()> {
     store.write(|writer| {

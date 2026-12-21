@@ -259,6 +259,8 @@ describe("T-LANG-20", () => {
         "--locked",
         "--offline",
         "--quiet",
+        "--package",
+        "commonfabric-core-compiler",
         "--bin",
         "commonfabric-compiler",
         "--",

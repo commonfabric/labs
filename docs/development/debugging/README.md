@@ -3,8 +3,9 @@
 First identify the failing boundary. Keep the entry, lineage lock, viewer,
 address and first failing command with the report. Omit private keys.
 
-1. **Compilation.** Run `deno task check` for authoring types and
-   `deno task check-row-patterns` for native verification. Check imports,
+1. **Compilation.** Run `deno task check-row-patterns` for pattern types,
+   plans, locks and test scenarios. Run `deno task check` for iframe guests
+   and shared contracts. Check imports,
    category order and the first diagnostic against the
    [language](../../specs/compiled-row-runtime/02-pattern-language.md).
 2. **State.** Reproduce with `bin/cf test PATH --json`. Set `--root` to

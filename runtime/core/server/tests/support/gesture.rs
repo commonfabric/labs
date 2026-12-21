@@ -201,6 +201,8 @@ struct Viewer {
     view: View,
     request: u32,
     subscription: u32,
+    positions: Positions,
+    reviews: u64,
 }
 
 fn success(bytes: &[u8]) -> &[u8] {
@@ -234,6 +236,8 @@ impl Viewer {
             view: View::default(),
             request: first.request_id,
             subscription: first.sub_id,
+            positions: first.positions,
+            reviews: 0,
         };
         viewer.deliver(&ServerMessage::First(first));
         viewer
@@ -265,13 +269,22 @@ impl Viewer {
     }
 
     async fn frame(&mut self) -> FrameMessage {
-        let message = timeout(LIMIT, receive(&mut self.socket))
+        let mut message = timeout(LIMIT, receive(&mut self.socket))
             .await
             .expect("Missing server frame");
+        // A nonce consumes a directory sequence number but no core ordinal.
+        if let ServerMessage::Frame(frame) = &mut message {
+            frame.seq -= self.reviews;
+        }
         self.deliver(&message);
         let ServerMessage::Frame(frame) = message else {
             panic!("Expected a frame, got {message:?}")
         };
+        for delta in &frame.deltas {
+            if delta.sub_id == self.subscription {
+                self.positions = delta.positions;
+            }
+        }
         frame
     }
 
@@ -311,7 +324,7 @@ impl Viewer {
 
 /// A single installed space with independently authenticated viewers in caller order.
 pub struct Harness {
-    addr: SocketAddr,
+    pub(super) addr: SocketAddr,
     hash: PlanHash,
     root: u32,
     viewers: Vec<Viewer>,
@@ -549,8 +562,20 @@ impl Harness {
         self.viewers.len() - 1
     }
 
-    async fn start(dir: tempfile::TempDir, plan: CompiledPlan, signers: &[u8]) -> Self {
-        let (addr, stop, task) = installed::serve(dir.path()).await;
+    pub(super) async fn start(dir: tempfile::TempDir, plan: CompiledPlan, signers: &[u8]) -> Self {
+        Self::start_with_policy(dir, plan, signers, None).await
+    }
+
+    pub(super) async fn start_with_policy(
+        dir: tempfile::TempDir,
+        plan: CompiledPlan,
+        signers: &[u8],
+        policy: Option<commonfabric_core_server::directory::CreationPolicy>,
+    ) -> Self {
+        let (addr, stop, task) = match policy {
+            Some(policy) => installed::serve_with_policy(dir.path(), policy).await,
+            None => installed::serve(dir.path()).await,
+        };
         let root = plan.updated_lock.views.active[&format!("{}.[UI]", plan.root)];
         let hash = PlanHash(plan.plan_hash);
         let mut viewers = Vec::new();
@@ -567,6 +592,16 @@ impl Harness {
             providers: Default::default(),
             _dir: dir,
         }
+    }
+
+    /// Returns the mounted disclosure and the socket that displayed it.
+    #[allow(dead_code)]
+    pub(super) fn review(&mut self, actor: usize) -> Option<(Value, Positions, &mut Socket)> {
+        let viewer = &mut self.viewers[actor];
+        let target = viewer.renderer.request(b'R', &[]);
+        let target = serde_json::from_slice::<Option<Value>>(&target).unwrap()?;
+        viewer.reviews += 1;
+        Some((target, viewer.positions, &mut viewer.socket))
     }
 
     pub fn view(&self, index: usize) -> &View {
@@ -652,8 +687,13 @@ impl Harness {
     }
 
     pub async fn shutdown(self) {
+        self.stop().await;
+    }
+
+    pub(super) async fn stop(self) -> tempfile::TempDir {
         drop(self.viewers);
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
+        self._dir
     }
 }

@@ -7,8 +7,9 @@ import {
   didFromDigest,
   didFromPublicKey,
   type SigningKey,
-  verifyPrincipalSignature,
+  verifyCose,
 } from "../identity/mod.ts";
+import { PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH } from "../protocol/cose.ts";
 import {
   type Bytes,
   FrameReader,
@@ -100,7 +101,7 @@ export function sessionAnchor(
     text.encode(serverDid),
     fixed(challenge, 16),
     fixed(client, 16),
-    fixed(key, 1952),
+    fixed(key, PUBLIC_KEY_LENGTH),
   );
 }
 
@@ -228,11 +229,14 @@ export interface Target {
   handler: number;
   owningRow?: Bytes;
 }
-function target(t: Target) {
+function target(t: Target, exported = false) {
   return payload((w) => {
     w.bytes(fixed(t.instance));
     w.u32(t.handler);
-    option(w, t.owningRow, 32);
+    if (exported) {
+      check(!t.owningRow);
+      w.u8(2);
+    } else option(w, t.owningRow, 32);
   });
 }
 function readTarget(r: FrameReader): Target {
@@ -399,6 +403,7 @@ export interface Event extends Stamp {
   authority:
     | Review
     | { kind: "ordinary" }
+    | { kind: "export" }
     | { kind: "space"; surface: number }
     | { kind: "guest"; taint: Bytes };
 }
@@ -534,7 +539,11 @@ function unsigned(i: Interaction) {
   w.messageKind(i.kind === "seal" ? 40 : i.kind === "event" ? 41 : 42);
   w.u32(i.requestId);
   short(w, i.sessionSlot);
-  w.bytes(i.kind === "seal" ? fixed(i.spaceDigest) : fixed(i.spaceId, 1952));
+  w.bytes(
+    i.kind === "seal"
+      ? fixed(i.spaceDigest)
+      : fixed(i.spaceId, PUBLIC_KEY_LENGTH),
+  );
   if (i.kind === "seal") {
     writeLive(w, i.burst);
     w.u64(i.sealedAtMs);
@@ -556,6 +565,10 @@ function unsigned(i: Interaction) {
   w.bytes(data(i));
   const a = i.authority;
   switch (a.kind) {
+    case "export":
+      check(!i.target.owningRow && !i.afterBurstId && !i.sealedBurst);
+      w.u8(4);
+      break;
     case "ordinary":
       w.u8(0);
       break;
@@ -581,7 +594,7 @@ function unsigned(i: Interaction) {
 }
 export function encodeSigned(i: Signed) {
   const w = unsigned(i);
-  w.bytes(fixed(i.signature, 3309));
+  w.bytes(fixed(i.signature, SIGNATURE_LENGTH));
   return w.finishMessage();
 }
 function readAuthority(r: FrameReader): Event["authority"] {
@@ -606,6 +619,8 @@ function readAuthority(r: FrameReader): Event["authority"] {
       return { kind: "space", surface: r.u8() };
     case 3:
       return { kind: "guest", taint: r.blob() };
+    case 4:
+      return { kind: "export" };
     default:
       throw new TypeError("Invalid authority");
   }
@@ -626,7 +641,7 @@ function readAction(kind: number, r: FrameReader): Interaction {
   }
   const stamp = {
     ...common,
-    spaceId: r.bytes(1952),
+    spaceId: r.bytes(PUBLIC_KEY_LENGTH),
     branch: r.bool() ? r.u64() : undefined,
     clientEventId: r.blob(),
     eventSeq: r.u64(),
@@ -676,7 +691,7 @@ export function decodeSigned(bytes: Bytes): Signed {
   const { kind, body } = readEnvelope(bytes);
   const r = new FrameReader(body, "payload");
   const i = readAction(kind, r);
-  const signature = r.bytes(3309);
+  const signature = r.bytes(SIGNATURE_LENGTH);
   check(!r.endMessage((tag) => check(tag !== 6)).session);
   unsigned(i);
   return { ...i, signature };
@@ -735,13 +750,14 @@ export function signingPayload(
   }
   const body = cat(
     branch(i),
-    target(i.target),
+    target(i.target, a.kind === "export"),
     i.planHash,
     stamp,
     ordering(i),
     hash(data(i)),
   );
   switch (a.kind) {
+    case "export":
     case "ordinary":
       return cat(start("cf-event-v2"), body);
     case "guest":
@@ -762,7 +778,7 @@ export function sign(
 ): Signed {
   return {
     ...i,
-    signature: key.sign(signingPayload(i, anchor, sealTarget)).slice(1952),
+    signature: key.signCose(signingPayload(i, anchor, sealTarget)),
   };
 }
 export function verify(
@@ -786,13 +802,12 @@ export function verify(
     ) return false;
     if (reserved && i.sealedBurst) return false;
   }
-  return session.sessionSlot === i.sessionSlot && key.length === 1952 &&
-    i.signature.length === 3309 &&
-    verifyPrincipalSignature(
-      didFromPublicKey(key),
-      signingPayload(i, session.sessionAnchor, sealTarget),
-      cat(key, i.signature),
-    );
+  return session.sessionSlot === i.sessionSlot &&
+    verifyCose(
+        key,
+        signingPayload(i, session.sessionAnchor, sealTarget),
+        i.signature,
+      ) !== undefined;
 }
 
 export type Failure =
@@ -897,7 +912,7 @@ export function checkedWelcome(
 
 interface ReviewRow {
   label?: Bytes;
-  columns: Map<number, readonly Bytes[]>;
+  columns: Map<number, { labels: readonly Bytes[]; scalar?: string | Bytes }>;
 }
 
 interface ReviewWindow {
@@ -913,7 +928,9 @@ export class ReviewLabels {
   apply(bytes: Bytes, delta: boolean) {
     if (!delta) this.#windows.clear();
     if (!bytes.length) return;
-    for (const { view, template, edits } of projectionEdits(bytes, delta)) {
+    for (
+      const { view, template, edits } of projectionEdits(bytes, delta, "review")
+    ) {
       const key = view + "/" + template;
       const window: ReviewWindow = this.#windows.get(key) ??
         { rows: new Map() };
@@ -927,10 +944,21 @@ export class ReviewLabels {
         if (edit.label) row.label = edit.label.slice();
         for (const [column, field] of edit.fields) {
           if (field) {
-            row.columns.set(
-              column,
-              field.labels.map((label) => label.slice()),
-            );
+            // Match disclosure_text in exec/src/cfc/review.rs. A delivery
+            // can replace a scalar without changing any of its labels.
+            const value = field.value;
+            const scalar = value?.kind === "text" || value?.kind === "int" ||
+                value?.kind === "number" || value?.kind === "bool"
+              ? String(value.value)
+              // A principal carries the DID as an opaque UTF-8 index key.
+              // Compare its bytes without a lossy text conversion.
+              : value?.kind === "opaque"
+              ? value.value.slice()
+              : undefined;
+            row.columns.set(column, {
+              labels: field.labels.map((label) => label.slice()),
+              scalar,
+            });
           } else row.columns.delete(column);
         }
         window.rows.set(edit.id, row);
@@ -948,6 +976,7 @@ export class ReviewLabels {
       disclosed: Record<string, string>;
       planHash: string;
     },
+    source: "shown" | "confirmed" = "shown",
   ): Binding[] | undefined {
     if (!target.columns.size) return [];
     const window = this.#windows.get(target.view + "/" + target.template);
@@ -959,12 +988,21 @@ export class ReviewLabels {
     if (!row?.label) return;
     const result: Binding[] = [];
     for (const [name, column] of target.columns) {
-      const labels = row.columns.get(column);
-      if (!labels) return;
-      const records = [window.label, row.label, ...labels];
+      const field = row.columns.get(column);
+      if (!field) return;
+      const shown = target.disclosed[name];
+      if (shown === undefined) return;
+      const value = text.encode(shown);
+      if (source === "confirmed") {
+        const matches = field.scalar instanceof Uint8Array
+          ? same(field.scalar, value)
+          : field.scalar === shown;
+        if (!matches) return;
+      }
+      const records = [window.label, row.label, ...field.labels];
       result.push({
         name: text.encode(name),
-        value: text.encode(target.disclosed[name]),
+        value,
         threshold: Uint8Array.fromHex(target.planHash),
         label: payload((w) => {
           for (const record of records) w.blob(record);
@@ -1032,6 +1070,7 @@ export function signInvocation(
   eventSeq: bigint,
   requestId: number,
   reviewedSpace: boolean | "terminal" = false,
+  exported = false,
 ) {
   if (
     !request.planHash || (reviewedSpace && !!request.evidence) ||
@@ -1040,6 +1079,8 @@ export function signInvocation(
   ) throw new Error("Invalid signed event target");
   let authority: Event["authority"] = reviewedSpace
     ? { kind: "space", surface: reviewedSpace === "terminal" ? 2 : 1 }
+    : exported
+    ? { kind: "export" }
     : { kind: "ordinary" };
   let createdAtMs = BigInt(request.createdAtMs);
   if (request.evidence) {

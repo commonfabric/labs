@@ -89,7 +89,8 @@ impl SpaceInstance {
         VerifiedSigner::verify(
             crypto,
             session.session_signing_key,
-            &bytes,
+            &evidence.key,
+            &commonfabric_core_identity::cose::to_be_signed(&bytes),
             &evidence.signature,
         )
         .ok_or_else(invalid)?;

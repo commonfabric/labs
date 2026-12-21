@@ -58,7 +58,12 @@ impl Vectors {
         let mut bytes = hex::decode(hex).unwrap();
         match change {
             None => (),
-            Some("tampered") => *bytes.last_mut().unwrap() ^= 1,
+            Some("tampered") => {
+                // The last byte of the signature, which the key's byte
+                // string follows.
+                let at = bytes.len() - cose::KEY_ITEM_BYTES - 1;
+                bytes[at] ^= 1;
+            }
             Some("trailing") => bytes.push(0),
             Some("truncated") => {
                 bytes.pop();
@@ -67,8 +72,22 @@ impl Vectors {
                 return hex::decode(&self.proof[&name[6..]]).unwrap();
             }
             Some(name) => {
-                bytes.truncate(bytes.len() - PRINCIPAL_SIGNATURE_LEN);
-                bytes.extend(hex::decode(&self.proof[name]).unwrap());
+                let proof = hex::decode(&self.proof[name]).unwrap();
+                let payload = cose::SignedRecord::read(&bytes).unwrap().statement;
+                if proof.len() == SIGNATURE_LEN + PUBLIC_KEY_LEN {
+                    // Another signature and key take the record's places.
+                    let (signature, key) = proof.split_at(SIGNATURE_LEN);
+                    return cose::SignedRecord {
+                        statement: payload,
+                        signature: signature.try_into().unwrap(),
+                        key: key.try_into().unwrap(),
+                    }
+                    .encode();
+                }
+                // A proof of another form follows the payload as it is.
+                let end = cose::sign1_with_len(payload.len()) - 3 - SIGNATURE_LEN;
+                bytes.truncate(end);
+                bytes.extend(proof);
             }
         }
         bytes
@@ -171,8 +190,9 @@ fn shared_vectors() {
             .position(|s| s == link.issuer.as_str())
             .unwrap();
         let key = SigningKey::from_seed(&[index as u8 + 1; 32]);
+        assert_eq!(key.public_key(), &*link.issuer_key);
         assert_eq!(
-            key.try_sign_deterministic(&link.signing_bytes().unwrap())
+            key.try_sign_deterministic(&link.to_be_signed().unwrap())
                 .unwrap()
                 .as_slice(),
             link.signature
@@ -250,6 +270,70 @@ fn only_the_live_representative_can_sign_a_delegated_revocation() {
     assert!(proof.verify(&chain, 2, |_| false).is_err());
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+#[test]
+fn a_delegation_names_the_issuer_whose_key_signs_it() {
+    let issuer = SigningKey::from_seed(&[1; 32]);
+    let device = SigningKey::from_seed(&[2; 32]);
+    let link = Delegation::issue(
+        &issuer,
+        device.did().clone(),
+        Kind::Represents,
+        Scope::ALL,
+        0,
+        Some(500),
+    )
+    .unwrap();
+    link.verify(200).unwrap();
+
+    // Another key signs the same statement and travels beside it.
+    let mut substituted = link.clone();
+    *substituted.issuer_key = *device.public_key();
+    substituted.signature = device
+        .try_sign(&substituted.to_be_signed().unwrap())
+        .unwrap()
+        .to_vec();
+    assert_eq!(substituted.verify(200), Err(IdentityError::KeyMismatch));
+
+    // The issuer's signature in the ML-DSA context of its identifier.
+    let mut contextual = link.clone();
+    contextual.signature = issuer
+        .try_sign_hybrid(&link.to_be_signed().unwrap())
+        .unwrap()[PUBLIC_KEY_LEN..]
+        .to_vec();
+    assert_eq!(contextual.verify(200), Err(IdentityError::InvalidSignature));
+}
+
+/// A revocation that an earlier build wrote carries the earlier purpose, its
+/// key ahead of its signature, and a signature made in the ML-DSA context of
+/// the signer's DID. It is refused when it is read.
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+#[test]
+fn a_revocation_of_the_earlier_version_is_refused() {
+    let key = SigningKey::from_seed(&[3; 32]);
+    let record = Revocation::sign(&key, key.did().clone(), Target::Id([7; 16])).unwrap();
+    record.verify(&[], 200, |_| false).unwrap();
+    let bytes = record.encode().unwrap();
+    assert!(Revocation::decode(&bytes) == Ok(record));
+
+    let statement = [
+        b"cf-row/revocation\0".as_slice(),
+        key.did().as_str().as_bytes(),
+        &[0],
+        &[7; 16],
+    ]
+    .concat();
+    let earlier = [
+        &statement[..],
+        &key.try_sign_hybrid_deterministic(&statement).unwrap(),
+    ]
+    .concat();
+    // The purpose is three bytes longer, and the `COSE_Sign1` and the head
+    // of the key's byte string add sixteen.
+    assert_eq!(earlier.len() + 3 + 16, bytes.len());
+    assert!(Revocation::decode(&earlier).is_err());
+}
+
 #[test]
 fn rejects_noncanonical_sets_and_flags() {
     let did = MlDsa65Did::from_digest([4; 32]);
@@ -270,10 +354,16 @@ fn shared_read_and_chain_vectors() {
     for (name, statement) in extra.links {
         let bytes = hex::decode(&statement.bytes).unwrap();
         let key = SigningKey::from_seed(&[statement.signed_by + 1; 32]);
-        let (payload, proof) = bytes.split_at(bytes.len() - PRINCIPAL_SIGNATURE_LEN);
+        let cose::SignedRecord {
+            statement: payload,
+            signature,
+            key: signer,
+        } = cose::SignedRecord::read(&bytes).unwrap();
+        assert_eq!(signer, key.public_key());
         assert_eq!(
-            key.try_sign_deterministic(payload).unwrap().as_slice(),
-            proof
+            signature,
+            &key.try_sign_deterministic(&cose::to_be_signed(payload))
+                .unwrap()
         );
         if let Ok(grant) = ReadDelegation::decode(&bytes) {
             assert!(Delegation::decode(&bytes).is_err());
@@ -329,7 +419,9 @@ fn reads_for_requires_a_reader_scope_and_expiry() {
     assert_eq!(read.reads_for_principal, *key.did());
 
     let mut bytes = grant.encode().unwrap();
-    let kind = b"cf-row/delegation\0".len() + grant.id.len() + 2 * DID_LEN;
+    let payload = cose::SignedRecord::read(&bytes).unwrap().statement;
+    let start = cose::sign1_with_len(payload.len()) - 3 - SIGNATURE_LEN - payload.len();
+    let kind = start + b"cf-row/delegation-v2\0".len() + grant.id.len() + 2 * DID_LEN;
     assert_eq!(bytes[kind], 2);
     bytes[kind] = 3;
     assert!(ReadDelegation::decode(&bytes).is_err());

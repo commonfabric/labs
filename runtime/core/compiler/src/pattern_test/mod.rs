@@ -68,6 +68,11 @@ pub fn compile_test_bundle(
                 return Err(fail().into());
             }
             for d in &v.declarations {
+                if let Some(annotation) = &d.type_annotation {
+                    return Err(module
+                        .error(annotation.span, "omit the test binding's type annotation")
+                        .into());
+                }
                 if d.id.get_binding_identifier().is_none() {
                     return Err(fail().into());
                 }
@@ -271,7 +276,7 @@ impl Shapes<'_> {
             Ty::Literal(t) => Shape::Literal(String::from_utf16_lossy(&t.to_utf16())),
             Ty::Number | Ty::Numeric(_) => Shape::Number,
             Ty::Bool | Ty::Boolean(_) => Shape::Bool,
-            Ty::Int => Shape::Int,
+            Ty::Int | Ty::IntLiteral(_) => Shape::Int,
             Ty::Undefined | Ty::Void => Shape::Undefined,
             Ty::Principal => Shape::Principal,
             Ty::Blob => Shape::Blob,

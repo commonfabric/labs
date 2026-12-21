@@ -503,7 +503,7 @@ async fn welcome_sends_limits_only_to_sessions_listing_presence() {
     use commonfabric_core_server::{
         auth::{Auth, PROTOCOL},
         http::serve_directory,
-        lifecycle::{SessionConfig, open_bytes},
+        lifecycle::{SessionConfig, open_proof},
     };
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{
@@ -561,11 +561,9 @@ async fn welcome_sends_limits_only_to_sessions_listing_presence() {
             understands,
             requires: vec![],
             client_nonce: [1; 16],
-            signing_key: signer.did().to_string(),
-            signature: signer
-                .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-                .unwrap()
-                .to_vec(),
+            keys: vec![],
+            signing_key: signer.public_key().to_vec(),
+            signature: open_proof(&signer, &nonce, &identity, &addr.to_string()).unwrap(),
             chain: vec![],
             scope: None,
             client: None,
@@ -601,7 +599,13 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
     interface State { pointer:Presence<number>; saved:Default<number,0> }
     const move=handler<void,State>((_,s)=>{s.pointer=3;});
     const drop=handler<void,State>((_,s)=>{s.saved=3;s.pointer=undefined;});
-    export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><button onClick={move(s)}>move</button><button onClick={drop(s)}>drop</button>{present(s.pointer).map(e=><span>{e.own ? e.value : s.saved + e.value}</span>)}</div>}));
+    export const Board=pattern((s:PatternState<State>)=>({[UI]:<div>
+        <button onClick={move(s)}>move</button>
+        <button onClick={drop(s)}>drop</button>
+        <strong>{s.saved}</strong>
+        {present(s.pointer).length===0 && <p>Idle</p>}
+        {present(s.pointer).map(e=><span>{e.own ? e.value : s.saved + e.value}</span>)}
+    </div>}));
     "#;
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
@@ -649,6 +653,28 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
     let Change::Mount { instance, .. } = initial.changes[0] else {
         panic!("missing root")
     };
+    let (idle, key) = initial
+        .changes
+        .iter()
+        .find_map(|change| match change {
+            Change::ListInsert { list, key, .. } => Some((list.clone(), *key)),
+            _ => None,
+        })
+        .expect("empty room shows the idle message");
+    let value = Value::Number(3f64.to_bits());
+    let field = core.publications()[0].field;
+    core.replace_presence(1, field, vec![(17, [7; 32], value.clone())])
+        .unwrap();
+    let remote = core.tick(0.25).unwrap();
+    assert!(remote.changes.contains(&Change::ListRemove {
+        list: idle.clone(),
+        key
+    }));
+    core.replace_presence(1, field, vec![]).unwrap();
+    let empty = core.tick(0.5).unwrap();
+    assert!(empty.changes.iter().any(|c| {
+        matches!(c, Change::ListInsert { list, key: again, .. } if *list == idle && *again == key)
+    }));
     let click = |binding| Gesture {
         instance: InstanceRef::Explicit(instance),
         binding,
@@ -664,7 +690,11 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
             .iter()
             .any(|c| matches!(c, Change::ListInsert { .. }))
     );
-    let value = Value::Number(3f64.to_bits());
+    assert!(
+        drag.render
+            .changes
+            .contains(&Change::ListRemove { list: idle, key })
+    );
     let rooms = core.publications();
     assert_eq!(rooms.len(), 1);
     assert_eq!(rooms[0].value.as_ref(), Some(&value));
@@ -806,4 +836,210 @@ export default pattern((s: PatternState<{pointer: Presence<Point>}>) => ({
         "{:?}",
         updates.changes
     );
+}
+
+mod projected {
+    use super::fixture;
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_exec::{
+        Value as Runtime,
+        client::{BrowserCore, ConfirmedDelta, First, Frame, Gesture, views},
+        render::{Change, InstanceRef},
+    };
+    use commonfabric_core_ir::{
+        identity::Id,
+        plan::{InputId, Number, ViewId, decode_executable},
+    };
+    use commonfabric_core_kernel::Atom;
+    use commonfabric_core_store::schema::Value;
+
+    fn board(pointer_type: &str) -> (First, u32) {
+        let src = r#"
+import {handler, pattern, present, type Presence, type PatternState, type Default, UI} from "@commonfabric/pattern-language";
+type Pin = { label: string };
+interface State { pointer: Presence<POINT>; pins: Default<Pin[], []> }
+const point = handler<void, State>((_, s) => { s.pointer = 4; });
+export const Board = pattern((s:PatternState<State>) => ({
+  [UI]: <main>
+    <b>{present(s.pointer).length}</b><span>{s.pins.length}</span>
+    <button onClick={point(s)}>Point</button>
+  </main>
+}));"#;
+        let response = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), src.replace("POINT", pointer_type))].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        let root = &compiled.root;
+        let lock = &compiled.updated_lock;
+        let view = ViewId(lock.views.active[&format!("{root}.[UI]")]);
+        let pointer = plan.queries[&plan.views[&view].query]
+            .presence_fields(&plan)
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut first = fixture::baseline(&plan);
+        first.subscription.view = view;
+        first.subscription.space = vec![1; 32];
+        first.subscription.instance = vec![2; 32];
+        first.rows.clear();
+        for kind in ["input", "state"] {
+            if let Some(&id) = lock.exports.active.get(&format!("{kind}:{root}.pointer"))
+                && plan.inputs.contains_key(&InputId(id))
+            {
+                first.policy.inputs.insert(InputId(id), pointer.clone());
+            }
+        }
+        (first, pointer.field.0)
+    }
+
+    // The browser receives two checked numbers and no backing pin rows.
+    fn image(view: ViewId, count: f64) -> views::Image {
+        let number = |n: f64| views::Field {
+            wrapped: false,
+            value: Some(Value::Number(n.to_bits())),
+            labels: vec![Default::default()],
+            references: Default::default(),
+        };
+        let mut output = views::Output::default();
+        output.rows.push(views::Row {
+            id: Id::from_bytes([3; 32]),
+            label: Default::default(),
+            fields: [(0, number(0.)), (1, number(count))].into(),
+        });
+        [((view, 0), output)].into()
+    }
+
+    fn mount(first: First, image: &views::Image) -> BrowserCore {
+        let mut core = BrowserCore::default();
+        core.first_with_views(
+            first,
+            vec![],
+            vec![],
+            views::diff(&Default::default(), image),
+        )
+        .unwrap();
+        core
+    }
+
+    fn count(changes: &[Change], n: f64) {
+        let expected = Runtime::Number(Number::new(n));
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, Change::SetHole {value,..} if *value.value == expected)),
+            "{changes:?}"
+        );
+    }
+
+    fn withheld(changes: &[Change]) {
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, Change::Refused { event: None })),
+            "{changes:?}"
+        );
+        assert!(!changes.iter().any(|c| matches!(c, Change::SetHole { .. })));
+    }
+
+    #[test]
+    fn an_empty_room_does_not_release_a_private_count() {
+        let (first, _) = board("number");
+        let view = first.subscription.view;
+        let mut hidden = image(view, 9.);
+        hidden.get_mut(&(view, 0)).unwrap().rows[0]
+            .label
+            .confidentiality = vec![vec![Atom::User("other".into())]];
+        let mut core = mount(first, &hidden);
+        withheld(&core.tick(0.).unwrap().changes);
+    }
+
+    #[test]
+    fn a_missing_binding_does_not_prove_a_room_with_a_default_is_empty() {
+        let (mut first, _) = board("Default<number, 4>");
+        first.policy.inputs.clear();
+        let one = image(first.subscription.view, 1.);
+        let mut core = mount(first, &one);
+        withheld(&core.tick(0.).unwrap().changes);
+    }
+
+    #[test]
+    fn a_remote_entry_excludes_the_checked_count_until_the_room_clears() {
+        let (first, field) = board("number");
+        let view = first.subscription.view;
+        let one = image(view, 1.);
+        let mut core = mount(first, &one);
+        let initial = core.tick(0.).unwrap();
+        count(&initial.changes, 1.);
+        core.replace_presence(1, field, vec![(17, [7; 32], Value::Number(3f64.to_bits()))])
+            .unwrap();
+        let joined = core.tick(1.).unwrap();
+        withheld(&joined.changes);
+        assert!(
+            joined
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::Unmount { .. }))
+        );
+        core.frame_with_views(
+            Frame {
+                sequence: 2,
+                plans: vec![],
+                settlements: vec![],
+                deltas: vec![ConfirmedDelta {
+                    subscription: 1,
+                    space_position: 2,
+                    user_position: None,
+                    policy: None,
+                    request_id: None,
+                    window: None,
+                    edits: vec![],
+                }],
+            },
+            vec![],
+            [(1, views::diff(&one, &image(view, 2.)))].into(),
+        )
+        .unwrap();
+        assert!(core.tick(2.).unwrap().changes.is_empty());
+        core.replace_presence(1, field, vec![]).unwrap();
+        count(&core.tick(3.).unwrap().changes, 2.);
+    }
+
+    #[test]
+    fn an_unsupported_local_point_leaves_the_board_mounted_and_unpublished() {
+        let (first, _) = board("number");
+        let one = image(first.subscription.view, 1.);
+        let mut core = mount(first, &one);
+        let initial = core.tick(0.).unwrap();
+        count(&initial.changes, 1.);
+        let Change::Mount { instance, .. } = initial.changes[0] else {
+            panic!("expected mounted board")
+        };
+        let point = Gesture {
+            instance: InstanceRef::Explicit(instance),
+            binding: 0,
+            event_type: "click".into(),
+            handles: Default::default(),
+            payload: Default::default(),
+        };
+        assert!(matches!(
+            core.submit(point, 1.),
+            Err(commonfabric_core_exec::Refusal::Missing)
+        ));
+        assert!(core.publications()[0].value.is_none());
+        assert!(core.tick(2.).unwrap().changes.is_empty());
+    }
 }

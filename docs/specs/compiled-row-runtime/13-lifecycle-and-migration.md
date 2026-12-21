@@ -130,6 +130,17 @@ source with the plan.
   space installs because an instance is made from a pattern reference
   (DATA-72) is not a save, and what admits it is the write that makes the
   instance.
+  The same admission covers the complete writer declaration on retained
+  local targets (LABEL-103, §8.15.12). The upgrade report names the
+  targets and both sets of bindings. A change to just these declarations
+  requires no row work. A check or a branch rehearsal can show this
+  report without installing it. A merge checks live authority for the
+  operation it replays. The installation records the changes by target
+  with the authorizing event or follow, revision and both plan hashes
+  (§8.15.12). Save receipts, committed generation metadata and the
+  follow log retain the writer sets calculated at admission. A release
+  links the local decision to the signed upgrade record. Restoring that
+  decision preserves the approver and confers no new authority.
 - **LIFE-60.** A _successor version_ of the plan a space runs is a later
   plan of the same lineage that the lineage's publisher has published as a
   release. [Releases and following](25-releases-and-following.md) says
@@ -255,6 +266,18 @@ anything in this section.
   whole recovery is refused with a report.
 - **LIFE-25.** Undo and recovery reach as far back as the batch log is
   retained.
+- **LIFE-87.** A _rewind_ is a host operation on a space's files that no
+  server holds, such as a copy restored from a snapshot to reproduce the
+  space as it was. It writes every relation back to the latest retained
+  batch whose time is at most a given moment, in one forward batch, or to
+  the oldest retained batch if all are later, and says so. No owner
+  authorizes it and it acts for no member: its one input names the host,
+  a principal no key's digest is. Unlike a recovery's (LIFE-19, LIFE-24),
+  each row returns exactly as recorded, labels and integrity included,
+  with no floor checked, because its purpose is the earlier state itself.
+  Like a recovery it leaves the planes of grants, revocations, policies,
+  plans and pending effects as they are at the head. A host serving a
+  rewound copy configures no effect sinks, so no pending effect leaves.
 
 ### The transition
 

@@ -75,7 +75,13 @@ export const TrustedDisclaimerAckSurface = pattern((
           {TRUSTED_DISCLAIMER_RENDERED_EVIDENCE}
         </span>
         <span>{s.disclaimerText}</span>
-        <cf-button onClick={acknowledgeTrustedDisclaimer(s)}>
+        <cf-button
+          data-ui-pattern="TrustedDisclaimerAckSurface"
+          data-ui-event-integrity="TrustedDisclaimerAckSurface TrustedDisclaimerRenderedEvidence"
+          data-ui-action="TrustedAcknowledgeDisclaimer"
+          discloses={[s.disclaimerText]}
+          onClick={acknowledgeTrustedDisclaimer(s)}
+        >
           Acknowledge disclaimer
         </cf-button>
         <cf-card>

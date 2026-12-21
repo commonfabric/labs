@@ -1,5 +1,8 @@
 import { parseDid } from "@commonfabric/identity/peer";
+import { takeActivation } from "@commonfabric/ui-handles";
 
+import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
+import { PendingDisplays } from "./pending.ts";
 import { bindLink } from "./links.ts";
 import {
   bindGuest,
@@ -16,6 +19,7 @@ import type {
   RenderEvent,
   RenderIssue,
 } from "./change.ts";
+import { observeTransitions } from "./css.ts";
 import type {
   DomContainer,
   DomElement,
@@ -123,6 +127,7 @@ interface Region extends MountSlot {
 }
 
 interface List {
+  readonly windowId: number;
   readonly anchor: DomNode;
   readonly items: Map<ListKey, Mounted>;
 }
@@ -158,6 +163,44 @@ interface Editor {
 }
 
 const activations = new WeakMap<RenderEvent, () => boolean>();
+const boundClicks = new WeakSet<Event>();
+const reviewedClicks = new WeakSet<DomElement>();
+
+function repeatedEnter(event: Event) {
+  return typeof KeyboardEvent !== "undefined" &&
+    event instanceof KeyboardEvent &&
+    event.key === "Enter" && event.repeat;
+}
+
+/** Holding Enter must not generate another click on a reviewed control. */
+function preventRepeatedEnter(event: Event) {
+  if (repeatedEnter(event)) event.preventDefault();
+}
+
+/** Enter in an input can click its form's first submitter, a sibling. */
+function preventRepeatedSubmit(event: Event) {
+  if (
+    !repeatedEnter(event) || !(event.target instanceof HTMLInputElement) ||
+    !event.target.form
+  ) return;
+  for (const control of event.target.form.elements) {
+    if (
+      (control instanceof HTMLButtonElement ||
+        control instanceof HTMLInputElement) &&
+      control.type === "submit"
+    ) {
+      if (reviewedClicks.has(control)) event.preventDefault();
+      return;
+    }
+  }
+}
+
+/** Even an ordinary binding owns its click. Bubbling cannot authorize an ancestor. */
+function ownsClick(element: DomElement, event: Event) {
+  if (boundClicks.has(event)) return false;
+  boundClicks.add(event);
+  return ownsActivationPath(element, event);
+}
 
 /** Returns a local mount check only for an original browser activation. */
 export function activation(event: RenderEvent) {
@@ -227,16 +270,40 @@ export interface RendererOptions {
     plan: string,
   ) => Promise<void>;
 
+  /** Captures the confirmed disclosure while a browser control is pressed. */
+  readonly onReviewPress?: (
+    target: Parameters<NonNullable<RendererOptions["onReview"]>>[0],
+  ) => (() => boolean) | undefined;
+
   readonly onReview?: (target: {
     planHash: string;
     templateHash: string;
-    list?: { parent: TemplateKey; index: number };
+
+    /** Projection slot of the owning list, or zero for the subscription. */
+    windowId: number;
+
     handler: number;
     node: number;
+
+    /** Surface name from the signed template's constants. */
+    pattern: string;
+
+    /** Action name on this control. */
+    action: string;
+
+    /** Evidence names declared on the surface, in order. */
+    integrity: readonly string[];
+
     owningRow?: string;
     disclosed: Record<string, string>;
     view: number;
     columns: ReadonlyMap<string, number>;
+
+    /** A challenge protocol can prepare the binding before activation. */
+    onFocus: boolean;
+
+    /** Native submit events can originate outside the submitter. */
+    form: boolean;
   }) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
@@ -262,10 +329,25 @@ export interface RendererOptions {
   ) => (() => void) | undefined;
 }
 
+/** Local refusal before a component consumes the gesture or its draft. */
+export const changedReview = {
+  class: "guard",
+  detail: "The action changed. Review it and try again.",
+} as const;
+
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
+  readonly #presses?: ReviewPresses;
+
+  /** Several confirmed deliveries can share the next paint. */
+  validateReviewPresses() {
+    this.#presses?.validate();
+  }
+
+  readonly #pendingDisplays: PendingDisplays;
   readonly #document: DomHost;
   readonly #root: DomContainer;
+  readonly #observeTransitions: ReturnType<typeof observeTransitions>;
   readonly #options: RendererOptions;
   readonly #templates = new Map<string, Map<number, TemplateEntry>>();
   readonly #instances = new Map<InstanceId, Mounted>();
@@ -285,8 +367,19 @@ export class Renderer {
   ) {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
+    this.#pendingDisplays = new PendingDisplays(document, root);
+    this.#observeTransitions = observeTransitions(document);
     this.#root = root;
     this.#options = options;
+    if (options.onReviewPress && document === globalThis.document) {
+      this.#presses = new ReviewPresses(root, () => {
+        options.onRefused?.({
+          kind: "Refused",
+          event: undefined,
+          reason: changedReview,
+        });
+      });
+    }
     this.#startComposition = (event) => {
       this.#composing = event.target as DomNode | null;
     };
@@ -295,6 +388,11 @@ export class Renderer {
     };
     root.addEventListener("compositionstart", this.#startComposition, true);
     root.addEventListener("compositionend", this.#endComposition, true);
+  }
+
+  /** Presentation of submitted gestures until their outcomes arrive. */
+  get pendingDisplays() {
+    return this.#pendingDisplays;
   }
 
   /** Registers an immutable decoded template and its plan's constant table. */
@@ -322,6 +420,7 @@ export class Renderer {
     const issues: RenderIssue[] = [];
     this.#applying = true;
     try {
+      this.#pendingDisplays.suspend();
       for (const [changeIndex, change] of changes.entries()) {
         const fault = this.#apply(
           change,
@@ -332,6 +431,8 @@ export class Renderer {
       }
     } finally {
       this.#applying = false;
+      this.#pendingDisplays.resume();
+      this.#presses?.validate();
     }
     return issues;
   }
@@ -343,6 +444,7 @@ export class Renderer {
       throw new Error("Cannot dispose the renderer during a batch");
     }
     this.#disposed = true;
+    this.#presses?.dispose();
     this.#composing = null;
     this.#deferredWrites.clear();
     for (const root of this.#roots) this.#unmount(root);
@@ -495,6 +597,7 @@ export class Renderer {
       return this.#bindTemplate(
         blueprint,
         entry.definition,
+        entry.constants,
         instance,
         templateKey,
         cleanups,
@@ -514,6 +617,7 @@ export class Renderer {
   #bindTemplate(
     blueprint: Blueprint,
     definition: TemplateDef,
+    constants: ReadonlyMap<number, unknown>,
     instance: InstanceRef,
     templateKey: TemplateKey,
     cleanups: (() => void)[],
@@ -524,6 +628,11 @@ export class Renderer {
       blueprint.tree.cloneNode(true);
     const holes = new Map<HoleId, readonly HoleWriter[]>();
     const components = this.#options.components;
+    const styleChanged = (element: DomElement) =>
+      this.#observeTransitions?.(element, cleanups);
+    for (const path of blueprint.transitions) {
+      styleChanged(atPath(fragment, path) as DomElement);
+    }
     const prepareLinks: (() => void)[] = [];
     const proposals = new Map<DomNode, Record<string, unknown>>();
     for (const path of blueprint.spaceActs) {
@@ -540,8 +649,12 @@ export class Renderer {
           !this.#root.contains(element)
         ) return;
         pending = true;
-        void act(structuredClone(proposal), templateKey.planHash).finally(() =>
-          pending = false
+        element.setAttribute("aria-busy", "true");
+        void act(structuredClone(proposal), templateKey.planHash).finally(
+          () => {
+            pending = false;
+            element.setAttribute("aria-busy", "false");
+          },
         );
       };
       element.addEventListener("click", invoke);
@@ -612,6 +725,7 @@ export class Renderer {
                 sink,
                 components,
                 component,
+                styleChanged,
               );
           if (dispose) cleanups.push(dispose);
           return {
@@ -664,7 +778,8 @@ export class Renderer {
       arms,
       fallback,
     }));
-    const lists = blueprint.lists.map((path) => ({
+    const lists = blueprint.lists.map(({ path, windowId }) => ({
+      windowId,
       anchor: atPath(fragment, path),
       items: new Map<ListKey, Mounted>(),
     }));
@@ -698,8 +813,8 @@ export class Renderer {
       }
       const editor = this.#bindEditor(element, eventType, cleanups);
       let challenge: ((event: RenderEvent) => void) | undefined;
-      const focus = () => {
-        if (!review || challenge || this.#disposed || this.#applying) return;
+      const target = (onFocus: boolean) => {
+        if (!review || this.#disposed || this.#applying) return;
         let owner: Mounted | undefined = mounted;
         while (owner && !owner.item) owner = owner.owner;
         const disclosed: Record<string, string> = {};
@@ -710,27 +825,51 @@ export class Renderer {
           if (value === undefined) return;
           disclosed[id] = value;
         }
-        challenge = this.#options.onReview?.({
+        return {
           ...review,
-          list: owner?.list && owner.owner
-            ? {
-              parent: owner.owner.templateKey,
-              index: owner.owner.lists.indexOf(owner.list),
-            }
-            : undefined,
+          onFocus,
+          form: element.localName === "form",
+          windowId: owner?.list?.windowId ?? 0,
           planHash: templateKey.planHash,
           owningRow: owner?.item?.key.toString(),
           disclosed,
           view,
           columns,
-        });
+        };
+      };
+      const focus = (focusEvent?: Event) => {
+        if (challenge) return;
+        const current = target(!!focusEvent);
+        if (current) challenge = this.#options.onReview?.(current);
       };
       if (review) {
+        if (this.#presses && element instanceof Element) {
+          cleanups.push(this.#presses.bind(element, eventType, () => {
+            const start = target(false);
+            if (!start) return () => false;
+            const sameDelivery = this.#options.onReviewPress?.(start);
+            if (!sameDelivery) return;
+            return () => {
+              const now = target(false);
+              return !!now && now.owningRow === start.owningRow &&
+                now.windowId === start.windowId &&
+                review.discloses.every((id) =>
+                  now.disclosed[id] === start.disclosed[id]
+                ) &&
+                sameDelivery();
+            };
+          }));
+        }
+        if (eventType === "click") reviewedClicks.add(element);
+        element.addEventListener("keydown", preventRepeatedEnter, true);
+        cleanups.push(() => {
+          reviewedClicks.delete(element);
+          element.removeEventListener("keydown", preventRepeatedEnter, true);
+        });
         element.addEventListener("focusin", focus);
         cleanups.push(() => element.removeEventListener("focusin", focus));
       }
       const listener: EventListener = (event) => {
-        if (review) focus();
         this.#dispatch(
           instance,
           element,
@@ -739,8 +878,12 @@ export class Renderer {
           handles,
           payload,
           editor,
+          !!review,
           review
             ? (event) => {
+              // A nested click that fails dispatch cannot pin a review
+              // for the next activation of its ancestor.
+              focus();
               const send = challenge;
               challenge = undefined;
               send?.(event);
@@ -755,7 +898,11 @@ export class Renderer {
       const form = atPath(fragment, path) as DomElement;
       const preventSubmit: EventListener = (event) => event.preventDefault();
       form.addEventListener("submit", preventSubmit);
-      cleanups.push(() => form.removeEventListener("submit", preventSubmit));
+      form.addEventListener("keydown", preventRepeatedSubmit, true);
+      cleanups.push(() => {
+        form.removeEventListener("submit", preventSubmit);
+        form.removeEventListener("keydown", preventRepeatedSubmit, true);
+      });
     }
     for (const { path, name, sink, component, value } of blueprint.constants) {
       const { write, dispose } = proposed(atPath(fragment, path), name) ??
@@ -765,6 +912,7 @@ export class Renderer {
           sink,
           components,
           component,
+          styleChanged,
         );
       if (dispose) cleanups.push(dispose);
       if (!write(value)) report({ kind: "sink-violation", templateKey });
@@ -773,6 +921,29 @@ export class Renderer {
       report({ kind: "sink-violation", templateKey });
     }
 
+    for (const { path, output, attributes } of blueprint.displays) {
+      const element = atPath(fragment, path) as DomElement;
+      cleanups.push(this.#pendingDisplays.bind(
+        element,
+        () => {
+          let scope = mounted;
+          while (scope.owner && scope.slot?.kind !== "slot") {
+            scope = scope.owner;
+          }
+          return scope;
+        },
+        output,
+        (name) => {
+          const attr = attributes.get(name);
+          if (!attr) return;
+          if (attr.kind === "Hole") return mounted.shown.get(attr.hole);
+          const value = constants.get(attr.value);
+          if (
+            typeof value === "string" || typeof value === "boolean"
+          ) return String(value);
+        },
+      ));
+    }
     // Moving children changes the paths in the blueprint.
     for (const prepare of prepareLinks) prepare();
     const first = this.#document.createComment("");
@@ -1099,10 +1270,15 @@ export class Renderer {
     handleNames: readonly string[],
     payloadNames: readonly string[],
     editor: Editor | undefined,
+    reviewed: boolean,
     send: RendererOptions["onEvent"],
   ): void {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
+    }
+    if (event.type === "click") {
+      const owns = ownsClick(element, event);
+      if (reviewed && (!owns || element.localName === "label")) return;
     }
     // A nested control owns its edits. Ordinary clicks can still activate
     // a button through a child such as an icon.
@@ -1161,9 +1337,10 @@ export class Renderer {
       }
     }
     if (
-      event.isTrusted &&
-      ["click", "keydown", "keyup", "submit"].includes(event.type)
+      reviewed ? takeActivation(event) : event.isTrusted &&
+        ["click", "keydown", "keyup", "submit"].includes(event.type)
     ) {
+      if (reviewed) this.#presses?.activated();
       const origin = this.#instance(instance);
       if (origin) {
         activations.set(
@@ -1173,6 +1350,9 @@ export class Renderer {
             this.#root.contains(origin.first),
         );
       }
+    }
+    if (event.type === "click" || event.type === "cf-submit") {
+      this.#pendingDisplays.capture(gesture, element);
     }
     send?.(gesture);
   }

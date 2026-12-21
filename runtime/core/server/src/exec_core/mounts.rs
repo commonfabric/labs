@@ -2,7 +2,7 @@
 //! subscription. Each child's captures, sinks and links use its own plan.
 
 use super::*;
-use crate::{directory::application::Program, http::root_view};
+use crate::{directory::application::Program, http::web_view};
 use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
 };
@@ -210,13 +210,13 @@ pub(crate) fn collect<'a>(
                     let assets = source.assets(hash)?;
                     let asset = assets.installed_plan(hash)?;
                     let provider = asset.installed.verified();
-                    if !host.accepts_slot(*interface, &provider) || !query.parameters.is_empty() {
+                    if !host.accepts_mount(*interface, &provider) || !query.parameters.is_empty() {
                         return None;
                     }
                     if query.name.current.index_key() != b"[UI]" {
                         return None;
                     }
-                    let view = root_view(&provider)?;
+                    let view = web_view(&provider).or(provider.interface.delegate_mount)?;
                     (hash, id, view, member.world, assets)
                 }
                 TemplateNode::Application { sub_plan, bindings } => {
@@ -317,7 +317,7 @@ pub(crate) fn collect<'a>(
                         };
                         view
                     } else {
-                        let Some(view) = root_view(&child) else {
+                        let Some(view) = web_view(&child).or(child.interface.delegate_mount) else {
                             continue;
                         };
                         view
@@ -368,8 +368,14 @@ pub(crate) fn collect<'a>(
             let dynamic = matches!(node,TemplateNode::Application{sub_plan,..} if host.interface.ref_sites.contains_key(sub_plan));
             let arrays;
             if member {
-                arrays =
-                    crate::exec_core::Provider::arrays(&child, &assets, instance, labels).ok()?;
+                arrays = crate::exec_core::Provider::arrays(
+                    &child,
+                    &assets,
+                    instance,
+                    labels,
+                    child.plan().views.values(),
+                )
+                .ok()?;
                 child.query_bindings = Some(&arrays);
             }
             let single_capture = matches!(node, TemplateNode::Application {sub_plan,bindings}

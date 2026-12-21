@@ -3,6 +3,8 @@
 pub mod aggregate;
 mod backfill;
 mod checkpoint;
+mod columns;
+pub(crate) use columns::LaterColumns;
 mod connection;
 pub(crate) mod files;
 mod origins;
@@ -301,9 +303,7 @@ impl Catalog {
                         db.batch(&ddl)?;
                     }
                 }
-                Some(previous) => {
-                    migrate(db, self, key, previous, &schema, retirement, visibility)?
-                }
+                Some(_) => migrate(db, self, key, plan, &schema, retirement, visibility)?,
             }
             cover_windows()?;
             db.execute(
@@ -1918,6 +1918,20 @@ impl Writer<'_> {
         self.write_op(|db| Catalog::retain(db, plan))
     }
 
+    /// Resolves the predecessor of an immediate apply inside the cutover batch.
+    pub fn retained_plan(&self, hash: PlanHash) -> Result<Option<ExecutablePlan>> {
+        self.write_op(|db| {
+            let bytes = db
+                .query(
+                    "SELECT executable FROM plans WHERE hash=?",
+                    [hash.0],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )?
+                .pop();
+            bytes.map(|b| decode_retained_plan(hash, &b)).transpose()
+        })
+    }
+
     /// Adds storage for a verified linked plan on first instantiation. A linked
     /// declaration cannot migrate an existing relation or become the lineage root.
     pub fn install_child(&self, plan: &ExecutablePlan) -> Result<()> {
@@ -2366,11 +2380,12 @@ fn migrate(
     db: &Database,
     catalog: &Catalog,
     key: RelationKey,
-    previous: &Schema,
+    plan: &ExecutablePlan,
     schema: &Schema,
     retirement: bool,
     visibility: &mut impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
 ) -> Result<()> {
+    let previous = catalog.schema(key)?;
     let table = &schema.table(key);
     if previous.fields.iter().any(|(id, field)| {
         schema
@@ -2392,43 +2407,7 @@ fn migrate(
             "Changing an existing field path requires a lifecycle migration",
         ));
     }
-    // Filling defaults for existing rows requires a lifecycle migration.
-    if schema
-        .fields
-        .iter()
-        .any(|(id, field)| field.requires_top_level_value() && !previous.fields.contains_key(id))
-        && db.query(
-            &format!("SELECT EXISTS (SELECT 1 FROM {table})"),
-            [],
-            |row| row.get::<_, bool>(0),
-        )? == [true]
-    {
-        return Err(Error::Format(
-            "Adding a required field to a populated relation requires a lifecycle migration",
-        ));
-    }
-    let add_only = previous
-        .fields
-        .iter()
-        .all(|(field, def)| schema.fields.get(field) == Some(def))
-        && previous.indexes == schema.indexes
-        && schema
-            .fields
-            .iter()
-            .all(|(id, field)| field.path.is_none() || previous.fields.contains_key(id));
-    if add_only {
-        for (&field, def) in &schema.fields {
-            if previous.fields.contains_key(&field) {
-                continue;
-            }
-            db.batch(&format!("ALTER TABLE {table} ADD COLUMN l_{field} INTEGER"))?;
-            if def.column {
-                db.batch(&format!("ALTER TABLE {table} ADD COLUMN f_{field} BLOB"))?;
-            }
-            if def.reference {
-                db.batch(&format!("ALTER TABLE {table} ADD COLUMN k_{field} BLOB"))?;
-            }
-        }
+    if columns::add(db, key, plan, previous, schema)? {
         return Ok(());
     }
     let staged = format!("{table}_migration");

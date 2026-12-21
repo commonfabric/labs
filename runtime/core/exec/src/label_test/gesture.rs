@@ -8,7 +8,7 @@ use crate::pattern_refs::Access;
 /// The signed payload covers the admitted principal, event, destination,
 /// reviewed action and the exact reference, including its bound values.
 pub fn message(event: &AdmittedEvent, reference: [u8; 32]) -> Vec<u8> {
-    let mut bytes = b"commonfabric/install-pattern/v1\0".to_vec();
+    let mut bytes = b"commonfabric/install-pattern/v2\0".to_vec();
     bytes.extend_from_slice(&event.principal().0);
     bytes.extend_from_slice(&event.ingress().to_be_bytes());
     bytes.extend_from_slice(&event.target().instance);
@@ -20,7 +20,9 @@ pub fn message(event: &AdmittedEvent, reference: [u8; 32]) -> Vec<u8> {
     bytes
 }
 
-/// Checks the session signing key's proof over the acting principal's installation.
+/// Checks the session signing key's signature over the acting principal's
+/// installation. `evidence` is a `COSE_Sign1` over `message`, which it does
+/// not carry, and then that key.
 pub trait Authenticate {
     fn verify(&self, message: &[u8], evidence: &[u8]) -> bool;
 }

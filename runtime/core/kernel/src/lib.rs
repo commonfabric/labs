@@ -290,6 +290,35 @@ mod tests {
     use super::*;
     use crate::decisions::verify_required_integrity_coherent;
 
+    #[test]
+    fn writer_reauthorization_preserves_field_and_symbol_gestures() {
+        use decisions::{WriterRequirement as W, reauthorize_writers as accepts};
+        let post = W {
+            symbol: 1,
+            gesture: true,
+        };
+        let bare = W {
+            gesture: false,
+            ..post
+        };
+        let remove = W {
+            symbol: 2,
+            gesture: true,
+        };
+        let rotate = W {
+            symbol: 3,
+            gesture: false,
+        };
+        assert!(!accepts(&[], &[post]));
+        assert!(!accepts(&[post], &[]));
+        assert!(accepts(&[post], &[post, remove]));
+        assert!(accepts(&[post, remove], &[remove]));
+        assert!(!accepts(&[post], &[post, rotate]));
+        assert!(!accepts(&[post, rotate], &[bare]));
+        assert!(accepts(&[post, rotate], &[post, remove, rotate]));
+        assert!(accepts(&[post, bare], &[bare]));
+    }
+
     fn disclosure(actor: &str) -> Atom {
         Atom::User(actor.into())
     }

@@ -1,18 +1,22 @@
 //! Discovery and signed leases share a deployment authority and TLS roots.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use commonfabric_core_address::Authority;
 use commonfabric_core_identity::{
-    Delegation, MlDsa65Did, ReadDelegation, Scope, SigningKey, verify_chain,
-    verify_principal_signature,
+    Delegation, MlDsa65Did, PublicKey, ReadDelegation, Scope, SigningKey, verify_chain,
+    verify_sign1,
 };
 use commonfabric_core_protocol::session::{
-    self, ClientKind, Control, Further, Limits, Open, Routing,
+    self, ClientKind, Control, Further, Limits, Open, Refused, Routing,
 };
 use commonfabric_core_protocol::{
-    lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, WRITE_BOUND},
-    lifecycle::{description_bytes, open_bytes, renew_bytes, welcome_bytes},
+    lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, WRITE_BOUND, missing},
+    lifecycle::{open_proof, renew_bytes, verify_description, welcome_bytes},
     protocol::{Refusal, ServerMessage},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -63,7 +67,10 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
-    fn tls(&self) -> Result<Arc<TlsConfig>> {
+    /// The TLS configuration for `wss://` sessions: the web PKI roots and
+    /// `ca_roots`, with the aws-lc-rs provider named explicitly, so it holds in
+    /// a binary that links another rustls provider too.
+    pub fn tls(&self) -> Result<Arc<TlsConfig>> {
         let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for pem in &self.ca_roots {
             let count = roots.len();
@@ -76,12 +83,8 @@ impl ClientConfig {
                 return Err(usage("Expected a PEM certificate").into());
             }
         }
-        #[expect(
-            deprecated,
-            reason = "Use the same ring provider as the WebSocket transport"
-        )]
         let config = TlsConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
@@ -111,6 +114,9 @@ struct Destination {
 pub struct Client {
     pub(crate) space_keys: Arc<std::sync::Mutex<BTreeMap<Id, Vec<u8>>>>,
     pub(crate) busy: Arc<std::sync::Mutex<std::collections::BTreeSet<Id>>>,
+    /// How requests answered `busy` are retried; `None` retries nothing.
+    pub(crate) busy_retry: Option<crate::BusyRetry>,
+    pub(crate) busy_hook: Option<crate::retry::BusyHook>,
     pub(crate) generations: Arc<std::sync::Mutex<BTreeMap<Id, u64>>>,
     pub(crate) interaction: Option<commonfabric_core_protocol::interaction::Session>,
     commands: mpsc::Sender<Command>,
@@ -218,16 +224,28 @@ async fn discover(authority: &str, tls: bool, config: &ClientConfig) -> Result<J
         .header("host", authority)
         .body(Full::default())?;
     let mut body = response_json(http(authority, tls, config, request).await?).await?;
-    let signature = body
-        .as_object_mut()
-        .and_then(|m| m.remove("signature"))
-        .ok_or("Unsigned description")?;
-    verify_principal_signature(
-        body["identity"].as_str().ok_or("Missing identity")?,
-        &description_bytes(authority, &body),
-        &hex::decode(signature.as_str().ok_or("Missing signature")?)?,
-    )?;
+    // A deployment that requires a feature this client lacks may sign its
+    // description in a form the client cannot read, so the requirement is
+    // checked first, as the deployment would check the client's `open`
+    // (CONN-7).
+    let requires: Vec<String> = serde_json::from_value(body["requires"].clone())
+        .map_err(|_| "Invalid description requirements")?;
+    let absent = missing(&requires, &UNDERSTANDS.map(String::from));
+    if !absent.is_empty() {
+        return Err(refusal(Refused::UpdateRequired, absent, None).into());
+    }
+    verify_description(authority, &mut body)?;
     Ok(body)
+}
+
+/// The features this client lists as understood in every `open`.
+const UNDERSTANDS: [&str; 5] = ["base", "d52", D52_COMPACT, WRITE_BOUND, LOCK_EDITS];
+
+fn refusal(reason: Refused, features: Vec<String>, retry_after_ms: Option<u32>) -> Failure {
+    Failure(json!({
+        "status": "refused", "reason": reason, "features": features,
+        "retry_after_ms": retry_after_ms
+    }))
 }
 
 fn wake_body(
@@ -237,14 +255,16 @@ fn wake_body(
     lineage: Id,
     time: u64,
 ) -> Result<Vec<u8>> {
-    let mut body = b"cf-row/wake-followers\0".to_vec();
+    let mut body = b"cf-row/wake-followers-v2\0".to_vec();
     body.extend(deployment.digest());
     body.extend(key.did().digest());
     body.extend(time.to_le_bytes());
     body.extend(crate::releases::space_id(source)?);
     body.extend(lineage);
     body.extend(source.to_string().as_bytes());
-    body.extend(key.try_sign(&body)?.as_ref());
+    // The signature follows the command, and the operator's key follows it.
+    body.extend(key.try_sign(&body)?);
+    body.extend(key.public_key());
     Ok(body)
 }
 
@@ -273,11 +293,7 @@ fn control(bytes: &[u8]) -> Result<Option<Control>> {
             reason,
             features,
             retry_after_ms,
-        }) => Err(Failure(json!({
-            "status": "refused", "reason": reason, "features": features,
-            "retry_after_ms": retry_after_ms
-        }))
-        .into()),
+        }) => Err(refusal(reason, features, retry_after_ms).into()),
         Some(Control::Closing {
             reason,
             retry_after_ms,
@@ -454,6 +470,8 @@ impl Client {
         .await?;
         next.journal_root = self.journal_root.clone();
         next.auto_reconnect = self.auto_reconnect;
+        next.busy_retry = self.busy_retry;
+        next.busy_hook.clone_from(&self.busy_hook);
         Ok(next)
     }
 
@@ -566,6 +584,8 @@ impl Client {
             space_keys: Default::default(),
             generations: Default::default(),
             busy: Default::default(),
+            busy_retry: Some(crate::BusyRetry::default()),
+            busy_hook: None,
             routes: ready.routes,
             principal: ready.principal,
             token: ready.token,
@@ -630,6 +650,8 @@ impl Client {
             None,
         );
         client.system_patterns.clone_from(&self.system_patterns);
+        client.busy_retry = self.busy_retry;
+        client.busy_hook.clone_from(&self.busy_hook);
         Ok(client)
     }
 
@@ -686,6 +708,9 @@ struct Opening {
 }
 
 struct Proof {
+    /// The keys this `open` presents, which the connection holds once the
+    /// server has welcomed the session.
+    presents: Vec<MlDsa65Did>,
     anchor: Id,
     requires_write_bound: bool,
     client_nonce: [u8; 16],
@@ -714,7 +739,16 @@ impl Opening {
         )
     }
 
-    fn prove(&mut self, nonce: [u8; 16], time: u64, identity: &str, host: &str) -> Result<Vec<u8>> {
+    /// `presented` names the keys the connection has given the server. An
+    /// `open` names one of those by its identifier and sends the rest.
+    fn prove(
+        &mut self,
+        nonce: [u8; 16],
+        time: u64,
+        identity: &str,
+        host: &str,
+        presented: &BTreeSet<MlDsa65Did>,
+    ) -> Result<Vec<u8>> {
         let started = Instant::now();
         let credentials = &self.credentials;
         let key = &credentials.signer;
@@ -728,38 +762,50 @@ impl Opening {
         let mut bound = actor.expires;
         let grant = if let Some(grant) = &self.reads_for {
             bound = Some(actor.verify_reads_for(grant, time, |_| false)?.expires);
-            Some(grant.encode()?)
+            Some(grant.encode_detached()?)
         } else {
             None
+        };
+        let issuers = credentials
+            .chain
+            .iter()
+            .map(|link| (&link.issuer, &link.issuer_key))
+            .chain(self.reads_for.iter().map(|g| (&g.issuer, &g.issuer_key)));
+        let mut keys = BTreeMap::new();
+        for (issuer, issuer_key) in issuers {
+            if issuer != key.did() && !presented.contains(issuer) {
+                keys.insert(issuer_key.to_vec(), issuer.clone());
+            }
+        }
+        let signing_key = if presented.contains(key.did()) {
+            commonfabric_core_identity::key_thumbprint(key.public_key()).to_vec()
+        } else {
+            key.public_key().to_vec()
         };
         let client_nonce = random()?;
         let requires_write_bound = actor.acts_for && actor.scope.reads.is_some();
         let open = Control::Open(Open {
             kind: ClientKind::Row,
-            understands: vec![
-                "base".into(),
-                "d52".into(),
-                D52_COMPACT.into(),
-                WRITE_BOUND.into(),
-                LOCK_EDITS.into(),
-            ],
+            understands: UNDERSTANDS.map(String::from).into(),
             requires: if requires_write_bound {
                 vec!["base".into(), D52_COMPACT.into(), WRITE_BOUND.into()]
             } else {
                 vec!["base".into(), D52_COMPACT.into()]
             },
             client_nonce,
-            signing_key: key.did().to_string(),
-            signature: key.try_sign(&open_bytes(&nonce, identity, host))?.to_vec(),
+            signing_key,
+            signature: open_proof(key, &nonce, identity, host)?,
             chain: credentials
                 .chain
                 .iter()
-                .map(Delegation::encode)
+                .map(Delegation::encode_detached)
                 .collect::<std::result::Result<_, _>>()?,
+            keys: keys.keys().cloned().collect(),
             scope: credentials.scope.as_ref().map(Scope::encode).transpose()?,
             client: None,
         });
         self.proof = Some(Proof {
+            presents: keys.into_values().chain([key.did().clone()]).collect(),
             anchor: commonfabric_core_identity::session_anchor(
                 identity,
                 &nonce,
@@ -832,6 +878,10 @@ struct Connection {
     opening: Option<Opening>,
     leases: BTreeMap<u32, Lease>,
     limit: Option<u32>,
+    /// The keys the server holds for this connection (CONN-8).
+    presented: BTreeSet<MlDsa65Did>,
+    /// The deployment's key, from the connection's first `welcome`.
+    server_key: Option<PublicKey>,
 }
 
 impl Connection {
@@ -853,6 +903,8 @@ impl Connection {
             opening: Some(opening),
             leases: BTreeMap::new(),
             limit: None,
+            presented: BTreeSet::new(),
+            server_key: None,
         };
         tokio::spawn(async move {
             if let Err(error) = connection.run(rx).await
@@ -935,7 +987,7 @@ impl Connection {
         let signature = lease
             .credentials
             .signer
-            .try_sign(&renew_bytes(&lease.nonce))?
+            .try_sign_cose(&renew_bytes(&lease.nonce))?
             .to_vec();
         let bytes = Control::Renew { signature }
             .encode()
@@ -1004,7 +1056,7 @@ impl Connection {
                     .take()
                     .filter(|o| o.proof.is_none())
                     .ok_or("Unexpected challenge")?;
-                match opening.prove(nonce, time, &identity, &self.host) {
+                match opening.prove(nonce, time, &identity, &self.host, &self.presented) {
                     Ok(bytes) => {
                         self.opening = Some(opening);
                         self.send(bytes).await?;
@@ -1021,16 +1073,27 @@ impl Connection {
                 retry_window_ms,
                 limits,
                 token,
+                server_key,
                 server_signature,
                 offers,
             })) => {
                 let opening = self.opening.as_mut().ok_or("Unexpected welcome")?;
                 let proof = opening.proof.take().ok_or("Missing challenge")?;
-                verify_principal_signature(
-                    self.deployment.as_str(),
+                // The first `welcome` of a connection carries the
+                // deployment's key, and a later one relies on it.
+                let server_key: PublicKey = match server_key {
+                    Some(key) => key.try_into().map_err(|_| "Invalid deployment key")?,
+                    None => self.server_key.ok_or("Missing deployment key")?,
+                };
+                if verify_sign1(
+                    &server_key,
                     &welcome_bytes(&proof.client_nonce, &principal),
                     &server_signature,
-                )?;
+                )? != self.deployment
+                {
+                    return Err("Unexpected deployment key".into());
+                }
+                self.server_key = Some(server_key);
                 if principal != proof.principal.as_str()
                     || opening.further != (id != 0)
                     || self.leases.contains_key(&id)
@@ -1063,6 +1126,7 @@ impl Connection {
                     token,
                     max_sessions: self.limit,
                 };
+                self.presented.extend(proof.presents.iter().cloned());
                 let mut lease = Lease {
                     credentials: opening.credentials.clone(),
                     routes: Arc::downgrade(&routes),
@@ -1105,7 +1169,7 @@ impl Connection {
 #[cfg(test)]
 mod wake_tests {
     use super::*;
-    use commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN;
+    use commonfabric_core_identity::{PUBLIC_KEY_LEN, SIGNATURE_LEN};
 
     #[tokio::test]
     async fn wake_uses_discovery_and_operator_post_without_opening_a_socket_session() {
@@ -1124,12 +1188,13 @@ mod wake_tests {
         let source =
             crate::parse_lenient(&format!("cf://example.com/{}", server.did()), None).unwrap();
         let worker = std::thread::spawn(move || {
-            let mut description = json!({"identity":server.did().as_str()});
-            description["signature"] = json!(hex::encode(
-                server
-                    .try_sign(&description_bytes(&host, &description))
-                    .unwrap()
-            ));
+            let mut description = json!({"identity":server.did().as_str(),"requires":["base"]});
+            commonfabric_core_protocol::lifecycle::sign_description(
+                &server,
+                &host,
+                &mut description,
+            )
+            .unwrap();
             for (method, reply) in [
                 ("GET /.well-known/cf-server HTTP/1.1", description),
                 (
@@ -1155,8 +1220,17 @@ mod wake_tests {
                 if method.starts_with("POST") {
                     let mut bytes = vec![0; length];
                     reader.read_exact(&mut bytes).unwrap();
-                    let (body, sig) = bytes.split_at(length - PRINCIPAL_SIGNATURE_LEN);
-                    verify_principal_signature(operator.as_str(), body, sig).unwrap();
+                    let (body, proof) = bytes.split_at(length - SIGNATURE_LEN - PUBLIC_KEY_LEN);
+                    let (sig, key) = proof.split_at(SIGNATURE_LEN);
+                    assert_eq!(
+                        commonfabric_core_identity::verify_signature(
+                            key.try_into().unwrap(),
+                            body,
+                            sig
+                        )
+                        .unwrap(),
+                        operator
+                    );
                 }
                 let text = reply.to_string();
                 write!(
@@ -1181,9 +1255,14 @@ mod wake_tests {
         let source = MlDsa65Did::from_digest([6; 32]);
         let address = crate::parse_lenient(&format!("cf://example.com/{source}"), None).unwrap();
         let request = wake_body(&operator, &server, &address, [5; 32], 777).unwrap();
-        let (body, sig) = request.split_at(request.len() - PRINCIPAL_SIGNATURE_LEN);
-        verify_principal_signature(operator.did().as_str(), body, sig).unwrap();
-        let mut expected = b"cf-row/wake-followers\0".to_vec();
+        let (body, proof) = request.split_at(request.len() - SIGNATURE_LEN - PUBLIC_KEY_LEN);
+        let (sig, key) = proof.split_at(SIGNATURE_LEN);
+        assert_eq!(key, operator.public_key());
+        assert_eq!(
+            commonfabric_core_identity::verify_signature(operator.public_key(), body, sig).unwrap(),
+            *operator.did()
+        );
+        let mut expected = b"cf-row/wake-followers-v2\0".to_vec();
         expected.extend(server.digest());
         expected.extend(operator.did().digest());
         expected.extend(777u64.to_le_bytes());

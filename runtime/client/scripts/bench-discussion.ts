@@ -2,7 +2,7 @@
 
 import { searchText } from "@commonfabric/pattern-language";
 
-import type { SnapshotTopic as Topic } from "./bench-topics-snapshot.ts";
+import type { SnapshotTopic as Topic } from "../bench/bench-topics-snapshot.ts";
 
 /** The selected article includes live replies in filing order. */
 export function discussion(topic: Topic) {

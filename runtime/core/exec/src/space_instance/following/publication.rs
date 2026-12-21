@@ -135,7 +135,7 @@ impl SpaceInstance {
         } else {
             Material::None
         };
-        self.settle(call, |tx| match append(tx, material, &prior) {
+        self.settle(call, |tx, _| match append(tx, material, &prior) {
             Ok(()) => Ok(Value::Unit),
             Err(Error::Format(_)) => Err(Failure::Refused(ReasonClass::Guard)),
             Err(error) => Err(error.into()),
@@ -189,7 +189,7 @@ macro_rules! submit_publication {
                 if let Statement::Publication(p) = &proof.statement
                     && let Action::Retract {target,..} = p.action {
                     for old in prior {
-                        if let Ok(record) = SignedStatement::decode(&old.bytes)
+                        if let Ok(record) = SignedStatement::decode_stored(&old.bytes)
                             && let Statement::Publication(previous) = record.statement
                             && matches!(previous.action,Action::Retract {target:n,..} if n == target) {
                             return Err(commonfabric_core_store::binding::Error::Format("Already retracted"));

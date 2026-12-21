@@ -2,6 +2,7 @@
 
 #[path = "editors.rs"]
 pub(crate) mod editors;
+use crate::session::DeliveryOrigin;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
@@ -398,6 +399,14 @@ impl Paused {
     /// before encoding the frame, including any browser-only instructions.
     pub(crate) fn directory_frames(&mut self) -> &mut BTreeMap<SessionId, Option<FrameMessage>> {
         &mut self.subscribed.directory_frames
+    }
+
+    pub(crate) fn begin_directory_event(&mut self) {
+        self.subscribed.directory_origin = None;
+    }
+
+    pub(crate) fn take_directory_origin(&mut self) -> DeliveryOrigin {
+        self.subscribed.directory_origin.take().unwrap_or_default()
     }
 
     pub(crate) fn sequencing(&mut self) -> &mut SequencerState {
@@ -1186,12 +1195,22 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
 #[derive(Default)]
 struct Subscriptions {
     directory_frames: BTreeMap<SessionId, Option<FrameMessage>>,
+    directory_origin: Option<DeliveryOrigin>,
     editors: editors::Relay,
     sessions: HashMap<SessionId, (ActingSession, HashSet<u32>)>,
     demand_changed: bool,
 }
 
 impl Subscriptions {
+    // Different batches can update disjoint sets of directory viewers. Only
+    // a single event batch can give the combined release a gesture origin.
+    fn note_directory_batch(&mut self, origin: DeliveryOrigin) {
+        self.directory_origin = Some(match self.directory_origin {
+            None => origin,
+            Some(_) => DeliveryOrigin::Other,
+        });
+    }
+
     fn is_subscribed(&self, id: SessionId, sub_id: u32) -> bool {
         self.sessions
             .get(&id)
@@ -1238,6 +1257,27 @@ impl Subscriptions {
             return Err("The core returned an uncorrelated stream update".into());
         }
 
+        // Classify the original outcome once. Filtering the author's
+        // receipt can withhold a result without changing what committed.
+        let origin = match (sessions, events, outcomes.as_slice()) {
+            ([session], [event], [kind]) if event.rule.is_none() => {
+                let committed = match kind {
+                    Outcome::Committed { .. } => true,
+                    Outcome::Receipt(r) | Outcome::Opened(r, _) => matches!(
+                        r.disposition,
+                        crate::protocol::Disposition::Committed { .. }
+                    ),
+                    _ => false,
+                };
+                session
+                    .delivery
+                    .get()
+                    .map_or(DeliveryOrigin::Other, |(verified, _)| {
+                        verified.delivery_origin(&event.message, committed)
+                    })
+            }
+            _ => DeliveryOrigin::Other,
+        };
         let mut overflow = Vec::new();
         let mut seen = HashMap::<_, HashSet<_>>::new();
         for ((session, event), kind) in sessions.iter().zip(events).zip(&outcomes) {
@@ -1257,6 +1297,11 @@ impl Subscriptions {
                 overflow.push((session, outcome));
             }
         }
+        // The author's receipt may take a different path from directory
+        // subscribers. Preserve the origin of this batch on both paths.
+        if !events.is_empty() {
+            self.note_directory_batch(origin);
+        }
         let active = queue.state.lock().expect("queue lock").sessions.clone();
         for id in disconnect {
             if let Some(session) = active.get(&id) {
@@ -1275,10 +1320,11 @@ impl Subscriptions {
                     return Err("Multiple batches in one directory event".into());
                 }
             } else if let Some(session) = active.get(&id) {
-                session.enqueue(
+                session.enqueue_with_origin(
                     ServerMessage::Frame(frame),
                     ended.get(&id).map_or(&[], Vec::as_slice),
                     None,
+                    origin,
                 );
             }
         }
@@ -1427,6 +1473,20 @@ impl SpaceConfig {
                 worker.view(&queue, request, super::ViewMode::Replace)?;
             }
         }
+    }
+}
+
+#[test]
+fn a_directory_release_with_multiple_batches_waits_in_either_order() {
+    use DeliveryOrigin::{Gesture, Other};
+    for (first, second) in [(Other, Gesture), (Gesture, Other), (Gesture, Gesture)] {
+        let mut subscriptions = Subscriptions::default();
+        subscriptions.note_directory_batch(first);
+        assert!(subscriptions.directory_origin == Some(first));
+        subscriptions.note_directory_batch(second);
+        assert!(subscriptions.directory_origin == Some(Other));
+        subscriptions.note_directory_batch(Gesture);
+        assert!(subscriptions.directory_origin == Some(Other));
     }
 }
 

@@ -14,11 +14,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use commonfabric_core_identity::{SigningKey, derive_secret};
+use commonfabric_core_identity::{SigningKey, derive_secret, jose};
 use harness_loop::run_usage;
 use harness_records::{
-    Digest, Event, EventBody, ExportSeal, HandleTable, RunId, RunUsageEntry, SessionId, Stamp,
-    TranscriptBody, TranscriptCall, TranscriptEntry, UsageLedger,
+    Digest, Event, EventBody, ExportSeal, HandleTable, Jwk, RunId, RunUsageEntry, SealHeader,
+    SessionId, Stamp, TranscriptBody, TranscriptCall, TranscriptEntry, UsageLedger,
 };
 use harness_store::Store;
 use rustix::fs::{Mode, OFlags};
@@ -275,17 +275,23 @@ pub(crate) fn write_below(
     // Sign exactly what was written through the held descriptors. A reader
     // can pin the same key across exports of this session.
     let key = signing_key(&salt);
+    let jwk = jose::jwk(key.public_key());
     let mut seal = ExportSeal {
         schema: Stamp::current(),
         session: session.clone(),
         signer: key.did().to_string(),
-        proof: String::new(),
+        protected: jose::PROTECTED.into(),
+        header: SealHeader {
+            jwk: Jwk {
+                alg: jwk.alg.into(),
+                kty: jwk.kty.into(),
+                public: jwk.public,
+            },
+        },
+        signature: String::new(),
         digest: ExportSeal::chain(&files),
     };
-    seal.proof = hex::encode(
-        key.try_sign(&seal.statement())
-            .map_err(|error| error.to_string())?,
-    );
+    seal.signature = jose::sign(&key, &seal.statement()).map_err(|error| error.to_string())?;
     files.insert(
         "seal.json".into(),
         document(&directory, "seal.json", &seal)?,

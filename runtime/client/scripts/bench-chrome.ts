@@ -601,25 +601,16 @@ export async function browserSample(
         break;
       case "chat": {
         await page.locator("footer cf-textarea textarea").fill(token);
-        const confirm = () =>
-          page.locator("dialog").getByRole("button", {
-            name: "Confirm",
-            exact: true,
-          }).click();
-        await button("Send").click();
-        await page.locator("dialog").waitFor();
         await measure(
           "send",
           { selector: "article", expected: token },
-          confirm,
+          () => button("Send").click(),
         );
         if (scenario.kind === "core") {
-          await button("👍 0").first().click();
-          await page.locator("dialog").waitFor();
           await measure("react", {
             selector: "section button",
             expected: "👍 1",
-          }, confirm);
+          }, () => button("👍 0").first().click());
           await measure("thread", {
             selector: "aside article",
             expected: "Sunday at noon.",

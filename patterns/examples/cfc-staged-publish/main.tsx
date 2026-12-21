@@ -162,7 +162,7 @@ export default pattern((s: PatternState<State>) => {
                 <input
                   aria-label="Draft title"
                   value={s.draftTitle}
-                  onChange={editTitle(s)}
+                  onInput={editTitle(s)}
                 />
               </label>
               <label>
@@ -170,12 +170,15 @@ export default pattern((s: PatternState<State>) => {
                 <textarea
                   aria-label="Draft body"
                   value={s.draftBody}
-                  onChange={editBody(s)}
+                  onInput={editBody(s)}
                 />
               </label>
               <p>Save a protected copy of the current draft title and body.</p>
               <cf-button
+                data-ui-pattern="TrustedSaveDraftSurface"
+                data-ui-event-integrity="TrustedSaveDraftSurface"
                 data-ui-action="TrustedSaveDraft"
+                discloses={[s.draftTitle, s.draftBody]}
                 onClick={saveDraft(s)}
               >
                 Save draft
@@ -200,7 +203,10 @@ export default pattern((s: PatternState<State>) => {
               <div id="trusted-review-source-title">{s.savedTitle}</div>
               <div id="trusted-review-source-body">{s.savedBody}</div>
               <cf-button
+                data-ui-pattern="TrustedReviewSurface"
+                data-ui-event-integrity="TrustedReviewSurface"
                 data-ui-action="TrustedReviewSnapshot"
+                discloses={[s.savedTitle, s.savedBody]}
                 onClick={reviewSaved(s)}
               >
                 Mark reviewed
@@ -229,7 +235,10 @@ export default pattern((s: PatternState<State>) => {
               <div id="trusted-publish-source-title">{s.reviewedTitle}</div>
               <div id="trusted-publish-source-body">{s.reviewedBody}</div>
               <cf-button
+                data-ui-pattern="TrustedPublishSurface"
+                data-ui-event-integrity="TrustedPublishSurface"
                 data-ui-action="TrustedPublishSnapshot"
+                discloses={[s.reviewedTitle, s.reviewedBody]}
                 onClick={publishReviewed(s)}
               >
                 Publish

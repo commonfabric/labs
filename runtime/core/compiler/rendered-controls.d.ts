@@ -15,10 +15,10 @@ declare module "@commonfabric/pattern-language/test" {
   ): void;
 
   interface ControlActor {
-    /** Activates a rendered control without signing a review. */
+    /** Activates a rendered control and signs its reviewed binding, if any. */
     presses(target: Selector): Press;
 
-    /** Signs the selected button's binding with this test principal's key. */
+    /** Checks the selected button's declaration before signing its binding. */
     reviews(
       target: Selector,
       action: string,

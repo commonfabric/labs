@@ -12,7 +12,7 @@ use std::{
     path::Path,
 };
 
-use commonfabric_core_identity::{SigningKey, verify_principal_signature};
+use commonfabric_core_identity::{SigningKey, verify_hybrid_signature};
 use harness_kit::{
     http::{self, Response},
     pattern_index::PatternIndex,
@@ -44,7 +44,7 @@ fn start_index(respond: impl Fn(Value) -> Response + Send + Sync + 'static) -> P
     let expected = did.clone();
     PatternIndex::start(
         did,
-        move |payload, proof| verify_principal_signature(&expected, payload, proof).is_ok(),
+        move |payload, proof| verify_hybrid_signature(&expected, payload, proof).is_ok(),
         respond,
     )
     .unwrap()

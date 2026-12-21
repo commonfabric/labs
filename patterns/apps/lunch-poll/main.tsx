@@ -353,6 +353,29 @@ const confirmReset = handler<void, Pick<Poll, "confirmReset">>((_, state) => {
   state.confirmReset = !state.confirmReset;
 });
 
+/** Formats the counts for one option in the ranking. */
+function tallyText(title: string, green: number, yellow: number, red: number) {
+  return `${title}: ${green} green, ${yellow} yellow, ${red} red`;
+}
+
+/** Previews a vote for today. Choosing the current color clears the vote. */
+function pendingTally(
+  title: string,
+  green: number,
+  yellow: number,
+  red: number,
+  current: string,
+  choice: string,
+) {
+  const next = choice === current ? "" : choice;
+  return tallyText(
+    title,
+    green - (current === "green" ? 1 : 0) + (next === "green" ? 1 : 0),
+    yellow - (current === "yellow" ? 1 : 0) + (next === "yellow" ? 1 : 0),
+    red - (current === "red" ? 1 : 0) + (next === "red" ? 1 : 0),
+  );
+}
+
 /** Renders member controls in option order and a separate shared ranking. */
 export const LunchPoll = pattern(
   (state: PatternState<Poll>, { viewer, utcDay }) => {
@@ -369,6 +392,16 @@ export const LunchPoll = pattern(
         red: marks.filter((vote) => vote.mark.color === "red").length,
         yellow: marks.filter((vote) => vote.mark.color === "yellow").length,
         green: marks.filter((vote) => vote.mark.color === "green").length,
+      };
+    });
+    const ballots = tallies.map(({ option, marks, green, yellow, red }) => {
+      const mine = marks.find((vote) => vote.voter.principal === viewer);
+      return {
+        option,
+        green,
+        yellow,
+        red,
+        current: mine === undefined ? "" : `${mine.mark.color}`,
       };
     });
     const ranked = tallies.toSorted((a, b) =>
@@ -454,11 +487,15 @@ export const LunchPoll = pattern(
           </ul>
           <ol>
             {ranked.map(({ option, green, yellow, red }) => (
-              <li>{option.title}: {green} green, {yellow} yellow, {red} red</li>
+              <li>
+                <span data-pending-output={option.title}>
+                  {tallyText(option.title, green, yellow, red)}
+                </span>
+              </li>
             ))}
           </ol>
           {winner !== undefined && <p>Top choice: {winner.option.title}</p>}
-          {tallies.map(({ option, marks }) => (
+          {ballots.map(({ option, green, yellow, red, current }) => (
             <article>
               <h2>{option.title}</h2>
               {option.imageUrl !== undefined && (
@@ -468,9 +505,17 @@ export const LunchPoll = pattern(
                 colors.map((color) => (
                   <button
                     type="button"
-                    aria-pressed={marks.some((vote) =>
-                      vote.voter.principal === viewer &&
-                      vote.mark.color === color
+                    aria-pressed={current === color}
+                    data-pending-group={option.title}
+                    data-pending-pressed={current !== color ? "true" : "false"}
+                    data-pending-rest="false"
+                    data-pending-text={pendingTally(
+                      option.title,
+                      green,
+                      yellow,
+                      red,
+                      current,
+                      color,
                     )}
                     onClick={() => castHere({ option, color })}
                   >
@@ -480,6 +525,15 @@ export const LunchPoll = pattern(
               {joined && (
                 <button
                   type="button"
+                  data-pending-group={option.title}
+                  data-pending-text={pendingTally(
+                    option.title,
+                    green,
+                    yellow,
+                    red,
+                    current,
+                    "",
+                  )}
                   onClick={() => clearHere({ option })}
                 >
                   Clear vote

@@ -129,12 +129,16 @@ describe("the repository's gate suites", () => {
       "check-docs-history-index",
     ]);
     expect(reached("docs/history/plans/bakery/trace.json")).toEqual([]);
-    // The pins reach the gate rebuilding the guest bundles, since the
-    // bundler is Deno's and the bundles inline locked modules.
+    // The pin reaches the gates that check it, and the gate rebuilding the
+    // guest bundles, since the bundler is Deno's and the bundles inline
+    // locked modules.
     expect(reached("mise.toml")).toEqual([
       "check-deno-pins",
+      "check-deno-tls",
       "check-iframe-bundles",
     ]);
+    // The root configuration grants the TLS check its permissions.
+    expect(reached("deno.jsonc")).toContain("check-deno-tls");
     expect(reached("deno.lock")).toEqual([
       "check-iframe-bundles",
       "check-single-copy-deps",

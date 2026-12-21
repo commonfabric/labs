@@ -1,5 +1,6 @@
 import type { DomElement, DomHost, DomNode } from "./dom.ts";
 import type {
+  Attribute,
   EventBinding,
   GuestNode,
   HoleId,
@@ -23,9 +24,21 @@ interface ConstantTarget extends Target {
   readonly value: unknown;
 }
 
+/** Surface declared by the template around a reviewed control. */
+interface ReviewSurface {
+  /** Name matched against the field's UI contract. */
+  readonly pattern: string;
+
+  /** Ordered evidence names from the static template. */
+  readonly integrity: readonly string[];
+}
+
 interface EventTarget {
   readonly guest?: boolean;
-  readonly review?: Extract<EventBinding["target"], { kind: "Reviewed" }>;
+  readonly review?:
+    & Extract<EventBinding["target"], { kind: "Reviewed" }>
+    & ReviewSurface
+    & { readonly action: string };
   readonly path: Path;
   readonly eventType: string;
   readonly handles: readonly string[];
@@ -38,18 +51,28 @@ interface RegionTarget {
   readonly fallback?: number;
 }
 
+interface DisplayTarget {
+  readonly path: Path;
+  readonly output: boolean;
+  readonly attributes: ReadonlyMap<string, Attribute>;
+}
+
 interface Blueprint {
   readonly guests: readonly { path: Path; node: GuestNode; index: number }[];
+  readonly displays: readonly DisplayTarget[];
   readonly spaceActs: readonly Path[];
   readonly tree: DomNode;
   readonly holes: ReadonlyMap<HoleId, readonly Target[]>;
   readonly constants: readonly ConstantTarget[];
   readonly rejectedConstants: boolean;
   readonly regions: readonly RegionTarget[];
-  readonly lists: readonly Path[];
+  readonly lists: readonly { path: Path; windowId: number }[];
   readonly slots: readonly Path[];
   readonly events: readonly EventTarget[];
   readonly forms: readonly Path[];
+
+  /** Paths whose static transitions need a preference check on each clone. */
+  readonly transitions: readonly Path[];
 }
 
 const BLOCKED_TAGS = new Set([
@@ -87,11 +110,13 @@ export function compileTemplate(
   const holes = new Map<HoleId, Target[]>();
   const properties: ConstantTarget[] = [];
   const regions: RegionTarget[] = [];
-  const lists: Path[] = [];
+  const lists: { path: Path; windowId: number }[] = [];
   const slots: Path[] = [];
   const events: EventTarget[] = [];
   const forms: Path[] = [];
+  const transitions: Path[] = [];
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
+  const displays: DisplayTarget[] = [];
   const spaceActs: Path[] = [];
   let rejectedConstants = false;
 
@@ -110,6 +135,7 @@ export function compileTemplate(
     parent: DomNode,
     prefix: Path,
     inSvg = false,
+    surface?: ReviewSurface,
   ) {
     if (inSvg && node.kind === "Text" && !node.value.trim()) return;
     if (inSvg && node.kind !== "Element" && node.kind !== "Fragment") {
@@ -118,7 +144,9 @@ export function compileTemplate(
     const path = [...prefix, parent.childNodes.length];
     switch (node.kind) {
       case "Fragment":
-        for (const child of node.children) visit(child, parent, prefix, inSvg);
+        for (const child of node.children) {
+          visit(child, parent, prefix, inSvg, surface);
+        }
         break;
       case "Text":
         parent.insertBefore(dom.createTextNode(node.value), null);
@@ -136,7 +164,7 @@ export function compileTemplate(
         parent.insertBefore(dom.createComment("region"), null);
         break;
       case "List":
-        lists.push(path);
+        lists.push({ path, windowId: node.windowId });
         parent.insertBefore(dom.createComment("list"), null);
         break;
       case "Application":
@@ -188,6 +216,43 @@ export function compileTemplate(
           : dom.createElement(tag);
         parent.insertBefore(element, null);
         const attributes = component ? node.properties : node.attributes;
+        // A preview can replace only ordinary text. Never take ownership of a
+        // subtree, a trusted hole, or another control's event destination.
+        const ordinary = (name: string) => {
+          const attr = attributes.get(name);
+          return attr?.kind !== "Hole" ||
+            definition.holes.get(attr.hole)?.sink.kind !== "Trusted";
+        };
+        if (
+          !svg && attributes.has("data-pending-output") &&
+          ordinary("data-pending-output") &&
+          !component && lowerTag === "span" &&
+          !node.events.size && !attributes.has("aria-busy") &&
+          node.children.length <= 1 &&
+          node.children.every((child) =>
+            child.kind === "Text" ||
+            (child.kind === "Hole" &&
+              definition.holes.get(child.hole)?.sink.kind === "Text")
+          )
+        ) {
+          displays.push({ path, output: true, attributes });
+        }
+        if (
+          !svg && attributes.has("data-pending-group") &&
+          attributes.has("data-pending-text") &&
+          (lowerTag === "button" || lowerTag === "cf-textarea") &&
+          [
+            "data-pending-group",
+            "data-pending-text",
+            "aria-pressed",
+            "data-pending-pressed",
+            "data-pending-rest",
+          ].every(
+            ordinary,
+          )
+        ) {
+          displays.push({ path, output: false, attributes });
+        }
         if (lowerTag === "cf-markdown" && node.children.length) {
           const [child] = node.children;
           if (
@@ -217,6 +282,9 @@ export function compileTemplate(
           }
         }
         if (lowerTag === "form") forms.push(path);
+        let pattern: string | undefined;
+        let integrity: string | undefined;
+        let action: string | undefined;
         for (const [name, attribute] of attributes) {
           if (svg) {
             if (
@@ -232,6 +300,19 @@ export function compileTemplate(
               "Template cannot set a native form submission destination",
             );
           }
+          if (name.toLowerCase().startsWith("data-ui-")) {
+            const value = attribute.kind === "Constant" &&
+              constants.get(attribute.value);
+            if (typeof value !== "string" || !value.trim()) {
+              throw new TemplateCompileError(
+                "Expected a static UI declaration",
+              );
+            }
+            if (name === "data-ui-pattern") pattern = value;
+            else if (name === "data-ui-event-integrity") integrity = value;
+            else if (name === "data-ui-action") action = value;
+            else throw new TemplateCompileError("Unknown UI declaration");
+          }
           if (attribute.kind === "Hole") {
             addHole(attribute.hole, path, name, component);
           } else {
@@ -239,7 +320,7 @@ export function compileTemplate(
               throw new TemplateCompileError("Missing template constant");
             }
             const value = constants.get(attribute.value);
-            if (component && name !== "data-ui-action") {
+            if (component && !name.startsWith("data-ui-")) {
               properties.push({
                 path,
                 name,
@@ -249,15 +330,35 @@ export function compileTemplate(
               });
             } else if (!writeAttribute(element, name, value)) {
               rejectedConstants = true;
+            } else if (
+              name.toLowerCase() === "style" &&
+              element.style.getPropertyValue?.("transition")
+            ) {
+              transitions.push(path);
             }
           }
         }
+        if (pattern || integrity) {
+          if (!pattern || !integrity) {
+            throw new TemplateCompileError("Incomplete UI surface declaration");
+          }
+          surface = { pattern, integrity: integrity.trim().split(/\s+/) };
+        }
         for (const [eventType, binding] of node.events) {
-          events.push({ path, eventType, ...eventInputs(binding) });
+          const event = { path, eventType, ...eventInputs(binding) };
+          if (binding.target.kind === "Reviewed") {
+            if (!surface || !action) {
+              throw new TemplateCompileError("Missing reviewed UI declaration");
+            }
+            events.push({
+              ...event,
+              review: { ...binding.target, ...surface, action },
+            });
+          } else events.push(event);
         }
         if (lowerTag === "cf-markdown") break;
         for (const child of node.children) {
-          visit(child, childContainer(element), path, svg);
+          visit(child, childContainer(element), path, svg, surface);
         }
         break;
       }
@@ -270,6 +371,7 @@ export function compileTemplate(
     holes,
     constants: properties,
     guests,
+    displays,
     spaceActs,
     rejectedConstants,
     regions,
@@ -277,6 +379,7 @@ export function compileTemplate(
     slots,
     events,
     forms,
+    transitions,
   };
 }
 
@@ -320,6 +423,5 @@ function eventInputs(binding: EventBinding) {
   return {
     handles: [...handles],
     payload: [...payload],
-    review: binding.target.kind === "Reviewed" ? binding.target : undefined,
   };
 }

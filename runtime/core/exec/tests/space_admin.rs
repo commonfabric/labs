@@ -103,7 +103,7 @@ fn signature(key: &[u8; 32], bytes: &[u8]) -> Vec<u8> {
 }
 
 impl SessionCrypto for Crypto {
-    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], sig: &[u8]) -> bool {
+    fn verify_principal(&self, key: &[u8; 32], _: &[u8], bytes: &[u8], sig: &[u8]) -> bool {
         signature(key, bytes) == sig
     }
 
@@ -127,9 +127,10 @@ fn session(principal: PrincipalId) -> Session {
 fn signed(review: Review, actor: PrincipalId) -> ReviewEvidence {
     ReviewEvidence {
         review,
+        key: vec![],
         signature: signature(
             &session(actor).session_signing_key,
-            &space_review_signing_bytes(&review),
+            &commonfabric_core_identity::cose::to_be_signed(&space_review_signing_bytes(&review)),
         ),
     }
 }
@@ -343,6 +344,7 @@ fn lock_with_field(lineage: LineageId, amount: Option<&'static str>) -> LockSnap
             (1, LockScope::Relation, Some("rows")),
             (2, LockScope::Fields(R), amount),
             (3, LockScope::Fields(R), Some("ready")),
+            (6, LockScope::Fields(R), Some("extra")),
             (7, LockScope::Handler, Some("edit")),
         ],
         BTreeMap::new(),
@@ -367,6 +369,17 @@ fn save(
     request: SaveRequest<'_>,
     p: &ExecutablePlan,
     text: &str,
+) -> Result<SaveResult, AdminError> {
+    save_if_current(space, actor, request, p, text, || true)
+}
+
+fn save_if_current(
+    space: &mut SpaceInstance,
+    actor: Session,
+    request: SaveRequest<'_>,
+    p: &ExecutablePlan,
+    text: &str,
+    current: impl FnOnce() -> bool,
 ) -> Result<SaveResult, AdminError> {
     let lineage = p.header.lineage;
     let files = SourceFiles {
@@ -394,7 +407,7 @@ fn save(
         .into_iter()
         .find(|s| s.lineage == lineage)
         .map(|s| (s.bundle_id, &previous));
-    space.save(actor, request, || {
+    space.save_authenticated(actor, request, None, None, current, || {
         Ok(CompiledSave {
             plans: &plans,
             files: &files,
@@ -430,6 +443,81 @@ fn policy<T: std::fmt::Debug>(result: Result<T, AdminError>) {
         matches!(result, Err(AdminError::Refused(ReasonClass::Policy))),
         "{result:?}"
     );
+}
+
+#[test]
+fn starting_rows_inherit_the_instance_floor_and_retry_identity() {
+    use commonfabric_core_kernel::{Atom, Label};
+    let fixture = Fixture::new("starting-rows");
+    let mut space = fixture.create();
+    let mut p = plan();
+    stored(&mut p, &[(F, field(BOOL))]);
+    p.types.push(TypeDef::Reference {
+        kind: RefKind::RowRef { row_type: ROW },
+    });
+    p.types.push(TypeDef::Array { element: TypeId(3) });
+    p.constants.push(Constant::Value {
+        ty: TypeId(4),
+        value: Literal::Array { elements: vec![] },
+    });
+    p.inputs.insert(
+        INPUT,
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: TypeId(4),
+            kind: InputKind::Value,
+            default: Some(ConstantId(0)),
+            requires_integrity: None,
+        },
+    );
+    p.interface.collection_defaults.insert(
+        R,
+        CollectionDefault {
+            input: INPUT,
+            rows: vec![Literal::Record {
+                fields: vec![LiteralField {
+                    field: F.0,
+                    value: Literal::Bool { value: true },
+                }],
+            }],
+        },
+    );
+    install(&mut space, 1, &p, "defaulted");
+    let floor = space
+        .admin_class(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(floor, 0);
+    let create = |space: &mut SpaceInstance| {
+        space
+            .instantiate_resolved(
+                Creation {
+                    session: session(OWNER),
+                    lineage: LINEAGE,
+                    bindings: &BTreeMap::new(),
+                    is_root: false,
+                    now_ms: 101,
+                    operation: Some((&[2; 16], 2)),
+                },
+                &Default::default(),
+                Some(floor),
+                |_, _| Ok(None),
+            )
+            .unwrap()
+            .instance_id
+    };
+    let instance = create(&mut space);
+    assert_eq!(create(&mut space), instance);
+    let rows = space.store().read(|s| s.scan_relation(REL)).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.owner, *instance.as_bytes());
+    assert_eq!(row.labels.existence, floor);
+    assert_eq!(row.field_labels[&F.0], floor);
+    assert_eq!(row.visibility[&Index::Owner], floor);
 }
 
 #[test]
@@ -526,6 +614,175 @@ fn retry_after_lost_response_reopens_the_original_receipt_even_after_another_edi
     );
     assert_eq!(s.history(OWNER).unwrap().len(), 2);
     assert_eq!(s.lineages(OWNER).unwrap()[0].revision, 2);
+}
+
+fn with_note(note: &str) -> ExecutablePlan {
+    let mut p = plan();
+    let text = TypeId(p.types.len() as u32);
+    p.types.push(TypeDef::String);
+    stored(&mut p, &[(F, field(INT)), (FieldId(3), field(text))]);
+    p.constants.push(Constant::Value {
+        ty: text,
+        value: Literal::String {
+            value: Text::from(note),
+        },
+    });
+    p.relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&FieldId(3))
+        .unwrap()
+        .default = Some(ConstantId(0));
+    p
+}
+
+#[test]
+fn source_save_supplies_the_introduced_default_on_populated_rows_after_reopen() {
+    let f = Fixture::new("add-default");
+    // Complete the setup checkpoint before comparing durable bytes.
+    populated(&f).into_store().unwrap().park().unwrap();
+    let mut s = f.open();
+    let req = SaveRequest {
+        check: true,
+        ..request(&[2; 16], SaveCondition::Revision(1))
+    };
+    let p = with_note("writer's note");
+    let before = f.bytes();
+    let SaveResult::Checked(result) = save(&mut s, session(OWNER), req, &p, "note").unwrap() else {
+        panic!()
+    };
+    assert_eq!(result.refusal, None);
+    assert_eq!(f.bytes(), before);
+    let saved = install(&mut s, 2, &p, "note");
+    assert_eq!(saved.revision, 2);
+    drop(s);
+    let mut s = f.open();
+    let read = |s: &SpaceInstance| s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+    let row = read(&s);
+    assert_eq!(row.fields[&F.0], Value::Int(20));
+    assert_eq!(row.fields[&3], Value::text(&Text::from("writer's note")));
+    assert_eq!(row.field_labels[&3], 0);
+    install(&mut s, 3, &with_note("changed"), "revision");
+    assert_eq!(read(&s), row);
+}
+
+#[test]
+fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() {
+    let f = Fixture::new("undo-added-column");
+    let mut s = populated(&f);
+    install(&mut s, 2, &with_note("first"), "note");
+    let mut p = with_note("changed");
+    let mut extra = p.relations[&R].fields[&FieldId(3)].clone();
+    extra.default = Some(ConstantId(1));
+    let TypeDef::Row { fields } = &mut p.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(6), extra.ty.clone());
+    p.constants.push(Constant::Value {
+        ty: extra.ty.ty,
+        value: Literal::String {
+            value: Text::from("extra"),
+        },
+    });
+    p.relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .insert(FieldId(6), extra);
+    install(&mut s, 3, &p, "extra");
+    let at = |position| {
+        s.store()
+            .read(|snapshot| {
+                commonfabric_core_store::log::rebuild_at_batch(snapshot, 0, position, &[REL])
+            })
+            .unwrap()
+    };
+    let before = &at(6)[&REL][&[10; 32]];
+    assert!(!before.fields.contains_key(&3));
+    assert!(!before.field_labels.contains_key(&3));
+    let first = &at(7)[&REL][&[10; 32]];
+    assert_eq!(first.field_labels[&3], 0);
+    assert!(!first.fields.contains_key(&6));
+    assert_eq!(
+        at(8)[&REL][&[10; 32]].fields[&6],
+        Value::text(&Text::from("extra"))
+    );
+    let report = s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+    assert_eq!(report.restored.len(), 1);
+    assert_eq!(report.restored[0].field, Some(F.0));
+    let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+    assert_eq!(row.fields[&F.0], Value::Int(10));
+    assert_eq!(row.fields[&3], Value::text(&Text::from("first")));
+    assert_eq!(row.fields[&6], Value::text(&Text::from("extra")));
+    assert_eq!(row.field_labels[&3], 0);
+    assert_eq!(row.field_labels[&6], 0);
+}
+
+#[test]
+fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
+    for (restore, keep) in [("undo", true), ("undo", false), ("recovery", true)] {
+        let f = Fixture::new(restore);
+        let mut s = populated_with(&f, |n| {
+            let mut change = edit(n);
+            if n == 20 {
+                change.deletes.push((REL, [10; 32]));
+                if keep {
+                    change.upserts[0].1.id = [30; 32];
+                } else {
+                    change.upserts.clear();
+                }
+            }
+            change
+        });
+        install(&mut s, 2, &with_note("first"), "note");
+        install(&mut s, 3, &with_note("second"), "revision");
+        drop(s);
+        let mut s = f.open();
+        if restore == "undo" {
+            s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+        } else {
+            let proof = signed(
+                review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
+                OWNER,
+            );
+            s.recover(&Crypto, session(OWNER), 5, Some(&proof), 110)
+                .unwrap();
+        }
+        let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+        assert_eq!(row.fields[&F.0], Value::Int(10));
+        assert_eq!(row.fields[&3], Value::text(&Text::from("first")));
+        assert_eq!(row.field_labels[&3], 0);
+    }
+}
+
+#[test]
+fn a_default_needing_blob_storage_requires_migration_only_for_populated_rows() {
+    let f = Fixture::new("blob-default");
+    // Complete the setup checkpoint before comparing durable bytes.
+    populated(&f).into_store().unwrap().park().unwrap();
+    let mut s = f.open();
+    let p = with_note(&"x".repeat(1024));
+    let req = request(&[2; 16], SaveCondition::Revision(1));
+    let before = f.bytes();
+    let check = SaveRequest { check: true, ..req };
+    assert!(matches!(
+        save(&mut s, session(OWNER), check, &p, "blob"),
+        Ok(SaveResult::Checked(SaveCheck {
+            refusal: Some(SaveRefusal::MigrationRequired),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        save(&mut s, session(OWNER), req, &p, "blob"),
+        Err(AdminError::Save(SaveRefusal::MigrationRequired))
+    ));
+    assert_eq!(f.bytes(), before);
+
+    let empty = Fixture::new("empty-blob");
+    let mut s = empty.create();
+    install(&mut s, 1, &plan(), "base");
+    assert_eq!(install(&mut s, 2, &p, "blob").revision, 2);
 }
 
 #[test]
@@ -876,6 +1133,10 @@ fn edit(n: i64) -> EventOverlay {
 }
 
 fn populated(f: &Fixture) -> SpaceInstance {
+    populated_with(f, edit)
+}
+
+fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInstance {
     let mut s = f.create();
     grant(&mut s, WRITER, Role::Writer);
     grant(&mut s, READER, Role::Reader);
@@ -980,6 +1241,33 @@ fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
 }
 
 #[test]
+fn an_owner_cannot_replay_a_save_after_the_sender_loses_the_owner_role() {
+    let f = Fixture::new("replay-demoted");
+    let mut s = populated(&f);
+    let owner = session(OWNER);
+    let id = s.branch(owner, 5).unwrap();
+    let req = SaveRequest {
+        branch: Some(id),
+        ..request(&[2; 16], SaveCondition::Revision(1))
+    };
+    assert!(matches!(
+        save(&mut s, owner, req, &extended(true), "upgrade").unwrap(),
+        SaveResult::Rehearsed(..)
+    ));
+    grant(&mut s, OTHER, Role::Owner);
+    grant(&mut s, OWNER, Role::Writer);
+    let report = s
+        .merge_branch(session(OTHER), id, 111, |_| unreachable!())
+        .unwrap();
+    assert_eq!(report.outcomes.len(), 1);
+    assert_eq!(
+        report.outcomes[0].1,
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+    );
+    assert_eq!(s.source(OTHER, LINEAGE).unwrap().0.revision, 1);
+}
+
+#[test]
 fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     let f = Fixture::new("branch");
     let mut s = populated(&f);
@@ -1053,8 +1341,11 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     let candidate = extended(true);
     let lock = lock(LINEAGE);
     let previous_lock = Some((s.lineages(OWNER).unwrap()[0].bundle_id, &lock));
+    // Another owner can admit this installation. The rehearsal keeps
+    // the original owner's signature and retry scope.
+    grant(&mut s, OTHER, Role::Owner);
     let report = s
-        .merge_branch(owner, id, 111, |replay| match replay {
+        .merge_branch(session(OTHER), id, 111, |replay| match replay {
             Replay::Apply(..) => panic!("Unexpected release"),
             Replay::Event(store, event) => {
                 assert_eq!(main_value(store), Value::Int(20));
@@ -1080,17 +1371,20 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
                     export: "default",
                     debug: None,
                 }];
-                save.install(|| {
-                    Ok(CompiledSave {
-                        plans: &plans,
-                        files: &files,
-                        compiler_version: "v1",
-                        lock: &lock,
-                        previous_lock,
-                        consumers: &[],
-                        diagnostics: vec![],
-                    })
-                })
+                save.install(
+                    || true,
+                    || {
+                        Ok(CompiledSave {
+                            plans: &plans,
+                            files: &files,
+                            compiler_version: "v1",
+                            lock: &lock,
+                            previous_lock,
+                            consumers: &[],
+                            diagnostics: vec![],
+                        })
+                    },
+                )
             }
         })
         .unwrap();
@@ -1098,6 +1392,14 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     assert!(!report.outcomes[0].1.applied());
     assert!(report.outcomes[1].1.applied());
     assert_eq!(s.source(OWNER, LINEAGE).unwrap().0.revision, 2);
+    drop(s);
+    let s = f.open();
+    assert_eq!(
+        s.installations(OWNER).unwrap().last().unwrap().1.actor,
+        OTHER
+    );
+    assert!(s.saved_receipt(OWNER, &[2; 16]).unwrap().is_some());
+    assert!(s.saved_receipt(OTHER, &[2; 16]).unwrap().is_none());
     assert!(s.branches(OWNER).unwrap().is_empty());
     assert!(s.branch_row(OWNER, id, &clearance, REL, &[10; 32]).is_err());
     let store = s.into_store().unwrap();
@@ -1196,6 +1498,168 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
         s.undo(session(OWNER), WRITER, &[10; 16], 121),
         Err(AdminError::Refused(ReasonClass::NotFound))
     ));
+}
+
+#[test]
+fn reopening_adopts_the_active_plan_of_each_configured_lineage() {
+    let f = Fixture::new("configured-upgrade");
+    let space = f.create();
+    assert!(space.running(LINEAGE).is_none());
+    let mut store = space.into_store().unwrap();
+    let other = LineageId([6; 32]);
+    let mut original = handler(3);
+    original.header.lineage = other;
+    store.install_plan(&original).unwrap();
+    let mut stable = handler(4);
+    stable.header.lineage = other;
+    store.install_plan(&stable).unwrap();
+
+    // Returning to the first version exercises both hash orders.
+    for version in [handler(1), handler(2), handler(1)] {
+        store.install_plan(&version).unwrap();
+        store.park().unwrap();
+        let space = f.open();
+        for active in [&version, &stable] {
+            let saved = space.running(active.header.lineage).unwrap();
+            assert_eq!(saved.plan_hash, executable_hash(active).unwrap());
+        }
+        store = space.into_store().unwrap();
+    }
+}
+
+#[test]
+fn reopening_keeps_source_history_when_a_plan_only_install_changes_the_head() {
+    let f = Fixture::new("configured-source");
+    let mut store = f.create().into_store().unwrap();
+    let first = handler(1);
+    for (plan, text) in [(&first, "first"), (&handler(2), "second")] {
+        let bundle = commonfabric_core_store::binding::SourceBundleRecord {
+            bundle_hash: content_hash(text.as_bytes()),
+            entry: "main.ts".into(),
+            compiler_version: "v1".into(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        store.install_plan_with_source(plan, Some(&bundle)).unwrap();
+    }
+    store.install_plan(&first).unwrap();
+    store.park().unwrap();
+
+    let mut space = f.open();
+    let (saved, source) = space.source(OWNER, LINEAGE).unwrap();
+    assert_eq!(saved.plan_hash, executable_hash(&first).unwrap());
+    assert_eq!(source.bytes, b"first");
+    assert_eq!(saved.revision, 3);
+    assert!(space.installations(OWNER).unwrap().is_empty());
+    let managed = install(&mut space, 7, &handler(3), "third");
+    assert_eq!(managed.revision, 4);
+    space.into_store().unwrap().park().unwrap();
+    let reopened = f.open();
+    assert_eq!(reopened.running(LINEAGE), Some(managed));
+    assert_eq!(
+        reopened.installations(OWNER).unwrap(),
+        [(saved.plan_hash, managed)]
+    );
+}
+
+#[test]
+fn shortened_save_history_preserves_the_approved_revision_and_retry() {
+    use commonfabric_core_store::kept::Definition;
+    let f = Fixture::new("shortened-save-history");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "first");
+    install(&mut space, 2, &handler(1), "comment");
+    let last = install(&mut space, 3, &handler(2), "second");
+    let mut store = space.into_store().unwrap();
+    let saves = Definition {
+        key: RelationKey {
+            lineage: SPACE_LINEAGE,
+            relation: RelationId(1),
+        },
+        indexes: Default::default(),
+    };
+    // Restore the first and third receipts, omitting a source-only edit.
+    let rows = store
+        .read(|s| {
+            [first, last]
+                .map(|save| {
+                    let id = commonfabric_core_ir::identity::Id::from_bytes(content_hash(
+                        &save.position.to_le_bytes(),
+                    ));
+                    Ok(s.kept_get(&saves, id)?.unwrap())
+                })
+                .into_iter()
+                .collect::<commonfabric_core_store::binding::Result<Vec<_>>>()
+        })
+        .unwrap();
+    store.rebuild_kept(&saves, &rows).unwrap();
+    store.park().unwrap();
+    let mut reopened = f.open();
+    assert_eq!(reopened.running(LINEAGE), Some(last));
+    assert_eq!(reopened.saved_receipt(OWNER, &[3; 16]).unwrap(), Some(last));
+    assert_eq!(install(&mut reopened, 4, &handler(3), "third").revision, 4);
+}
+
+#[test]
+fn expired_update_authority_cannot_install_or_consume_the_retry_key() {
+    let f = Fixture::new("save-expiry");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "first");
+    let req = request(&[2; 16], SaveCondition::Revision(first.revision));
+    policy(save_if_current(
+        &mut space,
+        session(OWNER),
+        req,
+        &handler(2),
+        "second",
+        || false,
+    ));
+    assert_eq!(space.running(LINEAGE), Some(first));
+    assert!(
+        space
+            .saved_receipt(OWNER, req.client_event_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(install(&mut space, 2, &handler(2), "second").revision, 2);
+}
+
+#[test]
+fn configured_guard_and_forget_keep_the_revision_across_reopen() {
+    let f = Fixture::new("configured-forget");
+    let mut store = f.create().into_store().unwrap();
+    store.install_plan(&handler(1)).unwrap();
+    store.park().unwrap();
+    let mut space = f.open();
+    let stale = request(&[99; 16], SaveCondition::Absent);
+    let refused = |result| {
+        assert!(matches!(
+            result,
+            Err(AdminError::Save(SaveRefusal::Condition {
+                present_revision: Some(1)
+            }))
+        ))
+    };
+    refused(save(
+        &mut space,
+        session(OWNER),
+        stale,
+        &handler(2),
+        "second",
+    ));
+    drop(space);
+    let mut space = f.open();
+    refused(save(
+        &mut space,
+        session(OWNER),
+        stale,
+        &handler(2),
+        "second",
+    ));
+    space.forget(session(OWNER), LINEAGE, 105).unwrap();
+    drop(space);
+    let mut space = f.open();
+    assert_eq!(install(&mut space, 8, &handler(2), "second").revision, 2);
+    assert!(space.installations(OWNER).unwrap().is_empty());
 }
 
 #[test]

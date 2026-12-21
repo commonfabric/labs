@@ -54,7 +54,7 @@ else.
   space, and an instance the session was sent or resolved. The server
   returns `described`, which carries the space's current generation
   ([STORE-70](06-store-and-commit.md#positions)), the instance's lineage, the
-  hash of its plan, and its interface as the plan states it: for each
+  hash of its plan, and its effective interface. It lists for each
   export its present name, its permanent identifier, its kind, its row
   type or its event and result types, its parameters, its declared
   effects, its declared requirements, and its counts of work. A bound
@@ -82,8 +82,28 @@ else.
   ([SHARE-15](23-sharing-and-invitations.md#sending-without-reading)).
 - **READ-7.** A `describe` runs no handler and no query, creates no
   demand ([Demand](07-queries-views-and-rules.md#demand)), admits no
-  event, and writes nothing. Its response depends on the plan, the
-  principal's role, and nothing else in the space.
+  event, and writes nothing. Its response depends on the principal's
+  access, the installed plans, and authenticated instance bindings.
+  For a result spread (LANG-61), the server checks access again at every
+  provider. It follows only an absent name. A reserved name, an ambiguous
+  match, a denial, or a failed read ends that lookup. A repeated instance
+  or a path beyond sixteen edges stops traversal.
+
+  Each inherited export retains its owning instance, lineage, plan hash,
+  and identifier. The caller resolves the provider's address for a read,
+  subscription, or invocation and uses the same credentials, parameters,
+  evidence, and label checks as a direct caller. Clients refresh a
+  delegated description even when the wrapper plan has not changed.
+  For an inherited `[UI.web]` or `[UI]`, the opening subscription
+  ([CONN-9](17-connection-and-compatibility.md#opening-a-session)) names
+  the provider, even when the wrapper assigns the same numeric identifier
+  to another view.
+
+  When another pattern embeds the wrapper, its private member template
+  mounts the provider under the wrapper. The parent retains the wrapper
+  handle, and the provider keeps its own identity and controls. This
+  template supplies no public export or independent read capability.
+  A local web view takes precedence and needs no forwarding template.
 - **READ-8.** Types in `described` are structural: a record with named
   fields, a union with tags, an array, a scalar, or a reference to a row
   type or an instance interface. An instance reference accepts a local
@@ -110,6 +130,7 @@ struct Described {
     lineage: LineageId,
     plan: PlanHash,
     exports: Vec<Export>,
+    origins: Option<Map<Text, ExportOrigin>>,
 }
 
 struct Export {
@@ -133,8 +154,15 @@ struct Export {
   confirmation or gesture evidence, even when the caller meets the role
   requirement. Tools use this bit to propose the action under EFFECT-54.
   The server still checks evidence at invocation. Tag 6 of `described`
-  carries one boolean per verb in export order, omitting non-verbs. A
-  missing tag defaults to false for older descriptions.
+  carries one boolean per local verb in export order, omitting non-verbs.
+  A missing tag defaults to false for older descriptions.
+
+  Tag 8 is present for a delegated interface, even with no inherited
+  exports. It carries a count and then, for each inherited export, the
+  provider instance identifier, lineage, and plan hash (32 bytes each),
+  the `needs_person` boolean, and the export. Only local exports appear
+  in the base list. A name occurs once in the combined interface.
+  Identifiers are unique within an instance and export kind.
 
 ### Reading
 
@@ -157,7 +185,11 @@ struct Export {
   ([CONN-1](17-connection-and-compatibility.md#kinds-of-client)). Each
   `first` and `frame` it receives names, for the rows it carries, the
   hash of the plan whose interface gives their types, and the client
-  decodes with the interface it got from `describe`.
+  decodes with the interface it got from `describe`. An engine client
+  can request this same delivery for a subscription with the `rows`
+  extension (tag 9, one byte of value 1), including a view it also
+  renders under another subscription identifier. Each subscription
+  retains its delivery format when a frame updates both.
 - **READ-13.** The space instance exports the query `row`, which takes a
   reference and returns the row it designates, with the fields of the
   row's declared type, under the dereference rule of
@@ -239,8 +271,11 @@ struct Export {
   a reference in a row through `row`, describes the instance that row
   belongs to, and calls a verb. It is sent no plan. The values it
   decodes equal the values a browser shows for the same principal.
-- **T-READ-2. Describing.** `described` equals the interface in the plan,
-  export by export. For a `reader`, a `writer`, an `owner`, and a
+- **T-READ-2. Describing.** `described` equals the effective interface,
+  export by export. For a plan with instance spread, check the declaring
+  instance, lineage, and plan hash of each inherited export. Upgrade the
+  provider to add an export and repeat the check with the same wrapper
+  plan. For a `reader`, a `writer`, an `owner`, and a
   `sender`, the stated callability of each verb matches whether an event
   from that principal is admitted. A principal that may not receive the
   plan, and one that may not read the instance's existence, each get the

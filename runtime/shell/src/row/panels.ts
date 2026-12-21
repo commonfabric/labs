@@ -176,7 +176,7 @@ function watchInlineSpaces(
     active.delete(host);
     state.token = -1;
     state.container.remove();
-    // The view owns its engine. The shell owns the shared directory.
+    // The view releases its subscription. The shell keeps the engine.
     await state.close?.();
   };
 
@@ -285,6 +285,27 @@ function watchInlineSpaces(
   };
 }
 
+/**
+ * Report enrollment separately from the panel mount.
+ * A queued retry can still use Home. A rejected enrollment cannot.
+ */
+export async function registrationStatus(recording: Promise<boolean>) {
+  try {
+    if (await recording) {
+      return {
+        ready: true,
+        notice: "Device linked. Recording the delegation is pending.",
+      };
+    }
+    return { ready: true };
+  } catch {
+    return {
+      ready: false,
+      notice: "Device registration failed. Reload to try again.",
+    };
+  }
+}
+
 /** Mounts a fresh subscription, reusing the same event journal across reconnects. */
 export async function displayPanels(
   state: RowLocation,
@@ -294,7 +315,7 @@ export async function displayPanels(
   mount?: Mount,
   identitiesControl?: IdentityControls,
   mountInline?: MountInline,
-  recording?: Promise<boolean>,
+  recording?: ReturnType<typeof registrationStatus>,
 ) {
   const principal = device.principal;
   const did = localSpace(state.address);
@@ -305,6 +326,14 @@ export async function displayPanels(
   const app = element("main");
   if (state.panel) app.className = "row-panel";
   const notices = element("section");
+  const notify = (message: string) => {
+    if (notices.isConnected) notices.append(element("output", message));
+  };
+  async function registrationReady() {
+    const status = await recording;
+    if (status?.notice) notify(status.notice);
+    return notices.isConnected && status?.ready !== false;
+  }
   const page = element("div");
   page.className = "row-shell";
   const directoryFirst = did === principal || !!state.panel;
@@ -545,7 +574,7 @@ export async function displayPanels(
   // join can make an initially missing address accessible.
   const initial = directoryFirst ? undefined : await driver.resolve(address);
   const deferSidebar = initial?.kind === "found";
-  if (!deferSidebar) await recording;
+  if (!deferSidebar && !await registrationReady()) return;
   const retry = !deferSidebar && await populateSidebar(false);
   if (state.panel === "members") {
     await membersPanel(app, device, connection, did, directory);
@@ -566,12 +595,7 @@ export async function displayPanels(
   const instance = result.target.kind === "row" && result.target.instance ||
     result.entity;
   try {
-    // Resolution and description are read-only. Finish recording the device
-    // in Home before opening a subscription or starting sidebar recovery.
-    const [description] = await Promise.all([
-      driver.describe(instance),
-      recording,
-    ]);
+    const description = await driver.describe(instance);
     if (state.panel === "inspector") {
       inspect(app, driver, description);
       return;
@@ -621,7 +645,7 @@ export async function displayPanels(
     }
     const requested = designation.kind === "export"
       ? description.exports.find((e) =>
-        e.id === designation.export && e.kind === designation.what
+        !e.origin && e.id === designation.export && e.kind === designation.what
       )
       : undefined;
     let view = requested;
@@ -634,7 +658,9 @@ export async function displayPanels(
         view = previewExport(description);
       }
     } else if (designation.kind !== "export") {
-      view = description.exports.find((e) => e.kind === "view");
+      view = description.exports.find((e) =>
+        e.kind === "view" && !e.name.startsWith("[UI.")
+      );
     }
     if (!view || view.kind === "verb") {
       if (history) {
@@ -663,13 +689,21 @@ export async function displayPanels(
       const event = driver.event(handler, args, undefined, binding);
       return await session.invoke(
         event,
-        description.exports.find((e) => e.kind === "verb" && e.id === handler)
+        description.exports.find((e) =>
+          e.kind === "verb" && e.id === handler &&
+          (e.origin?.instance ?? instance) ===
+            (view.origin?.instance ?? instance)
+        )
           ?.name ?? "Action",
       );
     }, () => {});
     globalThis.addEventListener("pagehide", projection.close, { once: true });
   } finally {
     // Let the session resume journaled actions without waiting for Home.
-    if (deferSidebar && notices.isConnected) void populateSidebar(true);
+    if (deferSidebar) {
+      registrationReady().then((ready) => {
+        if (ready) return populateSidebar(true);
+      }).catch(() => notify("Could not load the sidebar."));
+    }
   }
 }

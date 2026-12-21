@@ -23,9 +23,9 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
 
 - `base/` holds code that the runtime is built on and that does not itself use
   the runtime. `base/pattern-language/` defines the TypeScript authoring surface
-  and JSX types. `base/pattern-compiler/` provides evaluation and the plan
-  codec. This layer also holds identity, byte and text encodings, hashing,
-  logging, UI handles, test support and CI infrastructure.
+  and JSX types. Its tests include a JavaScript reference evaluator and an
+  independent binary plan codec. This layer also holds identity, byte and text
+  encodings, hashing, logging, UI handles, test support and CI infrastructure.
 - `runtime/core/` holds the Rust engine, server, compiler, native client, CLI
   and agent harness. The browser shell in `runtime/shell/` uses
   `runtime/lib-shell/` and `runtime/ui/`. Its

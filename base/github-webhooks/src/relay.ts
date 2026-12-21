@@ -34,8 +34,8 @@ export interface RelayConnection {
   close(): void;
 }
 
-/** Opens a connection to the relay, giving up when `signal` aborts. */
-export type RelayConnect = (signal?: AbortSignal) => Promise<RelayConnection>;
+/** Opens a connection to the relay. */
+export type RelayConnect = () => Promise<RelayConnection>;
 
 /** What a frame from the relay carried: a delivery, or why it carried none. */
 export type RelayFrame =
@@ -50,23 +50,49 @@ export const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 
 const DECODER = new TextDecoder();
 
+/** How a connection to the relay runs TLS. */
+export interface RelayTls {
+  /**
+   * The name the relay's certificate has to carry, which the connection also
+   * sends as the server name. It need not be the host the address names: a
+   * relay reached at a private address presents the certificate for its
+   * public name.
+   */
+  readonly serverName: string;
+
+  /**
+   * The certificates, in PEM, of authorities the connection trusts as well as
+   * those Deno trusts by default.
+   */
+  readonly caCerts?: string[];
+}
+
 /**
  * Returns the `RelayConnect` for the relay at `address`, as `host:port`, with
- * TCP keepalive on each connection, or `undefined` for an empty address. An
- * address that names no host and port fails each connection.
+ * TCP keepalive on each connection, or `undefined` for an empty address. With
+ * `tls`, each connection runs TLS over that TCP connection. Its first read
+ * completes the handshake, which checks the relay's certificate, and fails
+ * when the handshake fails. A relay that never completes the handshake leaves
+ * that read waiting, as a relay that never writes does. An address that names
+ * no host and port fails each connection.
  */
-export function relayAddress(address: string): RelayConnect | undefined {
+export function relayAddress(
+  address: string,
+  tls?: RelayTls,
+): RelayConnect | undefined {
   if (address === "") return undefined;
-  return async (signal) => {
+  return async () => {
     const { hostname, port } = new URL(`tcp://${address}`);
     if (port === "") throw new Error(`"${address}" names no port`);
     const connection = await Deno.connect({
       hostname: hostname.replace(/^\[(.*)\]$/, "$1"),
       port: Number(port),
-      signal,
     });
     connection.setKeepAlive(true);
-    return connection;
+    return tls === undefined ? connection : await Deno.startTls(connection, {
+      hostname: tls.serverName,
+      caCerts: tls.caCerts,
+    });
   };
 }
 

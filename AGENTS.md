@@ -140,8 +140,8 @@ a budgeted `SPEC-PENDING` marker. `docs/development/cfc-spec-correspondence.md`
 is the procedure: how to classify a change as host arrangement, conforming
 implementation, or semantic gap, how a gap is filed as a specs pull request, and
 what to do without access to the private specs repository. It governs the Rust
-kernel and its callers in `runtime/core/`, the compiler in
-`base/pattern-compiler/src/`, the client in `runtime/client/src/`, the Rust
+kernel and its callers in `runtime/core/`, the language tests in
+`base/pattern-language/test/`, the client in `runtime/client/src/`, the Rust
 harness sources and tests under `runtime/core/harness/` (including
 `loop/src/labels.rs`, `sandbox/src/cfc.rs`, the Fabric provider and the export
 audit), and every `docs/specs/cfc-*.md`; the harness audit's clause derivation
@@ -199,9 +199,10 @@ pull request will not run; prefer it to choosing tests by hand
 (`docs/development/TESTING.md`, "Running what a pull request leaves out"). The
 type check is its own step: a package's `test` task runs its tests, and whatever
 those happen to type-check on the way is no substitute for checking the
-workspace. The workspace check uses the pattern language JSX declarations for
-`patterns/`. Run `deno task check-row-patterns` for native verification and
-`bin/cf test patterns/` for the pattern tests.
+workspace. In `patterns/` the workspace check covers browser modules and shared
+contracts. Run `deno task check-row-patterns` to compile the patterns and their
+tests with Rust, verify plans and check locks. Run `bin/cf test patterns/` to
+execute the tests.
 
 A pull request's `ci:` label changes how much its continuous integration runs
 ([details](docs/development/test-selection.md#how-continuous-integration-runs-the-lanes)).
@@ -278,6 +279,8 @@ leaves out; read it when one fails, or before adding a check exemption.
   specification snapshot
 - `check-single-copy-deps`, `check-unused-deps`, `check-deno-pins` — dependency
   declarations
+- `check-deno-tls` — a Deno whose TLS clients do not offer the post-quantum key
+  exchange X25519MLKEM768 first, with their first key share for it
 - `check-package-cycles` — two packages that import each other
 - `check-dependency-direction` — a production import from a package to a later
   layer, or from a pattern to a later category

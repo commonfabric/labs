@@ -1,0 +1,234 @@
+//! Adds stored columns without rewriting the rows that predate them.
+
+use super::{Database, Error, Result, Row, Snapshot, from_bytes, rows, to_bytes};
+use crate::schema::{RelationKey, Schema, Value, table};
+use commonfabric_core_ir::plan::{ExecutablePlan, RelationId};
+use rusqlite::params;
+use std::collections::BTreeMap;
+
+// An added column gets its first value from the table declaration. SQLite
+// leaves old rows in place and supplies that value on every read until a
+// write replaces it. The declaration survives later plan default changes.
+fn additive(previous: &Schema, schema: &Schema) -> bool {
+    previous
+        .fields
+        .iter()
+        .all(|(field, def)| schema.fields.get(field) == Some(def))
+        && previous.indexes == schema.indexes
+        && schema
+            .fields
+            .iter()
+            .all(|(id, field)| field.path.is_none() || previous.fields.contains_key(id))
+}
+
+// LIFE-6. A public literal needs an explicit public class so it cannot
+// inherit writer evidence from the old row. Other labels, packed values
+// and external blob references require a migration.
+fn column_defaults(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    previous: &Schema,
+    schema: &Schema,
+) -> Option<BTreeMap<u32, Value>> {
+    use commonfabric_core_ir::plan::{
+        Constant, FieldId, Literal, RelationSource, RowKind, StorageClass,
+    };
+
+    let def = plan.relations.get(&relation)?;
+    let mut defaults = BTreeMap::new();
+    for (&id, field) in &schema.fields {
+        if !field.requires_top_level_value() || previous.fields.contains_key(&id) {
+            continue;
+        }
+        let slot = def.fields.get(&FieldId(id))?;
+        if def.source != RelationSource::Stored
+            || def.kind != RowKind::Record
+            || def.policies.declared_floor.is_some()
+            || slot.storage != StorageClass::Column
+            || slot.floor.is_some()
+            || slot.write_requirement(&def.policies).is_some()
+        {
+            return None;
+        }
+        let Constant::Value { ty, value } = plan.constants.get(slot.default?.0 as usize)? else {
+            return None;
+        };
+        if *ty != slot.ty.ty {
+            return None;
+        }
+        let value = match value {
+            Literal::String { value } => Value::text(value),
+            Literal::Bool { value } => Value::Bool(*value),
+            Literal::Number { value } => Value::Number(value.bits()),
+            Literal::Int { value } => Value::Int(*value),
+            Literal::Enum { tag } => Value::Enum(*tag),
+            _ => return None,
+        };
+        if !field.accepts(&value) {
+            return None;
+        }
+        if field.kind.external_column()
+            && field.kind.store(&value).ok()?.len() > rows::BLOB_THRESHOLD
+        {
+            return None;
+        }
+        defaults.insert(id, value);
+    }
+    (defaults.is_empty() || additive(previous, schema)).then_some(defaults)
+}
+
+impl Snapshot<'_> {
+    /// Tests the same required additions as the installing transaction.
+    /// An empty table needs no values for earlier rows.
+    pub fn needs_column_migration(&self, plan: &ExecutablePlan) -> Result<bool> {
+        for (relation, schema) in Schema::derive(plan).map_err(Error::Format)? {
+            let key = RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            };
+            if let Some(previous) = self.catalog.schemas.get(&key)
+                && column_defaults(plan, relation, previous, &schema).is_none()
+                && !self.relation_is_empty(key)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub(super) fn add(
+    db: &Database,
+    key: RelationKey,
+    plan: &ExecutablePlan,
+    previous: &Schema,
+    schema: &Schema,
+) -> Result<bool> {
+    let table = &schema.table(key);
+    let defaults = match column_defaults(plan, key.relation, previous, schema) {
+        Some(defaults) => defaults,
+        None if db
+            .query(&format!("SELECT 1 FROM {table} LIMIT 1"), [], |_| Ok(()))?
+            .is_empty() =>
+        {
+            BTreeMap::new()
+        }
+        None => {
+            return Err(Error::Format(
+                "Adding a required field to a populated relation requires a lifecycle migration",
+            ));
+        }
+    };
+    if additive(previous, schema) {
+        let mut charge = 0;
+        for (&field, def) in &schema.fields {
+            if previous.fields.contains_key(&field) {
+                continue;
+            }
+            if let Some(value) = defaults.get(&field) {
+                let mut bytes = def.kind.store(value)?;
+                charge += super::sender::field_bytes(&bytes) + 4;
+                if def.kind.external_column() {
+                    bytes = rows::column_key(&bytes, None);
+                }
+                // LabelStore::load_cached verifies that zero is the public class.
+                use std::fmt::Write;
+                let mut sql = format!(
+                    "ALTER TABLE {table} ADD COLUMN l_{field} INTEGER DEFAULT 0;
+                     ALTER TABLE {table} ADD COLUMN f_{field} BLOB DEFAULT X'"
+                );
+                for byte in bytes {
+                    write!(sql, "{byte:02x}").unwrap();
+                }
+                sql.push('\'');
+                db.batch(&sql)?;
+                continue;
+            }
+            db.batch(&format!("ALTER TABLE {table} ADD COLUMN l_{field} INTEGER"))?;
+            if def.column {
+                db.batch(&format!("ALTER TABLE {table} ADD COLUMN f_{field} BLOB"))?;
+            }
+            if def.reference {
+                db.batch(&format!("ALTER TABLE {table} ADD COLUMN k_{field} BLOB"))?;
+            }
+        }
+        if !defaults.is_empty() {
+            // SHARE-25 counts each added slot and its explicit label.
+            db.execute(
+                "UPDATE sender_rows SET bytes=bytes+? WHERE lineage=? AND relation=?",
+                params![charge, key.lineage.0, key.relation.0],
+            )?;
+            let through = crate::log::meta(db, "batch")?;
+            let mut earlier = introductions(db, key)?;
+            earlier.extend(
+                defaults
+                    .into_iter()
+                    .map(|(id, value)| (id, (through, value))),
+            );
+            db.execute(
+                "INSERT OR REPLACE INTO meta VALUES (?,?)",
+                params![history_key(key), to_bytes(&earlier)?],
+            )?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+// A source install has no prior-row records. Save the last earlier batch
+// with the literal in the same transaction. The lineage and relation ID
+// survive table rebuilds, and later revisions can change their defaults.
+fn history_key(key: RelationKey) -> String {
+    format!("column-defaults/v1/{}", table(key))
+}
+
+fn introductions(db: &Database, key: RelationKey) -> Result<BTreeMap<u32, (u64, Value)>> {
+    let mut records = db.query("SELECT v FROM meta WHERE k=?", [history_key(key)], |row| {
+        row.get::<_, Vec<u8>>(0)
+    })?;
+    records
+        .pop()
+        .map_or_else(|| Ok(BTreeMap::new()), |bytes| from_bytes(&bytes))
+}
+
+pub(crate) struct LaterColumns(BTreeMap<u32, Value>);
+
+impl Snapshot<'_> {
+    pub(crate) fn later_columns(&self, key: RelationKey, batch: u64) -> Result<LaterColumns> {
+        let schema = self.catalog.schema(key)?;
+        let mut later = BTreeMap::new();
+        for (id, (through, value)) in introductions(self.db, key)? {
+            if through >= batch
+                && let Some(field) = schema.fields.get(&id)
+            {
+                if !field.accepts(&value) || !field.requires_top_level_value() {
+                    return Err(Error::Format("Invalid column introduction"));
+                }
+                later.insert(id, value);
+            }
+        }
+        Ok(LaterColumns(later))
+    }
+}
+
+impl LaterColumns {
+    pub(crate) fn contains(&self, id: u32) -> bool {
+        self.0.contains_key(&id)
+    }
+
+    pub(crate) fn omit(&self, rows: &mut BTreeMap<[u8; 32], Row>) {
+        for field in self.0.keys() {
+            for row in rows.values_mut() {
+                row.fields.remove(field);
+                row.field_labels.remove(field);
+            }
+        }
+    }
+
+    pub(crate) fn supply(&self, row: &mut Row) {
+        for (&id, value) in &self.0 {
+            row.fields.insert(id, value.clone());
+            row.field_labels.insert(id, 0);
+        }
+    }
+}

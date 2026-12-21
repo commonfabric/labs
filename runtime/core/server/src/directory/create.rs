@@ -11,26 +11,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-use commonfabric_core_abi::space::{CreateResult, Genesis, PROOF_BYTES};
+use commonfabric_core_abi::space::{CreateResult, Genesis};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
-use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
 use super::restore::{Restore, read_restore, record_bound};
-use super::{Follow, SpaceId, catalog::Catalog, layout, routing::Subscriber};
+use super::{
+    Follow, SpaceId,
+    catalog::{Active, Catalog},
+    layout,
+    routing::Subscriber,
+};
 use crate::{
     HostResult,
     auth::{decode_hex, did, hex},
     connectors::{OutboxDispatcher, Registry as Effects},
+    interconnect::{GateRefusal, InterconnectGate, SpaceLocation, WritePermit},
     resolve::space_instance,
 };
 use commonfabric_core_ir::plan::LineageId;
 use std::time::SystemTime;
-
-const _: () = assert!(PROOF_BYTES == PRINCIPAL_SIGNATURE_LEN);
 
 /// Deployment choices for reviewed transfers and integrity-sensitive listings.
 #[derive(Clone, Copy, Default, Serialize)]
@@ -208,6 +212,8 @@ pub(crate) struct SpaceSlot {
     pub(super) live: Option<Box<Live>>,
     pub(super) last_activity: Instant,
     pub(super) delivering: Option<Arc<tokio::sync::Notify>>,
+    /// Aborts the task that owns `delivering`.
+    pub(super) delivery: Option<futures_util::future::AbortHandle>,
 }
 
 impl SpaceSlot {
@@ -218,6 +224,7 @@ impl SpaceSlot {
             live: None,
             last_activity: Instant::now(),
             delivering: None,
+            delivery: None,
         }
     }
 
@@ -246,7 +253,12 @@ impl SpaceSlot {
         let directory = live.application.directory.clone();
         let id = live.core.space_id();
         match apply(*live) {
-            Ok(live) => self.live = Some(Box::new(live)),
+            Ok(mut live) => {
+                if let Some(engine) = &mut live.engine {
+                    engine.queue_missing_requests(&mut live.application);
+                }
+                self.live = Some(Box::new(live));
+            }
             Err(mut error) => {
                 self.readers.lock().unwrap().take();
                 if let Some(panic) = error.downcast_mut::<super::engine::EnginePanic>() {
@@ -413,12 +425,46 @@ impl Drop for Lease {
     }
 }
 
+/// The right to write one space. Its permit drops after its slot, so a gate
+/// that counts the permit out finds the writer already released.
 pub(crate) struct Turn {
     pub(super) id: SpaceId,
     pub(super) slot: OwnedMutexGuard<SpaceSlot>,
     lease: Lease,
     sweeping: bool,
+    /// The gate's admission of what this turn writes, or `None` in a
+    /// directory that answers to no gate.
+    pub(super) permit: Option<WritePermit>,
 }
+
+impl Turn {
+    /// Finalizes this turn's gate permit, if one is still held.
+    pub(super) fn finish_permit(&mut self) -> Result<(), GateRefusal> {
+        match self.permit.take() {
+            Some(permit) => permit.finish(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Why a space's writer has no turn to give.
+#[derive(Debug)]
+pub(super) enum Unavailable {
+    /// Another turn holds the writer.
+    Busy,
+    Refused(GateRefusal),
+}
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("Space busy"),
+            Self::Refused(refusal) => refusal.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Unavailable {}
 
 impl Drop for Turn {
     fn drop(&mut self) {
@@ -486,12 +532,8 @@ impl Lease {
             slot,
             lease: self,
             sweeping: false,
+            permit: None,
         }
-    }
-
-    fn try_turn(self) -> Option<Turn> {
-        let guard = self.slot.clone().try_lock_owned().ok()?;
-        Some(self.turn(guard))
     }
 }
 
@@ -531,7 +573,7 @@ impl Sweeper {
                 let mut signaled = false;
                 let mut deferred = BTreeSet::new();
                 if let Err(error) = shared.collect_files() {
-                    eprintln!("File collection failed: {error}");
+                    crate::auth::log_error("File collection failed", error);
                 }
                 while !shared.stop.is_cancelled() {
                     let next = shared
@@ -564,18 +606,24 @@ impl Sweeper {
                                     let mut registry = shared.registry.lock().unwrap();
                                     registry.maintenance.defer_checkpoint(id, Instant::now());
                                 } else {
-                                    eprintln!("Space maintenance failed: {error}");
+                                    crate::auth::log_error("Space maintenance failed", error);
                                     turn.slot.fence();
                                 }
                                 None
                             }
                         };
+                        // The checkpoint opens and writes the space's files
+                        // outside its turn, but not outside the gate's count:
+                        // the space does not drain, and so is not evicted,
+                        // until the checkpoint is done.
+                        let permit = turn.permit.take();
                         drop(turn);
                         if let Some(job) = passive
                             && let Err(error) = job.run()
                         {
-                            eprintln!("Passive restore checkpoint failed: {error}");
+                            crate::auth::log_error("Passive restore checkpoint failed", error);
                         }
+                        drop(permit);
                         #[cfg(feature = "measure")]
                         super::measurement::record(
                             super::measurement::Observation::JournalMaintenance(false),
@@ -589,12 +637,12 @@ impl Sweeper {
                             }
                         }
                         if let Err(error) = shared.collect_files() {
-                            eprintln!("File collection failed: {error}");
+                            crate::auth::log_error("File collection failed", error);
                         }
                         #[cfg(test)]
                         shared.collected.notify_one();
                         if let Err(error) = shared.sweep(idle) {
-                            eprintln!("Directory parking failed: {error}");
+                            crate::auth::log_error("Directory parking failed", error);
                         }
                         // A subscriber can pin a space long after a large import.
                         // Return unused pages outside the registry and space locks.
@@ -606,7 +654,7 @@ impl Sweeper {
                         if let Err(error) = shared.cold.lock().unwrap().idle(&shared)
                             && !super::catchup::projection_busy(&*error)
                         {
-                            eprintln!("Idle projection failed: {error}");
+                            crate::auth::log_error("Idle projection failed", error);
                         }
                         swept = Instant::now();
                     }
@@ -620,7 +668,7 @@ impl Sweeper {
                                 Ok(n) if n > 0 => continue,
                                 result => {
                                     if let Err(error) = result {
-                                        eprintln!("Directory timer failed: {error}");
+                                        crate::auth::log_error("Directory timer failed", error);
                                     }
                                     delay = Some(retry);
                                 }
@@ -628,7 +676,7 @@ impl Sweeper {
                         },
                         Ok(None) => (),
                         Err(error) => {
-                            eprintln!("Directory schedule failed: {error}");
+                            crate::auth::log_error("Directory schedule failed", error);
                             delay = Some(retry);
                         }
                     }
@@ -731,9 +779,32 @@ impl Registries {
     }
 }
 
+/// Exclusive ownership of the directory through the last writer or restore.
+pub(super) struct WriterLock(File);
+
+impl WriterLock {
+    /// Refuses a second writer without waiting.
+    pub(super) fn acquire(file: File) -> Result<Self, fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // A child forked during the write can hold a duplicate until exec.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
     weak: std::sync::Weak<Self>,
+    /// Decides which spaces this host may write. Every turn answers to it.
+    pub(super) gate: Option<Arc<dyn InterconnectGate>>,
+    /// The recovery of each space that a gated directory defers until the
+    /// gate admits it.
+    recovering: Mutex<BTreeMap<SpaceId, Recovery>>,
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
@@ -744,9 +815,18 @@ pub(crate) struct Shared {
     pub(super) awaiting_projection: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) completed_rules: Mutex<BTreeMap<(super::catalog::RuleCut, SpaceId), usize>>,
     pub(super) federation: super::federation::Federation,
     pub(super) waves: Arc<Mutex<super::routing::Waves>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
+    /// Per-space cancellation tokens triggered when a space is unmounted or
+    /// permanently closed/evicted from this host so deferred work stops waiting.
+    departed: Mutex<BTreeMap<SpaceId, tokio_util::sync::CancellationToken>>,
+    /// Spaces explicitly unmounted or permanently closed/evicted after the gate
+    /// reported `GateClosed { current: None }`; cleared when the space mounts,
+    /// opens, or is admitted locally again.
+    departed_consumers: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -756,7 +836,15 @@ pub(crate) struct Shared {
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    /// Host-level files: the catalog, the writer lock, parking and follow
+    /// settings, file jobs. A space's own files (its record, data
+    /// directory and restore journal) live here too unless it has a root
+    /// of its own: see [`Shared::space_root`].
     pub(super) root: PathBuf,
+    /// Spaces whose files the host keeps under a root of their own (each
+    /// with its own `records`, `data` and `restore` trees), such as the
+    /// mountpoint of the space's own dataset.
+    space_roots: std::sync::RwLock<BTreeMap<SpaceId, PathBuf>>,
     pub(crate) policy: CreationPolicy,
     pub(super) preview_bytes: Arc<tokio::sync::Semaphore>,
     pub(super) previews: Mutex<space_instance::SenderQueueQuota>,
@@ -765,7 +853,7 @@ pub(crate) struct Shared {
     registry: Arc<Mutex<Registry>>,
     pub(super) catalog: Arc<Catalog>,
     pub(crate) following: super::follow::Service,
-    _lock: File,
+    _lock: WriterLock,
 }
 
 pub(super) fn replace(path: &Path, bytes: &[u8]) -> HostResult<()> {
@@ -775,6 +863,15 @@ pub(super) fn replace(path: &Path, bytes: &[u8]) -> HostResult<()> {
     #[cfg(feature = "measure")]
     super::measurement::record(super::measurement::Observation::Checkpoint(0));
     Ok(())
+}
+
+/// What a gated directory still owes a space the catalog marks open.
+#[derive(Clone, Copy)]
+enum Recovery {
+    /// The catalog's entry, which the first admitted turn reconciles.
+    Due(Active),
+    /// Reconciled, with effects that its waiting task delivers.
+    Deliver,
 }
 
 // Return the parent handle at the rename boundary. Once the record has
@@ -794,6 +891,31 @@ fn persist(path: &Path, bytes: &[u8]) -> HostResult<File> {
     super::measurement::record(super::measurement::Observation::Checkpoint(bytes.len()));
     file.persist(path).map_err(|e| e.error)?;
     Ok(directory)
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_lock_ends_with_the_last_writer_despite_a_duplicate_descriptor() -> HostResult<()> {
+    let root = tempfile::tempdir()?;
+    let open = || Directory::open(root.path(), CreationPolicy::default());
+    let directory = open()?;
+    let writer = directory.shared.clone();
+    let inherited = writer._lock.0.try_clone()?;
+    drop(directory);
+
+    let blocked =
+        Directory::restore_backup(root.path(), [0; 32], &root.path().join("backup"), false)
+            .unwrap_err();
+    assert!(matches!(
+        blocked.downcast_ref::<fs::TryLockError>(),
+        Some(fs::TryLockError::WouldBlock)
+    ));
+    drop(writer);
+
+    let reopened = open()?;
+    drop(inherited);
+    drop(reopened);
+    Ok(())
 }
 
 #[test]
@@ -857,7 +979,23 @@ impl Directory {
                 shared: effects,
                 spaces: BTreeMap::new(),
             },
+            None,
         )
+    }
+
+    /// Opens a directory that writes a space only while `gate` admits it.
+    /// A space that was open at the last exit is recovered under the first
+    /// turn the gate admits, and its files are untouched until then.
+    pub(crate) fn gated(
+        path: &Path,
+        policy: CreationPolicy,
+        gate: Option<Arc<dyn InterconnectGate>>,
+    ) -> HostResult<Self> {
+        let effects = Registries {
+            shared: Arc::default(),
+            spaces: BTreeMap::new(),
+        };
+        Self::open_with(path, policy, effects, gate)
     }
 
     pub(crate) fn with_space_effects(
@@ -875,10 +1013,16 @@ impl Directory {
                     .map(|(id, effects)| (id, Arc::new(effects)))
                     .collect(),
             },
+            None,
         )
     }
 
-    fn open_with(path: &Path, policy: CreationPolicy, effects: Registries) -> HostResult<Self> {
+    fn open_with(
+        path: &Path,
+        policy: CreationPolicy,
+        effects: Registries,
+        gate: Option<Arc<dyn InterconnectGate>>,
+    ) -> HostResult<Self> {
         let workers = crate::launch::directory_workers()?;
         let mut policy = policy;
         policy.reviewed_actions.extend(super::system::decisions());
@@ -928,12 +1072,12 @@ impl Directory {
         }
         fs::create_dir_all(path)?;
         let root = path.canonicalize()?;
-        let lock = File::options()
+        let file = File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(root.join("writer.lock"))?;
-        lock.try_lock()?;
+        let lock = WriterLock::acquire(file)?;
         let import = root.join("records").try_exists()?;
         if root.join("data").try_exists()? && !root.join("records").try_exists()? {
             return Err("Missing directory records".into());
@@ -951,7 +1095,11 @@ impl Directory {
         let cold = Mutex::new(super::catchup::Mounted::new()?);
         let shared = Arc::new_cyclic(|weak| Shared {
             failed_effects: Default::default(),
+            departed: Default::default(),
+            departed_consumers: Default::default(),
             weak: weak.clone(),
+            gate,
+            recovering: Default::default(),
             file_deadlines: Default::default(),
             #[cfg(test)]
             collected: Default::default(),
@@ -962,6 +1110,8 @@ impl Directory {
             awaiting_projection: Default::default(),
             #[cfg(test)]
             issue_busy: Default::default(),
+            #[cfg(test)]
+            completed_rules: Default::default(),
             federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
@@ -977,6 +1127,7 @@ impl Directory {
             preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
+            space_roots: Default::default(),
             policy,
             registry: Default::default(),
             pending: Default::default(),
@@ -987,33 +1138,44 @@ impl Directory {
         });
         let mut deadlines = Vec::new();
         let mut resume = Vec::new();
-        for active in shared.catalog.recovery()? {
-            let id = active.id;
-            let mut pending = Vec::new();
-            match reconcile(&shared, active, &mut pending) {
-                Ok(wake) => {
-                    deadlines.extend(pending);
-                    if wake {
-                        resume.push(id);
+        let deferred = if shared.gate.is_some() {
+            shared.catalog.recovery()?
+        } else {
+            for active in shared.catalog.recovery()? {
+                let id = active.id;
+                let mut pending = Vec::new();
+                match reconcile(&shared, active, &mut pending) {
+                    Ok(wake) => {
+                        deadlines.extend(pending);
+                        if wake {
+                            resume.push(id);
+                        }
+                    }
+                    Err(error) => {
+                        // Retain the recovery mark and the original files for repair.
+                        let mut turn = shared
+                            .available(id)
+                            .map_err(|_| "Space busy during recovery")?;
+                        turn.slot.fence();
+                        eprintln!(
+                            "Damaged space {} fenced during recovery: {}",
+                            crate::auth::redacted_space(&id),
+                            crate::auth::scrub_log_text(&error.to_string())
+                        );
                     }
                 }
-                Err(error) => {
-                    // Retain the recovery mark and the original files for repair.
-                    let mut turn = shared.available(id).ok_or("Space busy during recovery")?;
-                    turn.slot.fence();
-                    eprintln!("Damaged space {} fenced during recovery: {error}", hex(&id));
-                }
             }
-        }
+            Vec::new()
+        };
         shared.recover_rules()?;
         for (id, ingress, deadline) in deadlines {
             shared.schedule_issue(id, ingress, deadline, Default::default());
         }
         for id in resume {
-            let host = shared.clone();
-            shared.tasks.spawn(async move {
-                host.deliver(host.turn(id).await);
-            });
+            shared.deliver_once_admitted(id);
+        }
+        for active in deferred {
+            shared.defer_recovery(active);
         }
         let sweeper = Sweeper::start(shared.clone())?;
         Ok(Self { shared, sweeper })
@@ -1094,7 +1256,7 @@ impl Directory {
 
     /// Verifies and publishes a signed genesis, including idempotent retries.
     pub fn create(&self, actor: PrincipalId, g: &Genesis) -> HostResult<CreateResult> {
-        let Some(turn) = self.shared.lease(g.space_id).try_turn() else {
+        let Ok(turn) = self.shared.available(g.space_id) else {
             return Ok(CreateResult::Busy {
                 retry_after_ms: 1000,
             });
@@ -1103,16 +1265,20 @@ impl Directory {
     }
 }
 
+/// Finishes one space the catalog marks open: recovers and parks a
+/// published space, or removes a deleted or unpublished one. Returns
+/// whether the space has effects to deliver.
 fn reconcile(
     shared: &Shared,
     active: super::catalog::Active,
     deadlines: &mut Vec<(SpaceId, u64, u64)>,
 ) -> HostResult<bool> {
-    let root = &shared.root;
+    let id = active.id;
+    let root = shared.space_root(id);
+    let root = root.as_path();
     let policy = &shared.policy;
     let effects = &shared.effects;
     let catalog = &shared.catalog;
-    let id = active.id;
     let recovered = SpaceSlot::new(read_registration(root, id)?);
     match recovered.record {
         Registration::Active { owner, .. } if owner == active.owner => {
@@ -1208,6 +1374,47 @@ pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
     Ok(())
 }
 
+/// Rewinds the rows in `id`'s files under `root`, the server's root or one
+/// of the space's own, to their state as of `target_ms`
+/// ([`rewind_to_timestamp_ms`](commonfabric_core_store::history::rewind_to_timestamp_ms)).
+/// Only for files no server holds: the store's lock refuses a space that is
+/// open. As opening the space does, it brings the database's ingress bound
+/// and the restore journal's into step, before the rewind reserves above
+/// both and again after, which records the new bound (SERVER-48). Parking
+/// the store then checkpoints its WAL and closes every handle.
+pub(crate) fn rewind_files(
+    root: &Path,
+    id: SpaceId,
+    target_ms: i64,
+    now_ms: i64,
+) -> HostResult<commonfabric_core_store::history::RewindReport> {
+    if !matches!(read_registration(root, id)?, Registration::Active { .. }) {
+        return Err("No active space under this root".into());
+    }
+    let path = layout::locate(&root.join("data"), id)?;
+    let file = path.join("space.sqlite");
+    if !path.symlink_metadata()?.is_dir() || !file.symlink_metadata()?.is_file() {
+        return Err("Missing published space".into());
+    }
+    let mut store = Store::open(&file)?;
+    let journal = layout::locate(&root.join("restore"), id)?;
+    let reconcile = |store: &mut Store| -> HostResult<()> {
+        commonfabric_core_store::events::IngressReservations::open(
+            store,
+            std::num::NonZeroU64::MIN,
+            read_restore(&journal)?.ingress,
+            |bound| record_bound(&file, bound),
+        )?;
+        Ok(())
+    };
+    reconcile(&mut store)?;
+    let report =
+        commonfabric_core_store::history::rewind_to_timestamp_ms(&mut store, target_ms, now_ms)?;
+    reconcile(&mut store)?;
+    store.park()?;
+    Ok(report)
+}
+
 impl SpaceSlot {
     fn open(
         &self,
@@ -1300,15 +1507,27 @@ impl SpaceSlot {
         Ok(Some(live))
     }
 
-    fn discover(&mut self, root: &Path, id: SpaceId) -> HostResult<()> {
+    /// Every path to a space's files passes here first, under its turn.
+    fn discover(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
+        directory.recover_deferred(id)?;
         if matches!(self.record, Registration::Unknown) {
-            self.record = read_registration(root, id)?;
+            self.record = read_registration(&directory.space_root(id), id)?;
         }
         Ok(())
     }
 
+    /// Whether the space has its database open, to write or to read.
+    fn holds_files(&self) -> bool {
+        self.live.is_some() || self.readers.lock().unwrap().is_some()
+    }
+
     pub(super) fn reopen(&self, directory: &Shared, id: SpaceId) -> HostResult<Option<Live>> {
-        self.open(&directory.root, &directory.policy, id, &directory.effects)
+        self.open(
+            &directory.space_root(id),
+            &directory.policy,
+            id,
+            &directory.effects,
+        )
     }
 
     pub(super) fn wake(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
@@ -1321,7 +1540,7 @@ impl SpaceSlot {
         id: SpaceId,
         inputs: Option<&BTreeSet<SpaceId>>,
     ) -> HostResult<()> {
-        self.discover(&directory.root, id)?;
+        self.discover(directory, id)?;
         if self.live.is_none() {
             match self.record {
                 Registration::Active { owner, .. } => directory.catalog.mark_open(id, owner)?,
@@ -1338,6 +1557,7 @@ impl SpaceSlot {
                 directory.catch_up(id)?;
             }
             if let Some(live) = self.reopen(directory, id)? {
+                directory.failed_effects.lock().unwrap().remove(&id);
                 if let Some(cut) = super::restore::transfer_engine_intent(
                     live.core.store(),
                     id,
@@ -1363,8 +1583,15 @@ impl SpaceSlot {
 }
 
 impl Shared {
+    pub(super) fn effects_for(&self, id: SpaceId) -> Arc<Effects> {
+        self.effects.select(id)
+    }
+
     pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
-        if !matches!(read_registration(&self.root, id), Ok(Registration::Active {owner,..}) if owner == id)
+        let Ok(_permit) = self.admit_local(id) else {
+            return false;
+        };
+        if !matches!(read_registration(&self.space_root(id), id), Ok(Registration::Active {owner,..}) if owner == id)
         {
             return false;
         }
@@ -1438,19 +1665,63 @@ impl Shared {
         }
     }
 
+    /// Whether this directory answers to `gate`.
+    pub(crate) fn answers_to(&self, gate: &Arc<dyn InterconnectGate>) -> bool {
+        self.gate.as_ref().is_some_and(|g| Arc::ptr_eq(g, gate))
+    }
+
+    /// Admits a write to `id` that no routed stream carries. A directory
+    /// without a gate admits everything and has no permit to give.
+    pub(crate) fn admit_local(&self, id: SpaceId) -> Result<Option<WritePermit>, GateRefusal> {
+        let permit = self
+            .gate
+            .as_ref()
+            .map(|gate| gate.admit_local(&did(&id)))
+            .transpose()?;
+        if permit.is_some() {
+            self.clear_departed(id);
+        }
+        Ok(permit)
+    }
+
+    /// Resolves at the gate's next change for `id` after this call, or never
+    /// without a gate.
+    pub(crate) fn gate_changed(&self, id: SpaceId) -> BoxFuture<'static, ()> {
+        let changes = self.gate.as_ref().map(|gate| gate.changes(&did(&id)));
+        Box::pin(async move {
+            if let Some(mut changes) = changes
+                && changes.changed().await.is_ok()
+            {
+                return;
+            }
+            std::future::pending().await
+        })
+    }
+
+    /// Waits for the writer, then asks the gate to admit its turn.
+    pub(crate) async fn turn(&self, id: SpaceId) -> Result<Turn, GateRefusal> {
+        let mut turn = self.turn_holding(id, None).await;
+        turn.permit = self.admit_local(id)?;
+        Ok(turn)
+    }
+
+    /// Waits for the writer on behalf of work the gate has already admitted,
+    /// whose permit the turn then holds.
     // A source cannot publish the next writer's rows until its rule
     // consumers have evaluated the current cut. Projection reads still
     // need the source turn while that wave is in flight.
-    pub(crate) async fn turn(&self, id: SpaceId) -> Turn {
-        loop {
+    pub(super) async fn turn_holding(&self, id: SpaceId, permit: Option<WritePermit>) -> Turn {
+        let mut turn = loop {
             let turn = self.projection_turn(id).await;
             let wave = self.waves.lock().unwrap().reserved.get(&id).cloned();
             let Some(wave) = wave else {
-                return turn;
+                break turn;
             };
             drop(turn);
             wave.cancelled().await;
-        }
+        };
+        turn.permit = permit;
+        turn
     }
 
     pub(super) async fn projection_turn(&self, id: SpaceId) -> Turn {
@@ -1461,10 +1732,23 @@ impl Shared {
 
     // Queue behind earlier writers so a continuous stream cannot starve
     // ingress replenishment. Shutdown must also release a waiting sweeper.
+    // Maintenance writes the space, so a space the gate refuses keeps its
+    // maintenance until a turn the gate admits asks for it again.
     pub(super) async fn maintenance_turn(&self, id: SpaceId) -> Option<Turn> {
-        self.stop
+        let mut turn = self
+            .stop
             .run_until_cancelled(self.projection_turn(id))
-            .await
+            .await?;
+        match self.admit_local(id) {
+            Ok(permit) => {
+                turn.permit = permit;
+                Some(turn)
+            }
+            Err(_) => {
+                turn.sweeping = true;
+                None
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1474,13 +1758,49 @@ impl Shared {
         lease.turn(guard)
     }
 
-    pub(super) fn available(&self, id: SpaceId) -> Option<Turn> {
-        self.lease(id).try_turn()
+    /// The turn for work nobody is waiting on, which keeps until the gate
+    /// admits the space. `None` if the directory stops or the space departs first.
+    ///
+    /// Always attempts `turn` (which calls `admit_local`) before consulting
+    /// `space_location` or departure markers so a laggy placement feed never
+    /// abandons a locally admitted space, and never abandons while the gate
+    /// still knows the space (`GateClosed { current: Some(_) }`, e.g. sealed
+    /// during an aborted move).
+    pub(super) async fn turn_once_admitted(&self, id: SpaceId) -> Option<Turn> {
+        let departed = self.departed_token(id);
+        loop {
+            if self.stop.is_cancelled() {
+                return None;
+            }
+            let changed = self.gate_changed(id);
+            match self.turn(id).await {
+                Ok(turn) => return Some(turn),
+                Err(GateRefusal::GateClosed { current: None })
+                    if departed.is_cancelled() || self.has_departed(id) =>
+                {
+                    return None;
+                }
+                Err(_) => (),
+            }
+            tokio::select! {
+                _ = self.stop.cancelled() => return None,
+                _ = departed.cancelled() => return None,
+                _ = changed => (),
+            }
+        }
+    }
+
+    pub(super) fn available(&self, id: SpaceId) -> Result<Turn, Unavailable> {
+        let lease = self.lease(id);
+        let guard = lease.slot.clone().try_lock_owned();
+        let mut turn = lease.turn(guard.map_err(|_| Unavailable::Busy)?);
+        turn.permit = self.admit_local(id).map_err(Unavailable::Refused)?;
+        Ok(turn)
     }
 
     fn published(&self, id: SpaceId) -> HostResult<Turn> {
-        let mut turn = self.lease(id).try_turn().ok_or("Space busy")?;
-        turn.slot.discover(&self.root, id)?;
+        let mut turn = self.available(id)?;
+        turn.slot.discover(self, id)?;
         if !matches!(turn.slot.record, Registration::Active { .. }) {
             return Err("Missing active registration".into());
         }
@@ -1491,7 +1811,7 @@ impl Shared {
         let mut count = 0;
         let mut failure = None;
         for id in self.catalog.due(now)? {
-            let Some(mut turn) = self.lease(id).try_turn() else {
+            let Ok(mut turn) = self.available(id) else {
                 continue;
             };
             if !self.catalog.is_due(id, now)? {
@@ -1525,7 +1845,7 @@ impl Shared {
         let mut parked = 0;
         let mut failure = None;
         for id in ids {
-            let Some(mut turn) = self.lease(id).try_turn() else {
+            let Ok(mut turn) = self.available(id) else {
                 continue;
             };
             // A caller can acquire a reader lease after the candidate scan
@@ -1567,16 +1887,44 @@ impl Shared {
 
     /// A projection can need a parked home before any socket visits it.
     /// Never wait for another writer while holding the consumer's turn.
+    ///
+    /// Cross-host contract (P1-2 / C8):
+    /// - Explicit linked spaces (`compose.rs` / `engine.rs::LinkReads`) always
+    ///   treat a gate refusal (including `GateClosed { current: None }`) as
+    ///   busy/unavailable so a consumer never commits wrong state against a
+    ///   moved-away source.
+    /// - Home reads (`WishSource::Home`) are optional because a principal may
+    ///   legitimately have no Home space anywhere in the cluster. When the gate
+    ///   reports `GateClosed { current: None }`, its [`InterconnectGate::space_location`]
+    ///   is [`SpaceLocation::Unknown`], and the host has neither a mounted root
+    ///   nor an active catalog entry for it, return `Ok(())` without caching
+    ///   `Home::Unregistered` so the plan runs with its missing-home fallback
+    ///   while still picking up a Home created or mounted later.
+    ///   If the Home is sealed/moving (`current: Some(_)`), stale, busy, mounted,
+    ///   active locally, or known to exist in the cluster (`Here`, `Elsewhere`,
+    ///   or `Parked`), return the refusal so the caller retries.
     pub(super) fn load_home(&self, id: SpaceId) -> HostResult<()> {
         if self.homes.get(id).is_none() {
             // A resident Home with no designation is a published miss.
             if self.heads.get(id).is_some() {
                 return Ok(());
             }
-            let Some(mut turn) = self.lease(id).try_turn() else {
-                return Err("Home writer busy".into());
+            let mut turn = match self.available(id) {
+                Ok(turn) => turn,
+                Err(Unavailable::Refused(refusal @ GateRefusal::GateClosed { current: None })) => {
+                    let exists_in_cluster =
+                        !matches!(self.space_location(id), SpaceLocation::Unknown)
+                            || self.space_roots.read().unwrap().contains_key(&id)
+                            || self.catalog.active(id)?.is_some();
+                    if exists_in_cluster {
+                        return Err(refusal.into());
+                    }
+                    return Ok(());
+                }
+                Err(Unavailable::Refused(refusal)) => return Err(refusal.into()),
+                Err(reason) => return Err(format!("Home writer: {reason}").into()),
             };
-            turn.slot.discover(&self.root, id)?;
+            turn.slot.discover(self, id)?;
             if turn.slot.home(id) {
                 turn.slot.wake(self, id)?;
             } else if matches!(turn.slot.record, Registration::Unknown) {
@@ -1586,7 +1934,44 @@ impl Shared {
         Ok(())
     }
 
+    pub(super) fn space_location(&self, id: SpaceId) -> SpaceLocation {
+        self.gate.as_ref().map_or(SpaceLocation::Unknown, |gate| {
+            gate.space_location(&did(&id))
+        })
+    }
+
+    /// Whether there is positive evidence that `id` has departed this host:
+    /// another host owns it (`SpaceLocation::Elsewhere`), or this host
+    /// explicitly unmounted or permanently evicted/closed it after the gate
+    /// forgot it. Only consult after `admit_local(id)` returned
+    /// `GateRefusal::GateClosed { current: None }`.
+    pub(super) fn has_departed(&self, id: SpaceId) -> bool {
+        self.space_location(id) == SpaceLocation::Elsewhere
+            || self.departed_consumers.lock().unwrap().contains(&id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_marked_departed(&self, id: SpaceId) -> bool {
+        self.departed_consumers.lock().unwrap().contains(&id)
+    }
+
+    pub(super) fn departed_token(&self, id: SpaceId) -> tokio_util::sync::CancellationToken {
+        self.departed.lock().unwrap().entry(id).or_default().clone()
+    }
+
+    pub(super) fn mark_departed(&self, id: SpaceId) {
+        self.departed_consumers.lock().unwrap().insert(id);
+        if let Some(token) = self.departed.lock().unwrap().remove(&id) {
+            token.cancel();
+        }
+    }
+
+    fn clear_departed(&self, id: SpaceId) {
+        self.departed_consumers.lock().unwrap().remove(&id);
+    }
+
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
+        self.clear_departed(id);
         live.application.directory = self.weak.clone();
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
@@ -1611,12 +1996,13 @@ impl Shared {
     pub(super) fn delete(&self, id: SpaceId, slot: &mut SpaceSlot) -> HostResult<()> {
         slot.fence();
         self.ingress.lock().unwrap().remove(&id);
-        publish(&self.root, id, &Registration::Deleted)?.sync_all()?;
+        let root = self.space_root(id);
+        publish(&root, id, &Registration::Deleted)?.sync_all()?;
         slot.record = Registration::Deleted;
         self.following.deleted(id);
         self.columns.remove_space(id);
         self.file_deadlines.lock().unwrap().remove(&id);
-        remove_data(&self.root, id)?;
+        remove_data(&root, id)?;
         self.catalog.release(id)
     }
 
@@ -1629,24 +2015,46 @@ impl Shared {
         mut turn: Turn,
         reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
     ) -> HostResult<CreateResult> {
+        let result = self.create_in_turn(actor, g, &mut turn, reviews)?;
+        if matches!(result, CreateResult::Created { .. }) {
+            turn.finish_permit()?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn create_in_turn(
+        &self,
+        actor: PrincipalId,
+        g: &Genesis,
+        turn: &mut Turn,
+        reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
+    ) -> HostResult<CreateResult> {
         use CreateResult::*;
         let id = g.space_id;
         let bytes = g.signing_bytes();
-        if g.first_owner != actor.0
-            || verify_principal_signature(&did(&id), &bytes, &g.signature).is_err()
-        {
+        if g.first_owner != actor.0 {
             return Ok(Refused);
         }
+        let Ok(public) = g.verify() else {
+            return Ok(Refused);
+        };
         let digest = content_hash(&bytes);
         let slot = &mut turn.slot;
-        slot.discover(&self.root, id)?;
+        slot.discover(self, id)?;
         let result = if !matches!(slot.record, Registration::Unknown) {
-            slot.retry(id, digest)?
+            let known = slot.retry(id, digest)?;
+            if known == Refused {
+                // A build of the earlier genesis version registered the
+                // space by the digest of the same terms under its purpose.
+                slot.retry(id, content_hash(&g.earlier_signing_bytes()))?
+            } else {
+                known
+            }
         } else {
             self.create_new(actor, g, digest, slot, reviews)?
         };
         if matches!(result, Created { .. }) {
-            super::restore::remember_genesis(&self.root, g)?;
+            super::restore::remember_genesis(&self.space_root(id), g.space_id, &public)?;
         }
         Ok(result)
     }
@@ -1669,8 +2077,9 @@ impl Shared {
         else {
             return Ok(Refused);
         };
-        if layout::locate(&self.root.join("data"), id)?.try_exists()?
-            || layout::locate(&self.root.join("restore"), id)?.try_exists()?
+        let root = self.space_root(id);
+        if layout::locate(&root.join("data"), id)?.try_exists()?
+            || layout::locate(&root.join("restore"), id)?.try_exists()?
         {
             return Err("Unregistered space data".into());
         }
@@ -1680,13 +2089,13 @@ impl Shared {
         slot.fence();
         let initialize = || {
             let (record, live) = self.initialize(actor, g, digest, reviews)?;
-            let directory = publish(&self.root, id, &record)?;
+            let directory = publish(&root, id, &record)?;
             HostResult::Ok((record, live, directory))
         };
         let (record, live, directory) = match initialize() {
             Ok(result) => result,
             Err(error) => {
-                remove_unpublished(&self.root, id)?;
+                remove_unpublished(&root, id)?;
                 self.catalog.release(id)?;
                 slot.record = Registration::Unknown;
                 return Err(error);
@@ -1711,9 +2120,10 @@ impl Shared {
     ) -> HostResult<(Registration, Live)> {
         let id = g.space_id;
         let created_at_ms = i64::try_from(g.created_at_ms)?;
-        layout::prepare(&self.root.join("records"), id)?;
-        layout::prepare(&self.root.join("restore"), id)?;
-        let path = layout::prepare(&self.root.join("data"), id)?;
+        let root = self.space_root(id);
+        layout::prepare(&root.join("records"), id)?;
+        layout::prepare(&root.join("restore"), id)?;
+        let path = layout::prepare(&root.join("data"), id)?;
         fs::create_dir(&path)?;
         let mut store = Store::open(path.join("space.sqlite"))?;
         let instance = *space_instance(&store)?.as_bytes();
@@ -1721,7 +2131,7 @@ impl Shared {
         let reader = store.reader()?;
         store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, &self.policy)?;
-        application.effects = self.effects.select(id);
+        application.effects = self.effects_for(id);
         let mut core = SpaceInstance::create(
             store,
             space_instance::Genesis {
@@ -1737,7 +2147,7 @@ impl Shared {
             core.reviews().register_creation_grant(review, now)?;
         }
         self.policy.configure(&mut core);
-        checkpoint(&self.root, id, core.store())?;
+        checkpoint(&root, id, core.store())?;
         let generation = core
             .space(actor)
             .map_err(|_| "Genesis owner unavailable")?
@@ -1753,6 +2163,271 @@ impl Shared {
             },
             Live::new(core, application, reader, instance, generation),
         ))
+    }
+}
+
+impl Shared {
+    /// Reconciles `id` under its turn if this gated directory deferred its
+    /// recovery. A space with effects to deliver keeps an entry for the
+    /// task that delivers them.
+    fn recover_deferred(&self, id: SpaceId) -> HostResult<()> {
+        let Some(Recovery::Due(active)) = self.recovering.lock().unwrap().get(&id).copied() else {
+            return Ok(());
+        };
+        let mut deadlines = vec![];
+        let deliver = reconcile(self, active, &mut deadlines)?;
+        // Opening an ungated directory schedules these.
+        if let Some(shared) = self.weak.upgrade() {
+            for (id, ingress, deadline) in deadlines {
+                shared.schedule_issue(id, ingress, deadline, Default::default());
+            }
+        }
+        let mut recovering = self.recovering.lock().unwrap();
+        if deliver {
+            recovering.insert(id, Recovery::Deliver);
+        } else {
+            recovering.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Recovers `active`'s space under the first turn the gate admits, as
+    /// opening an ungated directory would, then delivers its effects.
+    fn defer_recovery(self: &Arc<Self>, active: Active) {
+        let id = active.id;
+        // An entry already has its task, which takes the newer one too.
+        if self
+            .recovering
+            .lock()
+            .unwrap()
+            .insert(id, Recovery::Due(active))
+            .is_some()
+        {
+            return;
+        }
+        let shared = self.clone();
+        self.tasks.spawn(async move {
+            let Some(turn) = shared.turn_once_admitted(id).await else {
+                return;
+            };
+            let directory = shared.clone();
+            let recovered = tokio::task::spawn_blocking(move || {
+                directory.recover_deferred(id)?;
+                let mut recovering = directory.recovering.lock().unwrap();
+                let deliver = matches!(recovering.get(&id), Some(Recovery::Deliver));
+                if deliver {
+                    recovering.remove(&id);
+                }
+                HostResult::Ok(deliver.then_some(turn))
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.into()));
+            match recovered {
+                Ok(Some(turn)) => shared.deliver(turn),
+                Ok(None) => (),
+                // The space's next admitted turn tries again.
+                Err(error) => eprintln!(
+                    "Space recovery failed for {}: {}",
+                    crate::auth::redacted_space(&id),
+                    crate::auth::scrub_log_text(&error.to_string())
+                ),
+            }
+        });
+    }
+
+    /// Closes every handle on the files of a space the gate refuses, once
+    /// the writes it admitted have settled, and forgets the space as if this
+    /// process had exited. The next turn the gate admits reopens it from its
+    /// files, recovering it first if the catalog still marks it open.
+    pub(crate) async fn evict(self: &Arc<Self>, id: SpaceId) -> HostResult<()> {
+        let stopped = "The directory has stopped";
+        if self.stop.is_cancelled() {
+            return Err(stopped.into());
+        }
+        let gate = self
+            .gate
+            .clone()
+            .ok_or("The directory answers to no gate")?;
+        let name = did(&id);
+        let refused = || match gate.admit_local(&name) {
+            Ok(_) => Err("Only a space the gate refuses can be evicted"),
+            Err(_) => Ok(()),
+        };
+        refused()?;
+        // Background catch-up holds files of the spaces it reads and
+        // writes between its slices, under no permit: end those jobs, and
+        // again once the writes have drained, for a slice admitted before
+        // the gate refused the space can have kept or started one.
+        self.end_jobs(id).await?;
+        tokio::select! {
+            _ = self.stop.cancelled() => return Err(stopped.into()),
+            () = gate.drained(&name) => (),
+        }
+        self.end_jobs(id).await?;
+        // The gate admits nothing more, so this turn asks it nothing.
+        let turn = tokio::select! {
+            _ = self.stop.cancelled() => return Err(stopped.into()),
+            turn = self.turn_holding(id, None) => turn,
+        };
+        refused()?;
+        let shared = self.clone();
+        tokio::task::spawn_blocking(move || shared.close(turn)).await?
+    }
+
+    /// Where `id`'s own files live (its record, data directory and restore
+    /// journal, each in its tree): the root it was mounted at, or the
+    /// host's.
+    pub(crate) fn space_root(&self, id: SpaceId) -> PathBuf {
+        self.space_roots
+            .read()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| self.root.clone())
+    }
+
+    /// Keeps `id`'s files under `root`, an existing directory and not a
+    /// symlink, from now on, creating its `records`, `data` and `restore`
+    /// trees if they are missing. Mounting a space at the root it has is a
+    /// no-op; at another, an error, as is mounting a space that is open.
+    pub(crate) async fn mount(self: &Arc<Self>, id: SpaceId, root: &Path) -> HostResult<()> {
+        if !root.symlink_metadata()?.is_dir() {
+            return Err("A space root must be a directory, not a symlink".into());
+        }
+        let root = root.canonicalize()?;
+        if root == self.root.canonicalize()? {
+            return Err("A space root cannot be the host's root".into());
+        }
+        for name in ["records", "data", "restore"] {
+            let dir = root.join(name);
+            match fs::create_dir(&dir) {
+                Ok(()) => File::open(&root)?.sync_all()?,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err("Invalid space root layout".into());
+            }
+        }
+        let mut turn = self.stoppable_turn(id).await?;
+        if let Some(current) = self.space_roots.read().unwrap().get(&id) {
+            return if *current == root {
+                self.clear_departed(id);
+                Ok(())
+            } else {
+                Err("The space has another root: unmount it first".into())
+            };
+        }
+        if turn.slot.holds_files() {
+            return Err("The space is open: evict it first".into());
+        }
+        // Index any revocations already recorded in the mounted space's
+        // restore journal so they are honoured locally (LABS-6).
+        let journal = layout::locate(&root.join("restore"), id)?;
+        if journal.try_exists()? {
+            self.catalog
+                .index_revocations(id, &read_restore(&journal)?.revocations)?;
+        }
+        // Read again from the new root.
+        turn.slot.record = Registration::Unknown;
+        self.space_roots.write().unwrap().insert(id, root);
+        self.clear_departed(id);
+        Ok(())
+    }
+
+    /// Keeps `id`'s files under the host's root again. Only for a space the
+    /// gate refuses and that is not open (evicted, or never opened since
+    /// it was mounted): the host holds none of its files, and opens none
+    /// until it is mounted again.
+    pub(crate) async fn unmount(self: &Arc<Self>, id: SpaceId) -> HostResult<()> {
+        let refused = || match self.admit_local(id) {
+            Ok(Some(_)) => Err("Only a space the gate refuses can be unmounted"),
+            _ => Ok(()),
+        };
+        refused()?;
+        let mut turn = self.stoppable_turn(id).await?;
+        refused()?;
+        if turn.slot.holds_files() {
+            return Err("The space is open: evict it first".into());
+        }
+        if !self.space_roots.read().unwrap().contains_key(&id) {
+            return Ok(());
+        }
+        self.catalog.clear_departed_consumer(id)?;
+        self.catalog.credit(id)?;
+        turn.slot.record = Registration::Unknown;
+        self.space_roots.write().unwrap().remove(&id);
+        self.failed_effects.lock().unwrap().remove(&id);
+        self.mark_departed(id);
+        Ok(())
+    }
+
+    /// `id`'s turn, unless the directory stops first.
+    async fn stoppable_turn(&self, id: SpaceId) -> HostResult<Turn> {
+        tokio::select! {
+            _ = self.stop.cancelled() => Err("The directory has stopped".into()),
+            turn = self.turn_holding(id, None) => Ok(turn),
+        }
+    }
+
+    /// Ends and joins the background catch-up jobs that write or read `id`,
+    /// off the async runtime: a job finishes its slice first.
+    async fn end_jobs(self: &Arc<Self>, id: SpaceId) -> HostResult<()> {
+        let shared = self.clone();
+        tokio::task::spawn_blocking(move || shared.cold.lock().unwrap().end_jobs(id)).await?;
+        Ok(())
+    }
+
+    fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
+        let id = turn.id;
+        let slot = &mut turn.slot;
+        // A delivery's next turn would find the space reopened under it.
+        if let Some(delivery) = slot.delivery.take() {
+            delivery.abort();
+        }
+        slot.delivering = None;
+        slot.readers.lock().unwrap().take();
+        if let Some(live) = slot.live.take() {
+            if !live.consumers.is_empty() {
+                self.catalog
+                    .replace_follows(id, &super::follow::index(&live)?)?;
+            }
+            // Undelivered effects keep the recovery mark, as at an exit.
+            if !live.park()? {
+                self.catalog.parked(id)?;
+            }
+        } else {
+            // A space not woken since an unclean exit can still have a WAL.
+            let file = layout::locate(&self.space_root(id).join("data"), id)?.join("space.sqlite");
+            let mut wal = file.clone().into_os_string();
+            wal.push("-wal");
+            let unclean = match fs::metadata(&wal) {
+                Ok(wal) => wal.len() > 0,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            };
+            if unclean {
+                Store::open(&file)?.park()?;
+            }
+        }
+        slot.record = Registration::Unknown;
+        self.homes.remove(id);
+        self.ingress.lock().unwrap().remove(&id);
+        self.file_deadlines.lock().unwrap().remove(&id);
+        self.failed_effects.lock().unwrap().remove(&id);
+        self.catalog.credit(id)?;
+        if matches!(
+            self.admit_local(id),
+            Err(GateRefusal::GateClosed { current: None })
+        ) && !self.space_roots.read().unwrap().contains_key(&id)
+        {
+            self.catalog.clear_departed_consumer(id)?;
+            self.mark_departed(id);
+        }
+        if let Some(active) = self.catalog.active(id)? {
+            self.defer_recovery(active);
+        }
+        Ok(())
     }
 }
 
@@ -1773,13 +2448,13 @@ impl Shared {
             .read(|s| s.root_instance())
             .ok()??;
         let installed = live.instance_plan(peer, *root.id.as_bytes(), None)?;
-        let view = crate::http::root_view(&installed.plan)
+        let view = crate::http::web_view(&installed.plan)
             .or_else(|| installed.plan.interface.outputs.keys().next().copied())?;
         peer.ids.lock().unwrap().sent(turn.id, *root.id.as_bytes());
         let mut body = serde_json::json!({"spaceId":hex(&turn.id),"instances":[{
             "instanceId":hex(root.id.as_bytes()),"planHash":hex(&installed.hash.0),"rootViewId":view.0
         }]});
-        if let Ok(Some(key)) = super::restore::public_key(&self.root, turn.id) {
+        if let Ok(Some(key)) = super::restore::public_key(&self.space_root(turn.id), turn.id) {
             body["spaceKey"] = serde_json::Value::String(hex(&key));
         }
         Some(body)
@@ -1826,7 +2501,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
     let root = tempfile::tempdir()?;
     let (directory, id) = super::application::test_directory(root.path())?;
     let shared = &directory.shared;
-    let mut turn = shared.turn(id).await;
+    let mut turn = shared.turn(id).await.unwrap();
     turn.slot.wake(shared, id)?;
     let store = turn.slot.live.as_ref().unwrap().core.store();
     let same_writer = store.same_writer();
@@ -1882,7 +2557,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
         assert!(Instant::now() < deadline, "Text maintenance did not drain");
     }
     assert!(!shared.fenced(id));
-    let mut turn = shared.turn(id).await;
+    let mut turn = shared.turn(id).await.unwrap();
     let live = turn.slot.live.as_mut().unwrap();
     assert!(same_writer(live.core.store()));
     assert!(!live.core.store().text_maintenance_pending());
@@ -1906,7 +2581,7 @@ async fn settlement_keeps_an_earlier_sorting_subscriber_with_its_hub() -> HostRe
         (subscriber, Arc::new([source, hub].into())),
         (sibling, Arc::new([source].into())),
     ]);
-    let mut turn = shared.turn(hub).await;
+    let mut turn = shared.turn(hub).await.unwrap();
     turn.slot.fence();
     let mut pending = Some(turn);
     // Dropping the turn publishes the fence. Try between the subscriber

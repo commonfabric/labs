@@ -17,6 +17,36 @@ use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_commonfabric-compiler");
 
+#[test]
+fn check_tests_compiles_every_scenario_without_running_it() {
+    let dir = Temp::new("test-check");
+    let entry = dir.0.join("main.test.ts");
+    let source = include_str!("fixtures/pattern-test/main.test.ts");
+    fs::write(
+        dir.0.join("main.tsx"),
+        include_str!("fixtures/pattern-test/main.tsx"),
+    )
+    .unwrap();
+    fs::write(&entry, source.replace("votes: 1", "votes: 2")).unwrap();
+    let check = |files: &[&Path]| {
+        Command::new(BIN)
+            .arg("--check-tests")
+            .args(files)
+            .output()
+            .unwrap()
+    };
+    assert!(!check(&[]).status.success());
+    assert!(check(&[&entry]).status.success());
+    let second = dir.0.join("second.test.tsx");
+    fs::write(&second, source.replace("votes: 1", "votes: false")).unwrap();
+    fs::write(&entry, source.replace("votes: 1", "votes: true")).unwrap();
+    let failed = check(&[&entry, &second]);
+    assert!(!failed.status.success());
+    let errors = String::from_utf8_lossy(&failed.stderr);
+    assert!(errors.contains("main.test.ts:17:"), "{errors}");
+    assert!(errors.contains("second.test.tsx:17:"), "{errors}");
+}
+
 struct Temp(PathBuf);
 
 impl Temp {

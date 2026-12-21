@@ -8,9 +8,10 @@ pub(crate) struct Mounted {
     pub plan: PlanHash,
     pub template: TemplateId,
     pub row: Option<OutputRow>,
-    holes: PlanTable<HoleId, Datum>,
+    pub(super) holes: Rc<PlanTable<HoleId, Datum>>,
+    pub(super) leaf_cost: usize,
     regions: Vec<(Option<u32>, Option<Mounted>)>,
-    lists: Vec<Vec<(Id, Mounted)>>,
+    pub(super) lists: Vec<Vec<(Id, Mounted)>>,
     slots: Vec<Slot>,
 }
 
@@ -69,13 +70,10 @@ impl Mounted {
             .chain(self.lists.iter().flatten().map(|(_, child)| child))
     }
 
-    pub(crate) fn index<'a>(
-        &'a self,
-        nodes: &mut std::collections::BTreeMap<&'a InstanceRef, &'a Self>,
-    ) {
-        nodes.insert(&self.instance, self);
+    pub(crate) fn collect_nodes<'a>(&'a self, nodes: &mut Vec<(&'a InstanceRef, &'a Self)>) {
+        nodes.push((&self.instance, self));
         for child in self.children() {
-            child.index(nodes);
+            child.collect_nodes(nodes);
         }
     }
 
@@ -99,6 +97,11 @@ pub(crate) struct Renderer {
 }
 
 impl Renderer {
+    /// Keep local child IDs disjoint from externally mounted ancestors.
+    pub(super) fn reserve_below(&mut self, first: u32) {
+        self.next_id = self.next_id.max(first.saturating_sub(1));
+    }
+
     pub fn diff(
         &mut self,
         current: &mut Option<Mounted>,
@@ -186,18 +189,20 @@ impl Renderer {
                 value,
             })
         };
-        for (&hole, value) in &node.holes {
-            if previous
-                .and_then(|old| old.holes.get(&hole))
-                .is_none_or(|old| old != value)
-            {
-                set_hole(hole, value.clone());
+        if !previous.is_some_and(|old| Rc::ptr_eq(&old.holes, &node.holes)) {
+            for (&hole, value) in node.holes.iter() {
+                if previous
+                    .and_then(|old| old.holes.get(&hole))
+                    .is_none_or(|old| old != value)
+                {
+                    set_hole(hole, value.clone());
+                }
             }
-        }
-        if let Some(old) = previous {
-            for (&hole, value) in &old.holes {
-                if !node.holes.contains_key(&hole) {
-                    set_hole(hole, Datum::new(Value::Undefined, value.label.clone()));
+            if let Some(old) = previous {
+                for (&hole, value) in old.holes.iter() {
+                    if !node.holes.contains_key(&hole) {
+                        set_hole(hole, Datum::new(Value::Undefined, value.label.clone()));
+                    }
                 }
             }
         }
@@ -249,6 +254,7 @@ impl Renderer {
             template: node.template,
             row: node.row,
             holes: node.holes,
+            leaf_cost: node.leaf_cost,
             regions,
             lists,
             slots: node.slots,

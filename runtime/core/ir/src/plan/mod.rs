@@ -726,9 +726,63 @@ record! {
     }
 }
 
+record! {
+    /// Ordered initial records for a stored collection (LANG-14).
+    CollectionDefault {
+        input: InputId,
+        rows: Vec<Literal>,
+    }
+}
+
+/// A named presentation has a canonical identity independent of its view ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiTarget(String);
+
+impl UiTarget {
+    /// A web client prefers this named presentation over the default `[UI]`.
+    pub const WEB: &'static str = "[UI.web]";
+
+    /// Resolves a static member of the authoring module's `UI` binding.
+    pub fn member(member: &str) -> Option<Self> {
+        (member.len() <= 64
+            && member.starts_with(|c: char| c.is_ascii_alphabetic())
+            && member
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then(|| Self(format!("[UI.{member}]")))
+    }
+
+    /// Canonical export name in locks, addresses and descriptions.
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+
+    /// Parses a complete named presentation key.
+    pub fn from_export(name: &str) -> Option<Self> {
+        Self::member(name.strip_prefix("[UI.")?.strip_suffix(']')?)
+    }
+}
+
+impl Wire for UiTarget {
+    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+        self.0.write(writer)
+    }
+
+    fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
+        Self::from_export(&String::read(reader)?)
+            .ok_or_else(|| reader.fail(CodecError::InvalidText))
+    }
+}
+
 /// Portable exports and work by relation, handler input, and expression site.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InterfaceDef {
+    /// Installed instance input supplying exports absent from this plan.
+    pub delegate: Option<InputId>,
+    /// Private member template used only when this plan is itself embedded.
+    pub delegate_mount: Option<ViewId>,
+    /// Named template roots distinct from the default view.
+    pub presentations: PlanMap<ViewId, UiTarget>,
     /// Each query ID names the complete expression, including its filter,
     /// comparator and bounds. Several expressions may use one index.
     pub index_reads: PlanMap<QueryId, IndexRead>,
@@ -741,6 +795,7 @@ pub struct InterfaceDef {
     pub owner_handlers: PlanKeys<HandlerId>,
     /// Handlers returning Opened<T>. Their runtime result is the reference T.
     pub opened_handlers: PlanKeys<HandlerId>,
+    pub collection_defaults: PlanMap<RelationId, CollectionDefault>,
     /// Handlers that admit the `sender` role (SHARE-14).
     pub sender_handlers: PlanKeys<HandlerId>,
     /// A stored field behind a scalar output. Writable exports bind the
@@ -752,7 +807,7 @@ pub struct InterfaceDef {
     pub member_requirements: PlanMap<HandlerId, PlanMap<FieldId, MemberRequirement>>,
     /// Trusted gestures required for the exact event at handler admission.
     pub trusted_actions: PlanMap<HandlerId, PolicyId>,
-    /// Handlers named by a trusted-action writer clause, including exported verbs.
+    /// Trusted-action writer alternatives and bound writers of fields with a UI contract.
     pub reviewed_writers: PlanKeys<HandlerId>,
     /// Direct reads at a pattern application site.
     pub ref_sites: PlanMap<SubPlanUseId, Binding>,
@@ -784,6 +839,50 @@ pub struct InterfaceDef {
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
+}
+
+impl InterfaceDef {
+    /// A declaration of any kind prevents lookup of the same member downstream.
+    pub fn declares_member(&self, name: &ExportName) -> bool {
+        self.outputs.values().any(|f| f.name.accepts(name))
+            || self.verbs.values().any(|v| v.name.accepts(name))
+            || self.queries.values().any(|q| q.name.accepts(name))
+    }
+
+    /// The explicit web root, before any fallback to the default view.
+    pub fn web_presentation(&self) -> Option<ViewId> {
+        self.presentations
+            .iter()
+            .find_map(|(&id, target)| (target.name() == UiTarget::WEB).then_some(id))
+    }
+}
+
+impl ExecutablePlan {
+    /// A linked provider uses its local contract ID for the member's empty
+    /// row. Only this private list can embed the named web root directly.
+    pub fn web_member_template(&self, id: ViewId) -> Option<TemplateId> {
+        let interface = &self.interface;
+        let contract = interface.provides.get(&InterfaceId(id.0))?;
+        let query = contract.queries.get(&ExportQueryId(id.0))?;
+        let member = self.views.get(&id)?;
+        if query.name.current.index_key() != b"[UI]"
+            || query.row_type != member.row_type
+            || !query.parameters.is_empty()
+            || !self.queries.get(&member.query)?.parameters.is_empty()
+            || interface.presentations.contains_key(&id)
+            || interface.outputs.contains_key(&id)
+            || interface.queries.contains_key(&ExportQueryId(id.0))
+        {
+            return None;
+        }
+        let template = member.template?;
+        let TemplateNode::List { view, item, .. } = &self.templates.get(&template)?.root else {
+            return None;
+        };
+        (interface.presentations.get(view)?.name() == UiTarget::WEB
+            && self.views.get(view)?.template == Some(*item))
+        .then_some(template)
+    }
 }
 
 impl Wire for InterfaceDef {
@@ -866,6 +965,21 @@ impl Wire for InterfaceDef {
         if !self.opened_handlers.is_empty() {
             writer.tag(0xf6)?;
             self.opened_handlers.write(writer)?;
+        }
+        if !self.collection_defaults.is_empty() {
+            writer.tag(0xf5)?;
+            self.collection_defaults.write(writer)?;
+        }
+        if !self.presentations.is_empty() {
+            writer.tag(0xf4)?;
+            self.presentations.write(writer)?;
+        }
+        if let Some(input) = self.delegate {
+            writer.tag(0xf3)?;
+            input.write(writer)?;
+            self.delegate_mount.write(writer)?;
+        } else if self.delegate_mount.is_some() {
+            return Err(CodecError::InvalidInteger);
         }
         Ok(())
     }
@@ -980,6 +1094,25 @@ impl Wire for InterfaceDef {
             if interface.opened_handlers.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
+        }
+        if reader.peek_tag() == Some(0xf5) {
+            reader.tag()?;
+            interface.collection_defaults = Wire::read(reader)?;
+            if interface.collection_defaults.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf4) {
+            reader.tag()?;
+            interface.presentations = Wire::read(reader)?;
+            if interface.presentations.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf3) {
+            reader.tag()?;
+            interface.delegate = Some(Wire::read(reader)?);
+            interface.delegate_mount = Wire::read(reader)?;
         }
         Ok(interface)
     }
@@ -1210,15 +1343,20 @@ record! {
     }
 }
 
-/// ML-DSA-65 public key and signature on the portable succession wire.
-pub type SuccessionSignature = [u8; 5_261];
+/// An ML-DSA-65 signature, alone, on the portable succession wire.
+pub type SuccessionSignature = [u8; commonfabric_core_cose::SIGNATURE_BYTES];
+
+/// The ML-DSA-65 public key of the signer of a succession statement.
+pub type SuccessionKey = [u8; commonfabric_core_cose::KEY_BYTES];
 
 record! {
-    /// RULING-PENDING(LABEL-97). The signature covers the canonical claim
-    /// including its domain. Decoding alone establishes no trust.
+    /// RULING-PENDING(LABEL-97). The signature covers the `Sig_structure` of
+    /// the canonical claim including its domain, and the signer's key
+    /// follows the `COSE_Sign1`. Decoding alone establishes no trust.
     SuccessionStatement {
         claim: Succession,
         signature: SuccessionSignature,
+        key: SuccessionKey,
     }
 }
 

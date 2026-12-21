@@ -932,8 +932,9 @@ async fn detached_signatures_split_queued_events_at_the_sequencer_bound() {
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [1; 16],
-        signing_key: signer.did().to_string(),
-        signature: signer.try_sign(b"challenge").unwrap().to_vec(),
+        keys: vec![],
+        signing_key: signer.public_key().to_vec(),
+        signature: signer.try_sign1(b"challenge").unwrap(),
         chain: vec![],
         scope: None,
         client: None,
@@ -955,6 +956,8 @@ async fn detached_signatures_split_queued_events_at_the_sequencer_bound() {
         *invocation.lock().unwrap() = Some(Evidence::Event(
             Box::new(message.clone()),
             InvocationProof {
+                ui_dispatch: false,
+                export: false,
                 signature: vec![id; SIGNATURE_LEN],
                 seal: false,
                 paired: None,

@@ -1,5 +1,7 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import type { PendingEvents } from "../../client/src/host/pending-events.ts";
+import { changedReview } from "@commonfabric/client";
+import { refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
@@ -7,13 +9,19 @@ import { FakeTime } from "@std/testing/time";
 import { sha256 } from "@commonfabric/content-hash";
 import {
   type Bytes,
+  coseToBeSigned,
   decodeClientMessage,
   decodeControl,
+  decodeSpaceMessage,
+  type Described,
   encodeControl,
   encodeMessage,
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
+  joseToBeSigned,
+  jws,
+  readCoseSign1,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -26,23 +34,28 @@ import { RowDisconnected } from "../../client/src/driver/connection.ts";
 import {
   decodeDelegation,
   decodeRevocation,
+  descriptionStatement,
+  detachDelegation,
   encodeDelegation,
   fullScope,
   issueDelegation,
+  openStatement,
   SigningKey,
   verifyChain,
-  verifyPrincipalSignature,
+  verifyCose,
   verifyRevocation,
+  verifySignature,
+  welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import {
   browserDeployment,
   connectDevice,
   createRoom,
+  deviceChannel,
   DeviceHandshakeInterrupted,
   DeviceIdentity,
-  deviceSocket,
   guestChannel,
-  prepareEngine,
+  interfaceView,
   type RecoveryPeer,
   RowSession,
   type UnconfirmedAction,
@@ -94,13 +107,13 @@ function deployment(tamper = false) {
     identity: key.did,
   };
   const signature = key.sign(
-    encoder.encode(
-      "cf-row/description\0" + origin.host + "\0" + JSON.stringify(body),
-    ),
-  ).toHex();
+    joseToBeSigned(descriptionStatement(origin.host, body)),
+  );
   const data = new Map<string, Bytes>([[path, bytes], [
     "/.well-known/cf-server",
-    encoder.encode(JSON.stringify({ ...body, signature })),
+    encoder.encode(
+      JSON.stringify({ ...body, ...jws(signature, key.publicKey) }),
+    ),
   ]]);
   for (const file of manifest.files) data.set(file.path, files[file.name]);
   if (tamper) files["worker.js"][0] ^= 1;
@@ -115,15 +128,16 @@ function deployment(tamper = false) {
 }
 
 /** Controls each side of a device handshake while routing is in progress. */
-async function handshake() {
+async function handshake(root = new SigningKey()) {
   const key = new SigningKey();
   const device = await DeviceIdentity.link(
     disk(),
-    () => Promise.resolve(new SigningKey()),
+    () => Promise.resolve(root),
     BigInt(Date.now() + 60_000),
     () => Promise.resolve(),
   );
   const listening = Promise.withResolvers<void>();
+  const genesis = Promise.withResolvers<Bytes | undefined>();
   const closed = Promise.withResolvers<void>();
   class Handshake extends EventTarget {
     override addEventListener(
@@ -147,6 +161,7 @@ async function handshake() {
       if (open.kind !== "open" || open.clientKind !== "engine") {
         throw new Error("Expected engine proof");
       }
+      genesis.resolve(open.home);
       deliver(boundWelcome(
         {
           kind: "welcome",
@@ -156,11 +171,10 @@ async function handshake() {
           retryWindowMs: 1n,
           limits: { message: 65536, window: 1, eventsPerSecond: 1 },
           token: new Uint8Array(32),
-          serverSignature: key.sign(Uint8Array.of(
-            ...encoder.encode("cf-row/welcome\0"),
-            ...open.clientNonce,
-            ...encoder.encode(device.principal),
-          )),
+          serverKey: key.publicKey,
+          serverSignature: key.signCoseSign1(
+            welcomeStatement(open.clientNonce, device.principal),
+          ),
         },
         key.did,
         nonce,
@@ -176,6 +190,7 @@ async function handshake() {
   return {
     socket,
     listening: listening.promise,
+    genesis: genesis.promise,
     closed: closed.promise,
     device,
     deliver,
@@ -318,6 +333,115 @@ function first(generation: bigint, subId = 1): FirstMessage {
 }
 
 describe("Compiled-row shell", () => {
+  it("explains a changed review and keeps server guard details private", () => {
+    expect(refusalMessage(changedReview)).toBe(
+      "The action changed. Review it and try again.",
+    );
+    expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
+      "The action could not be completed (guard).",
+    );
+    expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
+      "Choose a room",
+    );
+    expect(refusalMessage({ class: "policy" })).toBe(
+      "This action is not allowed by the space’s policy.",
+    );
+  });
+
+  it("selects each presentation independently of data exports and declaration order", () => {
+    const page = {
+      kind: "found",
+      target: { kind: "instance", lineage: "line", plan: "hash" },
+      space: "space",
+      entity: "page",
+      canonical: "page",
+    } as const;
+    const view = {
+      kind: "view",
+      name: "[UI.terminal]",
+      id: 2,
+      parameters: [],
+      effects: [],
+      requirements: [],
+      work: {
+        rowsReturned: true,
+        changesSinceRead: false,
+        relationsScanned: [],
+        referenceHops: 0,
+        otherSpaces: 0,
+        firstResultRoundTrips: 1,
+      },
+      rows: { kind: "record", fields: [] },
+    } as const;
+    const api: Described = {
+      kind: "described",
+      requestId: 1,
+      seq: 1n,
+      lineage: "line",
+      planHash: "hash",
+      exports: [
+        view,
+        { ...view, id: 3, name: "[UI.swiftUI]" },
+        { ...view, id: 4, name: "terminal", kind: "output" },
+        { ...view, id: 5, name: "[UI]", kind: "query" },
+      ],
+    };
+    expect(interfaceView(page, api)?.view).toBe(5);
+    const wrapped: Described = {
+      ...api,
+      delegated: true,
+      exports: [view, {
+        ...view,
+        name: "[UI]",
+        kind: "query",
+        origin: { instance: "provider", lineage: "line", planHash: "owner" },
+      }],
+    };
+    expect(interfaceView(page, wrapped)?.instance).toBe("provider");
+    expect(interfaceView(page, wrapped, "terminal")?.instance).toBe("page");
+    expect(interfaceView(page, api, "web")?.view).toBe(5);
+    const web = { ...view, id: 6, name: "[UI.web]" };
+    const both = { ...api, exports: [...api.exports, web] };
+    const projected = {
+      ...wrapped,
+      exports: [...wrapped.exports, {
+        ...web,
+        origin: { instance: "provider", lineage: "line", planHash: "owner" },
+      }],
+    };
+    expect(interfaceView(page, projected)?.view).toBe(6);
+    expect(interfaceView(page, projected)?.instance).toBe("provider");
+    expect(interfaceView({
+      ...page,
+      target: { kind: "export", export: 6, what: "view" },
+    }, projected)).toBeUndefined();
+    expect(interfaceView(page, both)?.view).toBe(6);
+    expect(interfaceView(page, both, "web")?.view).toBe(6);
+    expect(interfaceView(page, { ...api, exports: [web] })?.view).toBe(6);
+    expect(
+      interfaceView({
+        ...page,
+        target: { kind: "row", instance: "page" },
+      }, both)?.view,
+    ).toBe(6);
+    expect(
+      interfaceView({
+        ...page,
+        target: { kind: "export", export: 5, what: "query" },
+      }, both)?.view,
+    ).toBe(5);
+    expect(interfaceView(page, api, "terminal")?.view).toBe(2);
+    expect(interfaceView(page, api, "swiftUI")?.view).toBe(3);
+    expect(interfaceView(page, api, "unknown")).toBeUndefined();
+    expect(interfaceView(page, { ...api, exports: [view] })).toBeUndefined();
+    expect(
+      interfaceView({
+        ...page,
+        target: { kind: "export", export: 2, what: "view" },
+      }, api)?.view,
+    ).toBe(2);
+  });
+
   for (const admitted of [false, true]) {
     it(
       "settles a live event without resending after " +
@@ -424,7 +548,7 @@ describe("Compiled-row shell", () => {
       globalThis.fetch = original.request;
       const server = await browserDeployment(origin);
       const channels = server.channels!;
-      const old = await deviceSocket(server);
+      const { socket: old } = await deviceChannel(server);
       let attempts = 0;
       globalThis.fetch = (input) =>
         ++attempts === 1
@@ -433,7 +557,7 @@ describe("Compiled-row shell", () => {
       const refresh = channels.refresh();
       expect(channels.refresh()).toBe(refresh);
       expect(old.readyState).toBe(WebSocket.CLOSED);
-      const replacement = await deviceSocket(server);
+      const { socket: replacement } = await deviceChannel(server);
       expect(attempts).toBe(2);
       expect(endpoints).toEqual([
         "wss://server.invalid/socket",
@@ -442,10 +566,59 @@ describe("Compiled-row shell", () => {
       expect(replacement.readyState).toBe(WebSocket.CONNECTING);
       channels.close();
       expect(replacement.readyState).toBe(WebSocket.CLOSED);
-      await expect(deviceSocket(server)).rejects.toThrow("Deployment closed");
+      await expect(deviceChannel(server)).rejects.toThrow("Deployment closed");
     } finally {
       globalThis.fetch = request;
       globalThis.WebSocket = transport;
+    }
+  });
+
+  it("signs and installs the personal lineage from the opened channel", async () => {
+    const root = new SigningKey();
+    const { server, socket, listening, genesis, welcome } = await handshake(
+      root,
+    );
+    const homeRoot = "ab".repeat(32);
+    const profileRoot = "cd".repeat(32);
+    const channel = { socket: socket as WebSocket, homeRoot, profileRoot };
+    const refreshing = Promise.withResolvers<typeof channel>();
+    const deployment = {
+      ...server,
+      channels: { ...server.channels, open: () => refreshing.promise },
+    };
+    const linked = DeviceIdentity.link(
+      disk(),
+      () => Promise.resolve(root),
+      BigInt(Date.now() + 60_000),
+      () => Promise.resolve(),
+      undefined,
+      {
+        async open(device) {
+          const conn = await connectDevice(
+            deployment,
+            device,
+            root.did,
+            () => Promise.resolve(),
+          );
+          expect([conn.homeRoot, conn.profileRoot]).toEqual([
+            homeRoot,
+            profileRoot,
+          ]);
+        },
+      },
+    );
+    try {
+      refreshing.resolve(channel);
+      await listening;
+      channel.homeRoot = "ef".repeat(32);
+      channel.profileRoot = "12".repeat(32);
+      welcome();
+      await linked;
+      const create = decodeSpaceMessage((await genesis)!);
+      if (create.kind !== "create") throw new Error("Missing genesis");
+      expect(create.genesis.root).toBe(homeRoot);
+    } finally {
+      socket.close();
     }
   });
 
@@ -462,74 +635,44 @@ describe("Compiled-row shell", () => {
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
   });
 
-  it("releases a prepared engine if the target has no interface", async () => {
-    const { server, device, socket, listening, closed, welcome } =
-      await handshake();
-    {
-      const prepared = prepareEngine(server, device);
-      await listening;
-      expect(prepared.claim({ ...server }, device, () => Promise.resolve()))
-        .toBeUndefined();
-      prepared.close();
-    }
-    welcome();
-    await closed;
-    expect(socket.readyState).toBe(WebSocket.CLOSED);
-  });
-
-  it("hands off one verified engine and its terminal messages to the mount", async () => {
-    const { server, device, socket, listening, welcome, deliver } =
+  it("negotiates one device engine and reports its terminal message once", async () => {
+    const { server, device, socket, listening, deliver, welcome } =
       await handshake();
     const ended: string[] = [];
-    const end = (message: { reason: string }) => {
-      ended.push(message.reason);
-      return Promise.resolve();
-    };
-    {
-      const prepared = prepareEngine(server, device);
-      await listening;
-      welcome();
-      const active = await prepared.claim(server, device, end);
-      expect(active?.socket).toBe(socket);
-      expect(prepared.claim(server, device, end)).toBeUndefined();
-      prepared.close();
-    }
-    expect(socket.readyState).toBe(WebSocket.OPEN);
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message) => {
+        ended.push(message.reason);
+        return Promise.resolve();
+      },
+    );
+    await listening;
+    welcome();
+    const connection = await opening;
+    expect(connection.socket).toBe(socket);
+    expect(connection.welcome.principal).toBe(device.principal);
     deliver({ kind: "closing", reason: "authority" });
     expect(ended).toEqual(["authority"]);
     expect(socket.readyState).toBe(WebSocket.CLOSED);
   });
 
-  for (const terminal of [false, true]) {
-    it(`rejects a prepared engine lost before handoff ${terminal ? "with" : "without"} a closing notice`, async () => {
-      const { server, device, socket, listening, welcome, deliver } =
-        await handshake();
-      const prepared = prepareEngine(server, device);
-      await listening;
-      welcome();
-      if (terminal) deliver({ kind: "closing", reason: "authority" });
-      else socket.close();
-      const ended: string[] = [];
-      const active = prepared.claim(server, device, (message) => {
+  it("reports a refused engine before exposing the driver", async () => {
+    const { server, device, listening, deliver } = await handshake();
+    const ended: string[] = [];
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message) => {
         ended.push(message.reason);
         return Promise.resolve();
-      });
-      await expect(active!).rejects.toThrow("Engine connection closed");
-      expect(ended).toEqual(terminal ? ["authority"] : []);
-    });
-  }
-
-  it("reports a refused engine only to the route that claims it", async () => {
-    const { server, device, listening, deliver } = await handshake();
-    const prepared = prepareEngine(server, device);
+      },
+    );
     await listening;
     deliver({ kind: "refused", reason: "authentication", features: [] });
-    const ended: string[] = [];
-    const active = prepared.claim(server, device, (message) => {
-      ended.push(message.reason);
-      return Promise.resolve();
-    });
-    await expect(active!).rejects.toThrow("Engine connection closed");
+    await expect(opening).rejects.toThrow("Session ended (authentication)");
     expect(ended).toEqual(["authentication"]);
   });
 
@@ -546,7 +689,7 @@ describe("Compiled-row shell", () => {
       };
       const channels = server.channels!;
       const refresh = channels.refresh();
-      const open = deviceSocket(server);
+      const open = deviceChannel(server);
       await time.runMicrotasks();
       channels.close();
       const settled = Promise.all([
@@ -576,7 +719,7 @@ describe("Compiled-row shell", () => {
       const response = Promise.withResolvers<Response>();
       globalThis.fetch = () => response.promise;
       const refresh = server.channels!.refresh();
-      const open = deviceSocket(server);
+      const open = deviceChannel(server);
       response.resolve(
         other.request(new URL("/.well-known/cf-server", origin)),
       );
@@ -743,19 +886,17 @@ describe("Compiled-row shell", () => {
     }, browserSupport);
     const open = decodeControl(encodeControl(handshake.message));
     if (open.kind !== "open") throw new Error("Expected open");
-    expect(open.chain).toEqual(records);
-    expect(open.signingKey).toBe(device.did);
+    expect(open.chain).toEqual(
+      records.map((record) => detachDelegation(record).statement),
+    );
+    expect(open.keys).toEqual([root.publicKey]);
     expect(
-      verifyPrincipalSignature(
-        device.did,
-        Uint8Array.of(
-          ...encoder.encode("cf-row/open\0"),
-          ...nonce,
-          ...encoder.encode(server.did + origin.host),
-        ),
-        open.signature,
+      verifySignature(
+        open.signingKey,
+        coseToBeSigned(openStatement(nonce, server.did, origin.host)),
+        readCoseSign1(open.signature),
       ),
-    ).toBe(true);
+    ).toBe(device.did);
     const welcome = {
       kind: "welcome" as const,
       principal: root.did,
@@ -764,12 +905,9 @@ describe("Compiled-row shell", () => {
       retryWindowMs: 1n,
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
-      serverSignature: server.sign(
-        Uint8Array.of(
-          ...encoder.encode("cf-row/welcome\0"),
-          ...open.clientNonce,
-          ...encoder.encode(root.did),
-        ),
+      serverKey: server.publicKey,
+      serverSignature: server.signCoseSign1(
+        welcomeStatement(open.clientNonce, root.did),
       ),
     };
     expect(() => handshake.accept({ ...welcome, principal: device.did }))
@@ -778,12 +916,12 @@ describe("Compiled-row shell", () => {
     handshake.accept(bound);
     expect(() => handshake.accept(bound)).toThrow();
     expect(
-      verifyPrincipalSignature(
-        device.did,
-        Uint8Array.of(...encoder.encode("cf-row/renew\0"), ...nonce),
+      verifyCose(
+        device.publicKey,
+        Uint8Array.of(...encoder.encode("cf-row/renew-v2\0"), ...nonce),
         restored.renew(nonce).signature,
       ),
-    ).toBe(true);
+    ).toBe(device.did);
     expect(prompts).toBe(1);
     await restored.revoke(link.id, prompt, (verb, bytes) => {
       expect(verb).toBe("revoke-delegation");

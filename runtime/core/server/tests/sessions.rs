@@ -14,15 +14,15 @@ mod socket;
 
 use commonfabric_core_abi::{Core, session::*};
 use commonfabric_core_exec::{Datum, Value};
-use commonfabric_core_identity::verify_principal_signature;
+use commonfabric_core_identity::{IdentityError, jose};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
     auth::{Auth, PROTOCOL},
     http::serve_directory,
     lifecycle::{
-        Features, SessionConfig, Sessions, description_bytes, open_bytes, renew_bytes,
-        welcome_bytes,
+        Features, SessionConfig, Sessions, open_proof, renew_bytes, verify_description,
+        verify_welcome,
     },
     protocol::{ClientMessage, ServerMessage, SubscribeMessage, ViewWindow, with_generation},
     queue::Limits as QueueLimits,
@@ -165,10 +165,7 @@ impl Server {
         assert!(offers.contains(&"base".to_string()));
         let mut client_nonce = [0; 16];
         getrandom::fill(&mut client_nonce).unwrap();
-        let signature = key(1)
-            .try_sign(&open_bytes(&nonce, server, authority))
-            .unwrap()
-            .to_vec();
+        let signature = open_proof(&key(1), &nonce, server, authority).unwrap();
         (
             socket,
             Open {
@@ -176,7 +173,8 @@ impl Server {
                 understands: requires,
                 requires: vec!["base".into()],
                 client_nonce,
-                signing_key: key(1).did().to_string(),
+                keys: vec![],
+                signing_key: key(1).public_key().to_vec(),
                 signature,
                 chain: vec![],
                 scope: None,
@@ -238,14 +236,17 @@ async fn exchange(s: &mut Socket, m: Open) -> Control {
     let reply = control(s).await;
     if let Control::Welcome {
         principal,
+        server_key,
         server_signature,
         ..
     } = &reply
     {
         assert_eq!(principal, key(1).did().as_str());
-        verify_principal_signature(
+        verify_welcome(
             key(99).did().as_str(),
-            &welcome_bytes(&nonce, principal),
+            &nonce,
+            principal,
+            server_key.as_deref().unwrap(),
             server_signature,
         )
         .unwrap();
@@ -469,8 +470,8 @@ async fn t_conn_4_nonce_is_single_use_and_bound_to_identity_authority_and_deadli
     for i in 0..4 {
         let (mut s, mut m) = server.challenge().await;
         match i {
-            0 => m.signature[0] ^= 1,
-            1 => m.signing_key = key(2).did().to_string(),
+            0 => *m.signature.last_mut().unwrap() ^= 1,
+            1 => m.signing_key = key(2).public_key().to_vec(),
             2 => m.chain.push(vec![1]),
             _ => m.scope = Some(vec![]),
         }
@@ -646,7 +647,7 @@ async fn t_conn_7_renewal_keeps_sequence_and_expires_the_header_token() {
     other.close(None).await.unwrap();
     let renewal = Control::Renew {
         signature: key(1)
-            .try_sign(&renew_bytes(&renewal_nonce))
+            .try_sign_cose(&renew_bytes(&renewal_nonce))
             .unwrap()
             .to_vec(),
     }
@@ -744,31 +745,84 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
         let server = Server::run(tempfile::tempdir().unwrap(), id, LIMIT, 60000).await;
         let (status, body) = get(server.addr, "/.well-known/cf-server").await;
         assert_eq!(status, 200);
+        // The members of every object are in the order of their names.
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.starts_with(r#"{"builds":["#));
+        assert!(text.contains(r#","header":{"jwk":{"alg":"ML-DSA-65","kty":"AKP","pub":""#));
+        assert!(text.contains(r#""}},"identity":"did:peer:3"#));
         let mut description: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(description.as_object().unwrap().len(), 10);
-        let signature = description
-            .as_object_mut()
-            .unwrap()
-            .remove("signature")
-            .unwrap();
-        let proof = hex::decode(signature.as_str().unwrap()).unwrap();
-        verify_principal_signature(
-            key(99).did().as_str(),
-            &description_bytes(&server.addr.to_string(), &description),
-            &proof,
-        )
-        .unwrap();
-        assert!(
-            verify_principal_signature(
-                key(99).did().as_str(),
-                &description_bytes("wrong", &description),
-                &proof
-            )
-            .is_err()
+        assert_eq!(description.as_object().unwrap().len(), 12);
+        // A JSON Web Signature whose protected header is
+        // `{"alg":"ML-DSA-65"}`, with the deployment's key beside it.
+        assert_eq!(description["protected"], "eyJhbGciOiJNTC1EU0EtNjUifQ");
+        assert_eq!(
+            description["header"],
+            json!({ "jwk": {
+                "kty": "AKP",
+                "alg": "ML-DSA-65",
+                "pub": jose::base64url(key(99).public_key()),
+            } })
         );
+        assert_eq!(description["signature"].as_str().unwrap().len(), 4412);
+        assert!(verify_description("wrong", &mut description.clone()).is_err());
+        // Another key, a header or a key that names another algorithm, a
+        // header or a key with a member of its own, and a description signed
+        // the earlier way.
+        type Change = fn(&mut serde_json::Value);
+        let cases: [(Change, IdentityError); 7] = [
+            (
+                |other| other["header"]["jwk"]["pub"] = json!(jose::base64url(key(1).public_key())),
+                IdentityError::InvalidSignature,
+            ),
+            (
+                |other| other["protected"] = json!("eyJhbGciOiJNTC1EU0EtODcifQ"),
+                IdentityError::UnsupportedAlgorithm,
+            ),
+            (
+                |other| other["header"]["jwk"]["alg"] = json!("ML-DSA-87"),
+                IdentityError::UnsupportedAlgorithm,
+            ),
+            (
+                |other| other["header"]["jwk"]["kty"] = json!("OKP"),
+                IdentityError::UnsupportedAlgorithm,
+            ),
+            (
+                |other| other["header"]["jwk"]["kid"] = json!("deployment"),
+                IdentityError::InvalidSignature,
+            ),
+            (
+                |other| other["header"]["alg"] = json!("ML-DSA-65"),
+                IdentityError::InvalidSignature,
+            ),
+            (
+                |other| {
+                    let members = other.as_object_mut().unwrap();
+                    members.remove("protected");
+                    members.remove("header");
+                    members.insert("key".into(), json!(hex(key(99).public_key())));
+                },
+                IdentityError::InvalidSignature,
+            ),
+        ];
+        for (change, error) in cases {
+            let mut other = description.clone();
+            change(&mut other);
+            assert_eq!(
+                verify_description(&server.addr.to_string(), &mut other),
+                Err(error)
+            );
+        }
+        verify_description(&server.addr.to_string(), &mut description).unwrap();
+        assert_eq!(description["identity"], key(99).did().as_str());
         assert_eq!(
             description["offers"],
-            json!(["base", "acts-for-write-bound", "lock-edits", "d52-compact"])
+            json!([
+                "base",
+                "acts-for-write-bound",
+                "lock-edits",
+                "d52-compact",
+                "first-view"
+            ])
         );
         let (mut socket, welcome) = server.connect().await;
         let Control::Welcome {
@@ -790,7 +844,7 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
             match reason {
                 Refused::Features => m.requires.push("unsupported".into()),
                 Refused::UpdateRequired => m.understands.clear(),
-                Refused::Authentication => m.signature[0] ^= 1,
+                Refused::Authentication => *m.signature.last_mut().unwrap() ^= 1,
                 Refused::Unavailable => unreachable!(),
             }
             let refusal = exchange(&mut denied, m).await;

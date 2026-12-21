@@ -11,13 +11,18 @@ import {
 } from "../../integration/directory.ts";
 import { buildFixture } from "../../scripts/native-fixture.ts";
 import { spaceDatabase } from "../../scripts/space-path.ts";
-import { bindSigningSocket } from "../host/transport.ts";
+import { EngineSession } from "./engine.ts";
+import { baselineMode } from "../protocol/binary.ts";
+import { encodePresence } from "../protocol/presence.ts";
+import { bindSigningSocket, WebSocketRowTransport } from "../host/transport.ts";
 import { parseDid, SigningKey } from "../identity/mod.ts";
 import {
   type Bytes,
   decodeClientMessage,
   decodeDescription,
   decodeResolution,
+  decodeServerMessage,
+  encodeDescription,
   encodeMessage,
   encodeResolution,
   FrameWriter,
@@ -108,7 +113,7 @@ async function runServer(
 }
 
 /** Opens the principal's own space on a device socket. */
-function signedDirectory(socket: WebSocket, key: SigningKey) {
+function signedDirectory(socket: WebSocket, key: SigningKey, shared = false) {
   const binding = { sessionSlot: 0, sessionAnchor: new Uint8Array(32) };
   bindSigningSocket(
     socket,
@@ -125,14 +130,21 @@ function signedDirectory(socket: WebSocket, key: SigningKey) {
     binding,
     key,
   );
-  const driver = RowDriver.directory(socket, parseDid(key.did)!.toHex(), key);
-  return { driver, binding };
+  const engine = shared ? new EngineSession(socket) : undefined;
+  const driver = RowDriver.directory(
+    socket,
+    parseDid(key.did)!.toHex(),
+    key,
+    engine,
+  );
+  return { driver, binding, engine };
 }
 
 /** Lets a test choose the delivery order across two spaces on one session. */
-function directoryPair() {
+function directoryPair(shared = false) {
   const sent: Bytes[] = [];
   const socket = Object.assign(new EventTarget(), {
+    url: "wss://home.test/ws",
     readyState: Number(WebSocket.OPEN),
     send(bytes: Bytes) {
       sent.push(bytes);
@@ -144,15 +156,523 @@ function directoryPair() {
     },
   }) as WebSocket;
   const key = new SigningKey();
-  const { driver: home, binding } = signedDirectory(socket, key);
+  const { driver: home, binding, engine } = signedDirectory(
+    socket,
+    key,
+    shared,
+  );
   socket.addEventListener("close", (event) => socket.onclose?.(event));
   socket.addEventListener("message", (event) => socket.onmessage?.(event));
   const deliver = (bytes: Bytes) =>
     socket.dispatchEvent(new MessageEvent("message", { data: bytes.buffer }));
   const targetKey = new SigningKey();
   const target = home.forSpace(parseDid(targetKey.did)!.toHex());
-  return { home, target, key, targetKey, binding, sent, deliver };
+  return {
+    home,
+    target,
+    key,
+    targetKey,
+    binding,
+    sent,
+    deliver,
+    socket,
+    engine,
+  };
 }
+
+describe("EngineSession", () => {
+  const empty = new Uint8Array();
+  const sub = {
+    space: "01".repeat(32),
+    instance: "02".repeat(32),
+    view: 1,
+    includeChanges: false,
+    parameters: empty,
+    window: { cursor: empty, count: 10 },
+  };
+
+  const lineage = "04".repeat(32);
+  const plan = "05".repeat(32);
+  const description = (owner?: string) =>
+    encodeDescription({
+      kind: "described",
+      requestId: 2,
+      seq: 2n,
+      lineage,
+      planHash: plan,
+      exports: [{
+        kind: "view",
+        name: "[UI]",
+        ...(owner &&
+          { origin: { instance: owner, lineage, planHash: "06".repeat(32) } }),
+        id: sub.view,
+        parameters: [],
+        effects: [],
+        requirements: [],
+        rows: { kind: "record", fields: [] },
+        work: {
+          rowsReturned: true,
+          changesSinceRead: false,
+          relationsScanned: [],
+          referenceHops: 0,
+          otherSpaces: 0,
+          firstResultRoundTrips: 1,
+        },
+      }],
+    });
+
+  it("releases the pending screen when an export shares the UI number only", async () => {
+    const { target, targetKey, engine, sent, deliver } = directoryPair(true);
+    const space = parseDid(targetKey.did)!.toHex();
+    const address = `cf://home.test/${targetKey.did}/~root/action`;
+    engine!.prepareFirstView(address);
+    const pending = engine!.firstScreen;
+    deliver(encodeResolution({
+      kind: "resolved",
+      requestId: 1,
+      seq: 1n,
+      result: {
+        kind: "found",
+        entity: sub.instance,
+        space,
+        canonical: address,
+        target: { kind: "export", what: "verb", export: sub.view },
+      },
+    }));
+    deliver(description());
+    await target.resolve(address);
+    await target.describe(sub.instance);
+    await expect(pending).rejects.toThrow("No opening view");
+    expect(sent).toHaveLength(0);
+    await target.close();
+  });
+
+  for (const inherited of [false, true]) {
+    it(
+      inherited
+        ? "adopts an inherited opening view only on its declaring instance"
+        : "adopts opening replies that arrive before the panel is ready",
+      async () => {
+        const { target, targetKey, engine, sent, deliver } = directoryPair(
+          true,
+        );
+        const space = parseDid(targetKey.did)!.toHex();
+        const address = `cf://home.test/${targetKey.did}/~root`;
+        engine!.prepareFirstView(address);
+        deliver(encodeResolution({
+          kind: "resolved",
+          requestId: 1,
+          seq: 1n,
+          result: {
+            kind: "found",
+            entity: sub.instance,
+            space,
+            canonical: address,
+            target: { kind: "instance", lineage, plan },
+          },
+        }));
+        const owner = inherited ? "08".repeat(32) : sub.instance;
+        deliver(description(inherited ? owner : undefined));
+        deliver(encodeMessage({
+          kind: "first",
+          requestId: 3,
+          seq: 3n,
+          subId: 65536,
+          positions: { space: 1n, generation: 1n },
+          rows: empty,
+          plans: empty,
+          identifiers: empty,
+          supportRows: empty,
+          labels: empty,
+        }));
+        expect((await target.resolve(address)).kind).toBe("found");
+        expect((await target.describe(sub.instance)).planHash).toBe(plan);
+        const ui = {
+          ...sub,
+          instance: owner,
+          space,
+          subId: 1,
+          window: { cursor: empty, count: 65536 },
+        };
+        if (inherited) {
+          expect(engine!.takeFirst({ ...ui, instance: sub.instance }, () => {}))
+            .toBeUndefined();
+        }
+        expect(engine!.takeFirst({ ...ui, view: 2 }, () => {})).toBeUndefined();
+        const first = engine!.takeFirst(ui, () => {})!;
+        expect((await first.screen).requestId).toBe(first.view.nextRequest());
+        expect(sent).toHaveLength(0);
+        expect(engine!.nextRequest()).toBe(4);
+        expect(engine!.takeFirst(ui, () => {})).toBeUndefined();
+        first.view.close();
+        await target.close();
+      },
+    );
+  }
+
+  it("lets a later resolve retry a missing opening address", async () => {
+    const { home, engine, sent, deliver } = directoryPair(true);
+    const address = "cf://home.test";
+    engine!.prepareFirstView(address);
+    deliver(encodeResolution({
+      kind: "resolved",
+      requestId: 1,
+      seq: 1n,
+      result: { kind: "notFound" },
+    }));
+    expect((await home.resolve(address)).kind).toBe("notFound");
+    expect(engine!.takeFirst({ ...sub, subId: 1 }, () => {})).toBeUndefined();
+    const retry = home.resolve(address);
+    expect(decodeResolution(sent[0]).requestId).toBe(4);
+    deliver(encodeResolution({
+      kind: "resolved",
+      requestId: 4,
+      seq: 2n,
+      result: { kind: "notFound" },
+    }));
+    await retry;
+    await home.close();
+  });
+
+  it("releases the opening view on a directory refusal", async () => {
+    const { home, engine, sent, deliver } = directoryPair(true);
+    const address = "cf://home.test";
+    engine!.prepareFirstView(address);
+    const screen = engine!.firstScreen;
+    deliver(encodeMessage({
+      kind: "refusal",
+      seq: 1n,
+      subId: 0,
+      requestId: 1,
+      reason: "refused",
+      code: "not-found",
+    }));
+    await expect(home.resolve(address)).rejects.toThrow("Request refused");
+    await expect(screen).rejects.toThrow("No opening view");
+    expect(engine!.firstScreen).toBeUndefined();
+    expect(sent).toHaveLength(0);
+    expect(engine!.nextRequest()).toBe(4);
+    await home.close();
+  });
+
+  it("keeps the wire sequence and replacement mode across directory reads", async () => {
+    const { home, engine, socket, sent, deliver } = directoryPair(true);
+    const view = engine!.mount();
+    const subId = view.subId;
+    const ready = view.open({ ...sub, subId });
+    const read = home.resolve("cf://home.test");
+    const opening = decodeClientMessage(sent[0]);
+    if (opening.kind !== "subscribe") throw new Error("Expected subscribe");
+    const { requestId } = decodeResolution(sent[1]);
+    expect(requestId).not.toBe(opening.requestId);
+    deliver(
+      encodeResolution({
+        kind: "resolved",
+        seq: 1n,
+        requestId,
+        result: { kind: "notFound" },
+      }),
+    );
+    await read;
+    const first = (seq: bigint, requestId: number) =>
+      deliver(
+        encodeMessage({
+          kind: "first",
+          seq,
+          subId,
+          requestId,
+          positions: { space: seq, generation: 1n },
+          rows: empty,
+          plans: empty,
+          identifiers: empty,
+          supportRows: empty,
+          labels: empty,
+        }),
+      );
+    first(2n, opening.requestId);
+    await ready;
+    first(3n, 3);
+    const transport = new WebSocketRowTransport();
+    transport.connect(socket, view);
+    const received: Bytes[] = [];
+    const wire: bigint[] = [];
+    transport.listen({
+      connected() {},
+      receive(bytes) {
+        const message = decodeServerMessage(bytes);
+        received.push(bytes);
+        if ("seq" in message) {
+          wire.push(transport.deliverySequence(message.seq));
+        }
+      },
+      fail(error) {
+        throw error;
+      },
+    });
+    transport.send(
+      encodeMessage({ ...opening, requestId: view.nextRequest() }),
+    );
+    expect(sent.length).toBe(2);
+    expect(wire).toEqual([2n, 3n]);
+    expect(received.map((bytes) => decodeServerMessage(bytes))).toMatchObject([{
+      seq: 1n,
+      kind: "first",
+    }, { seq: 2n, kind: "frame" }]);
+    expect(baselineMode.get(received[1])).toBe("live");
+    expect(home.messages).toHaveLength(1);
+    transport.close();
+    expect(decodeClientMessage(sent[2])).toMatchObject({
+      kind: "unsubscribe",
+      subId,
+    });
+    await home.close();
+  });
+
+  it("settles a sent gesture after its worker closes and advances requests on renewal", async () => {
+    const { home, engine, deliver } = directoryPair(true);
+    const received: string[] = [];
+    const view = engine!.mount(
+      undefined,
+      (outcome) => received.push(outcome.clientEventId),
+    );
+    const clientEventId = "12".repeat(32);
+    view.track(clientEventId);
+    view.close();
+    deliver(
+      encodeMessage({
+        kind: "frame",
+        seq: 1n,
+        plans: empty,
+        labels: empty,
+        identifiers: empty,
+        deltas: [],
+        outcomes: [{ kind: "undisclosed", generation: 1n, clientEventId }],
+      }),
+    );
+    expect(received).toEqual([clientEventId]);
+    expect(home.messages).toHaveLength(0);
+    const next = directoryPair(true);
+    engine!.nextRequest();
+    const last = engine!.nextRequest();
+    next.engine!.continueAfter(engine!);
+    expect(next.engine!.mount(view.subId).nextRequest()).toBe(last + 1);
+    await next.home.close();
+    await home.close();
+  });
+
+  it("hands off a retry when its inline view closes before the receipt", async () => {
+    const { home, engine, deliver } = directoryPair(true);
+    const received: string[] = [];
+    const view = engine!.mount(
+      undefined,
+      (outcome) => received.push(outcome.kind),
+    );
+    const clientEventId = "12".repeat(32);
+    const acknowledged = "13".repeat(32);
+    const interrupted = "14".repeat(32);
+    const attempts = [clientEventId, acknowledged, interrupted];
+    for (const id of attempts) view.track(id);
+    const frame = {
+      kind: "frame",
+      plans: empty,
+      labels: empty,
+      identifiers: empty,
+      deltas: [],
+    } as const;
+    deliver(encodeMessage({
+      ...frame,
+      seq: 1n,
+      outcomes: attempts.map((clientEventId) => ({
+        kind: "busy",
+        clientEventId,
+        retryAfterMs: 1,
+      })),
+    }));
+    view.acknowledge(acknowledged, "busy");
+    expect(view.owns(clientEventId)).toBe(true);
+    // A new attempt can start before the worker acknowledges the old one.
+    view.track(clientEventId);
+    view.acknowledge(clientEventId, "busy");
+    view.close();
+    // Only the interrupted attempt needs its busy receipt handed off.
+    expect(received).toEqual(["busy"]);
+    deliver(encodeMessage({
+      ...frame,
+      seq: 2n,
+      outcomes: [{ kind: "undisclosed", generation: 1n, clientEventId }],
+    }));
+    expect(received).toEqual(["busy", "undisclosed"]);
+    expect(home.messages).toHaveLength(0);
+    await home.close();
+  });
+
+  it("routes an unchanged signed save on a busy retry and a new lease", async () => {
+    const first = directoryPair(true);
+    const next = directoryPair(true);
+    const view = first.engine!.mount();
+    const transport = new WebSocketRowTransport();
+    const results: string[] = [];
+    transport.connect(first.socket, view);
+    transport.listen({
+      connected() {},
+      receive(bytes) {
+        const message = decodeServerMessage(bytes);
+        if (message.kind === "saved") results.push(message.result.kind);
+      },
+      fail(error) {
+        throw error;
+      },
+    });
+    const requestId = view.nextRequest();
+    const space = parseDid(first.key.did)!.toHex();
+    const save = encodeMessage({
+      kind: "save",
+      requestId,
+      space,
+      clientEventId: "ab".repeat(32),
+      createdAtMs: 123n,
+      lockMode: "init",
+      bundle: {
+        entry: "main.tsx",
+        modules: new Map([["main.tsx", Uint8Array.of(65)]]),
+      },
+    });
+    const busy = { kind: "busy", retryAfterMs: 1 } as const;
+    for (const seq of [1n, 2n]) {
+      expect(transport.send(save)).toBe(true);
+      first.deliver(
+        encodeMessage({ kind: "saved", requestId, seq, result: busy }),
+      );
+    }
+    next.engine!.continueAfter(first.engine!);
+    next.engine!.learn(space, first.key.publicKey);
+    transport.connect(next.socket, next.engine!.mount(view.subId));
+    expect(transport.send(save)).toBe(true);
+    next.deliver(encodeMessage({
+      kind: "saved",
+      requestId,
+      seq: 1n,
+      result: { kind: "refused" },
+    }));
+    expect(results).toEqual(["busy", "busy", "refused"]);
+    expect(first.home.messages).toHaveLength(0);
+    expect(next.home.messages).toHaveLength(0);
+    transport.close();
+    await first.home.close();
+    await next.home.close();
+  });
+
+  it("isolates presence from opening and failed views", async () => {
+    const { home, engine, sent, deliver } = directoryPair(true);
+    const opening = engine!.mount();
+    const ready = opening.open({ ...sub, subId: opening.subId });
+    const failed = engine!.mount();
+    const sibling = engine!.mount();
+    let directory = 0;
+    let rendered = 0;
+    home.onPresence(() => directory++);
+    failed.listen(() => {
+      throw new Error("Room unavailable");
+    });
+    sibling.listen(() => rendered++);
+    const presence = encodePresence({
+      kind: "presence",
+      status: "notRelayed",
+      room: {
+        space: sub.space,
+        ownerKind: "instance",
+        owner: sub.instance,
+        field: 1,
+        channel: "field",
+      },
+    });
+    // More than the startup queue holds must not crowd out a baseline.
+    for (let i = 0; i < 257; i++) deliver(presence);
+    expect([directory, rendered]).toEqual([257, 257]);
+    const request = decodeClientMessage(sent[0]);
+    if (request.kind !== "subscribe") throw new Error("Expected subscribe");
+    deliver(encodeMessage({
+      kind: "first",
+      seq: 1n,
+      subId: opening.subId,
+      requestId: request.requestId,
+      positions: { space: 1n, generation: 1n },
+      rows: empty,
+      plans: empty,
+      identifiers: empty,
+      supportRows: empty,
+      labels: empty,
+    }));
+    expect((await ready).subId).toBe(opening.subId);
+    await home.close();
+  });
+
+  it("hands off only receipts that the closing worker has not processed", async () => {
+    const { home, engine, deliver } = directoryPair(true);
+    const settled: string[] = [];
+    const view = engine!.mount(
+      undefined,
+      (outcome) => settled.push(outcome.clientEventId),
+    );
+    const ids = ["ab".repeat(32), "cd".repeat(32)];
+    for (const id of ids) view.track(id);
+    deliver(
+      encodeMessage({
+        kind: "frame",
+        seq: 1n,
+        plans: empty,
+        labels: empty,
+        identifiers: empty,
+        deltas: [],
+        outcomes: ids.map((clientEventId) => ({
+          kind: "undisclosed",
+          generation: 1n,
+          clientEventId,
+        })),
+      }),
+    );
+    view.acknowledge(ids[0], "undisclosed");
+    view.close();
+    expect(settled).toEqual([ids[1]]);
+    await home.close();
+  });
+
+  it("separates mixed receipts and keeps a sibling active after cancellation", async () => {
+    const { home, engine, deliver } = directoryPair(true);
+    const one = engine!.mount();
+    const two = engine!.mount();
+    const canceled = one.open({ ...sub, subId: one.subId });
+    one.close();
+    await expect(canceled).rejects.toThrow("Engine connection closed");
+    const ids = ["aa".repeat(32), "bb".repeat(32)];
+    const seen: Bytes[] = [];
+    two.listen((bytes) => seen.push(bytes));
+    two.track(ids[0]);
+    deliver(
+      encodeMessage({
+        kind: "frame",
+        seq: 1n,
+        plans: empty,
+        labels: empty,
+        identifiers: empty,
+        deltas: [],
+        outcomes: ids.map((clientEventId) => ({
+          kind: "undisclosed",
+          generation: 1n,
+          clientEventId,
+        })),
+      }),
+    );
+    expect(decodeServerMessage(seen[0])).toMatchObject({
+      outcomes: [{ clientEventId: ids[0] }],
+    });
+    expect(home.messages).toMatchObject([{
+      outcomes: [{ clientEventId: ids[1] }],
+    }]);
+    expect(two.owns(ids[0])).toBe(false);
+    await home.close();
+  });
+});
 
 describe("RowDriver", () => {
   describe("instance members", () => {

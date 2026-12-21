@@ -1,16 +1,24 @@
 /** Routes the ordered WebSocket stream to independently authenticated leases. */
 
+import {
+  rememberServerKey,
+  welcomeServerKey,
+} from "../host/session-sockets.ts";
+import type { EngineSession } from "./engine.ts";
 import { deviceInvitation, interactionSession } from "../host/transport.ts";
 import { decodePresence, type PresenceMessage } from "../protocol/presence.ts";
 import {
   type Delegation,
-  encodeDelegation,
+  encodeDetachedDelegation,
   encodeScope,
+  keyThumbprint,
+  proveOpen,
+  proveRenewal,
   type Scope,
   type SigningKey,
   verifyChain,
-  verifyPrincipalSignature,
   verifyReadsFor,
+  verifyWelcome,
 } from "../identity/mod.ts";
 import {
   type Bytes,
@@ -24,6 +32,7 @@ import {
   type Described,
   encodeControl,
   type KnownServerMessage,
+  openKeys,
   type ResolvedMessage,
   SETTLED,
   type Settled,
@@ -85,16 +94,6 @@ function decodeDelivery(bytes: Bytes) {
   }
 }
 
-/** Builds the domain-separated CONN-8, CONN-9 and CONN-14 proof inputs. */
-function signed(domain: string, nonce: Bytes, suffix = "") {
-  const utf8 = new TextEncoder();
-  return Uint8Array.of(
-    ...utf8.encode("cf-row/" + domain + "\0"),
-    ...nonce,
-    ...utf8.encode(suffix),
-  );
-}
-
 /** A challenge has one outstanding proof until the server assigns a number. */
 class Opening {
   readonly ready = Promise.withResolvers<Welcome>();
@@ -104,6 +103,8 @@ class Opening {
   clock = 0;
   anchor?: Bytes;
   interaction?: Session;
+  /** Identifiers of the keys this `open` presents to the server. */
+  presents: string[] = [];
 
   /** Constructs an instance for the initial or a further handshake. */
   constructor(
@@ -112,8 +113,12 @@ class Opening {
     readonly further: boolean,
   ) {}
 
-  /** Verifies local grants before presenting them on the pinned socket. */
-  prove(challenge: Challenge, authority: string) {
+  /**
+   * Verifies local grants before presenting them on the pinned socket.
+   * `presented` holds the identifiers of the keys the server already has for
+   * this connection: the `open` names those and sends the others.
+   */
+  prove(challenge: Challenge, authority: string, presented: Set<string>) {
     const { chain = [], scope, readsFor } = this.options;
     const { nonce, identity, time } = challenge;
     this.clock = performance.now() - Number(time);
@@ -122,29 +127,31 @@ class Opening {
     this.bound = readsFor
       ? verifyReadsFor(actor, readsFor, time, () => false).expires
       : actor.expires;
-    const signature = this.key.sign(
-      signed("open", nonce, identity + authority),
+    const proof = proveOpen(this.key, challenge, authority);
+    const publicKey = this.key.publicKey;
+    this.anchor = sessionAnchor(identity, nonce, this.nonce, publicKey);
+    const issued = (readsFor ? [...chain, readsFor] : chain).filter((link) =>
+      link.issuer !== this.key.did && !presented.has(link.issuer)
     );
-    this.anchor = sessionAnchor(
-      identity,
-      nonce,
-      this.nonce,
-      signature.subarray(0, 1952),
-    );
+    this.presents = [this.key.did, ...issued.map((link) => link.issuer)];
+    const keys = openKeys(issued.map((link) => link.issuerKey));
     return encodeControl({
       kind: "open",
       clientKind: "row",
       clientNonce: this.nonce,
-      signingKey: this.key.did,
-      signature,
+      signingKey: presented.has(this.key.did)
+        ? keyThumbprint(publicKey)
+        : publicKey,
+      signature: proof,
       ...interactionFeatures(
         this.options.releaseSession
           ? ["base", "presence", "release-session"]
           : ["base", "presence"],
       ),
-      chain: chain.map(encodeDelegation),
+      chain: chain.map(encodeDetachedDelegation),
+      ...(keys.length > 0 && { keys }),
       scope: scope && encodeScope(scope),
-      readsFor: readsFor && encodeDelegation(readsFor),
+      readsFor: readsFor && encodeDetachedDelegation(readsFor),
     });
   }
 }
@@ -174,15 +181,19 @@ interface Lease {
 /** Owns the socket and serializes handshakes without pausing deliveries. */
 export class Connection {
   readonly #socket: WebSocket;
+  readonly #engine?: EngineSession;
   readonly #identity?: string;
   readonly #leases = new Map<number, Lease>();
   readonly #closed = Promise.withResolvers<void>();
   #opening?: Opening;
   #maxSessions?: number;
   #failure?: Error;
+  /** Identifiers of the keys the server holds for this connection. */
+  readonly #presented = new Set<string>();
 
   /** Constructs an instance on a new or externally authenticated socket. */
-  constructor(socket: WebSocket, identity?: string) {
+  constructor(socket: WebSocket, identity?: string, engine?: EngineSession) {
+    this.#engine = engine;
     this.#socket = socket;
     this.#identity = identity;
     if (!identity) this.#leases.set(0, {});
@@ -205,13 +216,16 @@ export class Connection {
           try {
             const delta = decodePresence(bytes);
             if (delta.kind === "presence") {
+              engine?.presence(bytes);
               this.#leases.get(delta.session ?? 0)?.presence?.(delta);
             }
           } catch { /* A transient room cannot interrupt event delivery. */ }
           return;
         }
-        const message = decodeDelivery(bytes);
-        if (!("seq" in message)) return;
+        const delivery = decodeDelivery(bytes);
+        if (!("seq" in delivery)) return;
+        const message = engine ? engine.receive(delivery, bytes) : delivery;
+        if (!message) return;
         const session = message.session ?? 0;
         const lease = this.#leases.get(session);
         // A delivery already in flight can arrive after local expiry.
@@ -232,6 +246,11 @@ export class Connection {
         socket.close();
       }
     };
+  }
+
+  /** Shared routing for a device that also renders views. */
+  get engine() {
+    return this.#engine;
   }
 
   /** Returns the authenticated session binding for signed requests. */
@@ -343,7 +362,9 @@ export class Connection {
       message.identity === this.#identity
     ) {
       try {
-        this.#socket.send(opening.prove(message, this.authority));
+        this.#socket.send(
+          opening.prove(message, this.authority, this.#presented),
+        );
       } catch (cause) {
         this.#opening = undefined;
         opening.ready.reject(cause);
@@ -354,13 +375,19 @@ export class Connection {
     if (
       message.kind !== "welcome" || message.principal !== opening.principal ||
       opening.further !== (session !== 0) || this.#leases.has(session) ||
-      !verifyPrincipalSignature(
+      !verifyWelcome(
         this.#identity,
-        signed("welcome", opening.nonce, message.principal),
+        opening.nonce,
+        message.principal,
+        welcomeServerKey(this.#socket, message),
         message.serverSignature,
       )
     ) throw new Error("Invalid authenticated welcome");
+    // The socket can be one session of a shared connection, whose later
+    // sessions need the key and belong to other parts of the client.
+    rememberServerKey(this.#socket, message);
     if (!opening.anchor) throw new Error("Missing session challenge");
+    for (const id of opening.presents) this.#presented.add(id);
     opening.interaction = checkedWelcome(
       bytes,
       session,
@@ -396,7 +423,7 @@ export class Connection {
         this.#socket.send(encodeControl({
           kind: "renew",
           session,
-          signature: proof.key.sign(signed("renew", nonce)),
+          signature: proveRenewal(proof.key, nonce),
         }));
       }
       const wait = lease.renewing ? left : left - renewAt;

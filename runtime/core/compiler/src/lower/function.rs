@@ -647,6 +647,17 @@ impl Frame {
 }
 
 impl<'a> Lower<'a, '_> {
+    fn instance_input(&self, slot: &Slot) -> bool {
+        self.plan.inputs.get(&slot.input).is_some_and(|input| {
+            matches!(
+                self.plan.types[input.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. }
+                }
+            )
+        })
+    }
+
     /// Represents a possibly absent column by its payload type and presence bit.
     pub(super) fn sparse_field(&self, ty: TypeId) -> FieldType {
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
@@ -712,6 +723,34 @@ impl<'a> Lower<'a, '_> {
             f.result_label.clone(),
         );
         Ok(id)
+    }
+
+    /// Keeps the event, authored arguments and explicit bindings. Only an
+    /// implicit reference to an initialized state column can be omitted.
+    fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
+        let mut candidates = Set::new();
+        for (name, value) in &f.slots {
+            let Some(slot) = self.state.get(name) else {
+                continue;
+            };
+            let Some(field) = slot.field else { continue };
+            let input = &self.plan.inputs[&slot.input];
+            let column = &self.plan.relations[&slot.relation].fields[&field];
+            if !slot.explicit_ref
+                && slot
+                    .writable
+                    .is_some_and(|id| !self.providers.is_forwarded(id))
+                && !self.policy_inputs.contains_key(name)
+                && input.kind == InputKind::Value
+                && input.wish.is_none()
+                && input.requires_integrity.is_none()
+                && column.storage == StorageClass::Column
+                && (column.default.is_some() || column.ty.optional)
+            {
+                candidates.insert(value.id);
+            }
+        }
+        view::compact_arguments(&mut f.block, candidates)
     }
 
     pub(super) fn handler(
@@ -969,6 +1008,15 @@ impl<'a> Lower<'a, '_> {
             Ty::Void
         };
         self.tool_signatures.insert(id, (args[0].clone(), returned));
+        if let Some(ids) = self.compact_state(&mut f)? {
+            state = state
+                .into_iter()
+                .filter_map(|(param, input)| {
+                    ids.get(&ValueId(param.0))
+                        .map(|id| (ParameterId(id.0), input))
+                })
+                .collect();
+        }
         let function = self.finish(f, result, true)?;
         let effects = self.plan.functions[function.0 as usize].effects.clone();
         self.plan.handlers.insert(
@@ -1033,6 +1081,7 @@ impl<'a> Lower<'a, '_> {
                 if let Binding::Field(name) = b
                     && let Some(slot) = self.state.get(name)
                     && !slot.explicit_ref
+                    && !(f.pure && self.instance_input(slot))
                     && slot.field.is_some()
                 {
                     return Some((key.clone(), name.clone()));
@@ -2633,6 +2682,10 @@ impl<'a> Lower<'a, '_> {
         // by the helper so callers inherit its actual input scopes.
         if inner.pure && !inner.slots.is_empty() {
             view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
+        } else if !inner.pure
+            && let Some(ids) = self.compact_state(&mut inner)?
+        {
+            view::prune(&mut arguments, &ids);
         }
         f.branch.extend(inner.branch.clone());
         let ty = result
@@ -2738,7 +2791,11 @@ impl<'a> Lower<'a, '_> {
                         .as_ref()
                         .ok_or_else(|| f.fail("initialize the binding"))?
                         .get_inner_expression();
-                    if matches!(e, Expression::ArrowFunctionExpression(_)) {
+                    if matches!(e, Expression::ArrowFunctionExpression(_))
+                        || f.pure
+                            && v.kind == VariableDeclarationKind::Const
+                            && matches!(self.graph.checked(&f.file, e.span()), Ok(Ty::View))
+                    {
                         continue;
                     }
                     if f.pure
@@ -2747,7 +2804,9 @@ impl<'a> Lower<'a, '_> {
                         && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
                         && (self.sites.contains_key(&(f.file.clone(), c.span.start))
                             || output.fields().is_some_and(|fields| {
-                                fields.contains_key("[UI]") || fields.contains_key("[TITLE]")
+                                fields.contains_key("[UI]")
+                                    || fields.contains_key(UiTarget::WEB)
+                                    || fields.contains_key("[TITLE]")
                             }) && self
                                 .applications
                                 .contains_key(&(f.file.clone(), c.span.start)))
@@ -2800,7 +2859,11 @@ impl<'a> Lower<'a, '_> {
                     } else if matches!(self.binding(f, e), Some(Binding::State)) {
                         Binding::State
                     } else if let Some(Binding::Field(name)) = self.binding(f, e)
-                        && self.state.get(&name).is_some_and(|s| s.explicit_ref)
+                        && self.state.get(&name).is_some_and(|s| {
+                            s.explicit_ref
+                                || (decl.id.get_binding_identifier().is_some()
+                                    && self.instance_input(s))
+                        })
                     {
                         Binding::Field(name)
                     } else if decl.type_annotation.is_some()

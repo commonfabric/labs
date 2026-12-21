@@ -32,8 +32,45 @@ export type BlobRef = {
 /** An opaque identity obtained from context or a row. */
 export type Principal = { readonly [principal]: true };
 
-/** The slot for a pattern's view in its result. */
-export declare const UI: unique symbol;
+declare const defaultUI: unique symbol;
+
+/** The default view and the keys for target-specific presentations. */
+export declare const UI: typeof defaultUI & {
+  /** Additional targets are identified by their static property names. */
+  readonly [target: string]: symbol;
+
+  /** Web clients use this view when present and fall back to the default. */
+  readonly web: unique symbol;
+
+  /** View for a terminal client. */
+  readonly terminal: unique symbol;
+
+  /** View for a SwiftUI client. */
+  readonly swiftUI: unique symbol;
+};
+
+/** Presentation keys carry JSX independently of the stored data fields. */
+type ViewKey =
+  | typeof defaultUI
+  | typeof UI.web
+  | typeof UI.terminal
+  | typeof UI.swiftUI;
+
+/** Optional views on an explicitly declared output. */
+type Presentations = { readonly [Key in ViewKey]?: JSXElement };
+
+/** Computed keys share a symbol index in TypeScript. Permit a title or
+ * reference brand in that index only on results that carry the key. */
+type ComputedViews =
+  | { readonly [key: symbol]: JSXElement | undefined }
+  | {
+    readonly [TITLE]: string | undefined;
+    readonly [key: symbol]: JSXElement | string | undefined;
+  }
+  | {
+    readonly [instance]: true;
+    readonly [key: symbol]: JSXElement | string | true | undefined;
+  };
 
 /** Plain text supplied to the host by the mounted pattern. */
 export const TITLE: unique symbol = Symbol("TITLE");
@@ -154,6 +191,11 @@ interface InvalidVerb {
   readonly [verb]: false;
 }
 
+/** Named keys, excluding the index TypeScript infers for computed symbols. */
+type Explicit<T> = {
+  [Key in keyof T as symbol extends Key ? never : Key]: T[Key];
+};
+
 /** Finds explicit nulls in data, including writable fields and verb events. */
 type ContainsNull<T, Seen = never> = unknown extends T ? false
   : T extends null | InvalidVerb ? true
@@ -165,10 +207,14 @@ type ContainsNull<T, Seen = never> = unknown extends T ? false
       ? ContainsNull<Parameters<T>[0], Seen | T>
     : false
   : T extends readonly (infer Element)[] ? ContainsNull<Element, Seen | T>
-  : T extends object ? {
-      [Key in keyof T]-?: Key extends typeof UI | "__ct_cfc__" ? false
-        : ContainsNull<T[Key], Seen | T>;
-    }[keyof T]
+  : T extends object ?
+      | {
+        [Key in keyof Explicit<T>]-?: Key extends ViewKey | "__ct_cfc__" ? false
+          : ContainsNull<T[Key], Seen | T>;
+      }[keyof Explicit<T>]
+      | (symbol extends keyof T
+        ? ContainsNull<Exclude<T[symbol], JSXElement>, Seen | T>
+        : false)
   : false;
 
 /** Whether a data type can be stored without admitting `null`. */
@@ -187,8 +233,10 @@ type OptionalCreationFields<Row> = {
     : never;
 }[keyof Row];
 
-type NewRow<Row> = Row extends Statement
-  ? PatternInput<Omit<Row, keyof Statement>> & { readonly issuer?: never }
+// A reference inserted into a collection already has its instance identity.
+type NewRow<Row> = Row extends InstanceRef<object> ? Row
+  : Row extends Statement
+    ? PatternInput<Omit<Row, keyof Statement>> & { readonly issuer?: never }
   : PatternInput<Row>;
 
 /** Ordered stored rows, with insertion and removal by row identity in handlers. */
@@ -205,10 +253,15 @@ export type Collection<Row extends object> =
   };
 
 /** An instance reference exposing the fields and verbs of an interface. */
-export type InstanceRef<Interface extends object> = Interface & {
-  readonly [instance]: true;
-  readonly [TITLE]?: string | undefined;
-};
+export type InstanceRef<Interface extends object> =
+  & Interface
+  & {
+    readonly [instance]: true;
+    readonly [TITLE]?: string | undefined;
+  }
+  // TypeScript gives computed UI keys a symbol index. Keep it separate
+  // from the brand and title when matching an optional view contract.
+  & { readonly [key: symbol]: JSXElement | undefined };
 
 /** A collection of instance references read through a common interface. */
 export type Members<Interface extends object> = Collection<
@@ -360,9 +413,9 @@ type StoredOutputValue =
 
 /** Recursive context for a result without declared output fields. */
 type StoredOutput = {
-  readonly [Key in string | symbol]:
-    | StoredOutputValue
-    | (Key extends symbol ? JSXElement : never);
+  readonly [Key in string | symbol]: Key extends symbol
+    ? JSXElement | string | true | undefined
+    : StoredOutputValue;
 };
 
 /** Gives broad output fields a stored shape and preserves callable fields. */
@@ -375,17 +428,17 @@ type StoredOutputField<Value> = unknown extends Value ? StoredOutputValue
 
 /** Checks only declared fields, preserving optional fields and tuple positions. */
 type StoredOutputFields<Value> = {
-  [Key in keyof Value]: Key extends typeof UI | "__ct_cfc__" ? Value[Key]
+  [Key in keyof Value]: Key extends ViewKey | "__ct_cfc__" ? Value[Key]
     : StoredOutputField<Value[Key]>;
 };
 
 /** Context for each branch of the body's result, including view and metadata. */
 type PatternOutput<Output> = Output extends unknown ?
-    & Output
+    & Explicit<Output>
     & { readonly [TITLE]?: string | undefined }
-    & ([keyof Output] extends [never] ? StoredOutput
-      : StoredOutputFields<Output> & {
-        readonly [UI]?: JSXElement;
+    & Presentations
+    & ([keyof Output] extends [never] ? StoredOutput & ComputedViews
+      : StoredOutputFields<Explicit<Output>> & {
         readonly __ct_cfc__?: unknown;
       })
   : never;
@@ -405,11 +458,14 @@ export declare function pattern<
     & ((
       input: PatternState<Input>,
       context: PatternContext,
-    ) => Output & { readonly [TITLE]?: string | undefined })
+    ) => Output & Presentations & { readonly [TITLE]?: string | undefined })
     & Body
     & StoredTypeCheck<NoInfer<Input>>
     & StoredTypeCheck<NoInfer<Output>>
-    & StoredTypeCheck<NoInfer<ReturnType<Body>>>,
+    & StoredTypeCheck<NoInfer<ReturnType<Body>>>
+    & (symbol extends keyof ReturnType<Body>
+      ? ReturnType<Body> extends ComputedViews ? unknown : never
+      : unknown),
 ): Pattern<Input, Output>;
 export declare function pattern<
   Input extends object,
@@ -422,7 +478,7 @@ export declare function pattern<
     ) => NoInfer<PatternOutput<Output>>)
     & StoredTypeCheck<NoInfer<Input>>
     & StoredTypeCheck<NoInfer<Output>>
-    & (typeof TITLE extends keyof Output ? never : unknown),
+    & (typeof TITLE extends keyof Explicit<Output> ? never : unknown),
 ): Pattern<Input, Output>;
 
 const unavailableValue: unique symbol = Symbol();

@@ -485,6 +485,11 @@ fn rewind(
     if expected != target_batch {
         return Err(Error::Format("Batch log has a gap in retained history"));
     }
+    if target_batch < head {
+        for (&relation, rows) in &mut state {
+            snapshot.later_columns(relation, target_batch)?.omit(rows);
+        }
+    }
     Ok(state)
 }
 

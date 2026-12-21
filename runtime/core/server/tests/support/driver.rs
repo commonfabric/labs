@@ -13,7 +13,7 @@ use commonfabric_core_abi::source::{LockMode, SourceBundle, SourceMessage};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_server::{
     auth::PROTOCOL,
-    lifecycle::{open_bytes, welcome_bytes},
+    lifecycle::{open_proof, verify_welcome},
     protocol::{
         ClientMessage, DecodeError, EventMessage, Outcome, Positions, ServerMessage,
         SubscribeMessage, UnsubscribeMessage, ViewWindow, WindowMessage,
@@ -109,11 +109,9 @@ impl RowDriver {
             understands: vec!["base".into()],
             requires: vec!["base".into()],
             client_nonce,
-            signing_key: key.did().to_string(),
-            signature: key
-                .try_sign(&open_bytes(&nonce, server, &addr.to_string()))
-                .unwrap()
-                .to_vec(),
+            keys: vec![],
+            signing_key: key.public_key().to_vec(),
+            signature: open_proof(key, &nonce, server, &addr.to_string()).unwrap(),
             chain: vec![],
             scope: None,
             client: None,
@@ -124,6 +122,7 @@ impl RowDriver {
             .unwrap();
         let Control::Welcome {
             principal,
+            server_key,
             server_signature,
             token,
             ..
@@ -132,9 +131,11 @@ impl RowDriver {
             panic!("Missing welcome")
         };
         assert_eq!(principal, key.did().as_str());
-        commonfabric_core_identity::verify_principal_signature(
+        verify_welcome(
             server,
-            &welcome_bytes(&client_nonce, &principal),
+            &client_nonce,
+            &principal,
+            server_key.as_deref().unwrap(),
             &server_signature,
         )
         .unwrap();

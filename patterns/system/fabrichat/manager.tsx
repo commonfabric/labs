@@ -55,7 +55,12 @@ interface Manager extends Starts {
   profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
   prepared: PerUser<Default<boolean, false>>;
   proposals: PerUser<
-    TrustedActionWrite<Default<Proposal[], []>, typeof prepare>
+    TrustedActionWrite<
+      Default<Proposal[], []>,
+      typeof prepare,
+      "PrepareRoom",
+      "FabriChatManager"
+    >
   >;
 }
 
@@ -129,6 +134,7 @@ export const FabriChatManager = pattern(
     const ready = sender !== "";
     const title = s.name;
     const peer = s.recipient;
+    const recipient = peer ?? viewer;
     const proposal = s.prepared ? s.proposals.at(0) : undefined;
     const move = moveShortcut(s);
     const results = outcomes(s.requests, s.startSession);
@@ -232,6 +238,9 @@ export const FabriChatManager = pattern(
                         <p>Group · {title}</p>
                         <button
                           type="button"
+                          data-ui-pattern="FabriChatManager"
+                          data-ui-event-integrity="FabriChatManager"
+                          data-ui-action="PrepareRoom"
                           discloses={[title]}
                           onClick={() => start({ direct: false })}
                         >
@@ -245,14 +254,17 @@ export const FabriChatManager = pattern(
                         <cf-principal-input oncf-change={choosePeer(s)} />
                         {peer !== undefined && (
                           <div>
-                            <cf-principal value={peer} />
+                            <cf-principal value={recipient} />
                             <button type="button" onClick={clearRecipient(s)}>
                               Remove recipient
                             </button>
                             Direct chat as {sender}
                             <button
                               type="button"
-                              discloses={[sender]}
+                              data-ui-pattern="FabriChatManager"
+                              data-ui-event-integrity="FabriChatManager"
+                              data-ui-action="PrepareRoom"
+                              discloses={[sender, recipient]}
                               onClick={() => start({ direct: true })}
                             >
                               Prepare direct chat
@@ -264,6 +276,8 @@ export const FabriChatManager = pattern(
                     {proposal !== undefined && (
                       <div>
                         <h4>{proposal.title}</h4>
+                        {proposal.direct && proposal.recipient !== undefined &&
+                          <cf-principal value={proposal.recipient} />}
                         <button type="button" onClick={cancelStart(s)}>
                           Discard proposal
                         </button>

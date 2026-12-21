@@ -295,7 +295,7 @@ async fn a_template_endorsement_does_not_review_a_colliding_export() {
         .replace("type BlobRef", "type TrustedActionWrite, type BlobRef")
         .replace(
             "type Board = {",
-            r#"type Board = { closed: TrustedActionWrite<Default<string, "">, typeof close>;"#,
+            r#"type Board = { closed: TrustedActionWrite<Default<string, "">, typeof close,"Close","Room">;"#,
         )
         .replace(
             r#"Pick<Board, "title">>((_, s) => {
@@ -303,7 +303,7 @@ async fn a_template_endorsement_does_not_review_a_colliding_export() {
             r#"Pick<Board, "closed">>((_, s) => {
   s.closed = "Closed";"#,
         )
-        .replace("<button onClick", "<button discloses={[s.title]} onClick");
+        .replace("<button onClick", r#"<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Close" discloses={[s.title]} onClick"#);
     let (dir, hash, lock, _) = seed_source(&source, true);
     let bytes = fs::read(dir.path().join(format!("{}.plan", socket::hex(&hash.0)))).unwrap();
     let (plan, _) = decode_hashed_executable(&bytes).unwrap();
@@ -372,6 +372,122 @@ async fn a_directory_export_and_mounted_handler_can_share_a_number() {
     send(&mut browser, &click).await;
     expect_update(&mut browser, Some(2), "Closed").await;
     drop((caller, browser));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_history_fork_after_the_last_unsubscribe_keeps_the_directory_session() {
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    use commonfabric_core_server::{
+        protocol::{EventMessage, UnsubscribeMessage, call},
+        resolve::space_instance,
+    };
+
+    let (dir, hash, lock, _) = seed_board();
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let reserved = space_instance(&store).unwrap();
+    let base = store.read(|s| s.image_positions()).unwrap().batch;
+    store.park().unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut browser, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    for request in [
+        ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 1 }),
+        ClientMessage::Event(EventMessage {
+            space: installed::id(7).to_vec(),
+            instance: reserved.as_bytes().to_vec(),
+            handler: SpaceVerbId::Branch as u32,
+            client_event_id: vec![1; 32],
+            plan: None,
+            created_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as f64,
+            arguments: arguments(&[(1, call::Value::Bytes(base.to_le_bytes().to_vec()))].into())
+                .unwrap(),
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        }),
+    ] {
+        browser
+            .send(Message::Binary(request.encode().unwrap().into()))
+            .await
+            .unwrap();
+    }
+    let reply = socket::receive(&mut browser).await;
+    assert!(
+        matches!(&reply, ServerMessage::Frame(frame)
+        if matches!(frame.outcomes[0].kind, Outcome::Committed { .. })),
+        "{reply:?}"
+    );
+    let instance = browser.instance;
+    subscribe_view(&mut browser, instance, view, 2, 10).await;
+    drop(browser);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
+    use commonfabric_core_identity::sha256;
+    use commonfabric_core_protocol::interaction as wire;
+
+    let (dir, hash, lock, _) = seed_export(true);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let (mut browser, session) =
+        socket::signed_view(addr, 7, hash, 1, lock.views.active["entry#Topics.[UI]"]).await;
+    for (id, authority, title) in [
+        (1, wire::Authority::Export, "Filed"),
+        (2, wire::Authority::Ordinary, "Closed"),
+    ] {
+        let mut signed = wire::Signed {
+            request_id: id.into(),
+            session_slot: session.session_slot,
+            space: socket::key(7).public_key().to_vec(),
+            body: wire::Body::Invoke(wire::Invocation {
+                branch: None,
+                client_event_id: vec![id; 32],
+                event_seq: id.into(),
+                created_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64,
+                action: wire::Action::Event(Box::new(wire::Event {
+                    target: wire::Target {
+                        instance: browser.instance,
+                        handler: lock.handlers.active["entry#close"],
+                        owning_row: None,
+                    },
+                    plan_hash: hash.0,
+                    arguments: vec![0; 4],
+                    authority,
+                    session_scope_values: vec![],
+                    dependencies: vec![],
+                    after_burst_id: None,
+                    sealed_burst: None,
+                })),
+            }),
+            signature: vec![],
+        };
+        signed.signature = socket::key(1)
+            .try_sign_cose(
+                &signed
+                    .payload(session.session_anchor, None, sha256)
+                    .unwrap(),
+            )
+            .unwrap()
+            .to_vec();
+        browser
+            .send(Message::Binary(signed.encode().unwrap().into()))
+            .await
+            .unwrap();
+        expect_update(&mut browser, Some(id), title).await;
+    }
+    drop(browser);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -613,7 +729,7 @@ export const Inbox = pattern((s: PatternState<Board>) => ({
     (hash, lock, *other.as_bytes())
 }
 
-async fn subscribe_inbox(
+async fn subscribe_view(
     browser: &mut socket::Socket,
     other: [u8; 32],
     view: u32,
@@ -662,7 +778,7 @@ async fn mixed_subscriptions_receive_the_directory_write_and_receipt_together() 
         root_lock.views.active["entry#Topics.[UI]"],
     )
     .await;
-    subscribe_inbox(&mut browser, other, view, 2, 10).await;
+    subscribe_view(&mut browser, other, view, 2, 10).await;
 
     let mut event = socket::browser_event(&browser, 7, hash, &[8; 32]);
     event.subscription = 2;
@@ -735,7 +851,7 @@ async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
     )
     .await;
     let export = lock.views.active["entry#Inbox.listing"];
-    let first = subscribe_inbox(&mut browser, other, export, 2, 10).await;
+    let first = subscribe_view(&mut browser, other, export, 2, 10).await;
     let binding = row_binding(&first.dictionaries.identifiers, [2].into_iter(), 2)
         .unwrap()
         .unwrap();
@@ -770,7 +886,7 @@ async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
     assert_eq!(receipt(&mut browser, &root).await, frame.outcomes[0].kind);
 
     // A write to Inbox changes both the rendered title and the exported list.
-    let inbox = subscribe_inbox(
+    let inbox = subscribe_view(
         &mut browser,
         other,
         lock.views.active["entry#Inbox.[UI]"],
@@ -801,10 +917,10 @@ async fn observer_receives_a_mixed_frame_when_a_later_browser_window_is_unchange
     let (mut observer, _) = socket::open_engine(url.clone(), 2).await;
     let ui = lock.views.active["entry#Inbox.[UI]"];
     let export = lock.views.active["entry#Inbox.listing"];
-    let first = subscribe_inbox(&mut observer, other, ui, 1, 10).await;
+    let first = subscribe_view(&mut observer, other, ui, 1, 10).await;
     // Both windows observe Inbox, but the empty window never shows its title.
-    subscribe_inbox(&mut observer, other, ui, 2, 0).await;
-    let rows = subscribe_inbox(&mut observer, other, export, 3, 10).await;
+    subscribe_view(&mut observer, other, ui, 2, 0).await;
+    let rows = subscribe_view(&mut observer, other, export, 3, 10).await;
     let binding = row_binding(&rows.dictionaries.identifiers, [3].into_iter(), 3)
         .unwrap()
         .unwrap();
@@ -835,7 +951,7 @@ async fn observer_receives_a_mixed_frame_when_a_later_browser_window_is_unchange
     deliver(first, frame);
 
     // A fresh baseline on the same socket also rules out a queued duplicate.
-    subscribe_inbox(&mut observer, other, export, 4, 10).await;
+    subscribe_view(&mut observer, other, export, 4, 10).await;
     drop((author, observer));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

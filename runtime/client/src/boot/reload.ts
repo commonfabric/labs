@@ -4,7 +4,7 @@ import type {
   PendingEventsStore,
   UnconfirmedAction,
 } from "../host/pending-events.ts";
-import { verifyPrincipalSignature } from "../identity/mod.ts";
+import { verifyDescription } from "../identity/mod.ts";
 import type { EndSession } from "../protocol/mod.ts";
 import { loadBuild } from "./manifest.ts";
 
@@ -69,7 +69,7 @@ export async function deploymentDescription(
   initial?: SignedDescription,
 ) {
   if (initial) {
-    const checked = verifyDescription(base, identity, initial);
+    const checked = checkDescription(base, identity, initial);
     // The module download can outlast the description's signed lifetime.
     const age = performance.now() - initial.received;
     const lifetime = checked.description.validFor;
@@ -78,7 +78,7 @@ export async function deploymentDescription(
     }
     identity ??= checked.description.identity;
   }
-  return verifyDescription(
+  return checkDescription(
     base,
     identity,
     await readDescription(base, request),
@@ -86,7 +86,7 @@ export async function deploymentDescription(
 }
 
 /** Checks the signed authority and optional pin before using any metadata. */
-function verifyDescription(
+function checkDescription(
   base: URL,
   identity: string | undefined,
   signed: SignedDescription,
@@ -94,18 +94,14 @@ function verifyDescription(
   if (signed.origin !== base.origin) {
     throw new Error("Unexpected deployment origin");
   }
-  const { signature, ...description } = JSON.parse(signed.body);
-  const bytes = new TextEncoder().encode(
-    "cf-row/description\0" + base.host + "\0" + JSON.stringify(description),
+  // deno-lint-ignore no-explicit-any
+  const description: any = verifyDescription(
+    base.host,
+    JSON.parse(signed.body),
   );
   if (
-    (identity !== undefined && description.identity !== identity) ||
-    typeof description.identity !== "string" || typeof signature !== "string" ||
-    !verifyPrincipalSignature(
-      description.identity,
-      bytes,
-      Uint8Array.fromHex(signature),
-    )
+    description === undefined ||
+    (identity !== undefined && description.identity !== identity)
   ) throw new Error("Invalid server description signature");
   return {
     description,

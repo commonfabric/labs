@@ -2,7 +2,7 @@
 //! require an explicit review. A reviewed template signs on activation.
 
 use super::*;
-use commonfabric_core_exec::cfc::{ReviewTarget, Session, review_hex as hex};
+use commonfabric_core_exec::cfc::{ReviewTarget, Session, TemplateTarget, review_hex as hex};
 use commonfabric_core_kernel::trusted::{
     Action, Binding, NonceRecord, Refusal, Request, ReviewState, SessionCrypto, SignedGesture,
     Transaction, Values,
@@ -15,6 +15,8 @@ pub(super) enum Surface<'a> {
         hash: [u8; 32],
         node: u32,
         owner: [u8; 32],
+        contract: UiContract,
+        disclosed: Values,
     },
 }
 
@@ -26,6 +28,7 @@ pub(super) struct ActionTarget {
     pub owner: [u8; 32],
     pub template: String,
     pub action: String,
+    pub disclosed: Values,
 }
 
 impl From<&ReviewTarget> for ActionTarget {
@@ -37,6 +40,7 @@ impl From<&ReviewTarget> for ActionTarget {
             owner: *target.row.id.as_bytes(),
             template: ReviewTarget::template_hash(target.handler, &target.contract),
             action: target.contract.action.clone(),
+            disclosed: Values::new(),
         }
     }
 }
@@ -49,7 +53,7 @@ pub(super) struct Review {
 
 pub(super) enum Verification {
     Named(ReviewTarget),
-    Template(PlanHash, HandlerId, u64),
+    Template(Box<TemplateTarget>, Option<ReviewTarget>),
 }
 
 impl From<ReviewTarget> for Verification {
@@ -86,7 +90,7 @@ impl Review {
                     ("batch".into(), positions.batch),
                 ]
                 .into(),
-                disclosed_bindings: Values::new(),
+                disclosed_bindings: target.disclosed,
             },
             arguments: hex(payload),
             claimed: false,
@@ -112,13 +116,17 @@ impl Review {
             "gesture_time": r.issued_at,
         })
         .to_string();
-        let bytes = [b"cf-gesture\n".as_slice(), payload.as_bytes()].concat();
+        let bytes = SignedGesture::to_be_signed(&payload);
         let signature = actor
             .key
             .try_sign_deterministic(&bytes)
             .map_err(debug)?
             .to_vec();
-        Ok(SignedGesture { payload, signature })
+        Ok(SignedGesture {
+            payload,
+            key: actor.key.public_key().to_vec(),
+            signature,
+        })
     }
 
     pub fn verify(
@@ -142,8 +150,8 @@ impl Review {
         };
         match target.into() {
             Verification::Named(target) => session.verify_review(actor, self, request, target),
-            Verification::Template(plan, handler, ingress) => {
-                session.verify_template(actor, self, request, (plan, handler, ingress))
+            Verification::Template(target, field) => {
+                session.verify_template(actor, self, request, *target, field)
             }
         }
     }
@@ -191,6 +199,112 @@ impl Transaction for Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_template_review_binds_the_disclosed_value_and_rendered_item() {
+        let actor = setup::Actor::new(&[19; 32], "reviewer", Role::Owner);
+        let (mut session, _) = client::BrowserPolicy::default()
+            .session(
+                &client::BrowserSession {
+                    id: 1u64.to_le_bytes().to_vec(),
+                    principal: actor.key.did().to_string(),
+                },
+                0,
+                &LabelDictionary::new(),
+            )
+            .unwrap();
+        let target = || TemplateTarget {
+            plan: PlanHash([5; 32]),
+            handler: HandlerId(4),
+            ingress: 10,
+            instance: [1; 32],
+            owner: [2; 32],
+            template: [3; 32],
+            node: 7,
+            contract: UiContract {
+                action: "Save".into(),
+                trusted_pattern: "Draft".into(),
+                required_event_integrity: vec!["Draft".into()],
+            },
+        };
+        let t = target();
+        let mut review = Review::issue(
+            &actor,
+            1,
+            ActionTarget {
+                plan: t.plan,
+                handler: t.handler,
+                instance: t.instance,
+                owner: t.owner,
+                template: hex(&t.template),
+                action: t.node.to_string(),
+                disclosed: [("12".into(), "Garden".into())].into(),
+            },
+            [4; 32],
+            &Default::default(),
+            42,
+            b"event",
+        );
+        let signed = review.sign(&actor, None).unwrap();
+        let evidence = actor.decode(&signed.payload).unwrap();
+        assert_eq!(
+            evidence.disclosed_digest,
+            actor.disclosure_digest(&[("12".into(), "Garden".into())].into())
+        );
+        for wrong in [
+            TemplateTarget {
+                owner: [9; 32],
+                ..target()
+            },
+            TemplateTarget {
+                template: [8; 32],
+                ..target()
+            },
+            TemplateTarget {
+                node: 8,
+                ..target()
+            },
+        ] {
+            assert_eq!(
+                review.verify(
+                    &actor,
+                    &mut session,
+                    Verification::Template(Box::new(wrong), None),
+                    &signed,
+                    42
+                ),
+                Err(Refusal::Target)
+            );
+        }
+        review
+            .record
+            .disclosed_bindings
+            .insert("12".into(), "Different".into());
+        assert_eq!(
+            review.verify(
+                &actor,
+                &mut session,
+                Verification::Template(Box::new(target()), None),
+                &signed,
+                42
+            ),
+            Err(Refusal::Digest)
+        );
+        review
+            .record
+            .disclosed_bindings
+            .insert("12".into(), "Garden".into());
+        assert_eq!(
+            review.verify(
+                &actor,
+                &mut session,
+                Verification::Template(Box::new(t), None),
+                &signed,
+                42
+            ),
+            Ok(())
+        );
+    }
 
     #[test]
     fn signed_reviews_bind_the_snapshot_and_consume_the_nonce_once() {
@@ -251,10 +365,14 @@ mod tests {
             let payload = data.to_string();
             let signature = actor
                 .key
-                .try_sign_deterministic(&[b"cf-gesture\n".as_slice(), payload.as_bytes()].concat())
+                .try_sign_deterministic(&SignedGesture::to_be_signed(&payload))
                 .unwrap()
                 .to_vec();
-            let altered = SignedGesture { payload, signature };
+            let altered = SignedGesture {
+                payload,
+                key: actor.key.public_key().to_vec(),
+                signature,
+            };
             assert_eq!(
                 review.verify(&actor, &mut session, target(), &altered, 42),
                 Err(error)
