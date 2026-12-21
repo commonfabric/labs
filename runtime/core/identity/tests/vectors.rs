@@ -3,7 +3,7 @@
 use commonfabric_core_identity::{
     IdentityError, MlDsa65Did, PRINCIPAL_SIGNATURE_LEN, PUBLIC_KEY_LEN, PublicKey, SIGNATURE_LEN,
     SigningKey, derive_child_seed, derive_secret, derive_xi, did_from_public_key, did_peer2,
-    parse_mldsa65_did, verify_hybrid_signature, verify_signature,
+    parse_mldsa65_did, verify_cose, verify_hybrid_signature, verify_sign1, verify_signature,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -239,6 +239,31 @@ fn refuses_binding_and_replacement_statements() {
         );
         assert_eq!(
             verify_signature(key.public_key(), &payload, &[0; SIGNATURE_LEN]),
+            Err(IdentityError::UnsupportedStatement)
+        );
+        // The `Sig_structure` around a statement does not take it out of
+        // the reserved namespace.
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+        {
+            assert_eq!(
+                key.try_sign_cose(&payload),
+                Err(IdentityError::UnsupportedStatement)
+            );
+            assert_eq!(
+                key.try_sign1(&payload),
+                Err(IdentityError::UnsupportedStatement)
+            );
+        }
+        assert_eq!(
+            verify_cose(key.public_key(), &payload, &[0; SIGNATURE_LEN]),
+            Err(IdentityError::UnsupportedStatement)
+        );
+        assert_eq!(
+            verify_sign1(
+                key.public_key(),
+                &payload,
+                &commonfabric_core_identity::cose::sign1(&[0; SIGNATURE_LEN]),
+            ),
             Err(IdentityError::UnsupportedStatement)
         );
     }

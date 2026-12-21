@@ -99,7 +99,7 @@ same time.
          member relation has its place in the monotone plane (SPACE-9,
          SPACE-15).
       5. A principal is an ML-DSA-65 identifier, every signature
-         (beside its key or key-indexed) is verified through the identity
+         (self-describing or key-indexed) is verified through the identity
          library, a session keeps its signing key apart from its principal,
          and no field's limit is below a signature's length (IDENT-1,
          IDENT-4, IDENT-23).
@@ -145,7 +145,7 @@ same time.
       `expired-burst`, and `stale-render`; and a mixed trace of per-burst
       `CLIENT-113` hash-chain steps from $H_0$ showing the exact
       `step_bytes_i` input and resulting head $H_i$ at each step), one for
-      addresses, one for signatures beside their keys, key-indexed signatures,
+      addresses, one for self-describing and key-indexed signatures,
       delegations, and control statements, and one for release statements,
       retractions, deprecations, and hand-overs, each with accepted and
       refused cases, and a row client in Rust and in TypeScript that tests

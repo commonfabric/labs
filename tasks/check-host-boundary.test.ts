@@ -24,6 +24,7 @@ describe("check-host-boundary", () => {
         "runtime/core/address",
         "runtime/core/cf",
         "runtime/core/client",
+        "runtime/core/cose",
         "runtime/core/identity",
         "runtime/core/kernel",
         "runtime/core/ir",

@@ -162,8 +162,15 @@ export class SigningKey {
    * `verifyCose()` checks. Every statement of the row protocol that is not a
    * JSON document is signed this way, whether the `COSE_Sign1` travels with
    * it or not.
+   *
+   * @throws {Error} For a statement in the reserved namespace, as `sign()`
+   *   does. The `Sig_structure` around the statement would otherwise hide
+   *   its first bytes from that check.
    */
   signCose(statement: Uint8Array, deterministic = false) {
+    if (isStatement(statement)) {
+      throw new Error("Unsupported identity statement");
+    }
     return this.sign(coseToBeSigned(statement), deterministic);
   }
 
@@ -200,13 +207,15 @@ export function verifyEarlierSignature(
  * Checks what `SigningKey.signCose()` made: a signature over the
  * `Sig_structure` of a `COSE_Sign1` whose payload is `statement`.
  *
- * @returns The key's identifier, or `undefined` when the check fails.
+ * @returns The key's identifier, or `undefined` when the check fails or the
+ *   statement is in the reserved namespace.
  */
 export function verifyCose(
   key: Uint8Array,
   statement: Uint8Array,
   signature: Uint8Array,
 ) {
+  if (isStatement(statement)) return undefined;
   return verifySignature(key, coseToBeSigned(statement), signature);
 }
 

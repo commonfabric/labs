@@ -70,7 +70,8 @@ Both are encoded without their issuers' public keys. Open tag 12 holds the
 1,952-byte public keys of the issuers they name that the connection has not
 presented, one after another in increasing byte order, and is absent when there
 are none. Where the connection has presented the signing key, open tag 5 holds
-the 57-byte text of its identifier in place of the key. A refusal ends only the
+the key's 32-byte thumbprint in place of the key: the SHA-256 digest of its
+`COSE_Key` with the required members alone (RFC 9679). A refusal ends only the
 pending handshake.
 
 Open tag 6 holds a `COSE_Sign1`: the twelve bytes

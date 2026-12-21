@@ -23,8 +23,10 @@ import {
   PUBLIC_KEY_LENGTH,
   SIGNATURE_LENGTH,
   SigningKey,
+  verifyCose,
   verifySignature,
 } from "./mod.ts";
+import { coseToBeSigned } from "../protocol/cose.ts";
 
 describe("T-IDENT-13 compiled row identity", () => {
   for (const vector of vectors.seeds) {
@@ -72,6 +74,19 @@ describe("T-IDENT-13 compiled row identity", () => {
         expect(() => key.sign(payload)).toThrow(
           "Unsupported identity statement",
         );
+        // The `Sig_structure` around a statement does not take it out of
+        // the reserved namespace.
+        expect(() => key.signCose(payload)).toThrow(
+          "Unsupported identity statement",
+        );
+        expect(() => key.signCoseSign1(payload)).toThrow(
+          "Unsupported identity statement",
+        );
+        const wrapped = key.sign(coseToBeSigned(payload));
+        expect(
+          verifySignature(key.publicKey, coseToBeSigned(payload), wrapped),
+        ).toBe(key.did);
+        expect(verifyCose(key.publicKey, payload, wrapped)).toBeUndefined();
         expect(
           verifySignature(
             key.publicKey,

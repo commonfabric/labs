@@ -244,9 +244,13 @@ impl SigningKey {
     /// what is signed names the algorithm. Returns the signature alone, which
     /// [`verify_cose`] checks. Every statement of this runtime that is not a
     /// JSON document is signed this way, whether the `COSE_Sign1` travels
-    /// with it or not.
+    /// with it or not. Returns an error for a statement in the reserved
+    /// namespace, as [`SigningKey::try_sign`] does: the `Sig_structure`
+    /// around the statement would otherwise hide its first bytes from that
+    /// check.
     #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
     pub fn try_sign_cose(&self, statement: &[u8]) -> Result<Signature, IdentityError> {
+        check_payload(statement)?;
         self.try_sign(&cose::to_be_signed(statement))
     }
 
@@ -467,12 +471,14 @@ pub fn verify_indexed(
 
 /// Verifies what [`SigningKey::try_sign_cose`] made: a signature over the
 /// `Sig_structure` of a `COSE_Sign1` whose payload is `statement`. Returns
-/// the identifier of the key.
+/// the identifier of the key. Returns an error for a statement in the
+/// reserved namespace.
 pub fn verify_cose(
     key: &PublicKey,
     statement: &[u8],
     signature: &[u8],
 ) -> Result<MlDsa65Did, IdentityError> {
+    check_payload(statement)?;
     verify_signature(key, &cose::to_be_signed(statement), signature)
 }
 
