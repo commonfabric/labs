@@ -34,7 +34,7 @@ export default pattern((s:PatternState<Room>)=>{
   </form>
   <div data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" discloses={[s.title]}
     onClick={s.title !== "" ? ()=>submit({text:"Pick mint"}) : undefined}>
-    <small>{s.title}</small><span>Pick mint</span>
+    <small>{s.title}</small><span>Pick mint</span><span role="radio">Weekly</span>
     <cf-message-input />
   </div>
   <div role="button" data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" discloses={[s.title]} onClick={()=>submit({text:"Water lilies"})}>Water lilies</div>

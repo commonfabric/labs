@@ -246,6 +246,20 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await page.keyboard.up("Space");
             expect(await main.getAttribute("data-refusals")).toBe("4");
             expect(signed).toHaveLength(5);
+            // A nested radio owns Space, even while the disclosure
+            // of its enclosing reviewed control is changing.
+            const radio = page.getByRole("radio", { name: "Weekly" });
+            await radio.evaluate((element) =>
+              element.setAttribute("tabindex", "0")
+            );
+            await radio.focus();
+            await page.keyboard.down("Space");
+            await rename.click();
+            await title.filter({ hasText: "Garden room" }).waitFor();
+            await page.keyboard.up("Space");
+            await radio.click();
+            expect(await main.getAttribute("data-refusals")).toBe("4");
+            expect(signed).toHaveLength(5);
             await peer.close();
             expect(await page.getByRole("dialog").count()).toBe(0);
             expect((await page.locator("main p").allTextContents()).sort())

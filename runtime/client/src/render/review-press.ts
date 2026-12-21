@@ -2,6 +2,9 @@
 
 import type { DomContainer, DomElement } from "./dom.ts";
 
+const spaceRoles =
+  "[role=button], [role=checkbox], [role=radio], [role=switch]";
+
 /** An interactive descendant owns its gesture even when events bubble. */
 export function ownsActivationPath(
   element: DomElement | Element,
@@ -18,7 +21,7 @@ export function ownsActivationPath(
     if (!(at instanceof Element) || at.getRootNode() === shadow) continue;
     if (
       at.matches(
-        "button, a[href], input, select, textarea, label, summary, [contenteditable], [role=button], [role=link], [role=checkbox], [role=switch], [role=textbox]",
+        `button, a[href], input, select, textarea, label, summary, [contenteditable], [role=link], [role=textbox], ${spaceRoles}`,
       )
     ) return false;
   }
@@ -164,9 +167,7 @@ export class ReviewPresses {
           const keyTarget = event.composedPath()[0];
           const button = keyTarget instanceof HTMLButtonElement ||
             (keyTarget instanceof Element &&
-              keyTarget.matches(
-                "[role=button], [role=checkbox], [role=radio], [role=switch]",
-              )) ||
+              keyTarget.matches(spaceRoles)) ||
             (keyTarget instanceof HTMLInputElement &&
               ["button", "submit", "reset", "image", "checkbox", "radio"]
                 .includes(keyTarget.type));
