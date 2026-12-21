@@ -1,6 +1,6 @@
 /** Headless Chrome smoke & screenshot runner for compiled-row evals. */
 
-import { chromium, type Page } from "playwright-core";
+import { chromium, errors, type Page } from "playwright-core";
 
 interface SmokeItem {
   id: string;
@@ -75,32 +75,17 @@ const refusalSelector =
   ".row-shell > main > [role=alert], body > .row-shell ~ p";
 
 async function settle(page: Page) {
-  // The shell exposes this hook after mounting. It follows submitted
-  // gestures through the server response and the resulting view update.
-  await page.waitForFunction(
-    (selector) =>
-      typeof (globalThis as { commonfabric?: { viewSettled?: unknown } })
-          .commonfabric?.viewSettled === "function" ||
-      [...document.querySelectorAll<HTMLElement>(selector)].some((el) =>
-        el.checkVisibility() && el.innerText.trim()
-      ),
-    refusalSelector,
-  );
+  if (await page.locator(refusalSelector).filter({ visible: true }).count()) {
+    return;
+  }
   await page.evaluate(async () => {
-    const api = (globalThis as {
-      commonfabric?: { viewSettled: () => Promise<void> };
-    }).commonfabric;
-    if (!api?.viewSettled) return;
-    const timeout = AbortSignal.timeout(8000);
-    await Promise.race([
-      api.viewSettled(),
-      new Promise((_, reject) =>
-        timeout.addEventListener(
-          "abort",
-          () => reject(Error("View did not settle")),
-        )
-      ),
-    ]);
+    const shell: typeof globalThis & {
+      commonfabric?: { viewSettled?: () => Promise<void> };
+    } = globalThis;
+    if (!shell.commonfabric?.viewSettled) {
+      throw new Error("The shell has no view settlement hook");
+    }
+    await shell.commonfabric.viewSettled();
     await document.fonts.ready;
   });
 }
@@ -118,23 +103,45 @@ function expected(page: Page, outcome: Probe["expect"]) {
     .filter({ visible: true });
 }
 
-async function act(page: Page, step: Probe["steps"][number]) {
+async function act(
+  page: Page,
+  step: Probe["steps"][number],
+  fromGuest: boolean,
+) {
   const root = scope(page, step.guest);
   const match = { name: step.name, exact: true };
+  // A preceding guest action can still be updating a native control.
+  const settled = !step.guest && !fromGuest;
   if (step.action === "click") {
-    await root.getByRole("button", match).click();
+    const button = root.getByRole("button", match);
+    if (settled && await button.count() !== 1) {
+      throw new Error("Expected one named button");
+    }
+    await button.click();
   } else if (step.action === "select") {
     const field = root.getByRole("combobox", match).and(
       root.locator(step.guest ? "select" : "cf-select, select"),
     );
+    if (settled && await field.count() !== 1) {
+      throw new Error("Expected one named dropdown");
+    }
     if (await field.evaluate((el) => el.localName === "cf-select")) {
       // The host carries the name. The shadow select uses internal keys,
       // so resolve the exact displayed option before selecting its key.
       const select = field.locator("select");
-      const value = await select.getByRole("option", {
+      const option = select.getByRole("option", {
         name: step.value,
         exact: true,
-      }).evaluate((el) => (el as HTMLOptionElement).value);
+      });
+      if (settled && await option.count() !== 1) {
+        throw new Error("Expected one option");
+      }
+      const value = await option.evaluate((el) => {
+        if (!(el instanceof HTMLOptionElement)) {
+          throw new Error("Expected an option");
+        }
+        return el.value;
+      });
       await select.selectOption({ value });
     } else {
       await field.selectOption({ value: step.value });
@@ -151,6 +158,9 @@ async function act(page: Page, step: Probe["steps"][number]) {
     const field = step.guest ? native : native
       .or(named.and(root.locator("cf-input")).locator(input))
       .or(named.and(root.locator("cf-textarea")).locator("textarea"));
+    if (settled && await field.count() !== 1) {
+      throw new Error("Expected one named text field");
+    }
     await field.fill(step.value);
     await field.blur();
   }
@@ -169,20 +179,26 @@ async function probeInteraction(
     probe,
   });
   if (!probe) return result("unverified", item.probeError ?? "missing_probe");
+  const hasGuest = probe.expect.guest || probe.steps.some((s) => s.guest);
   if (
-    (probe.expect.guest || probe.steps.some((s) => s.guest)) &&
+    hasGuest &&
     await page.locator(mainSelector + " cf-iframe iframe").count() !== 1
   ) {
     return result("unverified", "guest_frame_not_unique");
   }
   const outcome = expected(page, probe.expect);
   const refusal = page.locator(refusalSelector).filter({ visible: true });
+  let acting = false;
+  let fromGuest = false;
   try {
     for (const step of probe.steps) {
       if (completed === probe.steps.length - 1 && await outcome.count()) {
         return result("unverified", "outcome_already_visible");
       }
-      await act(page, step);
+      acting = true;
+      await act(page, step, fromGuest);
+      acting = false;
+      if (step.guest) fromGuest = true;
       completed++;
       if (page.url() !== item.url) {
         return result("unverified", "unexpected_navigation");
@@ -192,18 +208,21 @@ async function probeInteraction(
         return result("failed", await refusal.first().innerText());
       }
     }
-    // Guest updates can follow the shell acknowledgement.
-    await outcome.waitFor({ state: "visible" });
-    await settle(page);
+    // The shell barrier includes native receipts and rendering. Guest
+    // messages can follow the receipt, so require a positive locator match.
+    if (hasGuest) {
+      await outcome.first().waitFor({ state: "visible" });
+      await settle(page);
+    }
     if (await refusal.count()) {
       return result("failed", await refusal.first().innerText());
     }
     if (page.url() !== item.url) {
       return result("unverified", "unexpected_navigation");
     }
-    if (await outcome.count() !== 1) {
-      return result("unverified", "ambiguous_outcome");
-    }
+    const matches = await outcome.count();
+    if (!matches) return result("failed", "expected_outcome_missing");
+    if (matches > 1) return result("unverified", "ambiguous_outcome");
     return result("verified", "new_visible_outcome");
   } catch (err) {
     const message = err instanceof Error
@@ -213,11 +232,10 @@ async function probeInteraction(
     if (await refusal.count()) {
       return result("failed", await refusal.first().innerText());
     }
-    if (message.includes("View did not settle")) {
+    if (
+      err instanceof errors.TimeoutError || !acting
+    ) {
       return result("infra", message);
-    }
-    if (completed === probe.steps.length && !await outcome.count()) {
-      return result("failed", "expected_outcome_missing");
     }
     return result("unverified", message);
   }
@@ -405,13 +423,20 @@ async function capture(
     : { width: 390, height: 844 };
   await page.setViewportSize(size);
   await settle(page);
-  const guests = page.locator(mainSelector + " cf-iframe");
-  for (const frame of await guests.all()) {
-    const body = frame.frameLocator("iframe").locator("body");
-    await body.locator(":is(button,input,canvas,svg):visible")
-      .or(body.getByText(/\S/).filter({ visible: true }))
-      .first().waitFor({ state: "visible", timeout: 4000 }).catch(() => {});
+  const guests = await page.locator(mainSelector + " cf-iframe").all();
+  for (const guest of guests) {
+    const element = await guest.locator("iframe").elementHandle();
+    const frame = await element?.contentFrame();
+    if (!frame) throw new Error("Guest frame detached while mounting");
+    await frame.waitForLoadState();
+    await frame.evaluate(async () => {
+      await document.fonts.ready;
+    });
   }
+  // Loading a frame starts the guest channel. Let the host settle updates
+  // from that load before taking the snapshot. A probe that depends on a
+  // later guest response also waits for its own visible result.
+  if (guests.length) await settle(page);
   const metrics = await measureViewport(page, size.width, size.height);
   await page.screenshot({
     path: item.outDir + "/" + name + ".png",
@@ -451,7 +476,6 @@ async function main() {
         (socket) => socket.close(),
       );
       const page = await context.newPage();
-      page.setDefaultTimeout(8000);
       const consoleErrors: string[] = [];
       const pageErrors: string[] = [];
       page.on("console", (msg) => {
@@ -473,7 +497,6 @@ async function main() {
       try {
         await page.goto(item.url, {
           waitUntil: "domcontentloaded",
-          timeout: 20000,
         });
         const keyInput = page.locator("body > dialog.row-auth").getByLabel(
           "Identity key file",
@@ -481,6 +504,11 @@ async function main() {
         );
         await keyInput.setInputFiles(manifest.ownerKeyPath);
         await keyInput.waitFor({ state: "detached" });
+        // The shell installs its settlement hook when it mounts cf-theme.
+        // A refused subscription reports an error instead of mounting.
+        await page.locator(mainSelector + " > cf-theme")
+          .or(page.locator(refusalSelector).filter({ visible: true }))
+          .first().waitFor({ state: "attached" });
         const desktop = await capture(page, item, "desktop");
         const mobile = await capture(page, item, "mobile");
         checkViewport(desktop, item, "desktop", errors, warnings);
@@ -497,7 +525,6 @@ async function main() {
         if (!errors.length) {
           await page.setViewportSize(desktop.viewport);
           await settle(page);
-          page.setDefaultTimeout(3000);
           interaction = await probeInteraction(page, item);
           if (
             interaction.completed &&
@@ -547,17 +574,7 @@ async function main() {
       JSON.stringify(results, null, 2) + "\n",
     );
   } finally {
-    // Chrome can exit before Playwright acknowledges shutdown. The caller
-    // recovers completed per-item records if the driver fails to close.
-    const timeout = setTimeout(() => {
-      console.error("Timed out closing Chrome");
-      Deno.exit(1);
-    }, 10_000);
-    try {
-      await browser.close();
-    } finally {
-      clearTimeout(timeout);
-    }
+    await browser.close();
   }
 }
 

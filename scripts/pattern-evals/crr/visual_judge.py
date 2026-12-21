@@ -136,7 +136,7 @@ def isolated_grade(item_dir, root, payload, model, reasoning):
         "-i", "desktop.png", "-i", "mobile.png", "--", "-",
     ]
     proc = subprocess.run(cmd, cwd=root, env=env, input=payload, text=True,
-                          errors="replace", capture_output=True, timeout=300)
+                          errors="replace", capture_output=True)
     if proc.returncode:
         result = dict(passed=False, infra=True, error=f"Visual judge exited with code {proc.returncode}")
     else:
@@ -163,7 +163,7 @@ def judge_item(item_dir, *, spec=None, smoke=None, model="gpt-6.3-astra", reason
             root = Path(tmp).resolve() / "images"
             root.mkdir()
             result = isolated_grade(item_dir, root, payload, model, reasoning)
-    except (OSError, ValueError, KeyError, RuntimeError, TypeError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
         result = dict(passed=False, infra=True, error=str(exc))
     result.update(model=model, reasoning=reasoning, seconds=round(time.monotonic() - start, 3))
     path = item_dir / "visual_judge.json"

@@ -2,6 +2,8 @@
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from io import StringIO
+from types import SimpleNamespace
 from pathlib import Path
 import shutil
 import subprocess
@@ -31,6 +33,25 @@ class BrowserChecks(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.item = self.root / "trays" / "1"
         self.item.mkdir(parents=True)
+
+    def test_server_reads_the_bound_address_and_drains_until_exit(self):
+        address = "Compiled-row server listening on 127.0.0.1:3001"
+        server = SimpleNamespace(stderr=StringIO(f"starting\n{address}\nmore diagnostics\n"))
+        browser.wait_for_server(server, 3001).join()
+        self.assertEqual(server.stderr.read(), "")
+        server.stderr.seek(0)
+        with self.assertRaisesRegex(RuntimeError, "127.0.0.1:3002"):
+            browser.wait_for_server(server, 3002)
+
+    def test_runtime_defaults_follow_the_selected_checkout(self):
+        (self.item / "pattern").mkdir()
+        (self.item / "pattern/main.tsx").write_text("export default {}")
+        (self.item / "report.json").write_text(json.dumps(report(probe())))
+        labs = self.root / "other"
+        target = labs / "runtime/core/target"
+        with patch.object(browser, "browser_batch") as run:
+            browser.run_browser_smoke(self.root, labs_dir=labs)
+        self.assertEqual(run.call_args.args[1:3], (target / "debug/cf", target / "row-assets"))
 
     def test_only_empty_default_user_role_rosters_receive_the_owner(self):
         (self.item / "main.tsx").write_text("""
@@ -250,7 +271,7 @@ class BrowserChecks(unittest.TestCase):
                 items.append(dict(id=case, label=case, url=f"{origin}/{case}",
                                   outDir=str(output), probe=plan))
             try:
-                browser.run_chrome(self.root, origin, key, items, browser.DEFAULT_LABS, results)
+                browser.run_chrome(self.root, origin, key, items, results)
             finally:
                 server.shutdown()
                 thread.join()
@@ -258,10 +279,10 @@ class BrowserChecks(unittest.TestCase):
 
     def test_chrome_requires_a_new_visible_outcome_and_rejects_policy_errors(self):
         markup = b"""
-            <div class="row-shell"><main>
+            <div class="row-shell"><main><cf-theme>
               <button>Count</button>
               <output>Zero ready</output>
-            </main></div>
+            </cf-theme></main></div>
             <script>
               if (location.pathname === "/refused") {
                 document.querySelector("main").replaceChildren();
@@ -281,11 +302,12 @@ class BrowserChecks(unittest.TestCase):
             </script>
         """
         plans = {case: probe() for case in ("visible", "policy", "inert", "refused")}
-        plans.update(existing=probe(expect={"text": "Zero ready"}), missing=None)
+        plans.update(existing=probe(expect={"text": "Zero ready"}), missing=None,
+                     wrong=probe(steps=[{"action": "click", "name": "Count all"}]))
         results = self.run_chrome_cases(markup, plans)
         self.assertEqual({k: r["interaction"]["status"] for k, r in results.items()},
                          dict(visible="verified", existing="unverified", policy="failed",
-                              inert="failed", missing="unverified", refused="unverified"))
+                              inert="failed", missing="unverified", refused="unverified", wrong="unverified"))
         self.assertEqual(results["refused"]["status"], "failed")
         self.assertEqual(results["refused"]["pageErrors"], [])
         self.assertIn("desktop_shell_error:Pattern subscription refused", results["refused"]["errors"])
@@ -296,12 +318,12 @@ class BrowserChecks(unittest.TestCase):
 
     def test_chrome_fills_only_exact_unambiguous_component_fields(self):
         markup = b"""
-            <div class="row-shell"><main>
+            <div class="row-shell"><main><cf-theme>
               <cf-input role="textbox" aria-label="Visitor name"></cf-input>
               <cf-textarea role="textbox" aria-label="Notes"></cf-textarea>
               <input aria-label="Code">
               <output>Waiting</output>
-            </main></div>
+            </cf-theme></main></div>
             <script>
               window.commonfabric = {viewSettled: async () => {}};
               function editor(host, tag) {
@@ -333,11 +355,11 @@ class BrowserChecks(unittest.TestCase):
 
     def test_chrome_selects_by_native_value_or_exact_component_option_label(self):
         markup = b"""
-            <div class="row-shell"><main>
+            <div class="row-shell"><main><cf-theme>
               <cf-select role="combobox" aria-label="Bench"></cf-select>
               <select aria-label="Rack"><option>None</option><option value="n">North</option></select>
               <output>Waiting</output>
-            </main></div>
+            </cf-theme></main></div>
             <script>
               window.commonfabric = {viewSettled: async () => {}};
               const shadow = document.querySelector("cf-select").attachShadow({mode: "open"});
@@ -357,11 +379,42 @@ class BrowserChecks(unittest.TestCase):
         self.assertEqual(results["exact"]["interaction"]["status"], "verified")
         self.assertEqual(results["duplicate"]["interaction"]["completed"], 0)
 
+    def test_chrome_verifies_a_guest_reply_after_the_host_settles(self):
+        markup = b"""
+            <div class="row-shell"><main><cf-theme>
+              <cf-iframe style="display:block;width:260px;height:150px">
+                <iframe sandbox="allow-scripts"></iframe>
+              </cf-iframe>
+            </cf-theme></main></div>
+            <script>
+              window.commonfabric = {viewSettled: async () => {}};
+              const iframe = document.querySelector("iframe");
+              iframe.onload = () => {
+                const {port1,port2} = new MessageChannel();
+                port1.onmessage = () => port1.postMessage({kind:"reply"});
+                iframe.contentWindow.postMessage({kind:"guest-port"},"*",[port2]);
+              };
+              iframe.srcdoc = `<button>Load</button><main>Starting</main><script>
+                addEventListener("message", ({ports:[port]}) => {
+                  port.onmessage = () => document.querySelector("main").textContent = "Tray ready";
+                  document.querySelector("button").onclick = () => port.postMessage({kind:"load"});
+                });
+              <\\/script>`;
+            </script>
+        """
+        plan = probe(steps=[dict(action="click", name="Load", guest=True)],
+                     expect=dict(text="Tray ready", guest=True))
+        result = self.run_chrome_cases(markup, dict(guest=plan))["guest"]
+        self.assertEqual(result["status"], "verified", result)
+        for size in ("desktop", "mobile"):
+            self.assertIn("Starting", result[size]["guestFrames"][0]["textSample"])
+        self.assertEqual(result["interaction"]["status"], "verified", result)
+
     def test_chrome_distinguishes_a_painted_guest_from_an_empty_frame(self):
         markup = b"""
-            <div class="row-shell"><main>
+            <div class="row-shell"><main><cf-theme>
               <cf-iframe style="display:block;width:260px;height:150px"><iframe></iframe></cf-iframe>
-            </main></div>
+            </cf-theme></main></div>
             <script>
               window.commonfabric = {viewSettled: async () => {}};
               document.querySelector("iframe").srcdoc = location.pathname === "/painted"

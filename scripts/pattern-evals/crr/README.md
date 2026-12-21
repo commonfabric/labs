@@ -2,10 +2,13 @@
 
 Run from this directory with Python 3.10+ and the sibling `../judge` scripts.
 Use `--labs DIR` to select the checkout under test. The Chrome driver uses the
-script checkout's Deno workspace and lockfile for Playwright. The runner loads
-the tested checkout's `docs/plans/pattern-creation-eval/curriculum` by default.
-Pass `--curriculum DIR` for a different tree or `--curriculum FILE` for one
-item.
+script checkout's Deno workspace and lockfile for Playwright, even if the
+runtime checkout predates the driver. By default `browser_smoke.py` uses
+`runtime/core/target/debug/cf` and `runtime/core/target/row-assets` from the
+selected checkout. To use pinned builds, pass `--cf-bin` and `--assets`. The
+runner loads the tested checkout's `docs/plans/pattern-creation-eval/curriculum`
+by default. Pass `--curriculum DIR` for a different tree or `--curriculum FILE`
+for one item.
 
 ## Run
 
@@ -91,11 +94,9 @@ python3 run_crr.py --backend codex --model gpt-6.3-astra --reasoning high \
 ## Isolation and verification
 
 Each agent runs in a separate ephemeral Codex session. Use a signed-in CLI
-supporting named filesystem permissions and `codex sandbox`. Concurrent sessions
-can briefly lose access during an OAuth refresh. If `codex exec` fails with
-`Not logged in` on stderr, the runner retries the same command up to twice,
-waiting two seconds each time. The phase records `auth_retries` when retried and
-includes the waits in its timing.
+supporting named filesystem permissions and `codex sandbox`. A failed agent
+command, including a sign-in failure, ends the attempt with an infrastructure
+error. Check the recorded diagnostic before starting another run.
 
 The default `--builder-sandbox workspace-write` uses a custom profile with
 minimal system reads, read access to the binaries and write access to the active
@@ -186,7 +187,7 @@ reports that rule. Other rules can still fail.
 
 | Bucket                      | Meaning                                                                                                        |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| infra                       | Tool, sandbox, model process, timeout, crash or malformed native report                                        |
+| infra                       | Tool, sandbox, model process, crash or malformed native report                                                 |
 | typecheck                   | Disallowed imports or authoring type errors                                                                    |
 | compiler                    | Missing entry or rejected native compilation                                                                   |
 | builder_test                | Missing, uncompilable or failing submitted tests                                                               |
@@ -242,6 +243,13 @@ verdicts. Requested checks must all be verified for a combined pass. A missing
 probe leaves the interaction unverified. Infrastructure failures and rejected
 builds are separate from failed interactions. A single successful probe leaves
 any other declared coverage gaps open.
+
+The runner takes screenshots after the shell settles and guest documents load.
+This captures first open, including any loading states that remain visible.
+Native assertions follow the shell's action receipt and render updates. Guest
+responses can arrive separately, so a guest probe also waits for its visible
+outcome. A stuck browser operation reports an infrastructure error. Elapsed time
+alone cannot establish that an action failed.
 
 ## Compare builders
 

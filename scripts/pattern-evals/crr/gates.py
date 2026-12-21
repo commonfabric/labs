@@ -13,7 +13,7 @@ import time
 from staging import DEFAULT_LABS, HERE, files, load, read, write
 
 
-def execute(argv, cwd, *, timeout=120, env=None, prompt=None, dry=False):
+def execute(argv, cwd, *, env=None, prompt=None, dry=False):
     argv = list(map(str, argv))
     result = dict(command=argv, exit_code=None, seconds=0, infra=False, passed=False)
     if dry:
@@ -21,12 +21,12 @@ def execute(argv, cwd, *, timeout=120, env=None, prompt=None, dry=False):
         return dict(result, planned=True)
     start = time.monotonic()
     try:
-        proc = subprocess.run(argv, cwd=cwd, timeout=timeout, env=env, input=prompt,
+        proc = subprocess.run(argv, cwd=cwd, env=env, input=prompt,
                               text=True, errors="replace", capture_output=True)
         result.update(exit_code=proc.returncode, passed=proc.returncode == 0,
                       stdout=proc.stdout, stderr=proc.stderr,
                       infra=proc.returncode not in (0, 1, 2))
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         result.update(infra=True, error=str(exc))
     result["seconds"] = round(time.monotonic() - start, 4)
     return result
@@ -52,7 +52,7 @@ def binaries(labs, target, dry=False):
             binary = target / "debug" / name
             if not binary.exists():
                 build = execute(["cargo", "build", "--locked", "-p", f"commonfabric-core-{package}",
-                                 "--bin", name, "--target-dir", target], core, timeout=1800, dry=dry)
+                                 "--bin", name, "--target-dir", target], core, dry=dry)
                 if not dry and not build["passed"]:
                     raise RuntimeError(build.get("error") or build["stderr"][-2000:])
         if not dry and not os.access(binary, os.X_OK):
@@ -227,14 +227,14 @@ def parse_cf_report(stdout, exit_code):
         return dict(infra=True, passed=False, exit_code=exit_code, error=f"Invalid cf report: {exc}")
 
 
-def run_cf_test(root, cf, seed=42, target=None, *, dry=False, timeout=120):
+def run_cf_test(root, cf, seed=42, target=None, *, dry=False):
     targets = [target] if target else ["./" + str(p) for p in sources(root)
                                        if p.name.endswith((".test.ts", ".test.tsx"))]
     if not targets and not dry:
         return dict(passed=False, infra=False, kind="MissingTests", seconds=0,
                     tests=[], diagnostics=[], error="No pattern tests")
     result = execute([cf, "test", "--json", "--seed", str(seed), "--root", ".", *(targets or ["./main.test.tsx"])],
-                     root, timeout=timeout, dry=dry)
+                     root, dry=dry)
     if not result["infra"] and not dry:
         result.update(parse_cf_report(result["stdout"], result["exit_code"]))
         if not result["infra"]:

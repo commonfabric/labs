@@ -137,16 +137,7 @@ def agent(args, tools, root, prompt):
     instructions = read(HERE / prompt)
     if is_eval and (args.prepare_browser or args.browser_smoke or args.visual_judge):
         instructions += "\n" + read(HERE / "browser_prompt.md")
-    start = time.monotonic()
-    for retries in range(3):
-        if retries:
-            time.sleep(2.0)
-        result = gates.execute(cmd, root, env=env, prompt=instructions, timeout=1800, dry=args.dry_run)
-        if args.dry_run or result["passed"] or "Not logged in" not in result.get("stderr", ""):
-            break
-    if retries:
-        result["auth_retries"] = retries
-        result["seconds"] = round(time.monotonic() - start, 4)
+    result = gates.execute(cmd, root, env=env, prompt=instructions, dry=args.dry_run)
     if not result["passed"] and not args.dry_run:
         result["infra"] = True
     usage = re.search(r"\ntokens used\s+([\d,]+)\s*\Z", result.get("stderr", ""))
@@ -819,7 +810,7 @@ def options(argv):
                    help="Run headless-Chrome smoke + desktop/mobile screenshots and build gallery.html")
     p.add_argument("--visual-judge", action="store_true",
                    help="Run multimodal visual/UX judge on captured screenshots (implies --browser-smoke)")
-    p.add_argument("--row-assets", type=Path, default=browser_smoke.DEFAULT_ASSETS,
+    p.add_argument("--row-assets", type=Path,
                    help="Prebuilt row shell assets directory for --browser-smoke")
     args = p.parse_args(argv)
     if args.jobs < 1:

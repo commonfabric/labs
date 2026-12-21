@@ -194,18 +194,22 @@ def run_attempts(attempt, pairs, jobs):
     indexed = enumerate(pairs)
     results = {}
     with ThreadPoolExecutor(max_workers=jobs) as workers:
-        while True:
-            while len(pending) < jobs:
-                entry = next(indexed, None)
-                if entry is None:
-                    break
-                i, pair = entry
-                pending[workers.submit(attempt, pair)] = i
-            if not pending:
-                return [results[i] for i in range(len(results))]
-            done, _ = wait(pending, return_when=FIRST_COMPLETED)
-            for future in done:
-                results[pending.pop(future)] = future.result()
+        try:
+            while True:
+                while len(pending) < jobs:
+                    entry = next(indexed, None)
+                    if entry is None:
+                        break
+                    i, pair = entry
+                    pending[workers.submit(attempt, pair)] = i
+                if not pending:
+                    return [results[i] for i in range(len(results))]
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    results[pending.pop(future)] = future.result()
+        finally:
+            for future in pending:
+                future.cancel()
 
 
 def main(argv=None):

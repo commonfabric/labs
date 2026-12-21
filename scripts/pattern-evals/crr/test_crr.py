@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 import threading
 import unittest
@@ -323,7 +322,7 @@ class StagingTests(Temporary):
         other = self.path.with_name("z.json")
         st.write(other, dict(self.item, id="another"))
         out = self.root / "out"
-        first_three = threading.Barrier(3, timeout=5)
+        first_three = threading.Barrier(3)
         fourth_started = threading.Event()
 
         def simulate(attempt):
@@ -334,7 +333,7 @@ class StagingTests(Temporary):
                 first_three.wait()
                 # Force a later report to finish before the first one.
                 if (name, repeat) == ("another", 1):
-                    self.assertTrue(fourth_started.wait(5))
+                    fourth_started.wait()
             self.assertEqual(attempt.args.probe, {"another": other, "small": self.path}[name])
             self.assertEqual(attempt.args.result_dir, out)
             self.assertEqual(attempt.work.parts[-2:], (name, str(repeat)))
@@ -396,23 +395,17 @@ class StagingTests(Temporary):
 
 
 class GateTests(Temporary):
-    def test_agent_retries_only_login_failures(self):
+    def test_agent_reports_the_first_login_failure_as_infrastructure(self):
         args = runner.options([])
         tools = dict(CF_BIN="cf", COMPILER_BIN="compiler")
         login = dict(passed=False, exit_code=1, stderr="Error: Not logged in")
-        for results, retries, passed in [
-            ([login, dict(passed=True)], 1, True),
-            ([login, login, login], 2, False),
-            ([dict(passed=False, stderr="other failure")], 0, False),
-        ]:
-            with self.subTest(retries=retries), patch.object(runner, "probe_access", return_value=dict(passed=True)), \
-                    patch.object(gates, "execute", side_effect=results) as execute, patch("time.sleep") as sleep:
-                result = runner.agent(args, tools, self.root, "prompt.md")
-                self.assertEqual(execute.call_args_list, [execute.call_args] * (1 + retries))
-                self.assertEqual(sleep.call_count, retries)
-                self.assertEqual(result.get("auth_retries"), retries or None)
-                self.assertEqual(result["passed"], passed)
-                self.assertEqual(result.get("infra", False), not passed)
+        with patch.object(runner, "probe_access", return_value=dict(passed=True)), \
+                patch.object(gates, "execute", return_value=login) as execute:
+            result = runner.agent(args, tools, self.root, "prompt.md")
+        execute.assert_called_once()
+        self.assertEqual(result["stderr"], "Error: Not logged in")
+        self.assertFalse(result["passed"])
+        self.assertTrue(result["infra"])
 
     def test_repair_feedback_is_local_diagnostics_only(self):
         result = dict(passed=False, command=["private/path"], notes="HIDDEN_NOTES_FOR_JUDGE",
@@ -452,14 +445,13 @@ class GateTests(Temporary):
         self.assertEqual(got["diagnostics"], [diag])
         self.assertEqual(runner.eval_failures(got, {}, None), ["eval_compile_error"])
 
-    def test_infra_missing_crash_malformed_and_timeout(self):
+    def test_infra_missing_crash_and_malformed(self):
         for code in (-9, 0, 1, 2, 101):
             self.assertTrue(gates.parse_cf_report("crash", code)["infra"])
-        for error in (FileNotFoundError("cf"), subprocess.TimeoutExpired(["cf"], 1)):
-            with patch("subprocess.run", side_effect=error):
-                got = gates.run_cf_test(self.root, "cf", target="main.test.tsx")
-                self.assertTrue(got["infra"])
-                self.assertEqual(runner.eval_failures(got, {}, None), ["infra"])
+        with patch("subprocess.run", side_effect=FileNotFoundError("cf")):
+            got = gates.run_cf_test(self.root, "cf", target="main.test.tsx")
+            self.assertTrue(got["infra"])
+            self.assertEqual(runner.eval_failures(got, {}, None), ["infra"])
         self.assertTrue(gates.parse_cf_report(report("Passed", []), 0)["infra"])
 
     def test_cargo_targets_outside_checkout_and_wrapper_avoided(self):
@@ -822,7 +814,7 @@ class RealToolTests(Temporary):
         self.assertEqual(summary["repaired_runs"], 0)
         self.assertEqual(summary["diagnostic_recovery"], {"PLAN-61": dict(hit=1, recovered=0)})
 
-    def test_builder_infra_stops_retries(self):
+    def test_builder_infra_prevents_repair(self):
         def simulate(args, tools, root, prompt):
             return dict(passed=False, infra=True, seconds=1)
 

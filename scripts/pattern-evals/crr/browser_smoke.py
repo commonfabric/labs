@@ -21,7 +21,6 @@ HERE = Path(__file__).resolve().parent
 # pattern needs a save. Start the next batch on its own temporary server.
 BATCH_SIZE = 30
 DEFAULT_CF = DEFAULT_LABS / "runtime/core/target/debug/cf"
-DEFAULT_ASSETS = DEFAULT_LABS / "runtime/core/target/row-assets"
 
 
 def free_port():
@@ -30,32 +29,28 @@ def free_port():
         return s.getsockname()[1]
 
 
-def run_cli(argv, *, cwd=None, timeout=90):
+def run_cli(argv, *, cwd=None):
     proc = subprocess.run(list(map(str, argv)), cwd=cwd, text=True,
-                          errors="replace", capture_output=True, timeout=timeout)
+                          errors="replace", capture_output=True)
     if proc.returncode != 0:
         raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(map(str, argv))}\n{proc.stderr[-1500:]}\n{proc.stdout[-500:]}")
     return proc.stdout.strip()
 
 
 def wait_for_server(server, port):
-    ready = threading.Event()
-    seen = False
     listening = f"Compiled-row server listening on 127.0.0.1:{port}"
 
     def drain():
-        nonlocal seen
-        for line in server.stderr:
-            if line.strip() == listening:
-                seen = True
-                ready.set()
-        ready.set()
+        # The server can fill its stderr pipe while a batch is running.
+        for _ in server.stderr:
+            pass
 
-    # Keep draining diagnostics after startup so the server never blocks
-    # on a full stderr pipe, including during large curriculum runs.
-    threading.Thread(target=drain, daemon=True).start()
-    if not ready.wait(20) or not seen or server.poll() is not None:
-        raise RuntimeError(f"cf serve did not report {listening}")
+    for line in server.stderr:
+        if line.strip() == listening:
+            reader = threading.Thread(target=drain)
+            reader.start()
+            return reader
+    raise RuntimeError(f"cf serve did not report {listening}")
 
 
 def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF):
@@ -440,7 +435,7 @@ def deploy(cf_bin, ws_origin, owner_key, journal_dir, owner_did, item):
     return urllib.parse.quote(inst["instance"], safe="")
 
 
-def run_chrome(tmp_path, origin, owner_key, manifest_items, labs_dir, results):
+def run_chrome(tmp_path, origin, owner_key, manifest_items, results):
     manifest = tmp_path / "manifest.json"
     output = tmp_path / "smoke_out.json"
     manifest.write_text(json.dumps(dict(serverOrigin=origin, ownerKeyPath=str(owner_key),
@@ -452,12 +447,12 @@ def run_chrome(tmp_path, origin, owner_key, manifest_items, labs_dir, results):
         "--allow-run", "--allow-env", "--allow-ffi", "--allow-sys",
         "--config", DEFAULT_LABS / "deno.jsonc", "--cached-only", "--node-modules-dir=none",
         "--frozen=true", HERE / "browser_smoke.ts", manifest, output,
-    ], cwd=labs_dir, timeout=60 + 90 * len(manifest_items))
+    ], cwd=DEFAULT_LABS)
     for row in json.loads(output.read_text("utf-8")):
         results[row["id"]] = row
 
 
-def browser_batch(items, cf_bin, assets_dir, labs_dir, results):
+def browser_batch(items, cf_bin, assets_dir, results):
     port = free_port()
     origin = f"http://127.0.0.1:{port}"
     ws_origin = f"ws://127.0.0.1:{port}"
@@ -477,14 +472,15 @@ def browser_batch(items, cf_bin, assets_dir, labs_dir, results):
              "--compile-mode", "in-process"],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
         )
+        reader = None
         try:
-            wait_for_server(server, port)
+            reader = wait_for_server(server, port)
             manifest_items = []
             for item in items:
                 key = item["key"]
                 try:
                     address = deploy(cf_bin, ws_origin, owner_key, journal_dir, owner_did, item)
-                except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
+                except (OSError, RuntimeError, ValueError, KeyError) as exc:
                     # Failed binding inference cannot establish a pattern defect.
                     results[key] = dict(status="infra", errors=["deploy_failed"], deployError=str(exc))
                     continue
@@ -495,14 +491,12 @@ def browser_batch(items, cf_bin, assets_dir, labs_dir, results):
                 ))
 
             if manifest_items:
-                run_chrome(tmp_path, origin, owner_key, manifest_items, labs_dir, results)
+                run_chrome(tmp_path, origin, owner_key, manifest_items, results)
         finally:
             server.terminate()
-            try:
-                server.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait()
+            server.wait()
+            if reader is not None:
+                reader.join()
             server.stderr.close()
 
 
@@ -530,8 +524,8 @@ def summarize_item(entry, do_visual_judge):
 def run_browser_smoke(
     run_dir,
     *,
-    cf_bin=DEFAULT_CF,
-    assets_dir=DEFAULT_ASSETS,
+    cf_bin=None,
+    assets_dir=None,
     labs_dir=DEFAULT_LABS,
     curriculum_dir=None,
     do_visual_judge=False,
@@ -540,9 +534,9 @@ def run_browser_smoke(
     judge_jobs=3,
 ):
     run_dir = Path(run_dir).resolve()
-    cf_bin = Path(cf_bin).resolve()
-    assets_dir = Path(assets_dir).resolve()
-    labs_dir = Path(labs_dir).resolve()
+    target = Path(labs_dir).resolve() / "runtime/core/target"
+    cf_bin = Path(cf_bin).resolve() if cf_bin else target / "debug/cf"
+    assets_dir = Path(assets_dir).resolve() if assets_dir else target / "row-assets"
 
     items = discover_items(run_dir, curriculum_dir)
     if not items:
@@ -566,8 +560,8 @@ def run_browser_smoke(
     for start in range(0, len(ready), BATCH_SIZE):
         batch = ready[start:start + BATCH_SIZE]
         try:
-            browser_batch(batch, cf_bin, assets_dir, labs_dir, results)
-        except (RuntimeError, OSError, KeyError, ValueError, subprocess.TimeoutExpired) as exc:
+            browser_batch(batch, cf_bin, assets_dir, results)
+        except (RuntimeError, OSError, KeyError, ValueError) as exc:
             failures.update({item["key"]: str(exc) for item in batch})
 
     for item in items:
@@ -621,8 +615,8 @@ def run_browser_smoke(
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("run_dir", type=Path, help="CRR results directory containing <id>/<repeat>/pattern")
-    p.add_argument("--cf-bin", type=Path, default=DEFAULT_CF)
-    p.add_argument("--assets", type=Path, default=DEFAULT_ASSETS)
+    p.add_argument("--cf-bin", type=Path)
+    p.add_argument("--assets", type=Path)
     p.add_argument("--labs", type=Path, default=DEFAULT_LABS)
     p.add_argument("--curriculum", type=Path, help="Optional curriculum file or directory for specs when work/ was cleaned")
     p.add_argument("--visual-judge", action="store_true", help="Run multimodal visual judge on screenshots")

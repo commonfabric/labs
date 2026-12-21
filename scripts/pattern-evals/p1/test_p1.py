@@ -1,4 +1,5 @@
 """Offline checks for the Pipeline 1 evidence boundary, grading and controls."""
+from concurrent.futures import Future
 from copy import deepcopy
 from contextlib import redirect_stdout
 import hashlib
@@ -30,7 +31,7 @@ def sample(sid="care-handover"):
 
 def cli(script, *args, success=True):
     proc = subprocess.run([sys.executable, str(HERE / script), *map(str, args)],
-                          text=True, capture_output=True, timeout=60)
+                          text=True, capture_output=True)
     if (proc.returncode == 0) != success:
         raise AssertionError((proc.returncode, proc.stdout, proc.stderr))
     return proc
@@ -66,6 +67,18 @@ class Isolation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "failed"):
             runner.run_attempts(fail, range(6), 1)
         self.assertEqual(called, [0])
+
+    def test_failed_attempt_cancels_a_queued_call_before_shutdown(self):
+        failed = Future()
+        failed.set_exception(ValueError("failed"))
+        queued = Future()
+        with patch.object(runner, "ThreadPoolExecutor") as pool:
+            worker = pool.return_value.__enter__.return_value
+            worker.submit.side_effect = [failed, queued]
+            with self.assertRaisesRegex(ValueError, "failed"):
+                runner.run_attempts(str, range(6), 2)
+            self.assertEqual(worker.submit.call_count, 2)
+            self.assertTrue(queued.cancelled())
 
     def test_existing_public_or_symlinked_output(self):
         folder = self.root / "out"
@@ -176,7 +189,7 @@ class Isolation(unittest.TestCase):
     def test_codex_staging_search_and_profiles(self):
         calls = []
 
-        def execute(command, root, *, prompt, env, timeout):
+        def execute(command, root, *, prompt, env):
             calls.append((root, command, prompt))
             self.assertEqual(str(root), env["TMPDIR"])
             self.assertIn("--ephemeral", command)

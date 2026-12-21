@@ -164,7 +164,7 @@ def codex(root, prompt, model, reasoning, *, schema=None, search=False):
     if judging:
         write(root / "schema.json", schema)
         args.extend(["--output-schema", "schema.json", "-o", "answer.json"])
-    result = execute([*args, "-"], root, prompt=prompt, env=env, timeout=900 if judging else 1800)
+    result = execute([*args, "-"], root, prompt=prompt, env=env)
     if not result["passed"]:
         detail = result.get("error") or result["stderr"][-1000:]
         raise RuntimeError(f"Codex failed ({result['exit_code']}): {detail}")
