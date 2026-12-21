@@ -397,6 +397,20 @@ describe("cfc-browsing", () => {
       expect(browsingReleasableToResearch([card], TASK)).toBe(false);
     });
 
+    it("keeps a card number out even alongside a task or site release", () => {
+      const card = cardNumberConfidentiality(PERSON, ["intent-1"]);
+      for (
+        const alternative of [
+          browserTaskAtom(TASK),
+          releasedToSiteAtom(PERSON, bank),
+        ]
+      ) {
+        expect(admits(browsingCeilingOf("main"), {
+          anyOf: [...clauseAlternatives(card), alternative],
+        })).toBe(false);
+      }
+    });
+
     it("admits to the finder the person's own data, and no payment card number they wrote", () => {
       const finder = browsingCeilingOf("finder");
       const own = { type: CFC_ATOM_TYPE.User, subject: PERSON };

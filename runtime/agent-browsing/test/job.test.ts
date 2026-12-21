@@ -457,7 +457,7 @@ describe("Weaver browsing jobs", () => {
   });
 
   it("shows labeled search hits to the finder and gives the main agent a reference", async () => {
-    const { host } = fixture(async (spec, call) => {
+    const { host, receipts } = fixture(async (spec, call) => {
       if (spec.role === "finder") {
         expect(spec.task).toContain("94110 San Francisco");
         expect(spec.tools.map((t) => t.toolId)).toEqual(["answer"]);
@@ -502,7 +502,13 @@ describe("Weaver browsing jobs", () => {
         });
       },
     });
+    job.message("Use my work postal code only", "intent-2");
     expect((await job.start(start)).view.status).toBe("answered");
+    expect(receipts.find((r) => r.type === "need")).toMatchObject({
+      evidence: expect.arrayContaining([
+        expect.objectContaining({ intentId: "intent-2" }),
+      ]),
+    });
   });
 
   it("keeps direct read-only browsing when the want scope ends", async () => {

@@ -319,6 +319,9 @@ export const startReleaseOf = (
   joinClauses(whole, held);
   if (givenMore) joinClauses(whole, givenMoreConfidentiality(task.person));
   const scoped = whole.filter(isSiteScoped);
+  if (confinedSite(scoped) === null) {
+    return { refused: "you hold data scoped to more than one site" };
+  }
   const released = personRelease(
     whole.filter((clause) => !isSiteScoped(clause)),
     task.person,
@@ -366,7 +369,7 @@ const isPersonsAlone = (clause: CfcConfClause, person: string): boolean =>
     (atom.type === CFC_ATOM_TYPE.User || scopedSiteOf(atom) !== undefined)
   );
 
-/** Whether `clause` is scoped to one site. */
+/** Whether an alternative of `clause` names a site. */
 const isSiteScoped = (clause: CfcConfClause): boolean =>
   scopedSitesOf(clause).length > 0;
 

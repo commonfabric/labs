@@ -53,8 +53,7 @@ export interface BrowsingTierFacts {
  * but one: a `fill` or `type` of a typed value, not text the main agent
  * composed, that sends nothing released to a site, into a plain text field
  * whose form has no password, one-time-code, or card field.
- * The page writes accessible names and submit roles, so nothing it says about
- * a control lowers the tier.
+ * Accessible names and submit roles cannot lower the tier.
  */
 export const browsingActionTier = (
   facts: BrowsingTierFacts,

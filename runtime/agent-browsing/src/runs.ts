@@ -249,7 +249,9 @@ export class Runs {
   ): Promise<BrowsingRunOutcome> {
     const sessions = starter.sessions;
     const held = [...spec.confidentiality];
-    joinClauses(held, spec.earlier?.modelContext.label.confidentiality ?? []);
+    if (spec.earlier) {
+      joinClauses(held, spec.earlier.modelContext.label.confidentiality);
+    }
     const history = [...spec.earlier?.transcript ?? []];
     const task = spec.task;
     const run = id();

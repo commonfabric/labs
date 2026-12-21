@@ -291,7 +291,7 @@ export const stateNeedTool: HarnessToolDefinition<
     const [standing] = consent.standingGrants;
     let intentId = standing !== undefined
       ? `want:${standing.want}`
-      : consent.intents[0].authorizedBy;
+      : consent.intents[consent.intents.length - 1].authorizedBy;
     const pc = context.toolInputCfcLabel?.confidentiality ?? [];
     // A need for the task that has no basis is refused before anything is
     // searched, so the refusal tells only of the need and of what its agent
@@ -336,12 +336,14 @@ export const stateNeedTool: HarnessToolDefinition<
           "this run's browser host cannot read a value at a site",
         );
       }
-      const confined = confinedSite(pc) ?? source.site;
-      const taskLabel = confined !== source.site ? undefined : personRelease(
-        pc,
-        person,
-        releasedToSiteAtom(person, source.site),
-      ) ?? (pc.every(caveatsAlone) ? [...pc] : undefined);
+      const confined = confinedSite(pc);
+      const taskLabel = confined !== undefined && confined !== source.site
+        ? undefined
+        : personRelease(
+          pc,
+          person,
+          releasedToSiteAtom(person, source.site),
+        ) ?? (pc.every(caveatsAlone) ? [...pc] : undefined);
       if (taskLabel === undefined) {
         await record([], { outcome: "refused", reason: "label" });
         return fail(

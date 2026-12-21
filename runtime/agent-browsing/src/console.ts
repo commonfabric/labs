@@ -104,6 +104,7 @@ export class ConsoleBrowser {
       if (!clauses?.every(isCaveatClause)) {
         throw new Error("Private browser value");
       }
+      joinClauses(this.#held, clauses);
       const value = {
         kind: "handle-value" as const,
         text: referent.text,
@@ -114,7 +115,6 @@ export class ConsoleBrowser {
         if (error) return failure(error);
         operation = { action: "open", url: value };
       } else operation = { action: call.action, ref: call.ref, value };
-      joinClauses(this.#held, clauses);
     } else {
       const plan = planSessionOperation(call);
       if (plan.error !== undefined) return failure(plan.error);
@@ -130,7 +130,10 @@ export class ConsoleBrowser {
       const origin = httpOriginOf(result.page.url);
       joinClauses(
         this.#held,
-        browsingResultConfidentiality(origin ? [origin] : [], []),
+        browsingResultConfidentiality(
+          result.page.sites ?? (origin ? [origin] : []),
+          [],
+        ),
       );
       const label = { confidentiality: [...this.#held] };
       if (this.#handedOff) {

@@ -428,9 +428,8 @@ export const startBrowsingTool: HarnessToolDefinition<
       }
       // A run gone on from keeps its count and what is held for its sites.
       if (!continues) sessions.startRun();
-      // A value the starter supplies comes from what it holds. Where that
-      // holds a clause scoped to one site, the value may derive from it, and
-      // no rule releases it to the task or another site.
+      // A starter holding site data may supply no need, even for that site.
+      // The start retains its scope but grants no separate release (BD33).
       const confidentiality = release.held;
       const scoped = confinedSite(release.held) !== undefined;
       // What a need says it is, the starter wrote: the main agent reads it as
@@ -737,7 +736,10 @@ const holdsCardNumber = (value: unknown): boolean =>
     ? cardNumbersIn(String(value)).length > 0
     : Array.isArray(value)
     ? value.some(holdsCardNumber)
-    : isObjectNotArray(value) && Object.values(value).some(holdsCardNumber);
+    : isObjectNotArray(value) &&
+      Object.entries(value).some(([key, entry]) =>
+        holdsCardNumber(key) || holdsCardNumber(entry)
+      );
 
 /** `text` with each payment card number in it replaced by words. */
 const withoutCardNumbersIn = (text: string): string =>

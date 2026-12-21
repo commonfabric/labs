@@ -428,8 +428,10 @@ export const browsingCeilingAdmits = (
       sites.some((site) => isPersonsAtSite(atom, task.person, site)));
   return confidentiality.every((clause) => {
     const alternatives = clauseAlternatives(clause);
-    const person = ceiling.person === true &&
-      !alternatives.some((atom) => isResourceOf(atom, CARD_NUMBER_CLASS));
+    if (alternatives.some((atom) => isResourceOf(atom, CARD_NUMBER_CLASS))) {
+      return false;
+    }
+    const person = ceiling.person === true;
     return isCaveatClause(clause) ||
       alternatives.some((atom) =>
         isBrowserTask(atom, task) ||

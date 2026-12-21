@@ -219,6 +219,17 @@ describe("starter", () => {
         });
     });
 
+    it("requires a single site across clauses and within each clause", () => {
+      const shop = webAccountDataAtom(PERSON, "https://shop.example");
+      const bank = webAccountDataAtom(PERSON, "https://bank.example");
+
+      for (const held of [[shop, bank], [{ anyOf: [OWNER, shop, bank] }]]) {
+        expect(startReleaseOf(TASK, held, false, false)).toEqual({
+          refused: "you hold data scoped to more than one site",
+        });
+      }
+    });
+
     it("refuses a starter that holds an address scoped to one site, which no browsing run's main agent may hold", () => {
       const address = {
         anyOf: [OWNER, urlAddressAtom(PERSON, "https://shop.example")],

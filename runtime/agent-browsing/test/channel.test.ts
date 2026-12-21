@@ -5,6 +5,8 @@ import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { serve } from "../main.ts";
+import { browsingResultConfidentiality } from "../src/cfc-browsing.ts";
+import { parseIfcLabel } from "../src/labels.ts";
 import { Channel } from "../src/channel.ts";
 
 function object(value: unknown) {
@@ -184,6 +186,40 @@ describe("Browsing on private pipes", () => {
     channel.close();
   });
 
+  it("requires an expiration to stand alone on the wire", () => {
+    const atom = { type: CFC_ATOM_TYPE.Expires, at: 1 };
+    expect(parseIfcLabel({ confidentiality: [atom] }).confidentiality)
+      .toEqual([atom]);
+    expect(() => parseIfcLabel({ confidentiality: [{ anyOf: [atom] }] }))
+      .toThrow("separate clause");
+  });
+
+  it("labels a refused destination with the handle used to decide it", async () => {
+    const { channel, next } = pipes();
+    channel.receive({ id: "one", method: "openConsole", params: { person } });
+    await next();
+    const handle = "held:address";
+    const label = {
+      confidentiality: browsingResultConfidentiality(
+        ["https://source.example"],
+        [],
+      ),
+    };
+    channel.receive({
+      id: "refused",
+      method: "browser",
+      params: {
+        ...verified,
+        input: { action: "open", urlHandle: handle },
+        referent: { ...verified, handle, text: "about:blank", label },
+      },
+    });
+    const refused = (await next()).result;
+    expect(refused).toMatchObject({ label });
+    expect(JSON.stringify(object(refused).outcome)).toContain("error");
+    channel.close();
+  });
+
   it("allows only public handles on an unnamed page and stops reading at handoff", async () => {
     const { channel, next } = pipes();
     channel.receive({ id: "one", method: "openConsole", params: { person } });
@@ -227,8 +263,16 @@ describe("Browsing on private pipes", () => {
       },
     });
     expect(open.params).not.toHaveProperty("session");
-    channel.receive({ id: open.id, result: { status: "ok", page } });
-    expect(JSON.stringify((await next()).result)).toContain("Today");
+    const sites = ["https://bakery.example", "https://frame.example"];
+    channel.receive({
+      id: open.id,
+      result: { status: "ok", page: { ...page, site: sites[0], sites } },
+    });
+    const opened = (await next()).result;
+    expect(JSON.stringify(opened)).toContain("Today");
+    expect(opened).toMatchObject({
+      label: { confidentiality: browsingResultConfidentiality(sites, []) },
+    });
     channel.receive({
       id: "handoff",
       method: "browser",

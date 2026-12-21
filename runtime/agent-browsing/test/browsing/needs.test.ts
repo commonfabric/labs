@@ -176,6 +176,17 @@ describe("parseNeed()", () => {
 });
 
 describe("parseNeedSchema()", () => {
+  it("rejects a card number in a property name without repeating it", () => {
+    const schema = parseNeedSchema({
+      type: "object",
+      properties: { "card 4111 1111 1111 1111": { type: "boolean" } },
+      additionalProperties: false,
+    });
+    expect(schema.error).toBe(
+      "a property name cannot contain a payment card number",
+    );
+  });
+
   it("reads each form code checks", () => {
     expect(schemaOf({ type: "boolean" })).toEqual({ type: "boolean" });
     expect(schemaOf({ type: "integer", minimum: 0, maximum: 9 })).toEqual({

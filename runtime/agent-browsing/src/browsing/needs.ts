@@ -38,7 +38,7 @@ import {
 } from "../cfc-browsing.ts";
 import { isHttpsSite } from "../contracts/browser-host.ts";
 import { type CfcConfClause, clauseAlternatives } from "../labels.ts";
-import { replaceCardNumbers } from "./card-numbers.ts";
+import { cardNumbersIn, replaceCardNumbers } from "./card-numbers.ts";
 import {
   personRelease,
   RELEASE_DECIDED,
@@ -413,8 +413,13 @@ export const parseNeedSchema = (input: unknown): NeedSchemaParse => {
       ) {
         return { error: "required lists properties the object names" };
       }
-      // A property may have any name, `__proto__` included, so each is made
-      // the record's own, which an assignment would not do.
+      // Renaming a property could merge it with another or change the schema.
+      if (names.some((name) => cardNumbersIn(name).length > 0)) {
+        return {
+          error: "a property name cannot contain a payment card number",
+        };
+      }
+      // Define own properties so even `__proto__` survives.
       const entries: [string, NeedSchema][] = [];
       for (const name of names) {
         const property = parseNeedSchema(properties[name]);

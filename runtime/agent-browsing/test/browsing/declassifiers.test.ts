@@ -537,10 +537,8 @@ describe("declassifiers", () => {
         .toEqual([]);
     });
 
-    it("carries a malformed clause that names the person, and nothing for a hit with no label", () => {
-      expect(of([{ anyOf: [OWNER, EXPIRES] }])).toEqual([{
-        anyOf: [OWNER, EXPIRES],
-      }]);
+    it("refuses an expiration inside a disjunction and a hit with no label", () => {
+      expect(of([{ anyOf: [OWNER, EXPIRES] }])).toBeUndefined();
       expect(of([])).toBeUndefined();
     });
   });

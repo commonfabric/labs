@@ -259,9 +259,14 @@ const parseConfidentialityClause = (
   }
   const alternatives = arrayItems(anyOf[1], [...path, "anyOf"]);
   return {
-    anyOf: alternatives.map((alternative, index) =>
-      parseAtom(alternative, [...path, "anyOf", String(index)])
-    ),
+    anyOf: alternatives.map((alternative, index) => {
+      const at = [...path, "anyOf", String(index)];
+      const atom = parseAtom(alternative, at);
+      if (isObjectNotArray(atom) && atom.type === CFC_ATOM_TYPE.Expires) {
+        return invalid(at, "an expiration must be a separate clause");
+      }
+      return atom;
+    }),
   };
 };
 

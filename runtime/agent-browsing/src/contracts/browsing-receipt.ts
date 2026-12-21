@@ -100,8 +100,18 @@ export interface BrowsingActionReceipt extends BrowsingReceiptBase {
   /** The session's bound site. */
   site: string | null;
 
-  /** The action, `sign-in`, or `hand-off`. */
-  action: string;
+  /** The page or session action the agent proposed. */
+  action:
+    | "click"
+    | "check"
+    | "select"
+    | "press"
+    | "fill"
+    | "type"
+    | "open"
+    | "session-open"
+    | "sign-in"
+    | "hand-off";
 
   /** For a sign-in, where the sign-in was copied from. */
   from?: BrowserHostSignInSource;

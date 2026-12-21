@@ -338,7 +338,7 @@ export const performBlindAction = (
         confidentiality: [...release.confidentiality, ...planned.carried],
       };
     }
-    const { address, ref, value } = planned;
+    const { address, ref, proposalValue: value } = planned;
     const released = browsingHoldsReleasedValue(sent);
     if (request.action === "open" && released && locked.session.away) {
       return refused(
@@ -493,7 +493,7 @@ export const performBlindAction = (
     noteJudged(deps.sessions, request.session, read);
     const result = await deps.sessions.perform(
       request.session,
-      planned.operation,
+      planned.hostOperation,
       deps.signal,
       consented.grant,
     );
@@ -1117,13 +1117,14 @@ interface PlannedCard {
 /** An operation ready to send, or why the request cannot become one. */
 type PlannedOperation =
   | {
-    operation: BrowserHostPageOperation;
+    /** Only the host receives this operation, which can carry card digits. */
+    hostOperation: BrowserHostPageOperation;
 
     /** The host ref the operation is aimed at, which `describe` reports on. */
     ref?: string;
 
-    /** The text the operation enters, which those who judge it are shown. */
-    value?: string;
+    /** Text for the judges and receipt. A card appears as a description and token. */
+    proposalValue?: string;
 
     /** The payment card number the person wrote that the value is, if it is one. */
     card?: PlannedCard;
@@ -1142,7 +1143,7 @@ type PlannedOperation =
     error?: undefined;
   }
   | {
-    operation?: undefined;
+    hostOperation?: undefined;
     error: string;
 
     /** The label of the reference that decided it. */
@@ -1161,7 +1162,7 @@ const planOperation = (
   if (request.action === "open") {
     if ("address" in request.url) {
       return {
-        operation: { action: "open", url: request.url.address },
+        hostOperation: { action: "open", url: request.url.address },
         address: {
           shown: request.url.address,
           digested: request.url.address,
@@ -1188,7 +1189,7 @@ const planOperation = (
       };
     }
     return {
-      operation: { action: "open", url: url.target },
+      hostOperation: { action: "open", url: url.target },
       address: { shown: `an address on ${site}`, digested: url.target.ref },
       carried: url.confidentiality,
       shown: siteLabelOfUrl(url.confidentiality),
@@ -1217,9 +1218,9 @@ const planOperation = (
       card?: PlannedCard;
     },
   ): PlannedOperation => ({
-    operation,
+    hostOperation: operation,
     ref,
-    ...(value !== undefined ? { value: value.text } : {}),
+    ...(value !== undefined ? { proposalValue: value.text } : {}),
     ...(value?.card !== undefined ? { card: value.card } : {}),
     carried: [...carried, ...value?.label ?? []],
     shown: [...carried, ...value?.shown ?? value?.label ?? []],
