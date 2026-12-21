@@ -9,11 +9,15 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 mod bundle;
+mod checked;
 pub mod emit;
+pub mod explanation;
 pub mod flow;
 mod frontend;
 mod lower;
+pub mod observations;
 pub mod pattern_test;
+mod places;
 pub use pattern_test::{TestPlan, compile_test_bundle, compile_test_file};
 mod resolve;
 #[cfg(not(feature = "oxc-0-158"))]
@@ -195,16 +199,27 @@ pub fn check_types(request: &CompileRequest) -> CompileResponse {
     compile(request, Stage::Types)
 }
 
+/// Explains handler writes in a checked bundle before lowering.
+/// A handler outside the supported subset has a local residual. Type errors
+/// and hard limits reject the request. No report authorizes a write.
+pub fn explain_flows(
+    request: &CompileRequest,
+) -> Result<Vec<explanation::Handler>, Vec<Diagnostic>> {
+    analyze(request, Stage::Explain).map(|(_, output)| output.handlers)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Bind,
     Types,
+    Explain,
     Emit,
 }
 
 struct Output {
     analysis: Analysis,
     executable: Option<Box<CompiledPlan>>,
+    handlers: Vec<explanation::Handler>,
 }
 
 fn compile(request: &CompileRequest, stage: Stage) -> CompileResponse {
@@ -214,6 +229,7 @@ fn compile(request: &CompileRequest, stage: Stage) -> CompileResponse {
             Output {
                 analysis,
                 executable,
+                ..
             },
         )) => CompileResponse::Analyzed {
             lineage: request.lineage(&analysis),

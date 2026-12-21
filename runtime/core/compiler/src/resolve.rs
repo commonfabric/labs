@@ -12,6 +12,29 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) type Result<T> = std::result::Result<T, Diagnostic>;
 
+/// A lexical binding and its constant projections, before alias substitution.
+pub(crate) type Path = (Key, Vec<String>);
+
+/// Both narrowing and checked bodies recognize the same constant field paths.
+pub(crate) fn path(
+    mut e: &Expression,
+    resolve: impl FnOnce(&IdentifierReference) -> Option<Key>,
+) -> Option<Path> {
+    let mut names = vec![];
+    while let Some(m) = e.as_member_expression() {
+        let n = m.static_property_name()?;
+        #[cfg(feature = "oxc-0-158")]
+        let n = n.as_str()?;
+        names.push(n.to_string());
+        e = m.object();
+    }
+    let Expression::Identifier(id) = e else {
+        return None;
+    };
+    names.reverse();
+    Some((resolve(id)?, names))
+}
+
 pub(crate) struct Graph<'a, 'b> {
     pub request: &'b CompileRequest,
     pub sources: &'b BTreeMap<&'a str, Source<'a>>,
@@ -72,7 +95,7 @@ impl<'a> Graph<'a, '_> {
     }
 
     pub fn symbol(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
-        Some((file.into(), *self.sources[file].refs.get(&id.span.start)?))
+        self.sources[file].symbol(file, id)
     }
 
     pub fn target(&self, file: &str, id: &IdentifierReference) -> Option<Key> {

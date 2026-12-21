@@ -239,6 +239,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Executed plans and work orders
 
+- [Shared analysis of checked pattern bodies](plans/checked-flow-analysis.md) — 2026-12-20, source witnesses, emitted observations and verifier demand across 116 entries.
 - [Compiled row runtime implementation plan](plans/compiled-row-runtime/) ([overview](plans/compiled-row-runtime/README.md)) — Milestones, work packages, measurements and cutover criteria for the Rust engine and its clients.
 
 - [`cf view` language and syntax coverage](plans/cf-view-language-coverage.md) — 2026-07 to 2026-12 plan for syntax highlighting, structure trees, and file-format selection in `cf view`, archived 2026-12-14 when `cf view` was extracted to the standalone `hixide` tool in the `contraptions` repository and removed from `labs`.

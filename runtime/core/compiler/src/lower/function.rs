@@ -1,63 +1,10 @@
 //! Typed value slots are local to a block. Branches receive explicit
 //! arguments and calls receive captured values before authored arguments.
 use super::*;
-use crate::limits::Budget;
+pub(super) use crate::places::{Allocations, Projection};
+use crate::{limits::Budget, places::Sites};
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use std::{cell::Cell, rc::Rc};
-
-#[derive(Clone, Default)]
-pub(super) struct Allocations {
-    pub ids: Set<usize>,
-    pub all_local: bool,
-}
-
-impl Allocations {
-    // An absent value contributes no nonlocal receiver to a join.
-    pub(super) fn empty() -> Self {
-        Self {
-            all_local: true,
-            ..Default::default()
-        }
-    }
-
-    pub(super) fn merge(&mut self, other: &Self) -> bool {
-        let before = (self.ids.len(), self.all_local);
-        self.ids.extend(&other.ids);
-        self.all_local &= other.all_local;
-        before != (self.ids.len(), self.all_local)
-    }
-}
-
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum Projection {
-    Field(u32),
-    Variant(u32),
-    Element,
-}
-
-#[derive(Clone, Default)]
-struct Allocation {
-    contents: Map<Projection, Allocations>,
-    // A fork shares the write history until a nonempty trace arrives.
-    writes: Rc<Trace>,
-    // A write of a constant can have an empty trace.
-    last_write: usize,
-}
-
-impl Allocation {
-    fn merge_writes(&mut self, trace: &Trace, file: &str, budget: &mut Budget) -> Result<bool> {
-        if trace.is_empty() {
-            return Ok(false);
-        }
-        let before = self.writes.len();
-        if Rc::strong_count(&self.writes) > 1 {
-            budget.charge(file, flow::TRACE_ENTRY_WORK * before)?;
-        }
-        budget.charge(file, flow::TRACE_ENTRY_WORK * trace.len())?;
-        Rc::make_mut(&mut self.writes).extend(trace.iter().cloned());
-        Ok(before != self.writes.len())
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct Value {
@@ -159,7 +106,7 @@ pub(super) struct Frame {
     pub(super) next_allocation: Rc<Cell<usize>>,
     // A field has its own identity. An array index or map key can select
     // any of the values stored in the collection.
-    heap: Map<usize, Allocation>,
+    heap: Sites<Rc<Influence>>,
     pub ready: Set<InputId>,
 }
 
@@ -200,7 +147,7 @@ impl Frame {
             array_from_sources: Set::new(),
             ready: Set::new(),
             next_allocation: Rc::default(),
-            heap: Map::new(),
+            heap: Sites::default(),
             env: Map::new(),
             slots: Map::new(),
             snapshots: Map::new(),
@@ -246,12 +193,10 @@ impl Frame {
             if let Binding::Local(value) | Binding::Mutable(_, value, _) = binding
                 && !value.allocations.ids.is_empty()
             {
-                let writes = value
-                    .allocations
-                    .ids
-                    .iter()
-                    .filter_map(|id| self.heap.get(id))
-                    .map(|site| site.writes.len())
+                let writes = self
+                    .heap
+                    .writes(&value.allocations)
+                    .map(Set::len)
                     .sum::<usize>();
                 budget.charge(
                     &self.file,
@@ -267,16 +212,11 @@ impl Frame {
     }
 
     fn fresh_site(&self) -> usize {
-        let site = self.next_allocation.get();
-        self.next_allocation.set(site + 1);
-        site
+        crate::places::fresh_site(&self.next_allocation)
     }
 
     pub(super) fn fresh_allocation(&self) -> Allocations {
-        Allocations {
-            ids: Set::from([self.fresh_site()]),
-            all_local: true,
-        }
+        Allocations::one(self.fresh_site())
     }
 
     pub fn push(&mut self, ty: TypeId, operation: Operation, trace: Trace) -> Value {
@@ -315,28 +255,11 @@ impl Frame {
     }
 
     pub(super) fn store(&mut self, container: &Allocations, at: Projection, value: &Allocations) {
-        for &id in &container.ids {
-            self.heap
-                .entry(id)
-                .or_default()
-                .contents
-                .entry(at)
-                .or_insert_with(Allocations::empty)
-                .merge(value);
-        }
+        self.heap.store(container, at, value);
     }
 
     pub(super) fn project(&self, container: &Allocations, at: Projection) -> Allocations {
-        let mut result = Allocations {
-            ids: Set::new(),
-            all_local: container.all_local,
-        };
-        for id in &container.ids {
-            if let Some(value) = self.heap.get(id).and_then(|site| site.contents.get(&at)) {
-                result.merge(value);
-            }
-        }
-        result
+        self.heap.project(container, at)
     }
 
     /// Includes writes made through aliases since the value was captured.
@@ -345,10 +268,8 @@ impl Frame {
     }
 
     pub(super) fn include_writes(&self, trace: &mut Trace, allocations: &Allocations) {
-        for id in &allocations.ids {
-            if let Some(site) = self.heap.get(id) {
-                trace.extend(site.writes.iter().cloned());
-            }
+        for writes in self.heap.writes(allocations) {
+            trace.extend(writes.iter().cloned());
         }
     }
 
@@ -369,11 +290,7 @@ impl Frame {
         if self.write_count == before {
             return Ok(true);
         }
-        let written = |id: &usize| {
-            self.heap
-                .get(id)
-                .is_some_and(|site| site.last_write > before)
-        };
+        let written = |id: &usize| self.heap.changed(*id, before);
         let changed = |key: &Key| match self.env.get(key) {
             Some(Binding::Mutable(_, _, site)) if written(site) => true,
             Some(Binding::Local(value) | Binding::Mutable(_, value, _)) => {
@@ -402,46 +319,27 @@ impl Frame {
         if self.last_unknown_write > before {
             return Ok(true);
         }
-        for (_, site) in self.heap.range(..first_local) {
-            budget.charge(&self.file, 1)?;
-            if site.last_write > before {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.heap
+            .wrote_capture(first_local, before, &self.file, budget)
     }
 
-    // Only the receiver and its transitive containers observe the write.
-    // Following incoming edges keeps sibling fields independent.
     pub(super) fn collection_write(
         &mut self,
         collection: &mut Value,
         budget: &mut Budget,
     ) -> Result<()> {
         self.write_count += 1;
-        if !collection.allocations.all_local || collection.allocations.ids.is_empty() {
+        if collection.allocations.escapes() {
             self.last_unknown_write = self.write_count;
         }
         collection.trace.extend(self.branch.iter().cloned());
-        self.charge_heap(budget)?;
-        let mut parents = Map::<usize, Vec<usize>>::new();
-        for (&id, site) in &self.heap {
-            for &child in site.contents.values().flat_map(|v| &v.ids) {
-                parents.entry(child).or_default().push(id);
-            }
-        }
-        let mut affected = collection.allocations.ids.clone();
-        let mut pending = Vec::from_iter(affected.iter().copied());
-        while let Some(id) = pending.pop() {
-            if let Some(containers) = parents.get(&id) {
-                pending.extend(containers.iter().copied().filter(|&id| affected.insert(id)));
-            }
-        }
-        for &id in &affected {
-            let site = self.heap.entry(id).or_default();
-            site.last_write = self.write_count;
-            site.merge_writes(&collection.trace, &self.file, budget)?;
-        }
+        let affected = self.heap.mutate(
+            &collection.allocations,
+            &collection.trace,
+            self.write_count,
+            &self.file,
+            budget,
+        )?;
         if collection.trace.is_empty() {
             return Ok(());
         }
@@ -484,10 +382,7 @@ impl Frame {
                     return None;
                 };
                 (value.trace.len() > original.trace.len()
-                    && self
-                        .heap
-                        .get(site)
-                        .is_some_and(|a| a.last_write > incoming.write_count))
+                    && self.heap.changed(*site, incoming.write_count))
                 .then_some(*id)
             })
             .collect()
@@ -503,21 +398,8 @@ impl Frame {
 
     /// Charges the heap copy before cloning the frame. Write traces stay shared.
     pub(super) fn clone_with_budget(&self, budget: &mut Budget) -> Result<Self> {
-        self.charge_heap(budget)?;
+        self.heap.charge(&self.file, budget)?;
         Ok(self.clone())
-    }
-
-    // Charge one visit per heap key and projection, even for empty sets.
-    // Allocation IDs are copied. Shared write traces pay on mutation.
-    fn charge_heap(&self, budget: &mut Budget) -> Result<()> {
-        budget.charge(&self.file, self.heap.len())?;
-        for site in self.heap.values() {
-            budget.charge(&self.file, site.contents.len())?;
-            for value in site.contents.values() {
-                budget.charge(&self.file, flow::TRACE_ENTRY_WORK * value.ids.len())?;
-            }
-        }
-        Ok(())
     }
 
     // Join captured bindings without exporting child-local value slots.
@@ -532,21 +414,7 @@ impl Frame {
         self.last_unknown_write = self.last_unknown_write.max(inner.last_unknown_write);
         self.return_trace.extend(inner.return_trace.iter().cloned());
         let mut changed = self.return_allocations.merge(&inner.return_allocations);
-        inner.charge_heap(budget)?;
-        for (&id, site) in &inner.heap {
-            let target = self.heap.entry(id).or_default();
-            target.last_write = target.last_write.max(site.last_write);
-            if !Rc::ptr_eq(&target.writes, &site.writes) {
-                changed |= target.merge_writes(&site.writes, &self.file, budget)?;
-            }
-            for (&at, value) in &site.contents {
-                changed |= target
-                    .contents
-                    .entry(at)
-                    .or_insert_with(Allocations::empty)
-                    .merge(value);
-            }
-        }
+        changed |= self.heap.merge(&inner.heap, &self.file, budget)?;
 
         for (key, binding) in &mut self.env {
             let (target, value) = match (binding, inner.env.get(key)) {
@@ -1957,7 +1825,7 @@ impl<'a> Lower<'a, '_> {
                 // Each forwarded value copies two type IDs and one arm argument.
                 + f.types.len() * (2 * size_of::<TypeId>() + size_of::<ValueId>()),
         )?;
-        f.charge_heap(self.graph.budget)?;
+        f.heap.charge(&f.file, self.graph.budget)?;
         let mut inner = Frame {
             file: f.file.clone(),
             id: f.id,
@@ -3053,7 +2921,7 @@ impl<'a> Lower<'a, '_> {
         v.trace.extend(f.branch.iter().cloned());
         f.effect(Operation::LocalSet { local, value: v.id });
         f.write_count += 1;
-        f.heap.entry(site).or_default().last_write = f.write_count;
+        f.heap.mark(site, f.write_count);
         f.env.insert(key, Binding::Mutable(local, v.into(), site));
         Ok(())
     }

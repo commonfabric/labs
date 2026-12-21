@@ -929,6 +929,7 @@ pub(crate) fn analyze_with(
         mut analysis,
     } = link_sources(&request.entry, &request.modules, &arena, budget, false)?;
     let mut executable = None;
+    let mut handlers = Vec::new();
     if stage != crate::Stage::Bind {
         let mut facts = crate::types::check(&sources, &linked, &mut analysis, budget)?;
         let mut files = BTreeSet::new();
@@ -980,6 +981,8 @@ pub(crate) fn analyze_with(
                 facts.bindings.extend(checked.bindings);
                 sources.extend(helpers);
             }
+        }
+        if matches!(stage, crate::Stage::Emit | crate::Stage::Explain) {
             let graph = crate::resolve::Graph {
                 request,
                 sources: &sources,
@@ -988,12 +991,17 @@ pub(crate) fn analyze_with(
                 analysis: &analysis,
                 budget,
             };
-            executable = crate::lower::compile(graph, types)?.map(Box::new);
+            if stage == crate::Stage::Explain {
+                handlers = crate::explanation::handlers(graph)?;
+            } else {
+                executable = crate::lower::compile(graph, types)?.map(Box::new);
+            }
         }
     }
     Ok(crate::Output {
         analysis,
         executable,
+        handlers,
     })
 }
 

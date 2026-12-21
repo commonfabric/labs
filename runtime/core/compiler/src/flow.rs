@@ -32,7 +32,7 @@ pub struct Influence {
 // Branches share immutable read locations and call paths. The work
 // budget counts one 64-bit reference per copied entry on every target.
 // Verdict construction charges the full strings when it materializes them.
-pub(crate) const TRACE_ENTRY_WORK: usize = 8;
+pub(crate) const TRACE_ENTRY_WORK: usize = crate::places::ENTRY_WORK;
 
 pub(crate) type Trace = BTreeSet<Rc<Influence>>;
 
@@ -64,6 +64,46 @@ pub(crate) struct Sink {
     pub branch: Trace,
     pub ceiling: Vec<PolicyId>,
     pub dynamic: bool,
+}
+
+/// The declared part of a source read or write. A variable read can have
+/// both a fixed lower bound and an additional label supplied at run time.
+#[derive(Debug)]
+pub(crate) struct DeclaredLabel {
+    pub(crate) fixed: Option<kernel::Label>,
+    pub(crate) runtime: bool,
+    /// Number of clauses, alternatives and principal bytes in the fixed part.
+    pub(crate) work: usize,
+}
+
+impl DeclaredLabel {
+    pub(crate) const RUNTIME: Self = Self {
+        fixed: None,
+        runtime: true,
+        work: 0,
+    };
+
+    /// Projects a portable policy with the same fixed subset as emission.
+    pub(crate) fn from_policy(policy: &PolicyDef, runtime: bool) -> Self {
+        let Some(fixed) = label(policy) else {
+            return Self::RUNTIME;
+        };
+        let mut work = 0;
+        for clause in &policy.confidentiality.clauses {
+            work += 1;
+            for atom in &clause.alternatives {
+                let [AtomParameter::Principal { value }] = atom.parameters.as_slice() else {
+                    return Self::RUNTIME;
+                };
+                work += 1 + value.index_key().len();
+            }
+        }
+        Self {
+            fixed: Some(fixed),
+            runtime,
+            work,
+        }
+    }
 }
 
 fn label(policy: &PolicyDef) -> Option<kernel::Label> {

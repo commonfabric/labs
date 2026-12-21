@@ -322,3 +322,100 @@ produce no executable, plan hash, updated lock, or flow report.
 | ----------- | ----------------- | ------ | --------------------------------------------------------------------- |
 | Mixed List  | `main.tsx:196:36` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100 |
 | Mixed Board | `main.tsx:260:23` | Typing | The handler expects detail from an event that sends none              |
+
+## Explaining handler writes
+
+Call `explain_flows(&request)` to analyze checked handler bodies without
+lowering. It runs the same bundle, lock, resolution, type and guest checks as
+`check_types`. It returns an error for an invalid bundle. For a checked handler
+it returns either an explanation or a source range and a reason the analysis
+stopped. One unsupported body does not hide the other handlers.
+
+For example, suppose a public condition guards a confidential test. If the test
+succeeds the handler returns. Otherwise it continues to a write of a constant to
+a public field. There are two ways to reach the write. One skips the test and
+one observes it. The report marks the write `Mixed`. The early return is a third
+completion with no write. The explanation is separate from the compiler's D18
+diagnostic.
+
+- Each write path names the reads of the value, destination and control.
+  `observed` also includes earlier reads, even when their result is discarded.
+  Follow `choices` through the test table and `origin.calls` through the call
+  table. Each source range uses half-open UTF-8 byte offsets in its own file. A
+  helper summary can serve several invocations with different actual arguments.
+  Allocation IDs in `mutations` are local to one handler report.
+- Follow `completions` to see later observations and the other staged writes. An
+  early return can commit earlier writes. A fault abandons the batch. Runtime
+  resource faults and the actual outcome of admission stay live.
+- The kernel compares the fixed parts of declared confidentiality labels.
+  `Allowed` and `Refused` describe these pairs on the paths considered. A known
+  floor can suffice for a refusal. `Runtime` includes live inputs, selected
+  references, variable labels and unresolved policies. `Mixed` requires both
+  decisions and no unresolved path. An unreachable direct write has no path.
+  None of these results permits a check to be skipped.
+
+The analysis can retain up to 16 alternatives at a join, eight loop iterations
+and eight nested helper calls. It tracks mutable locals and aliases, constant
+fields, overlapping elements, short circuits, loop exits, explicit throws and
+possible integer faults. For straight-line `find` and `some` predicates it
+separates an empty collection from a visit to a symbolic element. Other
+callbacks, unresolved iteration bounds, recursion and unsupported syntax can
+leave a residual for the entire handler. A path is a possible explanation. The
+analysis does not solve arbitrary predicates. The `work` field counts additional
+work per handler. Exhausting the request budget rejects the whole analysis with
+D16.
+
+## Inspecting emitted observations
+
+Call `observations::analyze(&compiled, limits)` on a `CompiledPlan` to relate
+source reads to the original executable and debug frame. This opt-in Rust API
+checks each hash, verifies each executable with its imports and checks trace
+roles and byte ranges against the debug frame. The report lists the linked plans
+in dependency order, then the selected root. Keep the plan index when joining
+results. Two declarations can have identical bytes.
+
+- Look up a file and byte range in `origins`. Each occurrence names the plan,
+  verdict, trace kind, position within that trace and debug span. Use
+  `flow_sites` to reach the exact function, block path and instruction. The
+  debug frame retains the call chain.
+- Inspect `instructions` and `queries` for the direct observations at a site.
+  The same payload can reach two different slots. A point read can observe
+  absence. A scan observes membership and order. A filter can affect a count
+  even when its predicate contributes no returned field. Query `flow_indices`
+  include possible consumers from verified function read summaries. A read's
+  candidate query roles say whether the match came from a callback, an input ID
+  or a lock name. Name matches can be ambiguous when a trace omits the input ID.
+- Follow `contexts` to query callbacks, handlers, effect requests and responses.
+  Each view in `outputs` identifies its final query node. Each application keeps
+  its own formal bindings, including template columns and arguments supplied by
+  instance creation. A reference whose provider is chosen at run time has no
+  static target. Use `inputs` and `policies` to locate declarations for local
+  and inherited reads in the bundle.
+
+The compiler checks local flows and checks them again after substituting bound
+influences. The report preserves those influences and records the verifier's
+answer separately in `bounds`. A declaration can be dynamic, fall back to
+dynamic or retain its proposed bound. Source annotations are diagnostic
+evidence. The verifier checks executable claims, while names and source
+correspondence remain unauthenticated. The report grants no authority. The
+kernel still checks live labels, grants and integrity. Analysis uses its own
+`work_budget` and `max_nesting_depth` limits. D16 discards the entire report on
+exhaustion.
+
+## Measuring verifier demand
+
+The `flow_demand` example reads trusted local compiler artifacts in installation
+order. Pass the linked `.plan` files in manifest order, followed by the root.
+For the single-plan example under “Compiling local files”, run this command from
+`runtime/core`.
+
+```sh
+cargo run --offline -p commonfabric-core-compiler --example flow_demand -- /tmp/tasting/root.plan
+```
+
+Each row gives the parameters the verifier sees used by a multi-argument pure
+function. For an all-parameter result join with an empty effect summary, the
+example tries joining only the used parameters, then tries the empty join. A
+dash means no trial applied. A successful verification can still fall back to a
+dynamic label. The example verifies each changed claim on a separate copy with
+the original imports. It installs only the original artifacts.
