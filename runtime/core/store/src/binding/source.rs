@@ -290,6 +290,18 @@ impl Store {
         )
     }
 
+    /// Reads the plan's source identity without fetching the bundle or modules (STORE-82).
+    pub fn source_bundle_hash(&self, hash: PlanHash) -> Result<Option<Hash>> {
+        Ok(self
+            .db
+            .query(
+                "SELECT bundle_hash FROM plans WHERE hash = ? AND bundle_hash IS NOT NULL",
+                [hash.0],
+                |row| row.get(0),
+            )?
+            .pop())
+    }
+
     /// Retrieves the content-addressed lock without loading source modules
     /// or debug data into an ordinary view or event.
     pub fn source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
