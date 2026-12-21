@@ -1,0 +1,249 @@
+{
+  "id": "d5-meal-shopping",
+  "tier": 3,
+  "title": "Weeknight supper and pantry",
+  "spec": {
+    "idea": {
+      "name": "One trip for five dinners",
+      "does": "Turns a weekday dinner plan into one shopping list grouped by aisle.",
+      "people": [
+        "Nadia",
+        "Karim",
+        "Yusuf"
+      ],
+      "why": "Nadia plans dinners while Karim shops. A repeat supper needs another helping of rice and a canceled one should disappear before he reaches the till.",
+      "scenario": "Nadia and Karim share the plan and check the pantry together. Yusuf reads the recipes to see what is on for dinner."
+    },
+    "verbs": [
+      {
+        "name": "Read a recipe",
+        "does": "Use the same short summary of name, cooking time and servings in the recipe book and each occupied slot. Open the exact recipe from either place for quantities, units, aisles and directions. Leave everyone else where they are."
+      },
+      {
+        "name": "Plan dinner",
+        "does": "Assign, replace or clear the one dinner in each Monday through Friday slot. A recipe can fill several evenings."
+      },
+      {
+        "name": "Pack the basket",
+        "does": "Include ingredients once per scheduled appearance. Combine matching names and units by adding quantities. Keep different units separate, group by aisle and omit anything no longer needed."
+      },
+      {
+        "name": "Check the pantry",
+        "does": "Mark or unmark a whole shopping line as already stocked. Everyone sees the check and the number of lines left to buy. Keep the check for the same ingredient and unit through quantity changes while it stays on the list."
+      },
+      {
+        "name": "Walk one aisle",
+        "does": "Each cook can limit a tab to one aisle or return to all. Start at all. The total still covers the entire shop."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Recipe book",
+        "entries": [
+          {
+            "title": "Lemon rice",
+            "body": "25 minutes, serves 2. Steam the rice and finish with lemon and spinach.",
+            "ingredients": [
+              {
+                "name": "Rice",
+                "quantity": 150,
+                "unit": "g",
+                "aisle": "Dry goods"
+              },
+              {
+                "name": "Lemon",
+                "quantity": 1,
+                "unit": "whole",
+                "aisle": "Produce"
+              },
+              {
+                "name": "Spinach",
+                "quantity": 100,
+                "unit": "g",
+                "aisle": "Produce"
+              }
+            ],
+            "sources": []
+          },
+          {
+            "title": "Chickpea pilaf",
+            "body": "30 minutes, serves 2. Fold drained chickpeas and lemon into cooked rice.",
+            "ingredients": [
+              {
+                "name": "Rice",
+                "quantity": 200,
+                "unit": "g",
+                "aisle": "Dry goods"
+              },
+              {
+                "name": "Chickpeas",
+                "quantity": 1,
+                "unit": "can",
+                "aisle": "Cans"
+              },
+              {
+                "name": "Lemon",
+                "quantity": 2,
+                "unit": "whole",
+                "aisle": "Produce"
+              }
+            ],
+            "sources": []
+          },
+          {
+            "title": "Green omelet",
+            "body": "12 minutes, serves 2. Wilt spinach and fold into beaten eggs with milk.",
+            "ingredients": [
+              {
+                "name": "Spinach",
+                "quantity": 80,
+                "unit": "g",
+                "aisle": "Produce"
+              },
+              {
+                "name": "Eggs",
+                "quantity": 4,
+                "unit": "whole",
+                "aisle": "Chilled"
+              },
+              {
+                "name": "Milk",
+                "quantity": 40,
+                "unit": "ml",
+                "aisle": "Chilled"
+              }
+            ],
+            "sources": []
+          },
+          {
+            "title": "Chickpea soup",
+            "body": "40 minutes, serves 2. Simmer cooked chickpeas with carrots in stock.",
+            "ingredients": [
+              {
+                "name": "Chickpeas",
+                "quantity": 250,
+                "unit": "g",
+                "aisle": "Dry goods"
+              },
+              {
+                "name": "Carrots",
+                "quantity": 2,
+                "unit": "whole",
+                "aisle": "Produce"
+              },
+              {
+                "name": "Stock",
+                "quantity": 500,
+                "unit": "ml",
+                "aisle": "Cans"
+              }
+            ],
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Supper plan",
+        "entries": [
+          {
+            "title": "Monday",
+            "body": "Lemon rice.",
+            "sources": []
+          },
+          {
+            "title": "Tuesday",
+            "body": "Chickpea pilaf.",
+            "sources": []
+          },
+          {
+            "title": "Wednesday through Friday",
+            "body": "All three slots empty. No pantry checks yet.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Recipe book, dinners, shopping lines and pantry checks",
+        "visibleTo": "All three. Yusuf only reads."
+      },
+      {
+        "data": "Aisle choice and open recipe",
+        "visibleTo": "Only the person in that tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerSession",
+      "SubPattern",
+      "open"
+    ],
+    "surface": "native",
+    "agent": "",
+    "brings": [
+      "Four recipe cards with measured ingredients",
+      "Shared ingredients, repeat dinners and chickpeas in two units"
+    ],
+    "great": "Karim can check one bag of rice while Nadia swaps a meal, and both can trace the new quantity to the right dinners.",
+    "goals": [
+      {
+        "who": "Nadia",
+        "role": "writer",
+        "tries": "open Tuesday’s dinner from the plan",
+        "succeedsWhen": "only she opens Chickpea pilaf for two at 30 minutes with 200 g rice, one can of chickpeas and two lemons. Karim sees four unchecked lines including 350 g rice and three lemons"
+      },
+      {
+        "who": "Karim",
+        "role": "writer",
+        "tries": "check Rice, select Dry goods in one tab and Produce in another",
+        "succeedsWhen": "only the checked 350 g rice appears in the first. The second has three lemons and 100 g spinach. Yusuf sees three lines left to buy"
+      },
+      {
+        "who": "Nadia",
+        "role": "writer",
+        "tries": "schedule Lemon rice again for Wednesday and Green omelet for Friday",
+        "succeedsWhen": "both rice dinners show 25 minutes for two. Rice is checked at 500 g, lemons total four, spinach totals 280 g and five of six lines remain to buy"
+      },
+      {
+        "who": "Karim",
+        "role": "writer",
+        "tries": "put Chickpea soup on Thursday and open it from the book",
+        "succeedsWhen": "his detail shows 40 minutes, 250 g chickpeas, two carrots and 500 ml stock. The shop has nine lines including separate 250 g and one-can chickpea lines"
+      },
+      {
+        "who": "Nadia",
+        "role": "writer",
+        "tries": "replace Wednesday with Green omelet and clear Tuesday",
+        "succeedsWhen": "Karim sees checked rice at 150 g, one lemon, 260 g spinach, eight eggs and 80 ml milk. The can of chickpeas disappears while 250 g stays. Seven of eight lines remain to buy"
+      },
+      {
+        "who": "Yusuf",
+        "role": "reader",
+        "tries": "read Friday’s recipe, then try to clear Friday and uncheck rice",
+        "succeedsWhen": "Friday opens the 12-minute omelet with four eggs per dinner. Both edits fail. Four dinners remain scheduled and rice stays checked"
+      },
+      {
+        "who": "Karim",
+        "role": "writer",
+        "tries": "uncheck rice and remove both omelet dinners",
+        "succeedsWhen": "all six remaining lines need buying. Spinach falls to 100 g and eggs and milk disappear. Monday and Thursday alone are filled"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Karim",
+        "what": "The Produce selection limiting his Dry goods tab or opening a recipe from Nadia’s tab"
+      },
+      {
+        "who": "Yusuf",
+        "what": "Any navigation or aisle restriction caused by a cook opening a recipe or choosing an aisle"
+      }
+    ],
+    "changes": [],
+    "notes": "Declare a separate fixture owner. Inspect imports for a reusable recipe-summary sub-pattern at both sites. Check open(row) returns the selected recipe reference and verify navigation from a mounted gesture in the originating tab only. Compare views with identical schedules and different filters. Verify sums and pantry identity across reassignment, repetition and removal. Check reader mutations by direct invocation."
+  }
+}

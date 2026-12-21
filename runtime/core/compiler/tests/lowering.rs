@@ -9154,7 +9154,7 @@ export const Page = pattern((s: PatternState<{ count: number }>) => {
     );
     refused(
         &request(&src.replace("[Display.terminal]", "[Display.swiftUI]")),
-        "PLAN-61",
+        "Type error",
     );
     refused(
         &request(&src.replace(
@@ -9297,6 +9297,11 @@ export const Wrapper = pattern(({page}: PatternState<Input>) => {
     let mut invalid = plan.clone();
     invalid.interface.delegate = Some(InputId(u32::MAX));
     assert!(verify_plan(&invalid).is_err());
+    for text in ["count: 5, ...page,", "...page, count: 5,"] {
+        let (_, local) = accepted(&request(&src.replace("...page,", text)));
+        assert_eq!(local.interface.delegate, Some(input));
+        assert_eq!(local.interface.outputs.len(), 1);
+    }
     let (_, curated) = accepted(&request(&src.replace("...page,", "count: page.count,")));
     assert_eq!(curated.interface.delegate, None);
     assert_eq!(curated.interface.outputs.len(), 1);

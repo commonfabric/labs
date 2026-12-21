@@ -314,6 +314,25 @@ describe("directory instances", { ignore: unavailable }, () => {
       );
     });
   }
+  it("commits a present or absent optional session draft", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const save = page.getByRole("button", { name: "Save draft" });
+        const draft = page.locator("cf-input input");
+        await draft.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await save.click();
+        const saved = page.locator('p:text-is("Milk")');
+        await saved.waitFor();
+        await page.reload();
+        await saved.waitFor();
+        expect(await draft.inputValue()).toBe("");
+        await save.click();
+        await page.locator('p:text-is("No draft")').waitFor();
+      },
+    );
+  });
   it("renders the local draft and commits it with Add item", async () => {
     await exerciseInstance(
       new URL("./session-list.fixture.tsx", import.meta.url),

@@ -369,8 +369,14 @@ pub(crate) fn collect<'a>(
             let dynamic = matches!(node,TemplateNode::Application{sub_plan,..} if host.interface.ref_sites.contains_key(sub_plan));
             let arrays;
             if member {
-                arrays =
-                    crate::exec_core::Provider::arrays(&child, &assets, instance, labels).ok()?;
+                arrays = crate::exec_core::Provider::arrays(
+                    &child,
+                    &assets,
+                    instance,
+                    labels,
+                    child.plan().views.values(),
+                )
+                .ok()?;
                 child.query_bindings = Some(&arrays);
             }
             let single_capture = matches!(node, TemplateNode::Application {sub_plan,bindings}

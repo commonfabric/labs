@@ -36,10 +36,10 @@ unchecked escape.
 ## What each check establishes
 
 - **Authoring and plans.** Run `deno task check-row-patterns` from the root. It
-  checks TypeScript with the row JSX declarations and invokes the pinned Rust
-  compiler. Compilation includes static flow checking and verification of the
-  root and linked plans. A flow deferred to runtime still needs a refusal test.
-  The task checks a sibling `root.lock` when present.
+  checks imports and invokes the pinned Rust compiler for patterns and their
+  tests. Compilation includes static flow checking and verification of the root
+  and linked plans. A flow deferred to runtime still needs a refusal test. The
+  task checks a sibling `root.lock` when present.
 - **Plain evaluation.** Use `runPlainProbe` in
   `base/pattern-language/test/harness/plain-module.ts` with the rewrite's source
   and deterministic viewer, event, row and integrity fixtures.

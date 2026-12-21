@@ -31,7 +31,7 @@
 import { walk } from "@std/fs/walk";
 import { dirname, fromFileUrl, join, toFileUrl } from "@std/path";
 
-import { checkRowTypes } from "../tasks/typecheck.ts";
+import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 
 const DOCS_DIR = dirname(fromFileUrl(import.meta.url));
 
@@ -442,7 +442,12 @@ async function denoCheck(jobs: Job[]): Promise<{ code: number; out: string }> {
   // the gate would type-check against a compiler that is not the pinned one.
   const paths = jobs.map((j) => j.tmp);
   const { code, stdout, stderr } = jobs[0].ctx === "compiled"
-    ? await checkRowTypes(dirname(DOCS_DIR), paths)
+    ? await runDenoCommandWithTemporaryLock({
+      root: dirname(DOCS_DIR),
+      args: (lock) => [
+        "check", "--config", "deno.jsonc", "--lock", lock, "--frozen", ...paths,
+      ],
+    })
     : await new Deno.Command(Deno.execPath(), {
         args: ["check", "--frozen", ...paths],
         cwd: dirname(DOCS_DIR),

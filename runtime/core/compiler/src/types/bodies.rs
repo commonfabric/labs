@@ -185,7 +185,7 @@ impl<'a> Checker<'a, '_> {
                 } else {
                     if let Some(k) = &key
                         && matches!(t, T::Union(_))
-                        && matches!(actual, T::Record(_))
+                        && matches!(actual, T::Record(_) | T::Literal(_))
                     {
                         self.flow.facts.insert((k.clone(), vec![]), actual);
                     }
@@ -271,8 +271,19 @@ impl<'a> Checker<'a, '_> {
             return Err(self.bad(f.span, "write a synchronous function"));
         }
         let key = f.id.as_ref().map(|id| self.key(id)).transpose()?;
+        if f.type_parameters.is_some() && (key.is_none() || f.is_expression()) {
+            return Err(self.bad(f.span, "write a named generic function declaration"));
+        }
         if let Some(k) = &key {
-            if f.type_parameters.is_some() && !self.active.contains(k) {
+            if let Some(params) = &f.type_parameters
+                && !self.active.contains(k)
+            {
+                // Check the body before any call supplies concrete arguments.
+                // A particular call could make an invalid return type fit.
+                if !self.instantiations.contains_key(k) {
+                    let types = self.open_parameters(Some(params))?;
+                    self.instantiate(k, f, params, types, f.span)?;
+                }
                 return Ok((T::Generic(k.clone()), None));
             }
             if let Some(t) = self.values.get(k) {
@@ -421,6 +432,9 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             FunctionDeclaration(f) => {
+                if f.type_parameters.is_some() && !self.bodies.is_empty() {
+                    return Err(self.bad(f.span, "declare a generic function at module scope"));
+                }
                 let reads = self.session_reads;
                 self.function(f)?;
                 self.session_reads = reads;
@@ -429,17 +443,15 @@ impl<'a> Checker<'a, '_> {
                 if a.declare {
                     return Err(self.bad(a.span, "ambient declaration"));
                 }
-                if a.type_parameters.is_none() {
-                    self.expand(self.key(&a.id)?.1, &[], a.span)?;
-                }
+                let args = self.open_parameters(a.type_parameters.as_deref())?;
+                self.expand(self.key(&a.id)?.1, &args, a.span)?;
             }
             TSInterfaceDeclaration(i) => {
                 if i.declare {
                     return Err(self.bad(i.span, "ambient declaration"));
                 }
-                if i.type_parameters.is_none() {
-                    self.expand(self.key(&i.id)?.1, &[], i.span)?;
-                }
+                let args = self.open_parameters(i.type_parameters.as_deref())?;
+                self.expand(self.key(&i.id)?.1, &args, i.span)?;
             }
             ClassDeclaration(_)
             | TSEnumDeclaration(_)

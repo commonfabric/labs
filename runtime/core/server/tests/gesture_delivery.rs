@@ -550,6 +550,83 @@ async fn confirmed_submission_captures_session_inputs_while_host_claim_is_pendin
 }
 
 #[tokio::test]
+async fn guarded_edit_submits_the_visible_draft_as_an_explicit_argument() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession,
+  type Principal, type RequiresOwner, UI,
+} from "@commonfabric/pattern-language";
+interface State {
+  baker?: Principal;
+  draft: PerSession<string | undefined>;
+  notice: Default<string, "">;
+}
+const claim = handler<RequiresOwner<void>, State>((_, s, { issuer }) => {
+  if (s.baker === undefined) s.baker = issuer;
+});
+type Edit = RequiresOwner<{ detail: { value: string } }>;
+const edit = handler<Edit, State>(({ detail }, s, { issuer }) => {
+  if (s.baker !== issuer) throw new Error("Only the baker can edit");
+  s.draft = detail.value;
+});
+type Post = RequiresOwner<{ text: string }>;
+const post = handler<Post, State>(({ text }, s, { issuer }) => {
+  if (s.baker !== issuer) throw new Error("Only the baker can post");
+  const notice = text.trim();
+  if (notice === "") throw new Error("Enter a notice");
+  s.notice = notice;
+  s.draft = undefined;
+});
+export const Bakery = pattern((s: PatternState<State>) => {
+  const text = s.draft ?? "";
+  const send = post(s);
+  return { [UI]: <div>
+    <button onClick={claim(s)}>Claim</button>
+    <cf-input value={text} oncf-input={edit(s)} />
+    <button onClick={() => send({ text })}>Post</button>
+    <p>{s.notice}</p>
+  </div> };
+});
+"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let early = app.fire(0, edit("Too early")).await;
+    assert!(matches!(early.outcome, Some(Outcome::Refused { .. })));
+    app.fire(0, click("Claim")).await;
+    for gesture in [edit("Another baker"), click("Post")] {
+        let other = app.fire(1, gesture).await;
+        assert_eq!(
+            other.outcome,
+            Some(Outcome::Refused {
+                reason: Reason::new(ReasonClass::Policy)
+            })
+        );
+    }
+
+    app.fire(0, edit("  ")).await;
+    let blank = app.fire(0, click("Post")).await;
+    assert!(matches!(blank.outcome, Some(Outcome::Refused { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "  ");
+    assert_eq!(blank.broadcasts, 0);
+
+    let edited = app.fire(0, edit("  Fresh bread  ")).await;
+    assert!(matches!(edited.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "  Fresh bread  ");
+    assert_eq!(app.view(1).one("cf-input").value, "");
+    let posted = app.fire(0, click("Post")).await;
+    let event = posted.submission.event.unwrap();
+    assert!(event.session_values.is_empty());
+    let args = event_arguments(&event.arguments, &LabelDictionary::new().public()).unwrap();
+    let Value::Record(fields) = &*args.value else {
+        panic!("Expected event arguments")
+    };
+    assert_eq!(*fields[&0].value, Value::Text("  Fresh bread  ".into()));
+    assert!(matches!(posted.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "");
+    assert_eq!(app.view(1).one("p").text, "Fresh bread");
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn private_session_read_cannot_publish_to_a_shared_collection() {
     let source = POLL.replace("detail.value.trim()", "s.draft.trim()");
     let mut app = Harness::install(compile(&source), &[1, 2]).await;
@@ -1485,6 +1562,40 @@ export default pattern((s: PatternState<Chat>) => {
         assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
         assert_eq!(app.view(0).one("p").text, status);
     }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mounted_response_and_an_array_field_refresh_together() {
+    let source = r#"
+import {generateText,handler,pattern,UI,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type Chat = {question: Default<string, "">; history: PerUser<Default<string[], []>>};
+const ask = handler<{detail: {value: string}}, Chat>(({detail}, s) => {
+  s.question = detail.value;
+  s.history = s.history.concat([detail.value]);
+});
+export default pattern((s: PatternState<Chat>) => {
+  const reply = generateText({prompt: s.question});
+  return {[UI]: <div>
+    <cf-input oncf-submit={ask(s)} />
+    <p>{reply.error ?? reply.result ?? "idle"}</p>
+    {s.history.map(item => <span>{item}</span>)}
+  </div>};
+});
+"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    assert_eq!(app.view(0).one("p").text, "idle");
+    assert_eq!(app.view(0).all("span").count(), 0);
+    for question in ["Hello", "Again"] {
+        let delivery = app.fire(0, publish(question)).await;
+        assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(0).one("p").text, "MissingPayer");
+    }
+    assert_eq!(app.view(1).one("p").text, "MissingPayer");
+    assert_eq!(app.view(1).all("span").count(), 0);
+    let view = app.view(0);
+    let history: Vec<_> = view.all("span").map(|item| item.text.as_str()).collect();
+    assert_eq!(history, ["Hello", "Again"]);
     app.shutdown().await;
 }
 

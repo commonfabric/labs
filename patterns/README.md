@@ -17,26 +17,29 @@ Merging a pattern to `main` does not publish it to the pattern index.
 [Automatic publication](../docs/plans/compiled-row-index-publishing.md) is
 planned after cutover.
 
-Run `deno task check-row-patterns` from the repository root. It uses the
-workspace's TypeScript dependencies, the authoring package's JSX declarations
-and the Rust toolchain pinned in `runtime/core/`. The workspace type check also
-covers this directory. See the
+Run `deno task check-row-patterns` from the repository root. The task checks
+imports and category order. The Rust compiler checks types and flows, emits and
+verifies the root and linked plans, and compiles the test scenarios. Editors use
+the declarations in `base/pattern-language/`. See the
 [rewrite skill](../skills/pattern-rewrite/SKILL.md) for the parity requirements.
 
 Each `main.ts` or `main.tsx` is an entry, as is any pattern source no other
-module imports. The native compiler checks imported modules with their entry.
-Test files ending in `.test.ts` or `.test.tsx` receive the TypeScript check
-here. Run `bin/cf test patterns/` to compile and execute them with the Rust CLI.
-A directory with a persistent `root.lock` holds one entry. The checker passes
-that lock to the compiler in read-only mode.
+pattern source imports. Rust checks imported modules with their entry. Files
+ending in `.test.ts` or `.test.tsx` are native tests. Run
+`bin/cf test patterns/` to compile and execute them. A directory with a
+persistent `root.lock` holds one entry. The checker passes that lock to the
+compiler in read-only mode.
 
-A `guest.ts` or `guest.tsx` beside a generated `guest.js` is a browser entry.
-For a new guest, run
+Run `deno task check` to type-check browser code. This includes `guest.ts` or
+`guest.tsx` beside a generated `guest.js`, browser modules and tests such as
+`.mts` and `.cjs`, and declaration files. Run `deno task check-iframe-bundles`
+to verify that each committed `guest.js` matches its source. Both Deno and Rust
+check a `contract.ts` beside a guest bundle. For a new guest, run
 `deno bundle --platform browser --minify guest.ts -o guest.js` in the guest's
 directory, substituting `guest.tsx` if needed. The repository tasks discover
 guests by looking for existing `guest.js` files. After editing the TypeScript
 source, run `deno task bundle-iframe-guests` from the repository root to rebuild
-stale bundles and `deno task check-iframe-bundles` to verify them.
+stale bundles.
 
 Start with the [guest counter](examples/guest-counter/) for a scalar input or
 the [guest list](examples/guest-list/) for a collection. The list sends a row

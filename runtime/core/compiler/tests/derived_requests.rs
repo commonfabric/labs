@@ -423,11 +423,24 @@ export const Draft=pattern((s:PatternState<{{draft:PerSession<Default<string,"he
     return {{pending:reply.pending}};
 }});"#
         );
-        let result = compile(&source);
-        assert!(
-            matches!(&result,CompileResponse::Rejected(errors) if errors.iter().any(|e|e.message.contains("PerSession") && e.message.contains("PerUser") && e.message.contains("PerSpace"))),
-            "{request}"
-        );
+        let CompileResponse::Rejected(errors) = compile(&source) else {
+            panic!("accepted {request}")
+        };
+        let diagnostic = errors.iter().find(|e| e.rule == "CLIENT-56").unwrap();
+        for term in [
+            "has no tab-only mode",
+            "PerSession",
+            "condition",
+            "PerUser",
+            "PerSpace",
+            "across tabs",
+            "confidentiality",
+        ] {
+            assert!(
+                diagnostic.message.contains(term),
+                "{request}: {diagnostic:?}"
+            );
+        }
     }
 }
 
@@ -498,5 +511,10 @@ fn request_projection_rejects_retained_session_inputs() {
     let CompileResponse::Rejected(errors) = compile(&source) else {
         panic!("accepted session URL")
     };
-    assert!(errors.iter().any(|e| e.rule == "CLIENT-56"), "{errors:?}");
+    let diagnostic = errors.iter().find(|e| e.rule == "CLIENT-56").unwrap();
+    assert!(diagnostic.message.contains("across tabs"), "{diagnostic:?}");
+    assert!(
+        diagnostic.message.contains("confidentiality"),
+        "{diagnostic:?}"
+    );
 }

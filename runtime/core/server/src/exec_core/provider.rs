@@ -88,13 +88,14 @@ impl projection::Read<'_> {
 }
 
 impl<'a> Provider<'a> {
-    /// Builds array inputs from the member's own authenticated singleton.
+    /// Builds array inputs from the authenticated singleton for these views.
     /// Empty arrays carry the same membership label as populated ones.
-    pub(crate) fn arrays(
+    pub(crate) fn arrays<'v>(
         evaluator: &Evaluator<'a>,
         assets: &'a PlanAssets,
         collection: Id,
         labels: &mut LabelDictionary,
+        views: impl Iterator<Item = &'v ViewDef>,
     ) -> HostResult<Self> {
         let plan = evaluator.plan();
         let mut provider = Self {
@@ -108,7 +109,7 @@ impl<'a> Provider<'a> {
             mounted: Default::default(),
             deferred: Default::default(),
         };
-        for view in plan.views.values() {
+        for view in views {
             for binding in &view.inputs {
                 if let ViewInput::Binding { input } = binding
                     && matches!(
