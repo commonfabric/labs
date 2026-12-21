@@ -2857,10 +2857,11 @@ impl<'a> Lower<'a, '_> {
                     } else if matches!(self.binding(f, e), Some(Binding::State)) {
                         Binding::State
                     } else if let Some(Binding::Field(name)) = self.binding(f, e)
-                        && self
-                            .state
-                            .get(&name)
-                            .is_some_and(|s| s.explicit_ref || self.instance_input(s))
+                        && self.state.get(&name).is_some_and(|s| {
+                            s.explicit_ref
+                                || (decl.id.get_binding_identifier().is_some()
+                                    && self.instance_input(s))
+                        })
                     {
                         Binding::Field(name)
                     } else if decl.type_annotation.is_some()

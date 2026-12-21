@@ -374,11 +374,13 @@ pub(super) fn declarations<'a>(
         }
         if let Some(source) = delegate {
             let minimum = graph.checked(&body_file, source.span())?;
-            if output
-                .iter()
-                .chain(minimum.fields().into_iter().flatten())
-                .any(|(name, field)| !outputs.contains_key(name) && !field.attributes.is_empty())
-            {
+            let mut inherited = Declarations::default();
+            for (name, field) in output.iter().chain(minimum.fields().into_iter().flatten()) {
+                if !outputs.contains_key(name) {
+                    schema::declare_policies(name, field, &mut inherited)?;
+                }
+            }
+            if !inherited.policies.is_empty() {
                 return Err(graph.error(
                     &body_file,
                     source.span(),
@@ -865,7 +867,13 @@ pub(super) fn declarations<'a>(
                 .filter_map(|(_, _, _, args)| args[1].fields())
                 .flat_map(|fields| fields.keys().cloned())
                 .collect::<Set<_>>();
-            (root.clone(), (p.outputs.contains_key("[UI]"), fields))
+            (
+                root.clone(),
+                (
+                    p.outputs.contains_key("[UI]") || p.delegate.is_some(),
+                    fields,
+                ),
+            )
         })
         .collect::<Map<_, _>>();
     for pattern in patterns.values_mut() {

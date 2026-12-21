@@ -2849,6 +2849,7 @@ impl Execution<'_> {
                 .ok_or(ReasonClass::Invalid)?;
             let (id, owner) = live
                 .member_owner(peer, *id.as_bytes(), &contract_verb.name)
+                .map_err(|_| ReasonClass::Unavailable)?
                 .ok_or(ReasonClass::NotFound)?;
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();

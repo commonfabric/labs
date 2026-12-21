@@ -269,7 +269,11 @@ impl Resolver<'_> {
         let Ok(canonical) = Address::new(
             self.authority.clone(),
             Some(did(&self.space)),
-            Some(Entity::Row(entity)),
+            Some(Entity::Row(if matches!(target, Target::Instance(_)) {
+                entity
+            } else {
+                *id.as_bytes()
+            })),
             names,
         ) else {
             return Ok(None);

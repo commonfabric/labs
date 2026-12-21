@@ -251,7 +251,7 @@ pub(crate) fn describe_path(
     let mut reserved = std::collections::BTreeSet::new();
     let mut hash = result.plan_hash;
     loop {
-        let Ok(Some(instance)) = path.next(store, current.instance, hash, &plan) else {
+        let Some(instance) = path.next(store, current.instance, hash, &plan).ok()? else {
             break;
         };
         let reservations = crate::resolve::lock::retained(store, hash, plan.header.lineage).ok()?;

@@ -440,6 +440,15 @@ impl VerifiedPlan<'_> {
         let Some(contract) = self.interface.requires.get(&interface) else {
             return false;
         };
+        self.accepts_minimum(contract, provider)
+    }
+
+    /// Check the portion of a slot supplied by a single declaring plan.
+    pub fn accepts_minimum(
+        &self,
+        contract: &MinimumInterface,
+        provider: &VerifiedPlan<'_>,
+    ) -> bool {
         contract.outputs.values().all(|f| {
             f.ty.optional
                 || matches!(self.types[f.ty.ty.0 as usize], TypeDef::Optional { .. })

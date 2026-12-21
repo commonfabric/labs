@@ -757,29 +757,41 @@ impl Live {
         peer: &Peer,
         mut id: [u8; 32],
         name: &ExportName,
-    ) -> Option<([u8; 32], InstancePlan)> {
-        let token = String::from_utf16(&name.current.to_utf16()).ok()?;
+    ) -> Result<Option<([u8; 32], InstancePlan)>> {
+        let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
+            match error.downcast::<commonfabric_core_store::binding::Error>() {
+                Ok(e) => AdminError::Store(*e),
+                Err(_) => ReasonClass::Unavailable.into(),
+            }
+        };
+        let token = String::from_utf16(&name.current.to_utf16()).map_err(|_| invalid())?;
         let mut path = crate::resolve::ExportPath::default();
         loop {
-            let owner = self.instance_plan(peer, id, None)?;
+            let Some(owner) = self.instance_plan(peer, id, None) else {
+                return Ok(None);
+            };
             if owner.plan.interface.delegate.is_none() {
-                return Some((id, owner));
+                return Ok(Some((id, owner)));
             }
             let locks = crate::resolve::lock::retained(
                 self.core.store(),
                 owner.hash,
                 owner.plan.header.lineage,
             )
-            .ok()?;
+            .map_err(failure)?;
             if crate::resolve::lock::export(&owner.plan, &locks, &token)
-                .ok()?
+                .map_err(failure)?
                 .is_some()
             {
-                return Some((id, owner));
+                return Ok(Some((id, owner)));
             }
-            id = path
+            let Some(next) = path
                 .next(self.core.store(), id, owner.hash, &owner.plan)
-                .ok()??;
+                .map_err(failure)?
+            else {
+                return Ok(None);
+            };
+            id = next;
         }
     }
 }
@@ -827,7 +839,7 @@ pub(super) fn validate_handle(
                 continue;
             }
             let (_, owner) = live
-                .member_owner(peer, instance, &field.name)
+                .member_owner(peer, instance, &field.name)?
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
@@ -843,7 +855,7 @@ pub(super) fn validate_handle(
         }
         for verb in expected.verbs.values() {
             let (_, owner) = live
-                .member_owner(peer, instance, &verb.name)
+                .member_owner(peer, instance, &verb.name)?
                 .ok_or_else(invalid)?;
             if !owner
                 .plan

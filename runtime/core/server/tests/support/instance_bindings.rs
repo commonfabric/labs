@@ -1426,6 +1426,105 @@ export const Page = pattern((s:PatternState<State>)=>({
         open(&server, 1, app, &installed).await,
         "updated here updated",
     );
+    for (nonce, lock, next) in [
+        (
+            8,
+            &middle,
+            wrapper.replace("...page,", "...page, extra:page.title,"),
+        ),
+        (
+            9,
+            &installed,
+            consumer.replace("send:send(s)", "extra:s.page.title, send:send(s)"),
+        ),
+    ] {
+        let upgrade = SourceMessage::SavePattern {
+            request_id: nonce.into(),
+            space: space.0.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Update,
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), next)].into(),
+                lock: Some(lock.to_json().unwrap().into_bytes()),
+            },
+        };
+        let (result, _) = save_message(
+            &mut owner,
+            upgrade,
+            options(nonce, Condition::ExpectedRevision(1)),
+        )
+        .await;
+        assert!(matches!(result, SaveResult::Accepted { .. }), "{result:?}");
+        shows(
+            open(&server, 1, app, &installed).await,
+            "updated here updated",
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_spread_projects_a_collection_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = pattern(
+        &mut owner,
+        space,
+        r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
+"#,
+        1,
+    )
+    .await;
+    let page = instance(
+        &mut owner,
+        space,
+        &source,
+        2,
+        &[("title", text("from row"))],
+    )
+    .await;
+    let middle = pattern(
+        &mut owner,
+        space,
+        r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({...page}));
+"#,
+        3,
+    )
+    .await;
+    let wrapped = instance(
+        &mut owner,
+        space,
+        &middle,
+        4,
+        &[("page", Value::Ref(page.1))],
+    )
+    .await;
+    let list = pattern(
+        &mut owner,
+        space,
+        r#"
+import {pattern,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
+type Entry = {page:InstanceRef<{title:string}>};
+export const Page = pattern((s:PatternState<{items:Entry[]}>)=>({
+    [UI]:<div>{s.items.map(item=><p>{item.page.title}</p>)}</div>
+}));
+"#,
+        5,
+    )
+    .await;
+    let relation = list.relations.active["entry#Page.items"];
+    let field = list.fields[&relation].active["page"];
+    let entries = Value::Array(vec![Some(Value::Record(
+        [(field, Value::Ref(wrapped.1))].into(),
+    ))]);
+    let app = instance(&mut owner, space, &list, 6, &[("items", entries)]).await;
+    shows(open(&server, 1, app, &list).await, "from row");
     server.stop().await;
 }
 

@@ -691,8 +691,14 @@ impl Live {
                 let kind = if let [name] = address.tokens() {
                     let mut path = crate::resolve::ExportPath::default();
                     loop {
+                        let locks = crate::resolve::lock::retained(
+                            self.core.store(),
+                            p.hash,
+                            p.plan.header.lineage,
+                        )
+                        .ok()?;
                         if let Some((kind, _)) =
-                            crate::resolve::lock::export(&p.plan, &[], name).ok()?
+                            crate::resolve::lock::export(&p.plan, &locks, name).ok()?
                         {
                             break kind;
                         }

@@ -100,7 +100,7 @@ function senderDid(value: ResultValue | undefined): string {
   return did;
 }
 
-/** Binds durable list reads and atomic completion to the same root. */
+/** Routes each list read and completion verb to the instance that declares it. */
 export function personalDirectory(port: DirectoryPort) {
   async function list(name: string) {
     const view = port.description.exports.find((e) =>

@@ -261,8 +261,11 @@ struct Export {
   a reference in a row through `row`, describes the instance that row
   belongs to, and calls a verb. It is sent no plan. The values it
   decodes equal the values a browser shows for the same principal.
-- **T-READ-2. Describing.** `described` equals the interface in the plan,
-  export by export. For a `reader`, a `writer`, an `owner`, and a
+- **T-READ-2. Describing.** `described` equals the effective interface,
+  export by export. For a plan with instance spread, check the declaring
+  instance, lineage, and plan hash of each inherited export. Upgrade the
+  provider to add an export and repeat the check with the same wrapper
+  plan. For a `reader`, a `writer`, an `owner`, and a
   `sender`, the stated callability of each verb matches whether an event
   from that principal is admitted. A principal that may not receive the
   plan, and one that may not read the instance's existence, each get the

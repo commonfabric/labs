@@ -478,6 +478,7 @@ impl Runner<'_> {
         let declaration = source.declaration(source.source.plans.len() - 1)?;
         let role = self.role(actor).ok_or("missing role")?;
         let site = commonfabric_core_server::exec_core::composition::ReferenceSite {
+            selected: None,
             handle: id,
             interface,
             role,

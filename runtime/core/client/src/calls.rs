@@ -152,8 +152,9 @@ impl Client {
             .await
     }
 
-    /// Submits only against the described plan, without a gesture or automatic
-    /// redelivery. The caller can query the journal before deciding to replay.
+    /// Pins the declaring plan. For an inherited verb, take the plan hash
+    /// from `Described::origin` for its name. Local verbs use `Described::plan_hash`.
+    /// The caller can query the journal before deciding to replay.
     pub async fn call_pinned(
         &mut self,
         address: &Address,

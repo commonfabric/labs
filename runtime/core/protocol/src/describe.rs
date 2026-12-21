@@ -944,6 +944,81 @@ mod tests {
     }
 
     #[test]
+    fn instance_spread_keeps_origin_and_person_evidence_together() {
+        let local = Export {
+            name: "local".into(),
+            id: 1,
+            kind: ExportKind::Output,
+            description: None,
+            parameters: Vec::new(),
+            rows: Some(Type::Record(Vec::new())),
+            event: None,
+            result: None,
+            effects: Vec::new(),
+            requirements: Vec::new(),
+            work: WorkCounts {
+                rows_returned: true,
+                changes_since_read: false,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 1,
+            },
+            needs_person: false,
+            callable: None,
+        };
+        let origin = ExportOrigin {
+            instance: [2; 32],
+            lineage: LineageId([3; 32]),
+            plan_hash: PlanHash([4; 32]),
+        };
+        let verb = Export {
+            name: "apply".into(),
+            kind: ExportKind::Verb,
+            rows: None,
+            event: local.rows.clone(),
+            result: local.rows.clone(),
+            callable: Some(Callable::Meets),
+            needs_person: true,
+            ..local.clone()
+        };
+        let mut description = Described {
+            origins: Some([("apply".into(), origin), ("title".into(), origin)].into()),
+            existence: None,
+            seq: 1,
+            request_id: 3,
+            lineage: LineageId([5; 32]),
+            plan_hash: PlanHash([6; 32]),
+            exports: vec![
+                verb,
+                local.clone(),
+                Export {
+                    name: "title".into(),
+                    ..local
+                },
+            ],
+            indexes: Vec::new(),
+        };
+        let bytes = description.encode().unwrap();
+        // The wire puts local declarations first so older readers can consume them.
+        description.exports.swap(0, 1);
+        assert_eq!(Described::decode(&bytes), Some(description));
+        let mut collision = bytes;
+        let encoded = |name| {
+            let mut writer = Writer::payload();
+            put(&mut writer, name).unwrap();
+            writer.finish()
+        };
+        let title = encoded("title");
+        let start = collision
+            .windows(title.len())
+            .position(|s| s == title)
+            .unwrap();
+        collision[start..start + title.len()].copy_from_slice(&encoded("local"));
+        assert!(Described::decode(&collision).is_none());
+    }
+
+    #[test]
     fn shared_interfaces() {
         let file: Value =
             serde_json::from_str(include_str!("../../abi/vectors/messages.json")).unwrap();

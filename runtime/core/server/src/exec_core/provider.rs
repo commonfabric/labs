@@ -815,32 +815,43 @@ impl BrowserBindings {
     fn field_provider<'a>(
         &'a self,
         mut edge: &'a commonfabric_core_store::instances::InstanceSource,
-        name: &ExportName,
+        token: &str,
         visible: &dyn Fn(Id) -> bool,
-    ) -> HostResult<&'a commonfabric_core_store::instances::InstanceSource> {
+    ) -> HostResult<Option<&'a commonfabric_core_store::instances::InstanceSource>> {
         let mut path = crate::resolve::ExportPath::default();
-        let token = String::from_utf16(&name.current.to_utf16())?;
         loop {
-            let program = self
-                .programs
-                .get(&PlanHash(edge.provider))
-                .ok_or("Missing provider")?;
+            let id = Id::from_bytes(edge.instance);
+            if !self
+                .directory_instances
+                .as_ref()
+                .is_some_and(|live| live.contains(&id))
+                || !self.installations.contains_key(&edge.instance)
+                || !visible(id)
+            {
+                return Ok(None);
+            }
+            let Some(program) = self.programs.get(&PlanHash(edge.provider)) else {
+                return Ok(None);
+            };
             let owner = program.declaration();
             let Some(input) = owner.plan.interface.delegate else {
-                return Ok(edge);
+                return Ok(Some(edge));
             };
-            if crate::resolve::lock::export(&owner.plan, std::slice::from_ref(owner.lock), &token)?
+            if crate::resolve::lock::export(&owner.plan, std::slice::from_ref(owner.lock), token)?
                 .is_some()
             {
-                return Ok(edge);
+                return Ok(Some(edge));
             }
-            if !path.visit(edge.instance) || !visible(Id::from_bytes(edge.instance)) {
-                return Err("Unavailable provider".into());
+            if !path.visit(edge.instance) {
+                return Ok(None);
             }
-            edge = self
+            let Some(next) = self
                 .instance_inputs(edge.instance)
                 .find(|e| e.input == input.0 && e.consumer == edge.provider && e.label == 0)
-                .ok_or("Missing delegate")?;
+            else {
+                return Ok(None);
+            };
+            edge = next;
         }
     }
 
@@ -896,31 +907,54 @@ impl BrowserBindings {
                 return Err("Mismatched instance binding".into());
             }
             let mark = parent.dictionary.join_ids(&row.existence, &datum.label)?;
-            let unavailable = |parent: &mut world::Projection| {
-                crate::directory::application::unavailable_instance(
-                    &mut parent.world,
-                    &reader.declaration().plan,
-                    id,
-                    interface,
-                    mark.clone(),
-                )
-            };
             let contract = &consumer.interface.requires[&interface];
             let delegated = self
                 .programs
                 .get(&PlanHash(edge.provider))
                 .is_some_and(|p| p.declaration().plan.interface.delegate.is_some());
-            let sources = if delegated && !contract.outputs.is_empty() {
-                let mut sources = Vec::new();
-                for (&field, required) in &contract.outputs {
-                    let owner = self.field_provider(edge, &required.name, visible)?;
-                    sources.push((owner, Some(field)));
-                }
-                sources
-            } else {
-                vec![(edge, None)]
+            let mut sources = BTreeMap::new();
+            let unavailable_field = |parent: &mut world::Projection, field| {
+                let slot = (id, interface, Some(field));
+                parent.world.member_values.remove(&slot);
+                parent.world.member_unavailable.insert(
+                    slot,
+                    Datum::new(commonfabric_core_exec::Value::Bool(true), mark.clone()),
+                );
             };
-            for (edge, selected) in sources {
+            if delegated {
+                let view = self
+                    .field_provider(edge, "[UI]", visible)?
+                    .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
+                    .map(|p| crate::http::root_view(&p.declaration().plan).is_some());
+                composition::Frame::project_view(&mut parent.world, id, interface, &mark, view);
+                for (&field, required) in &contract.outputs {
+                    let name = String::from_utf16(&required.name.current.to_utf16())?;
+                    let Some(owner) = self.field_provider(edge, &name, visible)? else {
+                        unavailable_field(parent, field);
+                        continue;
+                    };
+                    let (_, fields) = sources.entry(owner.instance).or_insert((owner, None));
+                    fields.get_or_insert_with(BTreeSet::new).insert(field);
+                }
+            } else {
+                sources.insert(edge.instance, (edge, None));
+            }
+            for (edge, selected) in sources.into_values() {
+                let unavailable = |parent: &mut world::Projection| {
+                    if let Some(fields) = &selected {
+                        for &field in fields {
+                            unavailable_field(parent, field);
+                        }
+                    } else {
+                        crate::directory::application::unavailable_instance(
+                            &mut parent.world,
+                            &consumer,
+                            id,
+                            interface,
+                            mark.clone(),
+                        );
+                    }
+                };
                 let provider_id = Id::from_bytes(edge.instance);
                 let Some(provider) = self.programs.get(&PlanHash(edge.provider)).filter(|_| {
                     self.directory_instances

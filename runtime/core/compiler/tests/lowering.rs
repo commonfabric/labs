@@ -9269,6 +9269,19 @@ export const Wrapper = pattern(({page}: PatternState<Input>) => {
         &request(&src.replace("...page,", "...{ count: page.count },")),
         "PLAN-61",
     );
+    let destructured_field = src
+        .replace(
+            "const terminalView",
+            "const {count} = page; const terminalView",
+        )
+        .replace("page.count", "count");
+    assert!(
+        accepted(&request(&destructured_field))
+            .1
+            .interface
+            .delegate
+            .is_some()
+    );
     let alias = src.replace(
         "return { ...page,",
         "const bound = page; return { ...bound,",
