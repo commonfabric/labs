@@ -15,7 +15,7 @@ class EvaluationSummaryTests(unittest.TestCase):
                          interaction_status="verified", visual_status="verified")
 
     def test_every_selected_check_has_to_pass(self):
-        for field in ("render_status", "interaction_status", "visual_status"):
+        for field in ("render_status", "first_open_status", "interaction_status", "visual_status"):
             for verdict in ("failed", "unverified", "infra"):
                 with self.subTest(field=field, verdict=verdict):
                     smoke = dict(items=[dict(self.good, **{field: verdict})])

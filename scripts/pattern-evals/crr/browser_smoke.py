@@ -13,6 +13,7 @@ import tempfile
 import threading
 import urllib.parse
 
+import first_open
 import visual_judge
 from staging import DEFAULT_LABS, public_spec
 
@@ -220,12 +221,15 @@ def discover_items(run_dir, curriculum_dir=None):
     """Include runs without usable builds, and omit private staging directories."""
     run_dir = Path(run_dir).resolve()
     specs_by_id = {}
+    openings = {}
     if curriculum_dir:
         path = Path(curriculum_dir)
         for p in sorted(path.rglob("*.json")) if path.is_dir() else [path]:
             data = json.loads(p.read_text("utf-8"))
             if isinstance(data, dict) and "id" in data and "spec" in data:
                 specs_by_id[data["id"]] = public_spec(data)
+                if "firstOpen" in data.get("evaluation", {}):
+                    openings[data["id"]] = first_open.validate(data["evaluation"]["firstOpen"])
 
     dirs = {p.parent for p in run_dir.glob("*/*/report.json")}
     dirs.update(p.parent for p in run_dir.glob("*/report.json"))
@@ -264,6 +268,7 @@ def discover_items(run_dir, curriculum_dir=None):
             item_dir=item_dir,
             report=report,
             spec=spec,
+            opening=openings.get(spec_id),
             expect_guest=expect_guest,
         ))
     return items
@@ -296,6 +301,9 @@ def render_gallery(run_dir, entries, out_path):
         s_cls = "ok" if s_ok else "fail"
         s_txt = "Smoke: PASS" if s_ok else "Smoke: " + ", ".join(smoke.get("errors", ["fail"]))
         badges.append(f'<span class="badge {s_cls}">{html.escape(s_txt)}</span>')
+        if opening := smoke.get("first_open_status"):
+            cls = {"verified": "ok", "failed": "fail"}.get(opening, "warn")
+            badges.append(f'<span class="badge {cls}">First open {html.escape(opening)}</span>')
         interaction = smoke.get("interaction")
         if interaction:
             state = interaction["status"]
@@ -428,9 +436,11 @@ def deploy(cf_bin, ws_origin, owner_key, journal_dir, owner_did, item):
                                    "--journal-dir", journal_dir, *args]))
 
     space = cli("create")["address"]
-    lineage = cli("save", "--first", space, item["pattern_dir"] / "main.tsx")["lineage"]
+    saved = cli("save", "--first", space, item["pattern_dir"] / "main.tsx")
     bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"], cf_bin=cf_bin)
-    inst = cli("instantiate", "--bindings", json.dumps(bindings), space, lineage)
+    if item.get("opening"):
+        first_open.supply(item["opening"], bindings, saved)
+    inst = cli("instantiate", "--bindings", json.dumps(bindings), space, saved["lineage"])
     item["bindings"] = bindings
     return urllib.parse.quote(inst["instance"], safe="")
 
@@ -487,6 +497,7 @@ def browser_batch(items, cf_bin, assets_dir, results):
                 manifest_items.append(dict(
                     id=key, label=item["label"], url=f"{origin}/{address}",
                     outDir=str(item["item_dir"]), expectGuest=item["expect_guest"],
+                    visible=(item.get("opening") or {}).get("visible"),
                     **validated_probe(item["report"]),
                 ))
 
@@ -512,11 +523,13 @@ def summarize_item(entry, do_visual_judge):
             visual = "infra"
         else:
             visual = "verified" if judge["passed"] else "failed"
-    states = (smoke["status"], interaction["status"], visual)
+    opening = smoke.get("first_open_status")
+    states = (smoke["status"], opening, interaction["status"], visual)
     status = next(s for s in ("failed", "infra", "unverified", "verified") if s in states)
     return dict(id=entry["id"], repeat=entry["repeat"], status=status,
                 smoke_passed=smoke["passed"], smoke_errors=smoke.get("errors", []),
                 smoke_warnings=smoke.get("warnings", []), render_status=smoke["status"],
+                first_open_status=opening, first_open_config=entry.get("opening"),
                 interaction=interaction, interaction_status=interaction["status"],
                 visual_status=visual, visual_judge=judge)
 
@@ -578,6 +591,8 @@ def run_browser_smoke(
             smoke = dict(status="infra", errors=["browser_runner_failed"], exception=failure)
         smoke.update(id=item["key"], label=item["label"], passed=smoke["status"] == "verified",
                      bindings=item.get("bindings"))
+        if item.get("opening"):
+            smoke["first_open_status"] = first_open.verdict(smoke)
         smoke.setdefault("interaction", dict(status="unverified", completed=0, reason="render_unavailable"))
         path.write_text(json.dumps(smoke, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         item.update(smoke=smoke, visual_judge=None)

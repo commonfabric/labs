@@ -685,6 +685,8 @@ def include_browser(reports, smoke, *, visual):
     for r in reports:
         item = indexed.get((r["id"], str(r["repeat"])), {})
         states = [item.get(k) for k in checks]
+        if item.get("first_open_status") is not None:
+            states.append(item["first_open_status"])
         # A rejected build cannot reach the browser. Preserve its own failure.
         if not r["phases"].get("compiler", {}).get("passed"):
             status = "skipped"

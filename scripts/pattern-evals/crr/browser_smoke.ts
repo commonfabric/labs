@@ -8,6 +8,7 @@ interface SmokeItem {
   url: string;
   outDir: string;
   expectGuest?: boolean;
+  visible?: string[] | null;
   probe?: Probe;
   probeError?: string;
 }
@@ -25,6 +26,7 @@ interface ViewportMetrics {
   mainRect: { x: number; y: number; width: number; height: number } | null;
   mainTextLen: number;
   mainTextSample: string;
+  missingText?: string[];
   nativeControls: {
     buttons: number;
     inputs: number;
@@ -244,6 +246,7 @@ async function measureViewport(
   page: Page,
   width: number,
   height: number,
+  visible?: string[] | null,
 ): Promise<ViewportMetrics> {
   const mainMetrics = await page.evaluate(
     ({ mainSelector, refusalSelector }) => {
@@ -282,7 +285,7 @@ async function measureViewport(
           }
           : null,
         mainTextLen: mainText.length,
-        mainTextSample: mainText.slice(0, 240),
+        mainText,
         nativeControls: {
           buttons:
             document.querySelectorAll("main button, main cf-button").length,
@@ -354,9 +357,15 @@ async function measureViewport(
     guestFrames.push(m);
   }
 
+  const { mainText, ...metrics } = mainMetrics;
+  const words = (text: string) =>
+    " " + text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
+  const content = words(mainText);
   return {
     viewport: { width, height },
-    ...mainMetrics,
+    ...metrics,
+    mainTextSample: mainText.slice(0, 240),
+    missingText: visible?.filter((text) => !content.includes(words(text))),
     guestFrames,
   };
 }
@@ -437,7 +446,12 @@ async function capture(
   // from that load before taking the snapshot. A probe that depends on a
   // later guest response also waits for its own visible result.
   if (guests.length) await settle(page);
-  const metrics = await measureViewport(page, size.width, size.height);
+  const metrics = await measureViewport(
+    page,
+    size.width,
+    size.height,
+    item.visible,
+  );
   await page.screenshot({
     path: item.outDir + "/" + name + ".png",
     fullPage: false,
