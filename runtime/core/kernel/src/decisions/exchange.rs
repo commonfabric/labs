@@ -3,7 +3,7 @@
 use super::{Atom, IntegrityAtom, Label};
 
 /// The complete matched claim is the key for an unscoped transformation.
-/// @spec 08-10-validation-at-boundaries.md §8.10.3 witnessKeyForRequiredMatch sha256:339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465
+/// @spec 08-10-validation-at-boundaries.md §8.10.3 witness_key_for_required_match sha256:30722690b56544653cdbf962482325c1ca483116cf2d3d4e8149b86c9115d1d6
 pub fn witness_key_for_required_match<'a>(
     required: &[super::super::Operation],
     atom: &'a IntegrityAtom,

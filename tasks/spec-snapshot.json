@@ -1,5 +1,5 @@
 {
-  "specsCommit": "c6e98554374769780f0848a62459acdeeb68b205",
+  "specsCommit": "fcacd664ab1ae38b3da33705014560c20f2c9fa8",
   "sections": [
     "1",
     "1.1",
@@ -1160,122 +1160,122 @@
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.1",
-      "name": "executeBoundaryInvocation",
-      "sha256": "dc992c83cf98224d24ae667c46229ec668ef5e918f7d38cc49f9e1a68a98022a"
+      "name": "execute_boundary_invocation",
+      "sha256": "36c4f7c5b1799c878e50a5b442eeb525366dab685efdc0893132e3b62df12183"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.1.1",
-      "name": "canonicalizeBoundaryActivity",
-      "sha256": "b9f88232ffab0b980812264643c958e8ebb235eebcedbb1790927fa037e7c214"
+      "name": "canonicalize_boundary_activity",
+      "sha256": "e80aac9da4d5d54b4c1f01524c367ea4e8773fec365517b588e5206cbf934ea0"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.2",
-      "name": "verifyTransition",
-      "sha256": "55e111169d9d7c5b8136bf343bbb0ec38946160db7785945df143d4ccb6ab838"
+      "name": "verify_transition",
+      "sha256": "5ad3c57de995f204b3d2cc3abd68f99cb70c6793cc02146f7ca871dc2ef77cf2"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.3",
-      "name": "verifyInputRequirements",
-      "sha256": "339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465"
+      "name": "verify_input_requirements",
+      "sha256": "30722690b56544653cdbf962482325c1ca483116cf2d3d4e8149b86c9115d1d6"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.3",
-      "name": "resolveCeiling",
-      "sha256": "339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465"
+      "name": "resolve_ceiling",
+      "sha256": "30722690b56544653cdbf962482325c1ca483116cf2d3d4e8149b86c9115d1d6"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.3",
-      "name": "verifyRequiredIntegrityCoherent",
-      "sha256": "339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465"
+      "name": "verify_required_integrity_coherent",
+      "sha256": "30722690b56544653cdbf962482325c1ca483116cf2d3d4e8149b86c9115d1d6"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.3",
-      "name": "witnessKeyForRequiredMatch",
-      "sha256": "339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465"
+      "name": "witness_key_for_required_match",
+      "sha256": "30722690b56544653cdbf962482325c1ca483116cf2d3d4e8149b86c9115d1d6"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.3",
-      "name": "isPathAtOrBelow",
-      "sha256": "339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465"
+      "name": "is_path_at_or_below",
+      "sha256": "30722690b56544653cdbf962482325c1ca483116cf2d3d4e8149b86c9115d1d6"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.3",
-      "name": "pathsOverlap",
-      "sha256": "339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465"
+      "name": "paths_overlap",
+      "sha256": "30722690b56544653cdbf962482325c1ca483116cf2d3d4e8149b86c9115d1d6"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.3",
-      "name": "collectConsumedLabelsOverlapping",
-      "sha256": "339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465"
+      "name": "collect_consumed_labels_overlapping",
+      "sha256": "30722690b56544653cdbf962482325c1ca483116cf2d3d4e8149b86c9115d1d6"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.4",
-      "name": "verifyIntegrityBinding",
-      "sha256": "d80f0f11aa9d51854c38740bc4cd5976b6ad849b47424e9802a499a884199bb6"
+      "name": "verify_integrity_binding",
+      "sha256": "df44ffdeda8c4fcc76ba22c27b39585a2e1b687b6f271dc3e14f0d4b32c3a401"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.5",
-      "name": "schemaSanitize",
-      "sha256": "fcacb02408396797695e1b1608bfb3a72ef4e74bba82e4ccdf655ac58a30b3b2"
+      "name": "schema_sanitize",
+      "sha256": "e39de0002b013094337946abff381c94c6a83fc2de9d66c19eae3b33dc4eda37"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.5",
-      "name": "boundaryContextAtoms",
-      "sha256": "2499bc425e28a9136ae4c8f68a5617070c751c50d0bdc71f48b420af6d5a444d"
+      "name": "boundary_context_atoms",
+      "sha256": "d34375f18113a3fecf2a938bb019e94b2f1906b245db1080de12debe46386c7b"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.5",
-      "name": "normalizePromptProfileAliases",
-      "sha256": "2499bc425e28a9136ae4c8f68a5617070c751c50d0bdc71f48b420af6d5a444d"
+      "name": "normalize_prompt_profile_aliases",
+      "sha256": "d34375f18113a3fecf2a938bb019e94b2f1906b245db1080de12debe46386c7b"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.5",
-      "name": "isWebPageSource",
-      "sha256": "2499bc425e28a9136ae4c8f68a5617070c751c50d0bdc71f48b420af6d5a444d"
+      "name": "is_web_page_source",
+      "sha256": "d34375f18113a3fecf2a938bb019e94b2f1906b245db1080de12debe46386c7b"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.5",
-      "name": "dropUnboundWebPageEvidence",
-      "sha256": "2499bc425e28a9136ae4c8f68a5617070c751c50d0bdc71f48b420af6d5a444d"
+      "name": "drop_unbound_web_page_evidence",
+      "sha256": "d34375f18113a3fecf2a938bb019e94b2f1906b245db1080de12debe46386c7b"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.5",
       "name": "normalizeScreeningEvidenceToInjectionSafe",
-      "sha256": "2499bc425e28a9136ae4c8f68a5617070c751c50d0bdc71f48b420af6d5a444d"
+      "sha256": "8a306e3cd584490d3265eafc45918d79cde2f9672a55a8a63dcf45e2c1da6d2d"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.5",
       "name": "verifyPromptCaveatProfile",
-      "sha256": "2499bc425e28a9136ae4c8f68a5617070c751c50d0bdc71f48b420af6d5a444d"
+      "sha256": "8a306e3cd584490d3265eafc45918d79cde2f9672a55a8a63dcf45e2c1da6d2d"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.5",
-      "name": "verifyTransferBoundary",
-      "sha256": "ee9ffb1ecd1a0b40b2662c0ba9f2ac558ce83fb41199b9741ebd2d2a4408083d"
+      "name": "verify_transfer_boundary",
+      "sha256": "b8185283ed59de33b7cbe93048d32a0390b3e921b0b7aa7f0ec3a5c5d95e9cad"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
       "section": "8.10.6",
-      "name": "defaultDisplayCeiling",
-      "sha256": "0f1f09d2e8d2a85614e956c7c1109d77f1f535622f81cde36f4c2f1a9da8173e"
+      "name": "default_display_ceiling",
+      "sha256": "891fb580b84868d41d04268c08dc3a7074383c778e926b4d5f282dc4ce4f75f6"
     },
     {
       "file": "08-12-store-label-monotonicity.md",

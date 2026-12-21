@@ -112,9 +112,9 @@ const FENCE_OPEN = /^\s*(`{3,}|~{3,})(.*)$/;
 /** An info string naming the pseudocode language. */
 const PSEUDOCODE_INFO = /^(typescript|ts|rust)(?:\s|$)/;
 
-/** Borrowed results can require explicit lifetimes on a Rust function. */
+/** Boundary callers can be async. Borrowed results can require explicit lifetimes. */
 const RUST_FUNCTION =
-  /^\s*(?:pub\s+)?fn\s+([A-Za-z_]\w*)\s*(?:<\s*'[A-Za-z_]\w*(?:\s*,\s*'[A-Za-z_]\w*)*\s*,?\s*>)?\s*\(/;
+  /^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*(?:<\s*'[A-Za-z_]\w*(?:\s*,\s*'[A-Za-z_]\w*)*\s*,?\s*>)?\s*\(/;
 
 /**
  * A function declaration at the start of a line, allowing `export` and

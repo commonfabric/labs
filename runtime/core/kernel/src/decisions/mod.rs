@@ -109,7 +109,7 @@ pub fn can_write(data_label: &Label, store_label: &Label) -> bool {
 /// Checks trusted binding consistency and requires a shared carried witness
 /// per resolved pattern across the consumed labels.
 /// Every witness matches under the same verified derivations and value digest.
-/// @spec 08-10-validation-at-boundaries.md §8.10.3 verifyRequiredIntegrityCoherent sha256:339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465
+/// @spec 08-10-validation-at-boundaries.md §8.10.3 verify_required_integrity_coherent sha256:30722690b56544653cdbf962482325c1ca483116cf2d3d4e8149b86c9115d1d6
 pub fn verify_required_integrity_coherent(
     required: &[IntegrityPattern],
     consumed: &[&[IntegrityAtom]],
