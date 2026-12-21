@@ -160,11 +160,13 @@ async function handshake(root = new SigningKey()) {
           retryWindowMs: 1n,
           limits: { message: 65536, window: 1, eventsPerSecond: 1 },
           token: new Uint8Array(32),
-          serverSignature: key.sign(Uint8Array.of(
-            ...encoder.encode("cf-row/welcome\0"),
-            ...open.clientNonce,
-            ...encoder.encode(device.principal),
-          )),
+          serverSignature: key.sign(
+            new Uint8Array([
+              ...encoder.encode("cf-row/welcome\0"),
+              ...open.clientNonce,
+              ...encoder.encode(device.principal),
+            ]),
+          ),
         },
         key.did,
         nonce,
@@ -866,11 +868,11 @@ describe("Compiled-row shell", () => {
     expect(
       verifyPrincipalSignature(
         device.did,
-        Uint8Array.of(
+        new Uint8Array([
           ...encoder.encode("cf-row/open\0"),
           ...nonce,
           ...encoder.encode(server.did + origin.host),
-        ),
+        ]),
         open.signature,
       ),
     ).toBe(true);
@@ -883,11 +885,11 @@ describe("Compiled-row shell", () => {
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
       serverSignature: server.sign(
-        Uint8Array.of(
+        new Uint8Array([
           ...encoder.encode("cf-row/welcome\0"),
           ...open.clientNonce,
           ...encoder.encode(root.did),
-        ),
+        ]),
       ),
     };
     expect(() => handshake.accept({ ...welcome, principal: device.did }))
@@ -898,7 +900,7 @@ describe("Compiled-row shell", () => {
     expect(
       verifyPrincipalSignature(
         device.did,
-        Uint8Array.of(...encoder.encode("cf-row/renew\0"), ...nonce),
+        new Uint8Array([...encoder.encode("cf-row/renew\0"), ...nonce]),
         restored.renew(nonce).signature,
       ),
     ).toBe(true);

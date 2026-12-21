@@ -1036,11 +1036,14 @@ what `splice` would.
 
 The `cf-spread/no-spread-arguments` lint rule (`tasks/lint-spread-arguments.ts`,
 registered in the root `deno.jsonc`) reports every spread into `push`,
-`unshift`, `splice`, `Math.max`, `Math.min`, `String.fromCharCode`, and
-`String.fromCodePoint`, whatever the collection's size, since it cannot tell a
-collection whose size the code fixes from one that grows with data. A spread
-that has to stay, such as one in a test that shows the overflow, sits under a
-`deno-lint-ignore` comment that says why.
+`unshift`, `splice`, `Math.max`, `Math.min`, `String.fromCharCode`,
+`String.fromCodePoint`, and the `of` factories of `Array` and the built-in
+typed arrays. Use `Array.from(items)` or `Uint8Array.from(bytes)` to copy a
+collection. To join byte ranges, allocate the result once and copy each range
+with `set()`. The rule reports spreads whatever the collection's size, since
+it cannot tell a collection whose size the code fixes from one that grows with
+data. A spread that has to stay, such as one in a test that shows the overflow,
+sits under a `deno-lint-ignore` comment that says why.
 
 ### `using` on a path that runs often
 

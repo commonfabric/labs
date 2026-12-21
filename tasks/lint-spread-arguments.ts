@@ -15,7 +15,8 @@
  *
  * The rule reports a spread argument to a method named `push`, `unshift`, or
  * `splice`, whatever it is called on, and to `Math.max`, `Math.min`,
- * `String.fromCharCode`, and `String.fromCodePoint`. Those are the calls whose
+ * `String.fromCharCode`, `String.fromCodePoint`, and the `of` factories of
+ * Array and the built-in typed arrays. Those are the calls whose
  * purpose is to take a whole collection as arguments. A spread into any other
  * call, such as `path.join(root, ...segments)`, forwards a list whose length
  * the code fixes, and is left alone. So is a spread into an array literal,
@@ -26,6 +27,23 @@
 /** The methods reported whatever object they are called on. */
 const METHODS: ReadonlySet<string> = new Set(["push", "splice", "unshift"]);
 
+/** Array constructors whose `of` factory takes one argument per element. */
+const ARRAY_CONSTRUCTORS: ReadonlySet<string> = new Set([
+  "Array",
+  "BigInt64Array",
+  "BigUint64Array",
+  "Float16Array",
+  "Float32Array",
+  "Float64Array",
+  "Int8Array",
+  "Int16Array",
+  "Int32Array",
+  "Uint8Array",
+  "Uint8ClampedArray",
+  "Uint16Array",
+  "Uint32Array",
+]);
+
 /** The functions reported when called on the global named by the key. */
 const FUNCTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["Math", new Set(["max", "min"])],
@@ -35,7 +53,9 @@ const FUNCTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 const MESSAGE =
   "Spreading a collection into this call passes each element as a separate " +
   "argument, and V8 throws `RangeError: Maximum call stack size exceeded` " +
-  "once a call has more than about a hundred thousand of them. Append in a " +
+  "once a call has more than about a hundred thousand of them. Copy an " +
+  "iterable with the array constructor's from() method, or preallocate a " +
+  "typed array and copy parts with set(). Append in a " +
   "loop (`for (const item of items) out.push(item);`), or to an array cell " +
   "with `pushAll(items)`; take the largest or smallest with `maxOf` or " +
   "`minOf` from `@commonfabric/collections/math`; and replace a range with " +
@@ -57,7 +77,9 @@ function takesCollection(callee: Deno.lint.Node): boolean {
   if (method === undefined) return false;
   if (METHODS.has(method)) return true;
   const object = nameOf(callee.object);
-  return object !== undefined && FUNCTIONS.get(object)?.has(method) === true;
+  if (object === undefined) return false;
+  if (method === "of") return ARRAY_CONSTRUCTORS.has(object);
+  return FUNCTIONS.get(object)?.has(method) === true;
 }
 
 export default {

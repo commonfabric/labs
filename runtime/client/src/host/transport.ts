@@ -562,11 +562,11 @@ export async function sessionSocket(base: string, identity: string) {
 }
 
 function signed(domain: string, nonce: Bytes, suffix = "") {
-  return Uint8Array.of(
+  return new Uint8Array([
     ...utf8.encode("cf-row/" + domain + "\0"),
     ...nonce,
     ...utf8.encode(suffix),
-  );
+  ]);
 }
 
 /** Authenticates a socket before exposing any row deliveries. Control messages

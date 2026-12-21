@@ -89,11 +89,11 @@ function decodeDelivery(bytes: Bytes) {
 /** Builds the domain-separated CONN-8, CONN-9 and CONN-14 proof inputs. */
 function signed(domain: string, nonce: Bytes, suffix = "") {
   const utf8 = new TextEncoder();
-  return Uint8Array.of(
+  return new Uint8Array([
     ...utf8.encode("cf-row/" + domain + "\0"),
     ...nonce,
     ...utf8.encode(suffix),
-  );
+  ]);
 }
 
 /** A challenge has one outstanding proof until the server assigns a number. */

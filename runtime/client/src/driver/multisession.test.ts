@@ -101,11 +101,11 @@ describe("RowDriver", () => {
           expect(open.signingKey).toBe(key.did);
           expect(verifyPrincipalSignature(
             key.did,
-            Uint8Array.of(
+            new Uint8Array([
               ...utf8("cf-row/open\0"),
               ...nonce(n),
               ...utf8(identity + new URL(socket.url).host),
-            ),
+            ]),
             open.signature,
           )).toBe(true);
           return {
@@ -136,11 +136,11 @@ describe("RowDriver", () => {
               token: new Uint8Array(32),
               limits: { message: 65536, window: 50, eventsPerSecond: 1 },
               serverSignature: server.sign(
-                Uint8Array.of(
+                new Uint8Array([
                   ...utf8("cf-row/welcome\0"),
                   ...clientNonce,
                   ...utf8(principal),
-                ),
+                ]),
               ),
             }),
             {
@@ -290,7 +290,7 @@ describe("RowDriver", () => {
         expect(
           verifyPrincipalSignature(
             device.did,
-            Uint8Array.of(...utf8("cf-row/renew\0"), ...nonce(9)),
+            new Uint8Array([...utf8("cf-row/renew\0"), ...nonce(9)]),
             renew.signature,
           ),
         ).toBe(true);

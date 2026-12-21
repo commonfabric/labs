@@ -120,22 +120,22 @@ async function challenge(
   expect(
     verifyPrincipalSignature(
       key.did,
-      Uint8Array.of(
+      new Uint8Array([
         ...utf8.encode("cf-row/open\0"),
         ...nonce,
         ...utf8.encode(deployment.did + authority),
-      ),
+      ]),
       open.signature,
     ),
   ).toBe(true);
   const renewalNonce = crypto.getRandomValues(new Uint8Array(16));
   const serverSignature =
     (fault === "signature" ? new SigningKey() : deployment).sign(
-      Uint8Array.of(
+      new Uint8Array([
         ...utf8.encode("cf-row/welcome\0"),
         ...open.clientNonce,
         ...utf8.encode(key.did),
-      ),
+      ]),
     );
   const welcome = encodeControl({
     kind: "welcome",
@@ -201,7 +201,7 @@ describe("WebSocketRowTransport", {
       expect(
         verifyPrincipalSignature(
           key.did,
-          Uint8Array.of(...utf8.encode("cf-row/renew\0"), ...renewalNonce),
+          new Uint8Array([...utf8.encode("cf-row/renew\0"), ...renewalNonce]),
           renew.signature,
         ),
       ).toBe(true);

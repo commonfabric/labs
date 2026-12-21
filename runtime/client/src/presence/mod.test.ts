@@ -21,7 +21,7 @@ describe("PresenceStore", () => {
     maxPrincipalRoomEntries: 2,
     presenceFlushIntervalMs: 16,
   };
-  const bytes = (...n: number[]) => Uint8Array.of(...n);
+  const bytes = (...n: number[]) => Uint8Array.from(n);
   const label = bytes(7);
   const peer = (number: bigint, n: number) => ({
     number,
