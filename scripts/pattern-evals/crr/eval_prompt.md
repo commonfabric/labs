@@ -17,19 +17,28 @@ Use actor.session("other") for another session of that same principal.
 For every goals[i], use goal_<i>_... . Exercise real rendered controls with
 fills, presses and lacks and/or actual exported verbs with sends and sees.
 Assert succeedsWhen including intermediate observations, denials and isolation.
-Assert semantic behavior rather than exact phrasing: unless spec.json or
-evaluation.json mandates a literal string, use predicates (such as regex or
-substring/field checks) instead of exact-sentence equality on free-form prose,
-agent replies, or formatted UI text. Keep secrecy_<i>_a/_b assertions strict
-on exact public equality.
+Choose observations that distinguish the required result from a wrong one.
+Use exact values for required literals, controlled inputs and deterministic
+fixture results. For prose with flexible wording, check observable facts
+through structured exports or rendered controls. A nonempty string alone
+cannot establish meaning. Never copy an observed answer into an expectation.
+
+Native predicates have a limited expression language. Regular expressions
+and string methods such as `includes()` and `startsWith()` do not compile.
+For a list, `actor.sees(view, [{ name: "Ada" }, { name: "Grace" }])`
+checks length, order and only the fields named. State every required field.
+For membership alone, use `rows => rows.some(row => row.name === "Ada")`.
+If an obligation still cannot be expressed, test the parts you can and
+record exactly what remains in unexpressible.
 
 For every mustNotSee[i], export exactly two distinct matched tests named
 secrecy_<i>_a and secrecy_<i>_b with those exact suffixes. Use zero-based i.
 Hold all public inputs, actors, actions and timing identical. Vary ONLY the
 secret value. In each case assert the excluded viewer sees the same exact
 public values, counts, membership and ordering, including derived results,
-and the intended recipient sees the specific differing secret. A missing
-control, refusal alone, or two empty views cannot establish secrecy.
+and the intended recipient sees the specific differing secret. Check every
+public field in both tests. A subset, a missing control, refusal alone or
+two empty views cannot establish secrecy.
 Note on `sender` and `stranger` roles in `cf test`: `t.sender` and `t.stranger`
 have no read access to space views (`sees`/`fills` always fails with
 `read refused: not-found`, which itself enforces space-level secrecy). Test
@@ -50,7 +59,9 @@ uses fresh state under the latest source. Never claim a live upgrade.
 Use rehearsal_ for extra tests, or keeps_<N>_<i>_ when checking a listed
 invariant. Extra tests still need assertions and cannot replace required cases.
 
-Write eval_notes.json as {"unexpressible":[],"nativeFellBackToGuest":false}.
+Start eval_notes.json with both required fields
+`{"unexpressible":[],"nativeFellBackToGuest":false}`.
+Keep your findings in this object when adding any requested fields.
 Only log an unexpressible item when the assertion is genuinely impossible
 in `cf test`. A failing assertion or missing implementation is a test failure.
 For a host-only gap include an entry like

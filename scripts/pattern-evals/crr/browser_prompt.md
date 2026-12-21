@@ -1,28 +1,41 @@
-In eval_notes.json, also provide a browserProbe when the owner can exercise a
-real goal on a fresh first open. Pick one deterministic interaction and verify
-an observable change. For example, to check that adding a supply makes it
-available for packing, include this property in the existing notes object.
+Add a browserProbe to the same eval_notes.json object whenever the owner can
+exercise a meaningful part of a goal on a fresh first open. Keep both native
+fields and all gap reports. A probe cannot replace a native assertion.
+
+Trace the initial view and the effect of each action in the supplied source.
+Pick one deterministic interaction. If the full workflow needs another
+person, a second tab or a model reply, look for an independent step the
+owner can complete alone. Check the result of that step and describe only
+what it verifies. Omit browserProbe if no meaningful check is possible.
+
+Use names from the actual controls and public synthetic data. For example,
+a native view with no gaps could produce the following notes.
 
 ```json
 {
+  "unexpressible": [],
+  "nativeFellBackToGuest": false,
   "browserProbe": {
-    "goal": "Add a supply and make it available for packing",
+    "goal": "Create a label and make it available to rename",
     "steps": [
-      { "action": "fill", "name": "Supply name", "value": "Loppers" },
-      { "action": "click", "name": "Add supply" }
+      { "action": "fill", "name": "Label name", "value": "Pewter" },
+      { "action": "click", "name": "Create label" }
     ],
-    "expect": { "button": "Pack Loppers" }
+    "expect": { "button": "Rename Pewter" }
   }
 }
 ```
 
-Use one to six actions, each with an exact accessible name. Use click on a
-button, fill on a text field or select on a dropdown. For select, supply the
-exact visible option label for cf-select or the option value for a native
-select. Supply value for fill and select only. Expect a button by accessible name or text by its
-exact visible string. The outcome must be absent before the last action and
-visible afterward. A step or expectation inside a single guest frame also has
-"guest": true. Use public synthetic inputs. Omit the probe if no meaningful
-check is possible. Exclude selectors, scripts, file operations, navigation,
-time dependencies and network or model calls. Keep every native test and gap
-assessment independent of the probe.
+Use one to six actions. Each must target one enabled control by its exact
+accessible name at that step. Use click for a button, fill for a text field
+and select for a dropdown. Supply value for fill and select only. For select
+use the exact visible option label for cf-select or the option value for a
+native select. Add `"guest": true` to each step or expectation inside a
+single guest frame.
+
+In expect, use `button` for an exact accessible name or `text` for an exact
+visible string. Check that the outcome is absent immediately before the final
+action and visible exactly once afterward. Avoid repeated labels, unchanged
+controls and text already shown by an earlier step. Exclude selectors,
+scripts, file operations, navigation, timing dependencies, network requests
+and model calls.

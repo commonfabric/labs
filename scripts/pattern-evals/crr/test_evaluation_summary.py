@@ -1,7 +1,10 @@
 """Join browser results to the right repeat while retaining native failures."""
+import json
+import re
 import unittest
 from unittest.mock import patch
 
+import browser_smoke
 import gates
 import run_crr as runner
 
@@ -67,13 +70,36 @@ class EvaluationSummaryTests(unittest.TestCase):
             ([], "eval_prompt.md", False),
             (["--prepare-browser"], "prompt.md", False),
             (["--browser-smoke"], "repair_prompt.md", False),
+            (["--visual-judge"], "evolution_prompt.md", False),
             (["--prepare-browser"], "eval_prompt.md", True),
+            (["--browser-smoke"], "eval_prompt.md", True),
             (["--visual-judge"], "eval_prompt.md", True),
         ]:
-            with self.subTest(flags=flags, prompt=prompt), \
-                    patch.object(runner, "probe_access", return_value=dict(passed=True)), \
-                    patch.object(gates, "execute", return_value=dict(passed=True, stderr="\ntokens used\n3,456\n")) as call:
-                result = runner.agent(runner.options(flags), tools, runner.HERE, prompt)
+            probe = dict(passed=True)
+            reply = dict(passed=True, stderr="\ntokens used\n3,456\n")
+            with (
+                self.subTest(flags=flags, prompt=prompt),
+                patch.object(runner, "probe_access", return_value=probe),
+                patch.object(gates, "execute", return_value=reply) as call,
+            ):
+                options = runner.options(flags)
+                result = runner.agent(options, tools, runner.HERE, prompt)
                 self.assertIn("--no-subagents", call.call_args.args[0])
-                self.assertEqual("browserProbe" in call.call_args.kwargs["prompt"], requested)
+                prompt_text = call.call_args.kwargs["prompt"]
+                self.assertEqual("browserProbe" in prompt_text, requested)
                 self.assertEqual(result["tokens_used"], 3456)
+                if requested:
+                    native = runner.read(runner.HERE / prompt)
+                    self.assertIn(native, prompt_text)
+                    self.check_probe_examples(prompt_text)
+
+    def check_probe_examples(self, prompt):
+        examples = re.findall(r"```json\s+(.*?)```", prompt, re.S)
+        probes = [json.loads(e) for e in examples if '"browserProbe"' in e]
+        self.assertTrue(probes)
+        for notes in probes:
+            self.assertIsInstance(notes["unexpressible"], list)
+            self.assertIsInstance(notes["nativeFellBackToGuest"], bool)
+            report = {"phases": {"eval_test": {"notes": notes}}}
+            self.assertEqual(browser_smoke.validated_probe(report),
+                             {"probe": notes["browserProbe"]})
