@@ -377,7 +377,7 @@ impl Pattern {
         self.history.last().is_some_and(|h| h.0 == signer) && self.until > now() / 1000 * 1000
     }
     fn discover(&self, offers: &[&str]) {
-        let mut body = json!({"identity":key(99).did().as_str(),"socket":"/ws","offers":offers});
+        let mut body = json!({"identity":key(99).did().as_str(),"socket":"/ws","offers":offers,"requires":["base"]});
         let host = self.listener.local_addr().unwrap().to_string();
         sign_description(&key(99), &host, &mut body).unwrap();
         let (mut stream, _) = self.listener.accept().unwrap();

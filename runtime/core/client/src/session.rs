@@ -12,10 +12,10 @@ use commonfabric_core_identity::{
     verify_sign1,
 };
 use commonfabric_core_protocol::session::{
-    self, ClientKind, Control, Further, Limits, Open, Routing,
+    self, ClientKind, Control, Further, Limits, Open, Refused, Routing,
 };
 use commonfabric_core_protocol::{
-    lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, WRITE_BOUND},
+    lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, WRITE_BOUND, missing},
     lifecycle::{open_proof, renew_bytes, verify_description, welcome_bytes},
     protocol::{Refusal, ServerMessage},
 };
@@ -228,8 +228,28 @@ async fn discover(authority: &str, tls: bool, config: &ClientConfig) -> Result<J
         .header("host", authority)
         .body(Full::default())?;
     let mut body = response_json(http(authority, tls, config, request).await?).await?;
+    // A deployment that requires a feature this client lacks may sign its
+    // description in a form the client cannot read, so the requirement is
+    // checked first, as the deployment would check the client's `open`
+    // (CONN-7).
+    let requires: Vec<String> = serde_json::from_value(body["requires"].clone())
+        .map_err(|_| "Invalid description requirements")?;
+    let absent = missing(&requires, &UNDERSTANDS.map(String::from));
+    if !absent.is_empty() {
+        return Err(refusal(Refused::UpdateRequired, absent, None).into());
+    }
     verify_description(authority, &mut body)?;
     Ok(body)
+}
+
+/// The features this client lists as understood in every `open`.
+const UNDERSTANDS: [&str; 5] = ["base", "d52", D52_COMPACT, WRITE_BOUND, LOCK_EDITS];
+
+fn refusal(reason: Refused, features: Vec<String>, retry_after_ms: Option<u32>) -> Failure {
+    Failure(json!({
+        "status": "refused", "reason": reason, "features": features,
+        "retry_after_ms": retry_after_ms
+    }))
 }
 
 fn wake_body(
@@ -277,11 +297,7 @@ fn control(bytes: &[u8]) -> Result<Option<Control>> {
             reason,
             features,
             retry_after_ms,
-        }) => Err(Failure(json!({
-            "status": "refused", "reason": reason, "features": features,
-            "retry_after_ms": retry_after_ms
-        }))
-        .into()),
+        }) => Err(refusal(reason, features, retry_after_ms).into()),
         Some(Control::Closing {
             reason,
             retry_after_ms,
@@ -774,13 +790,7 @@ impl Opening {
         let requires_write_bound = actor.acts_for && actor.scope.reads.is_some();
         let open = Control::Open(Open {
             kind: ClientKind::Row,
-            understands: vec![
-                "base".into(),
-                "d52".into(),
-                D52_COMPACT.into(),
-                WRITE_BOUND.into(),
-                LOCK_EDITS.into(),
-            ],
+            understands: UNDERSTANDS.map(String::from).into(),
             requires: if requires_write_bound {
                 vec!["base".into(), D52_COMPACT.into(), WRITE_BOUND.into()]
             } else {
@@ -1182,7 +1192,7 @@ mod wake_tests {
         let source =
             crate::parse_lenient(&format!("cf://example.com/{}", server.did()), None).unwrap();
         let worker = std::thread::spawn(move || {
-            let mut description = json!({"identity":server.did().as_str()});
+            let mut description = json!({"identity":server.did().as_str(),"requires":["base"]});
             commonfabric_core_protocol::lifecycle::sign_description(
                 &server,
                 &host,
