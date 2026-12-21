@@ -649,72 +649,82 @@ export const FabriChat = pattern(
                 discloses={[title]}
                 oncf-submit={retitleThread(s)}
               />
-              <cf-vscroll flex showScrollbar snapToBottom>
-                <div>
-                  {all.filter((m) => m === root).concat(
-                    all.filter((m) => m.root === root).slice(-100),
-                  ).map((m) => (
-                    <div>
-                      <MessageRow content={bubble(m, viewer)} />
-                      {m.root !== undefined && m.status === "live" && (
-                        <div>
-                          {m.stamp}
-                          <button
-                            type="button"
-                            discloses={[m.stamp]}
-                            onClick={() => toggle({ message: m, emoji: "👍" })}
-                          >
-                            👍 {likes.get(m) ?? 0}
-                          </button>
-                          <button
-                            type="button"
-                            discloses={[m.stamp]}
-                            onClick={() => toggle({ message: m, emoji: "❤️" })}
-                          >
-                            ❤️ {hearts.get(m) ?? 0}
-                          </button>
-                          {owner && (!direct || m.body?.author === viewer) && (
+              {all.filter((m) => m === root).map((_thread) => (
+                <cf-vscroll flex showScrollbar snapToBottom>
+                  <div>
+                    {all.filter((m) =>
+                      m === root
+                    ).concat(
+                      all.filter((m) =>
+                        m.root === root
+                      ).slice(-100),
+                    ).map((m) => (
+                      <div>
+                        <MessageRow content={bubble(m, viewer)} />
+                        {m.root !== undefined && m.status === "live" && (
+                          <div>
+                            {m.stamp}
                             <button
                               type="button"
-                              onClick={() => act({ target: m, mode: "strip" })}
+                              discloses={[m.stamp]}
+                              onClick={() =>
+                                toggle({ message: m, emoji: "👍" })}
                             >
-                              Obliterate reply
+                              👍 {likes.get(m) ?? 0}
                             </button>
-                          )}
-                        </div>
-                      )}
-                      {m.root !== undefined && m.status === "live" &&
-                        m.body?.author === viewer && (
-                        <div>
-                          <button
-                            type="button"
-                            onClick={() => act({ mode: "edit", target: m })}
-                          >
-                            Edit reply
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => act({ mode: "delete", target: m })}
-                          >
-                            Delete reply
-                          </button>
-                        </div>
-                      )}
-                      {m.status === "live" && m.file !== undefined && (
-                        <FilePreview name={m.file.name} file={m.file.file} />
-                      )}
-                      {m.status === "live" && m.card !== undefined && (
-                        <div style="margin-left:48px;margin-top:8px">
-                          {m.card.item !== undefined && (
-                            <span>{m.card.item}</span>
-                          )}
-                          <Preview card={m.card} />
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </cf-vscroll>
+                            <button
+                              type="button"
+                              discloses={[m.stamp]}
+                              onClick={() =>
+                                toggle({ message: m, emoji: "❤️" })}
+                            >
+                              ❤️ {hearts.get(m) ?? 0}
+                            </button>
+                            {owner && (!direct || m.body?.author === viewer) &&
+                              (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    act({ target: m, mode: "strip" })}
+                                >
+                                  Obliterate reply
+                                </button>
+                              )}
+                          </div>
+                        )}
+                        {m.root !== undefined && m.status === "live" &&
+                          m.body?.author === viewer && (
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() => act({ mode: "edit", target: m })}
+                            >
+                              Edit reply
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => act({ mode: "delete", target: m })}
+                            >
+                              Delete reply
+                            </button>
+                          </div>
+                        )}
+                        {m.status === "live" && m.file !== undefined && (
+                          <FilePreview name={m.file.name} file={m.file.file} />
+                        )}
+                        {m.status === "live" && m.card !== undefined && (
+                          <div style="margin-left:48px;margin-top:8px">
+                            {m.card.item !== undefined && (
+                              <span>{m.card.item}</span>
+                            )}
+                            <Preview card={m.card} />
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </cf-vscroll>
+              ))}
               <cf-textarea
                 aria-label="Thread reply"
                 value={s.replyDraft}

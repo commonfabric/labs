@@ -247,6 +247,24 @@ describe("CFVScroll", () => {
       observer.report();
       expect(container.scrollTop).toBe(400);
     });
+
+    it("snaps a replacement scroller to the bottom after scrolling up in the prior one", async () => {
+      const first = await vscrollWith({ snapToBottom: true });
+      await scrollTo(first.element, 300);
+      await scrollTo(first.element, 100);
+      first.element.append(div());
+      await settle();
+      expect(first.container.scrollTop).toBe(100);
+
+      first.element.remove();
+      const second = await vscrollWith({ snapToBottom: true });
+      second.observer.report();
+      expect(second.container.scrollTop).toBe(400);
+      layOut(second.container, { scrollHeight: 600, clientHeight: 100 });
+      second.element.append(div());
+      await settle();
+      expect(second.container.scrollTop).toBe(600);
+    });
   });
 
   describe("observing content", () => {

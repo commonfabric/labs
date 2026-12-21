@@ -1,6 +1,11 @@
 /** Checks the room's explicit participant list. */
 
-import { control, test } from "@commonfabric/pattern-language/test";
+import {
+  button,
+  control,
+  field,
+  test,
+} from "@commonfabric/pattern-language/test";
 
 import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { FabriChat } from "./main.tsx";
@@ -50,5 +55,42 @@ export const join =
       ada.sees(room.participants, [{ name: "Ada" }]),
       ada.sends(adaProfile.rename, { displayName: "Ada L." }),
       bea.sees(room.participants, [{ name: "Ada L." }]),
+    ];
+  });
+
+/** Switching directly between thread roots keeps the thread panel active and remounts its scroller. */
+export const threadSwitch =
+  test("switches directly from one thread root to another", (t) => {
+    const ada = t.owner("Ada");
+    const room = FabriChat({
+      attachments: [],
+      messages: [
+        {
+          room: "studio",
+          stamp: "10:00",
+          sent: 1,
+          replies: 0,
+          edited: false,
+          status: "live",
+        },
+        {
+          room: "studio",
+          stamp: "10:01",
+          sent: 2,
+          replies: 1,
+          edited: false,
+          status: "live",
+        },
+      ],
+    });
+    return [
+      ada.lacks(button("Close thread", room)),
+      ada.lacks(field("Thread reply", room)),
+      ada.presses(button("0 replies", room)),
+      ada.fills(field("Thread reply", room), "Draft for first"),
+      ada.presses(button("1 reply", room)),
+      ada.fills(field("Thread reply", room), "Draft for second"),
+      ada.presses(button("0 replies", room)),
+      ada.fills(field("Thread reply", room), "Back on first"),
     ];
   });
