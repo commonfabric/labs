@@ -139,7 +139,7 @@ pub struct Review {
 
 /// Encodes the fixed-width signing domain with little-endian wire integers.
 pub fn space_review_signing_bytes(review: &Review) -> Vec<u8> {
-    let mut bytes = b"cf-space-review/v1\0".to_vec();
+    let mut bytes = b"cf-space-review/v2\0".to_vec();
     bytes.extend(review.space_id);
     bytes.extend((review.verb_id as u32).to_le_bytes());
     bytes.extend(review.args_digest);
@@ -153,6 +153,11 @@ pub fn space_review_signing_bytes(review: &Review) -> Vec<u8> {
 #[derive(Clone, Debug)]
 pub struct ReviewEvidence {
     pub review: Review,
+    /// The session key's public key. A verifier checks it against the
+    /// session's signing key before it verifies the signature with it. The
+    /// signature does not cover it.
+    pub key: Vec<u8>,
+    /// The signature alone.
     pub signature: Vec<u8>,
 }
 

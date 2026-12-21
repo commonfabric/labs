@@ -115,7 +115,7 @@ mod native {
         space_instance::{SpaceMessageKind, admits_message, role},
         upgrade::{Error, UpgradeEngine, UpgradeEvent, UpgradeSpace, succession::*},
     };
-    use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_identity::{PublicKey, SigningKey};
     use commonfabric_core_ir::{identity::Id, plan::*};
     use commonfabric_core_kernel::succession::SuccessionSettings;
     use commonfabric_core_server::plans::ReviewCrypto as Host;
@@ -560,8 +560,16 @@ mod native {
         assert!(store.succession_history(f.key.lineage).unwrap().is_empty());
     }
 
-    fn sign(root: &PlanEndorsement, key: &SigningKey) -> SuccessionSignature {
-        key.try_sign(&root.signing_bytes()).unwrap()
+    /// Returns the signature alone and the key that made it.
+    fn signed(key: &SigningKey, bytes: &[u8]) -> (SuccessionSignature, PublicKey) {
+        (key.try_sign(bytes).unwrap(), *key.public_key())
+    }
+
+    fn sign(root: &PlanEndorsement, key: &SigningKey) -> (SuccessionSignature, PublicKey) {
+        signed(
+            key,
+            &commonfabric_core_identity::cose::to_be_signed(&root.signing_bytes()),
+        )
     }
 
     fn trust(f: &Fixture, path: &Path) {
@@ -601,7 +609,7 @@ mod native {
                 signer: key.did().digest(),
                 bundle_hash: None,
             }
-            .sign(|bytes| key.try_sign(bytes).unwrap())
+            .sign(|bytes| signed(key, bytes))
             .unwrap()
         };
         let reopen = |check: &dyn Fn(&UpgradeSpace<'_>)| {
@@ -674,10 +682,7 @@ mod native {
             let mut hop = link(first, second, &issuer, lineage).claim;
             hop.bundle_hash = Some(f.files.record("v1").unwrap().bundle_hash);
             space
-                .record_succession(
-                    &Host,
-                    &hop.sign(|bytes| issuer.try_sign(bytes).unwrap()).unwrap(),
-                )
+                .record_succession(&Host, &hop.sign(|bytes| signed(&issuer, bytes)).unwrap())
                 .unwrap();
             action(&space, &direct, off, false);
             space
@@ -716,7 +721,12 @@ mod native {
                     .revoke_endorsement(
                         &Host,
                         &root,
-                        &other.try_sign(&root.revocation_bytes()).unwrap()
+                        &signed(
+                            &other,
+                            &commonfabric_core_identity::cose::to_be_signed(
+                                &root.revocation_bytes()
+                            )
+                        )
                     )
                     .is_err()
             );
@@ -736,7 +746,10 @@ mod native {
                 .revoke_endorsement(
                     &Host,
                     &root,
-                    &issuer.try_sign(&root.revocation_bytes()).unwrap(),
+                    &signed(
+                        &issuer,
+                        &commonfabric_core_identity::cose::to_be_signed(&root.revocation_bytes()),
+                    ),
                 )
                 .unwrap();
             revoked(&space);

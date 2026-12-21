@@ -47,11 +47,12 @@ impl VerifiedSigner {
     pub fn verify(
         crypto: &dyn SessionCrypto,
         signer: [u8; 32],
+        public_key: &[u8],
         payload: &[u8],
         signature: &[u8],
     ) -> Option<Self> {
         crypto
-            .verify_principal(&signer, payload, signature)
+            .verify_principal(&signer, public_key, payload, signature)
             .then_some(Self(signer))
     }
 

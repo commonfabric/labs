@@ -290,7 +290,7 @@ struct Submission {
 #[derive(Default)]
 pub struct BatchOptions<'a> {
     /// Detached signatures for calls whose sanitized log omits the wire envelope.
-    pub signatures: BTreeMap<u64, Vec<u8>>,
+    pub signatures: BTreeMap<u64, crate::log::LoggedSignature>,
     /// Verified invocation keys indexed by this submission's ingress IDs.
     pub signer_keys: BTreeMap<u64, Box<commonfabric_core_identity::PublicKey>>,
     pub coarse_time_ms: i64,
@@ -768,9 +768,11 @@ impl<'a> Sequencer<'a> {
         } else {
             return Err(Error::Format("Conflicting signer sources"));
         };
-        if options.signatures.iter().any(|(id, s)| {
-            !signer_keys.contains_key(id) || s.len() != commonfabric_core_identity::SIGNATURE_LEN
-        }) {
+        if options
+            .signatures
+            .keys()
+            .any(|id| !signer_keys.contains_key(id))
+        {
             return Err(Error::Format("Invalid event signature"));
         }
         self.validate_inputs(&mut events, &mut options)?;
@@ -1047,9 +1049,12 @@ impl<'a> Sequencer<'a> {
     ) -> Result<()> {
         if events.len() > self.state.limits.max_events
             || events.iter().fold(0_usize, |bytes, event| {
-                bytes
-                    .saturating_add(event.byte_len())
-                    .saturating_add(options.signatures.get(&event.ingress).map_or(0, Vec::len))
+                bytes.saturating_add(event.byte_len()).saturating_add(
+                    options
+                        .signatures
+                        .get(&event.ingress)
+                        .map_or(0, |_| crate::log::LoggedSignature::CARRIED_BYTES),
+                )
             }) > self.state.limits.max_bytes
         {
             return Err(Error::Format(

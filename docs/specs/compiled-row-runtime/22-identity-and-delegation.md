@@ -26,17 +26,79 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
 
 ### Principals
 
-- **IDENT-1.** A principal is the identifier of an ML-DSA-65 key. A
-  _self-describing signature_ by a principal is that 1,952-byte key
-  identifier followed by its 3,309-byte ML-DSA-65 signature, as the hybrid
-  identity specification (`docs/specs/hybrid-identity.md`) defines an
-  ML-DSA-65 identifier and an ML-DSA-65 principal's signature; on an
+- **IDENT-1.** A principal is the identifier of an ML-DSA-65 key, where
+  the hybrid identity specification (`docs/specs/hybrid-identity.md`)
+  defines the ML-DSA-65 identifier. A signature by a principal is the raw
+  3,309-byte ML-DSA-65 signature and nothing else. A statement that has to
+  supply its signer's 1,952-byte public key carries the key as a field of
+  its own. A record that stands alone holds its signed statement in a
+  `COSE_Sign1` of RFC 9052, in the single encoding
+  [CONN-8](17-connection-and-compatibility.md#opening-a-session) gives
+  one: tagged, with the algorithm alone in its protected header and an
+  empty unprotected header. A delegation, a revocation, a release
+  statement, an upgrade record, a succession statement, an endorsement of
+  a plan and its revocation, the evidence of a reviewed space verb, and the
+  evidence of a gesture each carry their statement as the payload. The
+  evidence of a reviewed installation and the genesis of a space leave the
+  payload out, as the proof of an `open` and the signature of a `welcome`
+  do. The signature covers the `Sig_structure` of the header and the
+  payload with no external data. The signer's key is never inside the
+  `COSE_Sign1`. Where the record supplies it, the key follows as a byte
+  string of its own, and no byte string holds a key followed by its
+  signature. A reader accepts each length in its shortest form and in no
+  other, so a signed statement has one sequence of bytes and one digest.
+  A JSON document that carries a signature (a server's description,
+  [CONN-3](17-connection-and-compatibility.md#the-server-description), and the seal of a harness
+  export, [RUN-18](28-harness-runs-and-records.md)) holds it as a JSON Web
+  Signature of RFC 7515, in the flattened serialization with the payload
+  left out: `protected` is `{"alg":"ML-DSA-65"}` in base64url, the `jwk` of
+  `header` is the signer's key as a JSON Web Key with the `alg`, `kty` and
+  `pub` of RFC 9964 alone, written in that order, and `signature` is the raw signature in
+  base64url. The signature covers the JWS Signing Input of that protected
+  header and the statement the document gives it, so what is signed names
+  the algorithm, and the key stays outside the signed bytes. A reader
+  accepts `protected` in that one spelling and base64url without padding,
+  and refuses a header or a key that has another member or names another
+  algorithm.
+  Where a message refers to a key that it does not carry, it names the key
+  by its _thumbprint_ (RFC 9679): the SHA-256 digest of the key's
+  `COSE_Key` with the key type, the algorithm and the public key alone, as
+  RFC 9964 lays them out. A principal's identifier is a different digest of
+  the same key and names the principal everywhere else. On an
   authenticated session or in a space's batch log, a _key-indexed session
   signature_ pairs a `session_slot` ([CONN-26](17-connection-and-compatibility.md))
   or `signer_id` ([STORE-86](06-store-and-commit.md)) with the same raw
-  3,309-byte ML-DSA-65 signature verified against the bound ML-DSA-65 key
-  ([CLIENT-112](09-client-and-rendering.md), D52). One identity library
-  implements both representations, in TypeScript and in Rust, and each
+  signature verified against the bound ML-DSA-65 key
+  ([CLIENT-112](09-client-and-rendering.md), D52). A key-indexed session
+  signature covers the `Sig_structure` of a `COSE_Sign1` whose detached
+  payload is the statement the message gives it, so what is signed names
+  the algorithm. A message carries the signature alone, and a space's log
+  stores it inside that `COSE_Sign1`. Every signature is made
+  under the empty ML-DSA context, where that specification signs in the
+  context of the signer's identifier, and a signature made in that context
+  is refused outside the stored records named below. The one statement
+  this engine signs in that context, with the key ahead
+  of the signature, is a request to the pattern index
+  ([TOOL-34](27-tool-providers.md)), which this engine makes and never
+  verifies. A delegation, a revocation, a release statement and an upgrade
+  record in the earlier version of their format hold the statement under
+  its earlier purpose, then the signer's key, then a signature made in
+  that context. A server reads such a record from its own store, and
+  takes one that another server serves or forwards from its store. It
+  verifies the record as that version was signed and keeps its bytes, so
+  the digest that names the record is unchanged, and it logs once that it
+  did so. A server takes none from a client: the delegations of an `open`
+  and a statement that a client submits for recording are in the current
+  form alone, and a revocation in the current form revokes a delegation in
+  either. A client reads a release statement that a server serves in
+  either form, and verifies it the same way. Where the engine reads a stored succession
+  statement or endorsement in an earlier version of its format, or a replay
+  record that names its signer by a digest of the key's bytes, it refuses
+  the record and logs a warning that says so. The signed
+  bytes do not name the signer for the signature's
+  sake: the signer is the key the signature verifies with, and its
+  identifier is derived from that key. One identity library
+  signs and verifies, in TypeScript and in Rust, and each
   implementation reads that specification's vectors. The server, the core's
   hosts, and every client this repository ships verify signatures and
   statements with that library and with no other code. A space's identifier
@@ -51,13 +113,17 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   evidence of a gesture, and in a server's description. Every key that the
   engine or a client of it makes is an ML-DSA-65 key: a person's, a
   device's, a space's, a profile's, an agent's, and a deployment's.
-  Statements that open an exchange or outlast one (`open`, a genesis, a
-  delegation, a revocation, and a server's description) carry
-  self-describing signatures by their principal's key, while session
-  events, installing `save` messages, batch seals, and gesture evidence
-  carry key-indexed signatures by the session's authenticated signing key
-  (IDENT-4, CLIENT-112). No limit on the length of a field or a message is
-  below what `open` needs for a chain of four delegations
+  Statements that open an exchange or outlast one (a genesis, a
+  delegation, a revocation, and a server's description) carry their
+  signer's public key beside the signature, as IDENT-1 lays the two out.
+  `open` carries the signing key's public key and its signature as
+  separate fields, and names by its thumbprint a key the connection has
+  presented
+  ([CONN-8](17-connection-and-compatibility.md#opening-a-session)).
+  Session events, installing `save` messages, batch seals, and gesture
+  evidence carry key-indexed signatures by the session's authenticated
+  signing key (IDENT-4, CLIENT-112). No limit on the length of a field or
+  a message is below what `open` needs for a chain of four delegations
   ([IDENT-7](#a-delegation)).
 - **IDENT-2.** A principal is a person, a profile, an agent, or a service.
   The identifier does not say which, and no check reads the kind. The four
@@ -91,7 +157,24 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   | Kind | `represents`, `acts-for`, or `reads-for` (IDENT-24) |
   | Scope | What the delegation covers (IDENT-6) |
   | Not before, expires | The times between which it holds |
-  | Signature | By the issuer's key (IDENT-1) |
+  | Signature | By the issuer's key (IDENT-1), alone |
+  | Issuer's key | The public key that the issuer's identifier is derived from. The signature does not cover it |
+
+  The statement is the purpose `cf-row/delegation-v2` and every part
+  ahead of the signature. A delegation is a `COSE_Sign1` that carries the
+  statement (IDENT-1), and the signature covers its `Sig_structure`. A
+  verifier derives an identifier from the
+  issuer's key and refuses the delegation where that identifier differs
+  from the issuer, then verifies the signature with that key.
+
+  A delegation is stored, recorded, and passed on as that `COSE_Sign1` and
+  then its issuer's key. In `open`, on a connection that has the key, it is
+  sent without the key
+  ([CONN-8](17-connection-and-compatibility.md#opening-a-session)). A
+  revocation (IDENT-18) and a release statement
+  ([Lifecycle and migration](13-lifecycle-and-migration.md)) end the same
+  way, with the signature alone and then the signer's key, under the
+  purposes `cf-row/revocation-v2` and `cf-row/follow-v2`.
 
 - **IDENT-6.** A scope has these parts, and each bounds what the
   delegation conveys:
@@ -130,7 +213,8 @@ struct Delegation {
     scope: Scope,
     not_before: u64,
     expires: Option<u64>, // None only in a control statement
-    signature: Signature,
+    issuer_key: PublicKey, // the identifier of which is `issuer`
+    signature: Signature, // without the key
 }
 
 struct Scope {
@@ -381,7 +465,13 @@ social space, and a profile exists so that it does not.
   specification, and a file of delegations, chains, control statements,
   and revocations, each with the result a verifier returns, are verified
   by the Rust library and by the TypeScript library with equal results.
-  Every refused vector differs from an accepted one in one part.
+  Every refused vector differs from an accepted one in one part. Among the
+  refused are a delegation and a revocation that another key than the
+  issuer's signed, a delegation whose signature covers the same parts
+  under another purpose, and one signed in the ML-DSA context of the
+  issuer's identifier. Of that specification's signatures, each library
+  accepts the one made under the empty context and refuses the one made
+  in the context of the signer's identifier.
 - **T-IDENT-2. Chains.** A chain is refused when a link has a wider list
   of spaces, a higher role, a verb its predecessor lacks, a looser bound
   on reads, a later expiry, a predecessor that forbids further delegation,
@@ -446,7 +536,7 @@ social space, and a profile exists so that it does not.
   delegation, a revocation, evidence of a gesture, and a server's
   description: a signature by an ML-DSA-65 principal is accepted, and a bare
   Ed25519 signature, a signature in the bound form with a valid binding, and
-  an ML-DSA-65 signature made as another principal with the same key are
+  an ML-DSA-65 signature made in the ML-DSA context of an identifier are
   each refused. Wherever an identifier is text (an address, the
   configuration, `open`, a delegation), the identifier of an Ed25519 key is
   refused, and a genesis whose signing key does not hash to the space's

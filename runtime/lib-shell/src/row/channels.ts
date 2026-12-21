@@ -109,10 +109,10 @@ export function hostChannel(origin: string, bindings: HostBindings) {
         }
         if (
           !used && message.kind === "delegate" &&
-          exact(message, "kind", "space", "delegate", "proof") &&
+          exact(message, "kind", "space", "key", "signature") &&
           typeof message.space === "string" &&
-          typeof message.delegate === "string" &&
-          message.proof instanceof Uint8Array
+          message.key instanceof Uint8Array &&
+          message.signature instanceof Uint8Array
         ) {
           used = true;
           const statement = await bindings.device.delegate(
@@ -120,8 +120,8 @@ export function hostChannel(origin: string, bindings: HostBindings) {
               origin,
               challenge,
               space: message.space,
-              delegate: message.delegate,
-              proof: message.proof.slice(),
+              key: message.key.slice(),
+              signature: message.signature.slice(),
               lifetimeMs: bindings.lifetimeMs,
             },
             bindings.prompt,

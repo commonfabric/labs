@@ -35,13 +35,16 @@ pub struct SpendReceipt {
     pub position: u64,
     pub claim: ConsumedClaim,
     pub request_id: [u8; 32],
+    /// The authority's public key. The signature does not cover it.
+    pub key: Vec<u8>,
+    /// The signature alone.
     pub signature: Vec<u8>,
 }
 
 impl SpendReceipt {
     fn payload(&self, did: &str) -> Vec<u8> {
         let mut bytes = statement(
-            b"cf-row-fence/spend/v1\0",
+            b"cf-row-fence/spend/v2\0",
             did,
             self.space_id,
             self.generation,
@@ -67,7 +70,7 @@ impl SpendReceipt {
         {
             return Err(FenceError::RequestMismatch);
         }
-        if !I::verify(did, &self.payload(did), &self.signature) {
+        if !I::verify(did, &self.key, &self.payload(did), &self.signature) {
             return Err(FenceError::InvalidSignature);
         }
         Ok(RemoteBasisEntry {
@@ -113,6 +116,7 @@ impl<I: FenceIdentity> AuthorityConsumer<I> {
             position: 0,
             claim: request.claim,
             request_id: request.request_id,
+            key: I::public_key(signer_key),
             signature: Vec::new(),
         };
         // Bind redeliveries to the admitted caller and every request field.

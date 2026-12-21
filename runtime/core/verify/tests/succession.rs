@@ -3,9 +3,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
-use commonfabric_core_identity::{
-    MlDsa65Did, PrincipalSignature, SigningKey, verify_principal_signature,
-};
+use commonfabric_core_identity::{PublicKey, Signature, SigningKey, verify_signature};
 use commonfabric_core_ir::plan::{LineageId, PlanHash, SuccessionStatement};
 use commonfabric_core_kernel::trusted::*;
 use commonfabric_core_verify::succession::{PlanSource, SuccessionChain, SuccessionError::*};
@@ -24,15 +22,25 @@ fn public(seed: u8) -> Key {
     SigningKey::from_seed(&[seed; 32]).did().digest()
 }
 
-fn sign(seed: u8, bytes: &[u8]) -> PrincipalSignature {
-    SigningKey::from_seed(&[seed; 32]).try_sign(bytes).unwrap()
+/// Returns the signature alone and the key that made it.
+fn sign(seed: u8, bytes: &[u8]) -> (Signature, PublicKey) {
+    let key = SigningKey::from_seed(&[seed; 32]);
+    (key.try_sign(bytes).unwrap(), *key.public_key())
 }
 
 struct Host;
 
 impl SessionCrypto for Host {
-    fn verify_principal(&self, key: &Key, bytes: &[u8], signature: &[u8]) -> bool {
-        verify_principal_signature(MlDsa65Did::from_digest(*key).as_str(), bytes, signature).is_ok()
+    fn verify_principal(
+        &self,
+        key: &Key,
+        public_key: &[u8],
+        bytes: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        public_key.try_into().is_ok_and(|public_key| {
+            verify_signature(public_key, bytes, signature).is_ok_and(|did| did.digest() == *key)
+        })
     }
 
     fn decode(&self, payload: &str) -> Option<Evidence> {
@@ -197,20 +205,22 @@ fn t_life_15_checks_signed_lineage_and_bundle_against_both_source_records() {
 fn t_label_32_rejects_forgery_tampering_and_a_signature_in_the_gesture_domain() {
     let valid = link(P0, P1, 1);
     let mut forged = valid.clone();
-    forged.signature = sign(2, &valid.claim.signing_bytes().unwrap());
+    (forged.signature, forged.key) = sign(2, &valid.claim.to_be_signed().unwrap());
     let mut tampered = valid.clone();
-    tampered.signature[commonfabric_core_identity::PUBLIC_KEY_LEN] ^= 1;
+    tampered.signature[0] ^= 1;
     let mut stripped = valid.clone();
     stripped.claim.bundle_hash = None;
     let mut gesture = valid.clone();
     let bytes = valid.claim.signing_bytes().unwrap();
-    gesture.signature = sign(
+    (gesture.signature, gesture.key) = sign(
         1,
-        &[
-            b"cf-gesture\n".as_slice(),
-            bytes.strip_prefix(b"cf-succession\n").unwrap(),
-        ]
-        .concat(),
+        &commonfabric_core_identity::cose::to_be_signed(
+            &[
+                b"cf-gesture\n".as_slice(),
+                bytes.strip_prefix(b"cf-succession-v2\n").unwrap(),
+            ]
+            .concat(),
+        ),
     );
     for bad in [forged, tampered, stripped, gesture] {
         let chain = SuccessionChain {
@@ -346,11 +356,8 @@ impl Transaction for Review<'_> {
 
 fn review(trust: PlanTrust<'_>, current: PlanSource, reviewed: PlanSource) -> Result<(), Refusal> {
     let payload = hex(&reviewed.plan_hash.0);
-    let signature = sign(
-        4,
-        &[b"cf-gesture\n".as_slice(), payload.as_bytes()].concat(),
-    )
-    .to_vec();
+    let (signature, key) = sign(4, &SignedGesture::to_be_signed(&payload));
+    let (signature, key) = (signature.to_vec(), key.to_vec());
     let mut tx = Review {
         current,
         trust,
@@ -366,7 +373,11 @@ fn review(trust: PlanTrust<'_>, current: PlanSource, reviewed: PlanSource) -> Re
             owning_row: "row",
             action_node: "confirm",
             now: 2,
-            gesture: Some(&SignedGesture { payload, signature }),
+            gesture: Some(&SignedGesture {
+                payload,
+                key,
+                signature,
+            }),
             presence: None,
         },
     );

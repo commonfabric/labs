@@ -127,10 +127,15 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
         "user_inputs": {}, "nonce": record.nonce, "gesture_time": record.issued_at,
     })
     .to_string();
-    let signature = SigningKey::from_seed(&[2; 32])
-        .try_sign(format!("cf-gesture\n{payload}").as_bytes())?
+    let key = SigningKey::from_seed(&[2; 32]);
+    let signature = key
+        .try_sign(&SignedGesture::to_be_signed(&payload))?
         .to_vec();
-    let signed = SignedGesture { payload, signature };
+    let signed = SignedGesture {
+        payload,
+        key: key.public_key().to_vec(),
+        signature,
+    };
     let template = super::application::TemplateAction {
         contract: commonfabric_core_ir::plan::UiContract {
             action: "Confirm".into(),
@@ -476,6 +481,7 @@ fn confirmation(
     let (review, render) = rendered(peer, message)?;
     let proof = SignedGesture {
         payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
+        key: peer.verified.public_key.as_deref()?.to_vec(),
         signature: peer.verified.reviewed_signature(message)?,
     };
     let evidence: trusted::Evidence = serde_json::from_str(&proof.payload).ok()?;
@@ -575,15 +581,19 @@ struct GestureCrypto<'a> {
 }
 
 impl trusted::SessionCrypto for GestureCrypto<'_> {
-    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
+    fn verify_principal(
+        &self,
+        key: &[u8; 32],
+        public_key: &[u8],
+        bytes: &[u8],
+        signature: &[u8],
+    ) -> bool {
         if let Some(proof) = self.verified
-            && let Some(payload) = bytes.strip_prefix(b"cf-gesture\n")
+            && bytes == SignedGesture::to_be_signed(&proof.payload)
         {
-            return *key == self.principal
-                && signature == proof.signature
-                && payload == proof.payload.as_bytes();
+            return *key == self.principal && signature == proof.signature;
         }
-        ReviewCrypto.verify_principal(key, bytes, signature)
+        ReviewCrypto.verify_principal(key, public_key, bytes, signature)
     }
     fn decode(&self, payload: &str) -> Option<trusted::Evidence> {
         ReviewCrypto.decode(payload)
@@ -818,10 +828,20 @@ pub(super) struct SpaceProof<'a> {
 }
 
 impl trusted::SessionCrypto for SpaceProof<'_> {
-    fn verify_principal(&self, key: &[u8; 32], payload: &[u8], signature: &[u8]) -> bool {
+    fn verify_principal(
+        &self,
+        key: &[u8; 32],
+        _public_key: &[u8],
+        payload: &[u8],
+        signature: &[u8],
+    ) -> bool {
         *key == self.peer.session.session_signing_key
             && payload
-                == commonfabric_core_exec::space_instance::space_review_signing_bytes(&self.review)
+                == commonfabric_core_identity::cose::to_be_signed(
+                    &commonfabric_core_exec::space_instance::space_review_signing_bytes(
+                        &self.review,
+                    ),
+                )
             && signature == self.envelope.signature
             && self.peer.verified.public_key.as_deref().is_some_and(|key| {
                 self.envelope
@@ -954,6 +974,15 @@ impl SpaceProof<'_> {
     pub(super) fn evidence(&self) -> commonfabric_core_exec::space_instance::ReviewEvidence {
         commonfabric_core_exec::space_instance::ReviewEvidence {
             review: self.review,
+            // A session with no key gives an empty one, which no
+            // signature verifies with.
+            key: self
+                .peer
+                .verified
+                .public_key
+                .as_deref()
+                .map(|key| key.to_vec())
+                .unwrap_or_default(),
             signature: self.envelope.signature.clone(),
         }
     }

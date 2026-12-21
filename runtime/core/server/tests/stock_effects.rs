@@ -525,7 +525,7 @@ fn verify_compiled(path: &Path, site: &commonfabric_core_exec::outbox::derived::
 }
 async fn signed_socket(addr: SocketAddr, signer: u8) -> Socket {
     use commonfabric_core_abi::session::{ClientKind, Control, Open};
-    use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_bytes};
+    use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_proof};
     use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 
     let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
@@ -550,11 +550,9 @@ async fn signed_socket(addr: SocketAddr, signer: u8) -> Socket {
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [8; 16],
-        signing_key: key(signer).did().to_string(),
-        signature: key(signer)
-            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()
-            .to_vec(),
+        keys: vec![],
+        signing_key: key(signer).public_key().to_vec(),
+        signature: open_proof(&key(signer), &nonce, &identity, &addr.to_string()).unwrap(),
         chain: vec![],
         scope: None,
         client: None,
@@ -618,12 +616,10 @@ async fn create_plan_root(
         first_owner: principal().0,
         created_at_ms: 7,
         root: Some(lineage),
+        space_key: vec![],
         signature: vec![],
     };
-    genesis.signature = key(signer)
-        .try_sign(&genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    genesis.sign(&key(signer)).unwrap();
     let create = Create {
         request_id: 1,
         genesis,

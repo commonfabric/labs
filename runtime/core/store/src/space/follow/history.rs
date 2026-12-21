@@ -102,7 +102,7 @@ impl Store {
                         (Some(bytes), Some(statement)) => {
                             let admission: ReleaseAdmission = decode(&bytes)?;
                             admission.check(
-                                &SignedStatement::decode(&statement)
+                                &SignedStatement::decode_stored(&statement)
                                     .map_err(|_| Error::Format("Invalid admitted upgrade"))?,
                             )?;
                             if encode(&admission)? != bytes {
@@ -132,7 +132,7 @@ impl Store {
             writer.write_op(|db| {
                 for change in &history.changes[current.changes.len()..] {
                     if let Change::Upgrade(bytes) | Change::AdmittedUpgrade(bytes, _) = change {
-                        let signed = SignedStatement::decode(bytes)
+                        let signed = SignedStatement::decode_stored(bytes)
                             .map_err(|_| Error::Format("Invalid restored record"))?;
                         let Statement::Upgrade(record) = &signed.statement else {
                             return Err(Error::Format("Expected restored upgrade"));
@@ -178,7 +178,7 @@ pub(super) fn apply(db: &Database, seq: u64, change: Change) -> Result<()> {
     let detail = match &change {
         Change::Upgrade(_) => None,
         Change::AdmittedUpgrade(bytes, admission) => {
-            let signed = SignedStatement::decode(bytes)
+            let signed = SignedStatement::decode_stored(bytes)
                 .map_err(|_| Error::Format("Invalid admitted upgrade"))?;
             admission.check(&signed)?;
             Some(encode(admission)?)
@@ -243,7 +243,7 @@ pub(super) fn apply(db: &Database, seq: u64, change: Change) -> Result<()> {
             [id],
         )?,
         Change::Upgrade(bytes) | Change::AdmittedUpgrade(bytes, _) => {
-            let record = SignedStatement::decode(&bytes)
+            let record = SignedStatement::decode_stored(&bytes)
                 .map_err(|_| Error::Format("Invalid upgrade record"))?;
             let Statement::Upgrade(u) = record.statement else {
                 return Err(Error::Format("Expected upgrade record"));

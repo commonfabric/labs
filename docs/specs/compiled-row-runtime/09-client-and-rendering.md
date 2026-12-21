@@ -859,7 +859,9 @@ collaboration were compared against the real-time targets:
   `save`, LIFE-66) carries an inline 3,309-byte ML-DSA-65 signature by the
   session's signing key, referencing `session_slot` (`CONN-26`,
   [IDENT-1](22-identity-and-delegation.md#principals)) so the 1,952-byte
-  public key is never repeated per message. An ordinary event signs
+  public key is never repeated per message. The signature covers the
+  `Sig_structure` that IDENT-1 gives a key-indexed session signature, and
+  the statement below is its payload. An ordinary event signs
   `"cf-event-v2\0"` (an event from a guest frame signs
   `"cf-guest-event-v2\0"` with the frame's cumulative taint label,
   LABEL-107) over `session_anchor` (CONN-26), the 32-byte `space_digest`
@@ -901,6 +903,12 @@ collaboration were compared against the real-time targets:
   evidence without a fresh gesture by the person.
 - **CLIENT-65.** The shell produces evidence on activation of a control
   drawn from a verified template or on a separate confirmation (CLIENT-90).
+  The browser cancels a direct pointer or Space press when the mounted
+  control, owning row or disclosed slice (values, labels and provenance)
+  changes between press and activation, even if the original value
+  returns. Unrelated deliveries leave the press valid. On reconnect,
+  the browser refuses direct activations until the subscription has
+  a confirmed view on the new connection.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
@@ -1735,8 +1743,11 @@ run in a native application in place of a browser.
   value outside the disclosure set, fail to compile, and a plan with the
   mark removed is rejected by the verifier. A trusted click or submit
   key signs the displayed binding directly. It sends one `event` and
-  zero pre-flight messages. A scripted activation supplies no proof. When the
-  disclosed title changes before the gesture commits, the action is
+  zero pre-flight messages. A scripted activation supplies no proof.
+  Changing the disclosed title while the pointer or Space key is down
+  cancels the press without signing or clearing the draft. A new press
+  succeeds. When the disclosed title changes after signing and before
+  the gesture commits, the action is
   refused and the client is given the new title; when the title is changed
   and changed back to the disclosed value, or when a non-disclosed field
   on the same row changes, the action commits. An event whose payload

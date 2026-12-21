@@ -9,6 +9,7 @@ default = ["search"]
 search = ["commonfabric-core-oplib/search"]
 
 [dependencies]
+commonfabric-core-cose = { path = "../cose" }
 commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text"] }
 hmac = "0.12"
 sha2 = "0.10"

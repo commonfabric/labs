@@ -583,8 +583,9 @@ fn create(n: u8) -> Vec<u8> {
         created_at_ms: 7,
         root: None,
         signature: vec![],
+        space_key: vec![],
     };
-    genesis.signature = key(n).try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+    genesis.sign(&key(n)).unwrap();
     Create {
         request_id: 1,
         genesis,
@@ -649,7 +650,7 @@ async fn signed(
     let nonce = Nonce::decode(&route.exchange(review.encode().unwrap()).await)
         .unwrap()
         .nonce;
-    let mut evidence = space_review_signing_bytes(&core::Review {
+    let evidence = space_review_signing_bytes(&core::Review {
         space_id: target.0,
         verb_id: verb.id(),
         args_digest: content_hash(&verb.arguments()),
@@ -657,7 +658,13 @@ async fn signed(
         gesture_time_ms: now() as i64,
         surface: ReviewSurface::Terminal,
     });
-    evidence.extend(key(1).try_sign(&evidence).unwrap());
+    let signature = key(1).try_sign_cose(&evidence).unwrap();
+    let evidence = commonfabric_core_identity::cose::SignedRecord {
+        statement: &evidence,
+        signature: &signature,
+        key: key(1).public_key(),
+    }
+    .encode();
     event(target, n, verb, Some(evidence))
 }
 
@@ -847,7 +854,7 @@ fn signed_invocation(n: u8, anchor: [u8; 32], target: Target, verb: &SpaceVerb<'
     let payload = signed
         .payload(anchor, None, commonfabric_core_identity::sha256)
         .unwrap();
-    signed.signature = key(n).try_sign(&payload).unwrap()[1952..].to_vec();
+    signed.signature = key(n).try_sign_cose(&payload).unwrap().to_vec();
     signed.encode().unwrap()
 }
 
@@ -1699,8 +1706,9 @@ fn rooted(root: &Path, n: u8, plan: &ExecutablePlan) -> [u8; 32] {
         created_at_ms: 7,
         root: Some(plan.header.lineage),
         signature: vec![],
+        space_key: vec![],
     };
-    genesis.signature = key(n).try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+    genesis.sign(&key(n)).unwrap();
     let policy = CreationPolicy {
         creators: [(did(&id(1)), 4)].into(),
         ..Default::default()
@@ -2257,8 +2265,9 @@ fn a_router_attributes_streams_only_to_a_principal_acting_as_itself() {
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [8; 16],
-        signing_key: key(signer).did().to_string(),
-        signature: key(signer).try_sign(&statement).unwrap().to_vec(),
+        keys: vec![],
+        signing_key: key(signer).public_key().to_vec(),
+        signature: key(signer).try_sign1(&statement).unwrap(),
         chain,
         scope,
         client: None,
@@ -2274,7 +2283,7 @@ fn a_router_attributes_streams_only_to_a_principal_acting_as_itself() {
         Err(Refused::Authentication)
     );
     let mut forged = open(1, vec![], None);
-    forged.signing_key = key(2).did().to_string();
+    forged.signing_key = key(2).public_key().to_vec();
     assert_eq!(
         verify_routed_open(&forged, &statement),
         Err(Refused::Authentication)
@@ -2546,8 +2555,9 @@ async fn a_failed_write_guard_finish_never_acknowledges_committed() {
         created_at_ms: now(),
         root: None,
         signature: vec![],
+        space_key: vec![],
     };
-    genesis.signature = key(11).try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+    genesis.sign(&key(11)).unwrap();
     let req = commonfabric_core_abi::space::Create {
         request_id: 99,
         genesis,
@@ -2602,8 +2612,9 @@ async fn evicted_spaces_credit_per_creator_quota_over_host_lifetime() {
         created_at_ms: now(),
         root: None,
         signature: vec![],
+        space_key: vec![],
     };
-    g12.signature = key(12).try_sign(&g12.signing_bytes()).unwrap().to_vec();
+    g12.sign(&key(12)).unwrap();
     let req12 = commonfabric_core_abi::space::Create {
         request_id: 1,
         genesis: g12,
@@ -2985,8 +2996,7 @@ async fn require_session_binding_accepts_opn1_open_proof_and_refuses_mismatches(
 
     let make_opn1 = |signer: &SigningKey, auth: &str| {
         let statement = open_bytes(&challenge_nonce, &router_did, auth);
-        let full_sig = signer.try_sign(&statement).unwrap();
-        let detached = &full_sig[commonfabric_core_identity::PUBLIC_KEY_LEN..];
+        let detached = &signer.try_sign_cose(&statement).unwrap();
         SessionBinding::encode_open_proof(
             &router_did,
             auth,
@@ -3110,8 +3120,7 @@ async fn require_session_binding_accepts_opn1_open_proof_and_refuses_mismatches(
     {
         let dev_authority = format!("dev.{authority}");
         let statement = open_bytes(&challenge_nonce, &router_did, &dev_authority);
-        let full_sig = client_key.try_sign(&statement).unwrap();
-        let detached = &full_sig[commonfabric_core_identity::PUBLIC_KEY_LEN..];
+        let detached = &client_key.try_sign_cose(&statement).unwrap();
         let shifted_router_did = format!("{router_did}dev.");
         let shifted_anchor = commonfabric_core_identity::session_anchor(
             &shifted_router_did,
@@ -3351,8 +3360,7 @@ async fn require_session_binding_accepts_portless_opn1_authority_against_443_hos
     };
     let make_opn1 = |auth: &str| {
         let statement = open_bytes(&challenge_nonce, &router_did, auth);
-        let full_sig = client_key.try_sign(&statement).unwrap();
-        let detached = &full_sig[commonfabric_core_identity::PUBLIC_KEY_LEN..];
+        let detached = &client_key.try_sign_cose(&statement).unwrap();
         SessionBinding::encode_open_proof(
             &router_did,
             auth,
@@ -3476,8 +3484,7 @@ async fn routed_browser_shell_delegated_engine_session_and_rejections() {
             public_key: Box::new(*signer.public_key()),
         };
         let statement = open_bytes(&challenge_nonce, &router_did, auth);
-        let full_sig = signer.try_sign(&statement).unwrap();
-        let detached = &full_sig[commonfabric_core_identity::PUBLIC_KEY_LEN..];
+        let detached = &signer.try_sign_cose(&statement).unwrap();
         let proof = SessionBinding::encode_open_proof(
             &router_did,
             auth,
@@ -3516,8 +3523,9 @@ async fn routed_browser_shell_delegated_engine_session_and_rejections() {
             created_at_ms: 7,
             root: None,
             signature: vec![],
+            space_key: vec![],
         };
-        genesis.signature = signer.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        genesis.sign(&signer).unwrap();
         let reply = route
             .exchange(
                 Create {
@@ -3606,11 +3614,9 @@ async fn routed_browser_shell_delegated_engine_session_and_rejections() {
             created_at_ms: 7,
             root: None,
             signature: vec![],
+            space_key: vec![],
         };
-        genesis.signature = key(sp_seed)
-            .try_sign(&genesis.signing_bytes())
-            .unwrap()
-            .to_vec();
+        genesis.sign(&key(sp_seed)).unwrap();
         let reply = route
             .exchange(
                 Create {
@@ -3709,7 +3715,7 @@ export const Page = pattern((_s:PatternState<{}>)=>({
             let payload = signed
                 .payload(person_anchor, None, commonfabric_core_identity::sha256)
                 .unwrap();
-            signed.signature = person_key.try_sign(&payload).unwrap()[1952..].to_vec();
+            signed.signature = person_key.try_sign_cose(&payload).unwrap().to_vec();
             signed.encode().unwrap()
         };
         let reply = owner_route.exchange(save_msg).await;
@@ -3785,7 +3791,7 @@ export const Page = pattern((_s:PatternState<{}>)=>({
             let payload = signed
                 .payload(person_anchor, None, commonfabric_core_identity::sha256)
                 .unwrap();
-            signed.signature = person_key.try_sign(&payload).unwrap()[1952..].to_vec();
+            signed.signature = person_key.try_sign_cose(&payload).unwrap().to_vec();
             signed.encode().unwrap()
         };
         let frame = FrameMessage::decode_batch(&owner_route.exchange(inst_msg).await)

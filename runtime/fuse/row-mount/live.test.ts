@@ -5,18 +5,25 @@ import {
   decodeControl,
   decodeServerMessage,
   encodeControl,
+  joseToBeSigned,
+  jws,
   type Open,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { withDeployment } from "../../client/conformance/mod.ts";
-import { didFromDigest, SigningKey } from "../../client/src/identity/mod.ts";
+import {
+  descriptionStatement,
+  didFromDigest,
+  PUBLIC_KEY_LENGTH,
+  SIGNATURE_LENGTH,
+  SigningKey,
+} from "../../client/src/identity/mod.ts";
 import { openRowPeer, RowMountVfs, rowServer, selectRowMount } from "./mod.ts";
 
 describe("row mount connections", () => {
   it("presents the supplied links and read scope without retrying a refused open", async () => {
     const key = new SigningKey(), deployment = new SigningKey();
-    const encoder = new TextEncoder();
     const opens: Open[] = [];
     const peer = Deno.serve({
       hostname: "127.0.0.1",
@@ -27,11 +34,12 @@ describe("row mount connections", () => {
       if (pathname === "/.well-known/cf-server") {
         const body = { identity: deployment.did, socket: "/socket" };
         const signature = deployment.sign(
-          encoder.encode(
-            "cf-row/description\0" + host + "\0" + JSON.stringify(body),
-          ),
+          joseToBeSigned(descriptionStatement(host, body)),
         );
-        return Response.json({ ...body, signature: signature.toHex() });
+        return Response.json({
+          ...body,
+          ...jws(signature, deployment.publicKey),
+        });
       }
       const { socket, response } = Deno.upgradeWebSocket(request, {
         protocol: "cf-row-v1",
@@ -63,14 +71,28 @@ describe("row mount connections", () => {
       return response;
     });
     try {
-      const chain = ["abcd", "1234"];
+      // A supplied link ends with the byte string of its issuer's key,
+      // which `open` carries apart from the link.
+      const links = [1, 2].map((fill) =>
+        Uint8Array.of(
+          ...new Uint8Array(4 + SIGNATURE_LENGTH).fill(fill),
+          ...Uint8Array.fromHex("5907a0"),
+          ...new Uint8Array(PUBLIC_KEY_LENGTH).fill(fill),
+        )
+      );
+      const chain = links.map((link) => link.toHex());
       await expect(
         openRowPeer("http://127.0.0.1:" + peer.addr.port, key, deployment.did, [
           key.did,
         ], { chain, spaces: [deployment.did], role: "reader" }),
       ).rejects.toThrow("authentication");
       expect(opens).toHaveLength(1);
-      expect(opens[0].chain.map((link) => link.toHex())).toEqual(chain);
+      expect(opens[0].chain.map((link) => link.toHex())).toEqual(
+        links.map((link) => link.subarray(0, -PUBLIC_KEY_LENGTH - 3).toHex()),
+      );
+      expect(opens[0].keys?.map((key) => key.toHex())).toEqual(
+        links.map((link) => link.subarray(-PUBLIC_KEY_LENGTH).toHex()),
+      );
       const scope = new TextDecoder().decode(opens[0].scope);
       expect(scope).toContain(key.did);
       expect(scope).toContain(deployment.did);

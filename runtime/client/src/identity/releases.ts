@@ -9,21 +9,36 @@ import {
   MAX_FRAME_BYTES,
 } from "../protocol/binary.ts";
 import {
+  coseRecord,
+  coseRecordLength,
+  readCoseRecord,
+} from "../protocol/cose.ts";
+import {
   decodeDelegation,
+  decodeStoredDelegation,
   type Delegation,
+  earlierRecord,
   encodeDelegation,
   verifyChain,
 } from "./delegation.ts";
 import {
   parseDid,
-  PRINCIPAL_SIGNATURE_LENGTH,
+  PUBLIC_KEY_LENGTH,
+  SIGNATURE_LENGTH,
   type SigningKey,
-  verifyPrincipalSignature,
+  verifyCose,
+  verifyEarlierSignature,
 } from "./principal.ts";
 
 const utf8 = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const domain = utf8.encode("cf-row/follow\0");
+const domain = utf8.encode("cf-row/follow-v2\0");
+
+/** The purpose of a statement in the earlier version of the format. */
+const earlierDomain = utf8.encode("cf-row/follow\0");
+
+/** Size of the key and the signature that end a record of that version. */
+const earlierSuffixLength = PUBLIC_KEY_LENGTH + SIGNATURE_LENGTH;
 const kinds = [
   "release",
   "retract",
@@ -186,13 +201,24 @@ export interface UpgradeRecord extends Head {
 /** Publication or server statement before signing. */
 export type Statement = PublicationStatement | UpgradeRecord;
 
-/** Statement and fixed-width principal proof. */
+/** Statement, its signature, and the key that made the signature. */
 export interface SignedStatement {
-  /** Fields covered by the proof. */
+  /** Fields covered by the signature. */
   statement: Statement;
 
-  /** ML-DSA-65 public key and signature. */
+  /** The signer's ML-DSA-65 public key. The signature does not cover it. */
+  key: Bytes;
+
+  /** The ML-DSA-65 signature alone. */
   signature: Bytes;
+
+  /**
+   * Present on a record of the earlier version of the format, which a server
+   * serves from its store: the statement under the earlier purpose, then the
+   * key, then a signature made in the context of the signer's identifier. No
+   * client submits one.
+   */
+  earlier?: true;
 }
 
 function check(valid: boolean): asserts valid {
@@ -223,8 +249,12 @@ function text(value: string) {
   return utf8.encode(value);
 }
 
-/** Returns the exact payload to sign, rejecting noncanonical fields. */
-export function statementBytes(s: Statement) {
+/**
+ * Returns the exact payload to sign, rejecting noncanonical fields. With
+ * `earlier`, returns the statement of a record of the earlier version, which
+ * differs in its purpose.
+ */
+export function statementBytes(s: Statement, earlier = false) {
   const w = new FrameWriter("payload");
   const did = (v: string) => {
     check(!!parseDid(v));
@@ -238,7 +268,7 @@ export function statementBytes(s: Statement) {
     w.bool(v !== undefined);
     if (v !== undefined) hash(v);
   };
-  w.bytes(domain);
+  w.bytes(earlier ? earlierDomain : domain);
   w.u8(kinds.indexOf("action" in s ? s.action.kind : "upgrade"));
   did("action" in s ? s.publisher : s.server);
   did("action" in s ? s.sourceSpace : s.space);
@@ -340,7 +370,11 @@ export function statementBytes(s: Statement) {
     w.u64(s.position);
   }
   const bytes = w.finish();
-  check(bytes.length + PRINCIPAL_SIGNATURE_LENGTH <= MAX_FRAME_BYTES);
+  check(
+    (earlier
+      ? bytes.length + earlierSuffixLength
+      : coseRecordLength(bytes.length)) <= MAX_FRAME_BYTES,
+  );
   return bytes;
 }
 
@@ -349,16 +383,35 @@ export function signStatement(
   statement: Statement,
   key: SigningKey,
 ): SignedStatement {
-  return { statement, signature: key.sign(statementBytes(statement)) };
+  return {
+    statement,
+    key: key.publicKey,
+    signature: key.signCose(statementBytes(statement)),
+  };
 }
 
-/** Appends the fixed-size proof to the canonical payload. */
+/**
+ * Writes the `COSE_Sign1` that carries the canonical payload, and then the
+ * signer's key. A record of the earlier version is written as it was read.
+ */
 export function encodeStatement(s: SignedStatement) {
-  check(s.signature.length === PRINCIPAL_SIGNATURE_LENGTH);
-  const w = new FrameWriter("payload");
-  w.bytes(statementBytes(s.statement));
-  w.bytes(s.signature);
-  return w.finish();
+  check(
+    s.signature.length === SIGNATURE_LENGTH &&
+      s.key.length === PUBLIC_KEY_LENGTH,
+  );
+  if (s.earlier) {
+    return earlierRecord(statementBytes(s.statement, true), s.key, s.signature);
+  }
+  return coseRecord(statementBytes(s.statement), s.signature, s.key);
+}
+
+/** Returns the parts of a record, which `encodeStatement()` wrote. */
+function open(bytes: Bytes) {
+  try {
+    return readCoseRecord(bytes);
+  } catch {
+    throw new TypeError("Invalid release statement");
+  }
 }
 
 /** Reads a publication body at its envelope's kind. */
@@ -408,10 +461,39 @@ function readAction(r: FrameReader, kind: typeof kinds[number]): ReleaseAction {
   }
 }
 
-/** Reads one canonical envelope, rejecting malformed and trailing bytes. */
+/**
+ * Reads one canonical envelope in the current form, rejecting malformed and
+ * trailing bytes.
+ */
 export function decodeStatement(bytes: Bytes): SignedStatement {
-  const r = new FrameReader(bytes, "payload");
-  check(equal(r.bytes(domain.length), domain));
+  return readStatement(bytes, false);
+}
+
+/**
+ * Reads an envelope that a server serves from its store, in the current form
+ * or in that of the earlier version.
+ */
+export function decodeStoredStatement(bytes: Bytes): SignedStatement {
+  return readStatement(bytes, true);
+}
+
+function readStatement(bytes: Bytes, stored: boolean): SignedStatement {
+  const earlier = stored &&
+    earlierDomain.every((byte, index) => bytes[index] === byte);
+  let parts;
+  if (earlier) {
+    const at = bytes.length - earlierSuffixLength;
+    check(at >= earlierDomain.length);
+    parts = {
+      payload: bytes.slice(0, at),
+      key: bytes.slice(at, at + PUBLIC_KEY_LENGTH),
+      signature: bytes.slice(at + PUBLIC_KEY_LENGTH),
+    };
+  } else parts = open(bytes);
+  const { payload, signature, key } = parts;
+  const purpose = earlier ? earlierDomain : domain;
+  const r = new FrameReader(payload, "payload");
+  check(equal(r.bytes(purpose.length), purpose));
   const kind = kinds[r.u8()];
   const did = () => decoder.decode(r.bytes(57));
   const authority = did(),
@@ -440,15 +522,23 @@ export function decodeStatement(bytes: Bytes): SignedStatement {
       lineage,
       number,
       previous: r.bool() ? r.bytes(32) : undefined,
-      chain: r.list(() => decodeDelegation(r.blob()), 4),
+      chain: r.list(
+        () => (stored ? decodeStoredDelegation : decodeDelegation)(r.blob()),
+        4,
+      ),
       action: readAction(r, kind),
     };
-  const result = { statement, signature: r.rest() };
+  const result: SignedStatement = {
+    statement,
+    signature,
+    key,
+    ...(earlier && { earlier: true as const }),
+  };
   check(equal(encodeStatement(result), bytes));
   return result;
 }
 
-/** Hashes the complete envelope, including its proof. */
+/** Hashes the complete envelope, including its signature and key. */
 export function statementDigest(s: SignedStatement): Bytes {
   return sha256(encodeStatement(s)).slice();
 }
@@ -465,7 +555,7 @@ export function verifyStatement(
   recordedAtMs: bigint,
 ) {
   const s = signed.statement;
-  const payload = statementBytes(s);
+  const payload = statementBytes(s, signed.earlier);
   check(
     s.number > 0n && recordedAtMs >= 0n &&
       recordedAtMs <= 0xffff_ffff_ffff_ffffn,
@@ -509,6 +599,10 @@ export function verifyStatement(
     );
     check(!authority.actsFor && authority.issuer === expected);
   } else check(!previous && s.server === expected);
-  check(verifyPrincipalSignature(signer, payload, signed.signature));
+  check(
+    signed.earlier
+      ? verifyEarlierSignature(signer, signed.key, payload, signed.signature)
+      : verifyCose(signed.key, payload, signed.signature) === signer,
+  );
   return true;
 }

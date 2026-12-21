@@ -16,7 +16,7 @@ pub const CREATED: u8 = 27;
 pub const REVIEW: u8 = 28;
 pub const NONCE: u8 = 29;
 
-pub use crate::session::PROOF_BYTES;
+pub use crate::session::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Genesis {
@@ -24,13 +24,30 @@ pub struct Genesis {
     pub first_owner: [u8; 32],
     pub root: Option<LineageId>,
     pub created_at_ms: u64,
+    /// The space's public key, which `space_id` is the digest of. The
+    /// signature does not cover it.
+    pub space_key: Vec<u8>,
+    /// A `COSE_Sign1` that [`crate::cose::sign1`] wrote, whose signature
+    /// that key made. Its payload is detached: it is
+    /// [`Genesis::signing_bytes`].
     pub signature: Vec<u8>,
 }
 
 impl Genesis {
     /// Excludes transport correlation and unknown extensions from the signature.
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut bytes = b"cf-space-genesis/v1\0".to_vec();
+        self.terms(b"cf-space-genesis/v2\0")
+    }
+
+    /// Returns the same terms under the purpose of the earlier version. A
+    /// server that registered a space under that version knows the space by
+    /// the digest of these bytes. No signature over them is accepted.
+    pub fn earlier_signing_bytes(&self) -> Vec<u8> {
+        self.terms(b"cf-space-genesis/v1\0")
+    }
+
+    fn terms(&self, purpose: &[u8]) -> Vec<u8> {
+        let mut bytes = purpose.to_vec();
         bytes.extend(self.space_id);
         bytes.extend(self.first_owner);
         bytes.push(u8::from(self.root.is_some()));
@@ -39,6 +56,39 @@ impl Genesis {
         }
         bytes.extend(self.created_at_ms.to_le_bytes());
         bytes
+    }
+
+    /// Signs these terms with the space's key, and records the key and the
+    /// signature.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sign(
+        &mut self,
+        key: &commonfabric_core_identity::SigningKey,
+    ) -> Result<(), commonfabric_core_identity::IdentityError> {
+        self.signature = key.try_sign1(&self.signing_bytes())?;
+        self.space_key = key.public_key().to_vec();
+        Ok(())
+    }
+
+    /// Verifies the signature with the space's key, which has to be the key
+    /// `space_id` is the digest of, and returns that key.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn verify(
+        &self,
+    ) -> Result<commonfabric_core_identity::PublicKey, commonfabric_core_identity::IdentityError>
+    {
+        use commonfabric_core_identity::IdentityError;
+        let key = self
+            .space_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| IdentityError::InvalidLength)?;
+        let signer =
+            commonfabric_core_identity::verify_sign1(&key, &self.signing_bytes(), &self.signature)?;
+        if signer.digest() != self.space_id {
+            return Err(IdentityError::KeyMismatch);
+        }
+        Ok(key)
     }
 }
 
@@ -100,7 +150,10 @@ fn reply(kind: u8, seq: u64, request_id: u32) -> Option<Writer> {
 impl Create {
     pub fn encode(&self) -> Option<Vec<u8>> {
         let g = &self.genesis;
-        if self.request_id == 0 || g.signature.len() != PROOF_BYTES {
+        if self.request_id == 0
+            || crate::cose::read_sign1(&g.signature).is_none()
+            || g.space_key.len() != PUBLIC_KEY_BYTES
+        {
             return None;
         }
         Writer::message(CREATE).tagged(&[
@@ -110,6 +163,7 @@ impl Create {
             g.root.as_ref().map_or(&[], |r| &r.0),
             &g.created_at_ms.to_le_bytes(),
             &g.signature,
+            &g.space_key,
         ])
     }
 
@@ -117,8 +171,8 @@ impl Create {
         let (CREATE, r) = Reader::message(bytes).ok()? else {
             return None;
         };
-        let [id, space, owner, root, time, proof] = r.fields().ok()?;
-        if proof.len() != PROOF_BYTES {
+        let [id, space, owner, root, time, signature, key] = r.fields().ok()?;
+        if crate::cose::read_sign1(signature).is_none() || key.len() != PUBLIC_KEY_BYTES {
             return None;
         }
         Some(Self {
@@ -132,7 +186,8 @@ impl Create {
                     Some(LineageId(root.try_into().ok()?))
                 },
                 created_at_ms: u64::from_le_bytes(time.try_into().ok()?),
-                signature: proof.to_vec(),
+                space_key: key.to_vec(),
+                signature: signature.to_vec(),
             },
         })
     }
@@ -355,10 +410,15 @@ mod event {
         })
     }
 
-    /// Evidence carries the exact signed domain and all six fields before the proof.
+    /// Evidence is a `COSE_Sign1` that carries the exact signed domain and
+    /// all six fields, and then the signer's key.
     pub fn decode_evidence(bytes: &[u8]) -> Option<ReviewEvidence> {
-        let (signed, signature) = bytes.split_at_checked(bytes.len().checked_sub(PROOF_BYTES)?)?;
-        let mut r = Reader::payload(signed.strip_prefix(b"cf-space-review/v1\0")?);
+        let crate::cose::SignedRecord {
+            statement: signed,
+            signature,
+            key,
+        } = crate::cose::SignedRecord::read(bytes)?;
+        let mut r = Reader::payload(signed.strip_prefix(b"cf-space-review/v2\0")?);
         let review = Gesture {
             space_id: r.fixed().ok()?,
             verb_id: reviewed_verb(r.u32().ok()?)?,
@@ -375,6 +435,7 @@ mod event {
         };
         (space_review_signing_bytes(&review) == signed).then(|| ReviewEvidence {
             review,
+            key: key.to_vec(),
             signature: signature.to_vec(),
         })
     }

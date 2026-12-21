@@ -43,9 +43,10 @@ impl Client {
             first_owner: self.principal.digest(),
             root: root.map(LineageId),
             created_at_ms: now(),
+            space_key: vec![],
             signature: vec![],
         };
-        genesis.signature = signer.try_sign(&genesis.signing_bytes())?.to_vec();
+        genesis.sign(signer)?;
         self.remember_space_key(signer.public_key())?;
         let request = Create {
             request_id: self.request_id()?,
@@ -412,7 +413,7 @@ impl Client {
                 commonfabric_core_identity::sha256,
             )
             .map_err(|_| "Invalid reviewed action")?;
-        signed.signature = self.credentials.signer.try_sign(&payload)?[1952..].to_vec();
+        signed.signature = self.credentials.signer.try_sign_cose(&payload)?.to_vec();
         signed.encode().map_err(|_| "Invalid review proof".into())
     }
 }

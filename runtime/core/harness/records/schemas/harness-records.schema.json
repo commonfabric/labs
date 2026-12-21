@@ -2634,14 +2634,18 @@
       "type": "object"
     },
     "ExportSeal": {
-      "description": "A proof over the complete export, written last. The signer identifies the session key so a reader can compare it with a previously pinned key.",
+      "description": "A signature over the complete export, written last. The signer identifies the session key so a reader can compare it with a previously pinned key.\n\n`protected`, `header` and `signature` are the members of a JSON Web Signature (RFC 7515) in its flattened form. Its payload is detached: it is what [`ExportSeal::statement`] returns.",
       "properties": {
         "digest": {
           "$ref": "#/$defs/Digest",
           "description": "The last link of the chain over all files except this one."
         },
-        "proof": {
-          "description": "The principal signature in hexadecimal.",
+        "header": {
+          "$ref": "#/$defs/SealHeader",
+          "description": "The header the signature does not cover."
+        },
+        "protected": {
+          "description": "The header the signature covers, which names the algorithm, in base64url.",
           "type": "string"
         },
         "schema": {
@@ -2667,6 +2671,10 @@
           "$ref": "#/$defs/SessionId",
           "description": "The root session."
         },
+        "signature": {
+          "description": "The signature alone, in base64url.",
+          "type": "string"
+        },
         "signer": {
           "description": "The signing key's DID.",
           "type": "string"
@@ -2677,7 +2685,9 @@
         "session",
         "digest",
         "signer",
-        "proof"
+        "protected",
+        "header",
+        "signature"
       ],
       "type": "object"
     },
@@ -3379,6 +3389,29 @@
           "type": "object"
         }
       ]
+    },
+    "Jwk": {
+      "description": "A public key as a JSON Web Key (RFC 7517), with its required members alone, in the order of their names.",
+      "properties": {
+        "alg": {
+          "description": "The algorithm the key signs with.",
+          "type": "string"
+        },
+        "kty": {
+          "description": "The key type.",
+          "type": "string"
+        },
+        "pub": {
+          "description": "The public key, in base64url.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "alg",
+        "kty",
+        "pub"
+      ],
+      "type": "object"
     },
     "KeyedSession": {
       "description": "A session that a key of `connect` named.",
@@ -6010,6 +6043,19 @@
       "required": [
         "name",
         "revision"
+      ],
+      "type": "object"
+    },
+    "SealHeader": {
+      "description": "The header of a seal's signature that the signature does not cover.",
+      "properties": {
+        "jwk": {
+          "$ref": "#/$defs/Jwk",
+          "description": "The signing key. The signer's DID is derived from it."
+        }
+      },
+      "required": [
+        "jwk"
       ],
       "type": "object"
     },

@@ -4222,7 +4222,9 @@ fn review_expiring_in_the_writer_queue_requests_a_fresh_render() {
 
 /// The sequencer charges the detached signature and interns the key separately.
 fn submission_len(queued: usize, signed: Option<&SignedBy>) -> usize {
-    queued.saturating_add(signed.map_or(0, |proof| proof.signature.len()))
+    queued.saturating_add(signed.map_or(0, |_| {
+        commonfabric_core_store::log::LoggedSignature::CARRIED_BYTES
+    }))
 }
 
 /// The live caller authorizes the commit. On merge, the original branch
@@ -4932,21 +4934,18 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             understands: vec!["base".into()],
             requires: vec![],
             client_nonce: nonce,
-            signing_key: key.did().to_string(),
-            signature: key
-                .try_sign(&crate::lifecycle::open_bytes(
-                    &nonce,
-                    auth.identity(),
-                    authority,
-                ))
-                .unwrap()
-                .to_vec(),
+            keys: vec![],
+            signing_key: key.public_key().to_vec(),
+            signature: crate::lifecycle::open_proof(&key, &nonce, auth.identity(), authority)
+                .unwrap(),
             chain: vec![],
             scope: None,
             client: None,
         };
-        let (mut lease, Control::Welcome { renewal_nonce, .. }) =
-            auth.deployment.open(&nonce, authority, open, None).unwrap()
+        let (mut lease, Control::Welcome { renewal_nonce, .. }) = auth
+            .deployment
+            .open(&nonce, authority, open, None, &mut Default::default())
+            .unwrap()
         else {
             panic!()
         };
@@ -5000,7 +4999,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
         assert!(peer.active());
         if n == 1 {
             let sig = key
-                .try_sign(&crate::lifecycle::renew_bytes(&renewal_nonce))
+                .try_sign_cose(&crate::lifecycle::renew_bytes(&renewal_nonce))
                 .unwrap();
             lease.renew(&sig, 0).unwrap();
             assert!(!peer.active());

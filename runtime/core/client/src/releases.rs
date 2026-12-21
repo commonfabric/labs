@@ -186,14 +186,16 @@ impl Client {
             let mut proof = self.principal.digest().to_vec();
             proof.extend((now() + 3_600_000).to_le_bytes());
             let claim = [
-                b"cf-row/releases/viewer\0".as_slice(),
+                b"cf-row/releases/viewer-v2\0".as_slice(),
                 &self.deployment.digest(),
                 &space_id(&s.address)?,
                 &s.lineage,
                 &proof,
             ]
             .concat();
+            // The signature follows the claim, and the issuer's key follows it.
             proof.extend(self.credentials.signer.try_sign(&claim)?);
+            proof.extend(self.credentials.signer.public_key());
             args["viewerProof"] = json!(hex::encode(proof));
         }
         self.owner_call(base, "follow", args, id).await
@@ -242,7 +244,7 @@ impl Client {
                 let mut upgrades = Vec::new();
                 for record in records {
                     let bytes = hex::decode(record.as_str().ok_or("Missing upgrade bytes")?)?;
-                    let signed = SignedStatement::decode(&bytes)?;
+                    let signed = SignedStatement::decode_stored(&bytes)?;
                     verify_statement(&signed, None, &self.deployment, 0)?;
                     let Statement::Upgrade(u) = signed.statement else {
                         return Err("Expected upgrade".into());
@@ -340,7 +342,9 @@ impl Client {
         let previous = head
             .as_ref()
             .map(|row| -> Result<_> {
-                Ok(SignedStatement::decode(&hex::decode(field(row, "7")?)?)?)
+                Ok(SignedStatement::decode_stored(&hex::decode(field(
+                    row, "7",
+                )?)?)?)
             })
             .transpose()?;
         if previous.is_none() != audience.is_some() {

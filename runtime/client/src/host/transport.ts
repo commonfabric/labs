@@ -7,11 +7,14 @@ import {
   type SignedDescription,
 } from "../boot/reload.ts";
 import {
+  detachDelegation,
   didFromDigest,
   didFromPublicKey,
   parseDid,
+  proveOpen,
+  proveRenewal,
   type SigningKey,
-  verifyPrincipalSignature,
+  verifyWelcome,
 } from "../identity/mod.ts";
 import {
   checkedWelcome,
@@ -22,6 +25,7 @@ import {
   signInvocation,
   signSave,
 } from "../trusted/interaction.ts";
+import { rememberServerKey, welcomeServerKey } from "./session-sockets.ts";
 import { baselineMode } from "../protocol/binary.ts";
 import {
   type Bytes,
@@ -39,6 +43,7 @@ import {
   encodeResolution,
   type EndSession,
   type EventMessage,
+  openKeys,
   outcomeQuery,
   type Positions,
   type SavePattern,
@@ -498,8 +503,6 @@ export function socketWelcome(socket: WebSocket) {
   return welcomes.get(socket);
 }
 
-const utf8 = new TextEncoder();
-
 /** Resolves the signed endpoint and system lineages for one deployment. */
 export async function directoryEndpoint(
   origin: URL,
@@ -561,14 +564,6 @@ export async function sessionSocket(base: string, identity: string) {
   return (await directorySocket(base, identity)).socket;
 }
 
-function signed(domain: string, nonce: Bytes, suffix = "") {
-  return Uint8Array.of(
-    ...utf8.encode("cf-row/" + domain + "\0"),
-    ...nonce,
-    ...utf8.encode(suffix),
-  );
-}
-
 /** Authenticates a socket before exposing any row deliveries. Control messages
  * stay on this listener through renewal and termination. */
 export function authenticateSocket(
@@ -599,7 +594,7 @@ export function authenticateSocket(
       socket.send(
         encodeControl({
           kind: "renew",
-          signature: key.sign(signed("renew", renewalNonce)),
+          signature: proveRenewal(key, renewalNonce),
         }),
       );
     }, Math.floor(remaining / 2));
@@ -631,20 +626,15 @@ export function authenticateSocket(
         started = performance.now();
         serverTime = message.time;
         nonce = crypto.getRandomValues(new Uint8Array(16));
-        const signature = key.sign(
-          signed("open", message.nonce, identity + authority),
-        );
-        anchor = sessionAnchor(
-          identity,
-          message.nonce,
-          nonce,
-          signature.subarray(0, 1952),
-        );
+        const proof = proveOpen(key, message, authority);
+        const signingKey = key.publicKey;
+        anchor = sessionAnchor(identity, message.nonce, nonce, signingKey);
+        const links = (options.chain ?? []).map(detachDelegation);
         socket.send(encodeControl({
           kind: "open",
           clientNonce: nonce,
-          signingKey: key.did,
-          signature,
+          signingKey,
+          signature: proof,
           ...interactionFeatures(
             [
               ...(options.understands ?? ["base", "presence"]),
@@ -653,7 +643,9 @@ export function authenticateSocket(
             options.requires,
           ),
           scope: options.scope,
-          chain: options.chain ? [...options.chain] : [],
+          chain: links.map((link) => link.statement),
+          ...(links.length > 0 &&
+            { keys: openKeys(links.map((link) => link.issuerKey)) }),
           client: options.client,
           ...(options.core
             ? { clientKind: "engine" as const, core: options.core }
@@ -664,14 +656,17 @@ export function authenticateSocket(
       if (nonce && anchor && !active && message.kind === "welcome") {
         if (
           message.principal !== key.did ||
-          !verifyPrincipalSignature(
+          !verifyWelcome(
             identity,
-            signed("welcome", nonce, message.principal),
+            nonce,
+            message.principal,
+            welcomeServerKey(socket, message),
             message.serverSignature,
           )
         ) {
           throw new Error("Invalid deployment signature");
         }
+        rememberServerKey(socket, message);
         const binding = checkedWelcome(bytes, 0, anchor, message.offers);
         schedule(message.expires, message.renewalNonce);
         bindSigningSocket(socket, message, binding, key, options.spaceKeys);

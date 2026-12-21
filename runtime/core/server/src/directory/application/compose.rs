@@ -1843,9 +1843,10 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
             first_owner: id,
             root: None,
             created_at_ms: 0,
+            space_key: vec![],
             signature: vec![],
         };
-        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        genesis.sign(&key).unwrap();
         assert!(matches!(
             directory.create(PrincipalId(id), &genesis).unwrap(),
             CreateResult::Created { .. }

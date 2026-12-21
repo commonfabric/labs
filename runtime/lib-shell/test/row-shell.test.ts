@@ -1,5 +1,7 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import type { PendingEvents } from "../../client/src/host/pending-events.ts";
+import { changedReview } from "@commonfabric/client";
+import { refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
@@ -7,6 +9,7 @@ import { FakeTime } from "@std/testing/time";
 import { sha256 } from "@commonfabric/content-hash";
 import {
   type Bytes,
+  coseToBeSigned,
   decodeClientMessage,
   decodeControl,
   decodeSpaceMessage,
@@ -16,6 +19,9 @@ import {
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
+  joseToBeSigned,
+  jws,
+  readCoseSign1,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -28,13 +34,18 @@ import { RowDisconnected } from "../../client/src/driver/connection.ts";
 import {
   decodeDelegation,
   decodeRevocation,
+  descriptionStatement,
+  detachDelegation,
   encodeDelegation,
   fullScope,
   issueDelegation,
+  openStatement,
   SigningKey,
   verifyChain,
-  verifyPrincipalSignature,
+  verifyCose,
   verifyRevocation,
+  verifySignature,
+  welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import {
   browserDeployment,
@@ -96,13 +107,13 @@ function deployment(tamper = false) {
     identity: key.did,
   };
   const signature = key.sign(
-    encoder.encode(
-      "cf-row/description\0" + origin.host + "\0" + JSON.stringify(body),
-    ),
-  ).toHex();
+    joseToBeSigned(descriptionStatement(origin.host, body)),
+  );
   const data = new Map<string, Bytes>([[path, bytes], [
     "/.well-known/cf-server",
-    encoder.encode(JSON.stringify({ ...body, signature })),
+    encoder.encode(
+      JSON.stringify({ ...body, ...jws(signature, key.publicKey) }),
+    ),
   ]]);
   for (const file of manifest.files) data.set(file.path, files[file.name]);
   if (tamper) files["worker.js"][0] ^= 1;
@@ -160,11 +171,10 @@ async function handshake(root = new SigningKey()) {
           retryWindowMs: 1n,
           limits: { message: 65536, window: 1, eventsPerSecond: 1 },
           token: new Uint8Array(32),
-          serverSignature: key.sign(Uint8Array.of(
-            ...encoder.encode("cf-row/welcome\0"),
-            ...open.clientNonce,
-            ...encoder.encode(device.principal),
-          )),
+          serverKey: key.publicKey,
+          serverSignature: key.signCoseSign1(
+            welcomeStatement(open.clientNonce, device.principal),
+          ),
         },
         key.did,
         nonce,
@@ -323,6 +333,21 @@ function first(generation: bigint, subId = 1): FirstMessage {
 }
 
 describe("Compiled-row shell", () => {
+  it("explains a changed review and keeps server guard details private", () => {
+    expect(refusalMessage(changedReview)).toBe(
+      "The action changed. Review it and try again.",
+    );
+    expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
+      "The action could not be completed (guard).",
+    );
+    expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
+      "Choose a room",
+    );
+    expect(refusalMessage({ class: "policy" })).toBe(
+      "This action is not allowed by the space’s policy.",
+    );
+  });
+
   it("selects each presentation independently of data exports and declaration order", () => {
     const page = {
       kind: "found",
@@ -861,19 +886,17 @@ describe("Compiled-row shell", () => {
     }, browserSupport);
     const open = decodeControl(encodeControl(handshake.message));
     if (open.kind !== "open") throw new Error("Expected open");
-    expect(open.chain).toEqual(records);
-    expect(open.signingKey).toBe(device.did);
+    expect(open.chain).toEqual(
+      records.map((record) => detachDelegation(record).statement),
+    );
+    expect(open.keys).toEqual([root.publicKey]);
     expect(
-      verifyPrincipalSignature(
-        device.did,
-        Uint8Array.of(
-          ...encoder.encode("cf-row/open\0"),
-          ...nonce,
-          ...encoder.encode(server.did + origin.host),
-        ),
-        open.signature,
+      verifySignature(
+        open.signingKey,
+        coseToBeSigned(openStatement(nonce, server.did, origin.host)),
+        readCoseSign1(open.signature),
       ),
-    ).toBe(true);
+    ).toBe(device.did);
     const welcome = {
       kind: "welcome" as const,
       principal: root.did,
@@ -882,12 +905,9 @@ describe("Compiled-row shell", () => {
       retryWindowMs: 1n,
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
-      serverSignature: server.sign(
-        Uint8Array.of(
-          ...encoder.encode("cf-row/welcome\0"),
-          ...open.clientNonce,
-          ...encoder.encode(root.did),
-        ),
+      serverKey: server.publicKey,
+      serverSignature: server.signCoseSign1(
+        welcomeStatement(open.clientNonce, root.did),
       ),
     };
     expect(() => handshake.accept({ ...welcome, principal: device.did }))
@@ -896,12 +916,12 @@ describe("Compiled-row shell", () => {
     handshake.accept(bound);
     expect(() => handshake.accept(bound)).toThrow();
     expect(
-      verifyPrincipalSignature(
-        device.did,
-        Uint8Array.of(...encoder.encode("cf-row/renew\0"), ...nonce),
+      verifyCose(
+        device.publicKey,
+        Uint8Array.of(...encoder.encode("cf-row/renew-v2\0"), ...nonce),
         restored.renew(nonce).signature,
       ),
-    ).toBe(true);
+    ).toBe(device.did);
     expect(prompts).toBe(1);
     await restored.revoke(link.id, prompt, (verb, bytes) => {
       expect(verb).toBe("revoke-delegation");

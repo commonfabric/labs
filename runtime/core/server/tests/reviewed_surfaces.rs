@@ -33,7 +33,7 @@ use commonfabric_core_server::{
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
-        open_bytes,
+        open_proof,
     },
     protocol::*,
 };
@@ -134,10 +134,14 @@ async fn install(
 fn signed_gesture(payload: &serde_json::Value, signer: u8) -> SignedGesture {
     let payload = payload.to_string();
     let signature = key(signer)
-        .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+        .try_sign(&commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload))
         .unwrap()
         .to_vec();
-    SignedGesture { payload, signature }
+    SignedGesture {
+        payload,
+        key: key(signer).public_key().to_vec(),
+        signature,
+    }
 }
 
 fn sign(payload: &serde_json::Value, signer: u8) -> Vec<u8> {
@@ -207,10 +211,7 @@ async fn mount_source(
         let mut owner = server.connect(1).await;
         let mut space = genesis(10, 1, 7);
         space.genesis.root = Some(plan.header.lineage);
-        space.genesis.signature = key(10)
-            .try_sign(&space.genesis.signing_bytes())
-            .unwrap()
-            .to_vec();
+        space.genesis.sign(&key(10)).unwrap();
         let target = (id(10), create(&mut owner, &space).await);
         (owner, target)
     } else {
@@ -679,14 +680,19 @@ async fn a_review_nonce_is_single_use_across_binary_and_json_evidence() {
     let binary = gesture.encode_evidence();
     assert!(binary.len() < 6_000);
     let json = serde_json::to_vec(&json!({
-        "payload": gesture.payload, "signature": gesture.signature,
+        "payload": gesture.payload, "key": gesture.key, "signature": gesture.signature,
     }))
     .unwrap();
     assert!(json.len() > 18_000);
 
+    // The key ends the frame and the signature precedes it.
     let mut tampered = binary.clone();
     *tampered.last_mut().unwrap() ^= 1;
     refused(&invoke(&mut browser, action.message(14, Some(tampered))).await);
+    let mut tampered = binary.clone();
+    let end = tampered.len() - gesture.key.len() - 1;
+    tampered[end] ^= 1;
+    refused(&invoke(&mut browser, action.message(19, Some(tampered))).await);
     gesture.payload.push(' ');
     refused(
         &invoke(

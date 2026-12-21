@@ -2739,7 +2739,10 @@ fn save_source_fixture(
         install.with_signer(signer.map(|key| {
             Box::new(commonfabric_core_store::signers::SignedBy {
                 key: *key,
-                signature: vec![7; commonfabric_core_identity::SIGNATURE_LEN],
+                signature: commonfabric_core_store::log::LoggedSignature::new(
+                    &[7; commonfabric_core_identity::SIGNATURE_LEN],
+                )
+                .unwrap(),
             })
         })),
         None,
@@ -2858,7 +2861,9 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
         );
         assert_eq!(
             batch.events[0].signature,
-            Some(vec![7; commonfabric_core_identity::SIGNATURE_LEN])
+            commonfabric_core_store::log::LoggedSignature::new(
+                &[7; commonfabric_core_identity::SIGNATURE_LEN]
+            )
         );
         assert_eq!(
             db.read(|snapshot| commonfabric_core_store::signers::by_id(snapshot, id))

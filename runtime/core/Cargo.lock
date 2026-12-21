@@ -451,6 +451,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonfabric-core-cose"
+version = "0.0.0"
+
+[[package]]
 name = "commonfabric-core-exec"
 version = "0.0.0"
 dependencies = [
@@ -485,6 +489,7 @@ version = "0.0.0"
 dependencies = [
  "bip39",
  "bs58",
+ "commonfabric-core-cose",
  "fips204",
  "getrandom 0.4.4",
  "hex",
@@ -502,6 +507,7 @@ dependencies = [
 name = "commonfabric-core-ir"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-cose",
  "commonfabric-core-oplib",
  "hmac",
  "serde_json",
@@ -512,6 +518,7 @@ dependencies = [
 name = "commonfabric-core-kernel"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-cose",
  "hex",
  "http",
  "serde",
@@ -533,6 +540,7 @@ dependencies = [
 name = "commonfabric-core-protocol"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-cose",
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
@@ -606,6 +614,7 @@ version = "0.0.0"
 dependencies = [
  "arc-swap",
  "cc",
+ "commonfabric-core-cose",
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
@@ -984,7 +993,6 @@ dependencies = [
  "commonfabric-core-identity",
  "commonfabric-core-kernel",
  "harness-records",
- "hex",
  "rustix",
  "serde",
  "serde_json",

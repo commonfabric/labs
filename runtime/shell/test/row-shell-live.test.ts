@@ -16,6 +16,8 @@ import { deriveProtocolEventId } from "@commonfabric/pattern-language/home-steps
 import { parseAddressStrict } from "@commonfabric/client/address";
 import {
   type Bytes,
+  coseSign1,
+  coseToBeSigned,
   decodeResolution,
   decodeRows,
   decodeServerMessage,
@@ -514,7 +516,10 @@ async function createSpace(socket: WebSocket, owner: SigningKey) {
     requestId: 1,
     genesis: {
       ...genesis,
-      signature: key.sign(genesisSigningBytes(genesis)).toHex(),
+      spaceKey: key.publicKey.toHex(),
+      signature: coseSign1(
+        key.sign(coseToBeSigned(genesisSigningBytes(genesis))),
+      ).toHex(),
     },
   }));
   const reply = decodeSpaceMessage(await receive(socket));

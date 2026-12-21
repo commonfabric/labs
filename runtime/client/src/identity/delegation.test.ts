@@ -21,10 +21,11 @@ import {
   encodeScope,
   fullScope,
   issueDelegation,
-  PRINCIPAL_SIGNATURE_LENGTH,
+  PUBLIC_KEY_LENGTH,
   revokes,
   type Role,
   scopeWithin,
+  SIGNATURE_LENGTH,
   SigningKey,
   signRevocation,
   verifyChain,
@@ -33,6 +34,23 @@ import {
   verifyReadsFor,
   verifyRevocation,
 } from "./mod.ts";
+import {
+  COSE_KEY_ITEM_LENGTH,
+  coseRecord,
+  coseSign1WithLength,
+  coseToBeSigned,
+  readCoseRecord,
+} from "../protocol/cose.ts";
+
+// A proof that stands in for a record's signature and key holds both.
+const SIGNED_LENGTH = SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH;
+
+/** Returns where the payload of a record starts and ends in its bytes. */
+function payloadSpan(record: Uint8Array<ArrayBuffer>) {
+  const { payload } = readCoseRecord(record);
+  const end = coseSign1WithLength(payload.length) - 3 - SIGNATURE_LENGTH;
+  return { start: end - payload.length, end };
+}
 
 const links = {
   ...vectors.links,
@@ -52,7 +70,9 @@ function bytes(table: Record<string, string>, name: string, change?: string) {
     case undefined:
       return data;
     case "tampered":
-      data[data.length - 1] ^= 1;
+      // The last byte of the signature, which the key's byte string
+      // follows.
+      data[data.length - COSE_KEY_ITEM_LENGTH - 1] ^= 1;
       return data;
     case "trailing":
       return Uint8Array.fromHex(original + "00");
@@ -63,8 +83,19 @@ function bytes(table: Record<string, string>, name: string, change?: string) {
       if (change.startsWith("legacy")) {
         return Uint8Array.fromHex(proof[change.slice(6)]);
       }
-      return Uint8Array.fromHex(
-        original.slice(0, -2 * PRINCIPAL_SIGNATURE_LENGTH) + proof[change],
+      const other = Uint8Array.fromHex(proof[change]);
+      if (other.length === SIGNED_LENGTH) {
+        // Another signature and key take the record's places.
+        return coseRecord(
+          readCoseRecord(data).payload,
+          other.subarray(0, SIGNATURE_LENGTH),
+          other.subarray(SIGNATURE_LENGTH),
+        );
+      }
+      // A proof of another form follows the payload as it is.
+      return Uint8Array.of(
+        ...data.subarray(0, payloadSpan(data).end),
+        ...other,
       );
     }
   }
@@ -154,7 +185,9 @@ describe("delegation", () => {
         new Uint8Array(32).fill(vectors.keys.indexOf(link.issuer) + 1),
       );
       expect(encodeDelegation(link).toHex()).toBe(hex);
-      expect(key.sign(delegationBytes(link), true)).toEqual(link.signature);
+      expect(link.issuerKey).toEqual(key.publicKey);
+      expect(key.sign(coseToBeSigned(delegationBytes(link)), true))
+        .toEqual(link.signature);
     }
     for (const hex of Object.values(records)) {
       expect(
@@ -172,10 +205,10 @@ describe("delegation", () => {
       const link = decodeDelegation(wire);
       const key = new SigningKey(new Uint8Array(32).fill(signedBy + 1));
       expect(encodeDelegation(link)).toEqual(wire);
-      expect(delegationBytes(link)).toEqual(
-        wire.slice(0, -PRINCIPAL_SIGNATURE_LENGTH),
-      );
-      expect(key.sign(delegationBytes(link), true)).toEqual(link.signature);
+      expect(delegationBytes(link)).toEqual(readCoseRecord(wire).payload);
+      expect(link.issuerKey).toEqual(key.publicKey);
+      expect(key.sign(coseToBeSigned(delegationBytes(link)), true))
+        .toEqual(link.signature);
     }
   });
 
@@ -200,8 +233,8 @@ describe("delegation", () => {
     expect(read.readsForPrincipal).toBe(key.did);
 
     const wire = encodeDelegation(grant);
-    const kind = "cf-row/delegation\0".length + grant.id.length +
-      grant.issuer.length + grant.delegate.length;
+    const kind = payloadSpan(wire).start + "cf-row/delegation-v2\0".length +
+      grant.id.length + grant.issuer.length + grant.delegate.length;
     expect(wire[kind]).toBe(2);
     wire[kind] = 3;
     expect(() => decodeDelegation(wire)).toThrow();

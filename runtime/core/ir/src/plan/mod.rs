@@ -1343,15 +1343,20 @@ record! {
     }
 }
 
-/// ML-DSA-65 public key and signature on the portable succession wire.
-pub type SuccessionSignature = [u8; 5_261];
+/// An ML-DSA-65 signature, alone, on the portable succession wire.
+pub type SuccessionSignature = [u8; commonfabric_core_cose::SIGNATURE_BYTES];
+
+/// The ML-DSA-65 public key of the signer of a succession statement.
+pub type SuccessionKey = [u8; commonfabric_core_cose::KEY_BYTES];
 
 record! {
-    /// RULING-PENDING(LABEL-97). The signature covers the canonical claim
-    /// including its domain. Decoding alone establishes no trust.
+    /// RULING-PENDING(LABEL-97). The signature covers the `Sig_structure` of
+    /// the canonical claim including its domain, and the signer's key
+    /// follows the `COSE_Sign1`. Decoding alone establishes no trust.
     SuccessionStatement {
         claim: Succession,
         signature: SuccessionSignature,
+        key: SuccessionKey,
     }
 }
 

@@ -93,7 +93,7 @@ impl History {
             deprecation: None,
         };
         for record in records {
-            let signed = SignedStatement::decode(&record.bytes).ok()?;
+            let signed = SignedStatement::decode_stored(&record.bytes).ok()?;
             let digest = signed.digest().ok()?;
             let Statement::Publication(p) = signed.statement else {
                 return None;
@@ -934,7 +934,7 @@ pub(super) fn replacement_plan(
     actor: PrincipalId,
     bytes: &[u8],
 ) -> Option<(Target, u64, ExecutablePlan)> {
-    let Statement::Publication(p) = SignedStatement::decode(bytes).ok()?.statement else {
+    let Statement::Publication(p) = SignedStatement::decode_stored(bytes).ok()?.statement else {
         return None;
     };
     let Action::Deprecate {

@@ -8,7 +8,8 @@ import type { Page } from "playwright-core";
 
 import { sha256 } from "@commonfabric/content-hash";
 
-import { parseDid, verifyPrincipalSignature } from "../../src/identity/mod.ts";
+import { parseDid, verifySignature } from "../../src/identity/mod.ts";
+import { coseToBeSigned } from "../../src/protocol/cose.ts";
 import { ReviewBook } from "../../src/trusted/mod.ts";
 
 /** Checks the approved bytes, native cancel and substitution of either value. */
@@ -59,12 +60,12 @@ export async function reviewControl(page: Page, did: string, plan: string) {
     }
     if (!result) throw new Error("Missing confirmation");
     expect(
-      verifyPrincipalSignature(
-        did,
-        encoder.encode("cf-gesture\n" + result.payload),
+      verifySignature(
+        result.key,
+        coseToBeSigned(encoder.encode("cf-gesture\n" + result.payload)),
         result.signature,
       ),
-    ).toBe(true);
+    ).toBe(did);
     const payload = JSON.parse(result.payload);
     expect(payload.nonce).toBe(review.nonce);
     expect(payload.plan_hash).toBe(plan);

@@ -1,14 +1,30 @@
 //! Checks the shared hybrid identity corpus under the core's D30 policy.
 
 use commonfabric_core_identity::{
-    IdentityError, MlDsa65Did, PRINCIPAL_SIGNATURE_LEN, PUBLIC_KEY_LEN, SigningKey,
-    derive_child_seed, derive_secret, derive_xi, did_peer2, parse_mldsa65_did,
-    sign_as_principal_deterministic, verify_principal_signature,
+    IdentityError, MlDsa65Did, PRINCIPAL_SIGNATURE_LEN, PUBLIC_KEY_LEN, PublicKey, SIGNATURE_LEN,
+    SigningKey, derive_child_seed, derive_secret, derive_xi, did_from_public_key, did_peer2,
+    parse_mldsa65_did, verify_cose, verify_hybrid_signature, verify_sign1, verify_signature,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const FIXTURE: &[u8] = include_bytes!("vectors/hybrid-identity.json");
+
+/// Verifies a vector's proof, a key and then a signature, as this runtime
+/// verifies its own statements: under the empty context, with the key taken
+/// apart from the signature and checked against the signer's identifier.
+fn verify_apart(did: &str, payload: &[u8], proof: &[u8]) -> Result<PublicKey, IdentityError> {
+    parse_mldsa65_did(did)?;
+    let proof: &[u8; PRINCIPAL_SIGNATURE_LEN] =
+        proof.try_into().map_err(|_| IdentityError::InvalidLength)?;
+    let (key, signature) = proof.split_at(PUBLIC_KEY_LEN);
+    let key: PublicKey = key.try_into().unwrap();
+    if did_from_public_key(&key).as_str() != did {
+        return Err(IdentityError::KeyMismatch);
+    }
+    verify_signature(&key, payload, signature)?;
+    Ok(key)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,14 +145,30 @@ fn accepts_only_the_mldsa65_proof_and_reproduces_it_byte_for_byte() {
     let key = signer(&corpus.seeds[0]);
     assert_eq!(corpus.cf1_proof_kind, "mldsa65");
     let mut accepted = 0;
+    let mut accepted_empty = 0;
     for case in corpus.signatures {
         let payload = hex::decode(case.payload).unwrap();
         let proof = hex::decode(case.signature).unwrap();
-        let result = verify_principal_signature(&case.principal, &payload, &proof);
+        // The specification signs in the context of the signer's DID. This
+        // runtime signs its own statements under the empty context, so it
+        // accepts the one proof the specification lists as made that way.
+        let result = verify_hybrid_signature(&case.principal, &payload, &proof);
+        let own = key
+            .try_sign_deterministic(&payload)
+            .is_ok_and(|signature| proof == [key.public_key().as_slice(), &signature].concat());
+        assert_eq!(
+            verify_apart(&case.principal, &payload, &proof).is_ok(),
+            own,
+            "{}",
+            case.comment
+        );
+        accepted_empty += usize::from(own);
         if case.proof.as_deref() == Some(&corpus.cf1_proof_kind) {
             assert_eq!(result, Ok(*key.public_key()), "{}", case.comment);
             assert_eq!(
-                sign_as_principal_deterministic(&key, &payload).as_slice(),
+                key.try_sign_hybrid_deterministic(&payload)
+                    .unwrap()
+                    .as_slice(),
                 proof
             );
             accepted += 1;
@@ -151,7 +183,7 @@ fn accepts_only_the_mldsa65_proof_and_reproduces_it_byte_for_byte() {
                     IdentityError::InvalidLength
                 };
                 assert_eq!(
-                    verify_principal_signature(key.did().as_str(), &payload, &proof),
+                    verify_apart(key.did().as_str(), &payload, &proof),
                     Err(err),
                     "{}",
                     case.comment
@@ -160,7 +192,7 @@ fn accepts_only_the_mldsa65_proof_and_reproduces_it_byte_for_byte() {
                     assert_eq!(proof.len(), 5325);
                     assert_eq!(&proof[..PUBLIC_KEY_LEN], key.public_key());
                     assert_eq!(
-                        verify_principal_signature(
+                        verify_apart(
                             key.did().as_str(),
                             &payload,
                             &proof[..PRINCIPAL_SIGNATURE_LEN]
@@ -171,7 +203,7 @@ fn accepts_only_the_mldsa65_proof_and_reproduces_it_byte_for_byte() {
             }
         }
     }
-    assert_eq!(accepted, 1);
+    assert_eq!((accepted, accepted_empty), (1, 1));
 }
 
 #[test]
@@ -186,19 +218,52 @@ fn refuses_binding_and_replacement_statements() {
         let payload = hex::decode(case.bytes).unwrap();
         let proof = hex::decode(case.signature).unwrap();
         assert_eq!(
-            verify_principal_signature(&case.legacy, &payload, &proof),
+            verify_hybrid_signature(&case.legacy, &payload, &proof),
             Err(IdentityError::InvalidDid)
         );
         assert_eq!(
-            verify_principal_signature(key.did().as_str(), &payload, &proof),
+            verify_hybrid_signature(key.did().as_str(), &payload, &proof),
             Err(IdentityError::InvalidLength)
+        );
+        assert_eq!(
+            verify_signature(key.public_key(), &payload, &proof),
+            Err(IdentityError::UnsupportedStatement)
         );
         assert_eq!(
             key.try_sign_deterministic(&payload),
             Err(IdentityError::UnsupportedStatement)
         );
         assert_eq!(
-            verify_principal_signature(key.did().as_str(), &payload, &[0; PRINCIPAL_SIGNATURE_LEN]),
+            verify_hybrid_signature(key.did().as_str(), &payload, &[0; PRINCIPAL_SIGNATURE_LEN]),
+            Err(IdentityError::UnsupportedStatement)
+        );
+        assert_eq!(
+            verify_signature(key.public_key(), &payload, &[0; SIGNATURE_LEN]),
+            Err(IdentityError::UnsupportedStatement)
+        );
+        // The `Sig_structure` around a statement does not take it out of
+        // the reserved namespace.
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+        {
+            assert_eq!(
+                key.try_sign_cose(&payload),
+                Err(IdentityError::UnsupportedStatement)
+            );
+            assert_eq!(
+                key.try_sign1(&payload),
+                Err(IdentityError::UnsupportedStatement)
+            );
+        }
+        assert_eq!(
+            verify_cose(key.public_key(), &payload, &[0; SIGNATURE_LEN]),
+            Err(IdentityError::UnsupportedStatement)
+        );
+        assert_eq!(
+            verify_sign1(
+                key.public_key(),
+                &payload,
+                &commonfabric_core_identity::cose::sign1(&[0; SIGNATURE_LEN]),
+            ),
             Err(IdentityError::UnsupportedStatement)
         );
     }

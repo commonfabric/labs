@@ -165,7 +165,7 @@ fn trusted_review_uses_the_same_map_and_setting() {
     };
     struct Host;
     impl SessionCrypto for Host {
-        fn verify_principal(&self, _: &[u8; 32], _: &[u8], _: &[u8]) -> bool {
+        fn verify_principal(&self, _: &[u8; 32], _: &[u8], _: &[u8], _: &[u8]) -> bool {
             unreachable!()
         }
         fn decode(&self, _: &str) -> Option<commonfabric_core_kernel::trusted::Evidence> {

@@ -11,6 +11,7 @@
 
 mod delegation;
 mod did;
+pub mod jose;
 mod recovery_phrase;
 pub mod releases;
 pub use delegation::*;
@@ -28,6 +29,7 @@ use sha2::Sha256;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+pub use commonfabric_core_cose as cose;
 pub use did::{
     DID_LEN, MlDsa65Did, PrincipalDigest, did_from_public_key, did_peer2, parse_mldsa65_did,
 };
@@ -42,23 +44,31 @@ pub const PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 /// Length of FIPS 204 `sigEncode` in bytes.
 pub const SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 
-/// Length of the public key followed by the signature in bytes.
+// The encoding of a record and the algorithm agree on both sizes.
+const _: () = assert!(PUBLIC_KEY_LEN == cose::KEY_BYTES && SIGNATURE_LEN == cose::SIGNATURE_BYTES);
+
+/// Length in bytes of an old-style proof: the public key followed by the
+/// signature.
 pub const PRINCIPAL_SIGNATURE_LEN: usize = PUBLIC_KEY_LEN + SIGNATURE_LEN;
 
 /// Maximum number of signed links presented at session opening.
 pub const MAX_DELEGATION_CHAIN_LEN: usize = 4;
 
 /// Minimum byte budget for fields carrying a complete `open` (IDENT-23).
-/// Five proofs use 26,305 bytes. Reserve as much again for statements,
+/// Five signatures and their keys use 26,305 bytes. Reserve as much again for statements,
 /// identifiers and framing, rounding up to a power of two (65,536 bytes).
 pub const MIN_FOUR_DELEGATION_OPEN_BYTES: usize =
-    (2 * (MAX_DELEGATION_CHAIN_LEN + 1) * PRINCIPAL_SIGNATURE_LEN).next_power_of_two();
+    (2 * (MAX_DELEGATION_CHAIN_LEN + 1) * (SIGNATURE_LEN + PUBLIC_KEY_LEN)).next_power_of_two();
 
-/// Encoded verification key carried in every principal signature.
+/// Encoded verification key, FIPS 204 `pkEncode`.
 pub type PublicKey = [u8; PUBLIC_KEY_LEN];
 
-/// Wire proof of a signature by an ML-DSA-65 principal.
+/// An old-style proof: a signer's public key followed by its signature, as
+/// [`SigningKey::try_sign_hybrid`] makes it.
 pub type PrincipalSignature = [u8; PRINCIPAL_SIGNATURE_LEN];
+
+/// An ML-DSA-65 signature alone, FIPS 204 `sigEncode`.
+pub type Signature = [u8; SIGNATURE_LEN];
 
 /// Identity failures contain no key material or payload bytes.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -83,7 +93,7 @@ pub enum IdentityError {
     #[error("principal and signature key differ")]
     KeyMismatch,
 
-    /// The proof failed FIPS 204 verification in the principal's context.
+    /// The proof failed FIPS 204 verification.
     #[error("invalid principal signature")]
     InvalidSignature,
 
@@ -98,6 +108,11 @@ pub enum IdentityError {
     /// Signing exhausted the FIPS 204 implementation's attempt limit.
     #[error("ML-DSA-65 signing failed")]
     SigningFailed,
+
+    /// The protected header of a signature, or its key, does not name
+    /// ML-DSA-65 and nothing else.
+    #[error("unsupported signature algorithm")]
+    UnsupportedAlgorithm,
 }
 
 /// Derives the FIPS 204 key generation seed ξ from an identity seed.
@@ -150,7 +165,7 @@ impl PrincipalKey {
     }
 }
 
-/// A local signer whose context is fixed by its own public key.
+/// A local signer, identified by its own public key.
 pub struct SigningKey {
     #[cfg(not(target_arch = "wasm32"))]
     redaction: Zeroizing<[u8; 32]>,
@@ -194,16 +209,17 @@ impl SigningKey {
         self.principal_key.public_key()
     }
 
-    /// Returns the signer's identifier, which determines the signing context.
+    /// Returns the signer's identifier, which is derived from its public key.
     pub fn did(&self) -> &MlDsa65Did {
         self.principal_key.did()
     }
 
     /// Signs with fresh randomness, propagating host and signing errors.
+    /// Returns the signature alone: a message carries the key apart from it.
     #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
-    pub fn try_sign(&self, payload: &[u8]) -> Result<PrincipalSignature, IdentityError> {
+    pub fn try_sign(&self, payload: &[u8]) -> Result<Signature, IdentityError> {
         let randomness = random_bytes()?;
-        self.sign_with_randomness(payload, &randomness)
+        self.raw_signature(payload, &randomness, &[])
     }
 
     /// Signs with fresh randomness from a host-supplied cryptographic RNG.
@@ -211,31 +227,83 @@ impl SigningKey {
         &self,
         payload: &[u8],
         rng: &mut (impl fips204::CryptoRng + fips204::RngCore),
-    ) -> Result<PrincipalSignature, IdentityError> {
+    ) -> Result<Signature, IdentityError> {
         let mut bytes = Zeroizing::new([0; 32]);
         rng.try_fill_bytes(&mut bytes[..])
             .map_err(|_| IdentityError::RandomnessUnavailable)?;
-        self.sign_with_randomness(payload, &bytes)
+        self.raw_signature(payload, &bytes, &[])
     }
 
-    /// Signs reproducibly for protocols requiring byte-identical proofs.
-    pub fn try_sign_deterministic(
+    /// Signs reproducibly for protocols requiring byte-identical signatures.
+    pub fn try_sign_deterministic(&self, payload: &[u8]) -> Result<Signature, IdentityError> {
+        self.raw_signature(payload, &[0; 32], &[])
+    }
+
+    /// Signs `statement` as a `COSE_Sign1` does: the signature covers the
+    /// `Sig_structure` of a `COSE_Sign1` whose payload is `statement`, so
+    /// what is signed names the algorithm. Returns the signature alone, which
+    /// [`verify_cose`] checks. A statement that a client or a store reads is
+    /// signed this way, whether the `COSE_Sign1` travels with it or not. A
+    /// JSON document is signed as a JSON Web Signature instead, and the
+    /// handshake between two peers signs its transcript directly. Returns an error for a statement in the reserved
+    /// namespace, as [`SigningKey::try_sign`] does: the `Sig_structure`
+    /// around the statement would otherwise hide its first bytes from that
+    /// check.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+    pub fn try_sign_cose(&self, statement: &[u8]) -> Result<Signature, IdentityError> {
+        check_payload(statement)?;
+        self.try_sign(&cose::to_be_signed(statement))
+    }
+
+    /// Signs `statement` and returns the tagged `COSE_Sign1` with a detached
+    /// payload, which [`verify_sign1`] checks.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+    pub fn try_sign1(&self, statement: &[u8]) -> Result<Vec<u8>, IdentityError> {
+        Ok(cose::sign1(&self.try_sign_cose(statement)?))
+    }
+
+    /// Makes an old-style proof: one signed in the ML-DSA context of this
+    /// key's DID, with the public key ahead of the signature. Every
+    /// statement of this runtime is signed under the empty context and
+    /// carries its key apart from the signature. A service that still
+    /// verifies the old style needs this.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+    pub fn try_sign_hybrid(&self, payload: &[u8]) -> Result<PrincipalSignature, IdentityError> {
+        let randomness = random_bytes()?;
+        self.proof(payload, &randomness, self.did().as_str().as_bytes())
+    }
+
+    /// Signs as [`SigningKey::try_sign_hybrid`] does, reproducibly.
+    pub fn try_sign_hybrid_deterministic(
         &self,
         payload: &[u8],
     ) -> Result<PrincipalSignature, IdentityError> {
-        self.sign_with_randomness(payload, &[0; 32])
+        self.proof(payload, &[0; 32], self.did().as_str().as_bytes())
     }
 
-    fn sign_with_randomness(
+    /// Every statement of this runtime is signed under the empty ML-DSA
+    /// context. The algorithm binds a signature to the key that made it, and
+    /// a verifier derives the signer's DID from that key.
+    fn raw_signature(
         &self,
         payload: &[u8],
         randomness: &[u8; 32],
-    ) -> Result<PrincipalSignature, IdentityError> {
+        context: &[u8],
+    ) -> Result<Signature, IdentityError> {
         check_payload(payload)?;
-        let signature = self
-            .private
-            .try_sign_with_seed(randomness, payload, self.did().as_str().as_bytes())
-            .map_err(|_| IdentityError::SigningFailed)?;
+        self.private
+            .try_sign_with_seed(randomness, payload, context)
+            .map_err(|_| IdentityError::SigningFailed)
+    }
+
+    /// Packages an old-style proof.
+    fn proof(
+        &self,
+        payload: &[u8],
+        randomness: &[u8; 32],
+        context: &[u8],
+    ) -> Result<PrincipalSignature, IdentityError> {
+        let signature = self.raw_signature(payload, randomness, context)?;
         let mut proof = [0; PRINCIPAL_SIGNATURE_LEN];
         proof[..PUBLIC_KEY_LEN].copy_from_slice(self.public_key());
         proof[PUBLIC_KEY_LEN..].copy_from_slice(&signature);
@@ -258,34 +326,17 @@ fn check_payload(payload: &[u8]) -> Result<(), IdentityError> {
     Ok(())
 }
 
-/// Signs a protocol payload with fresh randomness.
-///
-/// # Panics
-/// Panics for reserved identity statements or on randomness or signing
-/// failure. Use [`SigningKey::try_sign`] for fallible inputs and services.
-#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
-pub fn sign_as_principal(keypair: &SigningKey, payload: &[u8]) -> PrincipalSignature {
-    keypair.try_sign(payload).expect("principal signing failed")
-}
-
-/// Produces a reproducible proof for protocols that require one.
-///
-/// # Panics
-/// Panics for reserved identity statements or on signing failure. Services
-/// can propagate errors with [`SigningKey::try_sign_deterministic`].
-pub fn sign_as_principal_deterministic(keypair: &SigningKey, payload: &[u8]) -> PrincipalSignature {
-    keypair
-        .try_sign_deterministic(payload)
-        .expect("principal signing failed")
-}
-
 /// Counts calls at the cryptographic boundary in isolated measurements.
 #[cfg(feature = "measure")]
 pub static VERIFICATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Returns the embedded key only after checking its DID and the pure
-/// ML-DSA-65 signature over the payload in that exact DID's context.
-pub fn verify_principal_signature(
+/// Verifies an old-style proof: one signed in the ML-DSA context of the
+/// signer's DID with the public key ahead of the signature, as
+/// [`SigningKey::try_sign_hybrid`] makes it. No statement this runtime makes
+/// is signed that way. A server verifies one that the earlier version of a
+/// record's format stored ([`Form::Earlier`]). Returns the embedded key only
+/// after checking it against the DID.
+pub fn verify_hybrid_signature(
     did: &str,
     payload: &[u8],
     signature_bytes: &[u8],
@@ -300,15 +351,69 @@ pub fn verify_principal_signature(
     if did::digest_from_public_key(&key) != digest {
         return Err(IdentityError::KeyMismatch);
     }
-    let public =
-        ml_dsa_65::PublicKey::try_from_bytes(key).map_err(|_| IdentityError::InvalidSignature)?;
-    let signature = signature.try_into().expect("fixed signature length");
-    #[cfg(feature = "measure")]
-    VERIFICATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if !public.verify(payload, signature, did.as_bytes()) {
-        return Err(IdentityError::InvalidSignature);
-    }
+    verify_in_context(&key, payload, signature, did.as_bytes())?;
     Ok(key)
+}
+
+/// How a signed record is laid out, and what its signature covers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Form {
+    /// A `COSE_Sign1` that carries the statement, and then the signer's key.
+    /// The signature is made under the empty context.
+    #[default]
+    Current,
+    /// What the earlier version of the format wrote: the statement under its
+    /// earlier purpose, then the signer's key and the signature, which was
+    /// made in the ML-DSA context of the signer's identifier. A server reads
+    /// one from its own store or from another server's, and takes none that
+    /// a client presents.
+    Earlier,
+}
+
+/// Verifies the signature of a record in `form` over `covered`, with the
+/// key that `signer` has to be derived from.
+pub(crate) fn verify_record(
+    form: Form,
+    signer: &MlDsa65Did,
+    key: &PublicKey,
+    covered: &[u8],
+    signature: &[u8],
+) -> Result<(), IdentityError> {
+    match form {
+        Form::Current => {
+            // The key travels apart from the signed bytes, so it has to be
+            // the one the signer's identifier is derived from.
+            if did_from_public_key(key) != *signer {
+                return Err(IdentityError::KeyMismatch);
+            }
+            verify_signature(key, covered, signature)?;
+        }
+        Form::Earlier => {
+            verify_hybrid_signature(signer.as_str(), covered, &[&key[..], signature].concat())?;
+        }
+    }
+    Ok(())
+}
+
+/// Says once that this process read a record of the earlier version, which
+/// is verified as that version was signed.
+pub(crate) fn note_earlier() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "warning: read statements that an earlier build stored, signed in the ML-DSA \
+             context of their signers' identifiers, and verified them that way"
+        );
+    });
+}
+
+/// Reports why a record was refused, where the reason is that an earlier
+/// build wrote it: in an earlier version, signed in the ML-DSA context of
+/// its signer's identifier. The record stays refused.
+pub fn warn_old_style(record: &str) {
+    eprintln!(
+        "Refused {record}: an earlier build signed it in the ML-DSA context of its signer's identifier"
+    );
 }
 
 /// Computes SHA-256 over a canonical interaction transcript.
@@ -348,7 +453,9 @@ pub fn mac128(key: &[u8; 32], bytes: &[u8]) -> [u8; 16] {
     tag[..16].try_into().unwrap()
 }
 
-/// Verifies the raw IDENT-1 signature with the authenticated slot's key.
+/// Verifies a key-indexed session signature with the authenticated slot's
+/// key. The signature covers the `Sig_structure` of a `COSE_Sign1` whose
+/// detached payload is `payload`, so what is signed names the algorithm.
 pub fn verify_indexed(
     key: &PublicKey,
     expected_slot: u16,
@@ -359,6 +466,59 @@ pub fn verify_indexed(
     if slot != expected_slot {
         return Err(IdentityError::KeyMismatch);
     }
+    verify_cose(key, payload, signature)?;
+    Ok(())
+}
+
+/// Verifies what [`SigningKey::try_sign_cose`] made: a signature over the
+/// `Sig_structure` of a `COSE_Sign1` whose payload is `statement`. Returns
+/// the identifier of the key. Returns an error for a statement in the
+/// reserved namespace.
+pub fn verify_cose(
+    key: &PublicKey,
+    statement: &[u8],
+    signature: &[u8],
+) -> Result<MlDsa65Did, IdentityError> {
+    check_payload(statement)?;
+    verify_signature(key, &cose::to_be_signed(statement), signature)
+}
+
+/// Verifies what [`SigningKey::try_sign1`] made: a tagged `COSE_Sign1` with
+/// a detached payload, over `statement`. Returns the identifier of the key.
+pub fn verify_sign1(
+    key: &PublicKey,
+    statement: &[u8],
+    sign1: &[u8],
+) -> Result<MlDsa65Did, IdentityError> {
+    let signature = cose::read_sign1(sign1).ok_or(IdentityError::InvalidSignature)?;
+    verify_cose(key, statement, signature)
+}
+
+/// Returns the thumbprint of `key` (RFC 9679): the SHA-256 digest of its
+/// `COSE_Key` with the required members alone. It names a key where a message
+/// refers to one without carrying it. A principal's identifier is a different
+/// digest of the same key, which [`did_from_public_key`] returns.
+pub fn key_thumbprint(key: &PublicKey) -> [u8; 32] {
+    sha256(&cose::cose_key(key))
+}
+
+/// Verifies a raw signature with a key that travels apart from it, and
+/// returns that key's identifier.
+pub fn verify_signature(
+    key: &PublicKey,
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<MlDsa65Did, IdentityError> {
+    verify_in_context(key, payload, signature, &[])?;
+    Ok(did_from_public_key(key))
+}
+
+fn verify_in_context(
+    key: &PublicKey,
+    payload: &[u8],
+    signature: &[u8],
+    context: &[u8],
+) -> Result<(), IdentityError> {
     check_payload(payload)?;
     let signature = signature
         .try_into()
@@ -367,11 +527,7 @@ pub fn verify_indexed(
         ml_dsa_65::PublicKey::try_from_bytes(*key).map_err(|_| IdentityError::InvalidSignature)?;
     #[cfg(feature = "measure")]
     VERIFICATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if !public.verify(
-        payload,
-        signature,
-        did_from_public_key(key).as_str().as_bytes(),
-    ) {
+    if !public.verify(payload, signature, context) {
         return Err(IdentityError::InvalidSignature);
     }
     Ok(())

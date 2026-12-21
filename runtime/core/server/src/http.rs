@@ -1643,14 +1643,20 @@ async fn compile_once(
     slot: tokio::sync::OwnedSemaphorePermit,
 ) {
     let mut socket = socket;
-    let (lease, (session, _, _), welcome, _) =
-        match socket::handshake(&state.auth, &authority, &mut socket).await {
-            Ok(value) => value,
-            Err(refusal) => {
-                let _ = socket::send(&mut socket, *refusal).await;
-                return;
-            }
-        };
+    let (lease, (session, _, _), welcome, _) = match socket::handshake(
+        &state.auth,
+        &authority,
+        &mut socket,
+        &mut Default::default(),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(refusal) => {
+            let _ = socket::send(&mut socket, *refusal).await;
+            return;
+        }
+    };
     if !matches!(
         timeout(WRITE_DEADLINE, socket::send(&mut socket, welcome)).await,
         Ok(Some(()))

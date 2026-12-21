@@ -139,12 +139,15 @@ const OPEN_NONCE_LEN: usize = 16;
 /// delegated or scoped session.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct SessionDelegation {
-    /// Raw encoded `Delegation` links (`0..=MAX_DELEGATION_CHAIN_LEN`),
-    /// ordered from issuer to session signer.
+    /// Encoded `Delegation` links (`0..=MAX_DELEGATION_CHAIN_LEN`), ordered
+    /// from issuer to session signer. Each carries its issuer's key, as
+    /// `Delegation::encode` writes it, where an `open` carries the link
+    /// without it.
     pub chain: Vec<Vec<u8>>,
     /// Optional raw encoded `Scope` narrowing the session's authority.
     pub scope: Option<Vec<u8>>,
-    /// Optional raw encoded `ReadDelegation` (`reads_for`) grant.
+    /// Optional encoded `ReadDelegation` (`reads_for`) grant, with its
+    /// issuer's key as for `chain`.
     pub reads_for: Option<Vec<u8>>,
 }
 
@@ -389,8 +392,7 @@ impl SessionBinding {
         key: &commonfabric_core_identity::SigningKey,
     ) -> crate::HostResult<Vec<u8>> {
         let principal = PrincipalId(key.did().digest());
-        let proof = key.try_sign(&self.proof_bytes(principal))?;
-        Ok(proof[commonfabric_core_identity::PUBLIC_KEY_LEN..].to_vec())
+        Ok(key.try_sign_cose(&self.proof_bytes(principal))?.to_vec())
     }
 
     /// Encodes a client's ML-DSA-65 `Control::Open` proof in `OPN1` format for
@@ -450,15 +452,13 @@ impl SessionBinding {
         {
             return false;
         }
+        // The key is the principal's, as checked above, so a signature that
+        // verifies with it is the principal's.
         if proof.len() == commonfabric_core_identity::SIGNATURE_LEN {
-            let mut combined =
-                Vec::with_capacity(commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN);
-            combined.extend_from_slice(self.public_key.as_slice());
-            combined.extend_from_slice(proof);
-            return commonfabric_core_identity::verify_principal_signature(
-                &crate::auth::did(&principal.0),
+            return commonfabric_core_identity::verify_cose(
+                &self.public_key,
                 &self.proof_bytes(principal),
-                &combined,
+                proof,
             )
             .is_ok();
         }
@@ -479,15 +479,10 @@ impl SessionBinding {
             open.router_did,
             open.authority,
         );
-        let mut combined = Vec::with_capacity(commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN);
-        combined.extend_from_slice(self.public_key.as_slice());
-        combined.extend_from_slice(open.detached_sig);
-        commonfabric_core_identity::verify_principal_signature(
-            &crate::auth::did(&principal.0),
-            &statement,
-            &combined,
-        )
-        .is_ok()
+        // The signature is the one inside the `COSE_Sign1` of the client's
+        // `open`, which covers the `Sig_structure` of the statement.
+        commonfabric_core_identity::verify_cose(&self.public_key, &statement, open.detached_sig)
+            .is_ok()
     }
 }
 
@@ -1832,8 +1827,7 @@ mod authority_tests {
             &router_did,
             authority,
         );
-        let full_sig = client_key.try_sign(&statement).unwrap();
-        let detached = &full_sig[commonfabric_core_identity::PUBLIC_KEY_LEN..];
+        let detached = &client_key.try_sign_cose(&statement).unwrap();
         let proof = SessionBinding::encode_open_proof(
             &router_did,
             authority,
@@ -1940,8 +1934,7 @@ mod authority_tests {
             &router_did,
             authority,
         );
-        let full_sig = signer_key.try_sign(&statement).unwrap();
-        let detached = &full_sig[commonfabric_core_identity::PUBLIC_KEY_LEN..];
+        let detached = &signer_key.try_sign_cose(&statement).unwrap();
         let proof = SessionBinding::encode_open_proof(
             &router_did,
             authority,

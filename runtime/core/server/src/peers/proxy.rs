@@ -127,7 +127,7 @@ const HEADER: usize = 15;
 #[test]
 fn rejects_header_only_frames_before_scheduling() {
     let mut frame = 15_u32.to_le_bytes().to_vec();
-    frame.extend(b"CRPW\x04");
+    frame.extend(b"CRPW\x05");
     frame.resize(4 + 15, 0);
     assert_eq!(
         read(&mut frame.as_slice()).unwrap_err().kind(),
@@ -148,7 +148,7 @@ fn read(rx: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut frame = vec![0; 4 + n];
     frame[..4].copy_from_slice(&prefix);
     rx.read_exact(&mut frame[4..])?;
-    assert_eq!(&frame[4..9], b"CRPW\x04");
+    assert_eq!(&frame[4..9], b"CRPW\x05");
     Ok(frame)
 }
 

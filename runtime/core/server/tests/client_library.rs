@@ -757,10 +757,7 @@ export const List = pattern((s:PatternState<State>)=>({
             panic!("Expected three branch events")
         };
         assert!(event.evidence.is_none());
-        assert_eq!(
-            event.signature.as_ref().map(Vec::len),
-            Some(commonfabric_core_identity::SIGNATURE_LEN)
-        );
+        assert!(event.signature.as_ref().unwrap().signature().is_some());
         let signer = store
             .read(|s| signers::by_id(s, event.signer_id.unwrap()))
             .unwrap();
@@ -954,10 +951,7 @@ async fn merge_save_and_removal(delegated: bool) {
         let [save, remove] = branch.events() else {
             panic!("Expected a branch save and removal")
         };
-        assert_eq!(
-            save.signature.as_ref().unwrap().len(),
-            commonfabric_core_identity::SIGNATURE_LEN
-        );
+        assert!(save.signature.as_ref().unwrap().signature().is_some());
         assert_eq!(
             store
                 .read(|s| signers::by_id(s, save.signer_id.unwrap()))
@@ -967,10 +961,7 @@ async fn merge_save_and_removal(delegated: bool) {
         );
         assert_eq!(remove.target, b"cf-space/remove");
         assert_eq!(remove.signer_id, save.signer_id);
-        assert_eq!(
-            remove.signature.as_ref().unwrap().len(),
-            commonfabric_core_identity::SIGNATURE_LEN
-        );
+        assert!(remove.signature.as_ref().unwrap().signature().is_some());
         assert_ne!(save.signature, remove.signature);
         (save.clone(), remove.clone())
     };

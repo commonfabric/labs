@@ -103,7 +103,7 @@ fn signature(key: &[u8; 32], bytes: &[u8]) -> Vec<u8> {
 }
 
 impl SessionCrypto for Crypto {
-    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], sig: &[u8]) -> bool {
+    fn verify_principal(&self, key: &[u8; 32], _: &[u8], bytes: &[u8], sig: &[u8]) -> bool {
         signature(key, bytes) == sig
     }
 
@@ -127,9 +127,10 @@ fn session(principal: PrincipalId) -> Session {
 fn signed(review: Review, actor: PrincipalId) -> ReviewEvidence {
     ReviewEvidence {
         review,
+        key: vec![],
         signature: signature(
             &session(actor).session_signing_key,
-            &space_review_signing_bytes(&review),
+            &commonfabric_core_identity::cose::to_be_signed(&space_review_signing_bytes(&review)),
         ),
     }
 }

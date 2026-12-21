@@ -11,6 +11,15 @@ else:
 
 
 class LayoutTest(unittest.TestCase):
+    def test_group_limit_includes_body_length_prefixes(self):
+        # The matching bodies fit together by one byte before framing.
+        # With both length prefixes they must stay in separate groups,
+        # so the unrelated body of intermediate size stays between them.
+        half = layout.CLUSTER_BYTES // 2
+        bodies = [b"a" * (half - 2), b"a" * (half + 1), b"b" * half]
+        self.assertEqual(layout.layout([[], [], []], bodies), [0, 2, 1])
+
+
     @unittest.skipUnless(shutil.which("wasm-tools"), "needs wasm-tools")
     def test_wasm_tools(self):
         self.check_references(["wasm-tools", "strip", "--all"])

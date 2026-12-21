@@ -4,8 +4,8 @@ import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { directoryEndpoint } from "../host/transport.ts";
-import { SigningKey } from "../identity/mod.ts";
-import type { Bytes } from "../protocol/mod.ts";
+import { descriptionStatement, SigningKey } from "../identity/mod.ts";
+import { type Bytes, joseToBeSigned, jws } from "../protocol/mod.ts";
 import { assetPath, buildManifest, loadBuild } from "./manifest.ts";
 import {
   deploymentDescription,
@@ -139,11 +139,13 @@ describe("manifest", () => {
   it("refreshes expired descriptions while keeping the verified identity", async () => {
     const signed = (key: SigningKey, socket: string) => {
       const description = { identity: key.did, socket, validFor: 60_000 };
-      const signature = key.sign(encoder.encode(
-        "cf-row/description\0" + origin.host + "\0" +
-          JSON.stringify(description),
-      )).toHex();
-      return JSON.stringify({ ...description, signature });
+      const signature = key.sign(
+        joseToBeSigned(descriptionStatement(origin.host, description)),
+      );
+      return JSON.stringify({
+        ...description,
+        ...jws(signature, key.publicKey),
+      });
     };
     const key = new SigningKey();
     const initial = {
@@ -172,13 +174,16 @@ describe("manifest", () => {
       socket: "/socket",
       validFor: 60_000,
     };
-    const signature = key.sign(encoder.encode(
-      "cf-row/description\0" + origin.host + "\0" + JSON.stringify(description),
-    )).toHex();
+    const signature = key.sign(
+      joseToBeSigned(descriptionStatement(origin.host, description)),
+    );
     const publish = () =>
       data.set(
         "/.well-known/cf-server",
-        encoder.encode(JSON.stringify({ ...description, signature })),
+        encoder.encode(JSON.stringify({
+          ...description,
+          ...jws(signature, key.publicKey),
+        })),
       );
     publish();
     // Startup must succeed without requesting any lazy module.

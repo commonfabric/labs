@@ -3,7 +3,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { PendingEventsStore } from "../src/host/pending-events.ts";
-import { parseDid, SigningKey } from "../src/identity/mod.ts";
+import { parseDid, SigningKey, welcomeStatement } from "../src/identity/mod.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import {
   RowClientHost,
@@ -1062,7 +1062,6 @@ describe("D52 session-bound interactions", () => {
     const { key, binding, opening, sent, deliver, open, socket } = openDriver(
       offers,
     );
-    const utf8 = (s: string) => new TextEncoder().encode(s);
     const bindWelcome = bind ? attachSession : (bytes: Bytes) => bytes;
     deliver(bindWelcome(
       encodeControl({
@@ -1074,12 +1073,9 @@ describe("D52 session-bound interactions", () => {
         retryWindowMs: 100n,
         token: bytes(),
         limits: { message: 65536, window: 50, eventsPerSecond: 1 },
-        serverSignature: key.sign(
-          Uint8Array.of(
-            ...utf8("cf-row/welcome\0"),
-            ...open.clientNonce,
-            ...utf8(key.did),
-          ),
+        serverKey: key.publicKey,
+        serverSignature: key.signCoseSign1(
+          welcomeStatement(open.clientNonce, key.did),
         ),
       }),
       {
@@ -1351,7 +1347,12 @@ describe("D52 session-bound interactions", () => {
       columns: new Map([["0", 2]]),
       disclosed: { "0": "Room" },
     };
-    const packet = (delta: boolean, column: number, label: number) => {
+    const packet = (
+      delta: boolean,
+      column: number,
+      label: number,
+      value: string | Bytes = "Room",
+    ) => {
       const w = new FrameWriter("payload");
       w.u32(delta ? 1 : 0);
       if (delta) w.u8(3);
@@ -1372,7 +1373,14 @@ describe("D52 session-bound interactions", () => {
       w.u32(column);
       w.bool(true);
       w.bool(false);
-      w.bool(false);
+      w.bool(true);
+      if (typeof value === "string") {
+        w.u8(4);
+        w.text(value);
+      } else {
+        w.u8(13);
+        w.blob(value);
+      }
       w.u32(1);
       w.u32(delta ? 0 : 1);
       w.blob(bytes(1, label));
@@ -1384,6 +1392,33 @@ describe("D52 session-bound interactions", () => {
     const digest = snapshotDigest(pinned);
     return { labels, packet, target, pinned, digest };
   }
+
+  it("detects a changed disclosure before a shared paint with unchanged labels", () => {
+    const { labels, packet, target, digest } = confirmedProjection();
+    const current = () => labels.bindings(target, "confirmed");
+    expect(snapshotDigest(current()!)).toEqual(digest);
+    labels.apply(packet(true, 3, 1, "Other"), true);
+    expect(snapshotDigest(current()!)).toEqual(digest);
+    labels.apply(packet(true, 2, 1, "Other"), true);
+    expect(current()).toBeUndefined();
+    labels.apply(packet(true, 2, 1), true);
+    expect(snapshotDigest(current()!)).toEqual(digest);
+  });
+
+  it("compares the confirmed principal with the displayed recipient", () => {
+    const { labels, packet, target } = confirmedProjection();
+    const recipient = "did:peer:alice";
+    target.disclosed["0"] = recipient;
+    const update = (did: string) => {
+      labels.apply(packet(true, 2, 1, new TextEncoder().encode(did)), true);
+    };
+    update(recipient);
+    expect(labels.bindings(target, "confirmed")).toEqual(
+      labels.bindings(target),
+    );
+    update("did:peer:other");
+    expect(labels.bindings(target, "confirmed")).toBeUndefined();
+  });
 
   it("uses only checked windows when a review also receives prediction rows", () => {
     const { packet, target, digest } = confirmedProjection();
