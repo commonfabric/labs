@@ -315,9 +315,10 @@ pub static VERIFICATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::At
 
 /// Verifies an old-style proof: one signed in the ML-DSA context of the
 /// signer's DID with the public key ahead of the signature, as
-/// [`SigningKey::try_sign_hybrid`] makes it. No statement of this runtime is
-/// signed that way and nothing in it calls this. Returns the embedded key
-/// only after checking it against the DID.
+/// [`SigningKey::try_sign_hybrid`] makes it. No statement this runtime makes
+/// is signed that way. A server verifies one that the earlier version of a
+/// record's format stored ([`Form::Earlier`]). Returns the embedded key only
+/// after checking it against the DID.
 pub fn verify_hybrid_signature(
     did: &str,
     payload: &[u8],
@@ -335,6 +336,58 @@ pub fn verify_hybrid_signature(
     }
     verify_in_context(&key, payload, signature, did.as_bytes())?;
     Ok(key)
+}
+
+/// How a signed record is laid out, and what its signature covers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Form {
+    /// A `COSE_Sign1` that carries the statement, and then the signer's key.
+    /// The signature is made under the empty context.
+    #[default]
+    Current,
+    /// What the earlier version of the format wrote: the statement under its
+    /// earlier purpose, then the signer's key and the signature, which was
+    /// made in the ML-DSA context of the signer's identifier. A server reads
+    /// one from its own store or from another server's, and takes none that
+    /// a client presents.
+    Earlier,
+}
+
+/// Verifies the signature of a record in `form` over `covered`, with the
+/// key that `signer` has to be derived from.
+pub(crate) fn verify_record(
+    form: Form,
+    signer: &MlDsa65Did,
+    key: &PublicKey,
+    covered: &[u8],
+    signature: &[u8],
+) -> Result<(), IdentityError> {
+    match form {
+        Form::Current => {
+            // The key travels apart from the signed bytes, so it has to be
+            // the one the signer's identifier is derived from.
+            if did_from_public_key(key) != *signer {
+                return Err(IdentityError::KeyMismatch);
+            }
+            verify_signature(key, covered, signature)?;
+        }
+        Form::Earlier => {
+            verify_hybrid_signature(signer.as_str(), covered, &[&key[..], signature].concat())?;
+        }
+    }
+    Ok(())
+}
+
+/// Says once that this process read a record of the earlier version, which
+/// is verified as that version was signed.
+pub(crate) fn note_earlier() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "warning: read statements that an earlier build stored, signed in the ML-DSA \
+             context of their signers' identifiers, and verified them that way"
+        );
+    });
 }
 
 /// Reports why a record was refused, where the reason is that an earlier

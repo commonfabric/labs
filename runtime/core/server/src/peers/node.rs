@@ -480,8 +480,8 @@ impl Request {
             Kind::Fence => Self::Fence(wire::parse_dependency(data)?),
             Kind::Record => {
                 let [generation, proof] = fields(data)?;
-                let record =
-                    commonfabric_core_identity::Revocation::decode(proof).map_err(invalid)?;
+                let record = commonfabric_core_identity::Revocation::decode_stored(proof)
+                    .map_err(invalid)?;
                 record.verify(&[], 0, |_| true).map_err(invalid)?;
                 Self::Record(number(generation)?, record)
             }

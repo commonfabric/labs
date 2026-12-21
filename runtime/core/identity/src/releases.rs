@@ -17,6 +17,8 @@ pub struct SignedStatement {
     pub key: Box<crate::PublicKey>,
     /// The signature alone.
     pub signature: Vec<u8>,
+    /// How the record is laid out and signed.
+    pub(crate) form: crate::Form,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -133,6 +135,7 @@ impl Statement {
             statement: self,
             key: Box::new(*key.public_key()),
             signature,
+            form: crate::Form::Current,
         })
     }
 }
@@ -152,7 +155,7 @@ pub fn verify_statement(
     expected: &MlDsa65Did,
     recorded_at_ms: u64,
 ) -> Result<()> {
-    let bytes = signed.statement.to_be_signed()?;
+    let bytes = signed.to_be_signed()?;
     let signer = match &signed.statement {
         Statement::Upgrade(u) => {
             if previous.is_some() || &u.server != expected || u.number == 0 {
@@ -206,9 +209,5 @@ pub fn verify_statement(
             key
         }
     };
-    if crate::did_from_public_key(&signed.key) != *signer {
-        return Err(IdentityError::KeyMismatch);
-    }
-    crate::verify_signature(&signed.key, &bytes, &signed.signature)?;
-    Ok(())
+    crate::verify_record(signed.form, signer, &signed.key, &bytes, &signed.signature)
 }

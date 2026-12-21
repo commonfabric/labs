@@ -412,7 +412,8 @@ fn material(
     };
     let mut retired = BTreeSet::new();
     for r in records.iter().rev() {
-        let Statement::Publication(p) = SignedStatement::decode(&r.bytes).ok()?.statement else {
+        let Statement::Publication(p) = SignedStatement::decode_stored(&r.bytes).ok()?.statement
+        else {
             return None;
         };
         match p.action {

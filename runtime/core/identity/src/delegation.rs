@@ -5,10 +5,7 @@ pub(crate) mod wire;
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
 use crate::SigningKey;
-use crate::{
-    IdentityError, MAX_DELEGATION_CHAIN_LEN, MlDsa65Did, PublicKey, did_from_public_key,
-    verify_signature,
-};
+use crate::{IdentityError, MAX_DELEGATION_CHAIN_LEN, MlDsa65Did, PublicKey};
 
 type Result<T> = std::result::Result<T, IdentityError>;
 use IdentityError::InvalidDelegation as Invalid;
@@ -123,6 +120,8 @@ pub struct SignedDelegation<K> {
     pub issuer_key: Box<PublicKey>,
     /// The signature alone, made with that key.
     pub signature: Vec<u8>,
+    /// How the record is laid out and signed.
+    pub(crate) form: crate::Form,
 }
 
 impl<K: wire::WireKind> SignedDelegation<K> {
@@ -171,6 +170,7 @@ impl<K: wire::WireKind> SignedDelegation<K> {
             expires,
             issuer_key: Box::new(*key.public_key()),
             signature: vec![],
+            form: crate::Form::Current,
         };
         link.signature = key.try_sign(&link.to_be_signed()?)?.to_vec();
         Ok(link)
@@ -180,13 +180,13 @@ impl<K: wire::WireKind> SignedDelegation<K> {
         if !self.holds_at(time) {
             return Err(Invalid);
         }
-        // The key travels apart from the signed bytes, so it has to be the
-        // one the issuer's identifier is derived from.
-        if did_from_public_key(&self.issuer_key) != self.issuer {
-            return Err(IdentityError::KeyMismatch);
-        }
-        verify_signature(&self.issuer_key, &self.to_be_signed()?, &self.signature)?;
-        Ok(())
+        crate::verify_record(
+            self.form,
+            &self.issuer,
+            &self.issuer_key,
+            &self.to_be_signed()?,
+            &self.signature,
+        )
     }
 }
 
@@ -206,6 +206,8 @@ pub struct Revocation {
     pub key: Box<PublicKey>,
     /// The signature alone.
     pub signature: Vec<u8>,
+    /// How the record is laid out and signed.
+    pub(crate) form: crate::Form,
 }
 
 impl Revocation {
@@ -231,6 +233,7 @@ impl Revocation {
             target,
             key: Box::new(*key.public_key()),
             signature: vec![],
+            form: crate::Form::Current,
         };
         statement.signature = key.try_sign(&statement.to_be_signed())?.to_vec();
         Ok(statement)
@@ -245,11 +248,13 @@ impl Revocation {
     ) -> Result<()> {
         let signer = chain.last().map_or(&self.issuer, |link| &link.delegate);
         Self::check_signer(&self.issuer, signer, chain, time, revoked)?;
-        if did_from_public_key(&self.key) != *signer {
-            return Err(IdentityError::KeyMismatch);
-        }
-        verify_signature(&self.key, &self.to_be_signed(), &self.signature)?;
-        Ok(())
+        crate::verify_record(
+            self.form,
+            signer,
+            &self.key,
+            &self.to_be_signed(),
+            &self.signature,
+        )
     }
 
     fn check_signer(

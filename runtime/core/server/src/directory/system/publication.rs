@@ -93,7 +93,7 @@ fn publish_patterns(
             .map_err(|e| format!("Missing system release candidate: {e:?}"))?;
         let previous = head
             .as_ref()
-            .map(|v| SignedStatement::decode(&v.latest.bytes))
+            .map(|v| SignedStatement::decode_stored(&v.latest.bytes))
             .transpose()?;
         let signed = Statement::Publication(PublicationStatement {
             publisher: key.did().clone(),

@@ -215,7 +215,8 @@ impl Store {
             )?
             .into_iter()
             .map(|b| {
-                SignedStatement::decode(&b).map_err(|_| Error::Format("Invalid upgrade record"))
+                SignedStatement::decode_stored(&b)
+                    .map_err(|_| Error::Format("Invalid upgrade record"))
             })
             .collect()
     }
@@ -250,7 +251,7 @@ impl SpaceTransaction<'_, '_> {
                 )?
                 .pop()
                 .ok_or(Error::Format("Missing active release"))?;
-            let signed = SignedStatement::decode(&bytes)
+            let signed = SignedStatement::decode_stored(&bytes)
                 .map_err(|_| Error::Format("Invalid upgrade record"))?;
             let Statement::Upgrade(u) = &signed.statement else {
                 return Err(invalid);

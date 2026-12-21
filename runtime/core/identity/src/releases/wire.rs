@@ -3,8 +3,11 @@
 
 use super::*;
 use crate::{
-    MAX_DELEGATION_CHAIN_LEN,
-    delegation::wire::{MAX_BYTES, MAX_ITEMS, Reader, fits, key, open, signed},
+    Form, MAX_DELEGATION_CHAIN_LEN,
+    delegation::wire::{
+        EARLIER_FOLLOW, MAX_BYTES, MAX_ITEMS, Reader, earlier_record, fits_in, key, open,
+        open_earlier, signed,
+    },
 };
 
 const DOMAIN: &[u8] = b"cf-row/follow-v2\0";
@@ -55,6 +58,12 @@ impl Statement {
     /// Returns the domain and the fields, which are the payload of the
     /// statement's `COSE_Sign1`.
     pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        self.statement_in(Form::Current)
+    }
+
+    /// Returns the statement of a record in `form`: its purpose and the
+    /// fields.
+    pub(crate) fn statement_in(&self, form: Form) -> Result<Vec<u8>> {
         let (tag, authority, space, lineage, number) = match self {
             Self::Publication(p) => (
                 match p.action {
@@ -70,7 +79,11 @@ impl Statement {
             ),
             Self::Upgrade(u) => (4, &u.server, &u.space, u.lineage, u.number),
         };
-        let mut out = DOMAIN.to_vec();
+        let mut out = match form {
+            Form::Current => DOMAIN,
+            Form::Earlier => EARLIER_FOLLOW,
+        }
+        .to_vec();
         out.push(tag);
         out.extend(authority.as_str().as_bytes());
         out.extend(space.as_str().as_bytes());
@@ -147,7 +160,7 @@ impl Statement {
                 out.extend(u.position.to_le_bytes());
             }
         }
-        if !fits(out.len()) {
+        if !fits_in(form, out.len()) {
             return Err(Invalid);
         }
         Ok(out)
@@ -224,18 +237,65 @@ fn read_action(r: &mut Reader<'_>, tag: u8) -> Result<Action> {
 }
 
 impl SignedStatement {
+    /// Writes the `COSE_Sign1` and then the signer's key. A record of the
+    /// earlier version is written as it was read.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        signed(&self.statement.signing_bytes()?, &self.signature, &self.key).map_err(|_| Invalid)
+        let statement = self.statement.statement_in(self.form)?;
+        match self.form {
+            Form::Current => signed(&statement, &self.signature, &self.key),
+            Form::Earlier => earlier_record(statement, &self.key, &self.signature),
+        }
+        .map_err(|_| Invalid)
     }
 
-    /// Rejects noncanonical fields and trailing bytes before verification.
+    /// Returns what the signature covers: the `Sig_structure` of the
+    /// `COSE_Sign1` whose payload is the statement. For a record of the
+    /// earlier version it is the statement itself.
+    pub fn to_be_signed(&self) -> Result<Vec<u8>> {
+        let statement = self.statement.statement_in(self.form)?;
+        Ok(match self.form {
+            Form::Current => crate::cose::to_be_signed(&statement),
+            Form::Earlier => statement,
+        })
+    }
+
+    /// Whether the record is one of the earlier version.
+    pub fn is_earlier(&self) -> bool {
+        self.form == Form::Earlier
+    }
+
+    /// Reads a record in the current form, which is the only form a client
+    /// may present. Rejects noncanonical fields and trailing bytes before
+    /// verification.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        Self::read(bytes).map_err(|_| Invalid)
+        Self::read(bytes, false).map_err(|_| Invalid)
     }
 
-    fn read(bytes: &[u8]) -> Result<Self> {
-        let (payload, signature, rest) = open(bytes)?;
-        let mut r = Reader::new(payload, DOMAIN)?;
+    /// Reads a record that a store holds, or that a server serves from its
+    /// store, in the current form or in that of the earlier version
+    /// ([`Form::Earlier`]).
+    pub fn decode_stored(bytes: &[u8]) -> Result<Self> {
+        Self::read(bytes, true).map_err(|_| Invalid)
+    }
+
+    fn read(bytes: &[u8], stored: bool) -> Result<Self> {
+        let earlier = if stored {
+            open_earlier(bytes, EARLIER_FOLLOW)?
+        } else {
+            None
+        };
+        let (form, payload, signature, held) = match earlier {
+            Some((statement, signature, held)) => (Form::Earlier, statement, signature, held),
+            None => {
+                let (payload, signature, rest) = open(bytes)?;
+                (Form::Current, payload, signature, key(rest)?)
+            }
+        };
+        let purpose = match form {
+            Form::Current => DOMAIN,
+            Form::Earlier => EARLIER_FOLLOW,
+        };
+        let mut r = Reader::new(payload, purpose)?;
         let tag = r.byte()?;
         let authority = r.did()?;
         let space = r.did()?;
@@ -264,7 +324,14 @@ impl SignedStatement {
                 return Err(Invalid);
             }
             let chain = (0..len)
-                .map(|_| Delegation::decode(read_blob(&mut r)?))
+                .map(|_| {
+                    let link = read_blob(&mut r)?;
+                    if stored {
+                        Delegation::decode_stored(link)
+                    } else {
+                        Delegation::decode(link)
+                    }
+                })
                 .collect::<Result<_>>()?;
             Statement::Publication(PublicationStatement {
                 publisher: authority,
@@ -279,8 +346,9 @@ impl SignedStatement {
         r.end()?;
         let result = Self {
             statement,
-            key: key(rest)?,
+            key: held,
             signature,
+            form,
         };
         if result.encode()? != bytes {
             return Err(Invalid);

@@ -501,7 +501,7 @@ fn index_target(db: &Connection, id: SpaceId, target: &Target) -> HostResult<()>
 
 fn index_proofs(db: &Connection, id: SpaceId, proofs: &[Vec<u8>]) -> HostResult<()> {
     for bytes in proofs {
-        let proof = Revocation::decode(bytes)?;
+        let proof = Revocation::decode_stored(bytes)?;
         if proof.issuer.digest() != id {
             return Err("Invalid revocation issuer".into());
         }
