@@ -1,4 +1,4 @@
-//! Deployment signing key, challenge budget, and the exact browser origins a
+//! Deployment signing key, challenge budget, and the browser origins a
 //! deployment admits besides its own.
 
 use std::{
@@ -20,7 +20,8 @@ pub use commonfabric_core_protocol::lifecycle::PROTOCOL;
 pub struct Auth {
     pub(crate) dev_origins: BTreeMap<String, Authority>,
     /// Pages on these origins reach the server directly from another origin.
-    pub(crate) host_origins: BTreeSet<String>,
+    host_origins: BTreeSet<String>,
+    host_tailnets: BTreeSet<String>,
     pub(crate) deployment: Deployment,
     pub(crate) dev_reload: bool,
     /// Routers reach the deployment here, besides the session socket.
@@ -34,6 +35,7 @@ impl Auth {
         Ok(Self {
             dev_origins: BTreeMap::new(),
             host_origins: BTreeSet::new(),
+            host_tailnets: BTreeSet::new(),
             deployment: Deployment::new(key, config)?,
             dev_reload: false,
             interconnect: None,
@@ -96,7 +98,7 @@ impl Auth {
                     index + 1
                 )
             })?;
-            if self.host_origins.contains(&origin) {
+            if self.admits_host_origin(&origin) {
                 return Err(
                     format!("Development origin #{} is also a host origin", index + 1).into(),
                 );
@@ -106,32 +108,43 @@ impl Auth {
         Ok(self)
     }
 
-    /// Adds the exact origins of pages that serve their own document and open
-    /// sessions with this server from there, on a listener of any address.
-    /// An origin is compared as a browser sends it, so an entry a browser
-    /// never sends, such as one in uppercase or with the scheme's default
-    /// port, is refused here rather than matching nothing.
+    /// Host pages use the same origin policy for HTTP and the session socket.
+    pub(crate) fn admits_host_origin(&self, origin: &str) -> bool {
+        self.host_origins.contains(origin)
+            || tailnet_machine(origin).is_some_and(|tailnet| self.host_tailnets.contains(tailnet))
+    }
+
+    /// Adds exact browser origins or all HTTPS machine names in a named tailnet.
     pub fn with_host_origins(mut self, origins: Vec<String>) -> crate::HostResult<Self> {
         for (index, origin) in origins.into_iter().enumerate() {
             let number = index + 1;
-            if !dev_authority(&origin).is_some_and(|a| as_browsers_send(&origin, &a)) {
+            if let Some(tailnet) = origin
+                .strip_prefix("https://*.")
+                .and_then(|name| name.strip_suffix(".ts.net"))
+                .filter(|name| canonical_label(name))
+            {
+                self.host_tailnets.insert(tailnet.to_owned());
+            } else if dev_authority(&origin).is_some_and(|a| as_browsers_send(&origin, &a)) {
+                self.host_origins.insert(origin);
+            } else {
                 return Err(format!(
-                    "Invalid host origin #{number} in host_origins. Expected http://host \
-                     or https://host as a browser sends it: in lowercase, with a port only \
-                     when it is not the scheme's default, and with no wildcard, \
-                     credentials, path, query or fragment"
+                    "Invalid host origin #{number} in host_origins. Expected an exact browser \
+                     origin with scheme http or https, or https://*.<tailnet>.ts.net"
                 )
                 .into());
             }
-            if self.dev_origins.contains_key(&origin) {
-                return Err(format!(
-                    "Host origin #{number} is also a development origin. A development \
-                     origin is a proxy for this server, and a host origin is another \
-                     server's page, so one origin cannot be both"
-                )
-                .into());
-            }
-            self.host_origins.insert(origin);
+        }
+        if self
+            .dev_origins
+            .keys()
+            .any(|origin| self.admits_host_origin(origin))
+        {
+            return Err(
+                "A host origin is also a development origin. A development origin is a proxy \
+                        for this server, and a host origin is another server's page, so one origin \
+                        cannot be both"
+                    .into(),
+            );
         }
         Ok(self)
     }
@@ -146,6 +159,28 @@ impl Auth {
             _permit: permit,
         })
     }
+}
+
+/// Returns the tailnet of a single machine served over standard HTTPS.
+fn tailnet_machine(origin: &str) -> Option<&str> {
+    let (machine, tailnet) = origin
+        .strip_prefix("https://")?
+        .strip_suffix(".ts.net")?
+        .split_once('.')?;
+    (canonical_label(machine) && canonical_label(tailnet)).then_some(tailnet)
+}
+
+fn canonical_label(label: &str) -> bool {
+    dns_label(label) && !label.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Parses the authority alone so a trailing slash cannot become an implicit path.
@@ -172,16 +207,7 @@ fn dev_authority(origin: &str) -> Option<Authority> {
         let name = host.strip_suffix('.').unwrap_or(host);
         if name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             name.parse::<Ipv4Addr>().ok()?;
-        } else if name.len() > 253
-            || !name.split('.').all(|label| {
-                (1..=63).contains(&label.len())
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-        {
+        } else if name.len() > 253 || !name.split('.').all(dns_label) {
             return None;
         }
     }

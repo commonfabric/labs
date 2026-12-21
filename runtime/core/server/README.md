@@ -153,7 +153,7 @@ resolves paths from the working directory.
 | `features`     | Arrays named `offers` and `requires`. Require `base` and offer every required feature.                                                               |
 | `compile`      | [Compiler worker, queue and resource limits](src/compile.rs). The command-line override is `--compile-mode isolated` or `--compile-mode in-process`. |
 | `dev_origins`  | Exact additional HTTP or HTTPS origins for a loopback listener. Repeat `--dev-origin ORIGIN` to add entries on the command line.                     |
-| `host_origins` | Exact origins of pages that serve their own document and open sessions with this server from there, on a listener of any address. Defaults to none.  |
+| `host_origins` | Exact page origins or HTTPS machine names under a named tailnet, on a listener of any address. Defaults to none.                                     |
 
 Additional settings include `signing_seed_file`, `authority`, `dev_reload`,
 `creation_file`, the inline `creation` policy, `max_sessions`,
@@ -230,6 +230,14 @@ A page there opens `/ws` at this server's authority and signs that authority in
 such header. Write an origin as a browser sends it: lowercase, and with a port
 only where it is not the scheme's default. An origin cannot be both a host
 origin and a development origin.
+
+To allow pages on every machine in one tailnet, set
+`CF_HOST_ORIGINS='["https://*.example.ts.net"]'` with the tailnet's DNS name.
+This admits `https://laptop.example.ts.net` and `https://vm-2.example.ts.net` on
+standard HTTPS. The star covers exactly one machine label. Other ports, nested
+names and the bare tailnet name do not match. Sessions still require identity
+proofs and space access. Use this setting only when every machine in that
+tailnet may host pages.
 
 ## Local harness requests
 
