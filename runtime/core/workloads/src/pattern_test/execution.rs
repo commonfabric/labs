@@ -1339,7 +1339,7 @@ impl Runner<'_> {
                             disclosed,
                         },
                         gesture::Verification::Template(
-                            commonfabric_core_exec::cfc::TemplateTarget {
+                            Box::new(commonfabric_core_exec::cfc::TemplateTarget {
                                 plan: plan.hash(),
                                 handler,
                                 instance: instance.id,
@@ -1348,7 +1348,7 @@ impl Runner<'_> {
                                 owner,
                                 contract,
                                 ingress,
-                            },
+                            }),
                             field,
                         ),
                         None,

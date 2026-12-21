@@ -53,7 +53,7 @@ pub(super) struct Review {
 
 pub(super) enum Verification {
     Named(ReviewTarget),
-    Template(TemplateTarget, Option<ReviewTarget>),
+    Template(Box<TemplateTarget>, Option<ReviewTarget>),
 }
 
 impl From<ReviewTarget> for Verification {
@@ -147,7 +147,7 @@ impl Review {
         match target.into() {
             Verification::Named(target) => session.verify_review(actor, self, request, target),
             Verification::Template(target, field) => {
-                session.verify_template(actor, self, request, target, field)
+                session.verify_template(actor, self, request, *target, field)
             }
         }
     }
@@ -265,7 +265,7 @@ mod tests {
                 review.verify(
                     &actor,
                     &mut session,
-                    Verification::Template(wrong, None),
+                    Verification::Template(Box::new(wrong), None),
                     &signed,
                     42
                 ),
@@ -280,7 +280,7 @@ mod tests {
             review.verify(
                 &actor,
                 &mut session,
-                Verification::Template(target(), None),
+                Verification::Template(Box::new(target()), None),
                 &signed,
                 42
             ),
@@ -294,7 +294,7 @@ mod tests {
             review.verify(
                 &actor,
                 &mut session,
-                Verification::Template(t, None),
+                Verification::Template(Box::new(t), None),
                 &signed,
                 42
             ),
