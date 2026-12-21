@@ -908,7 +908,7 @@ export function checkedWelcome(
 
 interface ReviewRow {
   label?: Bytes;
-  columns: Map<number, { labels: readonly Bytes[]; scalar?: string }>;
+  columns: Map<number, { labels: readonly Bytes[]; scalar?: string | Bytes }>;
 }
 
 interface ReviewWindow {
@@ -946,6 +946,10 @@ export class ReviewLabels {
             const scalar = value?.kind === "text" || value?.kind === "int" ||
                 value?.kind === "number" || value?.kind === "bool"
               ? String(value.value)
+              // A principal carries the DID as an opaque UTF-8 index key.
+              // Compare its bytes without a lossy text conversion.
+              : value?.kind === "opaque"
+              ? value.value.slice()
               : undefined;
             row.columns.set(column, {
               labels: field.labels.map((label) => label.slice()),
@@ -982,13 +986,19 @@ export class ReviewLabels {
     for (const [name, column] of target.columns) {
       const field = row.columns.get(column);
       if (!field) return;
-      if (source === "confirmed" && field.scalar !== target.disclosed[name]) {
-        return;
+      const shown = target.disclosed[name];
+      if (shown === undefined) return;
+      const value = text.encode(shown);
+      if (source === "confirmed") {
+        const matches = field.scalar instanceof Uint8Array
+          ? same(field.scalar, value)
+          : field.scalar === shown;
+        if (!matches) return;
       }
       const records = [window.label, row.label, ...field.labels];
       result.push({
         name: text.encode(name),
-        value: text.encode(target.disclosed[name]),
+        value,
         threshold: Uint8Array.fromHex(target.planHash),
         label: payload((w) => {
           for (const record of records) w.blob(record);

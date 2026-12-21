@@ -1355,7 +1355,7 @@ describe("D52 session-bound interactions", () => {
       delta: boolean,
       column: number,
       label: number,
-      value = "Room",
+      value: string | Bytes = "Room",
     ) => {
       const w = new FrameWriter("payload");
       w.u32(delta ? 1 : 0);
@@ -1378,8 +1378,13 @@ describe("D52 session-bound interactions", () => {
       w.bool(true);
       w.bool(false);
       w.bool(true);
-      w.u8(4);
-      w.text(value);
+      if (typeof value === "string") {
+        w.u8(4);
+        w.text(value);
+      } else {
+        w.u8(13);
+        w.blob(value);
+      }
       w.u32(1);
       w.u32(delta ? 0 : 1);
       w.blob(bytes(1, label));
@@ -1402,6 +1407,21 @@ describe("D52 session-bound interactions", () => {
     expect(current()).toBeUndefined();
     labels.apply(packet(true, 2, 1), true);
     expect(snapshotDigest(current()!)).toEqual(digest);
+  });
+
+  it("compares the confirmed principal with the displayed recipient", () => {
+    const { labels, packet, target } = confirmedProjection();
+    const recipient = "did:peer:alice";
+    target.disclosed["0"] = recipient;
+    const update = (did: string) => {
+      labels.apply(packet(true, 2, 1, new TextEncoder().encode(did)), true);
+    };
+    update(recipient);
+    expect(labels.bindings(target, "confirmed")).toEqual(
+      labels.bindings(target),
+    );
+    update("did:peer:other");
+    expect(labels.bindings(target, "confirmed")).toBeUndefined();
   });
 
   it("uses only checked windows when a review also receives prediction rows", () => {
