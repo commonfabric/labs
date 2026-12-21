@@ -110,6 +110,7 @@
       }
     ],
     "changes": [],
-    "notes": "Queue deterministic mock(\"model\", ...) outcomes for generateText in order. Use ok with Tariq’s exact suggestion, error \"Unavailable\", error \"Timeout\", then ok with Maren’s exact suggestion. Inspect pending before advancing the test clock. Accept a clear connector failure for \"Unavailable\" without requiring that literal text. After each failure, verify the pantry and focus are intact before varying Maren’s vegetarian prompt for the retry. Use distinct inputs because identical requests can share a request key. Inspect each outgoing payload independently of the mock queue to verify the pantry and focus at submission. Check that success clears errors and pantry edits alone trigger no requests."
+    "notes": "Queue deterministic mock(\"model\", ...) outcomes for generateText in order. Use ok with Tariq’s exact suggestion, error \"Unavailable\", error \"Timeout\", then ok with Maren’s exact suggestion. Inspect pending before advancing the test clock. Accept a clear connector failure for \"Unavailable\" without requiring that literal text. After each failure, verify the pantry and focus are intact before varying Maren’s vegetarian prompt for the retry. Use distinct inputs because identical requests can share a request key. Inspect each outgoing payload independently of the mock queue to verify the pantry and focus at submission. Check that success clears errors and pantry edits alone trigger no requests.",
+    "inspectModelRequests": true
   }
 }

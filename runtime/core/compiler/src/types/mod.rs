@@ -24,6 +24,7 @@ mod bodies;
 mod calls;
 pub(crate) mod exchange;
 mod expressions;
+pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
 type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
@@ -187,6 +188,9 @@ impl Ty {
     }
     fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
+    }
+    pub(crate) fn nullable_view(&self) -> bool {
+        matches!(self, Self::Nullable(t) if **t == Self::View)
     }
     pub(crate) fn printable(&self) -> bool {
         match self {
@@ -473,6 +477,7 @@ type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 
 #[derive(Default)]
 pub(crate) struct Facts<'a> {
+    pub presentations: Map<(String, u32), commonfabric_core_ir::plan::UiTarget>,
     pub declarations: Map<(String, u32), Rc<crate::frontend::GuestDeclaration>>,
     pub guests: Map<(String, u32), (Rc<crate::frontend::GuestDeclaration>, Rc<Ty>)>,
     pub expressions: Map<(String, u32, u32), Ty>,

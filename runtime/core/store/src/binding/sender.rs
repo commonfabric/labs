@@ -32,6 +32,10 @@ impl Default for SenderLimits {
     }
 }
 
+pub(super) fn field_bytes(encoded: &[u8]) -> u64 {
+    4 + encoded.len() as u64
+}
+
 // Use the logical row before value externalization. Count fixed-width header
 // and label slots, the occurrence key, and each field ID and encoded value.
 fn encoded_bytes(schema: &Schema, row: &Row) -> Result<u64> {
@@ -52,7 +56,7 @@ fn encoded_bytes(schema: &Schema, row: &Row) -> Result<u64> {
             .fields
             .get(id)
             .ok_or(Error::Format("Unknown sender row field"))?;
-        bytes += 4 + field.kind.store(value)?.len() as u64;
+        bytes += field_bytes(&field.kind.store(value)?);
     }
     Ok(bytes)
 }

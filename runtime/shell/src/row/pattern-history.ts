@@ -17,7 +17,7 @@ import { projectedRows } from "./projected-rows.ts";
 /** Chooses an argument-free projection when this version has no interface. */
 export function previewExport(description: Described) {
   return description.exports.find((e) =>
-    e.kind === "view" && !e.parameters.length
+    e.kind === "view" && !e.name.startsWith("[UI.") && !e.parameters.length
   ) ??
     description.exports.find((e) =>
       e.kind === "output" && !e.parameters.length
@@ -38,7 +38,7 @@ export function projectionFor(
     app.append(element("h2", view.name), rows);
   }
   return projectedHistoryView(driver, {
-    instance,
+    instance: view.origin?.instance ?? instance,
     view: view.id,
     subId: 1,
   }, projectedRows(rows, readOnly));

@@ -378,14 +378,21 @@ impl<'a> Checker<'a, '_> {
                         .fields()
                         .ok_or_else(|| self.error(sp.span, "spread requires a record"))?;
                     self.budget.charge(&self.file, items.len())?;
-                    for key in items.keys() {
-                        if declared.contains(key) {
-                            return Err(
-                                self.error(sp.span, &format!("spread overwrites field `{key}`"))
-                            );
+                    if matches!(t, T::Instance(_)) {
+                        // An instance supplies only missing names. Explicit
+                        // fields win on either side of the delegate.
+                        for (name, field) in items {
+                            fs.entry(name.clone()).or_insert_with(|| field.clone());
                         }
+                    } else {
+                        for key in items.keys() {
+                            if declared.contains(key) {
+                                return Err(self
+                                    .error(sp.span, &format!("spread overwrites field `{key}`")));
+                            }
+                        }
+                        fs.extend(items.clone());
                     }
-                    fs.extend(items.clone());
                 }
                 ObjectPropertyKind::ObjectProperty(p) => {
                     if p.method || p.kind != PropertyKind::Init {
@@ -406,7 +413,13 @@ impl<'a> Checker<'a, '_> {
                             };
                         field
                     } else {
-                        if fields.is_some() && !matches!(k.as_str(), "[UI]" | "[TITLE]") {
+                        if fields.is_some()
+                            && !matches!(k.as_str(), "[UI]" | "[TITLE]")
+                            && !self
+                                .facts
+                                .presentations
+                                .contains_key(&(self.file.clone(), p.key.span().start))
+                        {
                             return Err(self.error(p.span, &format!("unexpected field {k}")));
                         }
                         let context = match (&*k, p.value.get_inner_expression()) {
@@ -427,6 +440,14 @@ impl<'a> Checker<'a, '_> {
                             actual.wide()
                         })
                     };
+                    if self
+                        .facts
+                        .presentations
+                        .contains_key(&(self.file.clone(), p.key.span().start))
+                        && !matches!(field.ty, T::View)
+                    {
+                        return Err(self.error(p.span, "expected JSX for a named presentation"));
+                    }
                     if k == "[TITLE]"
                         && (!p.computed
                             || !matches!(field.ty.present().wide(), T::String | T::Undefined))
@@ -536,12 +557,32 @@ impl<'a> Checker<'a, '_> {
         let ty = self.step(|c| c.expression(e, expected))?;
         let inner = e.get_inner_expression();
         let span = inner.span();
-        if ty == T::View
-            && matches!(
-                inner,
-                Expression::ConditionalExpression(_) | Expression::LogicalExpression(_)
-            )
-        {
+        let region = match inner {
+            Expression::ConditionalExpression(branch) if ty.nullable_view() => {
+                // Keep the inferred nullable type. Only literal null and
+                // view branches have a template representation.
+                let renderable = |arm: &Expression| {
+                    let span = arm.get_inner_expression().span();
+                    matches!(arm.without_parentheses(), Expression::NullLiteral(_))
+                        || matches!(
+                            self.facts
+                                .expressions
+                                .get(&(self.file.clone(), span.start, span.end)),
+                            Some(T::View)
+                        )
+                        || self
+                            .facts
+                            .regions
+                            .contains_key(&(self.file.clone(), span.start))
+                };
+                renderable(&branch.consequent) && renderable(&branch.alternate)
+            }
+            Expression::ConditionalExpression(_) | Expression::LogicalExpression(_) => {
+                ty == T::View
+            }
+            _ => false,
+        };
+        if region {
             self.facts
                 .regions
                 .insert((self.file.clone(), span.start), 1);
@@ -830,6 +871,7 @@ impl<'a> Checker<'a, '_> {
             | Expression::NumericLiteral(_)
             | Expression::BooleanLiteral(_)
             | Expression::BigIntLiteral(_) => c.expr(e, None),
+            Expression::UnaryExpression(u) if negative_number_literal(u) => c.expr(e, None),
             Expression::CallExpression(_) => c.expr(e, None),
             _ => Err(c.bad(e.span(), "as const requires a literal")),
         })
@@ -860,9 +902,14 @@ impl Ty {
     }
 }
 
-fn is_const(t: &TSType) -> bool {
+pub(crate) fn negative_number_literal(u: &UnaryExpression) -> bool {
+    u.operator.as_str() == "-" && matches!(u.argument, Expression::NumericLiteral(_))
+}
+
+pub(crate) fn is_const(t: &TSType) -> bool {
     let TSType::TSTypeReference(r) = t else {
         return false;
     };
-    matches!(&r.type_name,TSTypeName::IdentifierReference(i) if i.name=="const")
+    r.type_arguments.is_none()
+        && matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const")
 }

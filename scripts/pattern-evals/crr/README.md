@@ -58,8 +58,10 @@ python3 run_crr.py --backend codex --model gpt-6.3-astra --reasoning high \
   --tier 2 --seed 42 --repeats 1 --out "$(mktemp -d)" --keep-workspaces
 ```
 
-- Full builds enable independent evaluation and evolution by default.
-  `--no-run-evolution` omits changes. `--skip-evaluator` disables both.
+- Full builds enable independent evaluation and evolution by default. Source
+  upgrades need a loopback listener. `--no-run-evolution` skips execution. An
+  independent attempt that requires changes then has a coverage gap.
+  `--skip-evaluator` disables both.
 - `--examples full` (default) stages the curated examples available in the
   checkout. `minimal` requires both counter and guest-counter. `none` keeps the
   three guides and omits the examples directory. The selection applies to
@@ -133,12 +135,17 @@ separately during evolution.
 
 Rust checks `main.tsx`, the submitted native tests and their imports. Deno
 checks browser code and any auxiliary modules outside those import graphs. Both
-check a shared `contract.ts` beside `guest.js` when the pattern imports it.
-Browser code cannot import other native modules. A submission with only native
-files skips Deno. The runner compiles `main.tsx` with `--init-lock root.lock`
-and runs the submitted tests. Native compilation success permits independent
-testing even when another gate failed. A separate evaluator writes eval.test.tsx
-and eval_notes.json. Only its test is copied onto fresh pattern sources for
+check a shared `contract.ts` when the pattern imports it and it sits beside
+`guest.js` or the script named by a top-level `guest()` declaration. The runner
+follows static runtime imports from the pattern entry and resolves each literal
+script path relative to its declaring module. The file must exist in the
+submission. Browser code cannot import other native modules. A submission with
+only native files skips Deno.
+
+The runner compiles `main.tsx` with `--init-lock root.lock` and runs the
+submitted tests. Native compilation success permits independent testing even
+when another gate failed. A separate evaluator writes eval.test.tsx and
+eval_notes.json. Only its test is copied onto fresh pattern sources for
 execution. Each test must apply the imported pattern and return a step array
 with an assertion. Every goal needs a test. Every secrecy obligation requires
 distinct `secrecy_<i>_a` and `secrecy_<i>_b` cases. Goal, secrecy and keeps
@@ -155,14 +162,67 @@ reject the old lock with a PLAN-11 additions diagnostic. The runner verifies the
 addition count, existing IDs and lineage after `--lock`, then checks the
 reconciled lock and plan again. Logic-only edits may retain the lock.
 
-Reports mark evolution as `"evolution_mode": "replay_only"`. Independent tests
-replay requests on fresh instances using the latest source. Step N (starting at
-one) requires `change_<N>_...` and `keeps_<N>_<i>_...` tests. State steps must
-perform an action and observe its result in both. Review the chosen actions and
-payloads against the requests. Passing these checks establishes replay and lock
-compatibility only. **Live instance migration and preservation of stored state
-remain unverified.** Browser rendering, guest audio and deployed behavior also
-require separate verification.
+For each source change, the runner starts a temporary server on loopback with a
+fresh owner and an empty space. It saves the previous source and previews the
+candidate with `cf check` at that revision. Both plan hashes must match the
+local compiler. The `step<N>_upgrade` phase records a server incompatibility as
+`evolution_fail`. A failed setup, a revision conflict or a different plan hash
+counts as `infra`. A failed step keeps the last successful source and stops the
+sequence. State changes and unrelated requests need no server.
+
+Independent tests replay requests on fresh instances using the latest source.
+The runner uses `replay_only` unless it also selects a live inventory check
+(`replay_and_live`). The summary reports `mixed` when both modes occur. Step N
+(starting at one) requires `change_<N>_...` and `keeps_<N>_<i>_...` tests. State
+steps must perform an action and observe its result in both. Review the chosen
+actions and payloads against the requests. The browser smoke test opens the
+original submission, even when a later revision introduces a guest.
+
+### Required evidence
+
+Each independent attempt records the curriculum's ordered `changes`, optional
+`liveUpgrade` instructions and `inspectModelRequests` flag in `requirements`.
+The runner scores these after the last attempted step. Evaluator notes can
+identify additional gaps. Omitting a note cannot satisfy a requirement.
+
+When changes are required, `evolution_status` is `disabled`, `incomplete` or
+`replayed`. A failed step keeps its own diagnosis alongside the coverage gap.
+The `evidence` summary counts each required check as `verified`, `failed`,
+`unverified` or `infra`. A skipped check, an unsupported curriculum item or a
+missing observation remains unverified. With `--labs` or `--curriculum`, the
+runner uses the selected task. Its ID, goals, changes, first-open fixture and
+evidence requirements must match the observer's reference task in the runner
+checkout. Other differences such as titles and notes are fine. An unsupported
+check records `unsupported_requirements`. Builder-only runs still report the
+builder gates alone.
+
+For `t2-recipe-assistant`, the runner gives the independent evaluator exact
+focus strings for each goal. It uses `cf test --store-dir` on that same suite
+and checks model dispatches in the temporary stores. Stock edits alone must send
+nothing. The second goal sends one request. The last goal repeats that request
+and adds three attempts with distinct focuses. Each request must use the updated
+pantry and the prescribed focus. A test that submits a different focus also
+fails this check, so review the saved test before attributing a failure to the
+pattern. Only goal cases are inspected. The runner discards the stores after
+inspection. These observations cover the native test connector. They cannot
+establish what an external provider received or what a guest sent.
+
+For `t2-inventory-evolution`, enable evolution and supply the shell assets with
+`--row-assets` or build them in the checkout with `deno task row-assets`. The
+live check needs Chrome and the same cached dependencies as browser smoke. It
+runs after all five steps pass, even without `--browser-smoke`. The final
+evaluator maps verb names and payload fields in `eval_notes.json` as described
+in [its instructions](eval_prompt.md). The runner controls the actors, fixture
+values and observations. It uses a temporary local deployment to exercise the
+revisions on populated data, including a writable copy with a shelf code, a
+return with a note and a restart. The browser needs unambiguous numbered tools,
+availability, loan status and dates, plus labeled shelf codes and return notes
+even when the values are blank. The register reader recognizes English labels,
+ISO dates or dates such as `June 9, 2027`, and fields such as `Shelf [B7]`,
+`Shelf code: B7` and `Note []`. Unsupported displays remain unverified. A fresh
+installation of the final revision also has to pass the handoff checks. Look at
+`phases.live_upgrade` for the actual result. Passing the empty-space previews
+alone cannot verify these changes.
 
 ## Results
 
@@ -210,10 +270,15 @@ reports that rule. Other rules can still fail.
 | evolution_fail              | Wrong action, incompatible edits, failed preservation or regression                                            |
 | eval_compile_error          | Evaluator compilation failure, missing or structurally invalid tests, or malformed notes                       |
 | eval_setup_error            | Native test setup failed before assertions                                                                     |
-| unverified_host_behavior    | Native checks passed with declared host behavior outside native test coverage                                  |
+| unverified_host_behavior    | Declared host behavior outside native test coverage                                                            |
 | unverified_native_assertion | Valid evaluator suite declares a native assertion impossible in `cf test`. Can coexist with assertion failures |
+| unverified_evolution        | Required changes were disabled or the sequence did not complete                                                |
+| live_upgrade_fail           | The live inventory check observed a failed upgrade or an incorrect result                                      |
+| model_requests_fail         | The recipe tests dispatched the wrong number of requests or unexpected inputs                                  |
+| unverified_live_upgrade     | Preserving data on an existing instance needs a live upgrade                                                   |
+| unverified_model_requests   | The outgoing model requests need independent inspection                                                        |
 
-Both kinds of unverified behavior exclude the run from passes.
+Any unverified requirement excludes the run from passes.
 
 ## Browser checks
 
@@ -286,8 +351,10 @@ infrastructure error.
 Leave defaulted lists to the pattern. An empty `Default<Tool[], []>` is an array
 of row references and does not accept records at creation. A pattern can also
 supply its own catalog and keep a separate ledger for later loans. In both cases
-the runner still checks the visible text. Use the same curriculum for deferred
-checks. The builder receives only the public spec.
+the runner still checks the visible text. It matches whole words in the page and
+in individual visible button captions, since an adjacent label can run into a
+button title in the page text. Use the same curriculum for deferred checks. The
+builder receives only the public spec.
 
 The browser summary records `first_open_status` separately from rendering and
 interaction. Missing text at either width fails the first-open check and the
@@ -309,6 +376,43 @@ Native assertions follow the shell's action receipt and render updates. Guest
 responses can arrive separately, so a guest probe also waits for its visible
 outcome. A stuck browser operation reports an infrastructure error. Elapsed time
 alone cannot establish that an action failed.
+
+### Check a guest that opens on demand
+
+A declared guest normally has to render on first open at both widths. If the
+only guest mounts on a native click, the independent probe can set
+`guestAfterClick`. Both initial views must then render without a frame. The
+desktop interaction checks the mount separately. All steps must be native,
+ending with the click that opens the guest.
+
+- `visible` requires a new, visible result inside a single loaded frame. The
+  frame must stay open and pass the size and content checks.
+- `transient` requires a single frame to load and close as the host displays the
+  new native result. Choose a completed result that is unique to this action.
+
+The interaction records frame counts in `guestMount`. Missing evidence keeps the
+interaction unverified even when both initial views render. A successful mount
+alone says nothing about the accuracy of a suggestion or the contents of a model
+request.
+
+### Check a row destination
+
+The standard probe excludes navigation. For a goal that requires `open(row)`,
+keep the host behavior unverified until a separate browser check covers it.
+Mount the initiating tab, another tab for the same person and a second viewer
+before the action.
+
+1. After the action commits, compare the initiating tab's destination with the
+   new row's canonical reference from a signed read. Two rows can share a title,
+   and the new row can sort into the middle of a list.
+2. Check the requested details on arrival, before clicking another control. A
+   correct address can still display the instance's full list.
+3. Check that the other tabs kept their addresses and selections and received
+   the shared changes each viewer may see.
+
+Keep the native assertions for the write, ordering and selection. Report the
+address and the visible result separately. A tab can show details inline without
+navigating.
 
 ## Compare builders
 
@@ -339,10 +443,11 @@ python3 compare.py --json "$root/astra" "$root/sol" "$root/terra"
 ```
 
 The comparison checks the recorded builder and evaluator settings, prompt path,
-spec IDs, tiers, repeats, principal inputs and first-open configurations,
-including fixture records. Pin other file contents and binaries separately.
-Counts use all attempts as the denominator. First and final count all three
-builder gates. Suite counts successful independent assertions even when other
-behavior remains unverified. Native and combined exclude those gaps. The JSON
-also records builder time, reported token usage, compiler rules and individual
-outcomes per attempt.
+spec IDs, tiers, repeats, requirements, principal inputs and first-open
+configurations, including fixture records. Reports without recorded requirements
+cannot be compared. Pin other file contents and binaries separately. Counts use
+all attempts as the denominator. First and final count all three builder gates.
+Suite counts successful independent assertions even when other behavior remains
+unverified. Native and combined exclude those gaps. The JSON also records
+builder time, reported token usage, compiler rules and individual outcomes per
+attempt.

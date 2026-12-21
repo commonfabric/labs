@@ -31,11 +31,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| format!("{root}: {e:?}"))?;
         let verified = executable.verified();
         let plan = verified.executable();
-        let view = lock.views.active.get(&format!("{root}.[UI]"));
+        let view = lock.web_view_id(root);
         if root_plan && view.is_none() {
             return Err("Missing root UI view".into());
         }
-        if let Some(&id) = view
+        if let Some(id) = view
             && plan
                 .views
                 .get(&ViewId(id))

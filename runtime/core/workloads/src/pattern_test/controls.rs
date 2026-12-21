@@ -556,11 +556,18 @@ impl Runner<'_> {
     ) -> Result<(ViewId, client::views::Delivered)> {
         let source = self.instances[index].source;
         let root = &source.plans.last().unwrap().root;
-        let view = ViewId(
-            *source.names[&ScopeName::View]
-                .get(&format!("{root}.[UI]"))
-                .ok_or("pattern has no view")?,
-        );
+        let view = self.instances[index]
+            .plan
+            .verified()
+            .interface
+            .web_presentation()
+            .or_else(|| {
+                source.names[&ScopeName::View]
+                    .get(&format!("{root}.[UI]"))
+                    .copied()
+                    .map(ViewId)
+            })
+            .ok_or("pattern has no view")?;
         let (projection, _) = self.projection(actor, index, view, None)?;
         Ok((view, projection))
     }

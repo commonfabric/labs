@@ -22,11 +22,15 @@ use commonfabric_core_protocol::{
     resolve::{Kind, Resolve, Resolved, ResolvedMessage, released_rows},
 };
 
-use crate::{Address, Client, Entity, Failure, Id, Json, Result, at, json, space, usage, values};
+use crate::{
+    Address, Client, Entity, Failure, Id, Json, Result, at, json,
+    retry::{BusyKind, busy_after},
+    space, usage, values,
+};
 
 pub(crate) type Cache = Arc<Mutex<BTreeMap<(Id, Id), Described>>>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Read {
     pub count: Option<u32>,
     pub after: Option<Id>,
@@ -117,7 +121,15 @@ impl Client {
         }
     }
 
+    /// Resolves an address, waiting out `busy` replies as the busy retry
+    /// policy allows.
     pub async fn resolve(&mut self, address: &Address) -> Result<Json> {
+        self.outage(BusyKind::Read)
+            .retrying(|| self.resolution(address))
+            .await
+    }
+
+    async fn resolution(&self, address: &Address) -> Result<Json> {
         let (address, id, kind) = self.lookup(address).await?;
         let detail = match kind {
             Kind::Space => json!({"kind":"space"}),
@@ -192,6 +204,9 @@ impl Client {
             if reply.plan_hash != plan {
                 return Err(Failure(json!({"status":"plan-changed"})).into());
             }
+            if reply.origins.is_some() {
+                return Ok(reply);
+            }
             let mut cache = self.cache.lock().unwrap();
             if cache.len() >= 256 {
                 cache.pop_first();
@@ -201,7 +216,14 @@ impl Client {
         Ok(reply)
     }
 
-    async fn description(&mut self, address: &Address) -> Result<(Address, Id, Described)> {
+    /// Waits out `busy` replies as the busy retry policy allows.
+    async fn description(&self, address: &Address) -> Result<(Address, Id, Described)> {
+        self.outage(BusyKind::Read)
+            .retrying(|| self.description_once(address))
+            .await
+    }
+
+    async fn description_once(&self, address: &Address) -> Result<(Address, Id, Described)> {
         let (address, instance, kind) = self.lookup(address).await?;
         let plan = match kind {
             Kind::Instance { plan, .. } => Some(plan),
@@ -224,8 +246,22 @@ impl Client {
             .iter()
             .map(|e| {
                 let mut item = values::export(e);
-                item["address"] =
-                    json!(at(&address, Entity::Row(instance), vec![e.name.clone()])?.to_string());
+                let origin = d.origins.as_ref().and_then(|o| o.get(&e.name));
+                if let Some(origin) = origin {
+                    item["origin"] = json!({
+                        "instance": hex::encode(origin.instance),
+                        "lineage": hex::encode(origin.lineage.0),
+                        "plan_hash": hex::encode(origin.plan_hash.0)
+                    });
+                }
+                item["address"] = json!(
+                    at(
+                        &address,
+                        Entity::Row(origin.map_or(instance, |o| o.instance)),
+                        vec![e.name.clone()]
+                    )?
+                    .to_string()
+                );
                 Ok(item)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -291,6 +327,25 @@ impl Client {
         if candidates.next().is_some() {
             return Err(usage("Ambiguous export").into());
         }
+        let (instance, description) =
+            if let Some(origin) = description.origins.as_ref().and_then(|o| o.get(name)) {
+                // Pin the event and delivery checks to the owner of these IDs.
+                let owner = self
+                    .interface(&base, origin.instance, Some(origin.plan_hash))
+                    .await?;
+                if owner.lineage != origin.lineage
+                    || owner.origins.as_ref().is_some_and(|o| o.contains_key(name))
+                    || !owner
+                        .exports
+                        .iter()
+                        .any(|e| e.name == *name && e.kind == export.kind && e.id == export.id)
+                {
+                    return Err(Failure(json!({"status":"plan-changed"})).into());
+                }
+                (origin.instance, owner)
+            } else {
+                (instance, description)
+            };
         Ok(Target {
             address: at(&base, Entity::Row(instance), vec![export.name.clone()])?,
             instance,
@@ -303,17 +358,22 @@ impl Client {
         Ok(self.read_labeled(address, options).await?.json)
     }
 
-    /// Reads a single window with decoded kernel labels.
+    /// Reads a single window with decoded kernel labels. Waits out `busy`
+    /// replies as the busy retry policy allows.
     pub async fn read_labeled(&mut self, address: &Address, options: Read) -> Result<Delivery> {
-        let target = self.target(address, false).await?;
-        self.subscribe_labeled(
-            &target.address,
-            target.instance,
-            target.export.id,
-            options,
-            true,
-        )
-        .await
+        self.outage(BusyKind::Read)
+            .retrying(|| async {
+                let target = self.target(address, false).await?;
+                self.subscribe_labeled(
+                    &target.address,
+                    target.instance,
+                    target.export.id,
+                    options.clone(),
+                    true,
+                )
+                .await
+            })
+            .await
     }
 
     /// Reads the invitation before the recipient has access to resolve or describe.
@@ -341,16 +401,19 @@ impl Client {
         };
         let parameters = values::preview(id, secret)?;
         let mut delivery = self
-            .subscribe_labeled(
-                address,
-                *instance,
-                5,
-                Read {
-                    parameters,
-                    ..Default::default()
-                },
-                true,
-            )
+            .outage(BusyKind::Read)
+            .retrying(|| {
+                self.subscribe_labeled(
+                    address,
+                    *instance,
+                    5,
+                    Read {
+                        parameters: parameters.clone(),
+                        ..Default::default()
+                    },
+                    true,
+                )
+            })
             .await?;
         delivery.json["preview"] = preview_terms(&delivery.changes)?;
         Ok(delivery)
@@ -390,6 +453,36 @@ impl Client {
         read: Read,
         once: bool,
     ) -> Result<FollowHandle> {
+        let (id, inbox, first) = self
+            .start_read(address, instance, view, &read, once)
+            .await?;
+        Ok(FollowHandle {
+            address: address.clone(),
+            id,
+            inbox,
+            first: Some(first),
+            export: None,
+            plan: None,
+            cache: self.cache.clone(),
+            timeout: self.config.request_timeout,
+            client: self.clone(),
+            instance,
+            view,
+            read,
+            once,
+        })
+    }
+
+    /// Subscribes, returning the subscription's ID, its inbox and its first
+    /// message.
+    async fn start_read(
+        &self,
+        address: &Address,
+        instance: Id,
+        view: u32,
+        read: &Read,
+        once: bool,
+    ) -> Result<(u32, Inbox, hyper::body::Bytes)> {
         let count = read.count.unwrap_or(100.min(self.limits.window));
         if count == 0 || count > self.limits.window {
             return Err(usage("Window outside session limits").into());
@@ -401,7 +494,7 @@ impl Client {
             space: space(address)?.to_vec(),
             instance: instance.to_vec(),
             view,
-            parameters: read.parameters,
+            parameters: read.parameters.clone(),
             window: ViewWindow {
                 cursor: read.after.map(Vec::from).unwrap_or_default(),
                 count,
@@ -413,7 +506,7 @@ impl Client {
         let bytes = request.encode_scoped(
             &ReadOptions {
                 once,
-                projection: read.projection,
+                projection: read.projection.clone(),
                 ..Default::default()
             },
             self.branch,
@@ -432,16 +525,7 @@ impl Client {
                 .unwrap()
                 .insert(space(address)?, generation);
         }
-        Ok(FollowHandle {
-            address: address.clone(),
-            id,
-            inbox,
-            first: Some(first),
-            export: None,
-            plan: None,
-            cache: self.cache.clone(),
-            timeout: self.config.request_timeout,
-        })
+        Ok((id, inbox, first))
     }
 
     async fn read_handle(
@@ -466,12 +550,14 @@ impl Client {
     }
 
     /// Reads a typed baseline without constructing the CLI wire dump.
+    /// Waits out `busy` replies as the busy retry policy allows.
     pub async fn read_typed(
         &self,
         address: &Address,
         options: Read,
     ) -> ClientResult<TypedDelivery> {
-        self.read_handle(address, options, true)
+        self.outage(BusyKind::Read)
+            .retrying(|| self.read_handle(address, options.clone(), true))
             .await
             .map_err(ClientError::classify)?
             .next()
@@ -479,12 +565,15 @@ impl Client {
     }
 
     /// Opens a live view. The first call to `next` returns the baseline.
+    /// Waits out `busy` replies as the busy retry policy allows, opening
+    /// it and whenever the deployment ends it as busy.
     pub async fn follow_handle(
         &self,
         address: &Address,
         options: Read,
     ) -> ClientResult<FollowHandle> {
-        self.read_handle(address, options, false)
+        self.outage(BusyKind::Follow)
+            .retrying(|| self.read_handle(address, options.clone(), false))
             .await
             .map_err(ClientError::classify)
     }
@@ -507,7 +596,10 @@ impl Client {
         options: Read,
         mut emit: impl FnMut(Delivery) -> Result<()>,
     ) -> Result<()> {
-        let mut stream = self.read_handle(address, options, false).await?;
+        let mut stream = self
+            .outage(BusyKind::Follow)
+            .retrying(|| self.read_handle(address, options.clone(), false))
+            .await?;
         loop {
             emit(stream.labeled().await?)?;
         }
@@ -524,6 +616,13 @@ pub struct FollowHandle {
     plan: Option<PlanHash>,
     cache: Cache,
     timeout: std::time::Duration,
+    /// What it subscribed to, on which lease: to subscribe again when the
+    /// deployment ends the subscription as busy.
+    client: Client,
+    instance: Id,
+    view: u32,
+    read: Read,
+    once: bool,
 }
 
 impl FollowHandle {
@@ -570,7 +669,46 @@ impl FollowHandle {
         )
     }
 
+    /// The next delivery. When the deployment ends the subscription as
+    /// busy, waits as asked and subscribes again on the same lease, as the
+    /// busy retry policy allows: the next delivery is then a fresh
+    /// baseline.
     async fn packet(&mut self) -> Result<Packet> {
+        let mut outage = self.client.outage(BusyKind::Follow);
+        let mut result = self.packet_once().await;
+        loop {
+            let Some(after) = result.as_ref().err().and_then(|e| busy_after(e.as_ref())) else {
+                return result;
+            };
+            if !outage.wait(after).await {
+                return result;
+            }
+            result = match self.resubscribe().await {
+                Ok(()) => self.packet_once().await,
+                Err(error) => Err(error),
+            };
+        }
+    }
+
+    async fn resubscribe(&mut self) -> Result<()> {
+        let (id, inbox, first) = self
+            .client
+            .start_read(
+                &self.address,
+                self.instance,
+                self.view,
+                &self.read,
+                self.once,
+            )
+            .await?;
+        // The old inbox unsubscribes from a subscription already ended.
+        self.inbox = inbox;
+        self.id = id;
+        self.first = Some(first);
+        Ok(())
+    }
+
+    async fn packet_once(&mut self) -> Result<Packet> {
         let initial = self.first.is_some();
         let bytes = match self.first.take() {
             Some(bytes) => bytes,

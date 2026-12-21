@@ -39,3 +39,11 @@ action and visible exactly once afterward. Avoid repeated labels, unchanged
 controls and text already shown by an earlier step. Exclude selectors,
 scripts, file operations, navigation, timing dependencies, network requests
 and model calls.
+
+When a native button opens the only guest, make that click the final step.
+Use native steps throughout. Add `"guestAfterClick": "visible"` to
+`browserProbe` and set `"guest": true` in `expect` for a result inside the
+new guest. For a guest that closes when the host shows the result, use
+`"guestAfterClick": "transient"` with a native expectation. Require the
+completed result. A pending label, spinner or stop button cannot verify it.
+Omit guestAfterClick when a guest is present on first open.

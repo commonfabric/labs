@@ -604,8 +604,8 @@ export async function mintPersona(
           w.finish(),
           crypto.getRandomValues(new Uint8Array(16)).toHex(),
           {
-            instance: resolvedHome.entity,
-            planHash: homeApi.planHash,
+            instance: addProfile.origin?.instance ?? resolvedHome.entity,
+            planHash: addProfile.origin?.planHash ?? homeApi.planHash,
           },
         ),
       );

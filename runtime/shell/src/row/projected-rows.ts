@@ -83,7 +83,11 @@ export function projectedRows(app: HTMLElement, output = false) {
         button.textContent = verb.name;
         button.onclick = async () => {
           try {
-            const result = await call(verb.id, spaceArguments(new Map()));
+            const result = await call(
+              verb.id,
+              spaceArguments(new Map()),
+              verb.origin,
+            );
             notice.textContent = result.kind === "committed"
               ? ""
               : "Action " + result.kind;

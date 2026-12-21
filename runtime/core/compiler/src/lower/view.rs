@@ -985,7 +985,9 @@ impl<'a> Lower<'a, '_> {
         };
         let start = p.values.len();
         let region = self.branch_template(f, p, test, ids, |this, inner, arm, i| {
-            this.template_root(inner, arm, branches[i])
+            let child = branches[i]
+                .filter(|e| !matches!(e.without_parentheses(), Expression::NullLiteral(_)));
+            this.template_root(inner, arm, child)
         })?;
         if branches[0].is_none()
             && p.values.len() == start + 1
@@ -1021,6 +1023,31 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("no template IDs available"))
     }
 
+    // A stored scalar can enter the arm in a parent slot. Keep the direct
+    // slot for session edits, which the browser overlays on the delivered row.
+    fn guarded_scalar(&self, f: &Frame, value: &Value) -> bool {
+        let ty = match self.plan.types[value.ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => value.ty,
+        };
+        matches!(
+            self.plan.types[ty.0 as usize],
+            TypeDef::String | TypeDef::Bool | TypeDef::Int | TypeDef::Number | TypeDef::Enum { .. }
+        ) && value.trace.iter().any(|read| {
+            (read.policy.is_some() || read.dynamic)
+                && f.slots
+                    .get(&read.read)
+                    .is_some_and(|slot| slot.id == value.id)
+                && self.state.get(&read.read).is_some_and(|slot| {
+                    let relation = &self.plan.relations[&slot.relation];
+                    relation.scope != Scope::PerSession
+                        && slot.field.is_some_and(|field| {
+                            relation.fields[&field].storage == StorageClass::Column
+                        })
+                })
+        })
+    }
+
     fn branch_template(
         &mut self,
         f: &mut Frame,
@@ -1052,11 +1079,11 @@ impl<'a> Lower<'a, '_> {
             }
             p.values = arm.values;
             p.deferred.extend(arm.deferred);
-            // A region shares its parent's row. Evaluate its computed columns
-            // together on the selected edge, leaving unused holes inert.
+            // Both arms share the delivered row. Keep a protected scalar
+            // out of the inactive arm even when reading it emits no code.
             let mut computed = p.values[start..]
                 .iter_mut()
-                .filter(|(_, v)| v.id.0 as usize >= f.types.len())
+                .filter(|(_, v)| v.id.0 as usize >= f.types.len() || self.guarded_scalar(f, v))
                 .collect::<Vec<_>>();
             if computed.is_empty() {
                 continue;
@@ -1154,12 +1181,12 @@ impl<'a> Lower<'a, '_> {
                             nodes.push(output);
                             continue;
                         }
+                        let site = (f.file.clone(), inner.span().start);
                         if matches!(
                             self.graph.checked(&f.file, inner.span())?,
                             Ty::View | Ty::Instance(_)
-                        ) || self
-                            .lists
-                            .contains_key(&(f.file.clone(), inner.span().start))
+                        ) || self.regions.contains_key(&site)
+                            || self.lists.contains_key(&site)
                         {
                             nodes.push(self.template_root(f, p, Some(inner))?);
                             continue;
@@ -1647,6 +1674,7 @@ impl<'a> Lower<'a, '_> {
         root: &str,
         outputs: Map<String, &'a Expression<'a>>,
         declared: &Fields,
+        delegate: Option<&'a Expression<'a>>,
     ) -> Result<()> {
         let mut f = self.frame(file, true);
         let mut parameters = vec![];
@@ -1894,11 +1922,45 @@ impl<'a> Lower<'a, '_> {
         {
             self.projection = Some(ProjectionSnapshot::new(&f, &parameters, self.graph.budget)?);
         }
+        if let Some(source) = delegate {
+            let Some(Binding::Field(name)) = self.binding(&f, source) else {
+                return Err(self.graph.error(
+                    file,
+                    source.span(),
+                    "PLAN-61",
+                    "spread a bound InstanceRef input",
+                ));
+            };
+            let input = self.state[&name].input;
+            let def = &self.plan.inputs[&input];
+            if def.wish.is_some()
+                || !matches!(
+                    self.plan.types[def.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Instance { .. }
+                    }
+                )
+            {
+                return Err(f.fail("spread a bound InstanceRef input"));
+            }
+            self.plan.interface.delegate = Some(input);
+        }
         let base = f;
         let mut first = true;
         let title = outputs.get("[TITLE]").copied();
-        for (name, e) in outputs {
-            let path = format!("{root}.{name}");
+        // A nested mount must keep the wrapper as the parent of its provider.
+        // Give it a private member template, outside the public export set.
+        let fallback = delegate.filter(|_| !outputs.contains_key("[UI]"));
+        let projections = outputs
+            .into_iter()
+            .map(|(name, e)| (name, e, false))
+            .chain(fallback.map(|source| ("[UI]".into(), source, true)));
+        for (name, e, forwarding) in projections {
+            let path = if forwarding {
+                format!("{root}/delegate")
+            } else {
+                format!("{root}.{name}")
+            };
             if declared.get(&name).is_some_and(|field| {
                 field
                     .attributes
@@ -1929,7 +1991,11 @@ impl<'a> Lower<'a, '_> {
                 }
             }
             let verb = self.verb(&base, e)?;
-            let key = export_path(Some(&self.lock), &path, verb.is_some());
+            let key = if forwarding {
+                format!("delegate:{root}")
+            } else {
+                export_path(Some(&self.lock), &path, verb.is_some())
+            };
             let id = *self.lock.exports.active.get(&key).ok_or_else(|| {
                 self.graph.error(
                     file,
@@ -2017,7 +2083,9 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             };
             let query = QueryId(id);
-            let pipeline = if name == "[UI]" {
+            let target = UiTarget::from_export(&name);
+            let presentation = target.is_some() || name == "[UI]";
+            let pipeline = if presentation {
                 None
             } else if let Some(returned) = caller
                 && self.caller_collection(&f, returned, &parameters)?
@@ -2038,7 +2106,7 @@ impl<'a> Lower<'a, '_> {
             let window = pipeline.as_ref().and_then(|p| p.window.clone());
             let untraced = pipeline.as_ref().is_some_and(|p| p.untraced);
             let mapped = pipeline.as_ref().is_some_and(|v| v.mapped);
-            if name != "[UI]"
+            if !presentation
                 && pipeline.is_none()
                 && collection_output
                 && !self
@@ -2069,8 +2137,10 @@ impl<'a> Lower<'a, '_> {
             let mut fields = Map::new();
             let mut template = None;
             let mut collection_type = None;
-            let (value, dynamic) = if name == "[UI]" {
-                if let Some(title) = title
+            let (value, dynamic) = if presentation {
+                if !forwarding
+                    && (target.is_none() || name == UiTarget::WEB)
+                    && let Some(title) = title
                     && !self.undefined(&f, title)
                 {
                     let value = self.expr(&mut f, title)?;
@@ -2547,6 +2617,14 @@ impl<'a> Lower<'a, '_> {
                     label: label.clone(),
                 },
             );
+            if forwarding {
+                self.plan.interface.delegate_mount = Some(view);
+                continue;
+            }
+            if let Some(target) = target {
+                self.plan.interface.presentations.insert(view, target);
+                continue;
+            }
             let def = &self.plan.queries[&query];
             if !def.presence_fields(&self.plan).is_empty() {
                 if template.is_some() {

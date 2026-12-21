@@ -327,6 +327,7 @@ pub(crate) fn build(
             lists,
             outputs,
             output,
+            delegate,
             applications,
             ..
         } = patterns.remove(&root).unwrap();
@@ -460,7 +461,7 @@ pub(crate) fn build(
                 );
             }
         }
-        l.outputs(&body_file, body, &root, outputs, &output)?;
+        l.outputs(&body_file, body, &root, outputs, &output, delegate)?;
         l.link_issues()?;
         l.declare_window_indexes();
         if l.graph.facts.listing_permissions.contains(&origin) {

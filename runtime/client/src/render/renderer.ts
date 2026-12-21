@@ -1,5 +1,6 @@
 import { parseDid } from "@commonfabric/identity/peer";
 
+import { PendingDisplays } from "./pending.ts";
 import { bindLink } from "./links.ts";
 import {
   bindGuest,
@@ -16,6 +17,7 @@ import type {
   RenderEvent,
   RenderIssue,
 } from "./change.ts";
+import { observeTransitions } from "./css.ts";
 import type {
   DomContainer,
   DomElement,
@@ -268,8 +270,10 @@ export interface RendererOptions {
 
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
+  readonly #pendingDisplays: PendingDisplays;
   readonly #document: DomHost;
   readonly #root: DomContainer;
+  readonly #observeTransitions: ReturnType<typeof observeTransitions>;
   readonly #options: RendererOptions;
   readonly #templates = new Map<string, Map<number, TemplateEntry>>();
   readonly #instances = new Map<InstanceId, Mounted>();
@@ -289,6 +293,8 @@ export class Renderer {
   ) {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
+    this.#pendingDisplays = new PendingDisplays(document, root);
+    this.#observeTransitions = observeTransitions(document);
     this.#root = root;
     this.#options = options;
     this.#startComposition = (event) => {
@@ -299,6 +305,11 @@ export class Renderer {
     };
     root.addEventListener("compositionstart", this.#startComposition, true);
     root.addEventListener("compositionend", this.#endComposition, true);
+  }
+
+  /** Presentation of submitted gestures until their outcomes arrive. */
+  get pendingDisplays() {
+    return this.#pendingDisplays;
   }
 
   /** Registers an immutable decoded template and its plan's constant table. */
@@ -326,6 +337,7 @@ export class Renderer {
     const issues: RenderIssue[] = [];
     this.#applying = true;
     try {
+      this.#pendingDisplays.suspend();
       for (const [changeIndex, change] of changes.entries()) {
         const fault = this.#apply(
           change,
@@ -336,6 +348,7 @@ export class Renderer {
       }
     } finally {
       this.#applying = false;
+      this.#pendingDisplays.resume();
     }
     return issues;
   }
@@ -499,6 +512,7 @@ export class Renderer {
       return this.#bindTemplate(
         blueprint,
         entry.definition,
+        entry.constants,
         instance,
         templateKey,
         cleanups,
@@ -518,6 +532,7 @@ export class Renderer {
   #bindTemplate(
     blueprint: Blueprint,
     definition: TemplateDef,
+    constants: ReadonlyMap<number, unknown>,
     instance: InstanceRef,
     templateKey: TemplateKey,
     cleanups: (() => void)[],
@@ -528,6 +543,11 @@ export class Renderer {
       blueprint.tree.cloneNode(true);
     const holes = new Map<HoleId, readonly HoleWriter[]>();
     const components = this.#options.components;
+    const styleChanged = (element: DomElement) =>
+      this.#observeTransitions?.(element, cleanups);
+    for (const path of blueprint.transitions) {
+      styleChanged(atPath(fragment, path) as DomElement);
+    }
     const prepareLinks: (() => void)[] = [];
     const proposals = new Map<DomNode, Record<string, unknown>>();
     for (const path of blueprint.spaceActs) {
@@ -620,6 +640,7 @@ export class Renderer {
                 sink,
                 components,
                 component,
+                styleChanged,
               );
           if (dispose) cleanups.push(dispose);
           return {
@@ -769,6 +790,7 @@ export class Renderer {
           sink,
           components,
           component,
+          styleChanged,
         );
       if (dispose) cleanups.push(dispose);
       if (!write(value)) report({ kind: "sink-violation", templateKey });
@@ -777,6 +799,29 @@ export class Renderer {
       report({ kind: "sink-violation", templateKey });
     }
 
+    for (const { path, output, attributes } of blueprint.displays) {
+      const element = atPath(fragment, path) as DomElement;
+      cleanups.push(this.#pendingDisplays.bind(
+        element,
+        () => {
+          let scope = mounted;
+          while (scope.owner && scope.slot?.kind !== "slot") {
+            scope = scope.owner;
+          }
+          return scope;
+        },
+        output,
+        (name) => {
+          const attr = attributes.get(name);
+          if (!attr) return;
+          if (attr.kind === "Hole") return mounted.shown.get(attr.hole);
+          const value = constants.get(attr.value);
+          if (
+            typeof value === "string" || typeof value === "boolean"
+          ) return String(value);
+        },
+      ));
+    }
     // Moving children changes the paths in the blueprint.
     for (const prepare of prepareLinks) prepare();
     const first = this.#document.createComment("");
@@ -1177,6 +1222,9 @@ export class Renderer {
             this.#root.contains(origin.first),
         );
       }
+    }
+    if (event.type === "click" || event.type === "cf-submit") {
+      this.#pendingDisplays.capture(gesture, element);
     }
     send?.(gesture);
   }

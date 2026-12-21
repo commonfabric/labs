@@ -2954,6 +2954,124 @@ export const List = pattern((s:PatternState<State>)=>({
 "#;
 
 #[test]
+fn explicit_rows_replace_an_empty_collection_default() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, APPENDED);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+    let relation = lock["relations"]["active"]["entry#List.items"].to_string();
+    let field = lock["fields"][&relation]["active"]["key"].to_string();
+    let create = |items: Value, code| {
+        s.run(
+            1,
+            &[
+                "instantiate",
+                &space,
+                lineage,
+                "--bindings",
+                &json!({"items":items}).to_string(),
+            ],
+            code,
+        )
+    };
+    let keys = |app: &str| column(&s.ok(&["read", &format!("{app}/keys")]));
+    let supplied = create(
+        json!([{(field.as_str()):"b"},{(field.as_str()):"a"},{(field.as_str()):"b"}]),
+        0,
+    );
+    let supplied = supplied["instance"].as_str().unwrap();
+    assert_eq!(keys(supplied), ["b", "a", "b"]);
+    let removed = call(&s, &format!("{supplied}/drop"), json!({"0":"b"}));
+    assert_eq!(removed["status"], "committed");
+    assert_eq!(keys(supplied), ["a", "b"]);
+    let empty = create(json!([]), 0);
+    let empty = empty["instance"].as_str().unwrap();
+    assert!(keys(empty).is_empty());
+    let added = call(&s, &format!("{empty}/fill"), json!({"0":["c"]}));
+    assert_eq!(added["status"], "committed");
+    assert_eq!(keys(empty), ["c"]);
+    assert!(keys(&app).is_empty());
+    for bad in [
+        json!([{}]),
+        json!([{(field.as_str()):true}]),
+        json!([{"9999999":"a"}]),
+    ] {
+        assert_eq!(create(bad, 4)["class"], "invalid");
+    }
+}
+
+#[test]
+fn empty_collection_arguments_use_their_own_locked_paths() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(
+        &s,
+        r#"import {pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {
+  left:Default<{key:string}[],[]>;
+  right:Default<{key:string}[],[]>;
+  title:Default<string,"Board">;
+};
+export const Lists = pattern((s:PatternState<State>)=>({
+  leftKeys:s.left.map(item=>item.key),
+  rightKeys:s.right.map(item=>item.key),
+  title:s.title,
+}));"#,
+    );
+    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+    let row = |name: &str, key: &str| {
+        let path = format!("entry#Lists.{name}");
+        let id = lock["relations"]["active"][path].to_string();
+        let field = lock["fields"][id]["active"]["key"].to_string();
+        json!({(field):key})
+    };
+    let input = json!({"left":[row("left","A")],"right":[row("right","B")]});
+    let both = s.ok(&[
+        "instantiate",
+        &space,
+        saved["lineage"].as_str().unwrap(),
+        "--bindings",
+        &input.to_string(),
+    ]);
+    let both = both["instance"].as_str().unwrap();
+    assert_eq!(column(&s.ok(&["read", &format!("{both}/leftKeys")])), ["A"]);
+    assert_eq!(
+        column(&s.ok(&["read", &format!("{both}/rightKeys")])),
+        ["B"]
+    );
+    assert!(column(&s.ok(&["read", &format!("{app}/leftKeys")])).is_empty());
+}
+
+#[test]
+fn a_private_collection_default_cannot_be_replaced_at_creation() {
+    let s = Server::start();
+    let source = APPENDED
+        .replace("type Default", "type Default, type PerUser")
+        .replace(
+            "items:Default<Item[],[]>",
+            "items:PerUser<Default<Item[],[]>>",
+        );
+    let (space, app, saved) = install_newest(&s, &source);
+    assert!(column(&s.ok(&["read", &format!("{app}/keys")])).is_empty());
+    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+    let relation = lock["relations"]["active"]["entry#List.items"].to_string();
+    let field = lock["fields"][&relation]["active"]["key"].to_string();
+    for items in [json!([]), json!([{(field):"c"}])] {
+        let rejected = s.run(
+            1,
+            &[
+                "instantiate",
+                &space,
+                saved["lineage"].as_str().unwrap(),
+                "--bindings",
+                &json!({"items":items}).to_string(),
+            ],
+            4,
+        );
+        assert_eq!(rejected["class"], "invalid");
+    }
+}
+
+#[test]
 fn collection_defaults_are_stored_once_per_instance() {
     let s = Server::start();
     let source = APPENDED.replace("Item[],[]", r#"Item[],[{key:"a"},{key:"a"},{key:"b"}]"#);

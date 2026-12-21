@@ -39,7 +39,14 @@ pub struct UndoReport {
 pub fn undo(store: &mut Store, target: u64, input: Input) -> Result<UndoReport> {
     let (mut overlay, policy, report) = prepare(store, target, input)?;
     overlay.commit_decision = EventOutcome::Accepted(encode(&report)?);
-    commit(store, input, super::UNDO_TARGET, target, overlay, policy)?;
+    commit(
+        store,
+        input,
+        super::UNDO_TARGET,
+        target,
+        overlay,
+        Some(policy),
+    )?;
     Ok(report)
 }
 
@@ -108,9 +115,14 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
             ..Default::default()
         };
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        let mut columns = BTreeMap::new();
         for change in record.prior_rows {
             let key = (change.relation, change.id);
             let (relation, id) = key;
+            if let std::collections::btree_map::Entry::Vacant(entry) = columns.entry(relation) {
+                entry.insert(snapshot.later_columns(relation, target)?);
+            }
+            let later = &columns[&relation];
             let edit = &edits[&key];
             let current = live[&relation].get(&id);
             let rows = state.get_mut(&relation).unwrap();
@@ -146,7 +158,14 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                 }
                 if let Some(prior) = before {
                     let mut row = prior.clone();
-                    policy.prepare(relation, &mut row, current, None, Action::Restore(input))?;
+                    later.supply(&mut row);
+                    policy.prepare(
+                        relation,
+                        &mut row,
+                        current,
+                        None,
+                        Action::Restore(input, later),
+                    )?;
                     if let Some(sender) = sender {
                         overlay.sender_origins.insert(key, sender.before);
                     }
@@ -165,7 +184,9 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
             let mut selected = BTreeSet::new();
             let mut candidates = changed(before, after);
             candidates.extend(written.unwrap());
-            for field in candidates {
+            // LIFE-18. A prior header lacks the labels of later columns.
+            // That absence does not mean the original event wrote them.
+            for field in candidates.into_iter().filter(|&id| !later.contains(id)) {
                 let conflict = edit
                     .row
                     .into_iter()
@@ -198,7 +219,7 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                 &mut row,
                 current,
                 Some((before, &selected)),
-                Action::Restore(input),
+                Action::Restore(input, later),
             )?;
             overlay.upserts.push((relation, row));
         }

@@ -679,14 +679,22 @@ ends.
 
 ### Views
 
-- **LANG-52.** A view is JSX in the record a pattern returns, as the
-  record's `[UI]` property. It uses the existing `cf-*` components and
-  their two-way bindings, such as `$value`. A JSX expression is a _view
+- **LANG-52.** A view is JSX in the record a pattern returns. The `[UI]`
+  property names the default view. Each static member of the imported
+  `UI` object, such as `[UI.web]`, `[UI.terminal]` or `[UI.swiftUI]`, names
+  a separate presentation. Web clients prefer `[UI.web]` and use `[UI]`
+  when the web presentation is absent. Names start with an ASCII letter
+  followed by letters, digits or underscores, up to 64 characters in all.
+  They are case-sensitive. An import alias preserves the key. A string or
+  a member of another object cannot name a presentation. Each view uses
+  the existing `cf-*` components and their two-way bindings, such as `$value`. A JSX expression is a _view
   value_, typed `JSX.Element`. A view value is held in a `const`,
   returned by a helper, chosen by a conditional expression, and placed as
-  a child of an element. It is the type of no field, input, event, or
-  output, and `[UI]` is a key of an object literal and of no written
-  type.
+  a child of an element. A conditional child may pair an inline JSX
+  view with the literal `null` in either arm. Selecting `null` renders no
+  children and binds no event handlers for that arm. No field, input,
+  event, or output has a view type, and `[UI]` is a key of an object
+  literal and of no written type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
   keyed by row identity. An author writes no key.
 - **LANG-54.** An element named by an imported pattern is a sub-pattern. Its
@@ -795,13 +803,12 @@ ends.
   also the type of a handler's state. A pattern whose outputs are declared
   apart from its body is written `pattern<Input, Output>(fn)`, and the
   function's result is then assignable to `Output`, which does not list
-  the view. In both forms the function's result is one record type:
-  every `return` gives a record with the same fields, a verb is a
-  property of that record and of no record nested in it, and the view is
-  its `[UI]` property. A call of `pattern` with one type argument is
+  the views. In both forms every `return` gives a record with the same
+  fields. Verbs and views (LANG-52) are properties of that record and
+  of no record nested in it. A call of `pattern` with one type argument is
   outside the language, because TypeScript gives such a pattern no
   outputs. A pattern is applied by calling it with its inputs, or as a
-  JSX element. Its result is its outputs, its verbs, and its view.
+  JSX element. Its result is its outputs, its verbs, and its views.
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
@@ -816,6 +823,20 @@ ends.
 - **LANG-61.** A recipient states the shape it needs and nothing about how a
   provider stores it. Two providers that store their rows differently
   satisfy the same input type.
+
+  A pattern can spread one bound `InstanceRef` input into its result. In
+  `{ ...page, [UI.terminal]: terminalView, [UI.swiftUI]: swiftView }`, the
+  two named presentations belong to the wrapper. The default view and every
+  other export come from the current instance bound to `page`, including
+  exports added after the wrapper was compiled. The input type states the
+  minimum the body can use. An explicit output type must be satisfied by
+  that minimum and the local fields. A local declaration takes precedence
+  in either source order, even if the caller cannot use it.
+
+  Only the result spread delegates. Spread inside a data expression copies
+  its statically known fields. A pattern that names individual fields in
+  its result exposes only the fields it lists. A wished reference or a
+  choice between providers cannot serve as the delegate.
 - **LANG-62.** A collection may hold instances of different patterns. The
   reader states the interface it needs from each member. A pattern installed
   after the reader was written can be a member if it exports that interface.

@@ -2,6 +2,7 @@
 //! receipt in a single sequencer turn.
 
 use super::{Execution, Live, Peer, Projection, Ui, owner};
+use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     auth::did,
@@ -21,7 +22,7 @@ use commonfabric_core_exec::{
     runtime::{Change, Destination, WritePolicy, apply_rows, setter_field},
     space_instance::{PrincipalId, Role, SpaceInstance},
 };
-use commonfabric_core_ir::plan::*;
+use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::{Admission, EventTarget, pending_internal},
@@ -328,8 +329,15 @@ impl Live {
         store: Store,
         report: &BatchReport,
     ) -> HostResult<Store> {
-        Self::install_batch_for(engine, application, store, report, Default::default())
-            .map(|(store, _)| store)
+        Self::install_batch_for(
+            engine,
+            application,
+            store,
+            report,
+            Default::default(),
+            DeliveryOrigin::Other,
+        )
+        .map(|(store, _)| store)
     }
 
     fn install_batch_for(
@@ -338,6 +346,7 @@ impl Live {
         store: Store,
         report: &BatchReport,
         combine: std::collections::BTreeSet<SpaceId>,
+        origin: DeliveryOrigin,
     ) -> HostResult<(Store, crate::directory::engine::BrowserFrames)> {
         // Only a contiguous application batch preserves the provider set.
         if let Some((generation, batch, version)) = application.asset_position.get()
@@ -372,8 +381,13 @@ impl Live {
             changed: report.changed.clone(),
             ..Default::default()
         };
-        let (queue, store, state, frame) =
-            queue.committed(store, application.sequencing.state.take(), delta, combine)?;
+        let (queue, store, state, frame) = queue.committed(
+            store,
+            application.sequencing.state.take(),
+            delta,
+            combine,
+            origin,
+        )?;
         application.sequencing.state = state;
         *engine = Some(queue);
         Ok((store, frame))
@@ -746,7 +760,14 @@ impl Live {
                     minted: vec![],
                 },
             }));
-            return Ok((self, Some(outcome), Some(Publication::Session(instance))));
+            return Ok((
+                self,
+                Some(outcome),
+                Some(Publication::Session(
+                    instance,
+                    peer.verified.delivery_origin(message, true),
+                )),
+            ));
         }
         let target = EventTarget {
             instance,
@@ -991,6 +1012,7 @@ impl Live {
             self.application.reserved()?.release(burst);
         }
         let mut changed = false;
+        let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
         let mut frames = BTreeMap::new();
         let mut destination = None;
@@ -1449,6 +1471,7 @@ impl Live {
                                 session_changed = true;
                             }
                         }
+                        origin = peer.verified.delivery_origin(message, applied);
                         let mut combine = std::collections::BTreeSet::from([peer.id]);
                         if changed && self.engine.is_some() {
                             combine.extend(self.subscribers.keys().copied());
@@ -1459,6 +1482,7 @@ impl Live {
                             store,
                             &report,
                             combine,
+                            origin,
                         )?;
                         frames = deliveries;
                         (store, Outcome::Receipt(receipt), applied)
@@ -1489,6 +1513,9 @@ impl Live {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             changed |= issued;
+            if issued {
+                origin = DeliveryOrigin::Other;
+            }
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -1496,9 +1523,9 @@ impl Live {
             self.open_reply(peer, &mut outcome);
         }
         let publication = if changed {
-            Some(Publication::Application(instance, destination))
+            Some(Publication::Application(instance, destination, origin))
         } else if session_changed {
-            Some(Publication::Session(instance))
+            Some(Publication::Session(instance, origin))
         } else {
             None
         };
@@ -1530,7 +1557,15 @@ impl Live {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             if issued {
-                return Ok((self, None, Some(Publication::Application(instance, None))));
+                return Ok((
+                    self,
+                    None,
+                    Some(Publication::Application(
+                        instance,
+                        None,
+                        DeliveryOrigin::Other,
+                    )),
+                ));
             }
         }
         Ok((self, None, None))
@@ -1679,6 +1714,24 @@ impl Live {
         Some((instance, installed, handler, required))
     }
 
+    /// Actions require a live presentation. Only a review consumes the
+    /// controls, and that lookup selects a particular view.
+    fn has_presentation(
+        &self,
+        peer: &Peer,
+        branch: u64,
+        instance: SpaceId,
+        installed: &InstancePlan,
+    ) -> bool {
+        crate::http::root_view(&installed.plan)
+            .into_iter()
+            .chain(installed.plan.interface.presentations.keys().copied())
+            .any(|view| {
+                self.mounted_controls(peer, branch, instance, installed.hash, view)
+                    .is_some()
+            })
+    }
+
     /// Checks a bound action without interpreting a colliding verb number.
     fn authorize_mount(
         &self,
@@ -1692,10 +1745,10 @@ impl Live {
             || !peer.verified.unrestricted()
             || peer.session.acts_for
             || message.plan != Some(installed.hash.0)
+            || !self.has_presentation(peer, branch.unwrap_or(0), instance, &installed)
         {
             return None;
         }
-        self.mounted_controls(peer, branch.unwrap_or(0), instance, installed.hash)?;
         installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
         let handler = HandlerId(message.handler);
         if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
@@ -1904,9 +1957,7 @@ impl ExecSpaceCore {
                 // A stale click on an active mount needs a new view before
                 // the browser can choose a handler in the current plan.
                 if message.plan.is_some_and(|hash| hash != installed.hash.0)
-                    && live
-                        .mounted_controls(peer, 0, instance, installed.hash)
-                        .is_some()
+                    && live.has_presentation(peer, 0, instance, &installed)
                 {
                     return Ok((live, Some(Outcome::PlanChanged), None));
                 }
@@ -2808,7 +2859,7 @@ impl Execution<'_> {
         let origin = (instance, installed);
         let mut forwarded = None;
         let (instance, installed, required, policy) = if let [entry] = run.changes.as_slice()
-            && let Change::SendMember(target, ..) = &entry.change
+            && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
             let (Some(live), Some(peer)) = (self.live, peer) else {
                 return Err(ReasonClass::Policy);
@@ -2824,10 +2875,27 @@ impl Execution<'_> {
             else {
                 return Err(ReasonClass::Invalid);
             };
-            let id = *id.as_bytes();
-            let forwarded = forwarded.insert(
-                live.instance_plan(peer, id, None)
-                    .ok_or(ReasonClass::NotFound)?,
+            let contract_verb = installed
+                .plan
+                .interface
+                .requires
+                .get(interface)
+                .and_then(|contract| contract.verbs.get(verb))
+                .ok_or(ReasonClass::Invalid)?;
+            let (id, owner) = live
+                .member_owner(peer, *id.as_bytes(), &contract_verb.name)
+                .map_err(|_| ReasonClass::Unavailable)?
+                .ok_or(ReasonClass::NotFound)?;
+            let forwarded = forwarded.insert(owner);
+            let mut routed = entry.clone();
+            let Change::SendMember(member, ..) = &mut routed.change else {
+                return Err(ReasonClass::Invalid);
+            };
+            *member = commonfabric_core_exec::Datum::new(
+                Value::Reference(commonfabric_core_exec::Reference::Handle(Id::from_bytes(
+                    id,
+                ))),
+                target.label.clone(),
             );
             if forwarded.hash == crate::directory::system::PROPOSALS.hash()
                 || forwarded.hash == crate::directory::system::REQUESTS.hash()
@@ -2853,7 +2921,7 @@ impl Execution<'_> {
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
             let (handler, argument) = frame
-                .receive(&origin.declaration(), &destination, entry, &mut labels)
+                .receive(&origin.declaration(), &destination, &routed, &mut labels)
                 .map_err(|_| ReasonClass::Policy)?;
             let verb = forwarded.plan.handlers[&handler]
                 .exported_verb
@@ -3793,6 +3861,7 @@ impl Live {
                     store,
                     &report,
                     self.subscribers.keys().copied().collect(),
+                    DeliveryOrigin::Other,
                 )?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
@@ -3806,7 +3875,7 @@ impl Live {
                     frames,
                     true,
                     None,
-                    Publication::Application(target.instance, None),
+                    Publication::Application(target.instance, None, DeliveryOrigin::Other),
                 )?;
             }
         }
@@ -4693,10 +4762,16 @@ impl Live {
                     .controllers(sub, instance, installed)
             })
             .flatten();
+        let web = plan
+            .interface
+            .presentations
+            .is_empty()
+            .then(|| crate::http::root_view(plan))
+            .flatten();
         let fields = client::views::session_fields(
             plan,
             &projection.policy,
-            std::iter::once(crate::http::root_view(plan)?).chain(controllers),
+            web.into_iter().chain(controllers),
         );
         let values = commonfabric_core_abi::Core::session_inputs(
             &message.session_values,

@@ -189,7 +189,7 @@ def validated_probe(report):
                 and isinstance(value.get("guest", False), bool))
 
     malformed = {"probeError": "invalid_probe"}
-    if not isinstance(probe, dict) or set(probe) != {"goal", "steps", "expect"}:
+    if not isinstance(probe, dict) or set(probe) - {"guestAfterClick"} != {"goal", "steps", "expect"}:
         return malformed
     steps = probe["steps"]
     expect = probe["expect"]
@@ -208,6 +208,12 @@ def validated_probe(report):
             return malformed
     if not any(fields(expect, {key}) and label(expect[key]) for key in ("button", "text")):
         return malformed
+    if "guestAfterClick" in probe:
+        mode = probe["guestAfterClick"]
+        if (mode not in ("visible", "transient") or steps[-1]["action"] != "click"
+                or any(step.get("guest") for step in steps)
+                or bool(expect.get("guest")) != (mode == "visible")):
+            return malformed
     return {"probe": probe}
 
 
@@ -252,7 +258,9 @@ def discover_items(run_dir, curriculum_dir=None):
         expect_guest = False
         guests = report.get("guests") or []
         if guests:
-            expect_guest = guests[-1].get("actual") == "native-with-guest"
+            # The browser opens pattern/, even after source changes in evolved/.
+            initial = next((g for g in guests if g.get("phase") == "compiler"), guests[0])
+            expect_guest = initial.get("actual") == "native-with-guest"
         elif (pattern_dir / "guest.js").is_file() or (pattern_dir / "index.html").is_file():
             expect_guest = True
 

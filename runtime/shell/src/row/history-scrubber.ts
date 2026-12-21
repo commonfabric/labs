@@ -54,7 +54,11 @@ export type HistoryDelivery = {
   rows: RowDelivery;
   baseline: boolean;
   description: Described;
-  call: (handler: number, args: Bytes) => Promise<EventOutcome>;
+  call: (
+    handler: number,
+    args: Bytes,
+    origin?: Described["exports"][number]["origin"],
+  ) => Promise<EventOutcome>;
 };
 
 /**
@@ -101,10 +105,10 @@ export function projectedHistoryView(
             rows,
             baseline,
             description,
-            call: (handler, args) =>
+            call: (handler, args, origin) =>
               invoke(handler, args, {
-                instance,
-                planHash: description.planHash,
+                instance: origin?.instance ?? instance,
+                planHash: origin?.planHash ?? description.planHash,
               }),
           });
         };

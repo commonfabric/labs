@@ -1629,6 +1629,83 @@ fn nested_expiry_of_region_selector() {
 }
 
 #[test]
+fn nested_list_ignores_the_root_room_with_the_same_query_id() {
+    let mut first = nested_delivery(Selection::RegionList);
+    let mut root = decode_executable(&first.plans[0].bytes).unwrap();
+    // Only the root has this room. Expiry walks the host's hidden list,
+    // whose query number coincides with the guarded root query.
+    let relation = RelationId(2);
+    let mut room = root.relations[&REL].clone();
+    room.scope = Scope::PerSession;
+    let column = room.fields.get_mut(&KEY).unwrap();
+    column.storage = StorageClass::Presence;
+    column.ty.optional = true;
+    room.row_type = plan_type(
+        &mut root,
+        TypeDef::Row {
+            fields: [(KEY, column.ty.clone())].into(),
+        },
+    );
+    root.relations.insert(relation, room);
+    let own = plan_type(&mut root, TypeDef::Bool);
+    let principal = plan_type(&mut root, TypeDef::Principal);
+    let row_type = plan_type(
+        &mut root,
+        TypeDef::Record {
+            fields: [(0, field(own)), (1, field(principal)), (2, field(INT))].into(),
+        },
+    );
+    let view = root.views.get_mut(&VIEW).unwrap();
+    let query = root.queries.get_mut(&view.query).unwrap();
+    query.inputs.insert(ViewInput::Relation { relation });
+    view.inputs = query.inputs.clone();
+    query.nodes.push(QueryNode {
+        row_type,
+        operator: Operator::Present {
+            field: FieldUse {
+                relation,
+                field: KEY,
+            },
+        },
+    });
+    let replacement = baseline(&root);
+    first.subscription = replacement.subscription;
+    first.plans[0] = replacement.plans[0].clone();
+    let mut output = views::Output::default();
+    output.rows.push(views::Row {
+        id: Id::from_bytes([1; 32]),
+        label: Label::default(),
+        fields: [(
+            KEY.0,
+            views::Field {
+                wrapped: false,
+                value: Some(commonfabric_core_store::schema::Value::Int(7)),
+                labels: vec![Label::default()],
+                references: Default::default(),
+            },
+        )]
+        .into(),
+    });
+    let image = [((VIEW, 0), output)].into();
+    let mut core = BrowserCore::default();
+    core.first_with_views(
+        first,
+        vec![],
+        vec![],
+        views::diff(&Default::default(), &image),
+    )
+    .unwrap();
+    core.tick_composed(2000.).unwrap();
+    let after = core.tick_composed(3000.).unwrap();
+    assert!(
+        after
+            .children
+            .iter()
+            .any(|change| matches!(change, Command::Render(Change::SetRegion { arm: None, .. })))
+    );
+}
+
+#[test]
 fn nested_expiry_across_list_items() {
     nested_expiry(Selection::RegionList);
 }

@@ -811,16 +811,17 @@ impl trusted::SessionCrypto for SpaceProof<'_> {
             && payload
                 == commonfabric_core_exec::space_instance::space_review_signing_bytes(&self.review)
             && signature == self.envelope.signature
-            && self
-                .envelope
-                .verify(
-                    &self.verifier,
-                    &self.peer.verified.public_key,
-                    self.instance,
-                    super::views::plan().0,
-                    None,
-                )
-                .is_ok()
+            && self.peer.verified.public_key.as_deref().is_some_and(|key| {
+                self.envelope
+                    .verify(
+                        &self.verifier,
+                        key,
+                        self.instance,
+                        super::views::plan().0,
+                        None,
+                    )
+                    .is_ok()
+            })
     }
     fn decode(&self, _: &str) -> Option<trusted::Evidence> {
         None
@@ -886,7 +887,7 @@ impl Live {
         envelope
             .verify(
                 &verifier,
-                &peer.verified.public_key,
+                peer.verified.public_key.as_deref().ok_or(invalid)?,
                 self.instance,
                 super::views::plan().0,
                 None,
@@ -962,8 +963,15 @@ impl super::Directory {
     }
 
     pub(crate) fn reserved_target(&self, id: [u8; 32], instance: [u8; 32], plan: [u8; 32]) -> bool {
-        plan == self.reserved_plan()
-            && matches!(super::create::read_registration(&self.shared.root,id),
-            Ok(super::create::Registration::Active{instance:registered,..}) if registered==instance)
+        if plan != self.reserved_plan() {
+            return false;
+        }
+        let Ok(_permit) = self.shared.admit_local(id) else {
+            return false;
+        };
+        matches!(
+            super::create::read_registration(&self.shared.space_root(id), id),
+            Ok(super::create::Registration::Active{instance:registered,..}) if registered==instance
+        )
     }
 }

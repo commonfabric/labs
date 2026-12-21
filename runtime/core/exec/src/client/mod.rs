@@ -15,6 +15,8 @@ use crate::{
 };
 
 mod image;
+#[cfg(test)]
+mod local_model;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod member;
 #[cfg(not(target_arch = "wasm32"))]
@@ -345,6 +347,8 @@ struct Pending {
 /// The same browser execution path is available to native hosts and WebAssembly.
 #[derive(Default)]
 pub struct BrowserCore {
+    #[cfg(test)]
+    local_models: local_model::Controls,
     labels: LabelDictionary,
     classes: PlanTable<u32, TimedLabel>,
     plans: PlanMap<PlanHash, Rc<InstalledPlan>>,
@@ -472,6 +476,10 @@ impl BrowserCore {
 
     /// Marks the start of a new socket session before its first delivery.
     pub fn reconnect(&mut self) {
+        #[cfg(test)]
+        {
+            self.local_models = Default::default();
+        }
         self.session_id_pending = self.session.is_some() || !self.snapshots.is_empty();
         for snapshot in self.snapshots.values_mut() {
             snapshot.awaiting_resume = true;
@@ -1401,17 +1409,18 @@ impl BrowserCore {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
                 return Err(Refusal::Refused);
             }
+            let same_projection = |s: &&Snapshot| {
+                s.request.plan == plan
+                    && s.request.space == request.space
+                    && s.request.instance == request.instance
+                    && !s.views.is_empty()
+            };
             let inputs = views::session_fields(
                 verified.executable(),
                 &policy,
                 self.snapshots
                     .values()
-                    .filter(|s| {
-                        s.request.plan == plan
-                            && s.request.space == request.space
-                            && s.request.instance == request.instance
-                    })
-                    .filter(|s| !s.views.is_empty())
+                    .filter(same_projection)
                     .flat_map(|s| {
                         views::controllers(
                             verified.executable(),
@@ -1429,6 +1438,16 @@ impl BrowserCore {
                     relation: key.relation,
                     field: *field,
                 };
+                if verified.relations[&key.relation].fields[field].storage == StorageClass::Presence
+                    && !matches!(*value.value, Value::Undefined)
+                    && self
+                        .snapshots
+                        .values()
+                        .filter(same_projection)
+                        .any(|s| views::needs_empty_room(&verified, s, &input))
+                {
+                    return Err(Refusal::Missing);
+                }
                 if inputs.contains(&input)
                     && !views::guarded_editor(&evaluator, &policy, &input, &mut self.labels)
                 {
@@ -1636,6 +1655,8 @@ impl BrowserCore {
         self.painted = Some((self.last_sequence, time));
         self.trees = trees;
         self.subscriptions = subscriptions;
+        #[cfg(test)]
+        self.reconcile_local_models();
         self.staged.clear();
         Ok(result)
     }
@@ -1683,6 +1704,8 @@ impl BrowserCore {
         self.painted = None;
         self.trees.remove(id);
         self.snapshots.remove(&id);
+        #[cfg(test)]
+        self.reconcile_local_models();
         self.presence.retain(|(sub, _), _| *sub != id);
         let mut retired = PlanSet::new();
         self.pending.retain(|event| {
@@ -1861,6 +1884,8 @@ impl BrowserCore {
 
     // A second frame can settle a gesture before the host requests a paint.
     fn rebase(&mut self) {
+        #[cfg(test)]
+        self.reconcile_local_models();
         let Some(browser) = self.session.clone() else {
             return;
         };
@@ -1951,6 +1976,7 @@ impl BrowserCore {
             let snapshot = &self.snapshots[&request.id];
             let views = &snapshot.views;
             let mut delivered = snapshot.delivered.clone();
+            let empty_rooms = views::projected_rooms(&verified, &policy, &mut delivered);
             views::overlay(
                 &Evaluator::new(
                     &verified, &world, &session, &identity, &bindings, &authority,
@@ -1980,12 +2006,13 @@ impl BrowserCore {
                 let mut evaluator =
                     Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
                 evaluator.delivered = Some((&delivered, &sub.parameters));
+                evaluator.empty_rooms = Some(&empty_rooms);
                 crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
             };
             // A presence write can add or remove a list item. The ordinary
             // prediction mask can update only scalar holes. Paint these
             // session edits separately so other stored predictions remain masked.
-            let preview = presence::preview(
+            let mut preview = presence::preview(
                 &world,
                 &verified,
                 &request,
@@ -2003,11 +2030,14 @@ impl BrowserCore {
                     || !verified.executable().interface.requires.is_empty()
                     || !verified.executable().interface.provides.is_empty())
             {
-                world.rows.retain(|key, _| !support.contains(&key.id));
+                // The mount owners must see the same pending entries as the scene.
+                let visible = preview.as_mut().unwrap_or(&mut world);
+                visible.rows.retain(|key, _| !support.contains(&key.id));
                 let mut evaluator = Evaluator::new(
-                    &verified, &world, &session, &identity, &bindings, &authority,
+                    &verified, visible, &session, &identity, &bindings, &authority,
                 );
                 evaluator.delivered = Some((&delivered, &sub.parameters));
+                evaluator.empty_rooms = Some(&empty_rooms);
                 let mut roots = subscriptions.browser_scene(request.id, scene)?;
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);

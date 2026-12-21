@@ -47,6 +47,10 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+To hide a child, use a conditional such as
+`{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
+side. When that side is selected, the child and its controls are absent.
+
 Make changes in synchronous handlers. Type handler and callback parameters
 explicitly. Use string literal unions or tagged records for state variants.
 Binding `add(state)` supplies the state. Returning that binding as `add` also
@@ -128,6 +132,23 @@ shows one entry per session, including separate tabs of the same principal.
 In `cf test`, publishing renews the session's one-hour presence lease.
 Use `wait({ hours: 1 })` to expire idle entries.
 
+**Browser limitation for live joins.**
+[LANG-132](../../specs/compiled-row-runtime/02-pattern-language.md#declarations-by-type)
+calls for the browser to join live entries with stored rows.
+[CLIENT-97](../../specs/compiled-row-runtime/09-client-and-rendering.md#presence)
+requires stored rows and writes to survive a presence relay failure. A
+different problem arises when the browser receives a valid live entry
+but only a checked projection of the stored data. The projection for an
+empty room cannot tell the browser how to combine that entry with the
+missing inputs. The browser currently refuses a session-local pointer
+update in this case. A remote pointer or one published alongside a
+stored write can make the view unavailable until the pointer clears.
+
+Keep the live list independent of the stored data to avoid this limitation.
+For example, render pins in one list and map `present(s.pointer)` to a
+separate overlay of coordinates. Test with a second tab while a pointer
+is visible and again after it leaves.
+
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
 outside `Confidential` and `Default` innermost. For a private note use
@@ -168,6 +189,19 @@ a `reader` to filter, search, or select an item to inspect, wrap the event in
 `AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
 `PerSpace` writes for `writer` or `owner`.
 
+For a reader's button to work in the browser, keep the selection handler
+local to the tab. For example, pass the recipe name from a dinner button
+and store it in a `PerSession` field. Look up the selected recipe in the
+view among the recipes the reader can see. Show no details if the recipe
+is no longer available.
+
+Reading a shared collection inside the handler can send the bound action
+to the server, even if the handler writes only a selection. The server
+requires at least `writer` for that action. If an exported verb must reject
+unknown recipes, keep its validation and use a separate handler for the
+button. Test the button in a browser as a reader and check that a second
+tab keeps its own selection.
+
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
 `@commonfabric/pattern-language` and read the viewer's role in the current space
@@ -181,6 +215,28 @@ handler to the reviewed control and configure the deployment's
 [reviewed action](../../development/cf.md#reviewed-pattern-actions).
 A direct call lacks the required gesture evidence.
 
+## Show a pending action
+
+A browser may have enough information to show a proposed value even when a
+handler reads rows outside the window. Give a button or a submitting
+`cf-textarea` a nonempty `data-pending-group` and a `data-pending-text` string
+computed in the view. Give one `span` the same group as its
+`data-pending-output`. Use an empty element or a single text value. Keep the
+output and controls in ordinary layout elements in the same pattern instance.
+A component, link, control, or trusted surface cannot contain the output.
+
+For a choice among buttons with `aria-pressed`, each button can also supply
+`data-pending-pressed` for a click on itself and `data-pending-rest` for a
+click on another control in the group. Both values are strings, `"true"` or
+`"false"`. Omit an attribute to keep that state unchanged.
+
+After any required confirmation, the browser temporarily shows the supplied
+plain text and marks the output `aria-busy`. The handler still decides the
+write. The browser removes the preview when the action settles or the
+session disconnects. If gestures overlap on one output, it shows confirmed
+values until the outstanding actions settle. Use a stable group name unique
+to the item, and keep any display that requires a confirmed result separate.
+
 ## Show a destination
 
 - An `a` with `href={row}` or an instance reference asks the host to show
@@ -189,10 +245,17 @@ A direct call lacks the required gesture evidence.
   for a reference. An absent or withheld destination leaves the children
   visible. Use a constant or an unchanged URL entered by the person. The kernel
   withholds URLs composed from query values.
-- To show a newly created row, end the handler with `return open(row)`.
-  The result is `Opened<T>`. Only a confirmed gesture in the originating
-  mounted view requests navigation. Other callers receive the reference.
-  Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
+- To request navigation to a new row's address, end the handler with
+  `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
+  the originating mounted view requests navigation. Other callers receive
+  the reference.
+- The shell displays an owned row through its instance's `[UI]`. It does
+  not assign the row to a selection field. To show details in the current
+  view, store the reference in a `PerSession` field with `s.selected = row`
+  and render the selected row there. Returning `open(row)` can replace the
+  document and lose that selection. If the task requires both navigation and details,
+  check what the person sees after the destination mounts.
+- Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
   application receives titles and navigation requests and controls its page.
 - Wrap controls in `cf-theme` for a shared theme. A `cf-map` accepts a
   `center` with `lat` and `lng`, a numeric `zoom` and `markers` with

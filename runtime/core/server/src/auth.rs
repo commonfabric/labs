@@ -23,6 +23,8 @@ pub struct Auth {
     pub(crate) host_origins: BTreeSet<String>,
     pub(crate) deployment: Deployment,
     pub(crate) dev_reload: bool,
+    /// Routers reach the deployment here, besides the session socket.
+    pub(crate) interconnect: Option<crate::interconnect::Interconnect>,
     pending: Semaphore,
     lifetime: Duration,
 }
@@ -34,6 +36,7 @@ impl Auth {
             host_origins: BTreeSet::new(),
             deployment: Deployment::new(key, config)?,
             dev_reload: false,
+            interconnect: None,
             pending: Semaphore::new(1024),
             lifetime: Duration::from_secs(30),
         })
@@ -42,6 +45,13 @@ impl Auth {
     /// Advertises the signed identities of the deployment's published system patterns.
     pub fn with_system_patterns(mut self) -> Self {
         self.deployment.system_patterns = true;
+        self
+    }
+
+    /// Accepts routers on `interconnect` while the server runs, serving
+    /// each stream as a session its router authenticated.
+    pub fn with_interconnect(mut self, interconnect: crate::interconnect::Interconnect) -> Self {
+        self.interconnect = Some(interconnect);
         self
     }
 
@@ -318,5 +328,92 @@ fn digit(byte: u8) -> Option<u8> {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
+    }
+}
+
+/// Process-local pseudonym for a space identifier in diagnostic stderr logs,
+/// so raw space DIDs and 32-byte digests never leak to host logs.
+pub(crate) fn redacted_space(id: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let salt = SALT.get_or_init(|| {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("getrandom failed for log redaction salt");
+        bytes
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(b"cf-log-space-v1:");
+    hasher.update(salt);
+    hasher.update(id);
+    let digest = hasher.finalize();
+    format!("space#{}", hex(&digest[..6]))
+}
+
+/// Redacts any raw `did:` or percent-encoded `did%3A` identifiers in free-form
+/// error text before writing to stderr.
+pub(crate) fn scrub_log_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = text[i..]
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("did:"))
+            || text[i..]
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("did%3a"));
+        if matched {
+            out.push_str("<redacted-did>");
+            i += 4;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(bytes[i], b':' | b'-' | b'_' | b'.' | b'%'))
+            {
+                i += 1;
+            }
+        } else {
+            let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Logs an operational error to stderr with raw DIDs redacted.
+pub(crate) fn log_error(context: &str, error: impl std::fmt::Display) {
+    eprintln!("{context}: {}", scrub_log_text(&error.to_string()));
+}
+
+#[cfg(test)]
+mod log_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn redacted_space_never_exposes_raw_did_or_hex() {
+        let id = [0x42u8; 32];
+        let raw_did = did(&id);
+        let raw_hex = hex(&id);
+        let tag = redacted_space(&id);
+        assert!(tag.starts_with("space#"));
+        assert_eq!(tag.len(), "space#".len() + 12);
+        assert!(!tag.contains(&raw_did));
+        assert!(!tag.contains(&raw_hex));
+        assert_eq!(tag, redacted_space(&id));
+        assert_ne!(tag, redacted_space(&[0x43u8; 32]));
+    }
+
+    #[test]
+    fn scrub_log_text_redacts_plain_and_encoded_dids() {
+        let raw = did(&[0x7au8; 32]);
+        let line = format!(
+            "failed on {raw}, uppercase DID:key:z6MkUpper99 and url=did%3Akey%3Az6MkTest123/path"
+        );
+        let scrubbed = scrub_log_text(&line);
+        assert!(!scrubbed.contains(&raw), "{scrubbed}");
+        assert!(!scrubbed.contains("did:key"), "{scrubbed}");
+        assert!(!scrubbed.contains("DID:key"), "{scrubbed}");
+        assert!(!scrubbed.contains("did%3Akey"), "{scrubbed}");
+        assert!(scrubbed.contains("<redacted-did>"), "{scrubbed}");
     }
 }

@@ -469,7 +469,10 @@ instance of the sub-pattern's template per item.
   in the same response as the rows, whether that is a `first` or a `frame`
   that adds a member of a plan the client does not hold. An item whose
   plan does not export the view the reader asks for is drawn from the
-  reader's minimum interface of DATA-45.
+  reader's minimum interface of DATA-45. A linked web member selects
+  `[UI.web]` when present. Its private adapter supplies the row declared
+  by the member contract and mounts the presentation with its own fields.
+  The adapter is not a public `[UI]` export.
 
 ### Pending events
 
@@ -536,6 +539,19 @@ the only source of confirmed state.
   predicted and which holes of the template the prediction covers.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
   only.
+
+### Pending display values
+
+An ordinary template can supply [pending display values](../../common/patterns/compiled.md#show-a-pending-action)
+for a submission that needs the server. The host selects only the strings
+already supplied by the template and its checked holes. The scope is the
+mounted pattern, excluding nested pattern slots. A preview can replace
+ordinary text and the declared pressed states. It cannot affect a trusted
+surface, event arguments, editor contents, or the state used to run a
+subsequent handler. It starts on submission after any required confirmation.
+A busy reply keeps the submission pending. Settlement, unmount, or session
+interruption removes the preview. Ordinary handler prediction and dependency
+tracking still follow CLIENT-42 through CLIENT-51.
 
 ### A shared editor
 
@@ -1985,11 +2001,12 @@ run in a native application in place of a browser.
 This module depends on these rows of [Rulings
 needed](08-labels-and-policy.md#rulings-needed), each of which the owner has
 ruled: verifying a trusted action by recomputing its disclosure set, release
-on a frame tick to cleared viewers, delivering a person's gestures without a
-cap per pattern, guest frames as opaque functions, what a guest frame's label
-starts from, the label of a presence entry, a label check performed by the
-kernel in the browser on a value computed from session-scope rows, and gesture
-evidence signed with the session's signing key by the shell. The last is
+on a frame tick except for committed gesture updates to UI viewers,
+delivering a person's gestures without a cap per pattern, guest frames as opaque
+functions, what a guest frame's label starts from, the label of a presence
+entry, a label check performed by the kernel in the browser on a value
+computed from session-scope rows, and gesture evidence signed with the
+session's signing key by the shell. The last is
 evidence at the assurance of the client shell and the session's key, and the
 server never mints it.
 
