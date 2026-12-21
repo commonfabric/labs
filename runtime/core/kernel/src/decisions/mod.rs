@@ -17,25 +17,26 @@ pub fn join_confidentiality(a: &[Clause], b: &[Clause]) -> Confidentiality {
 /// Retains hereditary integrity witnesses present in both operands.
 /// @spec 03-core-concepts.md §3.1.6.2 joinIntegrity sha256:2f94b090c52c363040faf44fdb43aba29cc1e8ec2d97b7abdd97e4c1bdfde4bc
 pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<IntegrityAtom> {
-    a.iter()
-        .filter(|atom| {
-            let hereditary = match atom {
-                IntegrityAtom::PolicyCertified { .. } => true,
-                // Value-bound claims under §15.
-                IntegrityAtom::RepresentsPrincipal { .. }
-                | IntegrityAtom::AuthoredBy { .. }
-                | IntegrityAtom::ExternalIngest(_)
-                | IntegrityAtom::TransformedBy(_) => false,
-                // Environment provenance under §15.
-                IntegrityAtom::RuntimeImage { .. } => false,
-                // RULING-PENDING(LABEL-101) One invocation only.
-                #[cfg(not(target_arch = "wasm32"))]
-                IntegrityAtom::PromptSlotInfluence(_) => false,
-            };
-            hereditary && b.contains(atom)
-        })
-        .cloned()
-        .collect()
+    let mut result = Vec::new();
+    for atom in a {
+        let hereditary = match atom {
+            IntegrityAtom::PolicyCertified { .. } => true,
+            // Value-bound claims under §15.
+            IntegrityAtom::RepresentsPrincipal { .. }
+            | IntegrityAtom::AuthoredBy { .. }
+            | IntegrityAtom::ExternalIngest(_)
+            | IntegrityAtom::TransformedBy(_) => false,
+            // Environment provenance under §15.
+            IntegrityAtom::RuntimeImage { .. } => false,
+            // RULING-PENDING(LABEL-101) One invocation only.
+            #[cfg(not(target_arch = "wasm32"))]
+            IntegrityAtom::PromptSlotInfluence(_) => false,
+        };
+        if hereditary && b.contains(atom) {
+            result.push(atom.clone());
+        }
+    }
+    result
 }
 
 /// Computes both components of a joined label.
