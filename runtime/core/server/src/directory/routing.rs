@@ -2566,15 +2566,12 @@ impl Shared {
                     }
                     return;
                 }
-                // Only race `refused_departed` when it has not already fired;
-                // if a consumer is already marked while its gate still knows it,
-                // wait for `changed` instead of spinning on a cancelled token.
-                let watch_refused_departed =
-                    refused_space != cut.source && !refused_departed.is_cancelled();
+                #[cfg(test)]
+                run_pre_select_refused_hook(&directory, refused_space);
                 tokio::select! {
                     _ = directory.stop.cancelled() => (),
                     _ = source_departed.cancelled() => (),
-                    _ = refused_departed.cancelled(), if watch_refused_departed => {
+                    _ = refused_departed.cancelled(), if refused_space != cut.source => {
                         if !departed_now(cut.source)
                             && let Err(e) = directory.resume_cut(cut, peer)
                         {
@@ -5021,6 +5018,58 @@ impl Peer {
 }
 
 #[cfg(test)]
+type PreSelectRefusedHook = Box<dyn FnOnce(&Shared, SpaceId) + Send + 'static>;
+
+#[cfg(test)]
+static PRE_SELECT_REFUSED_HOOKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, SpaceId), PreSelectRefusedHook>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn run_pre_select_refused_hook(directory: &Arc<Shared>, space: SpaceId) {
+    let key = (Arc::as_ptr(directory) as usize, space);
+    let hook = PRE_SELECT_REFUSED_HOOKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .remove(&key);
+    if let Some(hook) = hook {
+        hook(directory, space);
+    }
+}
+
+#[cfg(test)]
+struct PreSelectRefusedHookGuard {
+    key: (usize, SpaceId),
+}
+
+#[cfg(test)]
+impl Drop for PreSelectRefusedHookGuard {
+    fn drop(&mut self) {
+        if let Some(map) = PRE_SELECT_REFUSED_HOOKS.get()
+            && let Ok(mut guard) = map.lock()
+        {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+#[cfg(test)]
+fn install_pre_select_refused_hook(
+    directory: &Arc<Shared>,
+    space: SpaceId,
+    hook: PreSelectRefusedHook,
+) -> PreSelectRefusedHookGuard {
+    let key = (Arc::as_ptr(directory) as usize, space);
+    PRE_SELECT_REFUSED_HOOKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(key, hook);
+    PreSelectRefusedHookGuard { key }
+}
+
+#[cfg(test)]
 pub(super) mod tests {
     use super::*;
     use crate::{
@@ -7084,6 +7133,88 @@ export const Work = pattern((s: PatternState<State>) => {
                 "trial {trial}: pending rules did not settle"
             );
         }
+        Ok(())
+    }
+
+    /// Regression test for Round 6 finding 2-1: if a refused consumer is marked
+    /// departed in the window between the `departed_now` pre-check and entering
+    /// `tokio::select!`, the already-cancelled `refused_departed` token must
+    /// still wake the arm and settle later-rank consumers (since `mark_departed`
+    /// sends no gate `changed` event).
+    #[tokio::test]
+    async fn departure_between_precheck_and_select_wakes_refused_wave_for_later_ranks()
+    -> HostResult<()> {
+        use crate::interconnect::GateTable;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(GateTable::default());
+        let directory = super::super::Directory::gated(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(4),
+                ..Default::default()
+            },
+            Some(gate.clone()),
+        )?;
+        let shared = &directory.shared;
+        let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+        gate.open(&name(3), 1);
+        gate.open(&name(5), 1);
+        gate.open(&name(7), 1);
+        let (source, _) = create_seeded(&directory, &peer, 3)?;
+        let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+        let (live, _) = create_seeded(&directory, &peer, 7)?;
+
+        // Forget the consumer before the wave starts so `admit_local` returns
+        // `GateClosed { current: None }`, while `has_departed` is still false
+        // when the pre-check runs.
+        gate.forget(&name(5));
+
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_ran_clone = hook_ran.clone();
+        let _guard = install_pre_select_refused_hook(
+            shared,
+            consumer,
+            Box::new(move |dir, space| {
+                hook_ran_clone.store(true, Ordering::SeqCst);
+                let _ = dir.catalog.clear_departed_consumer(space);
+                dir.mark_departed(space);
+            }),
+        );
+
+        let writer = RuleWriter::new(peer.session.principal, None);
+        shared
+            .catalog
+            .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
+        shared
+            .catalog
+            .queue_rules(source, (0, 1), &writer, &[live].into())?;
+        shared.resume_cut(
+            RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            },
+            None,
+        )?;
+        shared.tasks.close();
+        tokio::time::timeout(Duration::from_secs(2), shared.tasks.wait())
+            .await
+            .expect(
+                "waiting wave lost wake-up when consumer departed between pre-check and select",
+            );
+        assert!(
+            hook_ran.load(Ordering::SeqCst),
+            "test hook must execute between pre-check and select"
+        );
+        assert!(
+            shared.catalog.pending_rules(None)?.is_empty(),
+            "later-rank consumer rule must settle after mid-window departure"
+        );
         Ok(())
     }
 
