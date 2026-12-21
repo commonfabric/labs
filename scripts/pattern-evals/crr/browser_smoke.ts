@@ -235,7 +235,7 @@ async function probeInteraction(
   const outcome = expected(page, probe.expect);
   const refusal = page.locator(refusalSelector).filter({ visible: true });
   let observation: Awaited<ReturnType<typeof observeGuest>> | undefined;
-  let acting = false;
+  let phase: "act" | "settle" | "guest" = "settle";
   let fromGuest = false;
   try {
     for (const step of probe.steps) {
@@ -247,9 +247,9 @@ async function probeInteraction(
         return result("unverified", "outcome_already_visible");
       }
       if (final && trigger) observation = await observeGuest(page);
-      acting = true;
+      phase = "act";
       await act(page, step, fromGuest);
-      acting = false;
+      phase = "settle";
       if (step.guest) fromGuest = true;
       completed++;
       if (page.url() !== item.url) {
@@ -263,14 +263,15 @@ async function probeInteraction(
     // An absent frame before the guest boots cannot prove it closed. Wait
     // for the observer to see a mounted frame detach or the host to finish.
     const hosts = page.locator(mainSelector + " cf-iframe");
-    if (trigger === "transient" && observation) {
-      await Promise.race([
-        observation.evaluate((o) => o.closed),
-        outcome.first().waitFor({ state: "visible" }),
-      ]);
-      await settle(page);
-    } else if (hasGuest) {
-      await outcome.first().waitFor({ state: "visible" });
+    if (trigger || hasGuest) {
+      phase = "guest";
+      const visible = outcome.first().waitFor({ state: "visible" });
+      if (trigger === "transient" && observation) {
+        await Promise.race([observation.evaluate((o) => o.closed), visible]);
+      } else {
+        await visible;
+      }
+      phase = "settle";
       await settle(page);
     }
     if (observation) guestMount = await observation.evaluate((o) => o.read());
@@ -327,8 +328,12 @@ async function probeInteraction(
       return result("failed", await refusal.first().innerText());
     }
     if (
-      err instanceof errors.TimeoutError || !acting
+      phase === "guest" && err instanceof errors.TimeoutError &&
+      guestMount?.attached === 0
     ) {
+      return result("unverified", "guest_mount_not_observed");
+    }
+    if (err instanceof errors.TimeoutError || phase !== "act") {
       return result("infra", message);
     }
     return result("unverified", message);
