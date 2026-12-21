@@ -1204,11 +1204,29 @@ pub(crate) fn router_identity(connection: &quinn::Connection) -> Option<String> 
         .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
         .ok()?;
     let leaf = certs.first()?;
-    Some(cert_common_name(leaf.as_ref()).unwrap_or_else(|| {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(leaf.as_ref());
-        format!("sha256:{}", crate::auth::hex(&digest[..8]))
-    }))
+    Some(
+        cert_common_name(leaf.as_ref())
+            .map(|cn| sanitize_audit_identity(&cn))
+            .unwrap_or_else(|| {
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(leaf.as_ref());
+                format!("sha256:{}", crate::auth::hex(&digest[..8]))
+            }),
+    )
+}
+
+fn sanitize_audit_identity(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Extracts the Subject Common Name (`2.5.4.3`) from a DER-encoded X.509

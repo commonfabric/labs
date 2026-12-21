@@ -630,6 +630,10 @@ impl Client {
             // Busy, it was not admitted: resend it without asking first.
             self.busy.lock().unwrap().insert(id);
             outage.pause(after, wait).await;
+            if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {
+                self.busy.lock().unwrap().remove(&id);
+                return result;
+            }
             result = Box::pin(self.replay_once(id)).await;
         }
     }

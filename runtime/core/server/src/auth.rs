@@ -356,7 +356,9 @@ pub(crate) fn scrub_log_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < bytes.len() {
-        let matched = text[i..].starts_with("did:")
+        let matched = text[i..]
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("did:"))
             || text[i..]
                 .get(..6)
                 .is_some_and(|p| p.eq_ignore_ascii_case("did%3a"));
@@ -404,10 +406,13 @@ mod log_redaction_tests {
     #[test]
     fn scrub_log_text_redacts_plain_and_encoded_dids() {
         let raw = did(&[0x7au8; 32]);
-        let line = format!("failed on {raw} and url=did%3Akey%3Az6MkTest123/path");
+        let line = format!(
+            "failed on {raw}, uppercase DID:key:z6MkUpper99 and url=did%3Akey%3Az6MkTest123/path"
+        );
         let scrubbed = scrub_log_text(&line);
         assert!(!scrubbed.contains(&raw), "{scrubbed}");
         assert!(!scrubbed.contains("did:key"), "{scrubbed}");
+        assert!(!scrubbed.contains("DID:key"), "{scrubbed}");
         assert!(!scrubbed.contains("did%3Akey"), "{scrubbed}");
         assert!(scrubbed.contains("<redacted-did>"), "{scrubbed}");
     }

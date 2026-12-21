@@ -155,7 +155,9 @@ impl Client {
     }
 
     /// Submits only against the described plan, without a gesture or automatic
-    /// redelivery. The caller can query the journal before deciding to replay.
+    /// replay on uncertain outcomes. A `busy` reply (not admitted) is still
+    /// retried within the outage budget; for any other incomplete outcome the
+    /// caller can query the journal before deciding to replay.
     pub async fn call_pinned(
         &mut self,
         address: &Address,
@@ -222,10 +224,13 @@ impl Client {
             let arguments = values::reserved(&t.export, &args)?;
             let evidence = if let Some(verb) = reviewed {
                 let surface = required_surface.unwrap_or(Surface::Terminal);
-                Some(
-                    self.review(&t, verb, &arguments, surface, id, confirm)
-                        .await?,
-                )
+                let evidence = self
+                    .review(&t, verb, &arguments, surface, id, confirm)
+                    .await?;
+                // Interactive confirmation time should not consume the retry
+                // budget for any subsequent `busy` replies.
+                *outage = self.outage(BusyKind::Write);
+                Some(evidence)
             } else {
                 None
             };

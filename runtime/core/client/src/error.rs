@@ -72,7 +72,7 @@ impl ClientError {
                 Some("busy") => Self::Busy {
                     retry_after_ms: reply["retry_after_ms"]
                         .as_u64()
-                        .and_then(|ms| u32::try_from(ms).ok()),
+                        .map(|ms| u32::try_from(ms).unwrap_or(u32::MAX)),
                     message,
                 },
                 Some("not-found") => Self::NotFound(message),
@@ -174,7 +174,10 @@ mod tests {
             (json!({"status":"busy","retry_after_ms":250}), Some(250)),
             (json!({"status":"busy","retry_after_ms":0}), Some(0)),
             (json!({"status":"busy"}), None),
-            (json!({"status":"busy","retry_after_ms":u64::MAX}), None),
+            (
+                json!({"status":"busy","retry_after_ms":u64::MAX}),
+                Some(u32::MAX),
+            ),
         ] {
             let error = ClientError::classify(Failure(reply).into());
             assert!(error.is_busy() && !error.is_refused(), "{error:?}");

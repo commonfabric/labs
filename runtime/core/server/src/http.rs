@@ -1842,7 +1842,9 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
         path: request.path,
     };
     let directory = state.directory.shared.clone();
-    let turn = directory.turn(decode(&request.space)?).await.ok()?;
+    let Ok(turn) = directory.turn(decode(&request.space)?).await else {
+        return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
     let (media, bytes) = state
         .lookup(move || directory.fetch(turn, &peer, at))
         .await

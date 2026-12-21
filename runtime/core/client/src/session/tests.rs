@@ -1169,7 +1169,7 @@ async fn a_busy_call_is_resent_with_its_event_id_after_the_requested_delay() -> 
     let ((), reply) = timeout(TIMEOUT, async { tokio::try_join!(respond, call) }).await??;
     assert_eq!(reply["status"], "committed", "{reply}");
     assert!(started.elapsed() >= Duration::from_millis(80));
-    // An unreviewed verb asks nobody; a busy reply never asks again.
+    // An unreviewed verb never invokes the confirmation callback.
     assert_eq!(confirmations, 0);
     assert!(journal.list(true)?.is_empty());
     let seen = seen.lock().unwrap();

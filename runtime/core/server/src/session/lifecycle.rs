@@ -563,14 +563,26 @@ impl Deployment {
         let public_id = random().map_err(unavailable)?;
         let token = random().map_err(unavailable)?;
         let renewal_nonce = random().map_err(unavailable)?;
+        let micro_mac_key = if binding.is_some() {
+            Some(random().map_err(unavailable)?)
+        } else {
+            None
+        };
         let (end, ended) = watch::channel(None);
         let mut registry = self.sessions.0.lock().expect("sessions");
         // The router negotiated features with the client, so the session
-        // understands exactly what the deployment requires.
-        let requirements = Requirements {
+        // understands exactly what the deployment requires. A signed routed
+        // session also requires compact evidence, matching `open_with_home`.
+        let mut requirements = Requirements {
             understands: registry.features.requires.clone(),
             requires: vec![],
         };
+        if binding.is_some() {
+            requirements.requires.push(D52_COMPACT.into());
+        }
+        requirements
+            .check(&registry.features)
+            .map_err(|_| Closing::Authority)?;
         registry.sessions.insert(
             token,
             Active {
@@ -583,26 +595,29 @@ impl Deployment {
             },
         );
         drop(registry);
-        let interaction = match binding {
+        let interaction = match (binding, micro_mac_key) {
             // The router verified the client's `open` and welcomed it
             // signed: the session is bound as the router bound it. Live
             // edits are not negotiated through a router, so the MAC key
             // is the host's own and authenticates nothing.
-            Some(b) => commonfabric_core_protocol::interaction::Session {
+            (Some(b), Some(micro_mac_key)) => commonfabric_core_protocol::interaction::Session {
                 session_slot: b.slot,
                 session_anchor: b.anchor,
                 welcome: Some(commonfabric_core_protocol::interaction::Limits {
-                    micro_mac_key: random().map_err(unavailable)?,
+                    micro_mac_key,
                     seal_age_ms: 500,
                     max_unsealed_frames: 32,
                     max_unsealed_bytes: 65536,
+                    #[cfg(not(feature = "measure"))]
                     seal_deadline_ms: 1000,
+                    #[cfg(feature = "measure")]
+                    seal_deadline_ms: self.config.seal_deadline_ms,
                     render_validity_ms: b.render_validity_ms,
                 }),
             },
             // An unsigned session binds nothing, so nothing it signs
             // verifies.
-            None => commonfabric_core_protocol::interaction::Session {
+            _ => commonfabric_core_protocol::interaction::Session {
                 session_slot: 0,
                 session_anchor: [0; 32],
                 welcome: None,

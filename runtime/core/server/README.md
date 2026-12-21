@@ -354,8 +354,7 @@ A router verifies its client's `open` with
 `lifecycle::chain::verify_routed_open`, given the statement the client signed
 (`open_bytes` of the router's nonce, the identity its `challenge` named, and the
 authority). It accepts only an `open` with no chain and no scope, since the
-header can name nothing more than the principal, and returns that principal. The
-verification needs only `commonfabric-core-identity` and the session types of
-`commonfabric-core-protocol` with default features off; a crate holding
-`lifecycle::chain`'s verification alone would give a router the verifier without
-this crate's storage and HTTP dependencies.
+header can name nothing more than the principal, and returns that principal.
+`verify_routed_open` currently lives in `session/chain.rs` alongside the core
+workspace crates (`core-abi`, `core-exec`, `core-identity`, `core-kernel`,
+`core-protocol`, and `core-store`).

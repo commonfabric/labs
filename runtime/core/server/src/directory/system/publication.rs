@@ -53,7 +53,7 @@ fn publish_patterns(
         return Err("Cannot open the deployment publication space".into());
     }
     let dir = &directory.shared;
-    let mut turn = dir.available(id)?;
+    let mut turn = dir.available(id).map_err(|_| "Publication space busy")?;
     turn.slot.wake(dir, id)?;
     let live = turn.slot.live.as_mut().ok_or("Missing publication space")?;
     for pattern in patterns {

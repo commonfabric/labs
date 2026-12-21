@@ -139,8 +139,8 @@ pub struct Verified {
     pub(crate) validity: u64,
     pub(crate) interaction: Option<(u16, [u8; 32])>,
     /// The key the client signed its `open` with. A routed session has
-    /// none, since the router verified its `open`, so nothing it signs
-    /// verifies here.
+    /// one only when it carries a verified [`SessionBinding`]; an unsigned
+    /// routed session has none, so nothing it signs verifies here.
     pub(crate) public_key: Option<Arc<commonfabric_core_identity::PublicKey>>,
     redaction: [u8; 32],
     stated_reads: bool,

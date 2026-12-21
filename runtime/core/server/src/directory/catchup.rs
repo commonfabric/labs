@@ -456,7 +456,9 @@ pub struct CatchupStep<'scope> {
 }
 
 impl CatchupStep<'_> {
-    /// A timeout can leave one unit in flight until the next resume.
+    /// Whether a worker slice is currently in flight. `resume` waits for each
+    /// slice to reach its checkpoint before returning, so this is `false` once
+    /// `resume` returns.
     pub fn running(&self) -> bool {
         self.running
     }

@@ -22,8 +22,21 @@ pub(crate) async fn get(
     headers: HeaderMap,
     address: Result<Address, PathRejection>,
 ) -> Response {
-    let Some(bytes) = read(&state, &headers, address.ok()).await else {
-        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    let bytes = match read(&state, &headers, address.ok()).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+        }
+        Err(()) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [
+                    (header::RETRY_AFTER, "1"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+            )
+                .into_response();
+        }
     };
     // Only the verified guest node assigns a media type. Direct navigation
     // must never execute a bundle file with the server's origin.
@@ -47,17 +60,34 @@ pub(crate) async fn get(
         .into_response()
 }
 
-async fn read(state: &HttpState, headers: &HeaderMap, address: Option<Address>) -> Option<Vec<u8>> {
-    let peer = session_peer(state, headers)?;
-    let Path((space, plan, specifier)) = address?;
+async fn read(
+    state: &HttpState,
+    headers: &HeaderMap,
+    address: Option<Address>,
+) -> Result<Option<Vec<u8>>, ()> {
+    let Some(peer) = session_peer(state, headers) else {
+        return Ok(None);
+    };
+    let Some(Path((space, plan, specifier))) = address else {
+        return Ok(None);
+    };
     if !valid_path(&specifier) {
-        return None;
+        return Ok(None);
     }
-    let hash = PlanHash(decode_hex(&plan)?);
+    let Some(plan_bytes) = decode_hex(&plan) else {
+        return Ok(None);
+    };
+    let hash = PlanHash(plan_bytes);
+    let Some(space_id) = decode_hex(&space) else {
+        return Ok(None);
+    };
     let directory = state.directory.shared.clone();
-    let turn = directory.turn(decode_hex(&space)?).await.ok()?;
-    state
+    let Ok(turn) = directory.turn(space_id).await else {
+        return Err(());
+    };
+    Ok(state
         .lookup(move || directory.plan_file(turn, &peer, hash, &specifier))
         .await
-        .ok()?
+        .ok()
+        .flatten())
 }
