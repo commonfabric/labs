@@ -188,6 +188,9 @@ impl Ty {
     fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
     }
+    pub(crate) fn nullable_view(&self) -> bool {
+        matches!(self, Self::Nullable(t) if **t == Self::View)
+    }
     pub(crate) fn printable(&self) -> bool {
         match self {
             Self::Union(items) => items.iter().all(Self::printable),

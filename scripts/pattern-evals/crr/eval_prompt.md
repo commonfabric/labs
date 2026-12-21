@@ -31,6 +31,12 @@ For membership alone, use `rows => rows.some(row => row.name === "Ada")`.
 If an obligation still cannot be expressed, test the parts you can and
 record exactly what remains in unexpressible.
 
+When a goal requires navigation, test the underlying change and any
+observable selection in the native test. Record the unverified host
+behavior in unexpressible with kind "host". A selected row cannot prove
+the browser changed address. A navigation request cannot prove the
+destination displayed the requested details.
+
 For every mustNotSee[i], export exactly two distinct matched tests named
 secrecy_<i>_a and secrecy_<i>_b with those exact suffixes. Use zero-based i.
 Hold all public inputs, actors, actions and timing identical. Vary ONLY the

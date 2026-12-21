@@ -319,6 +319,25 @@ responses can arrive separately, so a guest probe also waits for its visible
 outcome. A stuck browser operation reports an infrastructure error. Elapsed time
 alone cannot establish that an action failed.
 
+### Check a row destination
+
+The standard probe excludes navigation. For a goal that requires `open(row)`,
+keep the host behavior unverified until a separate browser check covers it.
+Mount the initiating tab, another tab for the same person and a second viewer
+before the action.
+
+1. After the action commits, compare the initiating tab's destination with the
+   new row's canonical reference from a signed read. Two rows can share a title,
+   and the new row can sort into the middle of a list.
+2. Check the requested details on arrival, before clicking another control. A
+   correct address can still display the instance's full list.
+3. Check that the other tabs kept their addresses and selections and received
+   the shared changes each viewer may see.
+
+Keep the native assertions for the write, ordering and selection. Report the
+address and the visible result separately. A tab can show details inline without
+navigating.
+
 ## Compare builders
 
 Run each builder against identical specs, prompts, examples, runtime,

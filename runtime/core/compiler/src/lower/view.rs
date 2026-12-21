@@ -985,7 +985,9 @@ impl<'a> Lower<'a, '_> {
         };
         let start = p.values.len();
         let region = self.branch_template(f, p, test, ids, |this, inner, arm, i| {
-            this.template_root(inner, arm, branches[i])
+            let child = branches[i]
+                .filter(|e| !matches!(e.without_parentheses(), Expression::NullLiteral(_)));
+            this.template_root(inner, arm, child)
         })?;
         if branches[0].is_none()
             && p.values.len() == start + 1
@@ -1154,12 +1156,12 @@ impl<'a> Lower<'a, '_> {
                             nodes.push(output);
                             continue;
                         }
+                        let site = (f.file.clone(), inner.span().start);
                         if matches!(
                             self.graph.checked(&f.file, inner.span())?,
                             Ty::View | Ty::Instance(_)
-                        ) || self
-                            .lists
-                            .contains_key(&(f.file.clone(), inner.span().start))
+                        ) || self.regions.contains_key(&site)
+                            || self.lists.contains_key(&site)
                         {
                             nodes.push(self.template_root(f, p, Some(inner))?);
                             continue;

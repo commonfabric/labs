@@ -255,6 +255,18 @@ anything in this section.
   whole recovery is refused with a report.
 - **LIFE-25.** Undo and recovery reach as far back as the batch log is
   retained.
+- **LIFE-87.** A _rewind_ is a host operation on a space's files that no
+  server holds, such as a copy restored from a snapshot to reproduce the
+  space as it was. It writes every relation back to the latest retained
+  batch whose time is at most a given moment, in one forward batch, or to
+  the oldest retained batch if all are later, and says so. No owner
+  authorizes it and it acts for no member: its one input names the host,
+  a principal no key's digest is. Unlike a recovery's (LIFE-19, LIFE-24),
+  each row returns exactly as recorded, labels and integrity included,
+  with no floor checked, because its purpose is the earlier state itself.
+  Like a recovery it leaves the planes of grants, revocations, policies,
+  plans and pending effects as they are at the head. A host serving a
+  rewound copy configures no effect sinks, so no pending effect leaves.
 
 ### The transition
 

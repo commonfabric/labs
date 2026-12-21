@@ -47,6 +47,10 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+To hide a child, use a conditional such as
+`{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
+side. When that side is selected, the child and its controls are absent.
+
 Make changes in synchronous handlers. Type handler and callback parameters
 explicitly. Use string literal unions or tagged records for state variants.
 Binding `add(state)` supplies the state. Returning that binding as `add` also
@@ -189,10 +193,17 @@ A direct call lacks the required gesture evidence.
   for a reference. An absent or withheld destination leaves the children
   visible. Use a constant or an unchanged URL entered by the person. The kernel
   withholds URLs composed from query values.
-- To show a newly created row, end the handler with `return open(row)`.
-  The result is `Opened<T>`. Only a confirmed gesture in the originating
-  mounted view requests navigation. Other callers receive the reference.
-  Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
+- To request navigation to a new row's address, end the handler with
+  `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
+  the originating mounted view requests navigation. Other callers receive
+  the reference.
+- The shell displays an owned row through its instance's `[UI]`. It does
+  not assign the row to a selection field. To show details in the current
+  view, store the reference in a `PerSession` field with `s.selected = row`
+  and render the selected row there. Returning `open(row)` can replace the
+  document and lose that selection. If the task requires both navigation and details,
+  check what the person sees after the destination mounts.
+- Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
   application receives titles and navigation requests and controls its page.
 - Wrap controls in `cf-theme` for a shared theme. A `cf-map` accepts a
   `center` with `lat` and `lng`, a numeric `zoom` and `markers` with

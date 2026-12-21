@@ -841,7 +841,7 @@ impl Journal {
 impl Drop for Journal {
     fn drop(&mut self) {
         if let Err(error) = self.finish() {
-            eprintln!("Cannot checkpoint restore journal: {error}");
+            crate::auth::log_error("Cannot checkpoint restore journal", error);
         }
     }
 }
@@ -1248,7 +1248,10 @@ pub(super) fn remember_genesis(
 
 impl super::Directory {
     pub(crate) fn public_key(&self, id: super::SpaceId) -> HostResult<Option<Vec<u8>>> {
-        public_key(&self.shared.root, id)
+        let Ok(_permit) = self.shared.admit_local(id) else {
+            return Ok(None);
+        };
+        public_key(&self.shared.space_root(id), id)
     }
 
     /// A refused predecessor also satisfies CLIENT-116 ordering. The query
@@ -1270,11 +1273,16 @@ impl super::Directory {
                 .map(TryInto::try_into)
                 .transpose()?,
         };
+        // The lookup reads the space's files, even parked, so it holds the
+        // gate's permit as a write would: a space the gate refuses is not
+        // read, and one being evicted is not drained until it is done.
+        let permit = self.shared.admit_local(space)?;
         // Both the live lane and the parked fallback can block. In
         // particular, WAL maintenance pauses admission to new snapshots.
         let shared = self.shared.clone();
         let prior = prior.to_vec();
         pool.lookup(move || -> HostResult<bool> {
+            let _permit = permit;
             if let Some(readers) = shared.readers(space)
                 && let Some(lane) = readers.lock().unwrap().as_mut()
             {
@@ -1285,8 +1293,8 @@ impl super::Directory {
             if shared.fenced(space) {
                 return Ok(false);
             }
-            let file =
-                super::layout::locate(&shared.root.join("data"), space)?.join("space.sqlite");
+            let file = super::layout::locate(&shared.space_root(space).join("data"), space)?
+                .join("space.sqlite");
             if !file.try_exists()? {
                 return Ok(false);
             }
@@ -1759,7 +1767,7 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
     let root = tempfile::tempdir()?;
     let (directory, id) = super::application::test_directory(root.path())?;
     let shared = &directory.shared;
-    let mut turn = shared.turn(id).await;
+    let mut turn = shared.turn(id).await.unwrap();
     turn.slot.wake(shared, id)?;
     let live = turn.slot.live.as_mut().unwrap();
     let worker = &mut live.application;

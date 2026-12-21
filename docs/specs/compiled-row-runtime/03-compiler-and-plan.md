@@ -1031,7 +1031,9 @@ the language and counts which ones compile to a plan that runs.
   template names a handler in the plan, a verb reference, or a field
   reference, and each handler so named is marked bound. The server's
   first frame and the client's rendering of one template show the same
-  elements.
+  elements. In a list with a conditional button, put `null` first and
+  then last (LANG-52). For each order, only the buttons on the selected
+  view arms appear, and each submits its own item's value.
 - **T-PLAN-10. Policy and labels.** For each CFC authoring type, a fixture
   compiles to the expected canonical policy. A policy through an unresolved
   constant fails. Each query's membership derivation includes the labels of

@@ -2672,6 +2672,41 @@ fn repeated_conditional_actions_keep_distinct_arms_without_changing_the_lock() {
 }
 
 #[test]
+fn a_literal_null_view_arm_reuses_the_empty_fragment_plan_and_lock() {
+    let source = r#"
+        import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+        export const App = pattern((s: PatternState<{ ready: boolean; busy: boolean }>) => ({
+            [UI]: <div>
+                {s.ready ? <strong>Ready</strong> : null}
+                {s.busy ? (null) : (s.ready ? <span>Go</span> : null)}
+                {s.busy && <i>Busy</i>}
+            </div>
+        }));
+    "#;
+    let (explicit, _) = accepted(&request(&source.replace("null", "<></>")));
+    let mut req = request(source);
+    req.lock_mode = LockMode::Check;
+    req.lock = Some(explicit.updated_lock.clone());
+    let (implicit, _) = accepted(&req);
+    assert_eq!(implicit.updated_lock, explicit.updated_lock);
+    assert_eq!(implicit.plan_bytes, explicit.plan_bytes);
+}
+
+#[test]
+fn a_scalar_conditional_with_null_is_not_an_empty_view() {
+    let source = r#"
+        import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+        export const App = pattern((s: PatternState<{ ready: boolean }>) => ({
+            [UI]: <div>{s.ready ? "Ready" : null}</div>
+        }));
+    "#;
+    refused(&request(source), "PLAN-61");
+    let view = source.replace("\"Ready\"", "<span>Ready</span>");
+    refused(&request(&view.replace("null", "undefined")), "PLAN-14");
+    refused(&request(&view.replace("null", "(null as null)")), "PLAN-61");
+}
+
+#[test]
 fn flattened_tagged_union_has_a_case_for_each_literal() {
     let (_, plan) = accepted(&request(v2::TAGS));
     assert!(

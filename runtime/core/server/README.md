@@ -199,6 +199,14 @@ read a bounded page from SQLite without promoting the collection into the
 resident image. Public pages can be shared at the same generation and batch.
 Each recipient still passes its own authority and release checks.
 
+A viewer's projection can retain up to 256 decoded storage rows with an
+estimated size of up to 1 MiB. These rows count toward the projection's existing
+limits. Each read still selects live IDs and checks visibility and references
+before building a fresh page. An edit to an inspected relation invalidates the
+projection. For a scoped ID lookup, the expiry index can prove that no row has
+expired on the same snapshot. Otherwise SQLite filters expired rows before
+applying the limit.
+
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads and handler inputs
 with a full load of the instance. The server panics if the two evaluations
 disagree on rows, labels, positions, dependencies, or bounds. The comparison
@@ -282,3 +290,82 @@ See
 for the signature inputs and
 [Spaces and membership](../../../docs/specs/compiled-row-runtime/21-spaces-and-membership.md)
 for the administration verbs.
+
+## Router interconnect
+
+A router that fronts several servers reaches each one over `cf-crrt/1`, a QUIC
+connection that carries every session it routes there as one bidirectional
+stream. The `interconnect` module implements the server's end. Pass
+`Auth::with_interconnect` an `Interconnect` bound with
+`interconnect::server_config`, and the server accepts routers on it until
+shutdown. The connection is TLS 1.3 with the ALPN `cf-crrt/1` and a client
+certificate that chains to the configured router roots. The cryptography is CNSA
+2.0 Level 5 (aws-lc-rs): the cipher suite is always `TLS13_AES_256_GCM_SHA384`,
+and key exchange is the hybrid `SECP384R1MLKEM1024` or `MLKEM1024`. A router
+offering any other group alone (`X25519MLKEM768`, `X25519`, a NIST curve) fails
+the handshake, and one that does not offer AES-256-GCM is refused. AES-128-GCM
+stays in the provider only because QUIC protects its Initial packets with it
+(RFC 9001, section 5.2) and rustls requires it there; the server picks by its
+own order, so it never negotiates it.
+
+The router verifies its client's `open` and starts each stream with a header:
+`CRRT\x01`, a 16-byte session identifier, the 32-byte principal (the digest its
+`did:peer:3` carries), the epoch as a little-endian `u64`, and the space's DID
+as a length byte and its text. After the header each direction is a sequence of
+frames, a little-endian `u32` length and then the bytes. Towards the server a
+frame is one CRAB message of at most `MAX_FRAME_BYTES`. Towards the router it is
+tag 0 and a CRAB message, tag 1 and the server's epoch (stale epoch), or tag 2
+followed by 0, or by 1 and the server's epoch (gate closed). A refusal is the
+last frame on its stream.
+
+The server serves each stream as a session of its own: the principal acting as
+itself, with no delegation chain, scope or read grant, through the same dispatch
+as the session socket. A request may act only on the header's space, and the
+server answers any other with its refusal, as it answers a request for a space
+the session cannot see. The router renews the client's session, so a renewal on
+a stream ends it. A session that ends for another reason ends the stream without
+a CRAB `closing`, since the router's client session goes on.
+
+The `InterconnectGate` the `Interconnect` holds decides which spaces the server
+may act on. The server asks when a stream opens, before each request, and
+whenever the gate reports a change for the space, so an idle stream is refused
+too. A refused stream receives the refusal and ends; other streams on the
+connection carry on.
+
+Every other path to a space answers to the same gate, at whatever epoch the host
+serves the space: the session socket, uploads and downloads, followers'
+releases, connectors' responses and the parking sweep. The socket answers a
+refused event, subscription or creation as busy, HTTP answers 503 (a download,
+404), and work that nobody is waiting on keeps until the gate admits the space.
+A server without an interconnect has no gate.
+
+Each admission is a `WritePermit`, which the server holds until the request has
+committed, failed or been abandoned. To move a space, seal its gate, await
+`drained`, and then take the final cut: the cut holds every write the gate
+admitted, and nothing commits after it. `GateTable` is a gate the operator sets
+directly. Its epochs only grow, including after it forgets a space.
+
+`Interconnect::spaces` returns a `SpaceControl` for the server that accepts the
+interconnect. Its `evict_space` closes every file the server holds open for a
+space the gate refuses, once `drained` resolves and the space's writer is free,
+and leaves its database checkpointed with an empty WAL. The space's own files
+then hold all of it: its registration, its data directory and its restore
+journal. A deployment without a catalog imports a space from those three alone.
+The server forgets an evicted space as if it had exited: a session subscribed to
+it must subscribe again, and the next request the gate admits reopens it from
+its files. A space with effects still to deliver stays marked for recovery.
+
+With a gate, the server neither opens nor changes the files of a space that was
+open when the last process exited until the gate admits it. The first turn the
+gate admits recovers the space before anything else uses it, and then delivers
+its pending effects. A space that fails to recover stays unavailable; the server
+still starts. Without a gate, opening a directory recovers every such space.
+
+A router verifies its client's `open` with
+`lifecycle::chain::verify_routed_open`, given the statement the client signed
+(`open_bytes` of the router's nonce, the identity its `challenge` named, and the
+authority). It accepts only an `open` with no chain and no scope, since the
+header can name nothing more than the principal, and returns that principal.
+`verify_routed_open` currently lives in `session/chain.rs` alongside the core
+workspace crates (`core-abi`, `core-exec`, `core-identity`, `core-kernel`,
+`core-protocol`, and `core-store`).
