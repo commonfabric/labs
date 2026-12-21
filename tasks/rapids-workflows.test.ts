@@ -1078,18 +1078,24 @@ describe("rapids-workflows", () => {
           WORKFLOW_PATH: path,
           PRODUCER_RUN: "2468",
         }, {
-          gh:
-            'printf "%s\\n" "$@" > "$CALLS"\nif [[ "$*" == *"--input -"* ]]; then cat >> "$CALLS"; fi',
+          gh: [
+            'printf "%s\\n" "$@" >> "$CALLS"',
+            'if [[ "$3" == "--jq" ]]; then echo active; fi',
+            'if [[ "$*" == *"--input -"* ]]; then cat >> "$CALLS"; fi',
+          ].join("\n"),
         });
         expect(result.code).toBe(0);
         const endpoint = target === "infra"
           ? "rapids.yml"
           : "rapids-dependencies.yml";
+        const workflowPath =
+          `repos/commonfabric/${target}/actions/workflows/${endpoint}`;
         const request = [
+          ...(target === "cfs" ? ["api", workflowPath, "--jq", ".state"] : []),
           "api",
           "--method",
           "POST",
-          `repos/commonfabric/${target}/actions/workflows/${endpoint}/dispatches`,
+          `${workflowPath}/dispatches`,
         ];
         expect(result.calls.split("\n")).toEqual(
           path === ".github/workflows/deno.yml"
@@ -1106,6 +1112,44 @@ describe("rapids-workflows", () => {
         );
       }
     }
+  });
+
+  it("skips only a manual CFS pause and reports notification failures", async () => {
+    const notify = await workflow("notify-rapids.yml");
+    const send = oneStep(
+      notify.jobs["notify-cfs"].steps,
+      (step) => step.run?.includes("gh api") ?? false,
+    );
+    const run = (state: string, lookup = 0) =>
+      runStep(send, {
+        PRODUCER_RUN: "2468",
+        STATE: state,
+        LOOKUP: String(lookup),
+      }, {
+        gh: [
+          'if [[ "$2" == "--method" ]]; then echo dispatch > "$CALLS"; exit 1; fi',
+          'echo "$STATE"',
+          'exit "$LOOKUP"',
+        ].join("\n"),
+      });
+    const paused = await run("disabled_manually");
+    expect(paused.code).toBe(0);
+    expect(paused.calls).toBe("");
+    expect(paused.stdout).toContain("::notice::");
+    expect(paused.stdout).toContain("2468");
+    for (
+      const failure of [
+        await run("disabled_manually", 1),
+        await run("disabled_inactivity"),
+        await run(""),
+      ]
+    ) {
+      expect(failure.code).not.toBe(0);
+      expect(failure.calls).toBe("");
+    }
+    const rejected = await run("active");
+    expect(rejected.calls).toBe("dispatch");
+    expect(rejected.code).not.toBe(0);
   });
 
   it("wakes infra's image pin roller only after a push to main publishes the dashboard image", async () => {

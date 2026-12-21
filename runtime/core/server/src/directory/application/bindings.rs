@@ -1164,6 +1164,42 @@ impl Subscription {
                     projection.historical.as_deref_mut(),
                     dependencies,
                 )?
+            } else if browser
+                && plan.inputs.values().any(|input| {
+                    input.wish.is_none()
+                        && matches!(plan.types[input.ty.0 as usize], TypeDef::Array { .. })
+                })
+            {
+                // A list over an array field reads through an input operator,
+                // even on a root without members. Resolve its rows in the
+                // viewer's snapshot so the membership label survives an empty list.
+                let (mut views, _) = super::cursor::mounted(plan, request.view, false)?;
+                views.insert(request.view);
+                let mut lists = views
+                    .iter()
+                    .map(|id| &plan.views[id])
+                    .filter(|view| {
+                        plan.queries[&view.query].nodes.iter().any(|node| {
+                            matches!(&node.operator, Operator::Input { input, arguments }
+                            if arguments.is_empty() && plan.inputs[input].wish.is_none())
+                        })
+                    })
+                    .peekable();
+                if lists.peek().is_some() {
+                    assets_for_members = windows.assets(live, installed.hash)?;
+                    Some(Members::Configured(
+                        crate::exec_core::Provider::arrays(
+                            &eval,
+                            &assets_for_members,
+                            Id::from_bytes(policy.instance),
+                            labels,
+                            lists,
+                        )
+                        .ok()?,
+                    ))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1359,6 +1395,7 @@ impl Subscription {
             .map(|id| Some((id, portable(projection.classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
         Some(crate::exec_core::window::Rendered {
+            missing_requests: projection.missing_requests,
             pins: subscription::visible_pins(projection.pins, &image),
             policy,
             classes,
@@ -1760,6 +1797,99 @@ mod tests {
             decode_executable(&bundle.plan_bytes).unwrap(),
             bundle.updated_lock,
         )
+    }
+
+    #[test]
+    fn the_next_demand_read_checks_the_current_budget_interval() -> HostResult<()> {
+        use commonfabric_core_exec::{Datum, Row, RowKey, Value as Data, outbox::derived::Site};
+
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
+export const Note=pattern((_s:PatternState<{}>)=>{
+    const reply=generateText({prompt:"Note",maxRequests:1});
+    return {status:reply.error??(reply.pending?"pending":"idle")};
+});
+"#,
+        );
+        let verified = commonfabric_core_verify::verify_plan(&plan)?;
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let instance = [1; 32];
+        let effects = compose::model_registry(&verified, instance, vec![])?;
+        let responses = Responses {
+            identity: &identity,
+            effects: &effects,
+            can_write: &|_| true,
+        };
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("space"))?;
+        let mut classes = LabelStore::open(&store)?;
+        let class = classes.write(&mut store, |tx| tx.intern_class(Label::default()))?;
+        let rule = *plan.rules.keys().next().unwrap();
+        let site = Site::from_plan(&verified, instance, rule, "model")?;
+        let view = ViewId(lock.views.active["entry#Note.status"]);
+        let mut labels = LabelDictionary::new();
+        let mut policy = BrowserPolicy {
+            instance,
+            ..Default::default()
+        };
+        let mut world =
+            client::materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
+        // Another key used the only request in the interval starting at 10 s.
+        let public = labels.public();
+        let datum = |value| Datum::new(value, public.clone());
+        world.rows.insert(
+            RowKey {
+                relation: site.relation.relation,
+                id: Id::from_bytes([2; 32]),
+            },
+            Row {
+                existence: public.clone(),
+                fields: [
+                    (FieldId(0), datum(Data::Bytes(Bytes(instance.to_vec())))),
+                    (
+                        FieldId(1),
+                        datum(Data::Bytes(Bytes(site.call_site.0.to_vec()))),
+                    ),
+                    (FieldId(3), datum(Data::Int(class.into()))),
+                    (FieldId(6), datum(Data::Int(10_000))),
+                ]
+                .into(),
+            },
+        );
+        for (time, status, end, expected) in [
+            (10, "Budget", Some(10), vec![]),
+            (11, "pending", None, vec![rule]),
+        ] {
+            policy.time = time;
+            let (session, _) = policy.session(&link_member(1), 0, &labels).unwrap();
+            let (expiry, missing) = responses
+                .join_responses(
+                    &verified,
+                    &policy,
+                    &classes,
+                    &session,
+                    &mut world,
+                    &mut labels,
+                )
+                .unwrap();
+            assert_eq!(expiry.0, end);
+            assert_eq!(missing, expected);
+            let query = plan.views[&view].query;
+            let row = Evaluator::new(
+                &verified,
+                &world,
+                &session,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            )
+            .query(query, &[], &mut labels, 100000, &mut Default::default())
+            .unwrap();
+            let field = row.rows[0].fields().unwrap().values().next().unwrap();
+            assert_eq!(*field.value, Data::Text(status.into()));
+        }
+        Ok(())
     }
 
     #[test]

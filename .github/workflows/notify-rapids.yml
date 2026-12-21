@@ -99,7 +99,19 @@ jobs:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           PRODUCER_RUN: ${{ github.event.workflow_run.id }}
         run: |
-          gh api --method POST \
-            repos/commonfabric/cfs/actions/workflows/rapids-dependencies.yml/dispatches \
+          workflow=repos/commonfabric/cfs/actions/workflows/rapids-dependencies.yml
+          state=$(gh api "$workflow" --jq .state)
+          case "$state" in
+            active) ;;
+            disabled_manually)
+              echo "::notice::CFS manually paused dependency integration. Skipping dispatch for Labs run $PRODUCER_RUN."
+              exit 0
+              ;;
+            *)
+              echo "::error::Unexpected CFS dependency workflow state."
+              exit 1
+              ;;
+          esac
+          gh api --method POST "$workflow/dispatches" \
             -f ref=main -f 'inputs[producer]=commonfabric/labs' \
             -f "inputs[run_id]=$PRODUCER_RUN"

@@ -413,7 +413,9 @@ impl Read<'_> {
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
-        let world = &mut projection.world;
+        // A viewer's derived response must never enter a reusable projection.
+        let mut joined = demand.join_responses.then(|| projection.world.clone());
+        let world = joined.as_mut().unwrap_or(&mut projection.world);
         let homes = self.roots.attach(self.actor, plan, world);
         homes.track(self.roots, self.actor, plan, self.policy, demand, false);
         if !plan.interface.text_contracts.is_empty() {
@@ -446,6 +448,32 @@ impl Read<'_> {
                 dictionary,
                 Some(&demand.wishes),
             )?;
+            let mut missing = Vec::new();
+            if demand.join_responses {
+                // ProviderExpiry bounds reuse in the directory provider cache.
+                // After a Budget error the next publication or window read
+                // checks the current interval, even with unchanged rows.
+                demand.cache.park();
+                let (_, requests) = crate::directory::application::Responses {
+                    identity: self.identity,
+                    effects: &self.host.effects,
+                    can_write: &|installer| {
+                        role(installer, &self.roots.roles).is_some_and(Role::can_write)
+                    },
+                }
+                .join_responses(
+                    verified,
+                    self.policy,
+                    self.labels,
+                    &session,
+                    world,
+                    dictionary,
+                )
+                .ok_or("Cannot resolve demand response")?;
+                if !historical {
+                    missing = requests;
+                }
+            }
             let before_handles = demand.targets_read.len();
             let externals = provider::resolve_external_handles(
                 verified,
@@ -472,6 +500,9 @@ impl Read<'_> {
                 .iter()
                 .map(|p| commonfabric_core_exec::eval::constant_datum(p, &dictionary.public()))
                 .collect::<Vec<_>>();
+            // The wire image includes empty slots for hidden lists. Only
+            // the template walk knows which queries actually ran.
+            let mut visited = BTreeSet::new();
             let mut result = demand.empty_views();
             let mut applied = BTreeMap::new();
             let mut view_id = request.view;
@@ -529,6 +560,9 @@ impl Read<'_> {
                 evaluator.postings = postings.as_ref();
                 let walk = views::walk(plan, request, |id, window| {
                     view_id = id;
+                    if !missing.is_empty() {
+                        visited.insert(id);
+                    }
                     step = "window";
                     let slot = window
                         .map(|w| views::window_id(plan, w))
@@ -877,6 +911,10 @@ impl Read<'_> {
                     restore_editor(output, *column, control, default);
                 }
             }
+            if !historical {
+                window::retain_requests(plan, visited.iter().copied(), &mut missing);
+                demand.missing_requests = missing;
+            }
             Ok((result, applied, mounts))
         })();
         world.rows.extend(saved);
@@ -947,6 +985,7 @@ fn retained_image(
 
     let store = read.store();
     let mut relations = demand.relations.clone();
+    demand.include_responses(plan, &mut relations);
     if demand.project_children {
         relations.extend(&demand.captures);
     }

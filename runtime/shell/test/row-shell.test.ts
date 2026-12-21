@@ -26,6 +26,7 @@ import {
 } from "../../client/src/identity/mod.ts";
 import {
   identityConnections,
+  matchesDelegation,
   sendRowAction,
   startRowShell,
 } from "../src/row/entry.ts";
@@ -336,6 +337,27 @@ function invitations() {
   };
   return { wire, buffers, terms, client };
 }
+
+describe("matchesDelegation()", () => {
+  const pending = Uint8Array.of(1, 2, 3);
+  const stored = { kind: "bytes", value: pending.slice() } as const;
+  const active = { kind: "bool", value: false } as const;
+
+  it("accepts only the exact signed statement", () => {
+    expect(matchesDelegation(pending, stored, active)).toBe(true);
+    expect(matchesDelegation(Uint8Array.of(1, 2, 4), stored, active)).toBe(
+      false,
+    );
+    expect(matchesDelegation(pending.slice(0, 2), stored, active)).toBe(false);
+    expect(matchesDelegation(pending, undefined, active)).toBe(false);
+  });
+
+  it("requires a visible negative revocation flag", () => {
+    expect(matchesDelegation(pending, stored, { kind: "bool", value: true }))
+      .toBe(false);
+    expect(matchesDelegation(pending, stored, undefined)).toBe(false);
+  });
+});
 
 describe("registrationStatus()", () => {
   it("reports a background rejection before the panel is ready and skips Home", async () => {

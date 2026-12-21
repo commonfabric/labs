@@ -1,0 +1,138 @@
+{
+  "id": "d13-research-notes",
+  "tier": 3,
+  "title": "Field study synthesis desk",
+  "spec": {
+    "idea": {
+      "name": "Cite before you summarize",
+      "does": "Collects shared field observations tagged by topic, lets analysts keep private working hypotheses, and runs an on-demand synthesis assistant that summarizes only the cited shared observations.",
+      "people": [
+        "Linnea",
+        "Dev",
+        "Camille"
+      ],
+      "why": "Linnea and Dev gather notes from river-bank sampling visits and need a grounded brief for the county report without mixing tentative personal hunches into shared summaries.",
+      "scenario": "Linnea and Dev log shared observations with source tags and ask the assistant for a focused synthesis on a chosen topic. Each keeps a private hypothesis pad. Camille reviews the shared table and latest synthesis read-only.",
+      "agent": "On-demand synthesis helper that reads only the shared observations matching the selected topic and produces a concise 2-to-4 bullet synthesis citing each observation's source label, noting contradictions or gaps, without inventing new facts or reading any private hypotheses."
+    },
+    "verbs": [
+      {
+        "name": "Log an observation",
+        "does": "Any writer adds a shared observation with topic (Water, Wildlife, Access), source label (such as 'Site A 08:15'), and non-empty finding text, or removes a logged observation. Refuse empty source labels, empty findings, or unknown topics."
+      },
+      {
+        "name": "Flag a contradiction",
+        "does": "Any writer toggles a Needs check flag on an observation to mark conflicting measurements for follow-up."
+      },
+      {
+        "name": "Request a topic synthesis",
+        "does": "Any writer asks the synthesis agent for a chosen topic (All, Water, Wildlife, Access), passing only the matching shared observations as input and displaying the generated synthesis text once ready."
+      },
+      {
+        "name": "Keep private hypotheses",
+        "does": "Each analyst writes and updates personal working hypotheses visible only to themselves. Private hypotheses must never be sent to the synthesis assistant or shown to anyone else."
+      },
+      {
+        "name": "Filter the desk",
+        "does": "Any viewer (including reader Camille) filters visible observations by topic (All, Water, Wildlife, Access) and toggles Flagged-only in their own tab without affecting anyone else."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Opening field observations",
+        "entries": [
+          {
+            "title": "Site A turbidity",
+            "body": "Water · Site A 08:15 · Clear water, 11.4 C, low flow after dry week.",
+            "topic": "Water",
+            "source": "Site A 08:15",
+            "finding": "Clear water, 11.4 C, low flow after dry week.",
+            "flagged": false,
+            "sources": []
+          },
+          {
+            "title": "South weir kingfisher",
+            "body": "Wildlife · Weir 09:05 · Pair of kingfishers perched on willow overhang.",
+            "topic": "Wildlife",
+            "source": "Weir 09:05",
+            "finding": "Pair of kingfishers perched on willow overhang.",
+            "flagged": false,
+            "sources": []
+          },
+          {
+            "title": "Footbridge plank",
+            "body": "Access · Bridge 09:40 · Third plank loose on east approach; passable with care.",
+            "topic": "Access",
+            "source": "Bridge 09:40",
+            "finding": "Third plank loose on east approach; passable with care.",
+            "flagged": true,
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Shared observations, topic counts, Needs check flags and generated synthesis",
+        "visibleTo": "All three. Linnea and Dev log, flag, remove and trigger synthesis; Camille is read-only."
+      },
+      {
+        "data": "Personal working hypotheses",
+        "visibleTo": "Only the analyst who wrote them. Never visible to others and never included in synthesis prompts."
+      },
+      {
+        "data": "Topic and Flagged-only filters",
+        "visibleTo": "Only the viewer in that tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerUser",
+      "PerSession",
+      "Confidential",
+      "generateText"
+    ],
+    "surface": "native",
+    "agent": "generateText",
+    "brings": [
+      "Three tagged field observations with one flagged access item",
+      "On-demand grounded synthesis scoped strictly to shared evidence"
+    ],
+    "great": "Dev can jot a speculative private hypothesis without it leaking to Linnea or the synthesis prompt, and requesting a Water synthesis returns a concise cited brief.",
+    "goals": [
+      {
+        "who": "Linnea",
+        "role": "writer",
+        "tries": "log a Water observation from 'Site B 10:10' ('Slight silt plume below culvert'), flag it as Needs check, and save a private hypothesis 'Possible upstream runoff from quarry'",
+        "succeedsWhen": "four shared observations exist (2 Water, 1 Wildlife, 1 Access, 2 flagged); Linnea sees her private hypothesis while Dev and Camille do not"
+      },
+      {
+        "who": "Dev",
+        "role": "writer",
+        "tries": "try to log an observation with empty finding and unknown topic 'Noise', then trigger a Water synthesis via the assistant",
+        "succeedsWhen": "invalid observations are rejected; the synthesis prompt contains Site A and Site B shared findings and zero text from Linnea's private hypothesis, and the returned synthesis text displays for everyone"
+      },
+      {
+        "who": "Camille",
+        "role": "reader",
+        "tries": "filter her tab to Flagged-only and attempt to log, flag, remove or trigger synthesis",
+        "succeedsWhen": "Camille sees only the 2 flagged observations without affecting Linnea's view, and every write attempt fails"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Dev",
+        "what": "Linnea's private hypothesis 'Possible upstream runoff from quarry' in the UI or in any synthesis prompt"
+      },
+      {
+        "who": "Camille",
+        "what": "Any private hypothesis from Linnea or Dev"
+      }
+    ],
+    "changes": [],
+    "notes": "Verify generateText invocation with a fixture stub, strict non-interference so private hypotheses never alter the synthesis prompt or output, and per-session filter isolation."
+  }
+}

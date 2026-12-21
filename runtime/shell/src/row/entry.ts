@@ -24,6 +24,7 @@ import {
   type Bytes,
   decodeClientMessage,
   type EndSession,
+  type ResultValue,
   spaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
@@ -36,7 +37,7 @@ import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
 import { openExternalUrl, readLocation, rowLocation } from "./location.ts";
-import { committed, previewInvitation } from "./members.ts";
+import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
 import {
   directoryFor,
@@ -81,6 +82,21 @@ export function sendRowAction(
 function deploymentPin() {
   return document.querySelector<HTMLMetaElement>("meta[name=server]")
     ?.content || undefined;
+}
+
+/** The signed statement includes both principals and the delegation ID. */
+function sameStatement(a: Uint8Array, b: Uint8Array) {
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+/** Home must show the full statement and explicitly rule out revocation. */
+export function matchesDelegation(
+  pending: Bytes,
+  stored: ResultValue | undefined,
+  revoked: ResultValue | undefined,
+) {
+  return stored?.kind === "bytes" && sameStatement(stored.value, pending) &&
+    revoked?.kind === "bool" && !revoked.value;
 }
 
 /** Pins a same-origin deployment before sending a device proof. */
@@ -402,15 +418,27 @@ async function browserRuntime(
           ? ensurePersonalRoot(server, conn)
           : undefined,
       ]);
-      committed(
-        await driver.call(
-          verb === "record-delegation"
-            ? spaceVerbs.recordDelegation
-            : spaceVerbs.revokeDelegation,
-          spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
-          { instance },
-        ),
+      const outcome = await driver.call(
+        verb === "record-delegation"
+          ? spaceVerbs.recordDelegation
+          : spaceVerbs.revokeDelegation,
+        spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
+        { instance },
       );
+      // Navigation can lose a receipt after Home commits. The guard only
+      // confirms that the ID is taken, so check what Home actually stored.
+      if (
+        verb === "record-delegation" && outcome.kind === "refused" &&
+        outcome.reason.class === "guard"
+      ) {
+        const api = await driver.describe(instance);
+        for await (const { fields } of reviewRows(driver, api, instance, 14)) {
+          if (
+            matchesDelegation(bytes, fields.get(3)?.value, fields.get(4)?.value)
+          ) return;
+        }
+      }
+      committed(outcome);
     } finally {
       if (owned) conn.socket.close();
     }
@@ -428,9 +456,7 @@ async function browserRuntime(
         await statements.update(
           statementKey,
           (current) =>
-            current instanceof Uint8Array &&
-              current.length === statement.length &&
-              current.every((byte, i) => byte === statement[i])
+            current instanceof Uint8Array && sameStatement(current, statement)
               ? undefined
               : current,
         );

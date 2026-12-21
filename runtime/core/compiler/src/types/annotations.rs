@@ -909,7 +909,54 @@ impl<'a> Checker<'a, '_> {
                 ("FieldAnchors", []) => T::Map(T::String.into(), T::Number.into()),
                 ("Default", [t, d]) => {
                     self.attributes.push((n.clone(), Some(d.clone())));
-                    if !matches!((t,d),(T::Array(..),T::Tuple(v)) if v.is_empty()) {
+                    if let (T::Array(element, _), T::Tuple(rows)) = (t, d) {
+                        for row in rows.iter() {
+                            let (Some(expected), T::Record(actual)) = (element.fields(), row)
+                            else {
+                                return Err(self.error(
+                                    s,
+                                    "write a tuple of literal records for a collection default",
+                                ));
+                            };
+                            for (name, field) in actual.iter() {
+                                let Some(column) = expected.get(name) else {
+                                    return Err(self.error(
+                                        s,
+                                        &format!("unknown collection default field {name}"),
+                                    ));
+                                };
+                                if !field.attributes.is_empty()
+                                    || !matches!(
+                                        field.ty,
+                                        T::Literal(_) | T::Numeric(_) | T::Boolean(_)
+                                    )
+                                {
+                                    return Err(
+                                        self.error(s, "collection defaults require literal fields")
+                                    );
+                                }
+                                if matches!(column.ty.present(), T::Text) {
+                                    return Err(self.error(
+                                        s,
+                                        &format!(
+                                            "collection defaults require plain scalar columns. Use string for {name}"
+                                        ),
+                                    ));
+                                }
+                                self.require(&field.ty, &column.ty, s)?;
+                            }
+                            for (name, column) in expected {
+                                if !matches!(column.ty, T::Optional(_))
+                                    && !actual.contains_key(name)
+                                {
+                                    return Err(self.error(
+                                        s,
+                                        &format!("missing collection default field {name}"),
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
                         if !matches!(d, T::Literal(_) | T::Numeric(_) | T::Boolean(_)) {
                             return Err(self.error(s, "write a literal default or `[]`"));
                         }

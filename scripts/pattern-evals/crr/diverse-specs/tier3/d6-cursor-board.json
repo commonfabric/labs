@@ -1,0 +1,166 @@
+{
+  "id": "d6-cursor-board",
+  "tier": 3,
+  "title": "Live studio pinboard",
+  "spec": {
+    "idea": {
+      "name": "Point before you pin",
+      "does": "Gives two designers a shared layout and shows where each is pointing during a studio review.",
+      "people": [
+        "Cass",
+        "Milo",
+        "Ode"
+      ],
+      "why": "Cass wants to try a new position while Milo talks through spacing. A passing gesture should never move a printed piece.",
+      "scenario": "Cass has the proofs on two screens. Milo works from the print room and Ode watches the review from the gallery.",
+      "look": "Stretch a pale cork board across the desk with fine measuring ticks and pinned paper labels. Drag a pin with a translucent preview. Float each live pointer above the paper with a colored trail, a name and a small ring around its focus. Let two pointers cross without losing either name."
+    },
+    "verbs": [
+      {
+        "name": "Arrange the board",
+        "does": "Add a pin with a fresh identifier, label, group and position. Drag and release to commit a move, rename in place or remove one pin. Keep its identity across edits. Refuse duplicate identifiers and positions outside the board."
+      },
+      {
+        "name": "Point something out",
+        "does": "Each designer’s tab can point at a position and focus a pin or empty space. Show the designer, position and focus live to everyone. Replace only that tab’s previous pointer. Preview movement without saving it until the drop."
+      },
+      {
+        "name": "Step away",
+        "does": "Clear just this pointer when leaving the board. Remove a pointer when its tab disconnects or its session expires (one hour without renewal by default). Never save them with the pins. Reopening starts without a pointer."
+      },
+      {
+        "name": "Isolate a group",
+        "does": "Each designer can filter the pins in this tab to Type, Color, Photo or All. Start at All. Keep live pointers visible and leave shared positions alone."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Studio wall",
+        "entries": [
+          {
+            "title": "Scale",
+            "body": "Whole coordinates from 0 to 100 on each axis, x increasing rightward and y downward from the top left. No pointers at opening.",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Pinned proofs",
+        "entries": [
+          {
+            "title": "Masthead",
+            "body": "Type proof at (15, 20).",
+            "id": "p1",
+            "label": "Masthead",
+            "x": 15,
+            "y": 20,
+            "group": "Type",
+            "sources": []
+          },
+          {
+            "title": "Ochre wash",
+            "body": "Color proof at (60, 35).",
+            "id": "p2",
+            "label": "Ochre wash",
+            "x": 60,
+            "y": 35,
+            "group": "Color",
+            "sources": []
+          },
+          {
+            "title": "Jetty print",
+            "body": "Photo proof at (80, 75).",
+            "id": "p3",
+            "label": "Jetty print",
+            "x": 80,
+            "y": 75,
+            "group": "Photo",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Pinned proofs and live named pointers with focus",
+        "visibleTo": "All three while connected. Ode can only watch. Only the proofs persist."
+      },
+      {
+        "data": "Group choice",
+        "visibleTo": "Only the designer in that tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "Presence",
+      "PerSession",
+      "guest"
+    ],
+    "surface": "native-with-guest",
+    "agent": "",
+    "brings": [
+      "Three proofs on a measured wall",
+      "Two design stations for Cass and one for Milo"
+    ],
+    "great": "Ode can tell a suggestion from a committed move and can still see the layout after the designers leave.",
+    "goals": [
+      {
+        "who": "Cass",
+        "role": "writer",
+        "tries": "filter her left screen to Type and right screen to Photo. Point at Masthead on the left and Jetty print on the right",
+        "succeedsWhen": "each screen has one matching pin. Ode sees three pins and two Cass pointers focused on p1 at (15, 20) and p3 at (80, 75)"
+      },
+      {
+        "who": "Milo",
+        "role": "writer",
+        "tries": "point at Ochre wash and drag it to (40, 45), pausing before release",
+        "succeedsWhen": "Ode sees three pointers, Milo’s focus on p2 at (40, 45), and the saved p2 still at (60, 35). Dropping updates that same pin once to (40, 45)"
+      },
+      {
+        "who": "Cass",
+        "role": "writer",
+        "tries": "add p4, Caption, Type at (20, 85) on the left and rename it Credits",
+        "succeedsWhen": "Ode sees four pins, two of them Type. The left screen shows Masthead and Credits and the right still has just Jetty print"
+      },
+      {
+        "who": "Milo",
+        "role": "writer",
+        "tries": "try another p4 at (50, 50), move p1 to (101, 0), then remove p2",
+        "succeedsWhen": "both invalid edits fail. Ode sees only p1, p3 and p4 with Masthead and Credits at their original positions"
+      },
+      {
+        "who": "Cass",
+        "role": "writer",
+        "tries": "point at (10, 10) on empty space on the left, refocus Jetty print on the right and leave the left board",
+        "succeedsWhen": "Ode first sees two Cass pointers with just one focus. Only the right Cass pointer remains after leaving and the three proofs stay put"
+      },
+      {
+        "who": "Ode",
+        "role": "reader",
+        "tries": "attempt to move Credits, remove Masthead and publish a pointer",
+        "succeedsWhen": "no Ode pointer appears and all three pins retain their labels and positions"
+      },
+      {
+        "who": "Milo",
+        "role": "writer",
+        "tries": "clear his pointer, then watch Cass disconnect her right screen and return in a fresh tab",
+        "succeedsWhen": "the live list falls to Cass alone and then empties. Her new tab shows all three saved pins without any old cursor"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Cass",
+        "what": "Her Type filter in the Photo tab or any narrowing of the Photo pin list when the left tab changes group"
+      },
+      {
+        "who": "Ode",
+        "what": "A difference in stored layout or pin list caused by private group filters with identical pointer publications, or any old pointer after expiry"
+      }
+    ],
+    "changes": [],
+    "notes": "Create a separate fixture owner and two simultaneous Cass sessions. Inspect present(...) in a live view and the typed guest presence binding. Use one entry per session, no default publication and explicit undefined on leave. Check actual disconnect and idle lease expiry separately, allowing one hour in the test clock. Compare group variants with fixed pointer events. Verify drag preview versus durable drop, cursor motion and return in connected browsers. Check read-only attempts directly."
+  }
+}

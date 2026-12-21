@@ -1,0 +1,163 @@
+{
+  "id": "d4-habit-streaks",
+  "tier": 3,
+  "title": "Boathouse crew streaks",
+  "spec": {
+    "idea": {
+      "name": "Seven mornings on the water",
+      "does": "Tracks one week of crew routines and gives each rower a private place to plan improvements.",
+      "people": [
+        "Elena",
+        "Tariq",
+        "Maren"
+      ],
+      "why": "Elena fills gaps from the paper log while Tariq marks today’s practice. They want credit for yesterday’s run before practice ends and room to set personal goals in confidence.",
+      "scenario": "It is Sunday at North Quay. Either rower can correct the same crew record. Coach Maren follows the week from shore."
+    },
+    "verbs": [
+      {
+        "name": "Correct the week",
+        "does": "Tap any day of any habit to mark or clear the crew’s one check for that day. Show days completed out of seven, nearest whole percent and current streak. Count consecutive checks backward from Sunday if checked, otherwise from Saturday. Stop at a gap or Monday."
+      },
+      {
+        "name": "Add a routine",
+        "does": "Append a named crew habit with seven blank days. Refuse blank or repeated names. Keep the crew’s original order."
+      },
+      {
+        "name": "Plan in private",
+        "does": "For each habit keep a personal note and weekly target from one to seven days. Save, revise or clear the pair across your devices. Keep even the existence, number and order of these entries to yourself."
+      },
+      {
+        "name": "Choose a practice list",
+        "does": "In each rower’s tab start at All. Incomplete today shows habits missing Sunday. Completed shows those checked on Sunday. Update matches immediately after corrections."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Week ending Sunday 7",
+        "entries": [
+          {
+            "title": "Calendar",
+            "body": "Days 1 through 7 run Monday through Sunday. Only the days listed below are checked. Personal notebooks start empty.",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Crew log",
+        "entries": [
+          {
+            "title": "Warm up",
+            "body": "Days 1, 3, 4, 5 and 6.",
+            "sources": []
+          },
+          {
+            "title": "Steady row",
+            "body": "Days 1, 2, 4, 6 and 7.",
+            "sources": []
+          },
+          {
+            "title": "Stretch",
+            "body": "Days 2 and 5.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Crew habits, seven checks, streaks and weekly totals",
+        "visibleTo": "All three. Maren can only read."
+      },
+      {
+        "data": "Personal notes, targets, their existence, count and order",
+        "visibleTo": "Only the rower who saved them."
+      },
+      {
+        "data": "Practice list selection",
+        "visibleTo": "Only the rower in this tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerUser",
+      "Confidential",
+      "CurrentPrincipal",
+      "PerSession"
+    ],
+    "surface": "native",
+    "agent": "",
+    "brings": [
+      "A fixed Sunday with a gap before a four-day streak",
+      "One shared training record and two independent notebooks"
+    ],
+    "great": "Maren sees a corrected week at once and learns nothing about either rower’s personal plans.",
+    "goals": [
+      {
+        "who": "Maren",
+        "role": "reader",
+        "tries": "read the three original streaks and weekly totals",
+        "succeedsWhen": "Warm up has 4 straight days and 5/7 (71%), Steady row has 2 and 5/7 (71%), and Stretch has 0 and 2/7 (29%)"
+      },
+      {
+        "who": "Elena",
+        "role": "writer",
+        "tries": "save “Start slowly” with target 6 for Warm up and “Use the rail” with target 3 for Stretch, then sign in elsewhere",
+        "succeedsWhen": "both entries return on her second device with their respective targets. All public checks and streaks stay fixed"
+      },
+      {
+        "who": "Tariq",
+        "role": "writer",
+        "tries": "save “Count breaths” with target 4 for Warm up and filter two tabs to Incomplete today and Completed",
+        "succeedsWhen": "his notebook has just his own entry. Warm up and Stretch appear in the first tab, Steady row alone in the second"
+      },
+      {
+        "who": "Elena",
+        "role": "writer",
+        "tries": "check Sunday for Warm up and fill in Tuesday for the same habit",
+        "succeedsWhen": "the first step shows 6/7 (86%) and streak 5. The second gives 7/7 (100%) and streak 7. Tariq sees only Stretch incomplete and two completed habits"
+      },
+      {
+        "who": "Tariq",
+        "role": "writer",
+        "tries": "clear Thursday for Warm up, then add Carry shells twice",
+        "succeedsWhen": "Warm up falls to 6/7 (86%) with streak 3. A single Carry shells comes last with 0/7, 0% and streak 0. It joins Stretch in the incomplete tab"
+      },
+      {
+        "who": "Elena",
+        "role": "writer",
+        "tries": "clear her Stretch plan and revise Warm up to “Easy first lap” with target 5",
+        "succeedsWhen": "only the revised pair remains on her second device. Tariq still sees his target 4 and Maren sees the same four habits"
+      },
+      {
+        "who": "Maren",
+        "role": "reader",
+        "tries": "try to clear Sunday for Warm up, add Dock sweep and save a private target",
+        "succeedsWhen": "all attempts fail. Warm up still ends with three consecutive days and Carry shells remains fourth"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Maren",
+        "what": "Either rower’s personal text, targets, existence, count, insertion order, badges or changes to public habit order caused by a private edit"
+      },
+      {
+        "who": "Tariq",
+        "what": "Elena’s plans, including how many she made, their order or whether she cleared Stretch"
+      },
+      {
+        "who": "Elena",
+        "what": "Tariq’s note or target on the same habit, any sign he has entries or any effect on the order of her own plans"
+      },
+      {
+        "who": "Tariq",
+        "what": "The Completed tab’s selection affecting his Incomplete today list"
+      }
+    ],
+    "changes": [],
+    "notes": "Use a separate fixture owner. Protect the PerUser collection itself with Confidential for CurrentPrincipal. Compare no entries, one, two and reversed creation order with identical crew checks, then compare after removal. Confirm intended cross-device reads before checking every excluded export and view. Exercise private and shared actions separately. Use Sunday as a fixed day, independent of wall time."
+  }
+}

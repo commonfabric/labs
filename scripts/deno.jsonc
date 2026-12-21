@@ -1,10 +1,15 @@
 {
   // Dependency guide: ../docs/development/DEPENDENCIES.md
   // This directory is explicitly excluded from coverage checking.
+  // The eval prompts are fixed inputs. Preserve their exact text across runs.
+  "fmt": {
+    "exclude": ["pattern-evals/*/*prompt*.md"]
+  },
   "imports": {
     "@viz-js/viz": "npm:@viz-js/viz@3.26.0",
     "htmlparser2": "npm:htmlparser2@^12.0.0",
-    "marked": "npm:marked@^18.0.6"
+    "marked": "npm:marked@^18.0.6",
+    "playwright-core": "npm:playwright-core@1.56.1"
   },
   "tasks": {
     "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../tasks/run-member-tests.ts deno-test",

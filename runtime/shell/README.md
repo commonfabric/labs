@@ -6,6 +6,11 @@ Run `bin/cf dev` from the repository root to serve the application.
 [browser test](test/row-shell-browser.test.ts) exercises device linking, an
 action and a reload against a local server.
 
+If you reload while linking a device, Home may have recorded its delegation
+before the browser received the receipt. When Home reports a duplicate ID, the
+shell confirms registration only if Home lists the exact signed delegation and
+shows that it has not been revoked.
+
 Use the Common Fabric logo to open My Spaces, switch spaces, or create a space.
 Select the title to return to the current space's root. Members, History and
 Inspector stay in the header.
