@@ -67,6 +67,7 @@ const DIRS = [
   "runtime/ui",
   "skills",
   "scripts/implementation-progress",
+  "scripts/pattern-evals",
   "tasks",
 ];
 

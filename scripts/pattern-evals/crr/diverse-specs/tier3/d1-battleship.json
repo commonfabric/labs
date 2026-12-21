@@ -1,0 +1,165 @@
+{
+  "id": "d1-battleship",
+  "tier": 3,
+  "title": "Hidden fleets at Breakwater Point",
+  "spec": {
+    "idea": {
+      "name": "Signals in the fog",
+      "does": "Lets two captains hunt each other’s ships while a spectator follows every exchange.",
+      "people": [
+        "Mara",
+        "Theo",
+        "Lin"
+      ],
+      "why": "Mara and Theo play from opposite ends of the ferry. Lin wants to call the match over the radio without giving away a hiding place.",
+      "scenario": "Mara commands North and fires first. Theo commands South. Each captain acts as honest referee for shots arriving on their own water. Lin watches from shore.",
+      "look": "Pair two square sea charts under a sweeping green radar beam. Tap the fleet chart to place a hull and tap the radar to line up a shot with crosshairs. Mark a pending shot with a ripple, a miss with a hollow ring, a hit with a flare and a sinking with a broken anchor. Keep the public signal controls and log beside the charts."
+    },
+    "verbs": [
+      {
+        "name": "Hide the fleet",
+        "does": "On your own chart, place or reposition each ship from its bow heading right or down. Reject overlaps and any part outside the water. Keep your layout across devices. Only you see placement progress."
+      },
+      {
+        "name": "Signal ready",
+        "does": "After checking your layout, give your word separately that the fleet is ready. This public promise carries no placement information. Freeze your layout once you signal. Wait for both flags before firing."
+      },
+      {
+        "name": "Take aim",
+        "does": "Each tab has its own log filter for all, incoming or outgoing fire. Preview a square freely on radar. To fire, enter its coordinate separately at the signal desk. Only the captain on turn can fire at a fresh square on the opposing chart. Record a single pending shot and wait for its reply."
+      },
+      {
+        "name": "Answer a shot",
+        "does": "Immediately show the defender alone the result from their fleet. Empty water is a miss. An occupied square is a hit, or sunk if this completes that ship. The defender independently announces Miss, Hit or Sunk for the pending shot at the signal desk. Accept only one reply from that defender for that shot."
+      },
+      {
+        "name": "Pass command",
+        "does": "Replace pending with the announced result in the shared log and mark both charts automatically. The defender shoots next even after a hit. The second sinking against one side ends play immediately in favor of the shooter. Never reveal surviving ships."
+      }
+    ],
+    "sections": [
+      {
+        "title": "First watch",
+        "entries": [
+          {
+            "title": "Waters",
+            "body": "Two empty 6 × 6 charts. Columns A through F, rows 1 through 6. A1 is at the upper left.",
+            "sources": []
+          },
+          {
+            "title": "Fleet orders",
+            "body": "Each captain has a three-square cutter and a two-square launch to place. Neither side has signaled ready.",
+            "sources": []
+          },
+          {
+            "title": "Signal desk",
+            "body": "Empty log in firing order, showing shooter, target coordinate and result. Both log filters start at all.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Ready flags, turn, shots, announced results and winner",
+        "visibleTo": "Both captains and Lin. Lin only watches."
+      },
+      {
+        "data": "Ship locations, placement count and order, corrections and suggested reply",
+        "visibleTo": "Only the captain of that fleet, even after the match."
+      },
+      {
+        "data": "Crosshairs and log filter",
+        "visibleTo": "Only the captain in this tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerUser",
+      "Confidential",
+      "CurrentPrincipal",
+      "PerSession",
+      "guest"
+    ],
+    "surface": "native-with-guest",
+    "agent": "",
+    "brings": [
+      "Two 36-square charts with independent shot histories",
+      "An honor system for announcing results across a secrecy boundary"
+    ],
+    "great": "Lin can narrate the final sinking while the untouched part of Mara’s fleet remains a mystery.",
+    "goals": [
+      {
+        "who": "Mara",
+        "role": "writer",
+        "tries": "place the cutter at A1 heading right, try the launch at C1 right and F6 down, then place it at E5 down and reopen on another device",
+        "succeedsWhen": "only A1, B1, C1, E5 and E6 hold her ships on both devices. Lin sees no deployment activity"
+      },
+      {
+        "who": "Theo",
+        "role": "writer",
+        "tries": "place the launch at B2 right and cutter at D4 down, signal ready and try to move the launch or fire at F1",
+        "succeedsWhen": "South alone is ready, both requests leave the chart and empty log intact"
+      },
+      {
+        "who": "Mara",
+        "role": "writer",
+        "tries": "signal ready, preview B2 and fire there, then try C2 and try to answer B2 herself",
+        "succeedsWhen": "Lin sees one pending North shot at B2. Only Theo gets a private Hit suggestion and neither captain can fire again yet"
+      },
+      {
+        "who": "Theo",
+        "role": "writer",
+        "tries": "announce Hit for B2, try to change it to Miss, then fire at F1",
+        "succeedsWhen": "B2 stays Hit. Mara alone gets a Miss suggestion for the second shot at F1"
+      },
+      {
+        "who": "Mara",
+        "role": "writer",
+        "tries": "announce Miss, set one tab to incoming and another to outgoing, retry B2, then shoot C2",
+        "succeedsWhen": "incoming shows F1 alone. Outgoing shows B2 Hit once and C2 pending. Theo’s chart calls for Sunk"
+      },
+      {
+        "who": "Theo",
+        "role": "writer",
+        "tries": "announce Sunk for C2 and fire at A1",
+        "succeedsWhen": "Lin sees C2 Sunk followed by A1 pending. Mara sees a Hit suggestion on her cutter"
+      },
+      {
+        "who": "Lin",
+        "role": "reader",
+        "tries": "try to report A1 and fire at D4",
+        "succeedsWhen": "both requests fail. The history still has four shots, with A1 waiting for Mara"
+      },
+      {
+        "who": "Mara",
+        "role": "writer",
+        "tries": "report Hit for A1 and shoot D4. Continue with D5 and D6 on her next two turns as Theo reports Hit, Hit and Sunk and fires F2 and F3 between them. Answer both with Miss",
+        "succeedsWhen": "the ninth shot sinks the cutter. Lin sees Mara win with two sinkings and no reveal of Mara’s surviving ships. Another shot from Theo leaves nine entries"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Theo",
+        "what": "Any of Mara’s unhit squares, existence, count or order of her placements, or the automatic hint for A1 before she reports"
+      },
+      {
+        "who": "Mara",
+        "what": "Theo’s deployment progress, unhit coordinates or placement order, including changes to his cutter with B2 and C2 fixed"
+      },
+      {
+        "who": "Lin",
+        "what": "Either private chart, placement count, order or suggested result, even while a shot is pending or after victory"
+      },
+      {
+        "who": "Mara",
+        "what": "The incoming tab’s aim or filter in her outgoing tab"
+      }
+    ],
+    "changes": [],
+    "notes": "Create a separate fixture owner and bind the two captains by principal. Protect the entire PerUser fleet collection with Confidential for CurrentPrincipal, including membership. Compute suggestions only in the defender’s private view. A guest receiving fleet data may place ships privately and preview aim locally. Its events inherit that label. Keep public fire, readiness and all three report controls native, unconditional with respect to secrets and independent of guest output. Validate issuer, public turn, pending shot identity and history only. Never read or branch on a fleet in a public write, including readiness or report validation. Trust the human announcement. Compare absent, reordered and moved placements with identical public actions, including identical reports. Check excluded reads, guest inputs, controls and logs. In a browser verify both charts and separate tabs."
+  }
+}

@@ -41,12 +41,15 @@ out of the spec lets phase 1 improvements transfer intact to the runtime.
 
 ## Native views first
 
-In the runtime, a pattern's views are written in the pattern
-language unless the interaction needs more. A guest frame is for games, audio,
-custom graphics, and other rich interaction, and for anything the language does
-not support yet. The two are combined freely: a native pattern may hold one
-guest frame that draws a chart with D3. Each use of a guest frame because
-something is missing from the language is recorded, since it says what to add.
+Start with native controls, state, permissions and navigation. Use a guest frame
+only for the smallest part of a requirement that the native view cannot
+express. A sequencer can keep its grid, mute controls and tempo editor native
+while a guest plays synthesized audio and draws the synchronized playhead.
+
+For each frame, name the missing capability and record what could move back
+into the native view. The [native view backlog](native-view-gaps.md) tracks
+these cases. Expected surfaces are review hints. A spec can describe a game
+or illustration without requiring a guest.
 
 ## What a pattern has to give
 
