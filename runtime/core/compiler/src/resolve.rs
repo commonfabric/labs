@@ -51,7 +51,7 @@ fn copied_text(ty: &Ty) -> usize {
         | Ty::Generic(key)
         | Ty::Parameter(key, _)
         | Ty::Writer(key)
-        | Ty::ReviewedWriter(key)
+        | Ty::ReviewedWriter(key, _)
         | Ty::Policy(key) => key.0.len(),
         _ => 0,
     }

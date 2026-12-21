@@ -38,6 +38,25 @@ pub(crate) struct Field {
     pub(crate) default: bool,
 }
 impl Field {
+    /// A direct output or handler can repeat a state policy. An independent
+    /// declaration of the same gesture must survive either order of composition.
+    pub(crate) fn merge_attribute(&mut self, attr: &(String, Option<Ty>)) -> bool {
+        if self.attributes.contains(attr) {
+            return true;
+        }
+        let gesture = |role: &str| matches!(role, "pairedContract" | "uiContract");
+        if gesture(&attr.0)
+            && let Some((role, _)) = self
+                .attributes
+                .iter_mut()
+                .find(|(name, value)| gesture(name) && value == &attr.1)
+        {
+            *role = "uiContract".into();
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn new(ty: Ty) -> Self {
         Self {
             ty,
@@ -98,7 +117,7 @@ pub(crate) enum Ty {
     RequiresOwner(Rc<Ty>),
     Handler(Rc<Ty>, Rc<Ty>),
     Writer(Key),
-    ReviewedWriter(Key),
+    ReviewedWriter(Key, Rc<Ty>),
     Policy(Key),
     Pattern(Rc<Ty>, Rc<Ty>),
     Instance(Rc<Ty>),
@@ -350,7 +369,7 @@ impl Ty {
             Self::Blob => "Blob",
             Self::Map(..) => "Map",
             Self::Set(_) => "Set",
-            Self::Handler(..) | Self::Writer(_) | Self::ReviewedWriter(_) => "Handler",
+            Self::Handler(..) | Self::Writer(_) | Self::ReviewedWriter(..) => "Handler",
             Self::Pattern(..) => "PatternRef",
             Self::Verb(_) => "Verb",
             Self::AdmitsSender(t) | Self::RequiresOwner(t) => t.plan(),

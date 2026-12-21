@@ -1,6 +1,7 @@
 /** Binds clipboard actions and local row links to renderer-delivered data. */
 
 import { isPlainObject } from "@commonfabric/js-values/types";
+import { forwardActivation } from "@commonfabric/ui-handles";
 
 import { parseAddressStrict, rowPath } from "../address/mod.ts";
 import { didFromDigest, parseDid } from "../identity/principal.ts";
@@ -132,11 +133,16 @@ export function registerRowControls() {
       const form = document.createElement("form");
       this.#button.type = "submit";
       form.append(this.#input, this.#button);
-      form.addEventListener("submit", (event) => {
+      // Enter activates the form's default button. Forward its original
+      // click because a form can also be submitted programmatically.
+      form.addEventListener("submit", (event) => event.preventDefault());
+      this.#button.addEventListener("click", (event) => {
         event.preventDefault();
         if (this.#input.disabled) return;
         const text = this.#input.value;
-        this.dispatchEvent(
+        forwardActivation(
+          this,
+          event,
           new CustomEvent("submit", {
             bubbles: true,
             composed: true,

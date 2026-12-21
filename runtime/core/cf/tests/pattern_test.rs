@@ -934,15 +934,55 @@ fn imports_shared_trusted_surfaces_but_keeps_the_test_bundle_closed() {
 }
 
 #[test]
+fn a_press_submits_the_paired_input_and_its_current_text() {
+    let app = r#"import {pattern,handler,type PatternState,type TrustedActionWrite,type Default,UI} from "@commonfabric/pattern-language";
+    type State={title:TrustedActionWrite<Default<string,"">,typeof save,"Save","Form">};
+    const save=handler<{text:string},State>(({text},s)=>{s.title=text;});
+    export default pattern((s:PatternState<State>)=>({title:s.title,[UI]:
+        <cf-submit-input aria-label="Title" data-ui-pattern="Form" data-ui-event-integrity="Form" data-ui-action="Save" onSubmit={save(s)}/>
+    }));"#;
+    let test = r#"import {field,test} from "@commonfabric/pattern-language/test";
+    import App from "./main.tsx";
+    export const submits=test("press submits the staged field",t=>{
+        const a=t.owner("Alice");const p=App({});
+        return [a.fills(field("Title"),"First"),a.sees(p.title,""),a.presses(field("Title")),a.sees(p.title,"First")];
+    });"#;
+    for (input, expected) in [
+        (app.to_owned(), "First"),
+        (app.replace("text", "value"), "First"),
+        (
+            app.replace("{text:string}", "{detail:{value:string}}")
+                .replace("({text},s)", "({detail},s)")
+                .replace("s.title=text", "s.title=detail.value"),
+            "First",
+        ),
+        (
+            app.replace("{text:string}", "{text:string;value:string}")
+                .replace("({text},s)", "({text,value},s)")
+                .replace("s.title=text", "s.title=text+value"),
+            "FirstFirst",
+        ),
+    ] {
+        let dir = scenario(
+            &input,
+            &test.replace(r#"p.title,"First""#, &format!(r#"p.title,"{expected}""#)),
+        );
+        run(dir.path(), &["main.test.ts"], 0);
+    }
+}
+
+#[test]
 fn a_review_signs_only_the_selected_enabled_button_for_the_acting_principal() {
-    let app = r#"import {pattern,handler,type PatternState,type Cfc,type CurrentPrincipal,type TrustedActionWriteWithIntegrity,type Default,UI} from "@commonfabric/pattern-language";
-    type State={title:Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","Review",["Review"]>,{ownerPrincipal:CurrentPrincipal}>};
-    const save=handler<{},State>((_,s)=>{s.title="saved";});
-    export default pattern((s:PatternState<State>)=>({title:s.title,[UI]:<div>
+    let app = r#"import {pattern,handler,type PatternState,type Cfc,type CurrentPrincipal,type TrustedActionWriteWithIntegrity,type TrustedActionWrite,type Default,UI} from "@commonfabric/pattern-language";
+    type State={amount:Default<number,1.25>,also:TrustedActionWrite<Default<string,"">, typeof save,"Save","Review">,
+        title:Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","Review",["Review"]>,{ownerPrincipal:CurrentPrincipal}>};
+    const save=handler<{},State>((_,s)=>{s.title="saved";s.also="copied";});
+    export default pattern((s:PatternState<State>)=>({title:s.title,also:s.also,[UI]:<div data-ui-pattern="Review" data-ui-event-integrity="Review">
         <cf-button onClick={save(s)}>Plain</cf-button>
         <cf-button disabled data-ui-action="Save" onClick={save(s)}>Disabled</cf-button>
-        <cf-button data-ui-action="Other" onClick={save(s)}>Other</cf-button>
-        <cf-button data-ui-action="Save" onClick={save(s)}>Reviewed</cf-button>
+        <cf-button data-ui-action="Save" onClick={save(s)}>Other</cf-button>
+        <p>{s.title} {s.amount}</p>
+        <cf-button data-ui-action="Save" discloses={[s.title,s.amount]} onClick={save(s)}>Reviewed</cf-button>
     </div>}));"#;
     let test = r#"import {button,test} from "@commonfabric/pattern-language/test";
     import App from "./main.tsx";
@@ -950,33 +990,32 @@ fn a_review_signs_only_the_selected_enabled_button_for_the_acting_principal() {
       const a=t.owner("Alice");const b=t.writer("Bob");const p=App({});
       return [
         a.presses(button("Plain")).refused("policy"),
-        a.presses(button("Reviewed")).refused("policy"),
         a.reviews(button("Plain"),"Save","Review",["Review"]).refused("evidence"),
         a.reviews(button("Disabled"),"Save","Review",["Review"]).refused("evidence"),
-        a.reviews(button("Other"),"Save","Review",["Review"]).refused("evidence"),
+        a.reviews(button("Other"),"Other","Review",["Review"]).refused("evidence"),
         a.reviews(button("Reviewed"),"Save","Other",["Review"]).refused("evidence"),
         a.reviews(button("Reviewed"),"Save","Review",["Other"]).refused("evidence"),
         b.reviews(button("Reviewed"),"Save","Review",["Review"]).refused("policy"),
         a.sees(p.title,""),
         a.reviews(button("Reviewed"),"Save","Review",["Review"]),
-        a.sees(p.title,"saved")
+        a.sees(p.title,"saved"),a.sees(p.also,"copied")
       ];
     });"#;
     let dir = scenario(app, test);
     run(dir.path(), &["main.test.ts"], 0);
     for (replacement, message) in [
-        ("a.presses(button(\"Reviewed\"))", "refused policy"),
+        ("a.presses(button(\"Plain\"))", "refused policy"),
         (
             "a.presses(button(\"Missing\")).refused(\"policy\")",
             "control not found",
         ),
         (
-            "a.presses(button(\"Reviewed\")).refused(\"evidence\")",
+            "a.presses(button(\"Plain\")).refused(\"evidence\")",
             "refused policy",
         ),
     ] {
         let bad = test.replace(
-            r#"a.presses(button("Reviewed")).refused("policy")"#,
+            r#"a.presses(button("Plain")).refused("policy")"#,
             replacement,
         );
         fs::write(dir.path().join("main.test.ts"), bad).unwrap();

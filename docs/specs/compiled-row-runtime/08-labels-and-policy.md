@@ -664,11 +664,21 @@ none (D6).
   field (LABEL-47). It names a handler by the plan that holds the handler
   and by the handler's permanent identifier, which are the pair of
   §8.15.1, and it does not change from one write to the next (§8.15.3).
-  An upgrade's plan states the policy again over its own handlers, and
-  adding, dropping, or changing one is a change of declared policy that
-  LABEL-86 checks. A write under a trusted-action policy (LANG-121) is
-  admitted when three things hold. The handler that writes is the one
-  the policy names. The event carries evidence that the server verified
+  For an existing field or collection membership, an admitted update
+  (LIFE-59) can replace the explicit set of handlers and their paired UI
+  contracts (§8.15.12). The verifier compares the locked symbols and
+  checks mandatory gestures both across the field and on retained
+  symbols. A field keeps an independent UI condition even if it has
+  just one handler. A scalar pair identifies that handler in the
+  condition. A condition without this binding remains independent when
+  the same field is compiled against its existing lock. Owner
+  requirements, authorship, represented principals, certification
+  conditions, reference contracts and LABEL-86 still apply. The new set
+  governs later writes to all rows. Each gesture still needs fresh
+  evidence. A write under a trusted-action policy (LANG-121) is
+  subject to §8.15.9. The handler that writes must be authorized. The
+  binding's action, surface and ordered integrity requirements must match
+  that writer's contract. The event carries evidence that the server verified
   (CLIENT-66) for a reviewed binding of that handler, in a template of
   the handler's plan admitted by the deployment policy (CLIENT-70). The
   instance and the owning row in the evidence's record are the ones the
@@ -708,7 +718,8 @@ none (D6).
   state passes the check of LABEL-53 against the current state of the main
   line and is admitted for an authenticated principal. This covers a merge,
   an undo, a recovery, a migration, and a plan upgrade. A restored value is
-  written as a fresh write.
+  written as a fresh write. The check on stored labels still applies when
+  an update replaces writers under LABEL-103.
 
 ### Timing
 
@@ -912,9 +923,13 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   reads before and after an expiry, a reopen, a revocation, and an edit to
   an approved document.
 - **T-LABEL-19. Attempts to widen.** A merge, an undo, a recovery, a
-  migration, and a plan upgrade each attempt to loosen a declared label, to
-  lower an integrity floor, to change a skip policy, and to add a writer.
-  Each is refused. An undo by a principal with no authority is refused.
+  migration and a plan upgrade each attempt to loosen a declared label,
+  lower an integrity floor or change a skip policy. Each attempt is
+  refused. Adding a writer without an admitted pattern update is also
+  refused. An admitted update that adds a writer under LABEL-103 keeps
+  the stored values and labels. The same update fails if it also
+  weakens an independent requirement or drops a required gesture.
+  An undo by a principal with no authority is refused.
 - **T-LABEL-20. Policy state after a reopen.** A grant, a revocation, a
   consumed claim, a retired field, and a declared policy each give the same
   decision after the database is closed and reopened.
@@ -1000,8 +1015,10 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   and after the follow is withdrawn it is not. An event of either kind
   that is given evidence of a gesture is refused.
 - **T-LABEL-38. A write under a reviewed action.** A room declares its
-  notes `TrustedActionWrite<Note[], typeof addNote>` and binds `addNote`
-  to a control that discloses the room's title. A gesture on the control
+  notes `TrustedActionWrite<Note[], typeof addNote, "AddNote", "TastingRoom">`.
+  A control declares `AddNote` on `TastingRoom`, binds `addNote` and
+  discloses the title. Changing only the declared action, surface or
+  integrity fails verification. A gesture on the matching control
   commits one note. The same event is refused at commit and writes
   nothing when it carries no evidence, evidence for a binding of another
   handler, evidence whose record names another instance, or evidence
@@ -1273,7 +1290,6 @@ proposed.
 | Evidence for a verb with no template | [SPACE-25](21-spaces-and-membership.md#the-space-instance) defines evidence for the reviewed verbs of the space instance as a zero-round-trip signature over the session anchor, the space, the verb, its arguments, the client event identifier, the event sequence, the time, and the surface, and counts a terminal prompt and a host's native control (pending Q22) as surfaces. §6 defines a reviewed surface as a rendered tree with a disclosure set, and has no surface for an act that no pattern draws. Whether either control gives the assurance a policy asks for is open. The record distinguishes `terminal`, `shell`, and `native`, so a policy can refuse any surface it does not accept. |
 | Adding a member as a release | [SPACE-18](21-spaces-and-membership.md#the-space-instance) admits a `grant` only with a gesture that showed what the member will read, and treats a grant to `everyone` the same way. §3.6.5 says a new member reads existing data, and §5.3.1 says a wider audience is a new release judgment. |
 | Removing a member | SPACE-15 applies a removal at the next check and rewrites no label. Not stated in the specification. |
-| The surface a trusted-action write names | LANG-121 and LABEL-103 name the handler and no surface: the surface is a template of the handler's own plan whose binding is admitted under CLIENT-70, and the action is that binding. §8.15.9 has a contract that names the trusted surface and the action. |
 | The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |
 | A principal read from a label | LANG-123 and LABEL-104 let a pattern read the subject of an `authored-by` or a `represents-principal` atom as a value, which carries the confidentiality of the labeled value and no integrity. §4.6.4.1 permits a bounded inspection of confidentiality labels and says nothing of reading an integrity atom's subject. |
 | The label and the integrity of bytes a person uploads | LABEL-105 gives the bytes no label apart from the field that holds their reference, and mints `ExternalIngest` at the upload, bound to the bytes' digest. The registry binds that atom to bytes a trusted host boundary admitted and does not name a member's upload as such a boundary, and nothing states that one stored copy may serve two fields with different labels. |

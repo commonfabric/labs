@@ -8,7 +8,7 @@ use crate::{
     http::{PlanAssets, root_view},
 };
 use commonfabric_core_exec::{
-    Datum, Value,
+    Datum,
     client::{BrowserSubscription, projected, views},
     eval::Evaluator,
 };
@@ -196,6 +196,7 @@ impl mounts::Source for DirectoryWindows<'_> {
 
 /// Rebuilds only bindings of a currently mounted control under the viewer's display ceiling.
 pub(in crate::directory) struct Action {
+    pub contract: commonfabric_core_ir::plan::UiContract,
     pub disclosed: BTreeMap<String, String>,
     pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pub inputs: BTreeMap<u32, String>,
@@ -213,6 +214,15 @@ pub(super) enum Review<'a> {
 // templates inherit their parent's slot and the subscription root uses zero.
 fn review_slot(plan: &ExecutablePlan, root: ViewId, target: TemplateId) -> Option<views::Slot> {
     review_path(plan, root, target).map(|p| p.0)
+}
+
+/// A signed delivery selects its subscription root, including for a child
+/// template under a list. Only a separate challenge can search other roots.
+fn review_roots(plan: &ExecutablePlan, delivered: Option<ViewId>) -> impl Iterator<Item = ViewId> {
+    root_view(plan)
+        .into_iter()
+        .chain(plan.interface.presentations.keys().copied())
+        .filter(move |view| delivered.is_none_or(|id| id == *view))
 }
 
 /// Returns the unique window and all views that can select its template.
@@ -275,6 +285,72 @@ pub(crate) fn review_path(
 }
 
 impl Live {
+    pub(in crate::directory) fn named_review_target(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        handler: HandlerId,
+    ) -> Option<Option<(commonfabric_core_exec::RowKey, UiContract)>> {
+        // A named export can be reviewed before its first subscription.
+        // Resolve the storage key without reading the user's other rows.
+        let plan = &installed.plan;
+        // Reference actions need a review of the actual event and destination.
+        if plan.interface.trusted_actions.contains_key(&handler) {
+            return None;
+        }
+        if plan.field_actions(handler).next().is_none() {
+            return Some(None);
+        }
+        let actor = peer.session.principal;
+        let ui = Ui::load(self.core.store(), plan, instance)?;
+        let mut policy = BrowserPolicy {
+            instance,
+            ..Default::default()
+        };
+        if ui.configured() {
+            ui.bind_columns(plan, &mut policy)?;
+        } else {
+            bind_inputs(
+                plan,
+                installed.lock.as_deref(),
+                &mut policy,
+                &Default::default(),
+                &mut Vec::new(),
+                &LabelDictionary::new().public(),
+            )?;
+        }
+        let target = commonfabric_core_exec::cfc::ReviewTarget::resolve(plan, handler, |input| {
+            policy.inputs.get(&input).cloned()
+        })
+        .ok()?;
+        Some(target.map(|(relation, contract)| {
+            let scope = plan.relations[&relation].scope;
+            // Session singletons use the browser image key even on a
+            // configured mount. They never have a stored owner row.
+            let row = if ui.configured() && scope != Scope::PerSession {
+                let id = crate::exec_core::state_id(
+                    &self.application.identity,
+                    plan.header.lineage,
+                    instance,
+                    relation,
+                    (scope == Scope::PerUser).then_some(actor),
+                );
+                commonfabric_core_exec::RowKey {
+                    relation,
+                    id: Id::from_bytes(id),
+                }
+            } else {
+                let partition = match scope {
+                    Scope::PerSpace => 0,
+                    Scope::PerUser | Scope::PerSession => crate::exec_core::partition(actor),
+                };
+                client::session_key(instance, relation, partition)
+            };
+            (row, contract)
+        }))
+    }
+
     pub(in crate::directory) fn template_action(
         &self,
         peer: &Peer,
@@ -283,7 +359,14 @@ impl Live {
         action: &commonfabric_core_abi::space::TemplateReview,
         dictionary: &mut LabelDictionary,
     ) -> Option<Action> {
-        self.review_action(peer, instance, handler, action, Review::Fresh(dictionary))
+        self.review_action(
+            peer,
+            instance,
+            handler,
+            action,
+            None,
+            Review::Fresh(dictionary),
+        )
     }
 
     /// Reconstructs a refused disclosure for audit only. It cannot authorize an event.
@@ -293,6 +376,7 @@ impl Live {
         instance: [u8; 32],
         handler: HandlerId,
         action: &commonfabric_core_abi::space::TemplateReview,
+        delivered: Option<ViewId>,
         installed: &InstancePlan,
     ) -> Option<Action> {
         let mut execution = self.execution();
@@ -304,6 +388,7 @@ impl Live {
             instance,
             handler,
             action,
+            delivered,
             Review::Shared(installed.hash, &mut original),
         )
     }
@@ -314,15 +399,20 @@ impl Live {
         instance: [u8; 32],
         handler: HandlerId,
         action: &commonfabric_core_abi::space::TemplateReview,
+        delivered: Option<ViewId>,
         source: Review<'_>,
     ) -> Option<Action> {
         let mut installed = self.instance_plan(peer, instance, None)?;
         let plan = &installed.plan;
-        let (&id, template) = plan
+        let mut candidates = plan
             .templates
             .iter()
-            .find(|(_, t)| template_hash(t).ok() == Some(action.template_hash))?;
-        let event = template.reviewed(action.action_node)?;
+            .filter(|(_, t)| template_hash(t).ok() == Some(action.template_hash));
+        let (&id, template) = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let (event, contract) = template.reviewed_action(action.action_node, &plan.constants)?;
         let EventBindingTarget::Reviewed {
             handler: writer,
             discloses,
@@ -360,14 +450,11 @@ impl Live {
             .assets(self.core.store(), installed.hash)
             .ok()?;
         let verified = assets.root(installed.hash)?.installed.verified();
-        let (view, selected, controls) = root_view(plan)
-            .into_iter()
-            .chain(plan.interface.presentations.keys().copied())
-            .find_map(|view| {
-                let (_, selected) = review_path(plan, view, id)?;
-                let controls = self.mounted_controls(peer, 0, instance, installed.hash, view)?;
-                Some((view, selected, controls))
-            })?;
+        let (view, selected, controls) = review_roots(plan, delivered).find_map(|view| {
+            let (_, selected) = review_path(plan, view, id)?;
+            let controls = self.mounted_controls(peer, 0, instance, installed.hash, view)?;
+            Some((view, selected, controls))
+        })?;
         let request = BrowserSubscription {
             id: 1,
             space: self.core.space_id().to_vec(),
@@ -476,14 +563,7 @@ impl Live {
             provenance.extend(row.id.as_bytes());
             provenance.extend(column.0.to_le_bytes());
             bindings.insert(hole.0.to_string(), (record.finish(), provenance));
-            let shown = match &*value.value {
-                Value::Text(text) | Value::Principal(text) => {
-                    String::from_utf16(&text.to_utf16()).ok()?
-                }
-                Value::Bool(v) => v.to_string(),
-                Value::Int(v) => v.to_string(),
-                _ => return None,
-            };
+            let shown = commonfabric_core_exec::cfc::disclosure_text(value)?;
             disclosed.insert(hole.0.to_string(), shown);
         }
         let TypeDef::Row { fields } = &plan.types[event.argument_row_type.0 as usize] else {
@@ -525,6 +605,7 @@ impl Live {
             bindings::restore_controls(saved, &projection.policy, &mut projection.world)?;
         }
         Some(Action {
+            contract,
             disclosed,
             bindings,
             inputs,
@@ -609,4 +690,29 @@ fn reviewed_templates_sharing_a_view_select_their_own_list_windows() {
         review_slot(&plan, VIEW, TemplateId(2)),
         Some((ViewId(1), 1))
     );
+}
+
+#[test]
+fn a_signed_review_resolves_only_under_the_delivered_root() {
+    use crate::exec_core::fixture::{VIEW, fixture};
+    let mut plan = fixture();
+    let named = ViewId(7);
+    let other = TemplateId(7);
+    let mut view = plan.views[&VIEW].clone();
+    view.template = Some(other);
+    plan.views.insert(named, view);
+    let mut template = plan.templates[&TemplateId(0)].clone();
+    template.view = named;
+    plan.templates.insert(other, template);
+    plan.interface
+        .presentations
+        .insert(named, UiTarget::member("terminal").unwrap());
+    let resolves = |delivered, target| {
+        review_roots(&plan, delivered).any(|root| review_path(&plan, root, target).is_some())
+    };
+    assert!(resolves(Some(named), other));
+    assert!(resolves(Some(VIEW), TemplateId(0)));
+    assert!(!resolves(Some(VIEW), other));
+    assert!(!resolves(Some(named), TemplateId(0)));
+    assert!(resolves(None, other));
 }

@@ -25,12 +25,7 @@ export const snapshots = controlTest("a draft edit never autosaves", (t) => {
       button("Trusted save title")["data-ui-action"],
       "TrustedSaveTitle",
     ),
-    alice.reviews(
-      button("Trusted save title"),
-      "TrustedSaveTitle",
-      "TrustedSaveSurface",
-      ["TrustedSaveSurface"],
-    ),
+    alice.presses(button("Trusted save title")),
     alice.sees(page.savedTitle, "First title"),
     alice.sees(page.name, "Authorized Save (First title)"),
     alice.sees(control("status", "Saved title").textContent, "First title"),
@@ -69,7 +64,6 @@ export const untrusted = controlTest(
       alice.sees(page.savedTitle, ""),
       alice.sees(page.name, "Authorized Save (empty)"),
       alice.sees(control("status", "Saved title").textContent, ""),
-      alice.presses(button("Trusted save title")).refused("policy"),
       alice.reviews(
         button("Host save title"),
         "TrustedSaveTitle",

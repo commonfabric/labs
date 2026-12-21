@@ -1310,8 +1310,26 @@ impl Runner<'_> {
             if let (Some(surface), Some(nonce), Some(positions)) = (review, nonce, positions) {
                 let signer = &self.actors[self.session_principals[actor]];
                 use commonfabric_core_exec::cfc::ReviewTarget;
+                let Ok(resolved) = ReviewTarget::resolve_row(&plan, handler, &snap.world) else {
+                    self.store.0.admission_mut().release(&admission);
+                    return Ok(refused(ReasonClass::Evidence));
+                };
+                let field = resolved.map(|(row, contract)| ReviewTarget {
+                    plan: plan.hash(),
+                    handler,
+                    instance: instance.id,
+                    row,
+                    contract,
+                    ingress,
+                });
                 let (binding, target, claimed) = match surface {
-                    gesture::Surface::Template { hash, node, owner } => (
+                    gesture::Surface::Template {
+                        hash,
+                        node,
+                        owner,
+                        contract,
+                        disclosed,
+                    } => (
                         gesture::ActionTarget {
                             plan: plan.hash(),
                             handler,
@@ -1319,39 +1337,27 @@ impl Runner<'_> {
                             owner,
                             template: commonfabric_core_exec::cfc::review_hex(&hash),
                             action: node.to_string(),
+                            disclosed,
                         },
-                        gesture::Verification::Template(plan.hash(), handler, ingress),
+                        gesture::Verification::Template(
+                            Box::new(commonfabric_core_exec::cfc::TemplateTarget {
+                                plan: plan.hash(),
+                                handler,
+                                instance: instance.id,
+                                template: hash,
+                                node,
+                                owner,
+                                contract,
+                                ingress,
+                            }),
+                            field,
+                        ),
                         None,
                     ),
                     gesture::Surface::Named(surface) => {
-                        let Ok(Some((relation, contract))) =
-                            ReviewTarget::resolve(&plan, handler, |input| {
-                                let (row, field) = snap.world.inputs.get(&input)?;
-                                Some(FieldUse {
-                                    relation: row.relation,
-                                    field: *field,
-                                })
-                            })
-                        else {
+                        let Some(target) = field else {
                             self.store.0.admission_mut().release(&admission);
                             return Ok(refused(ReasonClass::Evidence));
-                        };
-                        let row = client::session_key(
-                            instance.id,
-                            relation,
-                            partition(plan.relations[&relation].scope, snap.partition),
-                        );
-                        if !snap.world.rows.contains_key(&row) {
-                            self.store.0.admission_mut().release(&admission);
-                            return Ok(refused(ReasonClass::Evidence));
-                        }
-                        let target = ReviewTarget {
-                            plan: plan.hash(),
-                            handler,
-                            instance: instance.id,
-                            row,
-                            contract,
-                            ingress,
                         };
                         ((&target).into(), target.into(), Some(surface))
                     }

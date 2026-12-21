@@ -361,7 +361,11 @@ export declare namespace JSX {
     rect: ShapeProps & Dimensions<"x" | "y" | "width" | "height" | "rx" | "ry">;
     line: ShapeProps & Dimensions<"x1" | "y1" | "x2" | "y2">;
     "cf-submit-input": NativeIntrinsic["cf-submit-input"] & {
-      onSubmit?: (event: { text: string }) => void;
+      onSubmit?: (event: {
+        text: string;
+        value: string;
+        detail: { value: string };
+      }) => void;
     };
     form: Omit<NativeIntrinsic["form"], "action"> & { onSubmit?: () => void };
     textarea: NativeIntrinsic["textarea"] & {

@@ -129,6 +129,25 @@ class BrowserChecks(unittest.TestCase):
             "caregivers": ["owner"], "mentors": ["owner"],
         })
 
+    def test_nested_records_do_not_hide_or_supply_principal_inputs(self):
+        named = "export default pattern((s: PatternState<Desk>) => ({}));"
+        for start, end in (("type Desk = {", "};" + named), ("interface Desk {", "}" + named),
+                           ("const entry = pattern<{", "}>(() => ({}));")):
+            with self.subTest(start=start):
+                (self.item / "main.tsx").write_text(start + """
+                  tools: Default<Tool[], [
+                    { name: "Drill"; detail: { owner: Principal } },
+                    { name: "Brace }"; label: 'it{em' }
+                  ]>;
+                  // An unmatched } in a comment.
+                  nested: { /* } */ hidden: Principal; };
+                  participants: Principal[];
+                """ + end)
+                shapes = {}
+                bindings = browser.infer_input_bindings(self.item, "owner", "Desk", principal_shapes=shapes)
+                self.assertEqual(bindings, {"participants": ["owner"]})
+                self.assertEqual(shapes, {"participants": "Principal[]"})
+
     def test_scalar_roles_get_distinct_identities_in_declaration_order(self):
         (self.item / "main.tsx").write_text("""
             type Helper = { author: Principal };

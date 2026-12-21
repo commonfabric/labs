@@ -380,7 +380,7 @@ pub(super) fn declarations<'a>(
                             "write policy requires a stored field",
                         )
                     })?;
-                    if !column.attributes.contains(attr) {
+                    if !column.merge_attribute(attr) {
                         column.attributes.push(attr.clone());
                     }
                 }
@@ -617,7 +617,7 @@ pub(super) fn declarations<'a>(
                     if field
                         .attributes
                         .iter()
-                        .any(|attr| state.get(name).is_none_or(|f| !f.attributes.contains(attr)))
+                        .any(|attr| state.get_mut(name).is_none_or(|f| !f.merge_attribute(attr)))
                     {
                         return Err(graph.error(
                             module,

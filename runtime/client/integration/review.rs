@@ -1,4 +1,4 @@
-//! Runs a signed directory with one endorsed, compiler-produced review surface.
+//! Runs a signed directory with a pinned input and a self-declared submitter.
 
 #[allow(dead_code)]
 #[path = "../../core/server/tests/support/installed.rs"]
@@ -6,7 +6,7 @@ mod installed;
 
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_identity::SigningKey;
-use commonfabric_core_ir::plan::{decode_executable, template_hash};
+use commonfabric_core_ir::plan::{ViewId, decode_executable, template_hash};
 use commonfabric_core_server::{
     auth::{Auth, hex},
     http::serve_directory,
@@ -16,13 +16,25 @@ use serde_json::json;
 
 const SOURCE: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
-type Room = {title:Default<string,"Garden room">; notes:TrustedActionWrite<{text:string}[],typeof addNote>};
+type Room = {title:Default<string,"Garden room">; notes:TrustedActionWrite<{text:string}[],typeof addNote,"AddNote","Room">};
 const addNote=handler<{text:string},Room>(({text},s)=>{s.notes.push({text});});
-export default pattern((s:PatternState<Room>)=>({[UI]:<div>
+export default pattern((s:PatternState<Room>)=>{
+  const submit=addNote(s);
+  return {[UI]:<div>
   <strong>{s.title}</strong>
-  <cf-submit-input discloses={[s.title]} onSubmit={addNote(s)}/>
+  <cf-submit-input discloses={[s.title]} data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" onSubmit={addNote(s)}/>
+  <form data-ui-pattern="Room" data-ui-event-integrity="Room">
+    <input aria-label="Native input" />
+    <button type="submit" data-ui-action="AddNote" onClick={()=>submit({text:"Water herbs"})}>Water herbs</button>
+  </form>
+  <div data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" discloses={[s.title]}
+    onClick={s.title !== "" ? ()=>submit({text:"Pick mint"}) : undefined}>
+    <small>{s.title}</small><span>Pick mint</span>
+    <cf-message-input />
+  </div>
   {s.notes.map(note=><p>{note.text}</p>)}
-</div>}));
+</div>};
+});
 "#;
 
 fn main() {
@@ -43,11 +55,8 @@ fn main() {
         panic!("Room did not compile")
     };
     let plan = decode_executable(&output.plan_bytes).unwrap();
-    let template = plan
-        .templates
-        .values()
-        .find(|t| t.reviewed(0).is_some())
-        .unwrap();
+    let view = ViewId(output.updated_lock.root_view_id().unwrap());
+    let template = &plan.templates[&plan.views[&view].template.unwrap()];
     installed::synthetic(&dir, 7, &plan);
     let mut store = Store::open(installed::path(&dir, 7)).unwrap();
     let files = SourceFiles {

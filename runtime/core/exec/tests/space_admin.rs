@@ -369,6 +369,17 @@ fn save(
     p: &ExecutablePlan,
     text: &str,
 ) -> Result<SaveResult, AdminError> {
+    save_if_current(space, actor, request, p, text, || true)
+}
+
+fn save_if_current(
+    space: &mut SpaceInstance,
+    actor: Session,
+    request: SaveRequest<'_>,
+    p: &ExecutablePlan,
+    text: &str,
+    current: impl FnOnce() -> bool,
+) -> Result<SaveResult, AdminError> {
     let lineage = p.header.lineage;
     let files = SourceFiles {
         entry: "main.ts".into(),
@@ -395,7 +406,7 @@ fn save(
         .into_iter()
         .find(|s| s.lineage == lineage)
         .map(|s| (s.bundle_id, &previous));
-    space.save(actor, request, || {
+    space.save_authenticated(actor, request, None, None, current, || {
         Ok(CompiledSave {
             plans: &plans,
             files: &files,
@@ -1225,6 +1236,33 @@ fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
 }
 
 #[test]
+fn an_owner_cannot_replay_a_save_after_the_sender_loses_the_owner_role() {
+    let f = Fixture::new("replay-demoted");
+    let mut s = populated(&f);
+    let owner = session(OWNER);
+    let id = s.branch(owner, 5).unwrap();
+    let req = SaveRequest {
+        branch: Some(id),
+        ..request(&[2; 16], SaveCondition::Revision(1))
+    };
+    assert!(matches!(
+        save(&mut s, owner, req, &extended(true), "upgrade").unwrap(),
+        SaveResult::Rehearsed(..)
+    ));
+    grant(&mut s, OTHER, Role::Owner);
+    grant(&mut s, OWNER, Role::Writer);
+    let report = s
+        .merge_branch(session(OTHER), id, 111, |_| unreachable!())
+        .unwrap();
+    assert_eq!(report.outcomes.len(), 1);
+    assert_eq!(
+        report.outcomes[0].1,
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+    );
+    assert_eq!(s.source(OTHER, LINEAGE).unwrap().0.revision, 1);
+}
+
+#[test]
 fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     let f = Fixture::new("branch");
     let mut s = populated(&f);
@@ -1298,8 +1336,11 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     let candidate = extended(true);
     let lock = lock(LINEAGE);
     let previous_lock = Some((s.lineages(OWNER).unwrap()[0].bundle_id, &lock));
+    // Another owner can admit this installation. The rehearsal keeps
+    // the original owner's signature and retry scope.
+    grant(&mut s, OTHER, Role::Owner);
     let report = s
-        .merge_branch(owner, id, 111, |replay| match replay {
+        .merge_branch(session(OTHER), id, 111, |replay| match replay {
             Replay::Apply(..) => panic!("Unexpected release"),
             Replay::Event(store, event) => {
                 assert_eq!(main_value(store), Value::Int(20));
@@ -1325,17 +1366,20 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
                     export: "default",
                     debug: None,
                 }];
-                save.install(|| {
-                    Ok(CompiledSave {
-                        plans: &plans,
-                        files: &files,
-                        compiler_version: "v1",
-                        lock: &lock,
-                        previous_lock,
-                        consumers: &[],
-                        diagnostics: vec![],
-                    })
-                })
+                save.install(
+                    || true,
+                    || {
+                        Ok(CompiledSave {
+                            plans: &plans,
+                            files: &files,
+                            compiler_version: "v1",
+                            lock: &lock,
+                            previous_lock,
+                            consumers: &[],
+                            diagnostics: vec![],
+                        })
+                    },
+                )
             }
         })
         .unwrap();
@@ -1343,6 +1387,14 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     assert!(!report.outcomes[0].1.applied());
     assert!(report.outcomes[1].1.applied());
     assert_eq!(s.source(OWNER, LINEAGE).unwrap().0.revision, 2);
+    drop(s);
+    let s = f.open();
+    assert_eq!(
+        s.installations(OWNER).unwrap().last().unwrap().1.actor,
+        OTHER
+    );
+    assert!(s.saved_receipt(OWNER, &[2; 16]).unwrap().is_some());
+    assert!(s.saved_receipt(OTHER, &[2; 16]).unwrap().is_none());
     assert!(s.branches(OWNER).unwrap().is_empty());
     assert!(s.branch_row(OWNER, id, &clearance, REL, &[10; 32]).is_err());
     let store = s.into_store().unwrap();
@@ -1487,11 +1539,84 @@ fn reopening_keeps_source_history_when_a_plan_only_install_changes_the_head() {
     store.install_plan(&first).unwrap();
     store.park().unwrap();
 
-    let space = f.open();
+    let mut space = f.open();
     let (saved, source) = space.source(OWNER, LINEAGE).unwrap();
     assert_eq!(saved.plan_hash, executable_hash(&first).unwrap());
     assert_eq!(source.bytes, b"first");
     assert_eq!(saved.revision, 3);
+    assert!(space.installations(OWNER).unwrap().is_empty());
+    let managed = install(&mut space, 7, &handler(3), "third");
+    assert_eq!(managed.revision, 4);
+    space.into_store().unwrap().park().unwrap();
+    let reopened = f.open();
+    assert_eq!(reopened.running(LINEAGE), Some(managed));
+    assert_eq!(
+        reopened.installations(OWNER).unwrap(),
+        [(saved.plan_hash, managed)]
+    );
+}
+
+#[test]
+fn expired_update_authority_cannot_install_or_consume_the_retry_key() {
+    let f = Fixture::new("save-expiry");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "first");
+    let req = request(&[2; 16], SaveCondition::Revision(first.revision));
+    policy(save_if_current(
+        &mut space,
+        session(OWNER),
+        req,
+        &handler(2),
+        "second",
+        || false,
+    ));
+    assert_eq!(space.running(LINEAGE), Some(first));
+    assert!(
+        space
+            .saved_receipt(OWNER, req.client_event_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(install(&mut space, 2, &handler(2), "second").revision, 2);
+}
+
+#[test]
+fn configured_guard_and_forget_keep_the_revision_across_reopen() {
+    let f = Fixture::new("configured-forget");
+    let mut store = f.create().into_store().unwrap();
+    store.install_plan(&handler(1)).unwrap();
+    store.park().unwrap();
+    let mut space = f.open();
+    let stale = request(&[99; 16], SaveCondition::Absent);
+    let refused = |result| {
+        assert!(matches!(
+            result,
+            Err(AdminError::Save(SaveRefusal::Condition {
+                present_revision: Some(1)
+            }))
+        ))
+    };
+    refused(save(
+        &mut space,
+        session(OWNER),
+        stale,
+        &handler(2),
+        "second",
+    ));
+    drop(space);
+    let mut space = f.open();
+    refused(save(
+        &mut space,
+        session(OWNER),
+        stale,
+        &handler(2),
+        "second",
+    ));
+    space.forget(session(OWNER), LINEAGE, 105).unwrap();
+    drop(space);
+    let mut space = f.open();
+    assert_eq!(install(&mut space, 8, &handler(2), "second").revision, 2);
+    assert!(space.installations(OWNER).unwrap().is_empty());
 }
 
 #[test]

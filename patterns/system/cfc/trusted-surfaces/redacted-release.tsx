@@ -103,7 +103,7 @@ export const TrustedRedactedReleaseSurface = pattern((
             id="trusted-redaction-label"
             aria-label="Release label"
             value={s.redactionLabel}
-            onChange={editRedactionLabel(s)}
+            onInput={editRedactionLabel(s)}
             placeholder="support case"
           />
         </label>
@@ -113,11 +113,17 @@ export const TrustedRedactedReleaseSurface = pattern((
             id="trusted-redaction-source"
             aria-label="Source text"
             value={s.sourceText}
-            onChange={editSourceText(s)}
+            onInput={editSourceText(s)}
             rows={4}
           />
         </label>
-        <cf-button onClick={releaseTrustedRedactedContent(s)}>
+        <cf-button
+          data-ui-pattern="TrustedRedactedReleaseSurface"
+          data-ui-event-integrity="TrustedRedactedReleaseSurface TrustedRedactionRenderedEvidence"
+          data-ui-action="TrustedReleaseRedactedContent"
+          discloses={[s.redactionLabel, s.sourceText]}
+          onClick={releaseTrustedRedactedContent(s)}
+        >
           Release redacted content
         </cf-button>
         <cf-card>

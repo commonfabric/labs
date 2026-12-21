@@ -24,9 +24,21 @@ interface ConstantTarget extends Target {
   readonly value: unknown;
 }
 
+/** Surface declared by the template around a reviewed control. */
+interface ReviewSurface {
+  /** Name matched against the field's UI contract. */
+  readonly pattern: string;
+
+  /** Ordered evidence names from the static template. */
+  readonly integrity: readonly string[];
+}
+
 interface EventTarget {
   readonly guest?: boolean;
-  readonly review?: Extract<EventBinding["target"], { kind: "Reviewed" }>;
+  readonly review?:
+    & Extract<EventBinding["target"], { kind: "Reviewed" }>
+    & ReviewSurface
+    & { readonly action: string };
   readonly path: Path;
   readonly eventType: string;
   readonly handles: readonly string[];
@@ -123,6 +135,7 @@ export function compileTemplate(
     parent: DomNode,
     prefix: Path,
     inSvg = false,
+    surface?: ReviewSurface,
   ) {
     if (inSvg && node.kind === "Text" && !node.value.trim()) return;
     if (inSvg && node.kind !== "Element" && node.kind !== "Fragment") {
@@ -131,7 +144,9 @@ export function compileTemplate(
     const path = [...prefix, parent.childNodes.length];
     switch (node.kind) {
       case "Fragment":
-        for (const child of node.children) visit(child, parent, prefix, inSvg);
+        for (const child of node.children) {
+          visit(child, parent, prefix, inSvg, surface);
+        }
         break;
       case "Text":
         parent.insertBefore(dom.createTextNode(node.value), null);
@@ -267,6 +282,9 @@ export function compileTemplate(
           }
         }
         if (lowerTag === "form") forms.push(path);
+        let pattern: string | undefined;
+        let integrity: string | undefined;
+        let action: string | undefined;
         for (const [name, attribute] of attributes) {
           if (svg) {
             if (
@@ -282,6 +300,19 @@ export function compileTemplate(
               "Template cannot set a native form submission destination",
             );
           }
+          if (name.toLowerCase().startsWith("data-ui-")) {
+            const value = attribute.kind === "Constant" &&
+              constants.get(attribute.value);
+            if (typeof value !== "string" || !value.trim()) {
+              throw new TemplateCompileError(
+                "Expected a static UI declaration",
+              );
+            }
+            if (name === "data-ui-pattern") pattern = value;
+            else if (name === "data-ui-event-integrity") integrity = value;
+            else if (name === "data-ui-action") action = value;
+            else throw new TemplateCompileError("Unknown UI declaration");
+          }
           if (attribute.kind === "Hole") {
             addHole(attribute.hole, path, name, component);
           } else {
@@ -289,7 +320,7 @@ export function compileTemplate(
               throw new TemplateCompileError("Missing template constant");
             }
             const value = constants.get(attribute.value);
-            if (component && name !== "data-ui-action") {
+            if (component && !name.startsWith("data-ui-")) {
               properties.push({
                 path,
                 name,
@@ -307,12 +338,27 @@ export function compileTemplate(
             }
           }
         }
+        if (pattern || integrity) {
+          if (!pattern || !integrity) {
+            throw new TemplateCompileError("Incomplete UI surface declaration");
+          }
+          surface = { pattern, integrity: integrity.trim().split(/\s+/) };
+        }
         for (const [eventType, binding] of node.events) {
-          events.push({ path, eventType, ...eventInputs(binding) });
+          const event = { path, eventType, ...eventInputs(binding) };
+          if (binding.target.kind === "Reviewed") {
+            if (!surface || !action) {
+              throw new TemplateCompileError("Missing reviewed UI declaration");
+            }
+            events.push({
+              ...event,
+              review: { ...binding.target, ...surface, action },
+            });
+          } else events.push(event);
         }
         if (lowerTag === "cf-markdown") break;
         for (const child of node.children) {
-          visit(child, childContainer(element), path, svg);
+          visit(child, childContainer(element), path, svg, surface);
         }
         break;
       }
@@ -377,6 +423,5 @@ function eventInputs(binding: EventBinding) {
   return {
     handles: [...handles],
     payload: [...payload],
-    review: binding.target.kind === "Reviewed" ? binding.target : undefined,
   };
 }

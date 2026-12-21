@@ -68,6 +68,9 @@ pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec
 
 /// The admin install and its audit digest are committed in the same batch.
 pub struct ReleaseLink {
+    /// Explicit apply and automatic admission can have the same principal.
+    /// A retained link without this field leaves the mode unknown.
+    pub owner_applied: Option<bool>,
     pub batch: u64,
     pub position: u64,
     pub plan: Hash,
@@ -92,6 +95,11 @@ pub fn release_links(store: &Store) -> binding::Result<Vec<ReleaseLink>> {
                 return Err(INVALID);
             };
             Ok(ReleaseLink {
+                owner_applied: match row.fields.get(&4) {
+                    None => None,
+                    Some(Value::Bool(applied)) => Some(*applied),
+                    _ => return Err(INVALID),
+                },
                 batch: row.position,
                 plan: field(1)?,
                 prior: field(2)?,
@@ -274,19 +282,22 @@ impl SpaceInstance {
     pub fn cutover_release(
         &mut self,
         offer: Cutover<'_>,
-        owner: Option<(Event<'_>, Apply)>,
+        owner: Option<(Event<'_>, PrincipalId)>,
         advance: impl FnOnce(&SpaceTransaction<'_, '_>) -> Result<Hash, Failure>,
     ) -> binding::Result<Outcome> {
         let f = offer.follow;
         if self.active_follow(LineageId(f.target.lineage))? != Some(f) {
             return Err(INVALID);
         }
-        let (actor, call) = if let Some((event, _)) = owner {
+        let (actor, call) = if let Some((event, approver)) = owner {
+            if self.role(approver) != Some(super::super::Role::Owner) {
+                return Err(INVALID);
+            }
             let call = match self.start(event, Verb::Apply, offer.ingress)? {
                 Start::Settled(out) => return Ok(out),
                 Start::Fresh(call) => *call,
             };
-            (event.session.principal, call)
+            (approver, call)
         } else {
             let target = EventTarget {
                 instance: content_hash(SPACE_INSTANCE.as_bytes()),
@@ -358,7 +369,7 @@ impl SpaceInstance {
             _ => return self.refuse_follow(&call, ReasonClass::Guard),
         };
         let mut batch = None;
-        let result = self.settle(call, |tx| {
+        let result = self.settle(call, |tx, admin| {
             if let (Some(mut rows), Some(bytes)) = (maps.take(), offer.replacement) {
                 rows.insert(
                     lineage.0,
@@ -400,6 +411,12 @@ impl SpaceInstance {
                         .to_vec(),
                 ),
             );
+            // A restored release carries its signed follow record. That
+            // record identifies the issuer but cannot prove who applied it.
+            if offer.restored_position.is_none() {
+                link.fields.insert(4, Value::Bool(owner.is_some()));
+            }
+            admin.retain_configured(tx.writer, lineage)?;
             links.insert(digest, link);
             projection::publish(tx.writer, RELEASE_LINKS, links)?;
             row.position = tx.positions.batch;
@@ -413,11 +430,17 @@ impl SpaceInstance {
                     owner: None,
                 })?;
             }
-            tx.record_admin(AdminChange::Install {
-                lineage: lineage.0,
-                plan: hash.0,
-                bundle,
-            })?;
+            // The event retains the rehearsal signer and retry identity.
+            // The installation names the owner who authorized the merge.
+            tx.writer.record_admin(
+                tx.positions.batch,
+                actor,
+                AdminChange::Install {
+                    lineage: lineage.0,
+                    plan: hash.0,
+                    bundle,
+                },
+            )?;
             batch = Some(tx.positions.batch);
             Ok(if owner.is_none() {
                 Value::Bytes(offer.input)

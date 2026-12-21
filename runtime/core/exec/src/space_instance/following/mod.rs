@@ -160,15 +160,20 @@ impl SpaceInstance {
     fn settle(
         &mut self,
         call: Invocation,
-        run: impl FnOnce(&SpaceTransaction<'_, '_>) -> Result<Value, Failure>,
+        run: impl FnOnce(
+            &SpaceTransaction<'_, '_>,
+            &super::admin::Administration,
+        ) -> Result<Value, Failure>,
     ) -> binding::Result<Outcome> {
         let mut refused = None;
-        let outcome = call.submit(&mut self.store, None, None, |tx| match run(tx) {
-            Ok(value) => Ok(value),
-            Err(Failure::Store(error)) => Err(error),
-            Err(Failure::Refused(class)) => {
-                refused = Some(class);
-                Err(Error::Format("Refused follow operation"))
+        let outcome = call.submit(&mut self.store, None, None, |tx| {
+            match run(tx, &self.admin) {
+                Ok(value) => Ok(value),
+                Err(Failure::Store(error)) => Err(error),
+                Err(Failure::Refused(class)) => {
+                    refused = Some(class);
+                    Err(Error::Format("Refused follow operation"))
+                }
             }
         });
         match (outcome, refused) {
@@ -228,7 +233,7 @@ impl SpaceInstance {
         {
             installers = Some(self.transfer(old, event.session.principal)?);
         }
-        self.settle(call, |tx| {
+        self.settle(call, |tx, _| {
             if let Some(rows) = installers {
                 projection::publish(tx.writer, projection::INSTALLERS, rows)?;
             }
@@ -268,7 +273,7 @@ impl SpaceInstance {
                 return self.refuse_follow(&call, ReasonClass::Guard);
             };
             let rows = self.transfer(old, event.session.principal)?;
-            self.settle(call, |tx| {
+            self.settle(call, |tx, _| {
                 tx.unfollow_lineage(l.0)?;
                 projection::publish(tx.writer, projection::INSTALLERS, rows)?;
                 Ok(Value::Unit)
@@ -282,7 +287,7 @@ impl SpaceInstance {
             {
                 return self.refuse_follow(&call, ReasonClass::Guard);
             }
-            self.settle(call, |tx| {
+            self.settle(call, |tx, _| {
                 tx.unfollow_standing()?;
                 Ok(Value::Unit)
             })
@@ -357,7 +362,7 @@ impl SpaceInstance {
             current: self.admin.current(lineage),
         };
         let mut installed = None;
-        let out = self.settle(call, |tx| {
+        let out = self.settle(call, |tx, admin| {
             let applied = install(tx, request)?;
             let next = applied.plan.header.lineage;
             let hash = applied.plan.hash();
@@ -366,6 +371,7 @@ impl SpaceInstance {
             {
                 return Err(Failure::Refused(ReasonClass::Guard));
             }
+            admin.retain_configured(tx.writer, next)?;
             tx.record_admin(AdminChange::Install {
                 lineage: next.0,
                 plan: hash.0,

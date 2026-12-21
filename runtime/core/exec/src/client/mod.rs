@@ -368,7 +368,7 @@ pub struct BrowserCore {
     session_id_pending: bool,
     last_sequence: u64,
     last_event: u32,
-    // A remote submission can reuse only a fully published paint at this cut.
+    // A submission can reuse only a fully published paint at this cut.
     painted: Option<(u64, i64)>,
     counters: EvalCounters,
 }
@@ -1547,9 +1547,17 @@ impl BrowserCore {
                 handler: destination,
                 target: routed,
                 created_at: now_ms,
-                // A synthetic query result has a render identity but owns no state.
+                // A root review signs the instance, encoded by omitting
+                // owning_row. An item review signs its rendered row even
+                // when the projection omits the row from local storage.
+                // The server checks the write destination separately.
                 owning_row: row
                     .filter(|r| {
+                        if root_event
+                            && matches!(binding.target, EventBindingTarget::Reviewed { .. })
+                        {
+                            return verified.templates[&template].view != request.view;
+                        }
                         causes.contains_key(&r.id)
                             || fields.values().any(|value| names_row(value, r.id))
                             || world.rows.keys().any(|key| key.id == r.id)
@@ -1561,10 +1569,10 @@ impl BrowserCore {
                 session_values: payload,
             })
         };
-        // A remote handler has no predicted edits. Keep its dependencies and
-        // session captures pending, and publish only the invocation when every
-        // subscription already reflects the same delivery and clock tick.
-        let unchanged = remote.is_some()
+        // Without a handler to replay, the new pending event contributes no
+        // edits to the scene. Session-local edits have their own overlay.
+        let unchanged = !session_local
+            && handler.is_none()
             && self.painted == Some((self.last_sequence, time))
             && self.staged.is_empty();
         let submit = |render: BrowserBatch| {
@@ -2635,6 +2643,35 @@ pub fn event_relations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_submission_reuses_only_a_current_paint() {
+        use crate::browser_fixture as fixture;
+
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
+            Prediction::ConfirmedOnly;
+        let mut core = BrowserCore::default();
+        core.first(fixture::baseline(&plan)).unwrap();
+        core.tick(0.).unwrap();
+        let instance = (*core.subscriptions.nodes(1).keys().next().unwrap()).clone();
+        let click = || Gesture {
+            instance: instance.clone(),
+            binding: 0,
+            event_type: "click".into(),
+            handles: Default::default(),
+            payload: Default::default(),
+        };
+        let painted = core.counters.clone();
+        assert!(painted.query_evaluations > 0);
+        let submission = core.submit(click(), 1.).unwrap();
+        assert!(submission.render.changes.is_empty());
+        assert_eq!(submission.event.unwrap().id, core.pending[0].id);
+        assert_eq!(core.counters, painted);
+
+        core.submit(click(), 1000.).unwrap();
+        assert!(core.counters.query_evaluations > painted.query_evaluations);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

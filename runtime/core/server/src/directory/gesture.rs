@@ -4,8 +4,8 @@
 use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
-use commonfabric_core_exec::{cfc::ReviewTarget, client, space_instance::SpaceVerbId};
-use commonfabric_core_ir::plan::{HandlerId, PlanHash, Scope, VerbId, atom_kind};
+use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
+use commonfabric_core_ir::plan::{HandlerId, PlanHash, VerbId, ViewId};
 use commonfabric_core_kernel::trusted::{
     self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
 };
@@ -132,6 +132,11 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
         .to_vec();
     let signed = SignedGesture { payload, signature };
     let template = super::application::TemplateAction {
+        contract: commonfabric_core_ir::plan::UiContract {
+            action: "Confirm".into(),
+            trusted_pattern: "Review".into(),
+            required_event_integrity: vec!["Review".into()],
+        },
         disclosed: Default::default(),
         bindings: Default::default(),
         inputs: Default::default(),
@@ -236,7 +241,10 @@ impl super::CreationPolicy {
             verb,
             template: hex(&action.template_hash),
             action: action.action_node.to_string(),
-            purpose: format!("Reviewed handler {verb}"),
+            purpose: format!(
+                "{} ({})",
+                state.contract.action, state.contract.trusted_pattern
+            ),
             inputs: state.inputs.clone(),
         }))
     }
@@ -271,7 +279,8 @@ impl Live {
         if peer.session.acts_for
             || !installed.plan.handlers.contains_key(&handler)
             || peer.access(self)? < crate::describe::verb_role(&installed.plan, handler)
-            || installed.plan.interface.reviewed_writers.contains(&handler) != action.is_some()
+            || (action.is_some() && !installed.plan.interface.reviewed_writers.contains(&handler))
+            || (action.is_none() && installed.plan.template_actions(handler).next().is_some())
         {
             return None;
         }
@@ -310,44 +319,15 @@ impl Live {
             surface = settings.surface(installed.hash, m.verb_id, None)?.0;
         }
         if action.is_none()
-            && installed
-                .plan
-                .policies
-                .values()
-                .any(|p| p.condition(atom_kind::UI_ACTION).is_some())
+            && let Some((row, contract)) =
+                self.named_review_target(peer, instance, &installed, handler)?
         {
-            let mut policy = client::BrowserPolicy {
-                instance,
-                ..Default::default()
-            };
-            super::application::bind_inputs(
-                &installed.plan,
-                installed.lock.as_deref(),
-                &mut policy,
-                &Default::default(),
-                &mut Vec::new(),
-                &commonfabric_core_kernel::LabelDictionary::new().public(),
-            )?;
-            if let Some((relation, contract)) =
-                ReviewTarget::resolve(&installed.plan, handler, |input| {
-                    policy.inputs.get(&input).cloned()
-                })
-                .ok()?
+            if surface.action != contract.action
+                || surface.template != ReviewTarget::template_hash(handler, &contract)
             {
-                if surface.action != contract.action
-                    || surface.template != ReviewTarget::template_hash(handler, &contract)
-                {
-                    return None;
-                }
-                let partition = if installed.plan.relations[&relation].scope == Scope::PerSpace {
-                    0
-                } else {
-                    u32::from_le_bytes(peer.session.principal.0[..4].try_into().ok()?).max(1)
-                };
-                owning_row = *client::session_key(instance, relation, partition)
-                    .id
-                    .as_bytes();
+                return None;
             }
+            owning_row = *row.id.as_bytes();
         }
         let issued_at = now();
         let expires_at = issued_at.checked_add(60_000)?;
@@ -546,14 +526,20 @@ fn confirmation(
 }
 
 /// Resolves signed delivery handles or a legacy challenge.
-pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateReview> {
+pub(super) fn challenge(
+    peer: &Peer,
+    message: &EventMessage,
+) -> Option<(TemplateReview, Option<ViewId>)> {
     if let Some((r, render)) = rendered(peer, message) {
-        return Some(TemplateReview {
-            owning_row: r.row_handle.as_slice().try_into().ok()?,
-            template_hash: r.template_hash,
-            action_node: r.action_node,
-            positions: render.positions,
-        });
+        return Some((
+            TemplateReview {
+                owning_row: r.row_handle.as_slice().try_into().ok()?,
+                template_hash: r.template_hash,
+                action_node: r.action_node,
+                positions: render.positions,
+            },
+            Some(ViewId(render.view)),
+        ));
     }
     let payload = SignedGesture::evidence_payload(message.evidence.as_deref()?)?;
     let lookup: Lookup<'_> = serde_json::from_slice(&payload).ok()?;
@@ -561,18 +547,24 @@ pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateR
     let r = records
         .get(lookup.nonce.as_ref())?
         .claim(SurfaceKind::Template, message.handler)?;
-    if r.instance != hex(&message.instance) || r.expires_at < now() {
+    if r.instance != hex(&message.instance)
+        || r.owning_row != hex(message.owning_row.as_deref().unwrap_or(&message.instance))
+        || r.expires_at < now()
+    {
         return None;
     }
-    Some(TemplateReview {
-        owning_row: crate::auth::decode_hex(&r.owning_row)?,
-        template_hash: crate::auth::decode_hex(&r.template_hash)?,
-        action_node: r.action_node.parse().ok()?,
-        positions: crate::protocol::Positions {
-            space: *r.positions.get("space")?,
-            user: r.positions.get("user").copied(),
+    Some((
+        TemplateReview {
+            owning_row: crate::auth::decode_hex(&r.owning_row)?,
+            template_hash: crate::auth::decode_hex(&r.template_hash)?,
+            action_node: r.action_node.parse().ok()?,
+            positions: crate::protocol::Positions {
+                space: *r.positions.get("space")?,
+                user: r.positions.get("user").copied(),
+            },
         },
-    })
+        None,
+    ))
 }
 
 /// Authenticates only the gesture carried inside the verified invocation.
@@ -615,6 +607,7 @@ pub(super) fn verify_gesture(
     target: Option<ReviewTarget>,
     template: Option<(
         &super::application::TemplateAction,
+        &TemplateReview,
         PlanHash,
         HandlerId,
         u64,
@@ -681,12 +674,31 @@ pub(super) fn verify_gesture(
         gesture: Some(&signed),
         presence: None,
     };
-    if let Some((_, plan, handler, ingress)) = template {
+    if let Some((state, binding, plan, handler, ingress)) = template {
         let crypto = GestureCrypto {
             verified: tx.direct.as_ref().map(|_| &signed),
             principal: peer.session.session_signing_key,
         };
-        session.verify_template(&crypto, &mut tx, request, (plan, handler, ingress))?;
+        session.verify_template(
+            &crypto,
+            &mut tx,
+            request,
+            commonfabric_core_exec::cfc::TemplateTarget {
+                plan,
+                handler,
+                ingress,
+                instance: m
+                    .instance
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refusal::Target)?,
+                template: binding.template_hash,
+                node: binding.action_node,
+                owner: binding.owning_row,
+                contract: state.contract.clone(),
+            },
+            target,
+        )?;
     } else if let Some(target) = target {
         session.verify_review(&ReviewCrypto, &mut tx, request, target)?;
     } else {

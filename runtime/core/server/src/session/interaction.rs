@@ -475,6 +475,7 @@ pub(crate) struct Renders {
 
 #[derive(Clone)]
 pub(crate) struct Render {
+    pub view: u32,
     pub positions: Positions,
     pub at: u64,
 }
@@ -511,13 +512,20 @@ impl Renders {
             self.history.pop_first();
         }
         let mut add = |sub, positions| {
-            if !self.subscriptions.contains_key(&sub) {
+            let Some((_, _, view)) = self.subscriptions.get(&sub) else {
                 return;
-            }
+            };
             if self.history.len() >= 65536 {
                 self.history.pop_first();
             }
-            self.history.insert((seq, sub), Render { positions, at });
+            self.history.insert(
+                (seq, sub),
+                Render {
+                    view: *view,
+                    positions,
+                    at,
+                },
+            );
         };
         if bytes[5] == 4
             && let Ok(ServerMessage::First(m)) = ServerMessage::decode(bytes)

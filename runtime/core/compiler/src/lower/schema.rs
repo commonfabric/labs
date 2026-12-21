@@ -51,6 +51,18 @@ fn default_literal(ty: &TypeDef, value: &Ty) -> Result<Literal> {
 
 pub(super) fn policy_path(lock: Option<&PlanLock>, path: &str, role: &str) -> String {
     let name = format!("{path}:{role}");
+    // An existing UI reservation cannot establish that its condition
+    // belongs to the handler. Keep it independent on recompilation.
+    if role == "pairedContract"
+        && let Some(lock) = lock
+    {
+        let independent = format!("{path}:uiContract");
+        if !lock.policies.active.contains_key(&name)
+            && lock.policies.active.contains_key(&independent)
+        {
+            return independent;
+        }
+    }
     if role == "Confidential" && !lock.is_some_and(|l| l.policies.active.contains_key(&name)) {
         format!("{path}:floor")
     } else {
@@ -61,24 +73,30 @@ pub(super) fn policy_path(lock: Option<&PlanLock>, path: &str, role: &str) -> St
 pub(super) fn write_attribute(role: &str) -> bool {
     matches!(
         role,
-        "WriteAuthorizedBy" | "uiContract" | "ownerPrincipal" | "AddIntegrity"
+        "WriteAuthorizedBy" | "uiContract" | "pairedContract" | "ownerPrincipal" | "AddIntegrity"
     )
 }
 
 pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> Result<()> {
     let mut seen = Set::new();
-    for (n, _) in &f.attributes {
+    for (role, _) in &f.attributes {
+        // A field can have only one mandatory gesture condition.
+        let n = if role == "pairedContract" {
+            "uiContract"
+        } else {
+            role.as_str()
+        };
         if !seen.insert(n) {
             return Err(policy_error("duplicate field wrapper"));
         }
-        match n.as_str() {
+        match n {
             "Confidential" | "MaxConfidentiality" => d.policies.push(format!("{path}:{n}")),
             "WriteAuthorizedBy" => d.policies.push(format!("{path}:authorizedWriters")),
             "AuthoredByCurrentUser" => d.policies.push(format!("{path}:authorship")),
             "RepresentsCurrentUser" => d.policies.push(format!("{path}:representedPrincipal")),
             "RequiresIntegrity" => d.policies.push(format!("{path}:requirement")),
             "uiContract" | "ownerPrincipal" | "AddIntegrity" => {
-                d.policies.push(format!("{path}:{n}"))
+                d.policies.push(format!("{path}:{role}"))
             }
             "AllowListingSkip" | "Wish" | "Default" | "PerSpace" | "PerUser" | "PerSession"
             | "Presence" => {}
@@ -90,6 +108,45 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
         }
     }
     Ok(())
+}
+
+fn declare_row_policies(path: &str, f: &Field, d: &mut Declarations) -> Result<()> {
+    if attribute(f, "uiContract").is_some()
+        && matches!(attribute(f, "WriteAuthorizedBy"), Some(Ty::Writer(_)))
+    {
+        return Err(policy_error(&format!(
+            "an independent UI condition needs a singleton target on {path}. Use TrustedActionWrite to pair the row writer with its action"
+        )));
+    }
+    declare_policies(path, row_policy(f).as_ref().unwrap_or(f), d)
+}
+
+/// A collection field has no singleton target for a named review. Keep its
+/// handler and gesture together, as for a writer inside WritePolicyAnyOf.
+fn row_policy(f: &Field) -> Option<Field> {
+    let Ty::Writer(key) = attribute(f, "WriteAuthorizedBy")? else {
+        return None;
+    };
+    let contract = attribute(f, "pairedContract")?;
+    // Leave duplicates for declare_policies to reject.
+    if f.attributes
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "uiContract" | "pairedContract"))
+        .count()
+        != 1
+    {
+        return None;
+    }
+    let mut field = f.clone();
+    field
+        .attributes
+        .retain(|(name, _)| name != "pairedContract");
+    let (_, writer) = field
+        .attributes
+        .iter_mut()
+        .find(|(name, _)| name == "WriteAuthorizedBy")?;
+    *writer = Some(Ty::ReviewedWriter(key.clone(), contract.clone().into()));
+    Some(field)
 }
 
 /// A child that receives a row must resolve it with the owner's permanent
@@ -305,7 +362,7 @@ pub(super) fn inventory(
                 {
                     return Err(format!("unsupported nested scope on {key}"));
                 }
-                declare_policies(&format!("{path}.{key}"), field, d).map_err(|e| e.message)?;
+                declare_row_policies(&format!("{path}.{key}"), field, d).map_err(|e| e.message)?;
             }
             rows.insert(
                 path.clone(),
@@ -428,7 +485,7 @@ pub(super) fn inventory(
                 if field.attributes.iter().any(|(n, _)| n.starts_with("Per")) {
                     return Err(format!("unsupported nested scope on {n}"));
                 }
-                declare_policies(&format!("{path}.{n}"), field, d).map_err(|e| e.message)?;
+                declare_row_policies(&format!("{path}.{n}"), field, d).map_err(|e| e.message)?;
             }
             nested.push(Row {
                 path,
@@ -770,14 +827,31 @@ impl Lower<'_, '_> {
     ) -> Result<Option<PolicyId>> {
         let mut id = self.writer(path, f, base)?;
         for role in ["ownerPrincipal", "uiContract", "AddIntegrity"] {
-            let Some(value) = attribute(f, role) else {
+            let paired = role == "uiContract" && attribute(f, "pairedContract").is_some();
+            let Some(value) = attribute(f, if paired { "pairedContract" } else { role }) else {
                 continue;
             };
-            let condition = write_condition(role, value)
+            let mut condition = write_condition(role, value)
                 .ok_or_else(|| policy_error(&format!("invalid {role} declaration on {path}")))?;
             let mut policy = id
                 .or(base)
                 .map_or_else(empty_policy, |id| self.plan.policies[&id].clone());
+            if paired
+                && self
+                    .lock
+                    .policies
+                    .active
+                    .contains_key(&format!("{path}:pairedContract"))
+            {
+                // Named reviews need a mandatory scalar condition. Bind it to
+                // the handler so an update can distinguish an independent one.
+                let handler = policy
+                    .sole_handler()
+                    .ok_or_else(|| policy_error("a paired contract requires one handler"))?;
+                condition.parameters.push(AtomParameter::Int {
+                    value: i64::from(handler.0),
+                });
+            }
             policy
                 .authorized_writers
                 .get_or_insert_with(|| Confidentiality {
@@ -787,7 +861,11 @@ impl Lower<'_, '_> {
                 .insert(PolicyClause {
                     alternatives: [condition].into(),
                 });
-            id = Some(self.install_policy(path, role, policy));
+            id = Some(self.install_policy(
+                path,
+                if paired { "pairedContract" } else { role },
+                policy,
+            ));
         }
         Ok(id)
     }
@@ -809,9 +887,9 @@ impl Lower<'_, '_> {
         };
         let mut alternatives = Set::new();
         for writer in writers {
-            let (key, kind) = match writer {
-                Ty::Writer(key) => (key, atom_kind::HANDLER),
-                Ty::ReviewedWriter(key) => (key, atom_kind::REVIEWED_HANDLER),
+            let (key, requirement) = match writer {
+                Ty::Writer(key) => (key, None),
+                Ty::ReviewedWriter(key, contract) => (key, Some(contract)),
                 _ => return Err(fail()),
             };
             let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
@@ -821,14 +899,21 @@ impl Lower<'_, '_> {
                 .handlers
                 .get(&(key.0.clone(), call.span.start))
                 .ok_or_else(fail)?;
-            if kind == atom_kind::REVIEWED_HANDLER {
+            let mut parameters = vec![AtomParameter::Int {
+                value: i64::from(handler.0),
+            }];
+            let kind = if let Some(contract) = requirement {
+                let action = write_condition("uiContract", contract)
+                    .ok_or_else(|| policy_error(&format!("invalid UI contract on {path}")))?;
+                parameters.extend(action.parameters);
                 self.plan.interface.reviewed_writers.insert(*handler);
-            }
+                atom_kind::REVIEWED_HANDLER
+            } else {
+                atom_kind::HANDLER
+            };
             alternatives.insert(PolicyAtom {
                 kind,
-                parameters: vec![AtomParameter::Int {
-                    value: i64::from(handler.0),
-                }],
+                parameters,
                 guards: Default::default(),
                 evidence: Default::default(),
             });
@@ -1309,8 +1394,13 @@ impl Lower<'_, '_> {
                     .map(|literal| self.constant(ty, literal));
                 let floor = self.policy(&path, f, "Confidential")?;
                 let write_ceiling = self.policy(&path, f, "MaxConfidentiality")?;
+                let policy = if row.collection.is_some() || row.key.is_some() {
+                    row_policy(f)
+                } else {
+                    None
+                };
                 let write_ceiling = self
-                    .write_conditions(&path, f, write_ceiling.or(floor))?
+                    .write_conditions(&path, policy.as_ref().unwrap_or(f), write_ceiling.or(floor))?
                     .or(write_ceiling);
                 let floor = self.claims(&path, f, floor);
                 let requirement = self.requirement(&path, f)?;
