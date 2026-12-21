@@ -260,6 +260,7 @@ describe("runner-board", () => {
               job: null,
               place: false,
               occupant: null,
+              since: null,
             })),
             jobs: [],
             idle: [],
@@ -1087,6 +1088,7 @@ describe("runner-board", () => {
         job: expect.objectContaining({ id }),
         place: true,
         occupant: null,
+        since: null,
       })));
       expect(box.jobs).toEqual([]);
     });
@@ -1154,6 +1156,35 @@ describe("runner-board", () => {
         // The next pass deletes it, and asks for a VM, which takes its place.
         expect(occupants([], { at: 2, idleVms: ["b"], otherVms: [], requested: 1 }, memory))
           .toEqual(["requested", "runner b", null, null, null, null]);
+      });
+
+      it("says since when each machine has done what its place shows: as the controller says, and for a VM finishing, as the page saw its job end", () => {
+        const memory = newSteadiness();
+        const entered = {
+          [first]: { at: 0, earlier: false },
+          b: { at: 1, earlier: true },
+          c: { at: 1, earlier: false },
+          d: { at: 1, earlier: false },
+        };
+        const fleet = controllerReport({ at: 1, idleVms: ["b"], bootingVms: ["c"], otherVms: [first, "d"], entered, requested: 1 });
+        // What each place holds, and since when, given `jobs`, and when the
+        // page saw the job of each machine `freed` names end.
+        const sinces = (jobs: ActiveJob[], freed: Readonly<Record<string, number>> = {}) => {
+          const built = buildBoard(jobs, autoscaledRunners(), [], { [BOX]: 6 }, () => undefined, [], { [BOX]: fleet }, (runner) => freed[runner]);
+          return boxOf(steadyBoard(built, memory), AUTOSCALED_POOL, BOX).slots?.map((slot) => [slot.occupant, slot.since]);
+        };
+        const rest = [["runner", entered.b], ["vm", entered.c], ["unknown", entered.d], ["requested", null], [null, null]];
+
+        expect(sinces([on(5, first)], { [first]: 10 })).toEqual([[null, null], ...rest]);
+        expect(sinces([], { [first]: 20, d: 20 })).toEqual([["finishing", { at: 20, earlier: false }], ...rest]);
+        // A VM finishing whose job's end the page did not see shows no time.
+        expect(sinces([])).toEqual([["finishing", null], ...rest]);
+        // Connected to no controller, the board knows of no times.
+        expect(boxOf(
+          steadyBoard(board([], autoscaledRunners(), [], { [BOX]: 6 }, {}), newSteadiness()),
+          AUTOSCALED_POOL,
+          BOX,
+        ).slots?.map((slot) => slot.since)).toEqual([null, null, null, null, null, null]);
       });
 
       it("shows a VM the controller names as neither idle nor booting as unknown, not finishing, until the board shows it running a job", () => {

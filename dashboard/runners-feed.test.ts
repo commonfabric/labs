@@ -811,7 +811,7 @@ describe("runners-feed", () => {
           expect(socket.snapshots).toEqual([{
             type: "snapshot",
             version: VERSION,
-            tracker: { jobs: [], runs: [], pullRequests: [], outcomes: [], recent: [] },
+            tracker: { jobs: [], runs: [], pullRequests: [], outcomes: [], freed: [], recent: [] },
             runners: [],
             larger: [],
             trouble: SILENT,

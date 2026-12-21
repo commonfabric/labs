@@ -249,10 +249,11 @@ After any required confirmation, the browser temporarily shows the supplied
 plain text and marks the output `aria-busy`. The preview can appear while
 the worker processes the gesture. The handler still decides the write.
 The browser removes the preview if the worker returns no event, the action
-settles, or the session disconnects. If events overlap on one output, it shows
-confirmed values until the outstanding actions settle. Use a stable group
-name unique to the item, and keep any display that requires a confirmed
-result separate.
+settles, or the session disconnects. Unmounting the view clears the preview
+even if the worker has yet to reply. If events overlap on one output, the
+browser shows confirmed values until the outstanding actions settle. Use a
+stable group name unique to the item, and keep any display that requires a
+confirmed result separate.
 
 ## Show a destination
 

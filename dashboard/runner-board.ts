@@ -63,6 +63,12 @@ export interface ControllerReport {
    */
   readonly otherVms: readonly string[] | null;
   /**
+   * When each VM the three lists name entered the list it is in, by name, as
+   * far as the passes the dashboard read say; empty in a report as
+   * `readReport()` returns it, and when the pass does not say when it ended.
+   */
+  readonly entered: Readonly<Record<string, Entered>>;
+  /**
    * How many VMs the controller has asked for that the cloud provider had not
    * yet made once the pass was done: those its instance group did not list as
    * the pass began, and those the pass added. For a controller that does not
@@ -76,6 +82,26 @@ export interface ControllerReport {
   readonly requestsLeft: number | null;
   /** What the pass noted, when it succeeded. */
   readonly notes: readonly string[];
+}
+
+/**
+ * When a machine began to do what its slot says it does: for a VM, when it
+ * entered the list of the controller's reports that it is in.
+ */
+export interface Entered {
+  /**
+   * When the first pass the dashboard read that lists it there ended, or, for
+   * a VM finishing, when the dashboard saw its job end, in milliseconds since
+   * the epoch.
+   */
+  readonly at: number;
+  /**
+   * Whether it may have begun long before `at`: for a VM, because the
+   * dashboard did not read the pass before that one, or that pass did not
+   * give all three lists or when it ended. Otherwise it began after the pass
+   * before ended.
+   */
+  readonly earlier: boolean;
 }
 
 /** What the dashboard knows of the controller of a fleet of autoscaled runners. */
@@ -191,6 +217,12 @@ export interface Slot {
    * nothing, and for any other slot.
    */
   readonly occupant: "runner" | "vm" | "finishing" | "unknown" | "requested" | null;
+  /**
+   * When the machine a place holds began to do what `occupant` says, for an
+   * idle runner or a VM booting, finishing or unknown, when the board knows;
+   * `null` otherwise.
+   */
+  readonly since: Entered | null;
 }
 
 /** A machine's runners, or the runners of one kind that come and go. */
@@ -268,6 +300,11 @@ export interface Board {
   pools: Pool[];
   /** The runs of the jobs on the board, those with the most first. */
   readonly runs: readonly BoardRun[];
+  /**
+   * When the dashboard saw the job end that each of the other VMs of a box of
+   * runners that come and go last ran, by name, for those it saw end.
+   */
+  readonly freed: Readonly<Record<string, number>>;
 }
 
 /**
@@ -431,7 +468,8 @@ type Asking = Pick<ActiveJob, "owner" | "labels" | "runnerGroup"> & { readonly r
  * in a runner group other than GitHub's own, as when the larger runner it ran
  * on is no longer listed. `fleets` says, by a pool's title, what the
  * controller that sizes a pool of runners that come and go last reported of a
- * pass.
+ * pass, and `freed` when the dashboard saw the last job it saw running on a
+ * runner end, by the runner's name.
  */
 export function buildBoard(
   jobs: Iterable<ActiveJob>,
@@ -441,6 +479,7 @@ export function buildBoard(
   pullRequest: (runId: number) => number | undefined,
   recent: readonly RecentKind[] = [],
   fleets: Readonly<Record<string, ControllerReport>> = {},
+  freed: (runner: string) => number | undefined = () => undefined,
 ): Board {
   const HOSTED_GROUP = "GitHub Actions";
   const HOSTED = "github-hosted";
@@ -630,6 +669,7 @@ export function buildBoard(
             job: null,
             place: false,
             occupant: null,
+            since: null,
           };
         });
         const order = (slot: Slot) => {
@@ -821,7 +861,12 @@ export function buildBoard(
     if (pool.kind === 3) pool.boxes.sort((a, b) => compareTuples([a.title], [b.title]));
     for (const box of pool.boxes) box.jobs.sort(older);
   }
-  const board: Board = { pools: sorted, runs: [] };
+  const freedVms = [...pools.values()].flatMap((pool) => pool.kind === 1 ? pool.boxes[0].other : [])
+    .flatMap((name) => {
+      const at = freed(name);
+      return at === undefined ? [] : [[name, at] as const];
+    });
+  const board: Board = { pools: sorted, runs: [], freed: Object.fromEntries(freedVms) };
   const counts = new Map<string, { id: string; title: string; url: string; jobs: number }>();
   for (const token of boardTokens(board)) {
     const run = counts.get(token.runId);
@@ -890,8 +935,10 @@ export function copySteadiness(memory: Steadiness): Steadiness {
  * needed. The only box of a larger runner's pool, or of a pool of runners that
  * come and go, has at least as many as its pool's capacity, if so many are left
  * of `MOST_PLACES` by the pools before it. A machine that goes leaves its place
- * empty. Updates `memory`, forgetting the pools and boxes that `board` lacks,
- * and their places.
+ * empty. A place says since when its machine has done what it does: for an
+ * idle runner or a VM booting or unknown, as the controller's report says, and
+ * for a VM finishing, as `board.freed` says. Updates `memory`, forgetting the
+ * pools and boxes that `board` lacks, and their places.
  */
 export function steadyBoard(board: Board, memory: Steadiness): Board {
   const emptyBox = (box: Box): Box => ({
@@ -943,19 +990,20 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
       // The machines the box shows: each running job's, then the idle
       // runners, then the VMs booting, then the other VMs, each by name, or,
       // for a job running on a machine not known, by the job's ID.
-      const machines: { key: string; job: Token | null; occupant: Slot["occupant"] }[] = [];
+      const machines: { key: string; job: Token | null; occupant: Slot["occupant"]; since: Entered | null }[] = [];
       const keys = new Set<string>();
-      const add = (key: string, job: Token | null, occupant: Slot["occupant"]) => {
+      const add = (key: string, job: Token | null, occupant: Slot["occupant"], since: Entered | null = null) => {
         if (keys.has(key)) return false;
         keys.add(key);
-        machines.push({ key, job, occupant });
+        machines.push({ key, job, occupant, since });
         return true;
       };
+      const entered = (name: string) => pool.fleet?.entered[name] ?? null;
       for (const job of box.jobs) {
         if (job.runner === null || !add(job.runner, job, null)) add(`#${job.id}`, job, null);
       }
-      for (const name of box.idle) add(name, null, "runner");
-      for (const name of box.booting) add(name, null, "vm");
+      for (const name of box.idle) add(name, null, "runner", entered(name));
+      for (const name of box.booting) add(name, null, "vm", entered(name));
       // What the board saw run a job is kept while the controller names the
       // machine among its other VMs, or, while a box that was shown with a
       // report is shown without one, while the machine keeps its place.
@@ -973,7 +1021,9 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
       const seen = (name: string) => ran.has(`${boxKey}\n${name}`);
       const unnamed = box.jobs.filter((job) => job.runner === null).length;
       for (const name of [...box.other.filter((name) => !seen(name)), ...box.other.filter(seen)].slice(unnamed)) {
-        add(name, null, seen(name) ? "finishing" : "unknown");
+        const freed = board.freed[name];
+        if (!seen(name)) add(name, null, "unknown", entered(name));
+        else add(name, null, "finishing", freed === undefined ? null : { at: freed, earlier: false });
       }
       if (count === 0 && machines.length === 0 && !box.requested) return box;
       // What each place holds: a machine, a VM requested, or nothing. A machine
@@ -1060,6 +1110,7 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
             job: machine?.job ?? null,
             place: true,
             occupant: held === "requested" ? (wanted === null ? null : "requested") : machine?.occupant ?? null,
+            since: machine?.since ?? null,
           };
         }),
         jobs: [],

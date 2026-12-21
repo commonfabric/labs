@@ -68,6 +68,14 @@ const CONTROLLER_RESTATED_BYTES = [
   45, 52, 0, 4, 118, 109, 45, 53, 0, 1, 0, 4, 118, 109, 45, 54, 0, 1, 0, 4, 118, 109, 45, 55,
 ];
 
+/**
+ * Returns when each of `names` entered its list, as the first pass the
+ * dashboard reads says: no later than its pass ended, `at`.
+ */
+function enteredBy(at: number, ...names: string[]): ControllerReport["entered"] {
+  return Object.fromEntries(names.map((name) => [name, { at, earlier: true }]));
+}
+
 /** The report the dashboard reads from `FULL`. */
 const FULL_REPORT: ControllerReport = {
   at: NOW - 1_000,
@@ -77,12 +85,19 @@ const FULL_REPORT: ControllerReport = {
   idleVms: ["vm-4", "vm-5"],
   bootingVms: ["vm-6"],
   otherVms: ["vm-7"],
+  entered: {},
   // Those the instance group had yet to make, and those grown.
   requested: 5 + 10,
   rogue: 1,
   requestsLeft: 13_286,
   notes: ["a note"],
 };
+
+/**
+ * `FULL_REPORT` as the dashboard holds it when it is the first pass it reads,
+ * with when each VM entered its list.
+ */
+const HELD: ControllerReport = { ...FULL_REPORT, entered: enteredBy(NOW - 1_000, "vm-4", "vm-5", "vm-6", "vm-7") };
 
 /** A report in which every number is unknown, and every list empty. */
 const UNKNOWN = controllerReport({ idleVms: [], bootingVms: [], otherVms: [] });
@@ -289,7 +304,7 @@ describe("runner-controller", () => {
 
           await fake.report(FULL);
 
-          expect(fake.controller.state).toEqual({ connected: true, latest: FULL_REPORT, pass: FULL_REPORT });
+          expect(fake.controller.state).toEqual({ connected: true, latest: HELD, pass: HELD });
         });
 
         it("holds a failure that follows a pass", async () => {
@@ -302,7 +317,7 @@ describe("runner-controller", () => {
           expect(fake.controller.state).toEqual({
             connected: true,
             latest: { ...UNKNOWN, at: NOW, failure: "list runners: timed out" },
-            pass: FULL_REPORT,
+            pass: HELD,
           });
         });
 
@@ -313,11 +328,11 @@ describe("runner-controller", () => {
 
           await fake.report({ ...FULL, kind: 4 });
 
-          expect(fake.controller.state).toEqual({ connected: true, latest: FULL_REPORT, pass: FULL_REPORT });
+          expect(fake.controller.state).toEqual({ connected: true, latest: HELD, pass: HELD });
           time.tick(CONTROLLER_QUIET_MS - 1_001);
-          expect(fake.controller.state?.pass).toEqual(FULL_REPORT);
+          expect(fake.controller.state?.pass).toEqual(HELD);
           time.tick(1);
-          expect(fake.controller.state).toEqual({ connected: false, latest: FULL_REPORT, pass: null });
+          expect(fake.controller.state).toEqual({ connected: false, latest: HELD, pass: null });
         });
 
         it("ignores a restatement of a pass older than the one held", async () => {
@@ -327,7 +342,7 @@ describe("runner-controller", () => {
 
           await fake.write(joined(encodeReport({ ...FULL, kind: 4, atMs: NOW - 5_000, otherVms: [] }), encodeReport({ kind: 3, errors: ["y"] })));
 
-          expect([fake.controller.state?.pass, fake.controller.state?.latest?.failure]).toEqual([FULL_REPORT, "y"]);
+          expect([fake.controller.state?.pass, fake.controller.state?.latest?.failure]).toEqual([HELD, "y"]);
         });
 
         it("keeps a failure as the latest report when a VM is deleted after it, until a pass succeeds", async () => {
@@ -339,10 +354,83 @@ describe("runner-controller", () => {
 
           await fake.report({ ...FULL, kind: 4 });
 
-          expect(fake.controller.state).toEqual({ connected: true, latest: failure, pass: FULL_REPORT });
+          expect(fake.controller.state).toEqual({ connected: true, latest: failure, pass: HELD });
           await fake.report({ ...FULL, atMs: NOW + 1, otherVms: [] });
-          const next = { ...FULL_REPORT, at: NOW + 1, otherVms: [] };
+          // The VMs that stay in their lists entered them as the first pass said.
+          const next = { ...HELD, at: NOW + 1, otherVms: [], entered: enteredBy(NOW - 1_000, "vm-4", "vm-5", "vm-6") };
           expect(fake.controller.state).toEqual({ connected: true, latest: next, pass: next });
+        });
+
+        it("says when each VM entered its list, and whether it may have been there before the connection's first pass", async () => {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          await fake.report({ atMs: NOW - 2_000, idleVms: ["a"], bootingVms: ["b"], otherVms: ["c"] });
+
+          await fake.report({ atMs: NOW - 1_000, idleVms: ["a", "b"], bootingVms: ["d"], otherVms: [] });
+          await fake.report({ kind: 3, errors: ["list runners: timed out"] });
+
+          expect(fake.controller.state?.pass?.entered).toEqual({
+            a: { at: NOW - 2_000, earlier: true },
+            b: { at: NOW - 1_000, earlier: false },
+            d: { at: NOW - 1_000, earlier: false },
+          });
+          // A VM may have left its list and come back while the dashboard was
+          // away, and anything may have changed at any time since the pass it
+          // last read.
+          await fake.end();
+          await fake.controller.connect();
+          await fake.report({ kind: 1, atMs: NOW, idleVms: ["a"], bootingVms: [], otherVms: ["b", "e"] });
+          expect(fake.controller.state?.pass?.entered).toEqual({
+            a: { at: NOW, earlier: true },
+            b: { at: NOW, earlier: true },
+            e: { at: NOW, earlier: true },
+          });
+          await fake.report({ atMs: NOW + 1_000, idleVms: ["a", "e"], bootingVms: [], otherVms: ["b"] });
+          expect(fake.controller.state?.pass?.entered).toEqual({
+            a: { at: NOW, earlier: true },
+            b: { at: NOW, earlier: true },
+            e: { at: NOW + 1_000, earlier: false },
+          });
+        });
+
+        it("keeps when each VM entered its list over a new connection that opens with the pass held", async () => {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          await fake.report({ atMs: NOW - 2_000, idleVms: [], bootingVms: ["a"], otherVms: [] });
+          await fake.report({ atMs: NOW - 1_000, idleVms: ["a"], bootingVms: [], otherVms: [] });
+          await fake.end();
+          await fake.controller.connect();
+
+          await fake.report({ kind: 1, atMs: NOW - 1_000, idleVms: ["a"], bootingVms: [], otherVms: [] });
+
+          expect(fake.controller.state?.pass?.entered).toEqual({ a: { at: NOW - 1_000, earlier: false } });
+        });
+
+        it("says a VM may have been in its list before a pass when the pass before it did not give every list", async () => {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          await fake.write(encodeReport({ atMs: NOW - 1_000, idleVms: ["a"], bootingVms: [] }, { lists: 6 }));
+
+          await fake.report({ atMs: NOW, idleVms: ["a"], bootingVms: [], otherVms: ["b"] });
+
+          expect(fake.controller.state?.pass?.entered).toEqual({
+            a: { at: NOW - 1_000, earlier: true },
+            b: { at: NOW, earlier: true },
+          });
+        });
+
+        it("says each VM may have been in its list before a pass when the pass before it gave no time", async () => {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          await fake.write(encodeReport({ idleVms: ["a"], bootingVms: [], otherVms: [] }));
+          expect(fake.controller.state?.latest?.entered).toEqual({});
+
+          await fake.report({ atMs: NOW, idleVms: ["a"], bootingVms: ["b"], otherVms: [] });
+
+          expect(fake.controller.state?.pass?.entered).toEqual({
+            a: { at: NOW, earlier: true },
+            b: { at: NOW, earlier: true },
+          });
         });
 
         it("ends a failure held when a new connection opens with a pass that succeeded since", async () => {
@@ -355,7 +443,7 @@ describe("runner-controller", () => {
 
           await fake.report({ ...FULL, kind: 1, atMs: NOW + 1 });
 
-          const since = { ...FULL_REPORT, at: NOW + 1 };
+          const since = { ...HELD, at: NOW + 1, entered: enteredBy(NOW + 1, "vm-4", "vm-5", "vm-6", "vm-7") };
           expect(fake.controller.state).toEqual({ connected: true, latest: since, pass: since });
         });
 
@@ -372,7 +460,7 @@ describe("runner-controller", () => {
           expect(fake.controller.state).toEqual({
             connected: true,
             latest: { ...UNKNOWN, at: NOW, failure: "list runners: timed out" },
-            pass: FULL_REPORT,
+            pass: HELD,
           });
         });
 
@@ -383,7 +471,7 @@ describe("runner-controller", () => {
           time.tick(CONTROLLER_QUIET_MS - 2_000);
           await fake.report({ kind: 3, errors: ["list runners: timed out"] });
 
-          expect(fake.controller.state).toEqual(expect.objectContaining({ connected: true, pass: FULL_REPORT }));
+          expect(fake.controller.state).toEqual(expect.objectContaining({ connected: true, pass: HELD }));
           time.tick(1_000);
           expect(fake.controller.state).toEqual(expect.objectContaining({ connected: true, pass: null }));
         });
@@ -415,7 +503,7 @@ describe("runner-controller", () => {
 
           await fake.write(joined(encodeReport({ ...FULL, kind: 1, atMs: undefined, otherVms: [] }), encodeReport({ kind: 3, errors: ["y"] })));
 
-          expect([calls, fake.controller.state?.pass, fake.controller.state?.latest?.failure]).toEqual([1, FULL_REPORT, "y"]);
+          expect([calls, fake.controller.state?.pass, fake.controller.state?.latest?.failure]).toEqual([1, HELD, "y"]);
         });
 
         it("keeps a pass held that does not say when it ended over the one a new connection opens with", async () => {
@@ -445,11 +533,11 @@ describe("runner-controller", () => {
           await fake.write(encodeReport({ ...FULL, kind: 1 }));
           expect(calls).toBe(1);
           expect(fake.controller.state?.latest?.failure).toBe("list runners: timed out");
-          expect(fake.controller.state?.pass).toEqual(FULL_REPORT);
+          expect(fake.controller.state?.pass).toEqual(HELD);
           await fake.write(encodeReport({ ...FULL, atMs: NOW + 1 }));
 
           expect(calls).toBe(2);
-          expect(fake.controller.state?.latest).toEqual({ ...FULL_REPORT, at: NOW + 1 });
+          expect(fake.controller.state?.latest).toEqual({ ...HELD, at: NOW + 1 });
         });
 
         it("holds a later report of a pass that ended before the one held, as when the controller's clock is set back", async () => {
@@ -468,7 +556,7 @@ describe("runner-controller", () => {
 
           await fake.write(encodeReport(FULL), 1);
 
-          expect(fake.controller.state?.latest).toEqual(FULL_REPORT);
+          expect(fake.controller.state?.latest).toEqual(HELD);
         });
 
         it("says the dashboard is not connected to the controller once its latest pass ended `CONTROLLER_QUIET_MS` ago", async () => {
@@ -479,7 +567,7 @@ describe("runner-controller", () => {
           time.tick(CONTROLLER_QUIET_MS - 1_001);
           expect(fake.controller.state?.connected).toBe(true);
           time.tick(1);
-          expect(fake.controller.state).toEqual({ connected: false, latest: FULL_REPORT, pass: null });
+          expect(fake.controller.state).toEqual({ connected: false, latest: HELD, pass: null });
         });
 
         it("says the dashboard is not connected to the controller when it opens a connection with a pass that ended long ago", async () => {
@@ -522,7 +610,7 @@ describe("runner-controller", () => {
 
           await fake.end();
 
-          expect(fake.controller.state).toEqual({ connected: false, latest: FULL_REPORT, pass: FULL_REPORT });
+          expect(fake.controller.state).toEqual({ connected: false, latest: HELD, pass: HELD });
         });
       });
 
@@ -605,7 +693,7 @@ describe("runner-controller", () => {
 
           expect(errors).toEqual(["CI runner controller: the connection failed: connection reset"]);
           expect(fake.connections).toBe(1);
-          expect(fake.controller.state).toEqual({ connected: false, latest: FULL_REPORT, pass: FULL_REPORT });
+          expect(fake.controller.state).toEqual({ connected: false, latest: HELD, pass: HELD });
         });
 
         it("logs a connection refused, and not again until one has opened", async () => {

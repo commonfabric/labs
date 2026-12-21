@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 import {
   type Board,
   buildBoard,
@@ -207,17 +208,28 @@ function boardOf(
 
 // The board of the pool `cf-spot`, which has places for six jobs, with
 // `jobs` running, as its controller's report `fleet` says it stands.
-function fleetBoard(fleet: ControllerReport, jobs: readonly ActiveJob[] = []): Board {
-  return buildBoard(jobs, [], [], { "cf-spot": 6 }, () => undefined, [], { "cf-spot": fleet });
+function fleetBoard(
+  fleet: ControllerReport,
+  jobs: readonly ActiveJob[] = [],
+  freed: Readonly<Record<string, number>> = {},
+): Board {
+  return buildBoard(jobs, [], [], { "cf-spot": 6 }, () => undefined, [], { "cf-spot": fleet }, (runner) => freed[runner]);
 }
 
 // The board of the pool `cf-spot` with a VM finishing, a runner idle, a VM
 // starting, a VM unknown and a VM requested, in its places in that order,
-// shown in `view`: the VM finishing was shown running a job first.
-function showFleet(view: RunnersView): void {
-  const fleet = controllerReport({ idleVms: ["vm-a"], bootingVms: ["vm-b"], otherVms: ["vm-c", "vm-d"], requested: 1 });
+// shown in `view`: the VM finishing was shown running a job first, which
+// ended now. `entered` says when the others entered their lists.
+function showFleet(view: RunnersView, entered: ControllerReport["entered"] = {}): void {
+  const fleet = controllerReport({
+    idleVms: ["vm-a"],
+    bootingVms: ["vm-b"],
+    otherVms: ["vm-c", "vm-d"],
+    entered,
+    requested: 1,
+  });
   view.show(fleetBoard(fleet, [job(1, 1, { runner: "vm-c", labels: ["self-hosted", "cf-spot"] })]), noOutcome, true);
-  view.show(fleetBoard(fleet), noOutcome, false);
+  view.show(fleetBoard(fleet, [], { "vm-c": Date.now() }), noOutcome, false);
 }
 
 // What the dashboard knows of a controller it is connected to, whose latest report is
@@ -385,7 +397,7 @@ function snapshot(
   return {
     type: "snapshot",
     version,
-    tracker: { jobs, runs, pullRequests: [[4, 12]], outcomes, recent },
+    tracker: { jobs, runs, pullRequests: [[4, 12]], outcomes, freed: [], recent },
     runners,
     larger: [],
     trouble,
@@ -1299,10 +1311,18 @@ describe("runner-view", () => {
             ]);
           });
 
-          it("names a place holding an idle runner, a starting VM, or a VM finishing or unknown, by its machine, and says what is there, a VM requested or nothing, of any other", () => {
+          it("names a place holding an idle runner, a starting VM, or a VM finishing or unknown, by its machine, and says what is there and for how long, a VM requested or nothing, of any other", () => {
+            const now = Date.UTC(2026, 11, 21, 12);
+            using time = new FakeTime(now);
             const elements = mount();
             const { view } = viewOf(elements, true);
-            showFleet(view);
+            // The VM whose job ends here is finishing from now on.
+            showFleet(view, {
+              "vm-a": { at: now - 5 * 60_000, earlier: false },
+              "vm-b": { at: now - 40_000, earlier: false },
+              "vm-d": { at: now - 2 * 3_600_000, earlier: true },
+            });
+            time.tick(90_000);
 
             const names = outlines(elements.chrome).slice(0, 6).map(({ x, y }) => {
               pointAt(elements.board, x, y);
@@ -1310,10 +1330,10 @@ describe("runner-view", () => {
             });
 
             expect(names).toEqual([
-              "vm-c: VM finishing",
-              "vm-a: idle",
-              "vm-b: VM starting up",
-              "vm-d: job status unknown",
+              "vm-c: VM finishing for 1m",
+              "vm-a: idle for 6m",
+              "vm-b: VM starting up for 2m",
+              "vm-d: job status unknown for at least 2h",
               "cf-spot place 5: VM requested",
               "cf-spot place 6: free",
             ]);

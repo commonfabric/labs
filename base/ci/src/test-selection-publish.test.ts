@@ -15,7 +15,6 @@ import {
   type PublishDeps,
   SHARD_CHUNK,
   type StoreAccess,
-  throughClient,
 } from "./test-selection-publish.ts";
 import {
   AliasResolver,
@@ -409,30 +408,6 @@ describe("test-selection-publish", () => {
     });
   });
 
-  describe("throughClient()", () => {
-    it("sends a request as it was asked, through the client it was given", async () => {
-      const server = Deno.serve(
-        { hostname: "127.0.0.1", port: 0, onListen() {} },
-        (request) => new Response(request.headers.get("x-asked") ?? "none"),
-      );
-      const client = Deno.createHttpClient({ http1: true, http2: false });
-      try {
-        const fetchImpl = throughClient(client);
-        const response = await fetchImpl(
-          `http://127.0.0.1:${server.addr.port}/`,
-          { headers: { "x-asked": "yes" } },
-        );
-        expect(await response.text()).toBe("yes");
-        client.close();
-        await expect(
-          fetchImpl(`http://127.0.0.1:${server.addr.port}/`),
-        ).rejects.toThrow();
-      } finally {
-        await server.shutdown();
-      }
-    });
-  });
-
   describe("liveStore()", () => {
     /**
      * A store whose every request is answered by `answer`, recording each
@@ -457,7 +432,7 @@ describe("test-selection-publish", () => {
       };
     }
 
-    it("asks Cloud Storage to decode an aggregate before Deno reads it", async () => {
+    it("reads an aggregate in whatever encoding fetch asks for", async () => {
       const { store, requests } = answering(() =>
         new Response('{"complete":true}')
       );
@@ -465,7 +440,7 @@ describe("test-selection-publish", () => {
       expect(await parseJsonStream(await store.readBytes("state.json.gz")))
         .toEqual({ complete: true });
       expect(requests.length).toBe(1);
-      expect(requests[0]!.headers.get("accept-encoding")).toBe("identity");
+      expect(requests[0]!.headers.get("accept-encoding")).toBeNull();
     });
 
     it("lists the names under a prefix through the fetch it is given", async () => {
