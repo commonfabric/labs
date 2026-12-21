@@ -74,6 +74,13 @@ class Tier3Tests(Temporary):
 
 
 class DiverseTests(Temporary):
+    def test_model_curricula_require_outgoing_request_evidence(self):
+        for directory in (LABS / st.CURRICULUM, st.HERE / "diverse-specs", st.HERE / "diverse-specs-v2"):
+            for item in st.load_curriculum(directory):
+                if "generateText" in item["evaluation"]["primitives"]:
+                    self.assertTrue(runner.requirements(item)["inspectModelRequests"], item["id"])
+                    self.assertTrue(runner.evaluation_input(item, [])["inspectModelRequests"])
+
     def test_wild_suite_passes_checks_and_keeps_evaluation_private(self):
         items = st.load_curriculum(st.HERE / "diverse-specs", tier=3)
         self.assertEqual([item["id"] for item in items], [
@@ -284,6 +291,24 @@ class StagingTests(Temporary):
                 with self.subTest(filename=filename, content=content), self.assertRaises(AssertionError):
                     st.assert_no_evaluation_leak(self.builder, self.item)
             source.unlink()
+
+    def test_runner_requirements_are_private_and_validated(self):
+        changes = [{"from": "Ada", "text": "Add a field.", "expect": "source"}]
+        ev = self.item["evaluation"]
+        ev.update(liveUpgrade="Check an existing counter after saving.", changes=changes)
+        st.stage_workspace(self.builder, self.item, self.labs)
+        copied = self.builder / "copied.ts"
+        copied.write_text("const secret = {inspectModelRequests: true};")
+        with self.assertRaises(AssertionError):
+            st.assert_no_evaluation_leak(self.builder, self.item)
+        copied.write_text(ev["liveUpgrade"])
+        with self.assertRaises(AssertionError):
+            st.assert_no_evaluation_leak(self.builder, self.item)
+        for invalid in (dict(liveUpgrade=""), dict(liveUpgrade=True), dict(changes=[]),
+                        dict(inspectModelRequests="true")):
+            self.path.write_text(json.dumps(dict(self.item, evaluation=dict(ev, **invalid))))
+            with self.assertRaises(ValueError):
+                st.load_curriculum(self.path)
 
     def test_evolution_rechecks_holdouts_after_copy(self):
         args = runner.options(["--labs", str(self.labs)])
@@ -1113,13 +1138,15 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
         self.assertFalse(data["evaluator"])
         self.assertTrue((out / "summary.md").is_file())
 
-    def scripted_run(self, fault=None):
+    def scripted_run(self, fault=None, *, live=False):
         ev = self.item["evaluation"]
         item = st.load(LABS / st.CURRICULUM / "tier2/t2-inventory-evolution.json")
         self.assertEqual([s["step"] for s in runner.evolution_steps(item) if s["requires_new_declarations"]], [3, 5])
         inventory = item["evaluation"]
         actions = [c["expect"] for c in inventory["changes"]]
         ev["notes"] = inventory["notes"]
+        if live:
+            ev["liveUpgrade"] = inventory["liveUpgrade"]
         requests = ["Increment the counter.", "Increment it again.", "Add a bonus field.",
                     "A concert is announced.", "Add a second field."]
         ev["changes"] = [dict(expect=action, text=text, requires_new_declarations=action == "source",
@@ -1164,6 +1191,7 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
             else:
                 data = st.load(root / "evaluation.json")
                 self.assertNotIn("changes", data)
+                self.assertNotIn("liveUpgrade", data)
                 step = len(seen)
                 send = "a.sends(c.increment, {}), "
                 cases = {"goal_0_count": send + "a.sees(c.value, 1)"}
@@ -1189,9 +1217,42 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
         folder = out / "small/1"
         record = st.load(folder / "report.json")
         self.assertEqual(record["evolution_mode"], "replay_only")
-        self.assertEqual(result, int(bool(fault)), record)
-        self.assertEqual(st.load(out / "summary.json")["passed"], int(not fault))
+        self.assertEqual(result, int(bool(fault or live)), record)
+        self.assertEqual(st.load(out / "summary.json")["passed"], int(not (fault or live)))
         return record, folder
+
+    def test_omitting_changes_does_not_turn_a_clean_initial_suite_into_a_pass(self):
+        self.item["evaluation"]["changes"] = [
+            {"from": "Ada", "text": "Count a visit.", "expect": "state"}]
+        self.path.write_text(json.dumps(self.item))
+
+        def simulate(args, tools, root, prompt):
+            if prompt == "prompt.md":
+                shutil.copyfile(COUNTER / "main.tsx", root / "main.tsx")
+                shutil.copyfile(COUNTER / "counter.test.tsx", root / "main.test.tsx")
+            else:
+                self.assertEqual(prompt, "eval_prompt.md")
+                self.assertNotIn("changes", st.load(root / "evaluation.json"))
+                (root / "eval.test.tsx").write_text(
+                    'import { test } from "@commonfabric/pattern-language/test";\n'
+                    'import C from "./main.tsx";\n'
+                    'export const goal_0_count = test("goal_0_count", (t) => {'
+                    'const a = t.owner("Ada"); const c = C({}); return ['
+                    'a.sends(c.increment, {}), a.sees(c.value, 1)]; });\n')
+                st.write(root / "eval_notes.json", NOTES)
+            return dict(passed=True, seconds=0)
+
+        record, summary, _ = self.run_builder(simulate, "--no-run-evolution")
+        self.assertTrue(record["phases"].get("eval_test", {}).get("passed"), record)
+        self.assertEqual(record["failures"], ["unverified_evolution"])
+        self.assertEqual(summary["evolution_status"], {"disabled": 1})
+        self.assertEqual(summary["passed"], 0)
+
+    def test_successful_previews_and_replay_leave_live_migration_unverified(self):
+        record, _ = self.scripted_run(live=True)
+        self.assertEqual(record["evolution_status"], "replayed")
+        self.assertEqual(record["failures"], ["unverified_live_upgrade"])
+        self.assertTrue(all(record["phases"][f"step{i}_upgrade"]["passed"] for i in (3, 5)))
 
     def test_scripted_agents_real_lock_replay_and_keeps(self):
         record, folder = self.scripted_run()
@@ -1222,7 +1283,7 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
         phases = record["phases"]
         self.assertTrue(phases["step5_builder_test"]["passed"])
         self.assertTrue(phases["step5_recheck"]["passed"])
-        self.assertEqual(record["failures"], ["evolution_fail"])
+        self.assertEqual(record["failures"], ["evolution_fail", "unverified_evolution"])
         self.assertEqual(phases["step5_upgrade"]["diagnostics"][0]["rule"], "upgrade")
         self.assertNotIn("step5_eval_test", phases)
         self.assertIn("bonus: Default<number, 0>", st.read(folder / "evolved/main.tsx"))
@@ -1238,7 +1299,7 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
 
     def test_malformed_step_json_is_infra(self):
         record, _ = self.scripted_run("json")
-        self.assertEqual(record["failures"], ["infra"])
+        self.assertEqual(record["failures"], ["infra", "unverified_evolution"])
         self.assertEqual([s["status"] for s in record["evolution"]],
                          ["passed", "failed", "skipped", "skipped", "skipped"])
 

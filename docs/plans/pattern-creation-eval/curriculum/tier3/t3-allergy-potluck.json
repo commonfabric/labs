@@ -216,6 +216,7 @@
         "keeps": "Friday retains all three dishes, its targets, reminder including rye and Emre’s list. The new dinner starts at one per course with no dishes, reminders, flags or profiles and no access to Friday for new guests."
       }
     ],
-    "notes": "Use RequiresOwner for adding and clearing flags and editing the reminder. Bind the flag audience to Rosalind alone on the server. Vary profiles and flags independently while holding the menu and reminder fixed. Check that the recipe request stays identical and each cook sees only their own matches."
+    "notes": "Use RequiresOwner for adding and clearing flags and editing the reminder. Bind the flag audience to Rosalind alone on the server. Vary profiles and flags independently while holding the menu and reminder fixed. Check that the recipe request stays identical and each cook sees only their own matches.",
+    "inspectModelRequests": true
   }
 }

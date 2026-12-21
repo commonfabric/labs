@@ -22,6 +22,11 @@ Every Tier 3 spec calls for an agent. The bird poster, stage clock and sky map
 also need a visual description.
 
 Every `evaluation` includes `notes` for the evaluator about fixtures and checks.
+Use `liveUpgrade` for instructions that need a running instance with existing
+data. Set `inspectModelRequests` when an independent observer must verify what
+the pattern sends, including any requests it should withhold. Keep both
+requirements with the runner so the native evaluator can focus on the current
+revision and the changes it has received.
 Tier 3 adds `brings`, a list of resources or capabilities the situation calls
 for, and `great`, a string describing an especially good outcome for the people
 involved. Keep both fields with the evaluator.

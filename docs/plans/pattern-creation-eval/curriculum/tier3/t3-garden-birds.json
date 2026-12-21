@@ -202,6 +202,7 @@
         "keeps": "All five watches and both woodpecker names remain with 3b. Class 3a starts empty. Adding a watch with two robins to 3a on December 5 leaves 3b at 41 and shows zero versus two robins that day."
       }
     ],
-    "notes": "Send the two magpie counts from separate sessions before either sees the other’s update. Check that both count and that a correction removes just one. Test the poster and calls in a browser. Across changes, distinguish a recorded zero from a date or species nobody observed."
+    "notes": "Send the two magpie counts from separate sessions before either sees the other’s update. Check that both count and that a correction removes just one. Test the poster and calls in a browser. Across changes, distinguish a recorded zero from a date or species nobody observed.",
+    "inspectModelRequests": true
   }
 }
