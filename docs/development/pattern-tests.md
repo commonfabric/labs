@@ -51,6 +51,7 @@ of that result must match. Omit other result annotations.
 
 In an event or expectation, you can write `as const` on a string, number
 or boolean literal, or on an array or record made of those literals.
+A minus sign may precede a number, as in `-1 as const`.
 For example, `{ flavor: "fig" as const }` still has to match the verb's
 event type. Leave reads and computed values unasserted. Other type
 assertions are unsupported.

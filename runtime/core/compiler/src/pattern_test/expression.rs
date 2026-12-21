@@ -53,12 +53,28 @@ fn literal(e: &Expression) -> bool {
     use Expression as E;
     match e {
         E::StringLiteral(_) | E::BooleanLiteral(_) | E::NumericLiteral(_) => true,
+        E::UnaryExpression(u) => crate::types::negative_number_literal(u),
         E::ArrayExpression(a) => a.elements.iter().all(|v| v.as_expression().is_some_and(literal)),
         E::ObjectExpression(o) => o.properties.iter().all(|p| {
             matches!(p, ObjectPropertyKind::ObjectProperty(p) if !p.computed && literal(&p.value))
         }),
         _ => false,
     }
+}
+
+// Keep the unary operation in the test plan. Literal comparisons use
+// numeric equality so the two signs of zero overlap.
+fn literal_number(e: &Expr) -> Option<f64> {
+    if let Expr::Number(n) = e {
+        return Some(f64::from_bits(n.bits()));
+    }
+    if let Expr::Unary(op, operand) = e
+        && op == "-"
+        && let Expr::Number(n) = &**operand
+    {
+        return Some(-f64::from_bits(n.bits()));
+    }
+    None
 }
 
 impl Context<'_> {
@@ -399,7 +415,7 @@ impl Context<'_> {
                 let op = b.operator.as_str();
                 let ty = match op {
                     "===" | "!=="
-                        if matches!((&x, &y), (Expr::Number(l), Expr::Number(r)) if l != r)
+                        if matches!((literal_number(&x), literal_number(&y)), (Some(l), Some(r)) if l != r)
                             || matches!((&x, &y), (Expr::String(l), Expr::String(r)) if l != r)
                             || matches!((&x, &y), (Expr::Bool(l), Expr::Bool(r)) if l != r) =>
                     {

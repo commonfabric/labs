@@ -74,6 +74,9 @@ fn const_literals_in_expectations_keep_their_context() {
     for value in [
         "[{ votes: 1 }] as const",
         "[{ votes: 1 as const }]",
+        "[{ votes: -1 as const }]",
+        "[{ votes: -1 }] as const",
+        "rows => (-0 as const) === 0",
         "rows => (false as const) || rows.length === (1 as const)",
     ] {
         let source = SOURCE.replace(r#"[{ name: "plum", votes: 1 }]"#, value);
@@ -119,6 +122,9 @@ fn rejected_before_execution() {
         ("votes: 1", "votes: (1 as string)", 17, "pure"),
         ("votes: 1", "votes: false as const", 17, "Number"),
         ("votes: 1", "votes: (1 + 1) as const", 17, "literal"),
+        ("votes: 1", "votes: -(1 + 1) as const", 17, "literal"),
+        ("votes: 1", "votes: +1 as const", 17, "literal"),
+        ("flavor: \"fig\"", "flavor: -1 as const", 16, "String"),
         ("votes: 1", "votes: (1 as const) as string", 17, "pure"),
         ("votes: 1", "votes: (1 as string) as const", 17, "literal"),
         ("votes: 1", "votes: 1 as any", 17, "pure"),
@@ -145,7 +151,7 @@ fn rejected_before_execution() {
         ),
         (
             "[{ name: \"plum\", votes: 1 }]",
-            "rows => (1 as const) === (2 as const)",
+            "rows => (-1 as const) === (1 as const)",
             17,
             "no overlap",
         ),

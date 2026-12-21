@@ -862,6 +862,7 @@ impl<'a> Checker<'a, '_> {
             | Expression::NumericLiteral(_)
             | Expression::BooleanLiteral(_)
             | Expression::BigIntLiteral(_) => c.expr(e, None),
+            Expression::UnaryExpression(u) if negative_number_literal(u) => c.expr(e, None),
             Expression::CallExpression(_) => c.expr(e, None),
             _ => Err(c.bad(e.span(), "as const requires a literal")),
         })
@@ -890,6 +891,10 @@ impl Ty {
             _ => "",
         }
     }
+}
+
+pub(crate) fn negative_number_literal(u: &UnaryExpression) -> bool {
+    u.operator.as_str() == "-" && matches!(u.argument, Expression::NumericLiteral(_))
 }
 
 pub(crate) fn is_const(t: &TSType) -> bool {

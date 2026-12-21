@@ -117,6 +117,14 @@
     [
       "Unresolved type",
       "const x=1 as const<string>"
+    ],
+    [
+      "ok",
+      "const x=-1 as const; const y=[-2] as const; const same=(-0 as const)===0"
+    ],
+    [
+      "Unresolved type",
+      "const x=-(1+1) as const"
     ]
   ],
   "storage": [
