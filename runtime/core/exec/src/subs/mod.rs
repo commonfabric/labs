@@ -549,7 +549,7 @@ fn refresh(
 ) -> Result<Delivery, Refusal> {
     let mut delivery = Delivery::default();
     let request = &entry.request;
-    match evaluate(evaluator, request, frame, None) {
+    match evaluate(evaluator, request, frame, entry.mounted.as_ref()) {
         Ok((rows, scene)) => {
             delivery.deltas = diff_rows(&entry.rows, &rows)?;
             renderer.diff(&mut entry.mounted, scene, &mut delivery.render)?;
