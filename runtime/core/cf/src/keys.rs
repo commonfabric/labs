@@ -44,19 +44,43 @@ pub fn generate(path: &Path) -> Result<String> {
 fn seed(path: Option<&Path>) -> Result<Zeroizing<[u8; 32]>> {
     let mut seed = Zeroizing::new([0; 32]);
     if let Some(file) = path {
-        let bytes = Zeroizing::new(fs::read(file)?);
+        let bytes = Zeroizing::new(fs::read(file).map_err(|error| {
+            usage(&format!(
+                "Cannot read the key file {}: {error}",
+                file.display()
+            ))
+        })?);
         if bytes.len() == 32 {
             seed.copy_from_slice(&bytes);
         } else {
-            *seed = fixed(std::str::from_utf8(&bytes)?.trim())?;
+            *seed = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| fixed(text.trim()).ok())
+                .ok_or_else(|| unreadable(file, &bytes))?;
         }
     } else {
         let text = Zeroizing::new(
             std::env::var("CF_SEED").map_err(|_| usage("Set --key, CF_KEY_FILE or CF_SEED"))?,
         );
-        *seed = fixed(&text)?;
+        *seed = fixed(&text).map_err(|_| usage("CF_SEED is not a key: expected 64 hex digits"))?;
     }
     Ok(seed)
+}
+
+/// Says why a key file holds no seed, without repeating any of its content.
+fn unreadable(file: &Path, bytes: &[u8]) -> commonfabric_core_client::Failure {
+    const MARKER: &[u8] = b"-----BEGIN ";
+    let pem = bytes.windows(MARKER.len()).any(|window| window == MARKER);
+    usage(&format!(
+        "{} is not a cf key file. {}cf reads an ML-DSA-65 seed: a file of 32 raw bytes or of \
+         64 hex digits. `cf keygen FILE` creates one, and `cf identity` prints the DID it signs as.",
+        file.display(),
+        if pem {
+            "It holds a PEM key, the format of the earlier Common Fabric tools, which cf does not read. "
+        } else {
+            ""
+        },
+    ))
 }
 
 pub fn signer(path: Option<&Path>) -> Result<SigningKey> {

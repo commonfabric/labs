@@ -3,7 +3,7 @@
 import { dirname } from "@std/path/dirname";
 import { z } from "zod";
 
-import { load, save } from "./board.ts";
+import { load, messageOf, save } from "./board.ts";
 import type { Session } from "./session.ts";
 import { type Listing, minute, type Topic } from "./topic.ts";
 import { CSI, RESET, term } from "./tui/ansi.ts";
@@ -183,7 +183,7 @@ export class Browser {
   }
 
   #report(error: unknown) {
-    this.#message = error instanceof Error ? error.message : String(error);
+    this.#message = messageOf(error);
     this.#paint();
   }
 

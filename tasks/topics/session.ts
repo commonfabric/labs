@@ -4,7 +4,7 @@ import { z } from "zod";
 
 import { FrameWriter } from "@commonfabric/client/protocol";
 
-import { type Board, launcher } from "./board.ts";
+import { type Board, launcher, mismatch, understand } from "./board.ts";
 
 export type Parameter = string | number | { number: number; start: number };
 
@@ -31,11 +31,54 @@ export function parameters(value: Parameter) {
   return w.finish().toHex();
 }
 
-const envelope = z.object({
-  id: z.int(),
-  reply: z.looseObject({ status: z.string() }),
-});
-type Reply = z.infer<typeof envelope>["reply"];
+const failed = z.looseObject({ status: z.string() });
+const envelope = z.object({ id: z.int(), reply: failed });
+type Reply = z.infer<typeof failed>;
+
+/** `value` as text with its terminal controls escaped, for an error message. */
+function printable(value: unknown) {
+  return (typeof value === "string" ? value : String(JSON.stringify(value)))
+    .replace(
+      /\p{Cc}/gu,
+      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+    );
+}
+
+/** A reply from cf that reports an error rather than a result. */
+export class CfFailure extends Error {
+  #reply: Reply;
+  constructor(reply: Reply) {
+    const detail = printable(reply.message ?? reply);
+    super(
+      reply.status === "closing"
+        ? "The board's server closed the connection (" +
+          printable(reply.reason) + ")."
+        : reply.status === "unreachable"
+        ? "Cannot reach the board's server (" + detail + ")."
+        : "cf request failed (" + printable(reply.status) + "): " + detail,
+    );
+    this.#reply = reply;
+  }
+
+  /** The reply as cf gave it. */
+  get reply() {
+    return this.#reply;
+  }
+}
+
+/**
+ * The error for a failure reply. A missing export, or a server that requires
+ * a newer client, means that this client and the board are other versions.
+ */
+export function failure(reply: Reply) {
+  if (reply.status === "refused" && reply.reason === "update-required") {
+    return mismatch("the board's server requires a newer client");
+  }
+  return reply.status === "not-found" &&
+      reply.message === "No such visible export"
+    ? mismatch("the board has no export " + printable(reply.address))
+    : new CfFailure(reply);
+}
 
 // Ranked replies and links can repeat a Topic. Merge the runtime's entire
 // search window by parent before applying the 50-Topic display limit.
@@ -79,12 +122,12 @@ export class Session implements AsyncDisposable {
       pending = lines.pop()!;
       for (const line of lines) {
         const value = JSON.parse(line);
-        if (!value.id) throw new Error("cf session failed. " + line);
-        const { id, reply } = envelope.parse(value);
+        if (!value.id) throw failure(understand(failed, value));
+        const { id, reply } = understand(envelope, value);
         const queue = this.#queues.get(id);
         if (!queue) continue;
         if (!["first", "delta", "committed"].includes(reply.status)) {
-          queue.error(new Error("cf request failed. " + JSON.stringify(reply)));
+          queue.error(failure(reply));
           this.#queues.delete(id);
         } else queue.enqueue(reply);
       }

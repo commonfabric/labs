@@ -27,6 +27,41 @@ export interface Board {
   path: string;
 }
 
+/** The message of anything thrown. */
+export function messageOf(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Explains a board whose module is not the one this checkout's client reads. */
+export function mismatch(detail: string) {
+  return new Error(
+    "This checkout's Topics client does not understand the board (" + detail +
+      "). The checkout is probably older than the board. Update it, or set" +
+      " TOPICS_LABS_ROOT to an up-to-date Labs checkout, and run the command" +
+      " again. If the checkout is up to date, the board is older than it.",
+  );
+}
+
+/** Says when `CF_IDENTITY` names a key other than the one the task signs with. */
+export function identityWarning(key?: string, ignored?: string) {
+  if (!ignored || (key !== undefined && pathOf(key) === pathOf(ignored))) {
+    return;
+  }
+  return "The Topics task does not sign with CF_IDENTITY (" + ignored + "). " +
+    (key ? "It signs with " + key + ". " : "CF_KEY_FILE is not set. ") +
+    "Set CF_KEY_FILE to the key to sign with.";
+}
+
+/** Reads a reply from cf or the board as `schema` describes it. */
+export function understand<T>(schema: z.ZodType<T>, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (result.success) return result.data;
+  const [issue] = result.error.issues;
+  throw mismatch(
+    issue.message + (issue.path.length ? " at " + issue.path.join(".") : ""),
+  );
+}
+
 /** Resolves a file passed to a task relative to the caller's directory. */
 export function pathOf(file: string) {
   return resolve(Deno.env.get("INIT_CWD") ?? Deno.cwd(), file);
@@ -42,6 +77,8 @@ export async function boardFor(identity?: string): Promise<Board> {
     );
   }
   const key = identity ?? Deno.env.get("CF_KEY_FILE");
+  const warning = identityWarning(key, Deno.env.get("CF_IDENTITY"));
+  if (warning) console.error(warning);
   const env: Record<string, string> = {};
   if (key) env.CF_KEY_FILE = pathOf(key);
   if (!custom && !Deno.env.get("CF_DEPLOYMENT")) {
@@ -53,7 +90,8 @@ export async function boardFor(identity?: string): Promise<Board> {
       ? "ws://"
       : "wss://") + host;
   }
-  const { did } = z.object({ did: z.string() }).parse(
+  const { did } = understand(
+    z.object({ did: z.string() }),
     await cf({ env }, "identity"),
   );
   const scope = JSON.stringify([
@@ -86,10 +124,19 @@ export async function cf(
   const decode = new TextDecoder();
   const output = decode.decode(result.stdout);
   if (!result.success) {
-    const error = output || decode.decode(result.stderr);
-    throw new Error("cf " + args[0] + " failed. " + error.trim());
+    const text = (output || decode.decode(result.stderr)).trim();
+    throw new Error("cf " + args[0] + " failed: " + (messageIn(text) ?? text));
   }
   return JSON.parse(output);
+}
+
+/** The message of the JSON reply `text` holds, if it holds one. */
+function messageIn(text: string) {
+  try {
+    return z.object({ message: z.string() }).parse(JSON.parse(text)).message;
+  } catch {
+    return undefined;
+  }
 }
 
 type Rows = { address: string; value: unknown }[];
@@ -127,7 +174,7 @@ export function assemble([threads, replies, links, mentions]: Rows[]) {
   const topics = new Map<string, Topic>();
   const numbers = new Set<number>();
   for (const { address, value } of threads) {
-    const r = thread.parse(value);
+    const r = understand(thread, value);
     if (numbers.has(r[5])) throw new Error("Duplicate Topic number.");
     numbers.add(r[5]);
     topics.set(address, {
@@ -150,7 +197,7 @@ export function assemble([threads, replies, links, mentions]: Rows[]) {
     return result;
   };
   for (const { address, value } of replies) {
-    const r = reply.parse(value);
+    const r = understand(reply, value);
     topic(r[4]).comments.push({
       address,
       author: r[0],
@@ -159,7 +206,7 @@ export function assemble([threads, replies, links, mentions]: Rows[]) {
     });
   }
   for (const { address, value } of links) {
-    const r = link.parse(value);
+    const r = understand(link, value);
     topic(r[4]).links.push({
       address,
       addedBy: r[0],
@@ -170,7 +217,7 @@ export function assemble([threads, replies, links, mentions]: Rows[]) {
     });
   }
   for (const { address, value } of mentions) {
-    const r = edge.parse(value);
+    const r = understand(edge, value);
     const source = topic(r[0]);
     const target = r[1];
     // Imported batches can contain multiple edges to the same destination.

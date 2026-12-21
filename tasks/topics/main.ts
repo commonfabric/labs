@@ -2,7 +2,7 @@
 
 import { parseArgs } from "@std/cli/parse-args";
 
-import { boardFor, pathOf } from "./board.ts";
+import { boardFor, messageOf, pathOf } from "./board.ts";
 import { browse } from "./browse.ts";
 import { follow, kinds, record } from "./follow.ts";
 import {
@@ -185,18 +185,20 @@ async function main() {
   const agent = (f["agent-name"] ?? Deno.env.get("CF_AGENT_NAME"))?.trim();
   const seen = f.seen === undefined ? undefined : pathOf(f.seen);
   const board = await boardFor(f.identity);
-  await using session = new Session(board);
   if (command === "follow") {
     if (!seen) throw new Error("Pass --seen FILE to follow.");
-    return await follow(
-      session,
-      seen,
-      args,
-      agent,
-      list(f.only, kinds),
-      f.match ? pattern(f.match) : undefined,
+    return console.log(
+      await follow(
+        () => new Session(board),
+        seen,
+        args,
+        agent,
+        list(f.only, kinds),
+        f.match ? pattern(f.match) : undefined,
+      ),
     );
   }
+  await using session = new Session(board);
   if (command === "watch") {
     for await (const topics of activity(session)) {
       console.log(topics.slice(0, 20).map(line).join("\n"));
@@ -260,7 +262,7 @@ export async function runCli() {
   try {
     await main();
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
+    console.error(messageOf(error));
     Deno.exitCode = 1;
   }
 }

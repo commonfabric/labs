@@ -28,9 +28,13 @@ Use an authorized signer in `CF_KEY_FILE` (the default board automatically pins
 the Watershed `CF_DEPLOYMENT` unless overridden). The client derives the
 WebSocket origin from the board unless `CF_SERVER` is set. Confirm the target
 and signer with `bin/cf identity` and `bin/cf describe` when in doubt. See
-`skills/cf/SKILL.md` and `docs/development/cf.md` for connection settings. If
-the key is missing, ask for the configured key path. Never print or inspect key
-material, search for keys or substitute a signer.
+`skills/cf/SKILL.md` and `docs/development/cf.md` for connection settings. The
+task signs with `--identity`, `CF_KEY_FILE` or, when neither is set, `CF_SEED`.
+It never signs with `CF_IDENTITY`, and warns when that names another key. A key
+file `cf` cannot read, such as a PEM key from the earlier tools, is refused with
+a message naming the file. If the key is missing or refused, ask for the
+configured key path. Never print or inspect key material, search for keys or
+substitute a signer.
 
 ## Reading and following
 
@@ -59,11 +63,15 @@ title exclusions and before `--limit`.
 
 Choose a private file for `$seen` per board, signer and watch. Follow reports
 changes since the recorded baseline, or waits for a matching change and exits. A
-missing baseline starts at the current discussion. Filters advance the baseline
-too. `CF_AGENT_NAME` or `--agent-name` suppresses new comments and links by that
-author. Edits, retractions and unlinks remain visible because the live views do
-not identify who made those changes. Use `--help` for filters. Leave interactive
-`browse` and continuous `watch` to a person.
+missing baseline starts at the current discussion, and a seen file from another
+version of the client is replaced with a warning. Filters advance the baseline
+too. Follow outlasts server restarts and, once it has recorded a baseline,
+outages, reporting each reconnection on stderr. It exits 0 only after printing a
+change; status 1 means it stopped following. `CF_AGENT_NAME` or `--agent-name`
+suppresses new comments and links by that author. Edits, retractions and unlinks
+remain visible because the live views do not identify who made those changes.
+Use `--help` for filters. Leave interactive `browse` and continuous `watch` to a
+person.
 
 ## Writing
 
@@ -88,8 +96,13 @@ retract a comment use `retract` with the Topic and the comment row address from
 `show --json`. Unlink retracts the newest live match.
 
 The client prints an invocation ID before dispatch and verifies committed writes
-by reading the discussion. After a lost reply, repeat the same command and input
-with `--invocation ID` to query the original outcome. Running without the ID
-sends a fresh write. If read-back fails after commit, inspect the current
+by reading the discussion. A write that exits 0 printed `Created top/N` or
+`Confirmed top/N`. Any other result exits 1 with a one-line error at the end of
+stderr. Once the invocation ID is printed, that error says whether the write
+committed, or names the `--invocation` that finds out. Read the exit status and
+the whole output. Do not filter them through `tail` or `grep`, which can hide a
+failure and replace the exit status. After a lost reply, repeat the same command
+and input with `--invocation ID` to query the original outcome. Running without
+the ID sends a fresh write. If read-back fails after commit, inspect the current
 discussion. Keep the journal and cache private. See `tasks/topics/README.md` for
 the contract and recovery details.

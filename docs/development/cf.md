@@ -57,7 +57,13 @@ publications leave setup under manual control.
 Use `cf --help` or `cf COMMAND --help`
 for syntax. Most commands write one JSON result to stdout. `follow VIEW` writes one
 JSON object per line. Prompts, pending event notices and argument errors go
-to stderr.
+to stderr. Three failure statuses exit with status 1. `closing` means that the
+deployment closed the session, for the `reason` the result names, and gives
+`retry_after_ms` for a restart. `unreachable` means that no connection to the
+deployment carried the request to an answer: it was refused, reset or timed
+out. When a call ends with either status, whether its event committed is
+unknown, and `cf outcome ID` finds out. `error` covers failures without a status of their
+own.
 
 ### Bind a space to a connector
 
@@ -165,6 +171,9 @@ cf read "$app/count"
 - `--key FILE` or `CF_KEY_FILE` selects a raw 32-byte signing seed or
   64 hex digits. With no file, `CF_SEED` supplies 64 hex digits.
   Keep the file private. `keygen` creates a new file and refuses to overwrite it.
+  A file in any other form, such as the PEM key files of the earlier tools,
+  is refused with exit status 2 and a message that names the file and says
+  which form it is in, without showing its content.
 - `cf recovery-phrase` prints the selected key's DID and the 24 English
   BIP39 words that encode its seed, the same words the shell shows and
   accepts. Show them only to the person who writes them down.

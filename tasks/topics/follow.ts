@@ -4,8 +4,8 @@ import { dirname } from "@std/path/dirname";
 
 import { z } from "zod";
 
-import { type Board, load, save } from "./board.ts";
-import type { Session } from "./session.ts";
+import { type Board, load, messageOf, save } from "./board.ts";
+import { CfFailure, type Session } from "./session.ts";
 import { ConcurrentEdit, discussion as readDiscussion } from "./views.ts";
 import { discussion, type Topic } from "./topic.ts";
 
@@ -81,6 +81,37 @@ export function changes(before: Topic, after: Topic, topics: Topic[]) {
   return results;
 }
 
+const seenFile = z.looseObject({
+  scope: z.string().optional(),
+  topics: z.record(z.string(), z.unknown()),
+});
+
+/** The discussions a seen file records, or none when it is from another version. */
+async function baseline(board: Board, path: string) {
+  const stored = await load(path).catch((error) => {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  });
+  if (stored === undefined) return {};
+  const file = seenFile.safeParse(stored);
+  if (!file.success) {
+    throw new Error(path + " is not a seen file. Name a new file with --seen.");
+  }
+  if (file.data.scope !== undefined && file.data.scope !== board.scope) {
+    throw new Error(
+      "The seen file " + path + " records Topics for another signer, board," +
+        " server or deployment. Use a separate seen file for each.",
+    );
+  }
+  const topics = z.record(z.string(), discussion).safeParse(file.data.topics);
+  if (file.data.scope && topics.success) return topics.data;
+  console.error(
+    "Replacing the seen file " + path + ", which this version of the" +
+      " Topics client cannot read. Changes made before now are not reported.",
+  );
+  return {};
+}
+
 /** Updates selected baselines together while other followers can be active. */
 export async function record(
   board: Board,
@@ -95,10 +126,7 @@ export async function record(
     mode: 0o600,
   });
   await lock.lock(true);
-  const file = z.object({
-    scope: z.literal(board.scope),
-    topics: z.record(z.string(), discussion),
-  }).optional().parse(await load(path)) ?? { scope: board.scope, topics: {} };
+  const file = { scope: board.scope, topics: await baseline(board, path) };
   for (const topic of selected) {
     if (visit(file.topics[topic.address], topic)) {
       file.topics[topic.address] = topic;
@@ -107,9 +135,41 @@ export async function record(
   await save(path, file);
 }
 
-/** Prints matching changes once and advances the baseline for filtered events too. */
+/**
+ * How long to wait before following on a new connection after `error`, or
+ * `undefined` when a new connection cannot help. The wait is at least what the
+ * server asked for, and doubles from 1 to 60 seconds with each `attempt`, the
+ * connections that have failed since the last complete observation. A server
+ * that cannot be reached is retried only once following has `started`.
+ */
+export function reconnection(
+  error: unknown,
+  started: boolean,
+  attempt: number,
+) {
+  if (!(error instanceof CfFailure)) return;
+  const { status, reason, retry_after_ms: after } = error.reply;
+  const transient = status === "closing"
+    ? reason === "restart" || reason === "expired"
+    : status === "refused"
+    ? reason === "unavailable"
+    : status === "unreachable" && started;
+  if (!transient) return;
+  return Math.max(
+    typeof after === "number" ? after : 0,
+    attempt && Math.min(500 * 2 ** attempt, 60_000),
+  );
+}
+
+type Following = Pick<Session, "board" | "read" | "follow"> & AsyncDisposable;
+
+/**
+ * Returns the matching changes once there are any, advancing the baseline for
+ * filtered changes too. When the server closes the connection, follows again
+ * on a new one from the same baseline.
+ */
 export async function follow(
-  session: Session,
+  open: () => Following,
   path: string,
   refs: string[],
   agent?: string,
@@ -117,37 +177,51 @@ export async function follow(
   match?: RegExp,
 ) {
   let waiting = false;
-  for await (const _revision of session.follow("revision")) {
-    let topics: Topic[];
+  let started = false;
+  let attempt = 0;
+  for (;;) {
     try {
-      topics = await Promise.all(
-        refs.map((ref) => readDiscussion(session, ref)),
-      );
-    } catch (error) {
-      if (error instanceof ConcurrentEdit) continue;
-      throw error;
-    }
-    let reported = false;
-    await record(session.board, path, topics, (was, topic) => {
-      if (was) {
-        for (const change of changes(was, topic, topics)) {
-          if (
-            (only && !only.includes(change.kind)) ||
-            (agent && agent === change.author) ||
-            (match && !match.test(change.text))
-          ) continue;
-          console.log(
-            "top/" + topic.number + " " + change.kind +
-              (change.author ? " by " + change.author : "") + "\n" +
-              change.text,
+      await using session = open();
+      for await (const _revision of session.follow("revision")) {
+        let topics: Topic[];
+        try {
+          topics = await Promise.all(
+            refs.map((ref) => readDiscussion(session, ref)),
           );
-          reported = true;
+        } catch (error) {
+          if (error instanceof ConcurrentEdit) continue;
+          throw error;
         }
+        const reports: string[] = [];
+        await record(session.board, path, topics, (was, topic) => {
+          for (const change of was ? changes(was, topic, topics) : []) {
+            if (
+              (only && !only.includes(change.kind)) ||
+              (agent && agent === change.author) ||
+              (match && !match.test(change.text))
+            ) continue;
+            reports.push(
+              "top/" + topic.number + " " + change.kind +
+                (change.author ? " by " + change.author : "") + "\n" +
+                change.text,
+            );
+          }
+          return true;
+        });
+        started = true;
+        attempt = 0;
+        if (reports.length) return reports.join("\n");
+        if (!waiting) console.error("Following Topics. Waiting for a change.");
+        waiting = true;
       }
-      return true;
-    });
-    if (reported) return;
-    if (!waiting) console.error("Following Topics. Waiting for a change.");
-    waiting = true;
+      throw new Error("The board ended the subscription.");
+    } catch (error) {
+      const delay = reconnection(error, started, attempt++);
+      if (delay === undefined) throw error;
+      console.error(
+        messageOf(error) + " Following again in " + delay / 1000 + " s.",
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
   }
 }
